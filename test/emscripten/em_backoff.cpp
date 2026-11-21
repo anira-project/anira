@@ -7,6 +7,10 @@
  * two spin phases and pauses in the last one: every pause must return, and wait. The main
  * thread, which has a record, does the same through the libc's sleep. Every failed check prints
  * one line; exit code 0 on success.
+ *
+ * The target is anira_em_backoff (test/abi/CMakeLists.txt, with the other node gates). The file
+ * lies in test/emscripten/ because the Emscripten toolchain alone compiles it: clang-tidy checks
+ * every .cpp under test/abi/ against the native compile database, which has no command for it.
  */
 #include <emscripten/emscripten.h>
 #include <emscripten/wasm_worker.h>

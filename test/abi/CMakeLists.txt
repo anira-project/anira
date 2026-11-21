@@ -61,10 +61,18 @@
 #                         and thread-local block, inside anira_inference_thread_run_loop
 #                         (the park on the wake word, the notify, the has_exited stop)
 #   anira_em_backoff      the last phase of src/utils/Backoff.h on a Wasm Worker and on the
-#                         main thread (the private header alone, no library)
+#                         main thread (the private header alone, no library); its source is
+#                         test/emscripten/em_backoff.cpp
 # and the further node gates described where they are defined below. Each gate that runs
 # threads links em_gate.pre.js: an abort, or an error no code of a Worker catches, on any of
 # its threads ends the process with a failure.
+#
+# A C++ source that the Emscripten toolchain alone compiles does not lie in this directory but in
+# test/emscripten/: clang-tidy takes every *.cpp under the directories of SOURCES
+# (.github/workflows/clang_tidy.yml; test/abi/ is one, and so is test/platform/, the mirror of
+# src/platform/) and checks it against the native compile database, which has no command for
+# such a file (src/platform/emscripten/ is left out of SOURCES for the same reason). The gates'
+# C sources stay here: the selection is *.cpp alone.
 
 # The public header set, one list for the gates and the install rule (cmake/public-headers.cmake):
 # the C ABI headers, the platform headers of the registry (`platform:`, beside the umbrellas:
@@ -392,8 +400,9 @@ if(_abi_on_wasm)
         -sNO_DISABLE_EXCEPTION_CATCHING)
     # The last phase of the library's Backoff (src/utils/Backoff.h) on a Wasm Worker, which is
     # no pthread, and on the main thread: the private header compiled alone, no library, with
-    # Emscripten's assertions, which abort a Wasm Worker inside the libc's sleep.
-    add_executable(anira_em_backoff em_backoff.cpp)
+    # Emscripten's assertions, which abort a Wasm Worker inside the libc's sleep. C++ that this
+    # toolchain alone compiles: the source lies in test/emscripten/ (the top of this file has why).
+    add_executable(anira_em_backoff "${anira_SOURCE_DIR}/test/emscripten/em_backoff.cpp")
     set_property(TARGET anira_em_backoff PROPERTY COMPILE_DEFINITIONS "")
     target_include_directories(anira_em_backoff PRIVATE "${anira_SOURCE_DIR}/src")
     target_compile_options(anira_em_backoff PRIVATE ${_abi_strict_flags})

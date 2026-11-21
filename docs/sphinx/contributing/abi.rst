@@ -193,7 +193,12 @@ The gates
        assertions, and each one that runs threads links ``test/abi/em_gate.pre.js``: an abort on
        any of its threads, and an error no code of a Worker catches, ends the process with a
        failure (a Worker's would otherwise end that Worker alone and leave the verdict to the main
-       thread). ``build_web`` then checks that ``web/wasm/AniraWeb.d.ts`` exports exactly the
-       three symbol lists plus ``_malloc`` and ``_free``.
+       thread). The gates' sources lie in ``test/abi/``, except the C++ ones that the Emscripten
+       toolchain alone compiles (``anira_em_backoff``'s ``em_backoff.cpp``), which lie in
+       ``test/emscripten/``: clang-tidy checks every ``.cpp`` under the directories of ``SOURCES``
+       (``.github/workflows/clang_tidy.yml``, ``test/abi/`` among them) against the native compile
+       database, which has no command for such a file. ``build_web`` then checks that
+       ``web/wasm/AniraWeb.d.ts`` exports exactly the three symbol lists plus ``_malloc`` and
+       ``_free``.
 
 An ``abidiff`` against the last tag joins the gates at the v3.0.0 freeze.
