@@ -7,7 +7,9 @@
 // built-in ONNX Runtime engine) is prepared at the measured geometry with the miss policy ZEROS, a
 // tone streams through the handler's audio node, and a tap after the node counts the quanta that
 // are all zero (a missed quantum: the tone never is) once the stream has started. Expected: 0.
-// While it streams: a load processor that is not anira's spins in every call and stalls in every
+// A node at that geometry whose first quanta the audio thread renders while the call that made
+// it has not returned (the page stalls the main thread there) streams as well. While the first
+// stream runs: a load processor that is not anira's spins in every call and stalls in every
 // 16th, and the probe must measure the device's burst or more; then a second node whose JavaScript
 // processor spins 8 ms per inference streams too. Held by the page, that node is silent and its
 // processor does not run; held by the probe (measureRenderGeometry's `hold`), the processor does
@@ -216,9 +218,13 @@ registerProcessor('anira-test-load', class extends AudioWorkletProcessor {
 
 // A stream through the gain config at `geometry`: the handler, its node, a tone and the tap; with
 // `load`, the pipeline carries load-processor.js's processor, which spins on the audio thread once
-// per inference, and `calls` reads how often it ran. `count` has the tap count the quanta of
-// `measureS` seconds, from `settleS` seconds after the call on, and the silent ones among them.
-const stream = async (anira, audio, geometry, { load = false } = {}) => {
+// per inference, and `calls` reads how often it ran. With `stallMs`, the main thread spins that
+// long behind the construction of every AudioWorkletNode while createAudioNode runs (the module's
+// glue constructs the node through the global name), so the audio thread renders the node's
+// first quanta before the library's call that made it has returned. `count` has the tap count
+// the quanta of `measureS` seconds, from `settleS` seconds after the call on, and the silent ones
+// among them.
+const stream = async (anira, audio, geometry, { load = false, stallMs = 0 } = {}) => {
   const context = Context.create(anira, { threads: 1 })
   const model = await ModelConfig.fromUrl(
     anira,
@@ -255,10 +261,27 @@ const stream = async (anira, audio, geometry, { load = false } = {}) => {
   pipeline.destroy()
   await context.ready()
 
-  const audioNode = await handler.createAudioNode(audio, {
-    params: [1],
-    workletModules: load ? [new URL('./load-processor.js', import.meta.url)] : [],
-  })
+  const NativeNode = globalThis.AudioWorkletNode
+  if (stallMs > 0) {
+    globalThis.AudioWorkletNode = class extends NativeNode {
+      constructor(...args) {
+        super(...args)
+        const end = performance.now() + stallMs
+        while (performance.now() < end) {
+          // spin: the audio thread renders meanwhile
+        }
+      }
+    }
+  }
+  let audioNode
+  try {
+    audioNode = await handler.createAudioNode(audio, {
+      params: [1],
+      workletModules: load ? [new URL('./load-processor.js', import.meta.url)] : [],
+    })
+  } finally {
+    globalThis.AudioWorkletNode = NativeNode
+  }
   audioNode.params.get(1).value = 1
   const tap = new AudioWorkletNode(audio, 'anira-test-tap')
   const tone = new OscillatorNode(audio, { frequency: 440 })
@@ -330,6 +353,18 @@ const run = async () => {
     `at quantum ${geometry.quantum}, burst ${geometry.burst}: ${counts.missed} ` +
       `(latency ${sized.handler.getLatency()})`
   )
+
+  // A node whose first quanta the audio thread rendered while the call that made it had not
+  // returned yet (stallMs): it streams. A node whose first quantum found it not yet open would
+  // have told the browser to drop its processor, and every quantum after would be silent.
+  const early = await stream(anira, audio, geometry, { stallMs: 100 })
+  const earlyCounts = await early.count()
+  check(
+    earlyCounts.blocks > 0 && earlyCounts.zeros < earlyCounts.blocks,
+    `a node rendered 100 ms before the call that made it returned streams: ` +
+      `${earlyCounts.zeros} of ${earlyCounts.blocks} quanta silent (a dropped node: all)`
+  )
+  early.stop()
 
   // The probe beside load that is not anira's (nothing to hold): a load processor spins in
   // every call and stalls once per 16. The runs then show late calls inside them, which split

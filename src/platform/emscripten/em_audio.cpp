@@ -360,6 +360,11 @@ void create_node(EMSCRIPTEN_WEBAUDIO_T context, const Pending& pending) {
     options.channelInterpretation = WEBAUDIO_CHANNEL_INTERPRETATION_DISCRETE;
     const uintptr_t key = encode(pending.m_slot_index, slot.m_generation.load());
     emscripten_audio_worklet_post_function_v(context, &boot_worklet_registry);
+    // Open before the node exists: the audio thread may render the node's first quantum before
+    // the call below has returned (an unconnected node is rendered too), and a render callback
+    // that finds its slot closed returns false, after which the browser never calls the node's
+    // processor again: the node would be silent for good.
+    slot.m_open.store(1, std::memory_order::seq_cst);
     const EMSCRIPTEN_AUDIO_WORKLET_NODE_T node =
         emscripten_create_wasm_audio_worklet_node(context,
                                                   pending.m_processor.c_str(),
@@ -367,12 +372,12 @@ void create_node(EMSCRIPTEN_WEBAUDIO_T context, const Pending& pending) {
                                                   &render,
                                                   reinterpret_cast<void*>(key));
     if (node == 0) {
+        slot.m_open.store(0, std::memory_order::seq_cst);
         free_state(slot);
         finish(pending, ANIRA_ERROR_UNKNOWN, 0);
         return;
     }
     slot.m_node = node;
-    slot.m_open.store(1, std::memory_order::seq_cst);
     finish(pending, ANIRA_OK, node);
 }
 
