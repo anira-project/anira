@@ -239,8 +239,8 @@ anira_add_test_binary(test_abi WHITE_BOX
 add_subdirectory(abi)
 
 # What a control entry allocates and what an allocation that fails does to it
-# (anira_handler_add_variant, anira_handler_remove_variant). An executable of its own beside
-# test_abi: its one file replaces the global operator new and operator delete, to count the
+# (anira_handler_add_variant, anira_handler_remove_variant). An executable of its own:
+# support/allocation_probe.cpp replaces the global operator new and operator delete, to count the
 # requests of a call and to make the n-th one fail, which no other test should run under.
 # White-box, so the library's objects are part of the executable and their allocations go
 # through the replaced operators whatever the linkage of libanira (a shared libanira's would
@@ -256,8 +256,9 @@ add_subdirectory(abi)
 #     themselves and do not link with a second definition. AddressSanitizer (which finds the
 #     leaks too), UBSan and RealtimeSanitizer builds have it.
 if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND NOT ANIRA_WITH_LSAN)
-    anira_add_test_binary(test_abi_allocation WHITE_BOX
+    anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
+        support/allocation_probe.cpp
     )
 endif()
 

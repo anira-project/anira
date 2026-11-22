@@ -40,13 +40,14 @@ directory decides the binary (``test/CMakeLists.txt``).
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
   white-box ones (``test_utils``, ``test_scheduler``, ``test_engines``, ``test_abi``,
-  ``test_abi_allocation``) link the library's objects with ``src/`` on the include path and
+  ``test_allocation``) link the library's objects with ``src/`` on the include path and
   ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only what a consumer sees.
-- ``test_abi_allocation`` (``test/abi/test_VariantSetAllocation.cpp``) is a binary of its own
-  because it replaces the global ``operator new`` and ``operator delete``: it counts the
-  allocations of a control entry and makes each of them fail in turn. It is built on Linux and
-  macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these operators
-  themselves (``test/CMakeLists.txt`` has the reasons).
+- ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``) is a binary of its own because
+  it replaces the global ``operator new`` and ``operator delete``
+  (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
+  request fail, so that a suite fails each allocation of a control entry in turn. It is built on
+  Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
+  operators themselves (``test/CMakeLists.txt`` has the reasons).
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.

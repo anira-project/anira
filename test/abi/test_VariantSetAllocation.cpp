@@ -24,14 +24,11 @@
 // is noexcept, so a request that fails there terminates the process, whatever anira does
 // around it. The handler's probe names that part too, and no request made in it is failed.
 //
-// This file replaces the global operator new and operator delete, which is why it is an
-// executable of its own (test_abi_allocation; test/CMakeLists.txt says where it is built and
-// why not everywhere): every request a thread makes through them is counted for that thread,
-// the n-th request of a thread can be made to fail, and the blocks alive in the process are
-// counted. The requests are per thread because the control thread is not the only one that
-// runs during an add: the inference threads run its warm-up beside it. The binary is white-box,
-// so the library's objects are part of it and every allocation they make goes through the
-// operators below.
+// The allocator is the allocation suites' (test/support/allocation_probe.h, the executable
+// test_allocation): every request a thread makes is counted for that thread, the n-th can be
+// made to fail, and the blocks alive in the process are counted. The requests are per thread
+// because the control thread is not the only one that runs during an add: the inference
+// threads run its warm-up beside it.
 //
 // Engine-free: every plan runs on one registered engine whose loaded model is a gain, the
 // factor the number its entry's path spells, and which allocates nothing itself, so every
@@ -57,11 +54,11 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
-#include <new>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "../support/allocation_probe.h"
 #include "capi/handler.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
@@ -69,145 +66,8 @@
 
 namespace {
 
-// ---- the allocator ---------------------------------------------------------------------------
-
-/// What the calling thread did through operator new. Thread-local, so that what an inference
-/// thread allocates meanwhile is not counted and never fails, and constant-initialised, so that
-/// reading it allocates nothing.
-struct AllocationProbe {
-    uint64_t m_requests = 0;  ///< calls of operator new, failed ones included
-    uint64_t m_fail_in = 0;   ///< above 0: the request that many from now fails, once
-    bool m_exempt = false;    ///< inside a part of a call whose requests are not failed
-    uint64_t m_exempted = 0;  ///< the requests made there
-};
-
-constinit thread_local AllocationProbe t_probe;
-
-/// The blocks operator new gave out and operator delete did not get back yet, of every thread.
-constinit std::atomic<int64_t> g_live_blocks{0};
-
-bool request_fails() noexcept {
-    ++t_probe.m_requests;
-    if (t_probe.m_exempt) {
-        ++t_probe.m_exempted;
-        return false;
-    }
-    if (t_probe.m_fail_in == 0) { return false; }
-    --t_probe.m_fail_in;
-    return t_probe.m_fail_in == 0;
-}
-
-void* counted(void* block) noexcept {
-    if (block != nullptr) { g_live_blocks.fetch_add(1, std::memory_order_relaxed); }
-    return block;
-}
-
-void* allocate(std::size_t size) noexcept {
-    if (request_fails()) { return nullptr; }
-    return counted(std::malloc(std::max<std::size_t>(size, 1)));
-}
-
-void* allocate(std::size_t size, std::align_val_t alignment) noexcept {
-    if (request_fails()) { return nullptr; }
-    void* block = nullptr;
-    const std::size_t at_least_a_pointer =
-        std::max(static_cast<std::size_t>(alignment), sizeof(void*));
-    if (posix_memalign(&block, at_least_a_pointer, std::max<std::size_t>(size, 1)) != 0) {
-        return nullptr;
-    }
-    return counted(block);
-}
-
-void release(void* block) noexcept {
-    if (block == nullptr) { return; }
-    g_live_blocks.fetch_sub(1, std::memory_order_relaxed);
-    std::free(block);
-}
-
-void* or_bad_alloc(void* block) {
-    if (block == nullptr) { throw std::bad_alloc(); }
-    return block;
-}
-
-}  // namespace
-
-// Every replaceable form, so that no allocation of this executable goes around the probe and no
-// block is freed by another allocator than the one it is from.
-void* operator new(std::size_t size) {
-    return or_bad_alloc(allocate(size));
-}
-void* operator new[](std::size_t size) {
-    return or_bad_alloc(allocate(size));
-}
-void* operator new(std::size_t size, const std::nothrow_t& /*tag*/) noexcept {
-    return allocate(size);
-}
-void* operator new[](std::size_t size, const std::nothrow_t& /*tag*/) noexcept {
-    return allocate(size);
-}
-void* operator new(std::size_t size, std::align_val_t alignment) {
-    return or_bad_alloc(allocate(size, alignment));
-}
-void* operator new[](std::size_t size, std::align_val_t alignment) {
-    return or_bad_alloc(allocate(size, alignment));
-}
-void* operator new(std::size_t size,
-                   std::align_val_t alignment,
-                   const std::nothrow_t& /*tag*/) noexcept {
-    return allocate(size, alignment);
-}
-void* operator new[](std::size_t size,
-                     std::align_val_t alignment,
-                     const std::nothrow_t& /*tag*/) noexcept {
-    return allocate(size, alignment);
-}
-
-void operator delete(void* block) noexcept {
-    release(block);
-}
-void operator delete[](void* block) noexcept {
-    release(block);
-}
-void operator delete(void* block, std::size_t /*size*/) noexcept {
-    release(block);
-}
-void operator delete[](void* block, std::size_t /*size*/) noexcept {
-    release(block);
-}
-void operator delete(void* block, const std::nothrow_t& /*tag*/) noexcept {
-    release(block);
-}
-void operator delete[](void* block, const std::nothrow_t& /*tag*/) noexcept {
-    release(block);
-}
-void operator delete(void* block, std::align_val_t /*alignment*/) noexcept {
-    release(block);
-}
-void operator delete[](void* block, std::align_val_t /*alignment*/) noexcept {
-    release(block);
-}
-void operator delete(void* block, std::size_t /*size*/, std::align_val_t /*alignment*/) noexcept {
-    release(block);
-}
-void operator delete[](void* block, std::size_t /*size*/, std::align_val_t /*alignment*/) noexcept {
-    release(block);
-}
-void operator delete(void* block,
-                     std::align_val_t /*alignment*/,
-                     const std::nothrow_t& /*tag*/) noexcept {
-    release(block);
-}
-void operator delete[](void* block,
-                       std::align_val_t /*alignment*/,
-                       const std::nothrow_t& /*tag*/) noexcept {
-    release(block);
-}
-
-namespace {
-
-int64_t live_blocks() noexcept {
-    return g_live_blocks.load(std::memory_order_relaxed);
-}
+using anira_test::live_blocks;
+using anira_test::t_probe;
 
 // ---- the parts of a call the handler names ---------------------------------------------------
 
