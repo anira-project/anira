@@ -7,18 +7,34 @@
 // built-in ONNX Runtime engine) is prepared at the measured geometry with the miss policy ZEROS, a
 // tone streams through the handler's audio node, and a tap after the node counts the quanta that
 // are all zero (a missed quantum: the tone never is) once the stream has started. Expected: 0.
-// While it streams: a load processor that is not anira's spins in every call and stalls in every
+// A node at that geometry whose first quanta the audio thread renders while the call that made
+// it has not returned (the page stalls the main thread there) streams as well. While the first
+// stream runs: a load processor that is not anira's spins in every call and stalls in every
 // 16th, and the probe must measure the device's burst or more; then a second node whose JavaScript
-// processor spins 8 ms per inference streams too, and with both nodes held the probe measures the
-// device's burst exactly (unheld, logged). Then a node streaming at host_block_max = one quantum (which
-// misses where the burst exceeds its latency) is re-prepared mid-stream through audioNode.prepare
-// to a host_block_max past that latency: a plain handler.prepare is refused meanwhile, the output goes
-// on, the latency read back changes, and no quantum misses after the re-prepare. Last, contexts
+// processor spins 8 ms per inference streams too. Held by the page, that node is silent and its
+// processor does not run; held by the probe (measureRenderGeometry's `hold`), the processor does
+// not run from the probe's hold to its release, the probe measures the device's burst (unheld,
+// logged), and the node streams again behind it. Then a node streaming at host_block_max = one
+// quantum (which misses where the burst exceeds its latency) is re-prepared mid-stream through
+// audioNode.prepare to a host_block_max past that latency: a plain handler.prepare is refused
+// meanwhile, the output goes on, the latency read back changes, and no quantum misses after the
+// re-prepare. Last, contexts
 // created with renderSizeHint 256, 480, 2047 and "hardware" where the browser takes it: the quantum
 // is the size, the burst the device's, and a node at that geometry misses no quantum. The verdict
 // is window.anira_test_result.
+//
+// What the page may ask of a live context: its callbacks are the machine's, and one that comes
+// late is followed closely by the next. The probe then counts both as one run, so a measurement
+// is the device's burst or more, never less, and the page compares with its oracle by measuring
+// until one is it (untilDevice below). A stream sees the same callbacks: a late one and the next
+// render back to back, more quanta in a row than its handler was prepared for, so a stream that
+// missed a quantum is counted again where its tap saw such a run, and only there (countOnTime).
+// What the page asks of the hold are counts, which no callback's time changes: the quanta that
+// were silent and the calls of the node's processor.
 import {
   ANIRA_EM_PROCESSOR_HOOK_PRE,
+  ANIRA_EM_PROCESSOR_HOOK_PREPARE,
+  ANIRA_EM_PROCESSOR_HOOK_UNPREPARE,
   Anira,
   AniraError,
   Context,
@@ -28,6 +44,8 @@ import {
   Pipeline,
   anira_miss_policy,
   anira_status,
+  defineProcessor,
+  heap,
   measureRenderGeometry,
   anira_budget_kind,
   anira_warmup_mode,
@@ -38,6 +56,12 @@ const LOAD_PROCESSOR = 'org.anira-test.load'
 // The tap counts from this many seconds after the node starts, for this many seconds.
 const SETTLE_S = 0.75
 const MEASURE_S = 2
+// A held node's quanta are counted for this many seconds.
+const HELD_S = 0.25
+// The measurements a comparison with the oracle may take (untilDevice), and the counts of a
+// stream that must miss nothing (countOnTime).
+const MEASURE_TRIES = 8
+const COUNT_TRIES = 4
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -46,33 +70,125 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const burstOf = (context, quantum) =>
   Math.ceil((context.baseLatency * context.sampleRate) / quantum - 1e-9) * quantum
 
+// The probe against the oracle. A live context's callbacks come when the browser and the
+// machine let them. After a callback that came late the next one follows closely, and the probe,
+// which takes the longest run of back-to-back calls it saw, counts both as one run: more than
+// the device's burst, never less (renderGeometry.ts, runGap: "the errors left are long ones").
+// By runGap's rule, late enough is a third of what the period has beyond a quantum: 2.5 ms at
+// 128-frame quanta and 1.6 ms at 256 for callbacks of 10 ms. A context with nothing on its
+// audio thread does that too (headless Chromium, callbacks of 10 ms: one window in forty on an
+// idle machine, one in eight confined to four busy cores), and nothing the page can see tells
+// such a window from another: its longest gap between two calls is a millisecond or two over
+// the period, as in many windows the probe measures exactly. So one measurement proves "the
+// device's burst or more", and a comparison measures until one is the device's burst, at most
+// MEASURE_TRIES times. A measurement below the device's burst is never taken again, and the
+// burst of every measurement is reported. What this cannot see is a probe that reports too
+// much in some windows for another reason; the arithmetic of the runs is pinned on recorded
+// times in test/render-geometry.test.ts. `measure` makes one measurement.
+const untilDevice = async (device, measure) => {
+  const bursts = []
+  let geometry
+  do {
+    geometry = await measure()
+    bursts.push(geometry.burst)
+  } while (geometry.burst > device && bursts.length < MEASURE_TRIES)
+  return { geometry, bursts, exact: geometry.burst === device }
+}
+
+// A stream at the measured geometry against "no quantum misses". Its handler is prepared for
+// blocks up to `burst` frames, the device's burst: the quanta of one callback. A callback that
+// comes late renders back to back with the next, a run of more quanta than that: the host broke
+// the handler's contract, and the stream may miss a quantum there (on four busy cores the silent
+// quanta of such counts lay inside runs of 1024 and 2432 frames for a burst of 512; a callback 8
+// ms late, followed 2 ms later by the next, is one of them). The stream's tap reports the
+// longest run of back-to-back quanta it saw (calls less than half a period apart). So a count
+// with a missed quantum is taken again when that run was longer than `burst`, at most
+// COUNT_TRIES counts in all; a miss without one stands, and so does a miss in the last count.
+// Every count left behind is reported with its longest run. `run` is a stream at `burst`.
+const countOnTime = async (run, burst) => {
+  const leftBehind = []
+  let counts = await run.count()
+  while (
+    counts.zeros > 0 &&
+    counts.longestRun > burst &&
+    leftBehind.length < COUNT_TRIES - 1
+  ) {
+    leftBehind.push(`${counts.zeros} missed in a run of ${counts.longestRun}`)
+    counts = await run.count()
+  }
+  const rule = `a count is taken again after a run longer than the burst ${burst}`
+  const longest =
+    counts.zeros > 0 ? `, the longest run ${counts.longestRun} frames (${rule})` : ''
+  const again =
+    leftBehind.length > 0 ? `; counted again after ${leftBehind.join(', ')}` : ''
+  return {
+    ...counts,
+    missed: `${counts.zeros} of ${counts.blocks} quanta missed${longest}${again}`,
+  }
+}
+
+// The page's half of the load processor (load-processor.js has the audio thread's): its prepare
+// makes the int32 the audio thread counts its pre_process calls in and hands it out as the
+// handler's `prepared` pointer; unprepare frees it. The counters of every prepare, newest last.
+const loadCounters = []
+defineProcessor(LOAD_PROCESSOR, ({ module }) => ({
+  prepare(_prepareInfo, outPrepared) {
+    const counter = module._malloc(4)
+    if (counter === 0) return anira_status.ANIRA_ERROR_OUT_OF_MEMORY
+    heap(module).HEAP32[counter >>> 2] = 0
+    heap(module).HEAPU32[outPrepared >>> 2] = counter
+    loadCounters.push(counter)
+    return anira_status.ANIRA_OK
+  },
+  unprepare(prepared) {
+    module._free(prepared)
+  },
+}))
+
 // Counts the all-zero quanta of its input between two frame marks (set by a message, in
-// frames from the tap's start); answers a message without marks with the counts.
+// frames from the tap's start), and the longest run of back-to-back quanta with a quantum
+// between the marks: calls less than the message's mergeMs apart (the scope's millisecond
+// clock) are one run. Answers a message without marks with the counts.
 const TAP = `registerProcessor('anira-test-tap', class extends AudioWorkletProcessor {
   constructor() {
     super()
     this.from = Infinity
     this.to = Infinity
+    this.mergeMs = 0
     this.frame = 0
     this.blocks = 0
     this.zeros = 0
+    this.last = 0
+    this.run = 0
+    this.longestRun = 0
     this.port.onmessage = (event) => {
       if (event.data) {
         this.from = this.frame + event.data.afterFrames
         this.to = this.from + event.data.forFrames
+        this.mergeMs = event.data.mergeMs
         this.blocks = 0
         this.zeros = 0
+        this.longestRun = 0
       } else {
-        this.port.postMessage({ blocks: this.blocks, zeros: this.zeros })
+        this.port.postMessage({
+          blocks: this.blocks,
+          zeros: this.zeros,
+          longestRun: this.longestRun,
+        })
       }
     }
   }
   process(inputs) {
     const channel = inputs[0] && inputs[0][0]
     const frames = channel ? channel.length : 128
+    const now = Date.now()
+    if (this.last === 0 || now - this.last >= this.mergeMs) this.run = 0
+    this.last = now
+    this.run += frames
     if (this.frame >= this.from && this.frame < this.to) {
       this.blocks++
       if (!channel || channel.every((x) => x === 0)) this.zeros++
+      this.longestRun = Math.max(this.longestRun, this.run)
     }
     this.frame += frames
     return true
@@ -102,8 +218,13 @@ registerProcessor('anira-test-load', class extends AudioWorkletProcessor {
 
 // A stream through the gain config at `geometry`: the handler, its node, a tone and the tap; with
 // `load`, the pipeline carries load-processor.js's processor, which spins on the audio thread once
-// per inference.
-const stream = async (anira, audio, geometry, { load = false } = {}) => {
+// per inference, and `calls` reads how often it ran. With `stallMs`, the main thread spins that
+// long behind the construction of every AudioWorkletNode while createAudioNode runs (the module's
+// glue constructs the node through the global name), so the audio thread renders the node's
+// first quanta before the library's call that made it has returned. `count` has the tap count
+// the quanta of `measureS` seconds, from `settleS` seconds after the call on, and the silent ones
+// among them.
+const stream = async (anira, audio, geometry, { load = false, stallMs = 0 } = {}) => {
   const context = Context.create(anira, { threads: 1 })
   const model = await ModelConfig.fromUrl(
     anira,
@@ -124,28 +245,57 @@ const stream = async (anira, audio, geometry, { load = false } = {}) => {
     anira_miss_policy.ANIRA_MISS_ZEROS
   )
   const pipeline = Pipeline.create(anira).addInference(model)
-  if (load) pipeline.addProcessor(LOAD_PROCESSOR, { phases: ANIRA_EM_PROCESSOR_HOOK_PRE })
+  if (load) {
+    pipeline.addProcessor(LOAD_PROCESSOR, {
+      phases:
+        ANIRA_EM_PROCESSOR_HOOK_PRE |
+        ANIRA_EM_PROCESSOR_HOOK_PREPARE |
+        ANIRA_EM_PROCESSOR_HOOK_UNPREPARE,
+    })
+  }
   const handler = InferenceHandler.create(context, pipeline)
   handler.prepare(contract)
+  // The counter this prepare's processor counts in (the node never prepares the handler again).
+  const counter = load ? loadCounters[loadCounters.length - 1] : 0
+  const calls = () => Atomics.load(heap(anira.module).HEAP32, counter >>> 2)
   pipeline.destroy()
   await context.ready()
 
-  const audioNode = await handler.createAudioNode(audio, {
-    params: [1],
-    workletModules: load ? [new URL('./load-processor.js', import.meta.url)] : [],
-  })
+  const NativeNode = globalThis.AudioWorkletNode
+  if (stallMs > 0) {
+    globalThis.AudioWorkletNode = class extends NativeNode {
+      constructor(...args) {
+        super(...args)
+        const end = performance.now() + stallMs
+        while (performance.now() < end) {
+          // spin: the audio thread renders meanwhile
+        }
+      }
+    }
+  }
+  let audioNode
+  try {
+    audioNode = await handler.createAudioNode(audio, {
+      params: [1],
+      workletModules: load ? [new URL('./load-processor.js', import.meta.url)] : [],
+    })
+  } finally {
+    globalThis.AudioWorkletNode = NativeNode
+  }
   audioNode.params.get(1).value = 1
   const tap = new AudioWorkletNode(audio, 'anira-test-tap')
   const tone = new OscillatorNode(audio, { frequency: 440 })
   const level = new GainNode(audio, { gain: 0.25 })
   tone.connect(level).connect(audioNode.node).connect(tap).connect(audio.destination)
   tone.start()
-  const count = async () => {
+  const count = async (settleS = SETTLE_S, measureS = MEASURE_S) => {
     tap.port.postMessage({
-      afterFrames: SETTLE_S * audio.sampleRate,
-      forFrames: MEASURE_S * audio.sampleRate,
+      afterFrames: settleS * audio.sampleRate,
+      forFrames: measureS * audio.sampleRate,
+      // Half a device callback's period: calls closer than that are one run.
+      mergeMs: (audio.baseLatency * 1000) / 2,
     })
-    await delay((SETTLE_S + MEASURE_S + 0.25) * 1000)
+    await delay((settleS + measureS + 0.25) * 1000)
     return new Promise((resolve) => {
       tap.port.onmessage = (event) => resolve(event.data)
       tap.port.postMessage(null)
@@ -162,7 +312,7 @@ const stream = async (anira, audio, geometry, { load = false } = {}) => {
     model.destroy()
     context.destroy()
   }
-  return { handler, audioNode, contract, count, stop }
+  return { handler, audioNode, contract, calls, count, stop }
 }
 
 const run = async () => {
@@ -185,23 +335,36 @@ const run = async () => {
   const quantum = audio.renderQuantumSize > 0 ? audio.renderQuantumSize : 128
   const device = burstOf(audio, quantum)
   const started = performance.now()
-  const geometry = await measureRenderGeometry(audio)
+  const idle = await untilDevice(device, () => measureRenderGeometry(audio))
   const tookMs = (performance.now() - started).toFixed(0)
+  const geometry = idle.geometry
   check(
-    geometry.quantum === quantum && geometry.burst === device,
+    geometry.quantum === quantum && idle.exact,
     `measureRenderGeometry, idle: quantum ${geometry.quantum} (renderQuantumSize ` +
-      `${audio.renderQuantumSize ?? 'absent'}), burst ${geometry.burst}, the device's ` +
+      `${audio.renderQuantumSize ?? 'absent'}), burst ${idle.bursts.join(', ')}, the device's ` +
       `${device} (baseLatency ${audio.baseLatency}), in ${tookMs} ms`
   )
 
   // At the measured geometry: no quantum misses once the stream runs.
   const sized = await stream(anira, audio, geometry)
-  const counts = await sized.count()
+  const counts = await countOnTime(sized, geometry.burst)
   check(
     counts.blocks > 0 && counts.zeros === 0,
-    `at quantum ${geometry.quantum}, burst ${geometry.burst}: ${counts.zeros} of ` +
-      `${counts.blocks} quanta missed (latency ${sized.handler.getLatency()})`
+    `at quantum ${geometry.quantum}, burst ${geometry.burst}: ${counts.missed} ` +
+      `(latency ${sized.handler.getLatency()})`
   )
+
+  // A node whose first quanta the audio thread rendered while the call that made it had not
+  // returned yet (stallMs): it streams. A node whose first quantum found it not yet open would
+  // have told the browser to drop its processor, and every quantum after would be silent.
+  const early = await stream(anira, audio, geometry, { stallMs: 100 })
+  const earlyCounts = await early.count()
+  check(
+    earlyCounts.blocks > 0 && earlyCounts.zeros < earlyCounts.blocks,
+    `a node rendered 100 ms before the call that made it returned streams: ` +
+      `${earlyCounts.zeros} of ${earlyCounts.blocks} quanta silent (a dropped node: all)`
+  )
+  early.stop()
 
   // The probe beside load that is not anira's (nothing to hold): a load processor spins in
   // every call and stalls once per 16. The runs then show late calls inside them, which split
@@ -232,28 +395,68 @@ const run = async () => {
 
   // The load in an anira node, held: a node whose JavaScript processor spins 8 ms per inference
   // (one every 512 frames: four per callback of 2048) streams beside the first. Unheld the
-  // probe sees that load (logged); holding both nodes leaves the audio thread quiet, and the
-  // probe measures the device's burst exactly.
+  // probe sees that load (its figure is logged), and the processor runs all the while.
   const loaded = await stream(anira, audio, geometry, { load: true })
   await delay(300)
+  let ranBefore = loaded.calls()
   const unheld = (await measureRenderGeometry(audio)).burst
-  const heldBursts = []
-  for (let k = 0; k < 3; k++) {
-    heldBursts.push(
-      (await measureRenderGeometry(audio, { hold: [sized.audioNode, loaded.audioNode] }))
-        .burst
-    )
-  }
+  const ranUnheld = loaded.calls() - ranBefore
+  // Held by the page, the node is silent and leaves its handler alone. The tap starts counting
+  // behind the hold, so every quantum it counts is silent; the processor runs once more at most,
+  // for the quantum that was in flight when the hold began.
+  loaded.audioNode.hold(true)
+  ranBefore = loaded.calls()
+  const quiet = await loaded.count(0, HELD_S)
+  const ranHeld = loaded.calls() - ranBefore
+  loaded.audioNode.hold(false)
   check(
-    heldBursts.every((b) => b === device),
-    `a node with a processor spinning 8 ms per inference: held, the probe measures ` +
-      `${heldBursts.join(', ')} frames, the device's ${device} (unheld: ${unheld})`
+    quiet.blocks > 0 && quiet.zeros === quiet.blocks && ranHeld <= 1 && ranUnheld > 2,
+    `a node with a processor spinning 8 ms per inference, held: ${quiet.zeros} of ` +
+      `${quiet.blocks} quanta silent, the processor ran ${ranHeld} time(s) meanwhile ` +
+      `(${ranUnheld} times during the unheld measurement before)`
   )
-  const resumed = await loaded.count()
+  // Held by the probe: measureRenderGeometry holds both nodes for the whole measurement and
+  // releases them behind it. The probe is handed the loaded node behind an object that reads the
+  // processor's calls right behind the probe's hold and right before its release: once more at
+  // most between the two, as above. A probe that does not hold the node, or holds and never
+  // releases it, leaves no such count ("no hold and release"). And the probe measures the
+  // device's burst.
+  const ranMeasuring = []
+  const heldProbe = await untilDevice(device, async () => {
+    let before = null
+    let ran = null
+    const loadedAsHeld = {
+      hold(on) {
+        if (on) {
+          loaded.audioNode.hold(true)
+          before = loaded.calls()
+        } else {
+          if (before !== null) ran = loaded.calls() - before
+          loaded.audioNode.hold(false)
+        }
+      },
+    }
+    const measured = await measureRenderGeometry(audio, {
+      hold: [sized.audioNode, loadedAsHeld],
+    })
+    ranMeasuring.push(ran)
+    return measured
+  })
   check(
-    resumed.blocks > 0,
+    heldProbe.exact && ranMeasuring.every((ran) => ran !== null && ran <= 1),
+    `both nodes held by the probe: it measures ${heldProbe.bursts.join(', ')} frames, the ` +
+      `device's ${device}; the processor's calls from the probe's hold to its release: ` +
+      `${ranMeasuring.map((ran) => ran ?? 'no hold and release').join(', ')} ` +
+      `(unheld: ${unheld} frames)`
+  )
+  // Released, the loaded node streams again: the tap hears the tone, and the processor runs.
+  ranBefore = loaded.calls()
+  const resumed = await loaded.count()
+  const ranResumed = loaded.calls() - ranBefore
+  check(
+    resumed.blocks > 0 && resumed.zeros < resumed.blocks && ranResumed > 2,
     `the held nodes stream again after the probe (${resumed.blocks} quanta counted, ` +
-      `${resumed.zeros} silent under the processor's load)`
+      `${resumed.zeros} silent under the processor's load, which ran ${ranResumed} times)`
   )
   loaded.stop()
   sized.stop()
@@ -330,21 +533,21 @@ const run = async () => {
       URL.createObjectURL(new Blob([TAP], { type: 'text/javascript' }))
     )
     const size = sizedContext.renderQuantumSize
-    const g = await measureRenderGeometry(sizedContext)
     const expected = burstOf(sizedContext, size)
+    const sizedProbe = await untilDevice(expected, () =>
+      measureRenderGeometry(sizedContext)
+    )
+    const g = sizedProbe.geometry
     check(
-      g.quantum === size &&
-        (hint === 'hardware' || size === hint) &&
-        g.burst === expected,
+      g.quantum === size && (hint === 'hardware' || size === hint) && sizedProbe.exact,
       `renderSizeHint ${hint}: quantum ${g.quantum} (renderQuantumSize ${size}), burst ` +
-        `${g.burst}, the device's ${expected}`
+        `${sizedProbe.bursts.join(', ')}, the device's ${expected}`
     )
     const run = await stream(anira, sizedContext, g)
-    const c = await run.count()
+    const c = await countOnTime(run, g.burst)
     check(
       c.blocks > 0 && c.zeros === 0,
-      `renderSizeHint ${hint}: a node at quantum ${size}, burst ${g.burst}: ${c.zeros} of ` +
-        `${c.blocks} quanta missed`
+      `renderSizeHint ${hint}: a node at quantum ${size}, burst ${g.burst}: ${c.missed}`
     )
     run.stop()
     await sizedContext.close()

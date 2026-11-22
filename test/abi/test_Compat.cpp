@@ -46,6 +46,7 @@
 #include "../support/log_record_collector.h"
 #include "../support/rtsan_disabled.h"
 #include "../support/v2_documents.h"
+#include "capi/handler.h"
 #include "fixtures.h"
 #include "float_face.h"
 #include "handler_support.h"
@@ -2362,6 +2363,56 @@ TEST(AbiCompat, NonblockingRoutesUnderRtsan) {
         EXPECT_GT(drive_nonblocking(handler, pp, buffers), 0U);
     }
     EXPECT_EQ(handler.rt_error(), ANIRA_OK);
+}
+
+// A set_inference_backend that meets another thread's inside the C handler stores nothing there
+// (the selection entries run one at a time: ANIRA_ERROR_CONCURRENT_CALL), and the 2.x member
+// has no status to say so. The request is kept, and the thread that drives the handler applies
+// it with its next block: no request is lost, and none waits for another. The other call is
+// played by the lease on the C handler's plan rows, held white-box.
+//
+// Engine-free, so that every build runs it, the sanitizer legs without engines among them. Such
+// a build has one 2.x backend, CUSTOM, and to the shim every custom engine is CUSTOM, so the
+// plan the request moves the selection from is a second variant of the shim's own model, added
+// to its C handler (white-box): plan 1. The shim selects a backend's first plan, here plan 0,
+// so that is where the request must move the selection, and only with the next block.
+TEST(AbiCompat, ABackendRequestThatMeetsAnotherCallIsAppliedWithTheNextBlock) {
+    v2::InferenceConfig config = make_shim(gain_custom_arguments());
+    v2::PrePostProcessor pp(config);
+    v2::InferenceHandler handler(pp, config, shim_context_config());
+    handler.prepare(v2::HostConfig(512.F, static_cast<float>(anira_test::k_rate)));
+    anira_handler* native = handler.native();
+    ASSERT_EQ(anira_handler_get_plan(native), 0U);
+    // Cloned first: the add appends to the vector the original lies in.
+    const anira_model_config model =
+        anira::capi::clone_model_config(native->m_pipeline.m_variants.at(0));
+    uint32_t variant = 0;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(native, &model, &variant, &err), ANIRA_OK) << err.message;
+    ASSERT_EQ(variant, 1U);
+    ASSERT_EQ(anira_handler_set_plan(native, 1), ANIRA_OK);
+    ASSERT_EQ(handler.get_inference_backend(), v2::CUSTOM);
+
+    {
+        const auto held = native->m_plan_row_reader.claim();
+        ASSERT_TRUE(held.has_value());
+        handler.set_inference_backend(v2::CUSTOM);
+        EXPECT_EQ(anira_handler_get_plan(native), 1U)
+            << "another selection entry is inside the handler: nothing was stored";
+    }
+    EXPECT_EQ(anira_handler_get_plan(native), 1U) << "nothing applies it but a block";
+    Buffers buffers;
+    const std::array<const float*, 1> in_ch{buffers.m_in.data()};
+    const std::array<float*, 1> out_ch{buffers.m_out.data()};
+    static_cast<void>(
+        handler.process(in_ch.data(), anira_test::k_block, out_ch.data(), anira_test::k_block));
+    EXPECT_EQ(anira_handler_get_plan(native), 0U)
+        << "the next block applied the request: the first plan of CUSTOM";
+    static_cast<void>(
+        handler.process(in_ch.data(), anira_test::k_block, out_ch.data(), anira_test::k_block));
+    EXPECT_EQ(anira_handler_get_plan(native), 0U);
+    EXPECT_EQ(handler.get_inference_backend(), v2::CUSTOM);
+    EXPECT_EQ(handler.rt_error(), ANIRA_OK) << "a legal overlap records nothing";
 }
 
 // Case 24: the 2.x statics forward to the core entries.

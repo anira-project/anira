@@ -32,10 +32,23 @@ directory decides the binary (``test/CMakeLists.txt``).
 - ``test/contracts/`` checks the build, link and packaging contracts: engine linkage, the
   library-unload harness, the installed-package consumers. ``test/support/`` is shared
   infrastructure.
+- ``test/emscripten/`` holds the C++ test sources that the Emscripten toolchain alone compiles
+  (``em_backoff.cpp`` of the node gate ``anira_em_backoff``; ``test/abi/CMakeLists.txt`` defines
+  the target). The native compile database has no command for such a file, so the directory
+  stays outside clang-tidy's ``SOURCES`` (``.github/workflows/clang_tidy.yml``), as
+  ``src/platform/emscripten/`` does; a ``.cpp`` under ``test/abi/`` or ``test/platform/`` is
+  checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
-  white-box ones (``test_utils``, ``test_scheduler``, ``test_engines``, ``test_abi``) link the
-  library's objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
-  ``anira::anira`` and sees only what a consumer sees.
+  white-box ones (``test_utils``, ``test_scheduler``, ``test_engines``, ``test_abi``,
+  ``test_allocation``) link the library's objects with ``src/`` on the include path and
+  ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only what a consumer sees.
+- ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
+  ``test/scheduler/test_DrainAllocation.cpp``) is a binary of its own because it replaces the
+  global ``operator new`` and ``operator delete`` (``test/support/allocation_probe.h``): it counts
+  what a thread allocates and makes the n-th request fail, so that a suite fails each allocation
+  of a control entry in turn, or the one a drain grows its stack with. It is built on Linux and
+  macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these operators
+  themselves (``test/CMakeLists.txt`` has the reasons).
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.
