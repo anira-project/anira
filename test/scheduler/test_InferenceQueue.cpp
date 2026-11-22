@@ -57,7 +57,8 @@
 // requeues the other sessions' jobs with the allocating enqueue. Checked here: the reservation's
 // size at every tail offset, with consumers taking the placeholders as they come; the memory the
 // core and the sessions take; a session that fills its whole struct pool with nobody consuming,
-// every job run afterwards; and a drain that requeues more than 1,024 jobs of another session.
+// every job run afterwards; a drain that requeues more than 1,024 jobs of another session; and a
+// drain that holds no copy of another session's jobs while it passes over them.
 
 using namespace anira;
 
@@ -393,8 +394,65 @@ TEST(InferenceQueue, ADrainRequeuesMoreThan1024JobsOfAnotherSession) {
     }
     anira_drain_log();
 #ifdef ENABLE_LOGGING
-    EXPECT_EQ(anira_test::count_records(collector, "Could not requeue", "rt"), 0U);
+    EXPECT_EQ(anira_test::count_records(collector, "Could not set aside or requeue", "rt"), 0U);
 #endif
+}
+
+// A drain moves another session's jobs out of the queue, into the stack it sets them aside in,
+// and back: it holds no copy of one. A copy outlives the job's place in the queue and keeps that
+// session alive past its last job, so that the session dies on the draining thread instead of on
+// the thread that released it. Held here: the drained session counts one job that never ends,
+// so the drain passes over the other session's jobs again and again (50 us apart) until the test
+// gives it back; meanwhile that session is held exactly as often as before (by its handler, the
+// core, this test and once by each of its jobs), however often it is read.
+TEST(InferenceQueue, ADrainHoldsNoCopyOfAnotherSessionsJobs) {
+    InsideGate busy_engine;
+    const anira_test::Context context(0);
+    anira_test::Handler busy(context, hop_model(8, 1), {}, {}, busy_engine.engine());
+    const anira_test::DestroyFirst destroy_busy(busy, &busy_engine);
+    constexpr uint32_t k_host_block = 64;
+    ASSERT_EQ(busy.prepare(anira_test::explicit_contract(k_host_block,
+                                                         anira_test::k_rate,
+                                                         ANIRA_MISS_ZEROS,
+                                                         0.0,
+                                                         /*budget_ms=*/0.05)),
+              ANIRA_OK)
+        << busy.m_err.message;
+    anira_test::Handler drained(context, hop_model(8, 1));
+    ASSERT_EQ(drained.prepare(anira_test::explicit_contract(k_host_block)), ANIRA_OK)
+        << drained.m_err.message;
+    static_cast<void>(process_block(busy.m_handler, k_host_block));
+
+    const std::shared_ptr<SessionElement> other = anira_test::session_of(busy.m_handler);
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(drained.m_handler);
+    ASSERT_NE(other, nullptr);
+    ASSERT_NE(session, nullptr);
+    const int queued = other->m_active_inferences->load();
+    ASSERT_EQ(queued, static_cast<int>(k_host_block / 8)) << "one job per hop of the call";
+    const long held = other.use_count();
+
+    // The drain's precondition: the drained session does not run.
+    session->m_initialized.store(false, std::memory_order::seq_cst);
+    session->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
+    std::thread drainer([&session] { Core::drain_inference_queue(session); });
+    long most = held;
+    long least = held;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (std::chrono::steady_clock::now() < until) {
+        const long now = other.use_count();
+        most = std::max(most, now);
+        least = std::min(least, now);
+    }
+    session->m_active_inferences->fetch_sub(1, std::memory_order::seq_cst);
+    drainer.join();
+    EXPECT_EQ(most, held) << "the drain held a copy of a job of the other session";
+    EXPECT_EQ(least, held);
+
+    const HostThread host(context);
+    EXPECT_EQ(host.run_queue(), static_cast<size_t>(queued));
+    EXPECT_EQ(busy_engine.m_calls.load(), queued)
+        << "a requeued job was zero-filled instead of run";
+    EXPECT_EQ(other->m_active_inferences->load(), 0);
 }
 
 // The reservation while a running pool takes every job it finds: the pool's threads take the

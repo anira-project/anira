@@ -238,10 +238,11 @@ anira_add_test_binary(test_abi WHITE_BOX
 # body (handler_support.h).
 add_subdirectory(abi)
 
-# What a control entry allocates and what an allocation that fails does to it
-# (anira_handler_add_variant, anira_handler_remove_variant). An executable of its own:
-# support/allocation_probe.cpp replaces the global operator new and operator delete, to count the
-# requests of a call and to make the n-th one fail, which no other test should run under.
+# What a call allocates and what an allocation that fails does to it: a control entry's
+# (anira_handler_add_variant, anira_handler_remove_variant) and the scheduler's drain
+# (Core::drain_inference_queue). An executable of its own: support/allocation_probe.cpp replaces
+# the global operator new and operator delete, to count the requests of a call and to make the
+# n-th one fail, which no other test should run under.
 # White-box, so the library's objects are part of the executable and their allocations go
 # through the replaced operators whatever the linkage of libanira (a shared libanira's would
 # only on ELF, through interposition, and never across a DLL boundary). Built where that was
@@ -258,6 +259,7 @@ add_subdirectory(abi)
 if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND NOT ANIRA_WITH_LSAN)
     anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
+        scheduler/test_DrainAllocation.cpp
         support/allocation_probe.cpp
     )
 endif()

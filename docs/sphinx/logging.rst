@@ -141,7 +141,8 @@ refusal; a selection entry that met another one inside the handler (``set_plan``
 ``set_backend``: a legal overlap) returns it and records nothing. A
 chunk a queue of the core has no room for is recorded too (zeros at its position, logged once per prepare): a prepare reserves room for
 every chunk of its pool, so that takes an inference thread stalled inside its dequeue while the
-handler's other chunks go round, or no memory for a drain's requeue.
+handler's other chunks go round, or a drain of another handler (its prepare or destroy) that has
+no memory to set the chunk aside or to requeue it.
 
 **The latch.** A record is latched per handler and per kind of status: the first occurrence after
 ``prepare`` or ``reset`` is logged, later ones increment a suppressed counter with one relaxed add.

@@ -2028,9 +2028,13 @@ void Core::drain_inference_queue(const std::shared_ptr<SessionElement>& session)
     // exclusive continuation enqueued into this drain's window (the next pass takes it; with
     // the session uninitialized the skip path dispatches no successor, so the chain shrinks).
     // The wait never blocks on a queued job: a pass takes it, whether or not a worker runs.
+    // The stack the other sessions' jobs are set aside in keeps its capacity from pass to pass:
+    // a drain that waits behind busy sessions grows it once, not anew every 50 us. What it keeps
+    // between two passes are moved-from jobs, which hold nothing.
+    std::vector<InferenceData> inference_stack;
     while (true) {
         bool found_own = false;
-        std::vector<InferenceData> inference_stack;
+        inference_stack.clear();
         InferenceData inference_data;
         while (next_inference.try_dequeue(inference_data)) {
             if (inference_data.m_session == session) {
@@ -2051,50 +2055,27 @@ void Core::drain_inference_queue(const std::shared_ptr<SessionElement>& session)
                 }
                 session->m_active_inferences->fetch_sub(1, std::memory_order::release);
             } else {
-                inference_stack.emplace_back(inference_data);
+                // Another session's job is set aside until the pass has emptied the queue (back
+                // in at once, it would be taken again). Moved, not copied: no copy of it is left
+                // in `inference_data` or behind in the stack, so the drain holds the other
+                // session only as long as the job is the drain's (drop_taken_job). The stack's
+                // growth may find no memory: the push then leaves the job in hand (the
+                // strong guarantee; InferenceData moves without throwing), which is dropped, and
+                // the pass goes on.
+                try {
+                    inference_stack.push_back(std::move(inference_data));
+                } catch (const std::bad_alloc&) { drop_taken_job(inference_data); }
             }
         }
 
         // The other sessions' jobs (placeholders included) go back with the allocating
-        // enqueue, into this thread's implicit producer: its blocks come from the free list or
-        // are allocated, and are freed again once emptied, and its block index grows as needed
-        // (a try_enqueue stopped at the index's 32 blocks, 1,024 jobs). This is a control
-        // thread.
+        // enqueue, into this thread's implicit producer: its blocks come from the queue's free
+        // list or are allocated, and go back to that list once emptied, and its block index
+        // grows as needed (a try_enqueue stopped at the index's 32 blocks, 1,024 jobs). This is
+        // a control thread. Moved into the queue: the enqueue moves the job only once it has its
+        // block, so one that finds no memory leaves the job here, and it is dropped.
         for (auto& other : inference_stack) {
-            if (!next_inference.enqueue(other)) {
-                // Out of memory: complete the other session's task as silence so its stream
-                // stays time-aligned, unwedge its dispatch chain and give its count back.
-                ANIRA_LOG_RT_ERROR_ONCE(RtSite::RequeueDropped,
-                                        log_group::k_core,
-                                        "Could not requeue inference data! Dropping the "
-                                        "inference and zero-filling its output.");
-                if (other.m_thread_safe_struct != nullptr) {
-                    // A dropped hop of the other handler: its rt_error says so.
-                    static_cast<void>(other.m_session->m_rt->record_drop());
-                    // The gate's token, ahead of the chunk's done signal.
-                    const uint64_t gate_token = other.m_thread_safe_struct->m_dispatch_epoch;
-                    other.m_session->complete_with_zeros(other.m_thread_safe_struct);
-                    if (other.m_session->exclusive()) {
-                        other.m_session->release_dispatch(gate_token);
-                        // The other session runs: the chunks parked behind the dropped one are
-                        // dispatched from here, or they would wait for its driving thread's next
-                        // call. Whoever takes the gate may use the session's producer token,
-                        // whose blocks were reserved, and this thread holds no lock. What makes
-                        // the dispatch safe against a drain of that session is the order: it
-                        // counts the successor on the session before the enqueue, and the
-                        // dropped job's count goes back below, behind it, so that drain never
-                        // reads zero in between (as with an inference thread's job that
-                        // dispatches a successor). The flag is not what makes it safe: it stops
-                        // the chain at a session that is uninitialised, whose parked chunks its
-                        // drainer takes in one step, as a job that finds its session so does
-                        // (InferenceThread::process_job).
-                        if (other.m_session->m_initialized.load(std::memory_order::seq_cst)) {
-                            try_dispatch_stateful(other.m_session);
-                        }
-                    }
-                }
-                other.m_session->m_active_inferences->fetch_sub(1, std::memory_order::release);
-            }
+            if (!next_inference.enqueue(std::move(other))) { drop_taken_job(other); }
         }
         // The other sessions' jobs are back in the queue: a parked thread takes them now.
         if (!inference_stack.empty()) { scheduler::InferenceThread::notify_work(); }
@@ -2107,6 +2088,42 @@ void Core::drain_inference_queue(const std::shared_ptr<SessionElement>& session)
         }
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+}
+
+void Core::drop_taken_job(InferenceData& job) noexcept {
+    ANIRA_LOG_RT_ERROR_ONCE(RtSite::RequeueDropped,
+                            log_group::k_core,
+                            "Could not set aside or requeue inference data! Dropping the "
+                            "inference and zero-filling its output.");
+    if (job.m_thread_safe_struct != nullptr) {
+        // A dropped hop of the other handler: its rt_error says so.
+        static_cast<void>(job.m_session->m_rt->record_drop());
+        // The gate's token, ahead of the chunk's done signal.
+        const uint64_t gate_token = job.m_thread_safe_struct->m_dispatch_epoch;
+        job.m_session->complete_with_zeros(job.m_thread_safe_struct);
+        if (job.m_session->exclusive()) {
+            job.m_session->release_dispatch(gate_token);
+            // The other session runs: the chunks parked behind the dropped one are dispatched
+            // from here, or they would wait for its driving thread's next call. Whoever takes
+            // the gate may use the session's producer token, whose blocks were reserved, and
+            // this thread holds no lock. What makes the dispatch safe against a drain of that
+            // session is the order: it counts the successor on the session before the enqueue,
+            // and the dropped job's count goes back below, behind it, so that drain never reads
+            // zero in between (as with an inference thread's job that dispatches a successor).
+            // The flag is not what makes it safe: it stops the chain at a session that is
+            // uninitialised, whose parked chunks its drainer takes in one step, as a job that
+            // finds its session so does (InferenceThread::process_job).
+            if (job.m_session->m_initialized.load(std::memory_order::seq_cst)) {
+                try_dispatch_stateful(job.m_session);
+            }
+        }
+    }
+    // The count goes back last, on the counter held beside the session, after the job's
+    // references are gone: a zero lets the other session's release finish, and the session
+    // dies on that thread, never on this one (InferenceThread::process_job's guard).
+    const std::shared_ptr<std::atomic<int>> active = job.m_session->m_active_inferences;
+    job = InferenceData{};
+    active->fetch_sub(1, std::memory_order::release);
 }
 
 int Core::get_num_sessions() {

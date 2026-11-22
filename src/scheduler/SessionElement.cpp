@@ -506,8 +506,8 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> SessionElement::try_acquire_ne
         // this function returns none: the end of a job and a dispatch the inference queue
         // refused (InferenceThread::dispatch_next_pending), the same refusal on the driving
         // thread (Core::try_dispatch_stateful), the last resort of a job that threw
-        // (InferenceThread::process_job) and the drain that could not requeue another
-        // session's job (Core::drain_inference_queue). A release without the look leaves the
+        // (InferenceThread::process_job) and a drain that could not set aside or requeue
+        // another session's job (Core::drop_taken_job). A release without the look leaves the
         // chunks behind it parked until the driving thread's next call. The releases that need
         // none: the driving thread's discard_pending_dispatches, which emptied the queue while
         // it held the gate and is the queue's one producer; reserve_pending_dispatch, at a

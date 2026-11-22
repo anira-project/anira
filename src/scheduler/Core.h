@@ -190,6 +190,38 @@ public:
     static void release_session(const std::shared_ptr<SessionElement>& session);
 
     /**
+     * @brief Blocks until none of the session's inferences are queued or running.
+     *
+     * Quiescence barrier for the control-thread paths (prepare_session,
+     * release_session): sleeps until none of this session's jobs is counted in flight
+     * (SessionElement::m_active_inferences: a job counts from before its enqueue until its
+     * worker or a drain is done with it, so a worker preempted right after its dequeue is
+     * waited for like any other), dequeues the session's never-started tasks from the global
+     * queue and completes them as silence at their stream positions, and repeats until a
+     * full pass finds nothing (a worker mid-continuation can enqueue into a
+     * single pass's window). The session's placeholders (reserve_inference_capacity) only give
+     * their count back. Other sessions' tasks and placeholders are set aside for the pass and
+     * requeued with the allocating enqueue, however many; a job the pass has no memory for,
+     * to set it aside or to requeue it, is dropped instead of being silently lost
+     * (drop_taken_job), and the pass goes on. The jobs are moved, never copied, in and out of
+     * the queue and the set-aside stack, so the drain holds no other session past the moment
+     * that session's last job is done with: such a session dies on the thread that released
+     * it, never on the draining one.
+     *
+     * @param session Shared pointer to the session whose queue to drain
+     *
+     * @warning Blocking (sleeps in 50us steps) — never reachable from a
+     *          real-time path; annotated ANIRA_BLOCKING so RealtimeSanitizer
+     *          reports any call from a [[clang::nonblocking]] core
+     *          deterministically.
+     * @warning Make sure to uninitialize the session before calling this method.
+     * @note prepare_session and release_session call it; public so that the white-box tests
+     *       drive a drain on its own.
+     */
+    static void drain_inference_queue(const std::shared_ptr<SessionElement>& session)
+        ANIRA_BLOCKING;
+
+    /**
      * @name A registered session's plan list, changed while its stream runs
      *
      * The control side of a plan that joins or leaves a session behind its create: the list
@@ -1077,33 +1109,24 @@ private:
                              const std::shared_ptr<SessionElement::ThreadSafeStruct>& next_buffer);
 
     /**
-     * @brief Blocks until none of the session's inferences are queued or running.
+     * @brief Drops a job of another session that a drain took out of the queue and cannot
+     * give back
      *
-     * Quiescence barrier for the control-thread paths (prepare_session,
-     * release_session): sleeps until no registered inference of this session is
-     * executing (a worker preempted before registering its dequeued task is
-     * invisible here — the callers' generation bump makes such a laggard's task
-     * skip as stale, so it never runs user code),
-     * dequeues the session's never-started tasks from the global queue and
-     * completes them as silence at their stream positions, and repeats until a
-     * full pass finds nothing (a worker mid-continuation can enqueue into a
-     * single pass's window). The session's placeholders (reserve_inference_capacity) only give
-     * their count back. Other sessions' tasks and placeholders are requeued with the
-     * allocating enqueue, however many; only if that allocation fails is a task completed as
-     * silence instead of being silently lost, and the dispatch chain of its session, when that
-     * one is exclusive and runs, continued from here (try_dispatch_stateful): the tasks parked
-     * behind the dropped one do not wait for that session's next call.
+     * drain_inference_queue's way out when it has no memory to set the job aside or to requeue
+     * it. A task completes as silence at its stream position, so that the other session's
+     * stream stays time-aligned, and counts as a dropped hop in that handler's rt_error; when
+     * that session is exclusive, the gate the task held is freed, and while the session runs,
+     * its dispatch chain is continued from here (try_dispatch_stateful), so the tasks parked
+     * behind the dropped one do not wait for its next call. A placeholder only gives its count
+     * back. The count goes back last, after the job's references are dropped (as the inference
+     * thread's guard does, InferenceThread::process_job): once it is zero, the other session's
+     * release may finish, and the session then dies on that thread, never on the draining one.
+     * The successor's count is taken before the dropped one's goes back, so a drain of that
+     * session never reads zero in between.
      *
-     * @param session Shared pointer to the session whose queue to drain
-     *
-     * @warning Blocking (sleeps in 50us steps) — never reachable from a
-     *          real-time path; annotated ANIRA_BLOCKING so RealtimeSanitizer
-     *          reports any call from a [[clang::nonblocking]] core
-     *          deterministically.
-     * @warning Make sure to uninitialize the session before calling this method.
+     * @param job The job; empty afterwards
      */
-    static void drain_inference_queue(const std::shared_ptr<SessionElement>& session)
-        ANIRA_BLOCKING;
+    static void drop_taken_job(InferenceData& job) noexcept;
 
     /**
      * @brief Gives the session's producer token the blocks for every job the session can have
