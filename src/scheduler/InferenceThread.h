@@ -45,7 +45,9 @@ namespace scheduler {
  * latency while maintaining thread safety and real-time performance guarantees.
  *
  * On native builds start() runs the loop on a thl::core::Thread at
- * thl::core::ThreadPriority::RealTime. On WebAssembly start() runs it on a Wasm Worker on the
+ * thl::core::ThreadPriority::RealTime, which on Apple platforms is the Mach time-constraint
+ * policy (no period, computation 7.5 ms, constraint 15 ms: InferenceThread.cpp). On
+ * WebAssembly start() runs it on a Wasm Worker on the
  * module's shared memory (src/platform/emscripten/em_worker.h), with a stack and thread-local
  * block of its own, which first imports the worker module (set_worker_module(): the
  * JavaScript engines and processors it defines) and then enters run_loop(); stop() waits for the
