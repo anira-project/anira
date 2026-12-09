@@ -87,7 +87,9 @@ Writing a registry entry
     without renaming it. A draft function is outside the promise, so ``--diff-against`` lists a
     changed, removed or promoted one as an addition; a changed arm of a frozen union (an appended
     one included), a changed signature, thread tag or ``nonblocking`` and a removed
-    ``callback_safe`` are breaks.
+    ``callback_safe`` are breaks. One change of a thread tag is an addition: a function's tag
+    widened to ``thread-safe`` with its ``nonblocking`` unchanged, since its callers lose nothing
+    (a callback's tag never widens without a break: the host would be called on more threads).
   - ``platform: emscripten`` makes a companion for one target (``file: anira_<name>.h``, its own
     ``guard:``). Its body sits inside ``#if defined(__EMSCRIPTEN__) || defined(DOXYGEN)``, so it is
     an empty header natively and a native consumer may include it. It declares functions,

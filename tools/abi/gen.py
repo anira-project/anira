@@ -1836,7 +1836,19 @@ def diff_registries(old: dict, new: dict) -> tuple[list[str], list[str]]:
             if sig(ent) != sig(nent):
                 errors.append(f"{kind} {name}: signature changed")
             if contract(ent) != contract(nent):
-                errors.append(f"{kind} {name}: thread contract changed")
+                # A function every thread may call from now on is a wider promise to its callers,
+                # who lose nothing: an addition. Every other change of the tag is a break, a
+                # callback's included (the host would have to take its calls on more threads), and
+                # so is a changed nonblocking.
+                widened = (
+                    kind == "function"
+                    and nent.get("thread") == "thread-safe"
+                    and bool(ent.get("nonblocking")) == bool(nent.get("nonblocking"))
+                )
+                if widened:
+                    additions.append(f"function {name}: thread contract widened ({ent.get('thread')} -> thread-safe)")
+                else:
+                    errors.append(f"{kind} {name}: thread contract changed")
             if ent.get("callback_safe") and not nent.get("callback_safe"):
                 errors.append(f"{kind} {name}: callback-safe removed")
             elif nent.get("callback_safe") and not ent.get("callback_safe"):
