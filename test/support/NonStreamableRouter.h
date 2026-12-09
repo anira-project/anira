@@ -158,13 +158,22 @@ private:
             size_t const num_values = std::min(static_cast<size_t>(input.shape[1]), values.size());
             const tensor_run::Run run = tensor_run::channel_run(input, 0, sizeof(float));
             // A port takes its value whole: the values past the count stay what they were.
-            capi::StaticSlot* store = capi::static_slot(*m_input_ports, tensor_index);
+            capi::StaticInputSlot* store = capi::static_input_slot(*m_input_ports, tensor_index);
             if (store == nullptr) { continue; }  // a State slot: neither streamed nor Static
+            // The router's values are float32, and nothing converts.
+            if (store->dtype() != ANIRA_DTYPE_F32) { continue; }
             store->read_packed(values.data(), values.size() * sizeof(float));
             for (size_t sample = 0; sample < num_values; ++sample) {
                 values[sample] = tensor_run::load_f32(run, sample);
             }
-            store->write_packed(values.data(), values.size() * sizeof(float));
+            anira_tensor whole{};
+            anira_tensor_init_host(&whole,
+                                   values.data(),
+                                   ANIRA_DTYPE_F32,
+                                   static_cast<uint32_t>(store->shape().size()),
+                                   store->shape().data());
+            // This thread is the store's one writer here.
+            static_cast<void>(store->write(whole));
         }
     }
 
@@ -211,7 +220,8 @@ private:
     /// completed ones.
     void store_outputs(const tensor_run::Run& run, size_t tensor_index, size_t num_values) {
         std::vector<float>& values = m_output_values[tensor_index];
-        const capi::StaticSlot* store = capi::static_slot(*m_output_ports, tensor_index);
+        const capi::StaticOutputSlot* store =
+            capi::static_output_slot(*m_output_ports, tensor_index);
         if (store == nullptr) {
             std::ranges::fill(values, 0.F);  // a State slot holds no value here
         } else {
@@ -231,7 +241,7 @@ private:
         values.assign(ports.size(), {});
         for (size_t slot = 0; slot < ports.size(); ++slot) {
             streamed[slot] = capi::stream_port(ports, slot) != nullptr;
-            if (const capi::StaticSlot* store = capi::static_slot(ports, slot)) {
+            if (const capi::StaticLayout* store = capi::static_layout(ports, slot)) {
                 values[slot].assign(store->num_elements(), 0.F);
             }
         }

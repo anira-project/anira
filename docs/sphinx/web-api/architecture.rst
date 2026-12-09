@@ -110,8 +110,8 @@ the Worker's event loop never runs again: no promise continuation, no ``onmessag
 
 Once the Workers run, what reaches a processor or an engine is what the shared memory carries:
 
-* the model's Static inputs (``setStaticInput``, an AudioParam of the node, a seqlock block per
-  tensor);
+* the model's Static inputs (``setStaticInput``, an AudioParam of the node), stored in the
+  handler from the thread that has the value;
 * a processor's ``prepared`` pointer, written by its ``prepare`` on the main thread and read by
   every phase in every realm;
 * an engine's model entry, read by anira's load on the main thread and handed to the engine's

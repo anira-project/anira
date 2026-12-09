@@ -654,10 +654,10 @@ TEST(AbiState, OneSlotSpacePerSide) {
               (std::vector<int64_t>{1, k_channels, static_cast<int64_t>(k_state_width)}));
     EXPECT_EQ(value->num_bytes(), static_cast<size_t>(k_channels) * k_state_width * sizeof(float));
     EXPECT_EQ(state_in->m_generation, anira::capi::StatePort::k_no_generation) << "not bound yet";
-    EXPECT_EQ(anira::capi::static_slot(h->m_input_ports, 1), nullptr);
-    EXPECT_EQ(anira::capi::static_slot(h->m_output_ports, 0), nullptr);
-    EXPECT_NE(anira::capi::static_slot(h->m_input_ports, 0), nullptr);
-    EXPECT_NE(anira::capi::static_slot(h->m_output_ports, 2), nullptr);
+    EXPECT_EQ(anira::capi::static_port(h->m_input_ports, 1), nullptr);
+    EXPECT_EQ(anira::capi::static_port(h->m_output_ports, 0), nullptr);
+    EXPECT_NE(anira::capi::static_input_slot(h->m_input_ports, 0), nullptr);
+    EXPECT_NE(anira::capi::static_output_slot(h->m_output_ports, 2), nullptr);
     // A stream port carries what a host block of the slot must have, and the session's ring.
     const anira::capi::StreamPort* data = anira::capi::stream_port(h->m_input_ports, 2);
     const anira::capi::StreamPort* processed = anira::capi::stream_port(h->m_output_ports, 1);
@@ -884,7 +884,8 @@ TEST(AbiState, AStatePositionInAMultiArrayMustBeEmpty) {
     std::vector<size_t> delivered(3, 77);
     const auto stored_input = [&] {
         std::array<float, 3> stored{};
-        anira::capi::static_slot(h->m_input_ports, 0)->read_packed(stored.data(), sizeof(stored));
+        anira::capi::static_input_slot(h->m_input_ports, 0)
+            ->read_packed(stored.data(), sizeof(stored));
         return stored;
     };
 

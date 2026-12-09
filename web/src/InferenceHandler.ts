@@ -109,7 +109,8 @@ export class InferenceHandler {
    * spec's dtype and extents: a typed array of the spec's element type, any `ArrayBufferView` of
    * exactly the spec's bytes, or plain numbers in the spec's order, converted to its element
    * type. For a handler no audio node drives (an audio node serves its Static inputs itself: its
-   * AudioParams and its own `setStaticInput`).
+   * AudioParams and its own `setStaticInput`). Legal beside a running stream: the thread that
+   * drives the handler takes the value stored last and never waits for this store.
    */
   setStaticInput(slot: number, values: ArrayBufferView | ArrayLike<number>): void {
     const spec = this.inputs[slot]

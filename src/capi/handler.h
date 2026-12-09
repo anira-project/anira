@@ -360,20 +360,9 @@ struct anira_handler {
      * processor's prepare, a load) runs on the holding thread, so a control entry called from
      * it finds itself there and is refused (ANIRA_ERROR_INVALID_STATE; a destroy does
      * nothing): it neither locks again nor runs inside the entry that called it.
-     *
-     * m_live_build is set while the lock is held by an entry that runs beside the playing
-     * stream (anira_handler_add_variant, anira_handler_remove_variant): the two Static
-     * entries, which a callback of a plain
-     * prepare may call, are refused on the holding thread then, since the driver thread is the
-     * one writer of a Static store while the stream plays. They read the flag first and the
-     * holder only when it is set, so a Static entry of a stream that no control entry runs
-     * beside costs one load.
      */
     std::mutex m_control;
     std::atomic<std::thread::id> m_control_holder{};
-    static_assert(std::atomic<std::thread::id>::is_always_lock_free,
-                  "the Static entries read the holder of the control lock on the driver thread");
-    std::atomic<bool> m_live_build{false};
     /// A white-box seam of the allocation test (test/abi/test_VariantSetAllocation.cpp), NULL
     /// everywhere else: called on the control thread when a part of a control entry that the
     /// test treats on its own starts (true) and when it is done (false), with which part it is

@@ -1057,11 +1057,11 @@ typedef enum anira_phase {
  * of the same handler included). The record names the playing handler: its entry count
  * is the playing stream's, its report the one the call publishes when it succeeds
  * (anira_handler_plan_report answers the previous one until then). From inside such a
- * prepare the handler's getters are legal; every control entry of the handler
+ * prepare the handler's getters and the two Static entries are legal (the Static entries
+ * are [thread-safe], beside the playing stream too); every control entry of the handler
  * (anira_handler_prepare, anira_handler_add_variant, anira_handler_remove_variant,
- * anira_handler_destroy) and the two Static entries are refused with
- * ANIRA_ERROR_INVALID_STATE. Never set for a processor: a live build does not prepare it
- * again.
+ * anira_handler_destroy) is refused with ANIRA_ERROR_INVALID_STATE. Never set for a
+ * processor: a live build does not prepare it again.
  */
 #define ANIRA_PREPARE_LIVE 2u
 

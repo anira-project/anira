@@ -121,7 +121,10 @@ typedef enum anira_status {
      * unchanged and nothing recorded; call again. From a driver-thread entry (the Hard entries,
      * their _wait twins, anira_handler_get_available_samples), which read the plan table
      * through one reader slot of their own: two threads drive one handler, which the thread
-     * contract forbids; nothing moved, recorded in anira_handler_rt_error.
+     * contract forbids; nothing moved, recorded in anira_handler_rt_error. From
+     * anira_handler_set_static_input, which any thread may call: another thread is inside its
+     * store of the same Static input slot; a legal overlap, nothing stored and nothing
+     * recorded; call again.
      */
     ANIRA_ERROR_CONCURRENT_CALL = -24,
     /**

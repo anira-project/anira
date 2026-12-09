@@ -138,7 +138,8 @@ position, and the site "no free inference queue" logs one Warning per prepare). 
 ``ANIRA_ERROR_CONCURRENT_CALL`` depends on who returns it: a driver-thread entry that overlapped
 another one (two threads drive one handler) records it and logs it as a violation, like every other
 refusal; a selection entry that met another one inside the handler (``set_plan``, ``set_variant``,
-``set_backend``: a legal overlap) returns it and records nothing. A
+``set_backend``) and a ``set_static_input`` that met another store of the same slot return it and
+record nothing: legal overlaps, the caller calls again. A
 chunk a queue of the core has no room for is recorded too (zeros at its position, logged once per prepare): a prepare reserves room for
 every chunk of its pool, so that takes an inference thread stalled inside its dequeue while the
 handler's other chunks go round, or a drain of another handler (its prepare or destroy) that has

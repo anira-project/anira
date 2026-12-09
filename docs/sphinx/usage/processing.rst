@@ -201,14 +201,31 @@ Streamed audio tensor at slot 0 of each side, a Static ``control`` input ``[1, 1
     }
 
 - ``set_static_input(slot, tensor)`` stores an input in the handler's own store (sized and zeroed at
-  create, untouched by prepare and reset); every inference submitted afterwards sees it whole (copied
-  under a latch, materialised when the chunk is formed), so a value set between two calls never
-  tears.
+  create, untouched by prepare and reset); every inference submitted afterwards sees it whole
+  (materialised when the chunk is formed), so a value set between two calls never tears.
 - ``get_static_output(slot, tensor)`` reads the value the latest collected inference produced, all
   zeros before the first; a chunk that completed as zeros (dropped, or failed) captures nothing.
-- Both are ``[driver-thread]`` and ``ANIRA_NONBLOCKING``, legal from create on (a value set before
-  prepare survives it) and from a processor's ``prepare``. A value set from another thread (a UI) is
-  stored in an atomic and set from the audio thread, as the JUCE example does with its gain.
+- Both are ``[thread-safe]`` and ``ANIRA_NONBLOCKING``, legal from create on (a value set before
+  prepare survives it), from the callbacks of a prepare and of ``add_variant``, and beside the
+  playing stream: a UI thread stores a parameter and reads a meter directly, while the audio
+  thread processes. Neither allocates or locks, and the audio thread never waits for the other
+  thread:
+
+  - an input slot holds three buffers (the one the chunks read, the one a store writes, the one
+    that changes hands), so the driver thread takes the value stored last without a wait and
+    without a retry;
+  - an output is written by the driver thread behind a sequence counter; a read on another thread
+    that overlaps that write takes its copy again. It takes no lock and holds the driver thread
+    up by nothing, but it has no fixed bound (it copies again for as long as captures land
+    inside its copy), so it does not belong on a thread that can keep the driver thread from
+    running, such as a real-time thread of higher priority on the same core.
+
+- **One store of a slot at a time.** A ``set_static_input`` that meets another thread inside its
+  store of the same slot stores nothing and returns ``ANIRA_ERROR_CONCURRENT_CALL``: a legal
+  overlap, not recorded in ``rt_error()``; store again. Of two stores that do not overlap the later
+  one wins. A ``_multi`` form that meets such a store leaves that element out and processes its
+  block (the audio thread waits for no other writer); a host that carries a slot in its ``_multi``
+  calls and stores it from a UI thread as well gets whichever came last.
 - "Fits" is a check, never a clamp: another rank or extent is ``ANIRA_ERROR_INVALID_ARGUMENT``,
   another dtype ``ANIRA_ERROR_CONFIG``, ``ANIRA_TENSOR_PLANAR`` or an unknown flag
   ``ANIRA_ERROR_NOT_SUPPORTED``; a slot out of range or not Static, NULL or misaligned memory, a

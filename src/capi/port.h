@@ -6,8 +6,8 @@
  * the model config's list of its side), and the role of the tensor's spec decides the arm:
  *
  *   Streamed -> StreamPort: the session's ring, and what a host block of the slot must carry.
- *   Static   -> StaticPort: the stored whole-tensor value (StaticSlot), in the spec's shape and
- *               dtype.
+ *   Static   -> StaticPort: the stored whole-tensor value in the spec's shape and dtype, an
+ *               input's (StaticInputSlot) or an output's (StaticOutputSlot).
  *   State    -> StatePort: the input half holds the state, a StateSlot (two buffers in the
  *               spec's shape and dtype, one read and one written per inference, swapped by a
  *               flip) and the generation it was last bound under; the output half names the
@@ -30,15 +30,30 @@
  * model's input tensors, and what the chain captures from the model's output tensors and
  * anira_handler_get_static_output returns.
  *
- * The latch of the Static value is a sequence counter per slot with one writer: the counter
- * is odd while a write runs, a reader copies and takes the copy only when the counter was even
- * and is unchanged afterwards, so a reader never sees a torn tensor. The values sit in atomic
- * 64-bit words, so a read that overlaps a write is a read of atomics (no data race) whose
- * result is dropped. Under the [driver-thread] tag and a Hard contract the writer and the
- * reader of a slot are the same thread (the entries and the chain's pre_process / post_process
- * all run on the driving thread), so the counter never moves under a reader and nothing
- * retries. A host that writes from another thread breaks the tag: the tensor still never
- * tears, but a writer preempted inside a write makes the reader spin until it finishes.
+ * The two sides of a Static value have opposite readers and writers, and each has the latch
+ * that lets its real-time side run without a wait:
+ *
+ * - An input (StaticInputSlot) is stored by a host, on any thread (a UI thread, the driving
+ *   thread through a multi form, a web node's render callback for an AudioParam), and read by
+ *   the chain's pre_process, one reader. It has three buffers and one word that says which is
+ *   the middle one and whether it is fresh. A writer copies into the buffer that is its own
+ *   and exchanges it with the middle one; the reader exchanges its buffer with the middle one
+ *   when that is fresh, and copies its own. No buffer is ever both sides': the reader never
+ *   waits for a writer and never retries, and a tensor never tears. Two writers would share
+ *   the writer's buffer, so a store claims the writer's side first (one compare-and-swap) and
+ *   a second one that finds it claimed stores nothing: ANIRA_ERROR_CONCURRENT_CALL.
+ * - An output (StaticOutputSlot) is written by the chain's post_process, one writer, and read
+ *   by a host on any thread, any number of readers. It has a sequence counter: odd while the
+ *   write runs; a reader copies and takes the copy only when the counter was even and is
+ *   unchanged afterwards, so a reader never sees a torn tensor. The values sit in atomic
+ *   64-bit words, so a read that overlaps the write is a read of atomics (no data race) whose
+ *   result is dropped; two fences order the words against the counter (StaticOutputSlot has
+ *   the rule). The writer never waits. A reader on another thread copies again for as long as
+ *   writes land inside its copy: it takes no lock and holds the writer up by nothing, but it
+ *   has no fixed bound (the captures of one block's chunks follow one another closely, and a
+ *   writer preempted inside a write keeps it going), so it must not be a thread that keeps
+ *   the driving thread from running. On the driving thread (the Hard entries and the chain
+ *   run there) nothing retries.
  *
  * The State value has no latch: only the inference thread touches its two buffers, under the
  * session's dispatch gate (a pair makes the session exclusive), except at prepare, which zeroes
@@ -70,16 +85,19 @@
 #include <vector>
 
 #include "../scheduler/TensorRun.h"
+#include "../utils/Backoff.h"
 #include "../utils/RingBuffer.h"
 
 namespace anira::capi {
 
-/// The stored value of one Static tensor.
-class StaticSlot {
+/// What a Static tensor is: the spec's shape and dtype, the sizes that follow from them, and the
+/// check of a host tensor against them. The base of the two stored values: an input's
+/// (StaticInputSlot) and an output's (StaticOutputSlot).
+class StaticLayout {
 public:
     /// `shape` is the spec's (every extent above 0, at most ANIRA_MAX_RANK of them), `dtype`
-    /// the spec's. Allocates; the values are all-zero bits, the zero of every dtype.
-    StaticSlot(std::vector<int64_t> shape, anira_dtype dtype)
+    /// the spec's.
+    StaticLayout(std::vector<int64_t> shape, anira_dtype dtype)
         : m_shape(std::move(shape)), m_dtype(dtype), m_element_size(tensor_run::dtype_size(dtype)) {
         // anira_tensor holds ANIRA_MAX_RANK extents, and so does a spec.
         if (m_shape.size() > ANIRA_MAX_RANK) { m_shape.resize(ANIRA_MAX_RANK); }
@@ -88,14 +106,11 @@ public:
             m_num_elements *= extent > 0 ? static_cast<size_t>(extent) : 0;
         }
         m_num_bytes = m_num_elements * m_element_size;
-        // Value-initialised: all-zero bits. Never resized afterwards (an atomic does not move).
-        m_words = std::vector<std::atomic<uint64_t>>((m_num_bytes + k_word - 1) / k_word);
     }
-    ~StaticSlot() = default;
-    StaticSlot(const StaticSlot&) = delete;
-    StaticSlot& operator=(const StaticSlot&) = delete;
-    StaticSlot(StaticSlot&&) = delete;
-    StaticSlot& operator=(StaticSlot&&) = delete;
+    StaticLayout(const StaticLayout&) = delete;
+    StaticLayout& operator=(const StaticLayout&) = delete;
+    StaticLayout(StaticLayout&&) = delete;
+    StaticLayout& operator=(StaticLayout&&) = delete;
 
     const std::vector<int64_t>& shape() const noexcept { return m_shape; }
     anira_dtype dtype() const noexcept { return m_dtype; }
@@ -163,76 +178,10 @@ public:
         return ANIRA_OK;
     }
 
-    /// The writer: the whole tensor out of `tensor`, read by its strides. `tensor` passed
-    /// check(). One writer at a time.
-    void write(const anira_tensor& tensor) noexcept {
-        begin_write();
-        const auto* base = static_cast<const unsigned char*>(tensor.handle.host.ptr) +
-                           static_cast<size_t>(tensor.byte_offset);
-        if (is_packed(tensor)) {
-            store_bytes(0, base, m_num_bytes);
-        } else {
-            walk(tensor, [&](size_t element, ptrdiff_t offset) {
-                store_bytes(element * m_element_size,
-                            base + (offset * static_cast<ptrdiff_t>(m_element_size)),
-                            m_element_size);
-            });
-        }
-        end_write();
-    }
+protected:
+    ~StaticLayout() = default;
 
-    /// The writer over packed row-major memory of `num_bytes` bytes at most (the chain's
-    /// capture of a model output); the slot's own size bounds the copy.
-    void write_packed(const void* source, size_t num_bytes) noexcept {
-        begin_write();
-        store_bytes(0, static_cast<const unsigned char*>(source), std::min(num_bytes, m_num_bytes));
-        end_write();
-    }
-
-    /// The writer of all-zero bits, the zero of every dtype: the re-initialisation of a State
-    /// value (a Static value starts that way and is never zeroed again).
-    void zero() noexcept {
-        begin_write();
-        for (std::atomic<uint64_t>& word : m_words) { word.store(0, std::memory_order_relaxed); }
-        end_write();
-    }
-
-    /// The reader: the whole tensor into the memory of `tensor`, written by its strides.
-    /// `tensor` passed check() as an output. Never a torn tensor (see the file comment).
-    void read(const anira_tensor& tensor) const noexcept {
-        auto* base = static_cast<unsigned char*>(tensor.handle.host.ptr) +
-                     static_cast<size_t>(tensor.byte_offset);
-        const bool packed = is_packed(tensor);
-        for (;;) {
-            const uint64_t before = m_sequence.load();
-            if ((before & 1U) != 0U) { continue; }  // a write is running
-            if (packed) {
-                load_bytes(0, base, m_num_bytes);
-            } else {
-                walk(tensor, [&](size_t element, ptrdiff_t offset) {
-                    load_bytes(element * m_element_size,
-                               base + (offset * static_cast<ptrdiff_t>(m_element_size)),
-                               m_element_size);
-                });
-            }
-            if (m_sequence.load() == before) { return; }
-        }
-    }
-
-    /// The reader into packed row-major memory of `num_bytes` bytes at most (the chain's
-    /// materialisation of a model input).
-    void read_packed(void* destination, size_t num_bytes) const noexcept {
-        const size_t count = std::min(num_bytes, m_num_bytes);
-        for (;;) {
-            const uint64_t before = m_sequence.load();
-            if ((before & 1U) != 0U) { continue; }
-            load_bytes(0, static_cast<unsigned char*>(destination), count);
-            if (m_sequence.load() == before) { return; }
-        }
-    }
-
-private:
-    static constexpr size_t k_word = sizeof(uint64_t);
+    size_t element_size() const noexcept { return m_element_size; }
 
     /// All-zero strides: packed row-major.
     bool is_packed(const anira_tensor& tensor) const noexcept {
@@ -260,10 +209,116 @@ private:
         }
     }
 
-    // The counter's two stores and two loads keep the default order (sequentially
-    // consistent); the words between them are relaxed, the counter orders them.
-    void begin_write() noexcept { m_sequence.store(m_sequence.load() + 1); }
-    void end_write() noexcept { m_sequence.store(m_sequence.load() + 1); }
+private:
+    std::vector<int64_t> m_shape;
+    anira_dtype m_dtype;
+    size_t m_element_size;
+    size_t m_num_elements = 0;
+    size_t m_num_bytes = 0;
+};
+
+/// The stored value of one Static output: one writer, any number of readers, behind a sequence
+/// counter (the file comment has the rule). Allocates at construction only; the values are
+/// all-zero bits, the zero of every dtype.
+class StaticOutputSlot final : public StaticLayout {
+public:
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "a Static output is captured on the driving thread: it requires lock-free "
+                  "64-bit words");
+
+    StaticOutputSlot(std::vector<int64_t> shape, anira_dtype dtype)
+        : StaticLayout(std::move(shape), dtype) {
+        // Value-initialised: all-zero bits. Never resized afterwards (an atomic does not move).
+        m_words = std::vector<std::atomic<uint64_t>>((num_bytes() + k_word - 1) / k_word);
+    }
+    ~StaticOutputSlot() = default;
+
+    /// The writer over packed row-major memory of `num_bytes` bytes at most (the chain's
+    /// capture of a model output); the slot's own size bounds the copy. One writer at a time.
+    void write_packed(const void* source, size_t num_bytes) noexcept {
+        begin_write();
+        store_bytes(0,
+                    static_cast<const unsigned char*>(source),
+                    std::min(num_bytes, this->num_bytes()));
+        end_write();
+    }
+
+    /// A reader: the whole tensor into the memory of `tensor`, written by its strides.
+    /// `tensor` passed check() as an output. Never a torn tensor, on any thread.
+    void read(const anira_tensor& tensor) const noexcept {
+        auto* base = static_cast<unsigned char*>(tensor.handle.host.ptr) +
+                     static_cast<size_t>(tensor.byte_offset);
+        const bool packed = is_packed(tensor);
+        for (;;) {
+            const uint64_t before = begin_read();
+            if (packed) {
+                load_bytes(0, base, num_bytes());
+            } else {
+                walk(tensor, [&](size_t element, ptrdiff_t offset) {
+                    load_bytes(element * element_size(),
+                               base + (offset * static_cast<ptrdiff_t>(element_size())),
+                               element_size());
+                });
+            }
+            if (end_read(before)) { return; }
+        }
+    }
+
+    /// A reader into packed row-major memory of `num_bytes` bytes at most.
+    void read_packed(void* destination, size_t num_bytes) const noexcept {
+        const size_t count = std::min(num_bytes, this->num_bytes());
+        for (;;) {
+            const uint64_t before = begin_read();
+            load_bytes(0, static_cast<unsigned char*>(destination), count);
+            if (end_read(before)) { return; }
+        }
+    }
+
+private:
+    static constexpr size_t k_word = sizeof(uint64_t);
+
+    // The order of the counter and the words. The words are relaxed atomics, and no memory
+    // order of a counter operation orders them, however strong: as another thread sees it, the
+    // word stores that follow a store of the counter may land ahead of it, and the word loads
+    // that precede a load of the counter may run behind it. arm64 reorders both; x86 and
+    // WebAssembly do not, which hides a missing order there. Two fences do order them (Boehm, "Can
+    // Seqlocks Get Along With Programming Language Memory Models?", MSPC 2012): the writer's
+    // release fence between the odd counter and its first word, a reader's acquire fence
+    // between its last word and its second look at the counter. A reader that loaded one word
+    // of a write has then seen that write's odd counter by its second look, which differs from
+    // its first, and it copies again. The even store is a release and the first look an
+    // acquire, so a reader that starts on an even counter sees every word of the writes up to
+    // it.
+    //
+    // A load and a store of the counter, not an increment: the slot has one writer, the
+    // driving thread (one driving thread hands the counter to the next through its lease on
+    // the plan table).
+    void begin_write() noexcept {
+        m_sequence.store(m_sequence.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    void end_write() noexcept {
+        m_sequence.store(m_sequence.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
+
+    /// A reader's first look: the counter once no write runs, which is even. While one runs,
+    /// the reader looks again behind a pause of the CPU: no system call, so a reader may be a
+    /// real-time thread, and no bound, so it must not be one that keeps the writer from
+    /// running.
+    uint64_t begin_read() const noexcept {
+        for (;;) {
+            const uint64_t before = m_sequence.load(std::memory_order_acquire);
+            if ((before & 1U) == 0U) { return before; }
+            anira::detail::cpu_pause();
+        }
+    }
+
+    /// A reader's second look, behind its copy: whether no write began since the first one,
+    /// so that the copy is one whole value.
+    bool end_read(uint64_t before) const noexcept {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return m_sequence.load(std::memory_order_relaxed) == before;
+    }
 
     void store_bytes(size_t byte_offset, const unsigned char* source, size_t count) noexcept {
         while (count > 0) {
@@ -300,13 +355,146 @@ private:
         }
     }
 
-    std::vector<int64_t> m_shape;
-    anira_dtype m_dtype;
-    size_t m_element_size;
-    size_t m_num_elements = 0;
-    size_t m_num_bytes = 0;
     std::atomic<uint64_t> m_sequence{0};         ///< Odd while a write runs
     std::vector<std::atomic<uint64_t>> m_words;  ///< The values, eight bytes per word
+};
+
+/// The stored value of one Static input: writers on any thread, one at a time, and one reader
+/// that never waits, over three buffers (the file comment has the rule). Allocates at
+/// construction only; the values are all-zero bits, the zero of every dtype.
+class StaticInputSlot final : public StaticLayout {
+public:
+    static_assert(std::atomic<uint8_t>::is_always_lock_free &&
+                      std::atomic<bool>::is_always_lock_free,
+                  "a Static input is stored and read on real-time threads: it requires lock-free "
+                  "words");
+
+    StaticInputSlot(std::vector<int64_t> shape, anira_dtype dtype)
+        : StaticLayout(std::move(shape), dtype) {
+        // Each buffer takes whole blocks of k_alignment bytes, so that the writer's buffer and
+        // the reader's never share a cache line; one block more lets the first one start on a
+        // boundary whatever the allocator handed out. Value-initialised: zeros.
+        const size_t block = std::max<size_t>(num_bytes(), 1);
+        const size_t stride = ((block + k_alignment - 1) / k_alignment) * k_alignment;
+        m_storage = std::vector<unsigned char>((k_buffers * stride) + k_alignment);
+        const auto base = reinterpret_cast<uintptr_t>(m_storage.data());
+        const uintptr_t aligned =
+            (base + k_alignment - 1) & ~static_cast<uintptr_t>(k_alignment - 1);
+        for (size_t i = 0; i < k_buffers; ++i) {
+            m_buffers[i] = m_storage.data() + (aligned - base) + (i * stride);
+        }
+    }
+    ~StaticInputSlot() = default;
+
+    /// The writer's side of the slot for one store: claimed by a compare-and-swap, given back
+    /// by the destructor's release store, which the next claim's acquire reads, so everything
+    /// one writer did to its buffer happens before the next writer's first step. Neither
+    /// copied nor moved. Made by claim_writer() alone.
+    class WriterClaim {
+        struct Key {
+            explicit Key() = default;
+        };
+        friend class StaticInputSlot;
+
+    public:
+        WriterClaim(Key /*only the slot*/, std::atomic<bool>& writing) noexcept
+            : m_writing(&writing) {}
+        ~WriterClaim() { m_writing->store(false, std::memory_order_release); }
+        WriterClaim(const WriterClaim&) = delete;
+        WriterClaim& operator=(const WriterClaim&) = delete;
+        WriterClaim(WriterClaim&&) = delete;
+        WriterClaim& operator=(WriterClaim&&) = delete;
+
+    private:
+        std::atomic<bool>* m_writing;
+    };
+
+    /// Claims the writer's side: one compare-and-swap, no wait, no loop. Nothing while another
+    /// writer holds it. What write() does first; a test holds one to stand for a writer inside
+    /// its store. The claim lasts as long as the returned object.
+    [[nodiscard]] std::optional<WriterClaim> claim_writer() noexcept {
+        bool writing = false;
+        if (!m_writing.compare_exchange_strong(writing,
+                                               true,
+                                               std::memory_order_acquire,
+                                               std::memory_order_relaxed)) {
+            return std::nullopt;
+        }
+        return std::optional<WriterClaim>(std::in_place, WriterClaim::Key{}, m_writing);
+    }
+
+    /**
+     * @brief A writer: the whole tensor out of `tensor`, read by its strides, becomes the value
+     * the reader takes next
+     *
+     * On any thread. Copies into the buffer no reader can see and publishes it with one
+     * exchange; never waits, never retries, allocates nothing.
+     *
+     * @param tensor The host tensor; it passed check() as an input
+     * @return ANIRA_OK; ANIRA_ERROR_CONCURRENT_CALL, with nothing stored, while another writer
+     * is inside its store
+     */
+    anira_status write(const anira_tensor& tensor) noexcept {
+        const std::optional<WriterClaim> claim = claim_writer();
+        if (!claim.has_value()) { return ANIRA_ERROR_CONCURRENT_CALL; }
+        const auto* base = static_cast<const unsigned char*>(tensor.handle.host.ptr) +
+                           static_cast<size_t>(tensor.byte_offset);
+        unsigned char* back = m_buffers[m_back];
+        if (is_packed(tensor)) {
+            std::memcpy(back, base, num_bytes());
+        } else {
+            walk(tensor, [&](size_t element, ptrdiff_t offset) {
+                std::memcpy(back + (element * element_size()),
+                            base + (offset * static_cast<ptrdiff_t>(element_size())),
+                            element_size());
+            });
+        }
+        // The buffer just written becomes the middle one, marked fresh; the one that was there
+        // (a value the reader took already, or one it never came for) is the next to write.
+        const uint8_t previous =
+            m_middle.exchange(static_cast<uint8_t>(m_back | k_fresh), std::memory_order_acq_rel);
+        m_back = static_cast<uint8_t>(previous & k_index);
+        return ANIRA_OK;
+    }
+
+    /**
+     * @brief The reader: the value stored last, into packed row-major memory of `num_bytes`
+     * bytes at most (the chain's materialisation of a model input)
+     *
+     * One reader at a time, its calls ordered (the entries of the driving thread are, by their
+     * lease on the plan table). One load, an exchange when a writer stored since the last
+     * read, and the copy: no wait and no retry, whatever the writers do. Never a torn tensor:
+     * the buffer it copies is no writer's. Not const: a read that finds a fresh value takes
+     * it, which changes the buffer that is the reader's, so a const view of the slot cannot
+     * read (and two holders of one could not both be the one reader).
+     */
+    void read_packed(void* destination, size_t num_bytes) noexcept {
+        if ((m_middle.load(std::memory_order_acquire) & k_fresh) != 0U) {
+            // Take the fresh buffer and hand the one read until now back as the middle one,
+            // not fresh: a writer overwrites it next.
+            const uint8_t previous = m_middle.exchange(m_front, std::memory_order_acq_rel);
+            m_front = static_cast<uint8_t>(previous & k_index);
+        }
+        std::memcpy(destination, m_buffers[m_front], std::min(num_bytes, this->num_bytes()));
+    }
+
+private:
+    static constexpr size_t k_buffers = 3;
+    /// The buffers' boundary and block: 128 bytes, the cache line the arm64 cores of Apple's
+    /// machines report (hw.cachelinesize) and two lines of the other targets, so that a
+    /// writer's buffer and the reader's share a line on none of them.
+    static constexpr size_t k_alignment = 128;
+    static constexpr uint8_t k_index = 0x3U;  ///< the middle buffer's index in the word
+    static constexpr uint8_t k_fresh = 0x4U;  ///< set by a store, cleared by the read that takes it
+
+    std::vector<unsigned char> m_storage;  ///< the three buffers plus one alignment block
+    std::array<unsigned char*, k_buffers> m_buffers{};
+    /// Which buffer is whose. The reader owns m_front and a writer, under its claim, m_back;
+    /// the third one is the middle, named by the word the two sides exchange.
+    uint8_t m_front = 0;
+    uint8_t m_back = 2;
+    std::atomic<uint8_t> m_middle{1};
+    std::atomic<bool> m_writing{false};  ///< a writer is inside its store
 };
 
 /// A Streamed tensor. The fields are prepare's (the contract resolves the ring dtype, the
@@ -327,11 +515,35 @@ struct StreamPort {
     mutable anira_ring m_ring;
 };
 
-/// A Static tensor: the typed whole-tensor value with its sequence counter. Constructed in
-/// place (an atomic does not move).
+/// A Static tensor: the typed whole-tensor value of its side, an input's (three buffers, any
+/// thread may store) or an output's (a sequence counter, any thread may read). The side is the
+/// arm of m_value: the constructor names it (std::in_place_type<StaticInputSlot> or
+/// <StaticOutputSlot>) and nothing changes it afterwards, since neither arm can be assigned or
+/// moved (both hold atomics). So the port is constructed in place and always holds exactly one
+/// of the two.
 struct StaticPort {
-    StaticPort(std::vector<int64_t> shape, anira_dtype dtype) : m_value(std::move(shape), dtype) {}
-    StaticSlot m_value;
+    template <typename Side>
+    StaticPort(std::in_place_type_t<Side> side, std::vector<int64_t> shape, anira_dtype dtype)
+        : m_value(side, std::move(shape), dtype) {}
+
+    /// The stored value of an input; NULL on the output side.
+    StaticInputSlot* input() noexcept { return std::get_if<StaticInputSlot>(&m_value); }
+    const StaticInputSlot* input() const noexcept { return std::get_if<StaticInputSlot>(&m_value); }
+
+    /// The stored value of an output; NULL on the input side.
+    StaticOutputSlot* output() noexcept { return std::get_if<StaticOutputSlot>(&m_value); }
+    const StaticOutputSlot* output() const noexcept {
+        return std::get_if<StaticOutputSlot>(&m_value);
+    }
+
+    /// The shape, the dtype and the check of the port's tensor, whichever side it is on.
+    const StaticLayout& layout() const noexcept {
+        const StaticInputSlot* stored = input();
+        if (stored != nullptr) { return *stored; }
+        return *output();  // the other arm: there are two, and one is always held
+    }
+
+    std::variant<StaticInputSlot, StaticOutputSlot> m_value;
 };
 
 /// The value of one declared state pair: two buffers in the spec's shape and dtype, each
@@ -512,16 +724,41 @@ inline const StreamPort* stream_port(const Ports& ports, size_t slot) noexcept {
     return slot < ports.size() ? std::get_if<StreamPort>(&ports[slot]) : nullptr;
 }
 
-/// The stored value of a Static slot, or NULL for a tensor of another role and for a slot at
-/// or beyond the side's count.
-inline StaticSlot* static_slot(Ports& ports, size_t slot) noexcept {
-    StaticPort* port = slot < ports.size() ? std::get_if<StaticPort>(&ports[slot]) : nullptr;
-    return port != nullptr ? &port->m_value : nullptr;
+/// The static port of a slot, or NULL for a tensor of another role and for a slot at or beyond
+/// the side's count.
+inline const StaticPort* static_port(const Ports& ports, size_t slot) noexcept {
+    return slot < ports.size() ? std::get_if<StaticPort>(&ports[slot]) : nullptr;
 }
 
-inline const StaticSlot* static_slot(const Ports& ports, size_t slot) noexcept {
-    const StaticPort* port = slot < ports.size() ? std::get_if<StaticPort>(&ports[slot]) : nullptr;
-    return port != nullptr ? &port->m_value : nullptr;
+/// What the Static tensor of a slot is (shape, dtype, check), on either side; NULL as
+/// static_port().
+inline const StaticLayout* static_layout(const Ports& ports, size_t slot) noexcept {
+    const StaticPort* port = static_port(ports, slot);
+    return port != nullptr ? &port->layout() : nullptr;
+}
+
+/// The stored value of a Static input slot of the input side's ports; NULL as static_port(),
+/// and for a port of the output side.
+inline StaticInputSlot* static_input_slot(Ports& ports, size_t slot) noexcept {
+    StaticPort* port = slot < ports.size() ? std::get_if<StaticPort>(&ports[slot]) : nullptr;
+    return port != nullptr ? port->input() : nullptr;
+}
+
+inline const StaticInputSlot* static_input_slot(const Ports& ports, size_t slot) noexcept {
+    const StaticPort* port = static_port(ports, slot);
+    return port != nullptr ? port->input() : nullptr;
+}
+
+/// The stored value of a Static output slot of the output side's ports; NULL as static_port(),
+/// and for a port of the input side.
+inline StaticOutputSlot* static_output_slot(Ports& ports, size_t slot) noexcept {
+    StaticPort* port = slot < ports.size() ? std::get_if<StaticPort>(&ports[slot]) : nullptr;
+    return port != nullptr ? port->output() : nullptr;
+}
+
+inline const StaticOutputSlot* static_output_slot(const Ports& ports, size_t slot) noexcept {
+    const StaticPort* port = static_port(ports, slot);
+    return port != nullptr ? port->output() : nullptr;
 }
 
 /// Whether the slot is one half of a declared state pair (false at or beyond the side's count).

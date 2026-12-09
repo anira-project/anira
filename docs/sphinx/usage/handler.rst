@@ -544,9 +544,8 @@ when the removed variant had the largest internal latency.
   nothing and logs one Error record. The handler's getters answer.
 - The callbacks of an add or a removal run beside the playing stream. An engine's ``prepare`` of
   an add carries ``ANIRA_PREPARE_LIVE`` in its record's ``flags``
-  (:ref:`a prepare beside running phases <engines-live>`). From inside a callback of either call
-  the two Static entries are refused with ``ANIRA_ERROR_INVALID_STATE`` too (returned, not recorded
-  in ``rt_error()``): the driver thread is the one writer of a Static store while the stream plays.
+  (:ref:`a prepare beside running phases <engines-live>`). The two Static entries work from inside
+  a callback of either call, as they do on any thread (:ref:`usage-static`).
 
 .. _usage-variant-cost:
 

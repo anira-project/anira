@@ -33,8 +33,9 @@ namespace anira {
 /// free inference slot, or of room in a queue of the core, latches it under its own kind
 /// (RtLatch::record_drop). ANIRA_ERROR_CONCURRENT_CALL has a kind, and who records it decides:
 /// a driver-thread entry that overlapped another one does (two threads drive one handler, a
-/// contract violation), a selection entry that overlapped another one does not (a legal
-/// overlap: the caller calls again).
+/// contract violation), a selection entry that overlapped another one does not, and neither does
+/// a store of a Static input that met another store of the slot (legal overlaps: the caller
+/// calls again).
 enum class RtKind : uint32_t {
     WrongContract = 1U << 0,
     NotPrepared = 1U << 1,

@@ -331,11 +331,10 @@ the same moment for another prepared handle of the same handler.
   stream's entry count, and ``report`` the report the add publishes when it succeeds
   (``anira_handler_plan_report`` answers the previous one until then).
 - From inside ``init``, ``load``, ``prepare``, ``unprepare`` or ``unload`` of such a build the
-  handler's getters answer. Every control entry of the handler (``anira_handler_prepare``,
-  ``anira_handler_add_variant``, ``anira_handler_remove_variant``, ``anira_handler_destroy``) and
-  the two Static entries return ``ANIRA_ERROR_INVALID_STATE``: the driver thread is the one writer
-  of a Static store while the stream plays. Inside a plain prepare the two Static entries stay
-  legal.
+  handler's getters answer and the two Static entries work (they are legal on any thread, beside
+  the stream too). Every control entry of the handler (``anira_handler_prepare``,
+  ``anira_handler_add_variant``, ``anira_handler_remove_variant``, ``anira_handler_destroy``)
+  returns ``ANIRA_ERROR_INVALID_STATE``.
 - The add's warm-up pass, where it runs, reaches the new prepared handle as ordinary ``process``
   calls, in a session of the add's own, before the handle joins the playing stream. In the stream
   the handle's first inference is the first of a new stream for its plan: an exclusive handler's

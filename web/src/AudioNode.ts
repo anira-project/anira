@@ -59,8 +59,11 @@ export type AniraAudioNode = {
    * Write one of the `staticInputs` whole, in the spec's dtype, as
    * `InferenceHandler.setStaticInput` takes it: a typed array of the spec's element type, any
    * `ArrayBufferView` of exactly the spec's bytes, or plain numbers converted to its element
-   * type. The render callback pushes it before its next process call, never torn
-   * (`anira_em_audio_node_set_static_input`).
+   * type. Stored in the handler from this thread; the render callback's next chunk takes the
+   * value stored last, never torn and without a wait (`anira_em_audio_node_set_static_input`).
+   * Throws an `AniraError` (`ANIRA_ERROR_CONCURRENT_CALL`), with nothing stored, when it meets
+   * the render callback's store of an AudioParam's value in the same slot: only a slot that is
+   * listed under `params` as well can, and such a slot has two sources.
    */
   setStaticInput(slot: number, values: ArrayBufferView | ArrayLike<number>): void
   /**

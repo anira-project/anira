@@ -2584,7 +2584,7 @@ public:
     /// The handler being prepared: its getters and the two Static entries are legal, never a
     /// control entry (prepare, add_variant, remove_variant, destroy: ANIRA_ERROR_INVALID_STATE
     /// from inside a callback of one) or a Hard entry. Under ANIRA_PREPARE_LIVE the handler is
-    /// playing, and the two Static entries are refused too.
+    /// playing; the two Static entries stay legal (they are legal on any thread).
     anira_handler* handler() const noexcept { return m_info->handler; }
     /// This prepare's plan report; under ANIRA_PREPARE_LIVE the report the running
     /// InferenceHandler::add_variant publishes when it succeeds, with the rows of the new plans
@@ -3279,8 +3279,8 @@ public:
         /// a prepared handler, beside the playing stream (ANIRA_PREPARE_LIVE in
         /// PrepareInfo::flags): process and reset keep running on the inference threads
         /// meanwhile, for the handler's other plans and on this Loaded's other Prepared
-        /// objects, and from inside such a prepare the two Static entries are refused as well
-        /// (the driver thread writes them while the stream plays); the getters answer. The
+        /// objects; from inside such a prepare the getters answer and the two Static entries
+        /// work, as they do on any thread beside the playing stream. The
         /// prepares of one Loaded never overlap, nor a prepare and the destruction of a Prepared
         /// of it (anira serialises them per loaded model; those of different loaded models may
         /// run at once). It may throw, as Engine::load may; a null return is
@@ -4104,10 +4104,15 @@ public:
     }
 
     /// anira_handler_set_static_input: a whole Static tensor in the spec's dtype and shape.
+    /// Legal on any thread, beside the playing stream too (a UI thread stores a parameter); the
+    /// driver thread never waits for it. ANIRA_ERROR_CONCURRENT_CALL, with nothing stored, when
+    /// another thread is inside its store of the same slot: store again.
     anira_status set_static_input(uint32_t slot, const Tensor& value) noexcept ANIRA_NONBLOCKING {
         return anira_handler_set_static_input(m_handler, slot, &value);
     }
-    /// anira_handler_get_static_output: the latest collected value of a Static output.
+    /// anira_handler_get_static_output: the latest collected value of a Static output. Legal on
+    /// any thread and from several at once, beside the playing stream too (a UI thread reads a
+    /// meter).
     anira_status get_static_output(uint32_t slot, const Tensor& out) noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_static_output(m_handler, slot, &out);
     }

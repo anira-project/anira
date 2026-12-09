@@ -213,8 +213,11 @@ Options
    Static inputs of any shape and dtype the main thread writes whole,
    ``audioNode.setStaticInput(slot, values)`` (in the spec's dtype, as
    :js:meth:`InferenceHandler.setStaticInput` takes it: a typed array of the spec's element type,
-   any view of exactly the spec's bytes, or plain numbers converted to it): a seqlock block per
-   slot, so the callback never pushes a torn value and never waits.
+   any view of exactly the spec's bytes, or plain numbers converted to it): stored in the handler
+   from the main thread, and the callback's next chunk takes the value stored last, never a torn
+   one and without a wait. A slot belongs under ``params`` or here, not both: with both it has
+   two sources, and a ``setStaticInput`` that meets the callback's store of the AudioParam's
+   value stores nothing and throws (``ANIRA_ERROR_CONCURRENT_CALL``).
 ``waitMs``
    0 (the default): never wait, a live context. Above 0: wait up to this long per quantum for its
    inference, an offline render; the Workers must run, so ``await context.ready()`` first (a

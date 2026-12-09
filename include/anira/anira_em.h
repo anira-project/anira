@@ -377,25 +377,25 @@ ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
  * context, and the node is created after both, from the main thread's event loop;
  * out_status turns from ANIRA_INCOMPLETE to the result. Per render quantum, on the audio
  * thread, the C render callback hands the node's buffers to the handler as planar host
- * tensors (no copy: the output tensor is the node's output), pushes an AudioParam's
- * value to its Static input when it changed and a tensor slot's value the main thread
- * wrote since the last push, and calls anira_handler_process_multi (or
- * anira_handler_process_multi_wait) once for every Streamed slot it serves, an empty
- * tensor at every other position, so a model with several streams keeps every guarantee
- * of the multi form (ANIRA_MISS_BYPASS passes the anchored input through to every
- * output, the wait credit of ANIRA_WAIT_CONTRACT, one anira_miss_fn call per block); the
- * miss rule: ANIRA_MISSED keeps the miss policy's fill, a failure is silence, a success
- * silences what an output was not delivered. Every Streamed slot of the model is served
- * by exactly one input or output of the node, unless
- * ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out (their positions stay empty).
- * Driving one handler from several nodes, one slot each, is not the supported form: the
- * streams stay aligned, but a non-anchored call loses BYPASS (zeros on a miss), the wait
- * credit and the miss callback's view of the block. A quantum other than the declared
- * one is silence. A JavaScript processor of the handler runs its worklet phases on the
- * worklet scope's registry, which the caller fills before (audioWorklet.addModule of a
- * module that calls defineProcessor) and anira boots over the worklet's instance at
- * every create. The render callback allocates nothing and locks nothing; nodes are at
- * most 256 at once.
+ * tensors (no copy: the output tensor is the node's output), stores an AudioParam's
+ * value in its Static input when it changed (a tensor slot's value is stored by
+ * anira_em_audio_node_set_static_input itself, on the main thread), and calls
+ * anira_handler_process_multi (or anira_handler_process_multi_wait) once for every
+ * Streamed slot it serves, an empty tensor at every other position, so a model with
+ * several streams keeps every guarantee of the multi form (ANIRA_MISS_BYPASS passes the
+ * anchored input through to every output, the wait credit of ANIRA_WAIT_CONTRACT, one
+ * anira_miss_fn call per block); the miss rule: ANIRA_MISSED keeps the miss policy's
+ * fill, a failure is silence, a success silences what an output was not delivered. Every
+ * Streamed slot of the model is served by exactly one input or output of the node,
+ * unless ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out (their positions stay
+ * empty). Driving one handler from several nodes, one slot each, is not the supported
+ * form: the streams stay aligned, but a non-anchored call loses BYPASS (zeros on a
+ * miss), the wait credit and the miss callback's view of the block. A quantum other than
+ * the declared one is silence. A JavaScript processor of the handler runs its worklet
+ * phases on the worklet scope's registry, which the caller fills before
+ * (audioWorklet.addModule of a module that calls defineProcessor) and anira boots over
+ * the worklet's instance at every create. The render callback allocates nothing and
+ * locks nothing; nodes are at most 256 at once.
  * @param handler A handler prepared under a Hard contract whose block range holds the context's
  *        render quantum; it must outlive the node (anira_em_audio_node_destroy first).
  * @param audio_context The audio context: what emscriptenRegisterAudioObject returned for an
@@ -461,17 +461,21 @@ ANIRA_API anira_status ANIRA_CALL anira_em_audio_node_create(anira_handler* hand
                                                              anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief Writes a Static input a node serves, for the render callback to push before its next
- * process call: a seqlock per slot (the main thread the one writer), so the audio thread
- * never pushes a torn value and never waits; a write it overlaps is pushed at a later
- * quantum, the handler keeping the previous value until then.
+ * @brief Stores a Static input a node serves in the node's handler, on the calling thread (the
+ * main thread): anira_handler_set_static_input over the caller's bytes, in the spec's
+ * shape and dtype. The render callback's next chunk takes the value stored last, never a
+ * torn one and without a wait.
  * @param node A node of anira_em_audio_node_create.
  * @param slot One of its tensor slots.
  * @param bytes The whole value, the spec's bytes in its layout; copied.
  * @param size Their count: exactly the spec's.
  * @param err Nullable.
- * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown node, a slot it does not
- *         serve, NULL bytes or a size other than the spec's.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for an unknown node, a slot it does not serve,
+ *         NULL bytes, a size other than the spec's, or bytes that do not start on a multiple of
+ *         the element size; ANIRA_ERROR_CONCURRENT_CALL, with nothing stored, when the store
+ *         meets another one of the same slot (the render callback storing an AudioParam's
+ *         value: a slot that is a parameter slot of a node as well has two sources): store
+ *         again.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.2

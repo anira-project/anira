@@ -253,16 +253,6 @@ bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
     return handler.m_control_holder.load(std::memory_order_acquire) == std::this_thread::get_id();
 }
 
-// Whether the calling thread is inside a live build of the handler: a control entry that runs
-// beside the playing stream (anira_handler_add_variant, anira_handler_remove_variant) holds the
-// control lock, on this thread. The two Static entries ask: a callback of such an entry must
-// not write a Static store, whose one writer is the driver thread while the stream plays, and
-// is refused. The flag is read first, so a Static entry of a stream that no control entry runs
-// beside costs one load.
-bool inside_live_build(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
-    return handler.m_live_build.load(std::memory_order_acquire) && holds_control(handler);
-}
-
 // ==== the read leases =========================================================================
 //
 // What a control thread replaces while the stream runs is read through a lease
@@ -461,12 +451,12 @@ bool is_empty_element(const anira_tensor& tensor) noexcept ANIRA_NONBLOCKING {
     return false;
 }
 
-// One tensor against its static port's value: "fits" is a check, never a clamp (StaticSlot::check:
-// a status only, the order domain, flags, shape, dtype, memory and strides). A refusal is recorded
-// last-wins like every other and logged on the kind's first occurrence, naming the slot. The one
-// check of the two Static entries and of a Static element of a multi form.
+// One tensor against its static port's layout: "fits" is a check, never a clamp
+// (StaticLayout::check: a status only, the order domain, flags, shape, dtype, memory and strides).
+// A refusal is recorded last-wins like every other and logged on the kind's first occurrence,
+// naming the slot. The one check of the two Static entries and of a Static element of a multi form.
 anira_status static_tensor_status(anira_handler& handler,
-                                  const anira::capi::StaticSlot& store,
+                                  const anira::capi::StaticLayout& store,
                                   const anira_tensor& tensor,
                                   bool input,
                                   [[maybe_unused]] uint32_t slot,
@@ -563,7 +553,7 @@ anira_status side_tensors_status(anira_handler& handler,
         } else if (const auto* fixed = std::get_if<anira::capi::StaticPort>(&port)) {
             if (is_empty_element(tensors[slot])) { continue; }
             status =
-                static_tensor_status(handler, fixed->m_value, tensors[slot], input, slot, entry);
+                static_tensor_status(handler, fixed->layout(), tensors[slot], input, slot, entry);
         } else if (std::holds_alternative<anira::capi::StatePort>(port)) {
             status = state_element_status(handler, tensors[slot], input, slot, entry);
         }
@@ -573,13 +563,21 @@ anira_status side_tensors_status(anira_handler& handler,
 }
 
 // The first step of a multi form: anira_handler_set_static_input's store for every non-empty
-// Static element of `inputs`. Every element passed side_tensors_status.
+// Static element of `inputs`. Every element passed side_tensors_status. An element whose slot
+// another thread is storing into at this moment (anira_handler_set_static_input from a UI
+// thread) is left out of this call: the driving thread does not wait for the other writer, and
+// the block is processed. The chunks this call forms then read the value stored before both
+// (the other store is not published yet), and from its publication on the slot holds the other
+// writer's value: this call's value is lost, and the call does not say so. A host that carries
+// a Static input in its multi form carries it with every block, so the next block stores it
+// again; a slot with two writers holds whichever stored last either way.
 void set_static_inputs(anira_handler& handler,
                        const anira_tensor* inputs) noexcept ANIRA_NONBLOCKING {
     for (uint32_t slot = 0; slot < handler.m_num_inputs; ++slot) {
-        anira::capi::StaticSlot* store = anira::capi::static_slot(handler.m_input_ports, slot);
+        anira::capi::StaticInputSlot* store =
+            anira::capi::static_input_slot(handler.m_input_ports, slot);
         if (store == nullptr || is_empty_element(inputs[slot])) { continue; }
-        store->write(inputs[slot]);
+        static_cast<void>(store->write(inputs[slot]));
     }
 }
 
@@ -589,8 +587,8 @@ void set_static_inputs(anira_handler& handler,
 void get_static_outputs(const anira_handler& handler,
                         const anira_tensor* outputs) noexcept ANIRA_NONBLOCKING {
     for (uint32_t slot = 0; slot < handler.m_num_outputs; ++slot) {
-        const anira::capi::StaticSlot* store =
-            anira::capi::static_slot(handler.m_output_ports, slot);
+        const anira::capi::StaticOutputSlot* store =
+            anira::capi::static_output_slot(handler.m_output_ports, slot);
         if (store == nullptr || is_empty_element(outputs[slot])) { continue; }
         store->read(outputs[slot]);
     }
@@ -676,8 +674,8 @@ void set_static_delivered(const anira_handler& handler,
                           size_t* delivered) noexcept ANIRA_NONBLOCKING {
     if (delivered == nullptr) { return; }
     for (uint32_t slot = 0; slot < handler.m_num_outputs; ++slot) {
-        const anira::capi::StaticSlot* store =
-            anira::capi::static_slot(handler.m_output_ports, slot);
+        const anira::capi::StaticLayout* store =
+            anira::capi::static_layout(handler.m_output_ports, slot);
         if (store == nullptr || is_empty_element(outputs[slot])) { continue; }
         delivered[slot] = store->num_elements();
     }
@@ -2621,7 +2619,17 @@ void build_ports(const anira_model_config& model,
         for (size_t i = 0; i < specs.size(); ++i) {  // stream ports until here
             switch (specs[i].m_role) {
                 case ANIRA_ROLE_STATIC:
-                    side[i].emplace<anira::capi::StaticPort>(rows[i].m_dims, specs[i].m_dtype);
+                    if (is_input) {
+                        side[i].emplace<anira::capi::StaticPort>(
+                            std::in_place_type<anira::capi::StaticInputSlot>,
+                            rows[i].m_dims,
+                            specs[i].m_dtype);
+                    } else {
+                        side[i].emplace<anira::capi::StaticPort>(
+                            std::in_place_type<anira::capi::StaticOutputSlot>,
+                            rows[i].m_dims,
+                            specs[i].m_dtype);
+                    }
                     break;
                 case ANIRA_ROLE_STATE:
                     if (is_input) {
@@ -2659,7 +2667,7 @@ std::vector<anira_tensor> empty_tensors(const anira::capi::Ports& ports,
             channels = stream->m_channels;
             dtype = stream->m_ring_dtype;
         } else if (const auto* fixed = std::get_if<anira::capi::StaticPort>(&ports[i])) {
-            dtype = fixed->m_value.dtype();
+            dtype = fixed->layout().dtype();
         }
         const std::array<int64_t, 2> shape{static_cast<int64_t>(channels), 0};
         anira_tensor_init_host(&tensors[i], nullptr, dtype, 2, shape.data());
@@ -3172,27 +3180,17 @@ anira_status enumerate_rows(const std::vector<T>& rows,
 }
 
 // The control lock of a handler for the length of one control entry (anira_handler::m_control),
-// with the thread that holds it recorded for that time, and whether the entry runs beside the
-// playing stream (Kind::Live: anira_handler_add_variant and anira_handler_remove_variant;
-// anira_handler::m_live_build, which the two Static entries read). The caller is not the
-// holder: a control entry called from a
-// callback of the locked region, on the holding thread, is refused before it gets here
-// (holds_control), since the mutex is not recursive and the entry must not run inside another.
+// with the thread that holds it recorded for that time. The caller is not the holder: a control
+// entry called from a callback of the locked region, on the holding thread, is refused before
+// it gets here (holds_control), since the mutex is not recursive and the entry must not run
+// inside another.
 class ControlScope {
 public:
-    enum class Kind : uint8_t {
-        Quiescent,  ///< prepare, destroy: no stream runs beside the entry
-        Live,       ///< the stream may play while the entry runs
-    };
-
-    explicit ControlScope(anira_handler& handler, Kind kind = Kind::Quiescent)
-        : m_handler(handler) {
+    explicit ControlScope(anira_handler& handler) : m_handler(handler) {
         handler.m_control.lock();
         handler.m_control_holder.store(std::this_thread::get_id(), std::memory_order_release);
-        handler.m_live_build.store(kind == Kind::Live, std::memory_order_release);
     }
     ~ControlScope() {
-        m_handler.m_live_build.store(false, std::memory_order_release);
         m_handler.m_control_holder.store(std::thread::id(), std::memory_order_release);
         m_handler.m_control.unlock();
     }
@@ -4861,7 +4859,7 @@ anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handler,
 // ==== the variants of a handler ===============================================================
 // Control entries: under the handler's control lock, which a control entry on another thread
 // holds until it is done, and refused from inside a callback of one (refuse_inside_control).
-// They run beside the playing stream of a prepared handler (ControlScope::Kind::Live).
+// They run beside the playing stream of a prepared handler.
 
 anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handler,
                                                   const anira_model_config* model,
@@ -4877,7 +4875,7 @@ anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handler,
                        ANIRA_ERROR_INVALID_ARGUMENT,
                        "handler: NULL variant");
     refuse_inside_control(*handler, __func__);
-    const ControlScope control(*handler, ControlScope::Kind::Live);
+    const ControlScope control(*handler);
     // A session exists exactly while the handler is prepared (unprepare releases it).
     const size_t index = handler->m_manager != nullptr ? add_variant_live(*handler, *model)
                                                        : add_variant_unprepared(*handler, *model);
@@ -4893,7 +4891,7 @@ anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* handler,
                        ANIRA_ERROR_INVALID_ARGUMENT,
                        "handler: NULL handler");
     refuse_inside_control(*handler, __func__);
-    const ControlScope control(*handler, ControlScope::Kind::Live);
+    const ControlScope control(*handler);
     if (handler->m_manager != nullptr) {
         remove_variant_live(*handler, variant);
     } else {
@@ -5043,30 +5041,28 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi(anira_handler* handler,
 }
 
 // ==== the Static entries ======================================================================
-// Legal from anira_handler_create on, prepared or not: the store is the handler's. The order:
-// the NULL handler (not recorded), the live build, the slot and the tensor pointer, the tensor
-// against the slot, the copy under the slot's latch. A store has one writer at a time, the
-// driver thread while the stream plays. A callback of a plain prepare may call both entries
-// (no stream runs then); a callback of a live build, which runs beside the stream, may not:
-// ANIRA_ERROR_INVALID_STATE, returned to the callback and not recorded in the handler's latch,
-// which is the stream's.
+// Legal from anira_handler_create on, prepared or not, and on any thread: the store is the
+// handler's, and each side has the latch its threads need (port.h). The order: the NULL handler
+// (not recorded), the slot and the tensor pointer, the tensor against the slot, the copy.
+// An input has one writer at a time: a store that meets another thread inside its store of the
+// same slot stores nothing and says so (ANIRA_ERROR_CONCURRENT_CALL), a legal overlap like two
+// selection entries' and, like theirs, neither recorded in the handler's latch nor logged; the
+// caller stores again. An output is read by as many threads as come.
 
 anira_status ANIRA_CALL anira_handler_set_static_input(anira_handler* handler,
                                                        uint32_t slot,
                                                        const anira_tensor* tensor)
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    // A callback of a live build is no writer of the store (the section's comment).
-    if (inside_live_build(*handler)) { return ANIRA_ERROR_INVALID_STATE; }
-    anira::capi::StaticSlot* store = anira::capi::static_slot(handler->m_input_ports, slot);
+    anira::capi::StaticInputSlot* store =
+        anira::capi::static_input_slot(handler->m_input_ports, slot);
     if (!has_arguments(*handler, store != nullptr && tensor != nullptr, __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     const anira_status status =
         static_tensor_status(*handler, *store, *tensor, true, slot, __func__);
     if (status != ANIRA_OK) { return status; }
-    store->write(*tensor);
-    return ANIRA_OK;
+    return store->write(*tensor);
 }
 
 anira_status ANIRA_CALL anira_handler_get_static_output(anira_handler* handler,
@@ -5074,8 +5070,8 @@ anira_status ANIRA_CALL anira_handler_get_static_output(anira_handler* handler,
                                                         const anira_tensor* out)
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    if (inside_live_build(*handler)) { return ANIRA_ERROR_INVALID_STATE; }
-    const anira::capi::StaticSlot* store = anira::capi::static_slot(handler->m_output_ports, slot);
+    const anira::capi::StaticOutputSlot* store =
+        anira::capi::static_output_slot(handler->m_output_ports, slot);
     if (!has_arguments(*handler, store != nullptr && out != nullptr, __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }

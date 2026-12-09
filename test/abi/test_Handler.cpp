@@ -128,7 +128,8 @@ struct Oracle {
     /// of the latest collected inference. The gain model's gain_out holds one element.
     float c_static_output(uint32_t slot) {
         float value = -1.0F;
-        const anira::capi::StaticSlot* store = anira::capi::static_slot(h()->m_output_ports, slot);
+        const anira::capi::StaticLayout* store =
+            anira::capi::static_layout(h()->m_output_ports, slot);
         EXPECT_NE(store, nullptr) << "output slot " << slot << " is not Static";
         if (store == nullptr) { return value; }
         EXPECT_EQ(store->num_elements(), 1U) << "output slot " << slot;
@@ -844,7 +845,7 @@ TEST(AbiHandler, ThePortsKeepTheirAddressesAcrossPrepares) {
     for (const anira::capi::Port& port : h->m_input_ports) { ports.push_back(&port); }
     for (const anira::capi::Port& port : h->m_output_ports) { ports.push_back(&port); }
     const anira::RingBuffer* ring = &anira::capi::stream_port(h->m_input_ports, 0)->m_ring;
-    const anira::capi::StaticSlot* gain = anira::capi::static_slot(h->m_input_ports, 1);
+    const anira::capi::StaticInputSlot* gain = anira::capi::static_input_slot(h->m_input_ports, 1);
     ASSERT_NE(gain, nullptr);
     for (const size_t block : {k_block, k_block / 2}) {
         ASSERT_EQ(
@@ -855,7 +856,7 @@ TEST(AbiHandler, ThePortsKeepTheirAddressesAcrossPrepares) {
         for (const anira::capi::Port& port : h->m_input_ports) { EXPECT_EQ(&port, ports[i++]); }
         for (const anira::capi::Port& port : h->m_output_ports) { EXPECT_EQ(&port, ports[i++]); }
         EXPECT_EQ(&anira::capi::stream_port(h->m_input_ports, 0)->m_ring, ring);
-        EXPECT_EQ(anira::capi::static_slot(h->m_input_ports, 1), gain);
+        EXPECT_EQ(anira::capi::static_input_slot(h->m_input_ports, 1), gain);
     }
 }
 

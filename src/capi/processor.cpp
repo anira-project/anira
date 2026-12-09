@@ -802,15 +802,16 @@ anira_status ProcessorRunner::pre_process(Chunk& chunk) noexcept {
     // state before anything of the chunk is formed.
     reset_if_new_stream(chunk);
     // Every Static tensor is materialised ahead of the processor: the whole tensor out of its
-    // static port, under the slot's latch, into the chunk's buffer of the slot. A State tensor has
-    // no ring and is not fed here: before_inference feeds it on the inference thread, and
-    // nothing on this thread touches it.
+    // static port, the value stored last, into the chunk's buffer of the slot. This thread is
+    // the port's one reader and never waits for a host thread that is storing (StaticInputSlot).
+    // A State tensor has no ring and is not fed here: before_inference feeds it on the
+    // inference thread, and nothing on this thread touches it.
     for (size_t tensor = 0; tensor < chunk.m_input_tensors.size() && tensor < m_input_ports.size();
          ++tensor) {
-        const auto* fixed = std::get_if<StaticPort>(&m_input_ports[tensor]);
-        if (fixed == nullptr) { continue; }
+        StaticInputSlot* stored = static_input_slot(m_input_ports, tensor);
+        if (stored == nullptr) { continue; }
         const anira_tensor& model_end = chunk.m_input_tensors[tensor];
-        fixed->m_value.read_packed(
+        stored->read_packed(
             model_end.handle.host.ptr,
             anira_tensor_num_elements(&model_end) * tensor_run::dtype_size(model_end.dtype));
     }
@@ -857,10 +858,10 @@ anira_status ProcessorRunner::post_process(Chunk& chunk) noexcept {
     for (size_t tensor = 0;
          tensor < chunk.m_output_tensors.size() && tensor < m_output_ports.size();
          ++tensor) {
-        auto* fixed = std::get_if<StaticPort>(&m_output_ports[tensor]);
-        if (fixed == nullptr) { continue; }
+        StaticOutputSlot* stored = static_output_slot(m_output_ports, tensor);
+        if (stored == nullptr) { continue; }
         const anira_tensor& model_end = chunk.m_output_tensors[tensor];
-        fixed->m_value.write_packed(
+        stored->write_packed(
             model_end.handle.host.ptr,
             anira_tensor_num_elements(&model_end) * tensor_run::dtype_size(model_end.dtype));
     }

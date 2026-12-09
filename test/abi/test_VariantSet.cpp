@@ -19,9 +19,9 @@
 //   an unprepared one   the variant joins the pipeline copy, and the next prepare builds it;
 //   the warnings        an internal latency other than the reported one, and a plan slower than
 //                       the budget the stream is sized for, are one Warning each;
-//   the control lock    a control entry and a Static entry called from an engine's prepare
-//                       during a live add are ANIRA_ERROR_INVALID_STATE; from a plain prepare's
-//                       callback a control entry is refused too and a Static entry works;
+//   the control lock    a control entry called from an engine's prepare, of a plain prepare
+//                       and of a live add, is ANIRA_ERROR_INVALID_STATE; the two Static entries
+//                       work from either (they are legal on any thread, beside the stream too);
 //   the removal         its refusals (an unknown or removed variant, the last one, the selected
 //                       plan's); the rows of a removed variant stay at their indices, marked,
 //                       no lookup finds them and no entry selects them; the engine's unprepare
@@ -1203,12 +1203,11 @@ TEST(VariantSet, AnAddedVariantThatDiffersInItsLatencyOrItsSpeedOnlyWarns) {
 
 // ==== the control lock ========================================================================
 
-// What an engine's prepare may call on the handler it is prepared for. Inside a plain prepare no
-// stream runs: the getters answer and the two Static entries work, as ever, and a control entry
-// is refused (it would run inside the prepare that called it). Inside a live build the stream
-// plays, and its driving thread is the one writer of a Static store: the Static entries are
-// refused too, and nothing is stored. A destroy from either callback does nothing.
-TEST(VariantSet, ALiveBuildRefusesControlAndStaticEntriesFromItsCallbacks) {
+// What an engine's prepare may call on the handler it is prepared for, inside a plain prepare
+// (no stream runs) and inside a live build (the stream plays beside it): the getters answer and
+// the two Static entries work, which are legal on any thread, and a control entry is refused (it
+// would run inside the entry that called it). A destroy from either callback does nothing.
+TEST(VariantSet, ACallbackOfAPrepareOrALiveBuildMayCallTheStaticEntriesAndNoControlEntry) {
     const anira::ModelConfig one = static_model("1");
     const anira::ModelConfig two = static_model("2");
     SetRig rig({&one});
@@ -1263,8 +1262,9 @@ TEST(VariantSet, ALiveBuildRefusesControlAndStaticEntriesFromItsCallbacks) {
     EXPECT_EQ(rig.m_engine.m_static_seen.load(), 5.0F);
     driver.run_free(1U << 20);
 
-    // A live build: every one of them is refused, the getters answer for the playing handler
-    // (the report it had: the build's is not published yet), and nothing was stored.
+    // A live build: the control entries are refused, the getters answer for the playing handler
+    // (the report it had: the build's is not published yet), and the Static entries work beside
+    // the stream as they do on any thread.
     seen = Seen{};
     written = 9.0F;
     uint32_t variant = 0;
@@ -1272,23 +1272,22 @@ TEST(VariantSet, ALiveBuildRefusesControlAndStaticEntriesFromItsCallbacks) {
     EXPECT_EQ(seen.m_calls, 1);
     EXPECT_EQ(seen.m_prepare, ANIRA_ERROR_INVALID_STATE);
     EXPECT_EQ(seen.m_add, ANIRA_ERROR_INVALID_STATE);
-    EXPECT_EQ(seen.m_set_static, ANIRA_ERROR_INVALID_STATE);
-    EXPECT_EQ(seen.m_get_static, ANIRA_ERROR_INVALID_STATE);
-    EXPECT_EQ(seen.m_peak, -1.0F) << "a refused read wrote the caller's memory";
+    EXPECT_EQ(seen.m_set_static, ANIRA_OK);
+    EXPECT_EQ(seen.m_get_static, ANIRA_OK);
+    EXPECT_EQ(seen.m_peak, 0.0F) << "the store's value: this model captures nothing";
     EXPECT_EQ(seen.m_entries, anira_handler_num_entries(rig.h()));
     EXPECT_EQ(seen.m_report_rows, 1U);
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK)
         << "the refusal of a callback is not the stream's failure";
     EXPECT_EQ(rig.h()->m_pipeline.m_variants.size(), 2U);
 
-    const size_t done = driver.done();
-    ASSERT_TRUE(wait_for([&] { return driver.done() >= done + 4; }));
+    // The stream takes the value the live build's callback stored, from its next chunk on.
+    ASSERT_TRUE(wait_for([&] { return rig.m_engine.m_static_seen.load() == 9.0F; }));
     driver.stop();
     ASSERT_TRUE(driver.wait());
-    EXPECT_EQ(rig.m_engine.m_static_seen.load(), 5.0F) << "a live build's callback stored a value";
     expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
 
-    // Behind the build the lock is free: the Static entries work from this thread again.
+    // Behind the build: the Static entries work from this thread as before.
     rig.m_engine.m_on_prepare = nullptr;
     const anira_tensor gain = anira_test::whole_f32(&written, shape);
     EXPECT_EQ(anira_handler_set_static_input(rig.h(), 1, &gain), ANIRA_OK);
@@ -1827,9 +1826,9 @@ TEST(VariantSet, ADrivingThreadThatNeverRunsDoesNotPinARemoval) {
 }
 
 // The callbacks of a removal (an engine's unprepare, its unload) run beside the playing stream
-// on the calling thread: a control entry and a Static entry called from one are refused, and
-// the removal completes.
-TEST(VariantSet, ARemovalRefusesControlAndStaticEntriesFromItsCallbacks) {
+// on the calling thread: a control entry called from one is refused, a Static entry works (it
+// is legal on any thread), and the removal completes.
+TEST(VariantSet, ARemovalRefusesControlEntriesFromItsCallbacks) {
     const anira::ModelConfig one = static_model("1");
     const anira::ModelConfig two = static_model("2");
     SetRig rig({&one, &two});
@@ -1866,7 +1865,7 @@ TEST(VariantSet, ARemovalRefusesControlAndStaticEntriesFromItsCallbacks) {
     EXPECT_EQ(seen.m_remove, ANIRA_ERROR_INVALID_STATE);
     EXPECT_EQ(seen.m_add, ANIRA_ERROR_INVALID_STATE);
     EXPECT_EQ(seen.m_prepare, ANIRA_ERROR_INVALID_STATE);
-    EXPECT_EQ(seen.m_set_static, ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(seen.m_set_static, ANIRA_OK);
     EXPECT_EQ(seen.m_entries, entries) << "the getters answer inside a removal's callback";
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
     EXPECT_EQ(rig.h()->m_pipeline.num_variants(), 1U);

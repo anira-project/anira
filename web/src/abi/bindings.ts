@@ -6214,10 +6214,10 @@ export class AniraBindings {
    * included, exists before the first new plan is visible, and nothing behind that can
    * fail. The callbacks of the call (an engine's init, load, prepare, unprepare and
    * unload) run on the calling thread beside the playing stream: from inside one, every
-   * control entry of the handler and the two Static entries are refused with
-   * ANIRA_ERROR_INVALID_STATE, and the getters answer. The load and the warm-up share the
-   * inference threads and the core with the playing stream, so misses during the call are
-   * possible. A model of another form is another handler.
+   * control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the getters
+   * answer and the two Static entries work. The load and the warm-up share the inference
+   * threads and the core with the playing stream, so misses during the call are possible.
+   * A model of another form is another handler.
    *
    * @param handler The handler; prepared or not.
    * @param model The variant: a model of the form the handler's variants have
@@ -6278,8 +6278,8 @@ export class AniraBindings {
    * removed variant had the largest internal latency, until a prepare computes it again.
    * The callbacks of the call (an engine's unprepare and unload) run on the calling
    * thread beside the playing stream: from inside one, every control entry of the handler
-   * and the two Static entries are refused with ANIRA_ERROR_INVALID_STATE, and the
-   * getters answer.
+   * is refused with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static
+   * entries work.
    *
    * @param handler The handler; prepared or not.
    * @param variant The variant to remove: its index in the inference stage
@@ -6404,11 +6404,15 @@ export class AniraBindings {
    * and may overwrite them; the get step is skipped for that block, and what the function
    * wrote never enters the store. The two arrays are handed to the copy path as they are;
    * every element is validated before anything is set or pushed, so one malformed tensor
-   * refuses the whole call, no ring is written and no Static value changes. Accepts
-   * planar tensors for the Streamed elements, and each tensor has its own description and
-   * dtype; a Static element is one block (ANIRA_TENSOR_PLANAR is refused). On a miss
-   * every requested Streamed output holds what the policy says (ANIRA_MISS_BYPASS copies
-   * the anchored input's block of this call into every requested streamed output of its
+   * refuses the whole call, no ring is written and no Static value changes. A Static
+   * input element whose slot another thread is storing into at that moment
+   * (anira_handler_set_static_input on a UI thread) is left out of this call, which waits
+   * for no other writer: the block is processed, the slot takes the other store's value
+   * as if that store had come a moment later, and nothing is recorded. Accepts planar
+   * tensors for the Streamed elements, and each tensor has its own description and dtype;
+   * a Static element is one block (ANIRA_TENSOR_PLANAR is refused). On a miss every
+   * requested Streamed output holds what the policy says (ANIRA_MISS_BYPASS copies the
+   * anchored input's block of this call into every requested streamed output of its
    * dtype).
    *
    * @param handler The handler.
@@ -6576,19 +6580,25 @@ export class AniraBindings {
   }
 
   /**
-   * Stores the value of a Static input in the handler: the whole tensor, copied under the
-   * slot's latch, so an inference never sees a torn tensor. Every inference submitted
-   * after the call sees the new value, materialised into the model's input tensor ahead
-   * of the processor's pre_process; a value set between two Hard calls applies from the
-   * next submitted inference on. The store is the handler's, zeroed at
+   * Stores the value of a Static input in the handler: the whole tensor, copied into a
+   * buffer of the slot that no inference reads and then published as the slot's value
+   * with one atomic exchange, so an inference never sees a torn tensor. Every inference
+   * submitted after the call sees the new value, materialised into the model's input
+   * tensor ahead of the processor's pre_process; a value set between two Hard calls
+   * applies from the next submitted inference on. The store is the handler's, zeroed at
    * anira_handler_create, never resized, untouched by anira_handler_prepare and
    * anira_handler_reset: the entry is legal from create on, a value set before prepare
-   * survives it, and a processor's prepare may call it. 'Fits' is a check, never a clamp:
-   * there is no partial Static tensor and no count. One writer at a time; the driver
-   * thread is the writer (and the reader, under a Hard contract, so the latch is never
-   * contended). A host that writes from another thread breaks the tag: the tensor still
-   * never tears, but a writer preempted inside the call can make the driver thread wait
-   * for it.
+   * survives it, and a callback of any control entry may call it (an engine's or a
+   * processor's prepare, of anira_handler_prepare and of anira_handler_add_variant
+   * alike). 'Fits' is a check, never a clamp: there is no partial Static tensor and no
+   * count. Legal on any thread, beside the playing stream too: a UI thread stores a
+   * parameter while the driver thread processes. The driver thread, which takes the value
+   * when it submits a chunk, never waits for a store and never retries: a slot holds
+   * three buffers, the one the chunks read, the one a store writes and the one that
+   * changes hands between them. One store of a slot at a time: a call that meets another
+   * thread inside its store of the same slot stores nothing and returns
+   * ANIRA_ERROR_CONCURRENT_CALL (call again); of two stores that do not overlap the later
+   * one wins. No allocation, no lock, no wait.
    *
    * @param handler The handler; prepared or not.
    * @param slot The slot: the tensor's position in the model config's input list; a
@@ -6606,14 +6616,14 @@ export class AniraBindings {
    *   of the element size; ANIRA_ERROR_NOT_SUPPORTED for ANIRA_TENSOR_PLANAR (a Static
    *   tensor is one block) and for a flag bit this library does not know;
    *   ANIRA_ERROR_CONFIG for a dtype other than the spec's (nothing converts). Checked in
-   *   the order slot, domain, flags, rank and extents, dtype, memory and strides. Every
-   *   failure but the NULL handler is recorded in anira_handler_rt_error and logged once
-   *   through the real-time queue; a refused call stores nothing.
-   *   ANIRA_ERROR_INVALID_STATE, not recorded, when called from inside a callback of a
-   *   control entry that runs beside the handler's stream (anira_handler_add_variant,
-   *   anira_handler_remove_variant: the driver thread is the store's one writer while the
-   *   stream plays). A failed status throws an AniraError.
-   * Thread: [driver-thread] ANIRA_NONBLOCKING
+   *   the order slot, domain, flags, rank and extents, dtype, memory and strides. Each of
+   *   these failures but the NULL handler is recorded in anira_handler_rt_error and logged
+   *   once through the real-time queue; a refused call stores nothing.
+   *   ANIRA_ERROR_CONCURRENT_CALL, behind every check, while another thread is inside its
+   *   store of the same slot (another anira_handler_set_static_input, or a _multi form that
+   *   carries the slot): a legal overlap, nothing stored, nothing recorded and nothing
+   *   logged; call again. A failed status throws an AniraError.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_set_static_input(handler: number, slot: number, tensor: number): number {
     const m = this.module
@@ -6626,15 +6636,25 @@ export class AniraBindings {
 
   /**
    * Reads the value of a Static output: the whole tensor the latest collected inference
-   * produced, copied under the slot's latch, never torn. The handler captures it from the
-   * model's output tensor behind the last processor's post_process, when a Hard entry
-   * collects the inference; after a Hard call it is the value of the latest inference
-   * that call or an earlier one collected. All zeros before the first capture. A chunk
-   * that completed as zeros (dropped, or failed in a processor or in the engine) captures
-   * nothing, and anira_handler_reset and anira_handler_prepare leave the store alone: it
-   * holds what the model produced last. The miss policies define nothing for a Static
-   * output, and what an anira_miss_fn writes into a caller's tensor never enters the
-   * store. Legal from anira_handler_create on.
+   * produced, never torn. The handler captures it from the model's output tensor behind
+   * the last processor's post_process, when a Hard entry collects the inference; after a
+   * Hard call it is the value of the latest inference that call or an earlier one
+   * collected. All zeros before the first capture. A chunk that completed as zeros
+   * (dropped, or failed in a processor or in the engine) captures nothing, and
+   * anira_handler_reset and anira_handler_prepare leave the store alone: it holds what
+   * the model produced last. The miss policies define nothing for a Static output, and
+   * what an anira_miss_fn writes into a caller's tensor never enters the store. Legal
+   * from anira_handler_create on, on any thread and from several at once, beside the
+   * playing stream too: a UI thread reads a meter while the driver thread processes. The
+   * capture on the driver thread never waits for a reader. A read on another thread that
+   * overlaps a capture takes its copy again, until one copy lies between two captures: it
+   * takes no lock and holds the driver thread up by nothing, and it normally ends with
+   * its next copy, but it has no fixed bound (the captures of one block's chunks follow
+   * one another closely, and a driver thread that is preempted inside a capture keeps the
+   * read going until it runs again). So a reader must not be a thread that keeps the
+   * driver thread from running, such as a real-time thread of higher priority on the
+   * driver thread's core. A read on the driver thread overlaps no capture. No allocation,
+   * no lock.
    *
    * @param handler The handler; prepared or not. Not const: a refusal is recorded in its
    *   rt_error.
@@ -6642,13 +6662,12 @@ export class AniraBindings {
    *   Static tensor. A slot of any other role is refused.
    * @param out The whole tensor, described as for anira_handler_set_static_input; the
    *   descriptor is never written, the memory it names is, by its strides.
-   * @returns ANIRA_OK; the failures of anira_handler_set_static_input, and
+   * @returns ANIRA_OK; the failures of anira_handler_set_static_input but
+   *   ANIRA_ERROR_CONCURRENT_CALL (a read meets no other call), and
    *   ANIRA_ERROR_INVALID_ARGUMENT for ANIRA_TENSOR_READ_ONLY on out. Every failure but the
-   *   NULL handler is recorded in anira_handler_rt_error; a refused call writes nothing.
-   *   ANIRA_ERROR_INVALID_STATE, not recorded, from inside a callback of a control entry
-   *   that runs beside the handler's stream, as anira_handler_set_static_input. A failed
-   *   status throws an AniraError.
-   * Thread: [driver-thread] ANIRA_NONBLOCKING
+   *   NULL handler is recorded in anira_handler_rt_error; a refused call writes nothing. A
+   *   failed status throws an AniraError.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_get_static_output(handler: number, slot: number, out: number): number {
     const m = this.module
@@ -6771,11 +6790,12 @@ export class AniraBindings {
    * dequeue while the handler's other chunks went round the room its prepare reserved, or
    * no memory for a drain's requeue). An entry's ANIRA_ERROR_CAPACITY return is
    * back-pressure and never lands here, and neither does the ANIRA_ERROR_CONCURRENT_CALL
-   * of a selection entry, a legal overlap. Last-wins; cleared by prepare and reset. Each
-   * kind is logged once per prepare or reset through the real-time queue (a violation
-   * flagged ANIRA_LOG_RECORD_CONTRACT_VIOLATION), later occurrences are counted and the
-   * drain reports a persisting condition at most every 10 seconds. One relaxed load:
-   * readable from any thread, a callback, a crash handler.
+   * of a selection entry or of anira_handler_set_static_input, a legal overlap.
+   * Last-wins; cleared by prepare and reset. Each kind is logged once per prepare or
+   * reset through the real-time queue (a violation flagged
+   * ANIRA_LOG_RECORD_CONTRACT_VIOLATION), later occurrences are counted and the drain
+   * reports a persisting condition at most every 10 seconds. One relaxed load: readable
+   * from any thread, a callback, a crash handler.
    *
    * @param handler The handler.
    * @returns ANIRA_OK when nothing was recorded since the last prepare or reset (or for a
@@ -7399,25 +7419,25 @@ export class AniraBindings {
    * once per context, and the node is created after both, from the main thread's event
    * loop; out_status turns from ANIRA_INCOMPLETE to the result. Per render quantum, on
    * the audio thread, the C render callback hands the node's buffers to the handler as
-   * planar host tensors (no copy: the output tensor is the node's output), pushes an
-   * AudioParam's value to its Static input when it changed and a tensor slot's value the
-   * main thread wrote since the last push, and calls anira_handler_process_multi (or
-   * anira_handler_process_multi_wait) once for every Streamed slot it serves, an empty
-   * tensor at every other position, so a model with several streams keeps every guarantee
-   * of the multi form (ANIRA_MISS_BYPASS passes the anchored input through to every
-   * output, the wait credit of ANIRA_WAIT_CONTRACT, one anira_miss_fn call per block);
-   * the miss rule: ANIRA_MISSED keeps the miss policy's fill, a failure is silence, a
-   * success silences what an output was not delivered. Every Streamed slot of the model
-   * is served by exactly one input or output of the node, unless
-   * ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out (their positions stay
-   * empty). Driving one handler from several nodes, one slot each, is not the supported
-   * form: the streams stay aligned, but a non-anchored call loses BYPASS (zeros on a
-   * miss), the wait credit and the miss callback's view of the block. A quantum other
-   * than the declared one is silence. A JavaScript processor of the handler runs its
-   * worklet phases on the worklet scope's registry, which the caller fills before
-   * (audioWorklet.addModule of a module that calls defineProcessor) and anira boots over
-   * the worklet's instance at every create. The render callback allocates nothing and
-   * locks nothing; nodes are at most 256 at once.
+   * planar host tensors (no copy: the output tensor is the node's output), stores an
+   * AudioParam's value in its Static input when it changed (a tensor slot's value is
+   * stored by anira_em_audio_node_set_static_input itself, on the main thread), and calls
+   * anira_handler_process_multi (or anira_handler_process_multi_wait) once for every
+   * Streamed slot it serves, an empty tensor at every other position, so a model with
+   * several streams keeps every guarantee of the multi form (ANIRA_MISS_BYPASS passes the
+   * anchored input through to every output, the wait credit of ANIRA_WAIT_CONTRACT, one
+   * anira_miss_fn call per block); the miss rule: ANIRA_MISSED keeps the miss policy's
+   * fill, a failure is silence, a success silences what an output was not delivered.
+   * Every Streamed slot of the model is served by exactly one input or output of the
+   * node, unless ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out (their
+   * positions stay empty). Driving one handler from several nodes, one slot each, is not
+   * the supported form: the streams stay aligned, but a non-anchored call loses BYPASS
+   * (zeros on a miss), the wait credit and the miss callback's view of the block. A
+   * quantum other than the declared one is silence. A JavaScript processor of the handler
+   * runs its worklet phases on the worklet scope's registry, which the caller fills
+   * before (audioWorklet.addModule of a module that calls defineProcessor) and anira
+   * boots over the worklet's instance at every create. The render callback allocates
+   * nothing and locks nothing; nodes are at most 256 at once.
    *
    * @param handler A handler prepared under a Hard contract whose block range holds the
    *   context's render quantum; it must outlive the node (anira_em_audio_node_destroy
@@ -7515,18 +7535,21 @@ export class AniraBindings {
   }
 
   /**
-   * Writes a Static input a node serves, for the render callback to push before its next
-   * process call: a seqlock per slot (the main thread the one writer), so the audio
-   * thread never pushes a torn value and never waits; a write it overlaps is pushed at a
-   * later quantum, the handler keeping the previous value until then.
+   * Stores a Static input a node serves in the node's handler, on the calling thread (the
+   * main thread): anira_handler_set_static_input over the caller's bytes, in the spec's
+   * shape and dtype. The render callback's next chunk takes the value stored last, never
+   * a torn one and without a wait.
    *
    * @param node A node of anira_em_audio_node_create.
    * @param slot One of its tensor slots.
    * @param bytes The whole value, the spec's bytes in its layout; copied.
    * @param size Their count: exactly the spec's.
-   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown node, a slot it
-   *   does not serve, NULL bytes or a size other than the spec's. A failed status throws an
-   *   AniraError with the entry's message.
+   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for an unknown node, a slot it does
+   *   not serve, NULL bytes, a size other than the spec's, or bytes that do not start on a
+   *   multiple of the element size; ANIRA_ERROR_CONCURRENT_CALL, with nothing stored, when
+   *   the store meets another one of the same slot (the render callback storing an
+   *   AudioParam's value: a slot that is a parameter slot of a node as well has two
+   *   sources): store again. A failed status throws an AniraError with the entry's message.
    * Thread: [main-thread]
    */
   anira_em_audio_node_set_static_input(
