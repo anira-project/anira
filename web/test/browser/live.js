@@ -1,12 +1,14 @@
 // A live AudioContext (Chromium only: headless Firefox keeps a live context suspended, it has no
 // audio output to run against). A live context renders each device callback as a burst of render
-// quanta back to back (headless Chromium: 2048 frames, 16 quanta), so a handler must be prepared
-// for blocks up to that burst for its inferences to keep up. measureRenderGeometry measures it; the
-// test's oracle is Chromium's baseLatency (its callback buffer, in whole quanta), read here and
-// never by the library. The bundled gain config (extras/models/model-pool/gain.model.json, the
-// built-in ONNX Runtime engine) is prepared at the measured geometry with the miss policy ZEROS, a
-// tone streams through the handler's audio node, and a tap after the node counts the quanta that
-// are all zero (a missed quantum: the tone never is) once the stream has started. Expected: 0.
+// quanta back to back (the browser test runs Chromium on its fake output, run.mjs: callbacks of
+// 481 frames, four quanta of 128; a sound card's callback is often 2048 frames, 16 quanta), so a
+// handler must be prepared for blocks up to that burst for its inferences to keep up.
+// measureRenderGeometry measures it; the test's oracle is Chromium's baseLatency (its callback
+// buffer, in whole quanta), read here and never by the library. The bundled gain config
+// (extras/models/model-pool/gain.model.json, the built-in ONNX Runtime engine) is prepared at the
+// measured geometry with the miss policy ZEROS, a tone streams through the handler's audio node,
+// and a tap after the node counts the quanta that are all zero (a missed quantum: the tone never
+// is) once the stream has started. Expected: 0.
 // A node at that geometry whose first quanta the audio thread renders while the call that made
 // it has not returned (the page stalls the main thread there) streams as well. While the first
 // stream runs: a load processor that is not anira's spins in every call and stalls in every
@@ -31,6 +33,13 @@
 // missed a quantum is counted again where its tap saw such a run, and only there (countOnTime).
 // What the page asks of the hold are counts, which no callback's time changes: the quanta that
 // were silent and the calls of the node's processor.
+//
+// The oracle describes a device that asks for its callbacks one by one, a period apart: Chromium's
+// fake output (--disable-audio-output, which run.mjs passes; also what a machine without a sound
+// card gets). A real device may hand the browser its callbacks in bunches of two or three, every
+// time, which baseLatency does not say: the probe then reports what the device does (headless
+// Chromium on an ALSA card, callbacks of 481 frames: 1024 to 1536 frames in every measurement),
+// and the comparisons with the oracle fail there by design of the oracle, not of the probe.
 import {
   ANIRA_EM_PROCESSOR_HOOK_PRE,
   ANIRA_EM_PROCESSOR_HOOK_PREPARE,
@@ -195,8 +204,9 @@ const TAP = `registerProcessor('anira-test-tap', class extends AudioWorkletProce
   }
 })
 // Load on the audio thread, as a model's JavaScript processor puts there: every call spins for a
-// moment, and every 16th call (once per callback of 16 quanta, where a processor's pre_process
-// unfolds an inference's input) for longer. A message stops it.
+// moment, and every 16th call for longer (once per callback where a callback is 16 quanta, as a
+// processor's pre_process that unfolds an inference's input stalls; every fourth callback on the
+// browser test's four quanta). A message stops it.
 registerProcessor('anira-test-load', class extends AudioWorkletProcessor {
   constructor(options) {
     super()
@@ -394,8 +404,9 @@ const run = async () => {
   }
 
   // The load in an anira node, held: a node whose JavaScript processor spins 8 ms per inference
-  // (one every 512 frames: four per callback of 2048) streams beside the first. Unheld the
-  // probe sees that load (its figure is logged), and the processor runs all the while.
+  // (one every 512 frames: about one per callback of the browser test's 481 frames, four per
+  // callback of 2048) streams beside the first. Unheld the probe sees that load (its figure is
+  // logged), and the processor runs all the while.
   const loaded = await stream(anira, audio, geometry, { load: true })
   await delay(300)
   let ranBefore = loaded.calls()
@@ -463,7 +474,7 @@ const run = async () => {
 
   // A node at host_block_max = one quantum, re-prepared mid-stream at a host_block_max past its latency.
   // It misses only where the burst exceeds its latency (a device buffer of 2048 frames against
-  // the latency of 128/128; not one of 512).
+  // the latency of 128/128; not the browser test's burst of 512, where the demo is skipped).
   const small = await stream(anira, audio, { quantum, burst: quantum })
   const before = await small.count()
   const latencyBefore = small.handler.getLatency()
@@ -515,12 +526,13 @@ const run = async () => {
   small.stop()
 
   // Contexts of another render size, where the browser takes renderSizeHint: 256 and 480 frames
-  // (480 is no power of two: a callback of 2048 renders 4 or 5 of them; on CI's callback of 481
-  // frames one, and two back to back once every 480 callbacks: a burst of 960 no window of the
-  // probe shows, which it takes from the frames per callback), 2047 (one frame short of
-  // headless Chromium's 2048: the same case here, one quantum per callback and a double once
-  // every 2047, a burst of 4094), and "hardware", the size the browser deems best (Chromium:
-  // 128; renderQuantumSize is 0 until the context runs).
+  // (480 is no power of two: the browser test's callback of 481 frames renders one of them, and
+  // two back to back once every 480 callbacks: a burst of 960 no window of the probe shows, which
+  // it takes from the frames per callback; a callback of 2048 renders 4 or 5), 2047 (larger than
+  // the browser test's callback: a quantum every four or five callbacks, a burst of 2047; one
+  // frame short of a callback of 2048 it is the 480 case again, a burst of 4094), and
+  // "hardware", the size the browser deems best (Chromium: 128; renderQuantumSize is 0 until the
+  // context runs).
   for (const hint of [256, 480, 2047, 'hardware']) {
     const sizedContext = new AudioContext({ sampleRate: 48000, renderSizeHint: hint })
     if (sizedContext.renderQuantumSize === undefined) {

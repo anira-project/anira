@@ -117,10 +117,16 @@ const devServer = async () => {
   return dev
 }
 
-// A live AudioContext must run without a user gesture (live.html).
+// A live AudioContext must run without a user gesture (live.html), and on Chromium's own output:
+// --disable-audio-output gives every context the browser's fake stream, a timer that asks for
+// callbacks of 481 frames at 48 kHz (baseLatency 0.01002 s) on a regular grid. That is what a
+// machine without a sound card gets anyway (a CI runner), and what live.html's oracle describes.
+// Where headless Chromium reaches a real device (ALSA, PulseAudio), the device hands the browser
+// its callbacks in bunches of two or three, which baseLatency does not say, and the page's
+// comparisons fail on every run. With the flag the browser test runs the same on every machine.
 const browser = await browserType.launch(
   browserName === 'chromium'
-    ? { args: ['--autoplay-policy=no-user-gesture-required'] }
+    ? { args: ['--autoplay-policy=no-user-gesture-required', '--disable-audio-output'] }
     : {}
 )
 let failed = 0

@@ -151,6 +151,11 @@ WebAssembly allows. It needs the emsdk of :doc:`../web-api/installation_building
 
 The browser test renders the package's pages and the examples' check pages (processor-and-engine's
 also under Vite's dev server), offline contexts of render sizes 256 and 480 where the browser takes
-``renderSizeHint``, and in Chromium a live
-``AudioContext`` (``live.html``); headless Firefox keeps a live context suspended. The wasm gates
-are listed in :doc:`abi`.
+``renderSizeHint``, and in Chromium a live ``AudioContext`` (``live.html``); headless Firefox keeps
+a live context suspended. ``run.mjs`` starts Chromium with ``--disable-audio-output``: every
+context then plays into the browser's fake output, a timer that asks for callbacks of 481 frames
+on a regular grid, on a machine with a sound card as on a CI runner without one. ``live.html``
+compares ``measureRenderGeometry`` with the context's ``baseLatency``, which describes that output;
+a real device may hand the browser its callbacks in bunches (two or three at a time from an ALSA
+card), and the page's comparisons then fail on every run. The wasm gates are listed in
+:doc:`abi`.
