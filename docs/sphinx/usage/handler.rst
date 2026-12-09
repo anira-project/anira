@@ -337,9 +337,14 @@ The plan table over variants
 - **One plan per variant, entry and candidate.** A variant is more rows in the plan table: one
   plan per variant, model entry of that variant and candidate that names the entry's engine and a
   provider it accepts. The table is in variant order, then entry order, then candidate order, so
-  the plans of one variant are consecutive rows. Three variants with an ONNX Runtime and a LibTorch
-  entry each are six plans under the default candidate set of a build with both engines: plans 0
-  and 1 run variant 0, plans 2 and 3 variant 1, plans 4 and 5 variant 2.
+  the plans of one variant are consecutive rows. Three variants with a neutral ONNX Runtime and a
+  neutral LibTorch entry each are six plans under the default candidate set of a build with both
+  engines, which holds each engine on ``ANIRA_PROVIDER_CPU``: plan 0 is variant 0 on ONNX Runtime
+  with the CPU provider and plan 1 variant 0 on LibTorch with the CPU provider, plans 2 and 3 are
+  variant 1 on the same two backends, plans 4 and 5 variant 2. A backend is an engine *and* a
+  provider: with the named candidates ``onnxruntime``, ``onnxruntime:coreml`` and ``libtorch`` the
+  same three variants are nine plans, three consecutive rows each, and plans 0 and 1 both run
+  variant 0 on ONNX Runtime.
 - **The variant's index** is its position in the list ``add_inference`` took, or the index
   ``add_variant`` returned. It is in every plan row (``anira_plan_info.variant``), in a plan query
   (``report.find({.variant = 1})``, with or without a backend beside it) and in the processor

@@ -4545,10 +4545,10 @@ anira_status ANIRA_CALL anira_handler_create(anira_context* context,
     }
     check_option_sets(*context, *pipeline, answers);
     // Every other engine of the pipeline that declares providers is asked too, whether a plan
-    // of this handler reaches it or not: the query runs on the main thread only, here, and a
-    // plan that reaches the engine later (a variant added to the handler) is checked against
-    // the answer the handler kept. An engine without a list has no bit its query could clear
-    // and is not asked. A query that fails fails the create, as for an engine a plan reaches.
+    // of this handler reaches it or not: of the handler's entries only this one calls a query, and
+    // a plan that reaches the engine later (a variant added to the handler) is checked against the
+    // answer the handler kept. An engine without a list has no bit its query could clear and is not
+    // asked. A query that fails fails the create, as for an engine a plan reaches.
     for (const std::shared_ptr<const anira::capi::EngineCarrier>& engine : pipeline->m_engines) {
         if (engine->providers().empty()) { continue; }
         static_cast<void>(anira::capi::ask_query(*context, *engine, answers));

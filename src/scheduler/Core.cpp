@@ -1077,6 +1077,13 @@ void Core::wait_until_unused(const std::shared_ptr<SessionElement>& session,
         // driving thread that may never come (a stopped transport). Nothing while the gate is
         // held; nothing for a shared session.
         try_dispatch_stateful(session);
+        // Natively the caller sleeps between two looks. On WebAssembly it spins on the count:
+        // a sleep of 50 us is a spin there by another name. Emscripten's sleep waits only for
+        // slices of 0.1 ms and more and spins out what is shorter, on every thread
+        // (emscripten_thread_sleep, system/lib/pthread/library_pthread.c, 4.0.23), running the
+        // calling thread's queue of proxied calls each turn; and the browser's main thread,
+        // which runs a page's control entries, may not block at all. No inference thread needs
+        // that queue to finish a chunk: they are Wasm Workers, which proxy nothing.
 #ifndef __EMSCRIPTEN__
         std::this_thread::sleep_for(std::chrono::microseconds(50));
 #endif

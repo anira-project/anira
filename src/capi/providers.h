@@ -5,13 +5,13 @@
  * engine by the context's probed rows (its runtime was asked at the last anira_context_probe),
  * a custom engine by its descriptor's declared list filtered through its query slot's answer
  * (a descriptor without a list serves ANIRA_PROVIDER_CPU alone, one with a list exactly what
- * it lists). The query runs on the main thread only: anira_handler_create asks it for every
- * plan's provider and every provider_options set (handler.cpp check_providers,
- * check_option_sets) and of every other engine of the pipeline that declares providers (a
- * plan may reach it later), and keeps the answers with the handler (QueryAnswers, engine.h), which
- * anira_handler_prepare checks the plans against again without asking; the pipeline's
- * capabilities entries ask it to build a custom engine's rows and edges (custom_rows).
- * Private to src/capi.
+ * it lists). The query runs inside three entries only, on their caller's thread (each is
+ * [main-thread]): anira_handler_create asks it for every plan's provider and every
+ * provider_options set (handler.cpp check_providers, check_option_sets) and of every other
+ * engine of the pipeline that declares providers (a plan may reach it later), and keeps the
+ * answers with the handler (QueryAnswers, engine.h), which anira_handler_prepare checks the
+ * plans against again without asking; the pipeline's two capabilities entries ask it to build
+ * a custom engine's rows and edges (custom_rows). Private to src/capi.
  */
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
@@ -99,8 +99,8 @@ ServedProviders served_by_builtin(const anira_context& context, anira_engine eng
 
 /// A custom engine's query, run now with query_info(context): the bitmask over its declared
 /// list. Throws anira::StatusError with the query's status when it fails, naming the engine
-/// ("the engine 'x' refused query: it returned N (...)"). Main thread only (the slot's
-/// contract).
+/// ("the engine 'x' refused query: it returned N (...)"). Called from anira_handler_create and
+/// the capabilities entries alone (the slot's contract).
 uint64_t query_engine(const anira_context& context, const EngineCarrier& engine);
 
 /// What a custom engine serves given its query's answer `available`: its declared list
