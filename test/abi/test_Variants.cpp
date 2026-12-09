@@ -21,7 +21,7 @@
 //                       inference formed on the other variant), kept when the contract says so; a
 //                       plan switch inside one variant keeps it in both modes, and a chunk in
 //                       flight across a fresh switch keeps the state it ran with;
-//   the selection       anira_handler_set_model moves the variant and keeps the backend,
+//   the selection       anira_handler_set_variant moves the variant and keeps the backend,
 //                       anira_handler_set_backend the reverse; a pair without a plan changes
 //                       nothing (ANIRA_ERROR_NOT_FOUND, latched); the two on two threads both
 //                       land, one that meets the other inside the handler when it is called
@@ -1387,7 +1387,7 @@ TEST(Variants, ABundledModelTwiceRunsOnEveryEngine) {
 // -x, exact in float32), a model file each, as the three variants of one stage on every built-in
 // engine of the build. The plan table has one row per variant, each naming its variant, and
 // anira_plan_report_find resolves every one of them; a stream that moves to another variant every
-// few hops through anira_handler_set_model is, block by block, the input times the weight of the
+// few hops through anira_handler_set_variant is, block by block, the input times the weight of the
 // variant that was selected when the block was formed, on one delay line: nothing is filled, and
 // the latency and the entry count stay.
 TEST(Variants, ThreeBundledModelsOfOneFormSwitchOnEveryEngine) {
@@ -1435,7 +1435,7 @@ TEST(Variants, ThreeBundledModelsOfOneFormSwitchOnEveryEngine) {
         anira_test::DelayLine line(latency);
         size_t block = 0;
         for (const uint32_t variant : k_order) {
-            ASSERT_EQ(anira_handler_set_model(h, variant), ANIRA_OK);
+            ASSERT_EQ(anira_handler_set_variant(h, variant), ANIRA_OK);
             ASSERT_EQ(anira_handler_get_plan(h), variant);
             for (int repeat = 0; repeat < 3; ++repeat, ++block) {
                 const std::vector<float> in = anira_test::ramp(block + 1);
@@ -1672,7 +1672,7 @@ float last_factor(const FactorEngine& engine) {
 
 }  // namespace
 
-// anira_handler_set_model moves the variant and keeps the backend, anira_handler_set_backend
+// anira_handler_set_variant moves the variant and keeps the backend, anira_handler_set_backend
 // moves the backend and keeps the variant; the next chunk runs the selected plan. Two variants
 // under two backends: plans 0 to 3 are (variant 0, cpu), (variant 0, npu), (variant 1, cpu),
 // (variant 1, npu).
@@ -1693,16 +1693,16 @@ TEST(Variants, SetModelKeepsTheBackendAndSetBackendKeepsTheVariant) {
     };
 
     selects(0, 2.0F);
-    EXPECT_EQ(anira_handler_set_model(h, 1), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(h, 1), ANIRA_OK);
     selects(2, 4.0F);
     EXPECT_EQ(anira_handler_set_backend(h, &npu), ANIRA_OK);
     selects(3, 4.0F * k_npu_factor);
-    EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_OK);
     selects(1, 2.0F * k_npu_factor);
     EXPECT_EQ(anira_handler_set_backend(h, &cpu), ANIRA_OK);
     selects(0, 2.0F);
     // The axis as it stands is a selection too.
-    EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_OK);
     EXPECT_EQ(anira_handler_set_backend(h, &cpu), ANIRA_OK);
     EXPECT_EQ(anira_handler_get_plan(h), 0U);
 
@@ -1750,10 +1750,10 @@ TEST(Variants, ASelectionWithoutAPlanChangesNothing) {
     const anira_backend_id npu = candidate(k_engine, k_npu);
 
     // Unprepared: a no-op recorded as NOT_PREPARED; a NULL handler has no word to record on.
-    EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_ERROR_NOT_PREPARED);
+    EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_ERROR_NOT_PREPARED);
     EXPECT_EQ(anira_handler_set_backend(h, &cpu), ANIRA_ERROR_NOT_PREPARED);
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_NOT_PREPARED);
-    EXPECT_EQ(anira_handler_set_model(nullptr, 0), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_handler_set_variant(nullptr, 0), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_handler_set_backend(nullptr, &cpu), ANIRA_ERROR_INVALID_ARGUMENT);
 
     ASSERT_EQ(rig.prepare(plain_contract()), ANIRA_OK) << rig.m_message;
@@ -1761,18 +1761,18 @@ TEST(Variants, ASelectionWithoutAPlanChangesNothing) {
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK) << "prepare re-arms";
 
     // Variant 1 has no plan on the CPU path, where the selection stands.
-    EXPECT_EQ(anira_handler_set_model(h, 1), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_set_variant(h, 1), ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(anira_handler_get_plan(h), 0U) << "the selection is unchanged";
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_NOT_FOUND);
     // Over the npu it has one; from there the CPU path has none for it.
     EXPECT_EQ(anira_handler_set_backend(h, &npu), ANIRA_OK);
-    EXPECT_EQ(anira_handler_set_model(h, 1), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(h, 1), ANIRA_OK);
     EXPECT_EQ(anira_handler_get_plan(h), 2U);
     EXPECT_EQ(anira_handler_set_backend(h, &cpu), ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(anira_handler_get_plan(h), 2U);
     // An index that names no variant, the any-variant constant of a query included.
-    EXPECT_EQ(anira_handler_set_model(h, 2), ANIRA_ERROR_NOT_FOUND);
-    EXPECT_EQ(anira_handler_set_model(h, ANIRA_VARIANT_ANY), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_set_variant(h, 2), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_set_variant(h, ANIRA_VARIANT_ANY), ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(anira_handler_get_plan(h), 2U);
     // A backend no plan runs on: another engine, another provider.
     const anira_backend_id other = candidate(k_other_engine);
@@ -1798,17 +1798,18 @@ TEST(Variants, ASelectionWithoutAPlanChangesNothing) {
 
     anira_drain_log();
 #ifdef ENABLE_LOGGING
-    EXPECT_EQ(anira_test::count_records(collector, "anira_handler_set_model: not found", "rt"), 1U)
+    EXPECT_EQ(anira_test::count_records(collector, "anira_handler_set_variant: not found", "rt"),
+              1U)
         << "the first refusal of the kind is the one record";
     EXPECT_EQ(anira_test::count_records(collector, ": not found", "rt"), 1U)
         << "the later ones, of either entry, are counted";
     EXPECT_EQ(
-        anira_test::find_record(collector, "anira_handler_set_model: not found", "rt").m_flags,
+        anira_test::find_record(collector, "anira_handler_set_variant: not found", "rt").m_flags,
         ANIRA_LOG_RECORD_REALTIME | ANIRA_LOG_RECORD_CONTRACT_VIOLATION);
 #endif
 }
 
-// A set_model on one thread against a set_backend on another: both land, whichever comes first,
+// A set_variant on one thread against a set_backend on another: both land, whichever comes first,
 // since each resolves its plan from the selected one and stores it only while that plan is still
 // selected. The selection entries share one reader slot, so a call that finds the other inside
 // the handler returns ANIRA_ERROR_CONCURRENT_CALL with the selection as it is, and lands when
@@ -1843,7 +1844,7 @@ TEST(Variants, ConcurrentSetModelAndSetBackendBothLand) {
         std::atomic<bool> go{false};
         std::thread model([&] {
             while (!go.load()) {}
-            EXPECT_EQ(until_taken([&] { return anira_handler_set_model(h, move.m_variant); }),
+            EXPECT_EQ(until_taken([&] { return anira_handler_set_variant(h, move.m_variant); }),
                       ANIRA_OK);
         });
         std::thread backend([&] {

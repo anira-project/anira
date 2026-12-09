@@ -224,7 +224,7 @@ export interface AbiModule {
   _anira_plan_report_find(_0: number, _1: number, _2: number): number
   _anira_handler_set_plan(_0: number, _1: number): number
   _anira_handler_get_plan(_0: number): number
-  _anira_handler_set_model(_0: number, _1: number): number
+  _anira_handler_set_variant(_0: number, _1: number): number
   _anira_handler_set_backend(_0: number, _1: number): number
   _anira_handler_add_variant(_0: number, _1: number, _2: number, _3: number): number
   _anira_handler_remove_variant(_0: number, _1: number, _2: number): number
@@ -6038,7 +6038,7 @@ export class AniraBindings {
    * The selection is a single atomic value, the dense index itself, so callers on several
    * threads cannot leave anira_handler_get_plan and the running engine in disagreement,
    * and two plans on one engine (two variants, two providers) stay distinct.
-   * anira_handler_set_model and anira_handler_set_backend move one axis of it (the
+   * anira_handler_set_variant and anira_handler_set_backend move one axis of it (the
    * variant, or the backend) and keep the other. A chunk keeps the plan it was submitted
    * under from its pre-processing to its post-processing: one that is queued or in flight
    * when the call lands finishes on the old plan, and exactly one engine runs for it. A
@@ -6062,10 +6062,10 @@ export class AniraBindings {
    *   out of range; ANIRA_ERROR_NOT_FOUND for the index of a removed plan
    *   (ANIRA_PLAN_REMOVED: the selection unchanged, recorded in anira_handler_rt_error);
    *   ANIRA_ERROR_CONCURRENT_CALL while another call of anira_handler_set_plan,
-   *   anira_handler_set_model or anira_handler_set_backend is inside the handler (the three
-   *   read its plan rows through one reader slot): the selection unchanged and nothing
-   *   recorded; call again, a real-time caller with its next block. A failed status throws
-   *   an AniraError.
+   *   anira_handler_set_variant or anira_handler_set_backend is inside the handler (the
+   *   three read its plan rows through one reader slot): the selection unchanged and
+   *   nothing recorded; call again, a real-time caller with its next block. A failed status
+   *   throws an AniraError.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_set_plan(handler: number, plan: number): number {
@@ -6091,13 +6091,13 @@ export class AniraBindings {
   }
 
   /**
-   * Selects the model the next submitted chunk runs, on the backend that runs now: the
+   * Selects the variant the next submitted chunk runs, on the backend that runs now: the
    * plan of that variant on the engine and the provider of the selected plan. One axis of
    * the selection moves, the other stays; anira_handler_set_backend moves the other one,
    * and anira_handler_set_plan sets both by a plan's index. A compare-and-swap on the
    * selection (the one atomic value anira_handler_get_plan reads): the plan is resolved
    * against the plan selected at that moment and stored only while that plan is still
-   * selected, so a set_model and a set_backend from two threads both land, in either
+   * selected, so a set_variant and a set_backend from two threads both land, in either
    * order, and a call never undoes the other's axis; one that finds the other inside the
    * handler returns ANIRA_ERROR_CONCURRENT_CALL and lands when it is called again. What a
    * switch between variants does to the model's state is the contract's
@@ -6120,20 +6120,20 @@ export class AniraBindings {
    *   nothing recorded; call again). A failed status throws an AniraError.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
-  anira_handler_set_model(handler: number, variant: number): number {
+  anira_handler_set_variant(handler: number, variant: number): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_handler_set_model(handler, variant),
-      'anira_handler_set_model'
+      m._anira_handler_set_variant(handler, variant),
+      'anira_handler_set_variant'
     )
   }
 
   /**
-   * Selects the backend the next submitted chunk runs on, for the model that runs now:
+   * Selects the backend the next submitted chunk runs on, for the variant that runs now:
    * the first plan, in dense-index order, of the selected plan's variant that has every
    * property the backend names (a row marked ANIRA_PLAN_REMOVED is skipped). The twin of
-   * anira_handler_set_model on the other axis, with the same compare-and-swap on the
+   * anira_handler_set_variant on the other axis, with the same compare-and-swap on the
    * selection, so the two never undo each other. A backend switch inside one variant
    * keeps the model's state. When the variant has no plan on that backend the selection
    * stays as it is: a no-op recorded as ANIRA_ERROR_NOT_FOUND in anira_handler_rt_error.
@@ -6156,8 +6156,8 @@ export class AniraBindings {
    *   ANIRA_PROVIDER_CUSTOM without a provider_id or a provider_id beside another
    *   provider); ANIRA_ERROR_NOT_PREPARED before a successful prepare;
    *   ANIRA_ERROR_NOT_FOUND when the selected plan's variant has no plan on that backend
-   *   (the selection unchanged); ANIRA_ERROR_CONCURRENT_CALL as anira_handler_set_model. A
-   *   failed status throws an AniraError.
+   *   (the selection unchanged); ANIRA_ERROR_CONCURRENT_CALL as anira_handler_set_variant.
+   *   A failed status throws an AniraError.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_set_backend(handler: number, backend: number): number {
@@ -6198,8 +6198,8 @@ export class AniraBindings {
    * new plan report is published: anira_handler_plan_report returns it from then on, and
    * a report pointer taken earlier stays valid, with the rows it had, until the next
    * prepare. The selection, the latency, the entry count and the processor's prepared
-   * pointer do not change; anira_handler_set_model or anira_handler_set_plan selects the
-   * new variant, and what the switch does to the model's state is the contract's
+   * pointer do not change; anira_handler_set_variant or anira_handler_set_plan selects
+   * the new variant, and what the switch does to the model's state is the contract's
    * (anira_contract_hard_set_variant_state). Differences that only warn (one Warning
    * record each, group anira.capi): an internal latency other than the one the handler
    * reports (the added variant plays that many samples early or late against the reported
@@ -6252,12 +6252,12 @@ export class AniraBindings {
    * an index that names no variant, or one that was removed (ANIRA_ERROR_NOT_FOUND); the
    * last variant the handler has, and the variant of the selected plan
    * (ANIRA_ERROR_INVALID_STATE: select a plan of another variant first,
-   * anira_handler_set_model). On an unprepared handler the variant leaves the handler's
+   * anira_handler_set_variant). On an unprepared handler the variant leaves the handler's
    * copy of the pipeline. On a prepared handler its plans leave the table: their rows
    * stay at their indices, marked ANIRA_PLAN_REMOVED (anira_plan_info.state) in a new
    * plan report (anira_handler_plan_report returns the newest; a report pointer taken
    * earlier stays valid, with the rows it had, until the next prepare);
-   * anira_plan_report_find, anira_handler_set_model and anira_handler_set_backend skip
+   * anira_plan_report_find, anira_handler_set_variant and anira_handler_set_backend skip
    * them, and anira_handler_set_plan on one is ANIRA_ERROR_NOT_FOUND. A selection of such
    * a plan that raced the call is moved to the first ready plan (one Warning record). The
    * call then waits until no entry of the driver thread that could still stamp one of the
@@ -6761,7 +6761,7 @@ export class AniraBindings {
    * ANIRA_NONBLOCKING or _wait entry (ANIRA_ERROR_NOT_PREPARED,
    * ANIRA_ERROR_WRONG_CONTRACT, ANIRA_ERROR_CONFIG, ANIRA_ERROR_INVALID_STATE,
    * ANIRA_ERROR_INVALID_ARGUMENT, ANIRA_ERROR_NOT_SUPPORTED for a host tensor with a flag
-   * this library does not know, ANIRA_ERROR_NOT_FOUND for an anira_handler_set_model or
+   * this library does not know, ANIRA_ERROR_NOT_FOUND for an anira_handler_set_variant or
    * anira_handler_set_backend whose pair has no plan, ANIRA_ERROR_CONCURRENT_CALL for a
    * driver-thread entry that overlapped another one) or ANIRA_ERROR_ENGINE after a failed
    * inference (its output is zeros), or ANIRA_ERROR_CAPACITY after a hop the scheduler

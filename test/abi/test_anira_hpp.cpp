@@ -917,7 +917,7 @@ TEST(AbiCxx, RegisteredExtKindsListsEntry) {
     EXPECT_NE(std::ranges::find(kinds, "entry"), kinds.end());
 }
 
-// InferenceHandler::set_model and set_backend over two variants of the bundled gain model plus
+// InferenceHandler::set_variant and set_backend over two variants of the bundled gain model plus
 // the custom row: each returns the C status, moves one axis of the selection and keeps the
 // other; a pair without a plan is ANIRA_ERROR_NOT_FOUND with the selection as it was.
 TEST(AbiCxx, SetModelAndSetBackendMoveOneAxisOfTheSelection) {
@@ -927,7 +927,7 @@ TEST(AbiCxx, SetModelAndSetBackendMoveOneAxisOfTheSelection) {
     anira_test::add_passthrough(pipe.native());
     pipe.add_inference({std::cref(model), std::cref(model)}, {});
     anira::InferenceHandler handler(context, pipe);
-    EXPECT_EQ(handler.set_model(1), ANIRA_ERROR_NOT_PREPARED);
+    EXPECT_EQ(handler.set_variant(1), ANIRA_ERROR_NOT_PREPARED);
     const anira::PlanReport report = handler.prepare(anira_test::explicit_contract());
     const std::vector<anira_plan_info> plans = report.plans();
     ASSERT_GE(plans.size(), 2U);
@@ -939,16 +939,16 @@ TEST(AbiCxx, SetModelAndSetBackendMoveOneAxisOfTheSelection) {
     EXPECT_EQ(report.find({.variant = 1, .backend = custom}), plans.size() - 1);
 
     EXPECT_EQ(handler.get_plan(), 0U);
-    EXPECT_EQ(handler.set_model(1), ANIRA_OK);
+    EXPECT_EQ(handler.set_variant(1), ANIRA_OK);
     EXPECT_EQ(handler.get_plan(), per_variant) << "variant 1, on the backend that ran";
     EXPECT_EQ(handler.set_backend(custom), ANIRA_OK);
     EXPECT_EQ(handler.get_plan(), plans.size() - 1) << "variant 1 still, on the custom engine";
-    EXPECT_EQ(handler.set_model(0), ANIRA_OK);
+    EXPECT_EQ(handler.set_variant(0), ANIRA_OK);
     EXPECT_EQ(handler.get_plan(), per_variant - 1) << "variant 0, on the custom engine still";
     EXPECT_EQ(handler.set_backend({}), ANIRA_OK) << "any backend: the variant's first plan";
     EXPECT_EQ(handler.get_plan(), 0U);
 
-    EXPECT_EQ(handler.set_model(2), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(handler.set_variant(2), ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(handler.set_backend({.engine = ANIRA_ENGINE_CUSTOM, .engine_id = "org.example.none"}),
               ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(handler.get_plan(), 0U) << "a refusal leaves the selection";
@@ -1032,7 +1032,7 @@ TEST(AbiCxx, AddVariantAndRemoveVariantChangeTheVariantsOfAHandler) {
         << "a refused removal changes nothing";
 
     // A removal: the rows stay, marked, in a new report; nothing selects them any more.
-    EXPECT_EQ(handler.set_model(2), ANIRA_OK);
+    EXPECT_EQ(handler.set_variant(2), ANIRA_OK);
     EXPECT_EQ(handler.get_plan(), 2 * per_variant);
     handler.remove_variant(0);
     const anira::PlanReport removed = handler.plan_report();
@@ -1047,7 +1047,7 @@ TEST(AbiCxx, AddVariantAndRemoveVariantChangeTheVariantsOfAHandler) {
     EXPECT_EQ(removed.find({}), per_variant) << "the first ready plan";
     EXPECT_EQ(handler.get_plan(), 2 * per_variant) << "a removal leaves the selection";
     EXPECT_EQ(handler.set_plan(0), ANIRA_ERROR_NOT_FOUND);
-    EXPECT_EQ(handler.set_model(0), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(handler.set_variant(0), ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(handler.get_plan(), 2 * per_variant);
     const Thrown again = thrown_by([&] { handler.remove_variant(0); });
     EXPECT_TRUE(again.m_thrown);

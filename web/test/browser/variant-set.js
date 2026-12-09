@@ -281,7 +281,7 @@ const underARenderingNode = async (anira, check, models, counters) => {
           `(${handler.getLatency()}) and the entry count (${handler.numEntries()}), and does ` +
           `not prepare the processor again`
       )
-      selectAt(2, () => handler.setModel(index))
+      selectAt(2, () => handler.setVariant(index))
     }
     gate.allow(5)
     await gate.heldAt(5)
@@ -346,7 +346,7 @@ const underARenderingNode = async (anira, check, models, counters) => {
       const refused = [
         refusal(() => handler.setPlan(0)),
         refusal(() => handler.setPlan(1)),
-        refusal(() => handler.setModel(0)),
+        refusal(() => handler.setVariant(0)),
         refusal(() => handler.removeVariant(0)),
         refusal(() => handler.removeVariant(9)),
         refusal(() => handler.removeVariant(2)),
@@ -376,7 +376,7 @@ const underARenderingNode = async (anira, check, models, counters) => {
           refused[5] === INVALID_STATE &&
           last === INVALID_STATE &&
           handler.getPlan() === 4,
-        `setPlan and setModel on the removed variant, a second removal of it and one of a ` +
+        `setPlan and setVariant on the removed variant, a second removal of it and one of a ` +
           `variant the stage never had throw ANIRA_ERROR_NOT_FOUND ` +
           `(${refused.slice(0, 5).join(' ')}); the removal of the selected plan's variant ` +
           `and of the last variant ANIRA_ERROR_INVALID_STATE (${refused[5]}, ${last})`
@@ -423,7 +423,7 @@ const underARenderingNode = async (anira, check, models, counters) => {
       model.destroy()
       weightOf[index] = WEIGHTS[name]
       selectAt(await gate.holdNext(), () => {
-        handler.setModel(index)
+        handler.setVariant(index)
         if (round === 0) handler.setBackend(WEIGHT_BACKEND)
         if (round === ROUNDS / 2) handler.setBackend(BUILT_IN)
       })

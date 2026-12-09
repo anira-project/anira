@@ -660,7 +660,7 @@ TEST(VariantSet, AVariantAddedBesideAPlayingStreamJoinsThePlanTable) {
     driver.stop();
     ASSERT_TRUE(driver.wait());
     const size_t switched_at = driver.done();
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 1U);
     driver.step(8);
     ASSERT_TRUE(driver.wait());
@@ -744,7 +744,7 @@ TEST(VariantSet, AnAddUnderAContractWithoutAWarmUpRunsNoInference) {
     EXPECT_EQ(rows[1].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_NONE));
 
     BackgroundDriver driver(rig.h(), k_hop);
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     driver.step(6);
     ASSERT_TRUE(driver.wait());
     expect_stream(driver, [](size_t /*chunk*/) { return 2.0F; });
@@ -768,7 +768,7 @@ TEST(VariantSet, VariantsAddedOneBehindTheOtherBesideAFreeRunningStream) {
         uint32_t variant = 0;
         ASSERT_EQ(rig.add(model, &variant), ANIRA_OK) << rig.m_message;
         ASSERT_EQ(variant, round + 1);
-        ASSERT_EQ(anira_handler_set_model(rig.h(), variant), ANIRA_OK);
+        ASSERT_EQ(anira_handler_set_variant(rig.h(), variant), ANIRA_OK);
         const size_t done = driver.done();
         ASSERT_TRUE(wait_for([&] { return driver.done() >= done + 3; }));
     }
@@ -826,11 +826,11 @@ TEST(VariantSet, AChunkOfAnAddedPlanReportsItsVariantAndItsEngine) {
     EXPECT_STREQ(rows[2].engine_id, k_second_engine);
 
     // The same variant on the same backend, then the plan on the other engine by its index
-    // (anira_handler_set_model keeps the backend, and the third variant has none on it).
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    // (anira_handler_set_variant keeps the backend, and the third variant has none on it).
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     driver.step(3);
     ASSERT_TRUE(driver.wait());
-    EXPECT_EQ(anira_handler_set_model(rig.h(), 2), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_set_variant(rig.h(), 2), ANIRA_ERROR_NOT_FOUND);
     ASSERT_EQ(anira_handler_set_plan(rig.h(), 2), ANIRA_OK);
     driver.step(3);
     ASSERT_TRUE(driver.wait());
@@ -859,7 +859,7 @@ TEST(VariantSet, APrepareBehindAnAddBuildsEveryVariant) {
     ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
     ASSERT_EQ(rig.h()->m_reports.size(), 2U);
     EXPECT_NE(anira_handler_plan_report(rig.h()), first);
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
 
     ASSERT_EQ(rig.prepare(set_contract()), ANIRA_OK) << rig.m_message;
     EXPECT_EQ(rig.h()->m_reports.size(), 1U) << "a prepare keeps a report of an earlier add";
@@ -874,7 +874,7 @@ TEST(VariantSet, APrepareBehindAnAddBuildsEveryVariant) {
     EXPECT_EQ(rig.m_engine.m_prepares.load() - rig.m_engine.m_unprepares.load(), 2);
 
     BackgroundDriver driver(rig.h(), k_hop);
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     driver.step(4);
     ASSERT_TRUE(driver.wait());
     expect_stream(driver, [](size_t /*chunk*/) { return 2.0F; });
@@ -1034,7 +1034,7 @@ TEST(VariantSet, AVariantAddedToAnUnpreparedHandlerIsBuiltByTheNextPrepare) {
         << "a plain prepare is no live build";
 
     BackgroundDriver driver(rig.h(), k_hop);
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     driver.step(6);
     ASSERT_TRUE(driver.wait());
     expect_stream(driver, [](size_t /*chunk*/) { return 2.0F; });
@@ -1081,7 +1081,7 @@ TEST(VariantSet, AnAddBesideAPlayingExclusiveHandlerLeavesItsStateAlone) {
 
     // The new variant starts fresh (ANIRA_VARIANT_STATE_FRESH): its first inference reads
     // zeros, whatever its pass left in the build's own buffers.
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     driver.step(4);
     ASSERT_TRUE(driver.wait());
     expect_stream(driver, [](size_t chunk) {
@@ -1135,7 +1135,7 @@ TEST(VariantSet, TheEngineOfAnAddedPlanIsResetAtItsFirstInferenceInTheStream) {
     EXPECT_EQ(rig.m_engine.calls_of(3.0F), static_cast<int>(k_warmup));
     EXPECT_EQ(rig.m_engine.resets_of(3.0F), 1) << "the first inference of the build's pass";
 
-    ASSERT_EQ(anira_handler_set_model(rig.h(), variant), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), variant), ANIRA_OK);
     driver.step(k_blocks);
     ASSERT_TRUE(driver.wait());
     EXPECT_EQ(rig.m_engine.resets_of(3.0F), 2)
@@ -1326,11 +1326,11 @@ TEST(VariantSet, TwoAddsOfOneHandlerTakeTurns) {
     driver.stop();
     ASSERT_TRUE(driver.wait());
     const size_t first_switch = driver.done();
-    ASSERT_EQ(anira_handler_set_model(rig.h(), variants[0]), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), variants[0]), ANIRA_OK);
     driver.step(4);
     ASSERT_TRUE(driver.wait());
     const size_t second_switch = driver.done();
-    ASSERT_EQ(anira_handler_set_model(rig.h(), variants[1]), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), variants[1]), ANIRA_OK);
     driver.step(4);
     ASSERT_TRUE(driver.wait());
     expect_stream(driver, [=](size_t chunk) {
@@ -1409,7 +1409,7 @@ TEST(VariantSet, ARemovalRefusesWhatItMustAndChangesNothing) {
     expect_contains(rig.m_message, "variants[0] runs the selected plan 0");
     expect_unchanged(rig, prepared);
 
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     EXPECT_EQ(rig.remove(1), ANIRA_ERROR_INVALID_STATE);
     ASSERT_EQ(rig.remove(0), ANIRA_OK) << rig.m_message;
     const HandlerState one_left(rig);
@@ -1535,7 +1535,7 @@ TEST(VariantSet, ARemovedVariantKeepsItsRowsAndGivesItsModelBack) {
     EXPECT_EQ(anira_handler_set_plan(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U) << "a refused selection moved the plan";
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_ERROR_NOT_FOUND) << "the refusal is recorded";
-    EXPECT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U);
 
     // What does not move, and the two tables' one index space.
@@ -1557,7 +1557,7 @@ TEST(VariantSet, ARemovedVariantKeepsItsRowsAndGivesItsModelBack) {
     driver.stop();
     ASSERT_TRUE(driver.wait());
     const size_t switched_at = driver.done();
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 2), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 2), ANIRA_OK);
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 2U);
     driver.step(4);
     ASSERT_TRUE(driver.wait());
@@ -1582,8 +1582,8 @@ TEST(VariantSet, ARemovedVariantKeepsItsRowsAndGivesItsModelBack) {
     EXPECT_EQ(prepared[2].variant, 3U);
     for (const anira_plan_info& row : prepared) { EXPECT_EQ(row.state, k_ready); }
     EXPECT_EQ(anira_test::session_of(rig.h())->m_plans.size(), 3U);
-    EXPECT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 3), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 3), ANIRA_OK);
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 2U);
     EXPECT_EQ(rig.m_engine.m_loads.load() - rig.m_engine.m_unloads.load(), 3);
     EXPECT_EQ(rig.m_engine.m_prepares.load() - rig.m_engine.m_unprepares.load(), 3);
@@ -1602,7 +1602,7 @@ TEST(VariantSet, TheFirstVariantCanBeRemoved) {
     BackgroundDriver driver(rig.h(), k_hop);
     driver.step(3);
     ASSERT_TRUE(driver.wait());
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     driver.step(3);
     ASSERT_TRUE(driver.wait());
     ASSERT_EQ(rig.remove(0), ANIRA_OK) << rig.m_message;
@@ -1691,11 +1691,11 @@ TEST(VariantSet, AChunkInFlightOnARemovedVariantIsDeliveredAndWaitedFor) {
 
     // One chunk on the second variant, held inside its engine; the selection back on the
     // first, so the variant may go.
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     rig.m_engine.close(2.0F);
     ASSERT_EQ(push_hop(rig.h(), 1), ANIRA_OK);
     ASSERT_TRUE(wait_for([&rig] { return rig.m_engine.held_of(2.0F) == 1; }));
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 0), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 0), ANIRA_OK);
 
     std::atomic<bool> returned{false};
     anira_status status = ANIRA_ERROR_INTERNAL;
@@ -1789,11 +1789,11 @@ TEST(VariantSet, ADrivingThreadThatNeverRunsDoesNotPinARemoval) {
     ASSERT_EQ(rig.prepare(set_contract(0)), ANIRA_OK) << rig.m_message;
     const size_t latency = anira_handler_get_latency(rig.h(), 0);
 
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     rig.m_engine.close(3.0F);
     for (size_t hop = 1; hop <= 3; ++hop) { ASSERT_EQ(push_hop(rig.h(), hop), ANIRA_OK); }
     ASSERT_TRUE(wait_for([&rig] { return rig.m_engine.held_of(3.0F) == 1; }));
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 0), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 0), ANIRA_OK);
 
     std::atomic<bool> returned{false};
     anira_status status = ANIRA_ERROR_INTERNAL;
@@ -1962,7 +1962,7 @@ TEST(VariantSet, ASelectionHammerAgainstRemovalsEndsOnAReadyPlan) {
         while (!stop.load(std::memory_order_acquire)) {
             const uint32_t rows = num_rows.load(std::memory_order_acquire);
             const uint32_t index = next++ % (rows + 1);
-            const anira_status status = (next % 3 == 0) ? anira_handler_set_model(rig.h(), index)
+            const anira_status status = (next % 3 == 0) ? anira_handler_set_variant(rig.h(), index)
                                                         : anira_handler_set_plan(rig.h(), index);
             // A ready plan, a removed one, an index the table does not have, another selection
             // entry inside the handler.
@@ -2042,7 +2042,7 @@ TEST(VariantSet, VariantsAddedSelectedAndRemovedBesideAFreeRunningStream) {
         uint32_t variant = 0;
         ASSERT_EQ(rig.add(model, &variant), ANIRA_OK) << "round " << round << ": " << rig.m_message;
         ASSERT_EQ(variant, round + 1);
-        ASSERT_EQ(anira_handler_set_model(rig.h(), variant), ANIRA_OK) << "round " << round;
+        ASSERT_EQ(anira_handler_set_variant(rig.h(), variant), ANIRA_OK) << "round " << round;
         ASSERT_EQ(rig.remove(round), ANIRA_OK) << "round " << round << ": " << rig.m_message;
         const size_t done = driver.done();
         ASSERT_TRUE(wait_for([&] { return driver.done() >= done + 2; })) << "round " << round;
@@ -2131,7 +2131,7 @@ TEST(VariantSet, ABundledModelJoinsAPlayingStreamAndTheFirstLeavesItOnEveryEngin
         driver.stop();
         ASSERT_TRUE(driver.wait());
         const size_t to_invert = driver.done();
-        ASSERT_EQ(anira_handler_set_model(rig.h(), 2), ANIRA_OK);
+        ASSERT_EQ(anira_handler_set_variant(rig.h(), 2), ANIRA_OK);
         ASSERT_EQ(anira_handler_get_plan(rig.h()), 2U);
         driver.run_free(1U << 20);
         ASSERT_TRUE(wait_for([&] { return driver.done() >= to_invert + k_some; }));
@@ -2150,7 +2150,7 @@ TEST(VariantSet, ABundledModelJoinsAPlayingStreamAndTheFirstLeavesItOnEveryEngin
         driver.stop();
         ASSERT_TRUE(driver.wait());
         const size_t to_double = driver.done();
-        ASSERT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+        ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
         driver.step(k_some + driver.latency_blocks());
         ASSERT_TRUE(driver.wait());
 

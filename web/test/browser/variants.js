@@ -7,7 +7,7 @@
 //
 // First the three variant gain models (y = w * x with w = 0.5, 2 and -1, one architecture) on
 // the module's built-in ONNX Runtime engine, each with a second entry for a JavaScript engine
-// that computes half of that (so the stream shows the backend too): setModel moves the variant
+// that computes half of that (so the stream shows the backend too): setVariant moves the variant
 // and keeps the backend, setBackend moves the backend and keeps the variant, setPlan sets both,
 // and a pair without a plan throws ANIRA_ERROR_NOT_FOUND and changes nothing.
 //
@@ -151,19 +151,19 @@ const gainVariants = async (anira, context, check) => {
   let refusals = []
   let rtError = 0
   const { rendered, planOf } = await steppedRender(handler, gate, [samples], HOP, [
-    [2, () => (handler.setModel(1), expectPlan(2, 'setModel(1)'))],
+    [2, () => (handler.setVariant(1), expectPlan(2, 'setVariant(1)'))],
     [
       5,
       () => (handler.setBackend(WEIGHT_BACKEND), expectPlan(3, 'setBackend(JavaScript)')),
     ],
-    [8, () => (handler.setModel(2), expectPlan(5, 'setModel(2)'))],
+    [8, () => (handler.setVariant(2), expectPlan(5, 'setVariant(2)'))],
     [11, () => (handler.setBackend(BUILT_IN), expectPlan(4, 'setBackend(built-in)'))],
     [14, () => (handler.setPlan(1), expectPlan(1, 'setPlan(1)'))],
     [
       17,
       () => {
         refusals = [
-          refusal(() => handler.setModel(3)),
+          refusal(() => handler.setVariant(3)),
           refusal(() => handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_TFLITE })),
         ]
         rtError = handler.rtError()
@@ -173,15 +173,15 @@ const gainVariants = async (anira, context, check) => {
         )
         expectPlan(1, 'the refused selections')
         // Two selections while one chunk is held: the next chunk runs what both left.
-        handler.setModel(1)
+        handler.setVariant(1)
         handler.setBackend(BUILT_IN)
-        expectPlan(2, 'setModel(1) and setBackend(built-in)')
+        expectPlan(2, 'setVariant(1) and setBackend(built-in)')
       },
     ],
   ])
   check(
     seen.every((s) => s.plan === s.expected),
-    `setModel keeps the backend, setBackend keeps the variant, setPlan sets both: ` +
+    `setVariant keeps the backend, setBackend keeps the variant, setPlan sets both: ` +
       seen.map((s) => `${s.what} selects plan ${s.plan}`).join(', ')
   )
   check(
@@ -286,9 +286,9 @@ const variantState = async (anira, context, check, keep) => {
   const latency = handler.getLatency()
   const { rendered, planOf } = await steppedRender(handler, gate, samples, HOP, [
     [3, () => handler.setBackend(ACCUMULATOR_BACKEND)], // plan 1: the same variant
-    [6, () => handler.setModel(1)], // plan 3: the twin, on the JavaScript engine
+    [6, () => handler.setVariant(1)], // plan 3: the twin, on the JavaScript engine
     [9, () => handler.setBackend(BUILT_IN)], // plan 2: the twin still
-    [12, () => handler.setModel(0)], // plan 0: the accumulator again
+    [12, () => handler.setVariant(0)], // plan 0: the accumulator again
   ])
   const results = samples.map((channel, c) => {
     const expected = accumulated(channel, HOP, planOf, !keep)
@@ -359,10 +359,10 @@ const engineLoads = async (anira, check) => {
   const seen = []
   const note = () => seen.push(counters.map((counter) => counter.loads()).join('+'))
   const { rendered, planOf } = await steppedRender(handler, gate, [samples], HOP, [
-    [2, () => (note(), handler.setModel(1))],
-    [5, () => (note(), handler.setModel(0))],
-    [8, () => (note(), handler.setModel(1))],
-    [11, () => (note(), handler.setModel(0))],
+    [2, () => (note(), handler.setVariant(1))],
+    [5, () => (note(), handler.setVariant(0))],
+    [8, () => (note(), handler.setVariant(1))],
+    [11, () => (note(), handler.setVariant(0))],
     [14, () => (note(), handler.setBackend(BUILT_IN))],
     [17, () => (note(), handler.setBackend(WEIGHT_BACKEND))],
     [20, () => note()],

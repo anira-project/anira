@@ -466,16 +466,16 @@ typedef enum anira_rt_verdict {
  */
 typedef enum anira_plan_state {
     /**
-     * The plan is loaded and prepared: anira_handler_set_plan, anira_handler_set_model and
+     * The plan is loaded and prepared: anira_handler_set_plan, anira_handler_set_variant and
      * anira_handler_set_backend select it.
      */
     ANIRA_PLAN_READY = 0,
     /**
      * A plan of a variant anira_handler_remove_variant took out: its prepared handle is given
      * back and its model released. The row says what the plan was; anira_plan_report_find,
-     * anira_handler_set_model and anira_handler_set_backend skip it, and anira_handler_set_plan
-     * on its index is ANIRA_ERROR_NOT_FOUND. The next anira_handler_prepare builds a table
-     * without it.
+     * anira_handler_set_variant and anira_handler_set_backend skip it, and
+     * anira_handler_set_plan on its index is ANIRA_ERROR_NOT_FOUND. The next
+     * anira_handler_prepare builds a table without it.
      */
     ANIRA_PLAN_REMOVED = 1,
     ANIRA_PLAN_STATE_FORCE32 = 0x7fffffff

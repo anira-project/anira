@@ -489,7 +489,7 @@ TEST(VariantSetAllocation, TheCommitOfAnAddAllocatesNothing) {
     // What was committed is what the stream runs.
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready, k_ready}));
-    ASSERT_EQ(anira_handler_set_model(rig.h(), 2), ANIRA_OK);
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 2), ANIRA_OK);
     stream.run(stream.round_trip(), 4.0F);
     EXPECT_EQ(stream.last_factor(), 4.0F);
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
@@ -514,7 +514,7 @@ TEST(VariantSetAllocation, TheTailOfARemovalAllocatesNothing) {
               (std::vector<uint32_t>{k_ready, k_removed}));
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
     EXPECT_EQ(rig.m_engine.m_unloads.load(), 1);
-    EXPECT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
     stream.run(stream.round_trip(), 2.0F);
     EXPECT_EQ(stream.last_factor(), 2.0F);
 }
@@ -621,7 +621,7 @@ Run add_with_failing_request(uint64_t fail_in) {
     EXPECT_EQ(t_commit.m_requests, 0U) << "the commit of an add asked for memory";
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}));
-    EXPECT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     stream.run(stream.round_trip(), 3.0F);
     EXPECT_EQ(stream.last_factor(), 3.0F);
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
@@ -649,10 +649,10 @@ Run remove_with_failing_request(uint64_t fail_in) {
         EXPECT_EQ(t_commit.m_commits, 0U) << "the tail ran in a call that failed";
         expect_unchanged(rig, before);
         // The variant the call did not remove runs.
-        EXPECT_EQ(anira_handler_set_model(rig.h(), 1), ANIRA_OK);
+        EXPECT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
         stream.run(stream.round_trip(), 3.0F);
         EXPECT_EQ(stream.last_factor(), 3.0F);
-        EXPECT_EQ(anira_handler_set_model(rig.h(), 0), ANIRA_OK);
+        EXPECT_EQ(anira_handler_set_variant(rig.h(), 0), ANIRA_OK);
         // The same call, with memory.
         EXPECT_EQ(rig.remove(1), ANIRA_OK) << rig.m_message;
     }

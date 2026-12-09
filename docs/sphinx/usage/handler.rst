@@ -211,7 +211,7 @@ two providers) stay distinct. The switch applies from the next
 submitted chunk: a chunk keeps the plan it was stamped with from its pre- to its post-processing,
 so exactly one engine runs for every chunk. A switch inside one variant keeps the model's state;
 what a switch to another variant does to it is the contract's (:ref:`usage-variant-state`).
-``set_model(variant)`` and ``set_backend(backend)`` move one axis of the same selection and keep
+``set_variant(variant)`` and ``set_backend(backend)`` move one axis of the same selection and keep
 the other (:ref:`usage-variant-switch`). An index out of range is a no-op recorded as
 ``ANIRA_ERROR_CONFIG`` in ``rt_error()``, the index of a removed plan one recorded as
 ``ANIRA_ERROR_NOT_FOUND``. The three selection entries run one at a time on a handler: a call that
@@ -258,8 +258,8 @@ place of this one or beside it.
     anira::InferenceHandler handler(context, pipeline);
     handler.prepare(contract);                                // every plan of every variant, loaded and measured
 
-    handler.set_model(2);                                     // the inverted gain, on the backend that runs now
-    handler.set_backend({.engine = ANIRA_ENGINE_LIBTORCH});   // the same model on LibTorch
+    handler.set_variant(2);                                   // the inverted gain, on the backend that runs now
+    handler.set_backend({.engine = ANIRA_ENGINE_LIBTORCH});   // the same variant on LibTorch
 
 The bundled VariantGainNetwork is such a set:
 ``extras/models/model-pool/variant_gain_half.model.json``, ``variant_gain_double.model.json`` and
@@ -276,7 +276,7 @@ entries return their status:
     /* ... anira_handler_create, anira_handler_prepare ... */
     const anira_backend_id libtorch = { sizeof(anira_backend_id), ANIRA_ENGINE_LIBTORCH,
                                         ANIRA_PROVIDER_NONE, NULL, NULL };
-    anira_status st = anira_handler_set_model(h, 2);
+    anira_status st = anira_handler_set_variant(h, 2);
     if (st == ANIRA_OK) { st = anira_handler_set_backend(h, &libtorch); }
     if (st == ANIRA_ERROR_NOT_FOUND) { /* no such plan: the selection is as it was */ }
 
@@ -288,7 +288,7 @@ In TypeScript ``addInference`` takes the list, and the two selection methods thr
     const pipeline = Pipeline.create(anira).addInference([half, twice, inverted])
     const handler = InferenceHandler.create(context, pipeline)
     handler.prepare(contract)
-    handler.setModel(2)
+    handler.setVariant(2)
     handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })
 
 .. _usage-variant-form:
@@ -369,7 +369,7 @@ Three entries move the one selection ``get_plan()`` reads. All three are ``[thre
      - The plan it selects
    * - ``set_plan(plan)``
      - The plan of that dense index: both axes at once.
-   * - ``set_model(variant)``
+   * - ``set_variant(variant)``
      - The plan of that variant on the selected plan's backend (its engine and its provider,
        exactly).
    * - ``set_backend(backend)``
@@ -381,9 +381,9 @@ Three entries move the one selection ``get_plan()`` reads. All three are ``[thre
   chunk that is queued or in flight finishes on the plan it was formed on and is delivered. Nothing
   restarts, the switch drops and fills nothing, and the latency and the entry count stay as they
   are.
-- **One axis moves, the other stays.** ``set_model`` and ``set_backend`` are each a
+- **One axis moves, the other stays.** ``set_variant`` and ``set_backend`` are each a
   compare-and-swap on the selection: the plan is resolved against the plan selected at that
-  moment and stored only while that plan is still selected. A ``set_model`` and a ``set_backend``
+  moment and stored only while that plan is still selected. A ``set_variant`` and a ``set_backend``
   from two threads both land, in either order: one that meets the other inside the handler returns
   ``ANIRA_ERROR_CONCURRENT_CALL`` and lands when it is called again.
 - ``ANIRA_ERROR_NOT_FOUND`` **changes nothing.** When the variant has no plan on that backend (its
@@ -439,7 +439,7 @@ A handler takes one more variant, and gives one back, while its stream plays.
 .. code-block:: cpp
 
     const uint32_t added = handler.add_variant(another);      // blocks: the load, the warm-up; the stream plays on
-    handler.set_model(added);                                 // from the next chunk
+    handler.set_variant(added);                               // from the next chunk
     handler.remove_variant(0);                                // blocks until variant 0's models are released
     const anira::PlanReport report = handler.plan_report();   // the newest: variant 0's rows read ANIRA_PLAN_REMOVED
 
@@ -501,9 +501,9 @@ plan of another variant first). On an unprepared handler the variant leaves the 
 the pipeline. On a prepared handler the call, in order:
 
 1. publishes a new plan report in which the variant's rows are marked ``ANIRA_PLAN_REMOVED``
-   (``anira_plan_info.state``). From here on ``find``, ``set_model`` and ``set_backend`` skip those
-   rows, and ``set_plan`` on one is ``ANIRA_ERROR_NOT_FOUND``. A selection of such a plan that
-   raced the call is moved to the first ready plan, with one Warning record;
+   (``anira_plan_info.state``). From here on ``find``, ``set_variant`` and ``set_backend`` skip
+   those rows, and ``set_plan`` on one is ``ANIRA_ERROR_NOT_FOUND``. A selection of such a plan
+   that raced the call is moved to the first ready plan, with one Warning record;
 2. waits until no entry of the driver thread that could still form a chunk on one of the plans is
    running. A ``_wait`` twin inside its wait is waited for, for its timeout;
 3. waits until every chunk formed on one of the plans has left the inference threads. A running

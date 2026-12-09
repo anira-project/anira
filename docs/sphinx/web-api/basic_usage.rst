@@ -128,7 +128,7 @@ plan matches and throws an :js:class:`AniraError` for a query against the pair r
 a built-in value, ``ANIRA_ENGINE_CUSTOM`` without one), and the index goes to
 :js:meth:`InferenceHandler.setPlan`. A re-prepare starts on the default again, so the example
 picks its plan in the report of every prepare. :js:meth:`InferenceHandler.setBackend` selects a
-backend without the lookup, and :js:meth:`InferenceHandler.setModel` another variant of the
+backend without the lookup, and :js:meth:`InferenceHandler.setVariant` another variant of the
 inference stage (`Model Variants`_).
 
 5. The Audio Node
@@ -183,7 +183,7 @@ Model Variants
 
 A handler runs several models of one form in one stream and switches between them while the node
 renders (:ref:`usage-variants`). The members are ``anira.hpp``'s: :js:meth:`Pipeline.addInference`
-takes the list, :js:meth:`InferenceHandler.setModel` and :js:meth:`InferenceHandler.setBackend`
+takes the list, :js:meth:`InferenceHandler.setVariant` and :js:meth:`InferenceHandler.setBackend`
 move one axis of the selection, :js:meth:`InferenceHandler.addVariant` and
 :js:meth:`InferenceHandler.removeVariant` change the set at run time, and ``variantState`` of
 :js:meth:`ContractHandle.hard` is ``anira::Hard::variant_state``. ``half``, ``twice`` and
@@ -203,20 +203,20 @@ move one axis of the selection, :js:meth:`InferenceHandler.addVariant` and
    handler.prepare(contract) // every plan of both variants, loaded and measured
    const audioNode = await handler.createAudioNode(audioContext)
 
-   handler.setModel(1) // from the next chunk the render callback forms
+   handler.setVariant(1) // from the next chunk the render callback forms
 
    // while the node renders
    const added = handler.addVariant(inverted) // variant 2; blocks this thread: the load, the warm-up
-   handler.setModel(added)
+   handler.setVariant(added)
    handler.removeVariant(0) // blocks until variant 0's model is released
    for (const plan of handler.planReport().plans()) {
      if (plan.state === anira_plan_state.ANIRA_PLAN_REMOVED) continue // variant 0's rows keep their indices
      console.log(`variant ${plan.variant}: budget ${plan.budgetMs} ms`)
    }
 
-- **The selection** (``setPlan``, ``setModel``, ``setBackend``) is a store the render callback
+- **The selection** (``setPlan``, ``setVariant``, ``setBackend``) is a store the render callback
   reads when it forms its next chunk. A chunk in flight finishes on its plan, and nothing
-  restarts. ``setModel`` and ``setBackend`` throw an :js:class:`AniraError` with
+  restarts. ``setVariant`` and ``setBackend`` throw an :js:class:`AniraError` with
   ``ANIRA_ERROR_NOT_FOUND`` when the variant has no plan on that backend; the selection is then as
   it was (:ref:`usage-variant-switch`).
 - **The control entries run on the main thread while the worklet renders.**

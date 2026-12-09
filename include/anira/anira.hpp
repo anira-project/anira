@@ -16,7 +16,7 @@
  * (Pipeline: add_inference, add_processor, add_engine; PlanReport), the handler half of section 6
  * (InferenceHandler over anira/abi/handler.h: prepare returning the PlanReport, the Hard
  * entries and their _wait twins over Tensor, the Static pair, the latencies, reset, rt_error,
- * set_plan / get_plan, set_model / set_backend, add_variant / remove_variant; InferenceThread
+ * set_plan / get_plan, set_variant / set_backend, add_variant / remove_variant; InferenceThread
  * over anira/abi/thread.h; log_rt), the processors and the
  * custom engines of section 7 (Processor, Processor::Prepared, ProcessorContext and RingView over
  * anira/abi/processor.h; Engine, Engine::Loaded, Engine::Prepared, EngineLoadInfo and
@@ -67,7 +67,7 @@
  * once with Tensor::from_host_planar), the forms return the C status (the multi forms write one
  * delivered count per output slot), the latency vector is get_latencies(), the C entry's name,
  * the 2.x survivors (the static thread count, a member drain_log) are the free functions
- * num_inference_threads() and drain_log(), and set_model / set_backend take the variant's index
+ * num_inference_threads() and drain_log(), and set_variant / set_backend take the variant's index
  * and a PlanQuery::Backend and return the C status: each moves one axis of the selection and
  * keeps the other, where set_plan sets both by a plan's index of the PlanReport. add_variant and
  * remove_variant, which change the variants of a handler while its stream plays, throw like
@@ -3969,7 +3969,7 @@ private:
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
- * set_plan, set_model, set_backend, get_plan, get_latency and get_latencies, which are
+ * set_plan, set_variant, set_backend, get_plan, get_latency and get_latencies, which are
  * [thread-safe] (the three setters and get_plan nonblocking); the _wait twins ([any-thread,
  * blocking]). prepare, add_variant, remove_variant and the destructor are the handler's control
  * entries: each blocks its caller, they take turns on one handler, and none is called from the
@@ -4144,7 +4144,7 @@ public:
     }
     /// anira_handler_set_plan: the dense plan index of the report; effective at the next chunk.
     /// The row of a removed variant (ANIRA_PLAN_REMOVED) is ANIRA_ERROR_NOT_FOUND, with the
-    /// selection as it was and the status in rt_error(). Like set_model and set_backend it
+    /// selection as it was and the status in rt_error(). Like set_variant and set_backend it
     /// returns ANIRA_ERROR_CONCURRENT_CALL, with the selection as it was and nothing in
     /// rt_error(), while another call of the three is inside the handler on another thread:
     /// call again, a real-time caller with its next block.
@@ -4154,17 +4154,17 @@ public:
     uint32_t get_plan() const noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_plan(m_handler);
     }
-    /// anira_handler_set_model: the model the next chunk runs, on the backend that runs now: the
-    /// plan of `variant` (its position in the list Pipeline::add_inference took) on the selected
-    /// plan's engine and provider. One axis of the selection moves and the other stays, also
-    /// against a set_backend on another thread. ANIRA_ERROR_NOT_FOUND, with the selection as it
-    /// was and the status in rt_error(), when the variant has no plan on that backend, or was
+    /// anira_handler_set_variant: the variant the next chunk runs, on the backend that runs now:
+    /// the plan of `variant` (its position in the list Pipeline::add_inference took) on the
+    /// selected plan's engine and provider. One axis of the selection moves and the other stays,
+    /// also against a set_backend on another thread. ANIRA_ERROR_NOT_FOUND, with the selection as
+    /// it was and the status in rt_error(), when the variant has no plan on that backend, or was
     /// removed. What the switch does to the model's state is the contract's
     /// (Hard::variant_state).
-    anira_status set_model(uint32_t variant) noexcept ANIRA_NONBLOCKING {
-        return anira_handler_set_model(m_handler, variant);
+    anira_status set_variant(uint32_t variant) noexcept ANIRA_NONBLOCKING {
+        return anira_handler_set_variant(m_handler, variant);
     }
-    /// anira_handler_set_backend: the backend the next chunk runs on, for the model that runs
+    /// anira_handler_set_backend: the backend the next chunk runs on, for the variant that runs
     /// now: the first plan of the selected plan's variant with every property `backend` names
     /// (an engine and a provider, each exact or left out, as PlanReport::find reads them:
     /// `handler.set_backend({.engine = ANIRA_ENGINE_ONNXRUNTIME})`). ANIRA_ERROR_NOT_FOUND, with
@@ -4182,7 +4182,7 @@ public:
 
     /**
      * @brief anira_handler_add_variant: adds a model of the stage's form to the handler and
-     * returns its variant index (anira_plan_info.variant, what set_model takes): the next one of
+     * returns its variant index (anira_plan_info.variant, what set_variant takes): the next one of
      * the inference stage, which no variant of the handler had before. A control entry like
      * prepare: it blocks its caller and is never called from the driver thread. Unlike prepare
      * it is legal while the driver thread calls the Hard entries, and the stream keeps playing.
@@ -4198,7 +4198,7 @@ public:
      * behind the existing ones and publishes a new report: read plan_report() again (a
      * PlanReport taken earlier keeps the rows it had). A plan keeps its index between two
      * prepares; a prepare numbers the plans anew and keeps the variants' indices. The
-     * selection, the latency (get_latency) and num_entries() do not change: set_model or
+     * selection, the latency (get_latency) and num_entries() do not change: set_variant or
      * set_plan selects the new variant, and what the switch does to the model's state is the
      * contract's (Hard::variant_state).
      *
@@ -4233,7 +4233,7 @@ public:
      * the handler's copy of the pipeline. On a prepared handler its plans leave the table: their
      * rows stay at their indices, marked ANIRA_PLAN_REMOVED (anira_plan_info.state) in a new
      * report (read plan_report() again; a PlanReport taken earlier keeps the rows it had);
-     * PlanReport::find, set_model and set_backend skip them, and set_plan on one is
+     * PlanReport::find, set_variant and set_backend skip them, and set_plan on one is
      * ANIRA_ERROR_NOT_FOUND. The call then waits until the entry the driver thread is inside
      * has returned (a _wait twin for its timeout) and until the variant's inferences in flight
      * have ended, without a timeout (their chunks are delivered; a driver thread that is not
@@ -4250,7 +4250,7 @@ public:
      * @throws Error with the handler as it was: ANIRA_ERROR_NOT_FOUND for an index that names
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of
-     * another variant first: set_model), and when called from inside a callback of a control
+     * another variant first: set_variant), and when called from inside a callback of a control
      * entry of this handler.
      */
     void remove_variant(uint32_t variant) {

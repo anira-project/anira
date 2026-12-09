@@ -223,21 +223,21 @@ const sessionsOfVariants = async (anira, check) => {
   const beforePrepare = sessions()
   handler.prepare(contract)
   await step('prepare', FACTORS.half)
-  handler.setModel(1)
-  await step('setModel(1)', FACTORS.double)
-  handler.setModel(0)
-  await step('setModel(0)', FACTORS.half)
+  handler.setVariant(1)
+  await step('setVariant(1)', FACTORS.double)
+  handler.setVariant(0)
+  await step('setVariant(0)', FACTORS.half)
   const inverted = await variantModel(anira, 'invert')
   const added = handler.addVariant(inverted)
   inverted.destroy()
   await step('addVariant', FACTORS.half)
-  handler.setModel(added)
-  await step(`setModel(${added})`, FACTORS.invert)
+  handler.setVariant(added)
+  await step(`setVariant(${added})`, FACTORS.invert)
   handler.removeVariant(0)
   const firstReleased = await released(1)
   await step('removeVariant(0)', FACTORS.invert)
-  handler.setModel(1)
-  await step('setModel(1)', FACTORS.double)
+  handler.setVariant(1)
+  await step('setVariant(1)', FACTORS.double)
   check(
     beforePrepare === '0/0' &&
       added === 2 &&
@@ -266,7 +266,7 @@ const sessionsOfVariants = async (anira, check) => {
     const model = await variantModel(anira, name, `round ${round}`)
     const index = handler.addVariant(model)
     model.destroy()
-    handler.setModel(index)
+    handler.setVariant(index)
     handler.removeVariant(previous)
     previous = index
     if (round % RENDER_EVERY === RENDER_EVERY - 1) {

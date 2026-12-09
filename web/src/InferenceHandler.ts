@@ -153,7 +153,7 @@ export class InferenceHandler {
   /**
    * Select the plan the next chunk runs on, a dense index of the report
    * (`anira_handler_set_plan`). The row of a removed variant (`ANIRA_PLAN_REMOVED`) throws an
-   * `AniraError` with `ANIRA_ERROR_NOT_FOUND`, the selection as it was. Like `setModel` and
+   * `AniraError` with `ANIRA_ERROR_NOT_FOUND`, the selection as it was. Like `setVariant` and
    * `setBackend` it throws one with `ANIRA_ERROR_CONCURRENT_CALL`, the selection as it was and
    * nothing in `rtError()`, while another call of the three is inside the handler in another
    * scope (a Worker or the worklet beside the main thread): call again.
@@ -168,20 +168,20 @@ export class InferenceHandler {
   }
 
   /**
-   * Select the model the next chunk runs, on the backend that runs now
-   * (`anira_handler_set_model`, as `anira::InferenceHandler::set_model`): the plan of `variant`
+   * Select the variant the next chunk runs, on the backend that runs now
+   * (`anira_handler_set_variant`, as `anira::InferenceHandler::set_variant`): the plan of `variant`
    * (its position in the list `Pipeline.addInference` took) on the selected plan's engine and
    * provider. One axis of the selection moves, the other stays. When the variant has no plan on
    * that backend, or was removed, the selection stays as it was and the call throws an
    * `AniraError` with `ANIRA_ERROR_NOT_FOUND` (where C++ returns the status). What the switch
    * does to the model's state is the contract's (`HardContractOptions.variantState`).
    */
-  setModel(variant: number): void {
-    this.abi.anira_handler_set_model(this.handler, variant)
+  setVariant(variant: number): void {
+    this.abi.anira_handler_set_variant(this.handler, variant)
   }
 
   /**
-   * Select the backend the next chunk runs on, for the model that runs now
+   * Select the backend the next chunk runs on, for the variant that runs now
    * (`anira_handler_set_backend`, as `anira::InferenceHandler::set_backend`): the first plan of
    * the selected plan's variant with every property `backend` names, an engine and a provider,
    * each exact or left out, as `PlanReport.find` reads them
@@ -210,7 +210,7 @@ export class InferenceHandler {
   /**
    * Add a model of the stage's form to the handler (`anira_handler_add_variant`, as
    * `anira::InferenceHandler::add_variant`) and return its variant index (`PlanInfo.variant`,
-   * what `setModel` takes): the next one of the inference stage, which no variant of the
+   * what `setVariant` takes): the next one of the inference stage, which no variant of the
    * handler had before. A control entry like `prepare`: it runs on the main thread and blocks
    * it. Unlike `prepare` it is legal while an audio node streams through the handler, and the
    * stream keeps playing.
@@ -227,7 +227,7 @@ export class InferenceHandler {
    * report: read `planReport()` again (a `PlanReport` taken earlier keeps the rows it had). A
    * plan keeps its index between two prepares; a prepare numbers the plans anew and keeps the
    * variants' indices. The selection, the latency (`getLatency`) and `numEntries()` do not
-   * change: `setModel` or `setPlan` selects the new variant, and what the switch does to the
+   * change: `setVariant` or `setPlan` selects the new variant, and what the switch does to the
    * model's state is the contract's (`HardContractOptions.variantState`).
    *
    * The processor is not called: it is not prepared again (every variant has the same shapes)
@@ -260,7 +260,7 @@ export class InferenceHandler {
    * handler's copy of the pipeline. On a prepared handler its plans leave the table: their rows
    * stay at their indices, marked `ANIRA_PLAN_REMOVED` (`PlanInfo.state`) in a new report (read
    * `planReport()` again; a `PlanReport` taken earlier keeps the rows it had);
-   * `PlanReport.find`, `setModel` and `setBackend` skip them, and `setPlan` on one throws with
+   * `PlanReport.find`, `setVariant` and `setBackend` skip them, and `setPlan` on one throws with
    * `ANIRA_ERROR_NOT_FOUND`. The call then waits until the render quantum the worklet is inside
    * has returned and until the variant's inferences in flight have ended, without a timeout
    * (their chunks are delivered; a node that is not rendering holds nothing back), and releases
@@ -279,7 +279,7 @@ export class InferenceHandler {
    * A refused call throws an `AniraError` and changes nothing: `ANIRA_ERROR_NOT_FOUND` for an
    * index that names no variant of the handler, or one that was removed;
    * `ANIRA_ERROR_INVALID_STATE` for the last variant the handler has, for the variant of the
-   * selected plan (select a plan of another variant first: `setModel`), and when called from
+   * selected plan (select a plan of another variant first: `setVariant`), and when called from
    * inside a callback of a control entry of this handler.
    */
   removeVariant(variant: number): void {

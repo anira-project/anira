@@ -1,6 +1,6 @@
 // The selection by axis on the web (src/InferenceHandler.ts), the twins of
-// anira::InferenceHandler::set_model and set_backend: setModel hands the variant's index to
-// anira_handler_set_model, setBackend writes the anira_backend_id anira_handler_set_backend
+// anira::InferenceHandler::set_variant and set_backend: setVariant hands the variant's index to
+// anira_handler_set_variant, setBackend writes the anira_backend_id anira_handler_set_backend
 // reads on the stack (the wasm32 layout of the C record; a field left out is any engine or any
 // provider) and restores the stack, and a refused call throws an AniraError with the C status
 // where the C++ members return it: ANIRA_ERROR_NOT_FOUND when the pair has no plan,
@@ -58,7 +58,7 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
       u32[out >>> 2] = 55
       return anira_status.ANIRA_OK
     },
-    _anira_handler_set_model: (handler: number, variant: number) => {
+    _anira_handler_set_variant: (handler: number, variant: number) => {
       models.push([handler, variant])
       return status()
     },
@@ -81,10 +81,10 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
   return { handler, models, backends, stack: () => sp }
 }
 
-test('setModel hands the variant to the C entry; setBackend writes the backend record it reads', () => {
+test('setVariant hands the variant to the C entry; setBackend writes the backend record it reads', () => {
   const { handler, models, backends, stack } = fakes()
   const before = stack()
-  handler.setModel(1)
+  handler.setVariant(1)
   assert.deepEqual(models, [[55, 1]])
 
   handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })
@@ -123,7 +123,7 @@ test('a pair without a plan throws ANIRA_ERROR_NOT_FOUND, a refused backend its 
   const missing = fakes(() => anira_status.ANIRA_ERROR_NOT_FOUND)
   const before = missing.stack()
   assert.throws(
-    () => missing.handler.setModel(7),
+    () => missing.handler.setVariant(7),
     (error: AniraError) =>
       error instanceof AniraError && error.status === anira_status.ANIRA_ERROR_NOT_FOUND
   )

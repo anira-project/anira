@@ -114,7 +114,7 @@ inline constexpr const char* k_stateful_accumulator_mono_model_json =
 // per variant, rows for every engine, and one contract file for the three:
 //
 //     pipeline.add_inference({half, twice, inverted}, {});  // variants 0, 1 and 2
-//     handler.set_model(2);                                 // the stream moves to inverted
+//     handler.set_variant(2);                               // the stream moves to inverted
 inline constexpr const char* k_variant_gain_half_model_json =
     ANIRA_EXTRAS_MODEL_FILE("model-pool/variant_gain_half.model.json");
 inline constexpr const char* k_variant_gain_double_model_json =

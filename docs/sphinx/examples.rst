@@ -142,12 +142,12 @@ never held.
   plan that runs the chosen engine (``PlanReport::find``, then ``set_plan``).
 - Value 8 has a second choice, the "Model" parameter (``HALF``, ``DOUBLE``, ``INVERT``: variants 0,
   1 and 2 of the stage), and ``processBlock`` applies each choice along its own axis of the one
-  selection: ``set_backend`` moves to the chosen backend and keeps the model, ``set_model`` moves to
-  the chosen variant and keeps the backend. Both are real-time safe. The switch is seamless: the
-  chunks in flight finish on their own plan, so the output changes one latency later, without a gap,
-  and the latency stays. With "Dry/Wet" at 50 % the ``INVERT`` model cancels the dry signal. Every
-  variant carries the bypass entry, so each has its "BYPASS" plan; the log and the verdict line
-  show the first variant's row per backend (the three are one architecture).
+  selection: ``set_backend`` moves to the chosen backend and keeps the variant, ``set_variant``
+  moves to the chosen variant and keeps the backend. Both are real-time safe. The switch is
+  seamless: the chunks in flight finish on their own plan, so the output changes one latency
+  later, without a gap, and the latency stays. With "Dry/Wet" at 50 % the ``INVERT`` model cancels
+  the dry signal. Every variant carries the bypass entry, so each has its "BYPASS" plan; the log
+  and the verdict line show the first variant's row per backend (the three are one architecture).
 - ``PluginEditor`` holds the parameters' controls, a verdict line and a "Try nonetheless" button,
   shown while the chosen backend waits, polling the processor at 4 Hz. ``prepareToPlay`` reads the
   row of each backend's plan and writes it to ``juce::Logger`` (value 7 both handlers' rows,

@@ -346,14 +346,14 @@ void AudioPluginAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 #if MODEL_TO_USE != 7
 #if MODEL_TO_USE == 8
     // Three variants make the selection two-dimensional, and each choice moves along its own
-    // axis: set_backend keeps the model that runs and moves to the chosen backend, set_model
+    // axis: set_backend keeps the variant that runs and moves to the chosen backend, set_variant
     // keeps that backend and moves to the chosen variant (the "Model" parameter). Both are
     // real-time safe. The next chunk runs the pair; a chunk in flight finishes on its own plan,
     // nothing restarts and the latency stays. The statuses are not looked at: this thread is
     // the only one that selects, so no call meets another one (ANIRA_ERROR_CONCURRENT_CALL),
     // and both are made again with every block anyway.
     model.handler.set_backend(query.backend);
-    model.handler.set_model(static_cast<uint32_t>(model_variant.load()));
+    model.handler.set_variant(static_cast<uint32_t>(model_variant.load()));
 #else
     model.select(query);
 #endif

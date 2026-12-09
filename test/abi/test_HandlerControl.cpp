@@ -210,8 +210,8 @@ void drive_every_entry(anira_handler* h, RecordCollector& collector) {
     EXPECT_EQ(anira_handler_get_plan(h), 0U);
     EXPECT_EQ(anira_handler_set_plan(h, 0), ANIRA_OK);
     EXPECT_EQ(anira_handler_set_plan(h, 1), ANIRA_ERROR_CONFIG) << "one plan";
-    EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_OK);
-    EXPECT_EQ(anira_handler_set_model(h, 1), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(h, 1), ANIRA_ERROR_NOT_FOUND);
     anira_backend_id backend = ANIRA_BACKEND_ID_INIT;
     backend.engine = static_cast<uint32_t>(ANIRA_ENGINE_CUSTOM);
     backend.engine_id = anira_test::k_custom;

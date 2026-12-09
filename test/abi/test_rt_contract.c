@@ -109,7 +109,7 @@ size_t anira_rt_contract_hard(anira_handler* handler,
 
 /* A backend choice applied on the driver thread: the plan of a report the host fetched at
    prepare, looked up and selected, both nonblocking; then the same selection by its two axes
-   (anira_handler_set_model, anira_handler_set_backend). */
+   (anira_handler_set_variant, anira_handler_set_backend). */
 /* NOLINTNEXTLINE(misc-use-internal-linkage) */
 anira_status anira_rt_contract_select(anira_handler* handler,
                                       const anira_plan_report* report) ANIRA_NONBLOCKING;
@@ -123,9 +123,9 @@ anira_status anira_rt_contract_select(anira_handler* handler,
         return ANIRA_ERROR_NOT_SUPPORTED;
     }
     status = anira_handler_set_plan(handler, plan);
-    /* The same choice by its axes, each entry nonblocking too: the model that runs (a variant
-       of the inference stage), then the backend it runs on. */
-    if (status == ANIRA_OK) { status = anira_handler_set_model(handler, 0u); }
+    /* The same choice by its axes, each entry nonblocking too: the variant of the inference
+       stage that runs, then the backend it runs on. */
+    if (status == ANIRA_OK) { status = anira_handler_set_variant(handler, 0u); }
     if (status == ANIRA_OK) { status = anira_handler_set_backend(handler, &query.backend); }
     return status;
 }

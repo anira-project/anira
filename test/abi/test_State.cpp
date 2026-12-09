@@ -2762,7 +2762,7 @@ TEST(AbiState, TheBundledModelAddedAndRemovedAtRunTimeFollowsTheClosedFormOnEver
         EXPECT_EQ(anira_handler_get_latency(h, EngineRig::processed_slot()), latency);
 
         // The stream moves to the added variant: its state starts over at this position.
-        ASSERT_EQ(anira_handler_set_model(h, 1), ANIRA_OK);
+        ASSERT_EQ(anira_handler_set_variant(h, 1), ANIRA_OK);
         const size_t switched_at = position;
         ASSERT_NO_FATAL_FAILURE(drive(rig, sizes, position, streams));
         ASSERT_NO_FATAL_FAILURE(rig.settle());
@@ -2903,7 +2903,7 @@ TEST(AbiState, TheStateAlternatesBetweenTwoBuffersOnEveryEngine) {
 // started over the carry is zero and both deliver the input, so the cases stay three hops on a
 // variant: the second hop of a run tells what the first one left.
 
-/// One hop per entry of `variant_of_hop`, each formed on its variant: anira_handler_set_model
+/// One hop per entry of `variant_of_hop`, each formed on its variant: anira_handler_set_variant
 /// ahead of the hop's block (a host block is one hop, so the block's call forms the hop's chunk).
 void drive_variants(EngineRig& rig,
                     std::span<const uint32_t> variant_of_hop,
@@ -2911,7 +2911,7 @@ void drive_variants(EngineRig& rig,
                     Streams& streams) {
     const std::array<size_t, 1> one_hop{k_file_hop};
     for (const uint32_t variant : variant_of_hop) {
-        ASSERT_EQ(anira_handler_set_model(rig.get(), variant), ANIRA_OK);
+        ASSERT_EQ(anira_handler_set_variant(rig.get(), variant), ANIRA_OK);
         ASSERT_NO_FATAL_FAILURE(drive(rig, one_hop, position, streams));
     }
 }
@@ -3078,7 +3078,7 @@ TEST(AbiState, ABackendSwitchInsideABundledVariantKeepsTheStateBetweenTwoEngines
             Streams streams;
             for (size_t step = 0; step < steps.size(); ++step) {
                 const anira_backend_id backend = anira_test::cpu_backend(steps[step].m_engine);
-                ASSERT_EQ(anira_handler_set_model(h, steps[step].m_variant), ANIRA_OK);
+                ASSERT_EQ(anira_handler_set_variant(h, steps[step].m_variant), ANIRA_OK);
                 ASSERT_EQ(anira_handler_set_backend(h, &backend), ANIRA_OK);
                 const anira_plan_info& row = rows.at(anira_handler_get_plan(h));
                 ASSERT_EQ(row.variant, steps[step].m_variant) << "step " << step;

@@ -3961,7 +3961,7 @@ void remove_variant_live(anira_handler& handler, size_t variant) {
                           "handler: variants[" + std::to_string(variant) +
                               "] runs the selected plan " + std::to_string(selected) +
                               "; select a plan of another variant first "
-                              "(anira_handler_set_model, anira_handler_set_plan)");
+                              "(anira_handler_set_variant, anira_handler_set_plan)");
     }
     std::unique_ptr<anira_plan_report> report = copy_report(*handler.m_reports.back());
     for (const uint32_t plan : plans) {
@@ -4718,7 +4718,7 @@ namespace {
 // The one resolver of a selection by its axes: the first plan of `rows`, in dense-index order,
 // that runs the variant on the backend `query` names (matches(): a variant, an engine and a
 // provider each exact or left open, as anira_plan_report_find reads them). False when the rows
-// have none. What anira_handler_set_model and anira_handler_set_backend resolve with, over the
+// have none. What anira_handler_set_variant and anira_handler_set_backend resolve with, over the
 // version of the plan rows their lease holds: no allocation, no lock.
 bool resolve_plan(const std::vector<anira_plan_info>& rows,
                   const anira_plan_query& query,
@@ -4745,7 +4745,7 @@ constexpr int k_selection_attempts = 3;
 // while that plan is still the selection, so the selection it moves is never one that
 // something else moved meanwhile (a plain anira_handler_set_plan store is not what it would
 // lose to: the selection entries share one reader slot and run one at a time; the stream's own
-// repair of a selection whose plan was taken out and a removal's are). A set_model and a
+// repair of a selection whose plan was taken out and a removal's are). A set_variant and a
 // set_backend from two threads therefore both land and neither undoes the other's axis, the
 // one that found the other inside the handler when it is called again. A pair without a plan
 // leaves the selection as it is: ANIRA_ERROR_NOT_FOUND, recorded like every real-time refusal.
@@ -4827,8 +4827,8 @@ uint32_t ANIRA_CALL anira_handler_get_plan(const anira_handler* handler)
     return handler->m_selected_plan.load(std::memory_order_relaxed);
 }
 
-anira_status ANIRA_CALL anira_handler_set_model(anira_handler* handler,
-                                                uint32_t variant) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+anira_status ANIRA_CALL anira_handler_set_variant(anira_handler* handler, uint32_t variant)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
     // ANIRA_VARIANT_ANY is a query's "any variant", never a variant's index: it names none.

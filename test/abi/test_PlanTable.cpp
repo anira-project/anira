@@ -784,7 +784,7 @@ TEST(PlanTable, TheGettersAndTheSelectionEntriesBesideAReplacedTable) {
             uint64_t round = 0;
             while (!stop.load(std::memory_order_acquire)) {
                 count(anira_handler_set_plan(h, static_cast<uint32_t>((round + thread) % 2)));
-                count(anira_handler_set_model(h, 0));
+                count(anira_handler_set_variant(h, 0));
                 count(anira_handler_set_backend(h, round % 2 == 0 ? &on_a : &on_b));
                 if (anira_handler_get_plan(h) > 1U) { wrong.fetch_add(1); }
                 if (anira_handler_get_latency(h, 0) != latency) { wrong.fetch_add(1); }
@@ -911,7 +911,7 @@ TEST(PlanTable, AnEntryThatFindsItsReaderSlotHeldIsAConcurrentCall) {
         EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK);
         // The selection entries read the plan rows through the other slot: they run.
         EXPECT_EQ(anira_handler_set_plan(h, 1), ANIRA_OK);
-        EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_OK);
+        EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_OK);
     }
     EXPECT_EQ(rig.m_a.m_calls.load() + rig.m_b.m_calls.load(), 0) << "nothing was submitted";
     EXPECT_EQ(anira_test::available(h), primed) << "nothing moved, and the lease is back";
@@ -923,7 +923,7 @@ TEST(PlanTable, AnEntryThatFindsItsReaderSlotHeldIsAConcurrentCall) {
         const auto held = h->m_plan_row_reader.claim();
         ASSERT_TRUE(held.has_value());
         EXPECT_EQ(anira_handler_set_plan(h, 0), ANIRA_ERROR_CONCURRENT_CALL);
-        EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_ERROR_CONCURRENT_CALL);
+        EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_ERROR_CONCURRENT_CALL);
         anira_backend_id backend = ANIRA_BACKEND_ID_INIT;
         backend.engine = static_cast<uint32_t>(ANIRA_ENGINE_CUSTOM);
         backend.engine_id = k_engine_a;
@@ -946,11 +946,11 @@ TEST(PlanTable, AnEntryThatFindsItsReaderSlotHeldIsAConcurrentCall) {
     // only a table published behind the read can have such a selection): the entry reads again,
     // then gives up. set_plan reads no selection and runs.
     h->m_selected_plan.store(9);
-    EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_ERROR_CONCURRENT_CALL);
+    EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_ERROR_CONCURRENT_CALL);
     EXPECT_EQ(anira_handler_get_plan(h), 9U);
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK);
     EXPECT_EQ(anira_handler_set_plan(h, 0), ANIRA_OK);
-    EXPECT_EQ(anira_handler_set_model(h, 0), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_variant(h, 0), ANIRA_OK);
 }
 
 // A stopped driving thread does not pin a plan of an exclusive session. Three hops are pushed

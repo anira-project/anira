@@ -58,7 +58,7 @@ struct Plan {
 /**
  * @brief The plan rows as the selection entries read them: one published version
  *
- * anira_handler_set_plan, _set_model and _set_backend run on any thread while the stream
+ * anira_handler_set_plan, _set_variant and _set_backend run on any thread while the stream
  * runs, and a control thread replaces the handler's plan table (anira_handler::m_plans, the
  * control side). So the rows they resolve a selection in are published through a thl::RCU and
  * read through a lease (anira_handler::m_plan_rows, m_plan_row_reader): a version is

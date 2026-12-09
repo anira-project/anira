@@ -95,9 +95,9 @@ _anira_handler_remove_variant
 _anira_handler_reset
 _anira_handler_rt_error
 _anira_handler_set_backend
-_anira_handler_set_model
 _anira_handler_set_plan
 _anira_handler_set_static_input
+_anira_handler_set_variant
 _anira_has_core
 _anira_inference_thread_create
 _anira_inference_thread_destroy

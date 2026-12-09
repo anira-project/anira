@@ -408,7 +408,7 @@ public:
      * @brief Selects a plan if the selection is still the one the caller computed it from
      *
      * One compare-and-swap of the selection (SessionElement::select_plan_if): what
-     * anira_handler_set_model and anira_handler_set_backend store with, each having resolved
+     * anira_handler_set_variant and anira_handler_set_backend store with, each having resolved
      * its plan from the selected one (one axis kept, the other moved), so that two of them on
      * two threads both land.
      *

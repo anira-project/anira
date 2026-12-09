@@ -121,14 +121,14 @@ three such ``anira_model_config`` handles:
        anira_handler_prepare ... */
 
     /* any thread, also while audio runs: one axis of the selection, ANIRA_NONBLOCKING */
-    if (anira_handler_set_model(h, 1) == ANIRA_ERROR_NOT_FOUND) {
+    if (anira_handler_set_variant(h, 1) == ANIRA_ERROR_NOT_FOUND) {
         /* variant 1 has no plan on the backend that runs: the selection is as it was */
     }
 
     /* a control thread, while the driver thread runs: both calls block */
     uint32_t added = 0;
     if (ANIRA_FAILED(anira_handler_add_variant(h, inverted, &added, &err))) { return fail(&err); }
-    anira_handler_set_model(h, added);                                 /* variant 2 */
+    anira_handler_set_variant(h, added);                               /* variant 2 */
     if (ANIRA_FAILED(anira_handler_remove_variant(h, 0, &err))) { return fail(&err); }
 
     /* the newest report: a removed plan keeps its row and its index */
@@ -142,7 +142,7 @@ three such ``anira_model_config`` handles:
     }
     free(rows);
 
-- ``anira_handler_set_plan``, ``anira_handler_set_model`` and ``anira_handler_set_backend`` are
+- ``anira_handler_set_plan``, ``anira_handler_set_variant`` and ``anira_handler_set_backend`` are
   ``[thread-safe]`` and ``ANIRA_NONBLOCKING``. They return their status and record a refusal in
   ``anira_handler_rt_error`` (:ref:`usage-variant-switch`).
 - ``anira_handler_add_variant`` and ``anira_handler_remove_variant`` are **control entries**, like

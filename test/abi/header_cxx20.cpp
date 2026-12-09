@@ -600,8 +600,8 @@ anira_status hard_entries_probe(anira::InferenceHandler& handler) noexcept ANIRA
     status = ANIRA_FAILED(status) ? status : handler.get_available_samples(0, 0, &available);
     handler.reset();
     status = ANIRA_FAILED(status) ? status : handler.set_plan(handler.get_plan());
-    // The selection by its axes: the model that runs, the backend it runs on.
-    status = ANIRA_FAILED(status) ? status : handler.set_model(0);
+    // The selection by its axes: the variant that runs, the backend it runs on.
+    status = ANIRA_FAILED(status) ? status : handler.set_variant(0);
     status =
         ANIRA_FAILED(status) ? status : handler.set_backend({.engine = ANIRA_ENGINE_ONNXRUNTIME});
     anira::log_rt(ANIRA_LOG_INFO, "probe", "the hard entries", 1, 2);
@@ -616,7 +616,7 @@ static_assert(
     !noexcept(std::declval<anira::InferenceHandler&>().remove_variant(0U)) &&
     !noexcept(std::declval<anira::InferenceHandler&>().prepare(
         std::declval<const anira::ContractHandle&>())) &&
-    noexcept(std::declval<anira::InferenceHandler&>().set_model(0U)) &&
+    noexcept(std::declval<anira::InferenceHandler&>().set_variant(0U)) &&
     noexcept(std::declval<anira::InferenceHandler&>().set_backend(anira::PlanQuery::Backend{})));
 static_assert(
     std::is_same_v<decltype(std::declval<anira::InferenceHandler&>().add_variant(

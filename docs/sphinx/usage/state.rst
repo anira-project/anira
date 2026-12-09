@@ -75,7 +75,7 @@ switch does to it depends on which axis of the selection moves:
 - **Another backend of the same variant** (``set_backend``, or ``set_plan`` inside one variant):
   the state is kept. The next inference reads what the last one produced, whichever plan produced
   it.
-- **Another variant** (``set_model``, or ``set_plan`` across variants): the contract's
+- **Another variant** (``set_variant``, or ``set_plan`` across variants): the contract's
   ``variant_state`` decides (:ref:`usage-variant-state`). Under ``ANIRA_VARIANT_STATE_FRESH``, the
   default, every State input reads zeros at the first inference on the other variant, as after a
   ``reset``. Under ``ANIRA_VARIANT_STATE_KEEP`` the other variant reads the state the previous one
