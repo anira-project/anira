@@ -1201,6 +1201,67 @@ TEST(VariantSet, AnAddedVariantThatDiffersInItsLatencyOrItsSpeedOnlyWarns) {
     EXPECT_GE(rows[2].measured_ms, k_budget_ms * 5.0);
 }
 
+// An added plan's measurement is the record a prepare writes for a plan, under the add's own
+// subject (the variant, the plan's index and its entry): a pass with its mode and its
+// inferences, which ran beside the playing stream; the model's figure where the index has one
+// (the same model added again); and no warm-up under a contract without one.
+TEST(VariantSet, AnAddWritesThePreparesMeasurementRecordForEachOfItsPlans) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    const anira::ModelConfig four = gain_model("4");
+
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one}, nullptr, ANIRA_LOG_INFO);
+    ASSERT_EQ(rig.prepare(set_contract()), ANIRA_OK) << rig.m_message;
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(variant, 2U);
+    ASSERT_EQ(rig.prepare(set_contract(0)), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(rig.add(four, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(variant, 3U);
+    anira_drain_log();
+    const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+    ASSERT_EQ(rows.size(), 4U);
+    EXPECT_EQ(rows[3].rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+#ifdef ENABLE_LOGGING
+    // A pass: one text behind the two subjects, and where each pass ran.
+    const std::string pass =
+        "): warm-up fixed, " + std::to_string(k_warmup) + " inferences; measured ";
+    const char* at_prepare = " on the inference threads; real-time factor ";
+    ASSERT_EQ(anira_test::count_records(collector, at_prepare, "native"), 1U);
+    const std::string prepared = anira_test::find_record(collector, at_prepare, "native").m_message;
+    expect_contains(prepared, "anira_handler_prepare: plan 0 (");
+    expect_contains(prepared, pass);
+    const char* at_add = " on the inference threads, beside the playing stream; real-time factor ";
+    ASSERT_EQ(anira_test::count_records(collector, at_add, "native"), 1U);
+    const std::string added = anira_test::find_record(collector, at_add, "native").m_message;
+    expect_contains(added, "anira_handler_add_variant: variants[1]: plan 1 (models[0] on ");
+    expect_contains(added, pass);
+    expect_contains(added, " parallel inference");
+    expect_contains(added, "(load ");
+
+    // The same model again: its figure, with the pass that measured it and its age.
+    const char* figure = "the model's figure from an earlier prepare (";
+    ASSERT_EQ(anira_test::count_records(collector, figure, "native"), 1U);
+    const std::string reused = anira_test::find_record(collector, figure, "native").m_message;
+    expect_contains(reused, "anira_handler_add_variant: variants[2]: plan 2 (models[0] on ");
+    expect_contains(reused, "(" + std::to_string(k_warmup) + " inferences, ");
+    expect_contains(reused, " s ago): ");
+
+    // Without a warm-up: the factor of the explicit budget (1 ms of a hop of 10 ms).
+    const char* unmeasured = "anira_handler_add_variant: variants[3]: plan 3 (models[0] on ";
+    ASSERT_EQ(anira_test::count_records(collector, unmeasured, "native"), 1U);
+    const anira_test::RecordCollector::Record record =
+        anira_test::find_record(collector, unmeasured, "native");
+    expect_contains(record.m_message, "): no warm-up; real-time factor 0.10 of ");
+    expect_contains(record.m_message, " from the explicit budget 1.000 ms: unmeasured");
+    EXPECT_EQ(record.m_level, static_cast<uint32_t>(ANIRA_LOG_INFO));
+#endif
+}
+
 // ==== the control lock ========================================================================
 
 // What an engine's prepare may call on the handler it is prepared for, inside a plain prepare

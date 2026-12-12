@@ -486,6 +486,8 @@ the call, in order:
   variant has, and no phase of it runs for the build. The figure of an added plan is therefore the
   engine's alone, without the processor's ``before_inference`` and ``after_inference``; a figure
   an earlier prepare measured with them is reused, and the next prepare measures the whole.
+- **It logs** one measurement record per added plan, the record a prepare writes for a plan
+  (:ref:`logging-prepare`): Info, and Warning for a marginal or not real-time plan.
 - **A failed add publishes nothing** and releases what it built: the report, the plan count, the
   latency, the entry count and ``rt_error()`` are as before the call.
 - **Refused** with ``ANIRA_ERROR_CONFIG``: a rule the model breaks, another form, a variant

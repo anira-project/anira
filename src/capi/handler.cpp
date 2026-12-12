@@ -2514,17 +2514,106 @@ int verdict_rank(uint32_t verdict) {
         default: return 0;
     }
 }
+
+// One plan's measurement as a record of the group anira.capi, the same after a prepare and
+// after a live build: how the figure came about (a pass with its mode, its inferences and how
+// it ended; the model's figure from an earlier prepare with its age; or no warm-up), the figure
+// and its median, the real-time factor of the plan's parallel inferences, its load and the
+// verdict. Info, and Warning for a marginal or not real-time plan, so that a default run (log
+// level Warning) shows the problem without reading the report. `subject` names the entry and
+// the plan in front of the record, `info` is the plan's row, `measurement` what its entry
+// knows of the plan, and `pass_ran` says where a pass of that entry runs.
+void log_plan_measurement(const std::string& subject,
+                          const anira_plan_info& info,
+                          const PlanMeasurement& measurement,
+                          const char* pass_ran) {
+    const double load = info.rt_factor / static_cast<double>(info.rt_parallel);
+    const char* parallel = info.rt_parallel == 1 ? "parallel inference" : "parallel inferences";
+    if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
+        ANIRA_LOG_INFO(anira::log_group::k_capi,
+                       "%s: no warm-up; real-time factor %.2f of %u %s (load %.2f) from the "
+                       "explicit budget %.3f ms: unmeasured",
+                       subject.c_str(),
+                       info.rt_factor,
+                       info.rt_parallel,
+                       parallel,
+                       load,
+                       info.budget_ms);
+        return;
+    }
+    const bool reused = info.warmup_outcome == ANIRA_WARMUP_OUTCOME_REUSED;
+    // How the measurement ended: this pass's, or the stored one's for a reused figure.
+    const anira_warmup_outcome stored = measurement.m_figure.m_figure.m_outcome;
+    const bool fixed = stored == ANIRA_WARMUP_OUTCOME_FIXED;
+    const char* ended = stored == ANIRA_WARMUP_OUTCOME_CAPPED ? ", capped"
+                        : fixed                               ? ""
+                                                              : ", stable";
+    const int headroom = static_cast<int>(std::lround(std::max(0.0, 1.0 - load) * 100.0));
+    std::string verdict = rt_verdict_word(info.rt_verdict);
+    if (info.rt_verdict == ANIRA_RT_COMFORTABLE) {
+        verdict += " (" + std::to_string(headroom) + " % headroom)";
+    } else if (info.rt_verdict == ANIRA_RT_MARGINAL) {
+        verdict +=
+            " (" + std::to_string(headroom) + " % headroom); the stream may miss blocks under load";
+    } else {
+        verdict =
+            "NOT real-time on this machine; the stream will miss blocks, which on_miss "
+            "fills";
+    }
+    std::array<char, 512> line{};
+    if (reused) {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - measurement.m_figure.m_when);
+        static_cast<void>(std::snprintf(line.data(),
+                                        line.size(),
+                                        "%s: the model's figure from an earlier prepare (%u "
+                                        "inferences%s, %lld s ago): %.3f ms (median %.3f ms); "
+                                        "real-time factor %.2f of %u %s (load %.2f): %s",
+                                        subject.c_str(),
+                                        info.warmup_iterations,
+                                        ended,
+                                        static_cast<long long>(age.count()),
+                                        info.measured_ms,
+                                        info.median_ms,
+                                        info.rt_factor,
+                                        info.rt_parallel,
+                                        parallel,
+                                        load,
+                                        verdict.c_str()));
+    } else {
+        static_cast<void>(std::snprintf(line.data(),
+                                        line.size(),
+                                        "%s: warm-up %s, %u inferences%s; measured %.3f ms "
+                                        "(median %.3f ms) %s; real-time factor %.2f of %u %s "
+                                        "(load %.2f): %s",
+                                        subject.c_str(),
+                                        fixed ? "fixed" : "until_stable",
+                                        info.warmup_iterations,
+                                        ended,
+                                        info.measured_ms,
+                                        info.median_ms,
+                                        pass_ran,
+                                        info.rt_factor,
+                                        info.rt_parallel,
+                                        parallel,
+                                        load,
+                                        verdict.c_str()));
+    }
+    if (info.rt_verdict == ANIRA_RT_MARGINAL || info.rt_verdict == ANIRA_RT_NOT_REALTIME) {
+        ANIRA_LOG_WARNING(anira::log_group::k_capi, "%s", line.data());
+    } else {
+        ANIRA_LOG_INFO(anira::log_group::k_capi, "%s", line.data());
+    }
+}
 #endif
 
 // What prepare measured, as records of the group anira.capi, after the session's final sizing
-// and before the report's records. One per plan: the pass (its mode, its inferences, how it
-// ended), the figure and its median, the real-time factor of the session's parallel inferences,
-// its load and the verdict; Info, and Warning for a marginal or not real-time plan, so that a
-// default run (log level Warning) shows the problem without reading the report. A pass that did
-// not settle and an explicit budget below the plan's measurement are a Warning each. Then one
-// record for the session: its budget (the slowest plan's under MEASURED), the worst verdict, the
-// latency of every Streamed output and the entries; Warning when the pool cannot keep up with the
-// budget the session is sized for (one host block's burst, so the stream misses blocks).
+// and before the report's records. One per plan (log_plan_measurement), `measurements` holding
+// one entry per plan of the report; a pass that did not settle and an explicit budget below the
+// plan's measurement are a Warning each. Then one record for the session: its budget (the
+// slowest plan's under MEASURED), the worst verdict, the latency of every Streamed output and
+// the entries; Warning when the pool cannot keep up with the budget the session is sized for
+// (one host block's burst, so the stream misses blocks).
 void log_measurement([[maybe_unused]] const anira_handler& handler,
                      [[maybe_unused]] const std::vector<PlanMeasurement>& measurements) {
 #ifdef ENABLE_LOGGING
@@ -2542,103 +2631,16 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         const std::string provider =
             anira::capi::provider_label(static_cast<anira_provider>(info.provider),
                                         info.provider_id != nullptr ? info.provider_id : "");
-        const double load = info.rt_factor / static_cast<double>(info.rt_parallel);
-        const char* parallel = info.rt_parallel == 1 ? "parallel inference" : "parallel inferences";
-        if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
-            ANIRA_LOG_INFO(anira::log_group::k_capi,
-                           "anira_handler_prepare: plan %u (%s, %s): no warm-up; real-time factor "
-                           "%.2f of %u %s (load %.2f) from the explicit budget %.3f ms: unmeasured",
-                           i,
-                           engine.c_str(),
-                           provider.c_str(),
-                           info.rt_factor,
-                           info.rt_parallel,
-                           parallel,
-                           load,
-                           info.budget_ms);
-            continue;
-        }
-        const bool reused = info.warmup_outcome == ANIRA_WARMUP_OUTCOME_REUSED;
-        // How the measurement ended: this pass's, or the stored one's for a reused figure.
-        const anira_warmup_outcome stored =
-            i < measurements.size() ? measurements[i].m_figure.m_figure.m_outcome
-                                    : static_cast<anira_warmup_outcome>(info.warmup_outcome);
-        const bool fixed = stored == ANIRA_WARMUP_OUTCOME_FIXED;
-        const char* ended = stored == ANIRA_WARMUP_OUTCOME_CAPPED ? ", capped"
-                            : fixed                               ? ""
-                                                                  : ", stable";
-        const int headroom = static_cast<int>(std::lround(std::max(0.0, 1.0 - load) * 100.0));
-        std::string verdict = rt_verdict_word(info.rt_verdict);
-        if (info.rt_verdict == ANIRA_RT_COMFORTABLE) {
-            verdict += " (" + std::to_string(headroom) + " % headroom)";
-        } else if (info.rt_verdict == ANIRA_RT_MARGINAL) {
-            verdict += " (" + std::to_string(headroom) +
-                       " % headroom); the stream may miss blocks under load";
-        } else {
-            verdict =
-                "NOT real-time on this machine; the stream will miss blocks, which on_miss "
-                "fills";
-        }
-        const bool warn =
-            info.rt_verdict == ANIRA_RT_MARGINAL || info.rt_verdict == ANIRA_RT_NOT_REALTIME;
-        std::array<char, 512> line{};
-        if (reused) {
-            const auto age = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::steady_clock::now() - measurements[i].m_figure.m_when);
-            static_cast<void>(std::snprintf(line.data(),
-                                            line.size(),
-                                            "anira_handler_prepare: plan %u (%s, %s): the model's "
-                                            "figure from an earlier prepare (%u inferences%s, %lld "
-                                            "s ago): %.3f ms (median %.3f ms); real-time factor "
-                                            "%.2f of %u %s (load %.2f): %s",
-                                            i,
-                                            engine.c_str(),
-                                            provider.c_str(),
-                                            info.warmup_iterations,
-                                            ended,
-                                            static_cast<long long>(age.count()),
-                                            info.measured_ms,
-                                            info.median_ms,
-                                            info.rt_factor,
-                                            info.rt_parallel,
-                                            parallel,
-                                            load,
-                                            verdict.c_str()));
-        } else {
-            static_cast<void>(std::snprintf(line.data(),
-                                            line.size(),
-                                            "anira_handler_prepare: plan %u (%s, %s): warm-up %s, "
-                                            "%u inferences%s; measured %.3f ms (median %.3f ms) on "
-                                            "the inference threads; real-time factor %.2f of %u %s "
-                                            "(load %.2f): %s",
-                                            i,
-                                            engine.c_str(),
-                                            provider.c_str(),
-                                            fixed ? "fixed" : "until_stable",
-                                            info.warmup_iterations,
-                                            ended,
-                                            info.measured_ms,
-                                            info.median_ms,
-                                            info.rt_factor,
-                                            info.rt_parallel,
-                                            parallel,
-                                            load,
-                                            verdict.c_str()));
-        }
-        if (warn) {
-            ANIRA_LOG_WARNING(anira::log_group::k_capi, "%s", line.data());
-        } else {
-            ANIRA_LOG_INFO(anira::log_group::k_capi, "%s", line.data());
-        }
+        const std::string subject = "anira_handler_prepare: plan " + std::to_string(i) + " (" +
+                                    engine + ", " + provider + ")";
+        log_plan_measurement(subject, info, measurements[i], "on the inference threads");
+        if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
         // A pass that did not settle said so at the prepare that ran it; a reuse does not.
-        if (info.warmup_outcome == ANIRA_WARMUP_OUTCOME_CAPPED && i < measurements.size()) {
+        if (info.warmup_outcome == ANIRA_WARMUP_OUTCOME_CAPPED) {
             ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                              "anira_handler_prepare: plan %u (%s, %s): the warm-up did not settle "
-                              "in %u inferences (the last four %.3f-%.3f ms); %s their maximum, "
-                              "%.3f ms",
-                              i,
-                              engine.c_str(),
-                              provider.c_str(),
+                              "%s: the warm-up did not settle in %u inferences (the last four "
+                              "%.3f-%.3f ms); %s their maximum, %.3f ms",
+                              subject.c_str(),
                               info.warmup_iterations,
                               measurements[i].m_figure.m_figure.m_fastest_ms,
                               info.measured_ms,
@@ -2647,12 +2649,9 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         }
         if (!measured && info.measured_ms > info.budget_ms) {
             ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                              "anira_handler_prepare: plan %u (%s, %s): measured %.3f ms per "
-                              "inference, above the explicit budget %.3f ms; the latency is sized "
-                              "for %.3f ms",
-                              i,
-                              engine.c_str(),
-                              provider.c_str(),
+                              "%s: measured %.3f ms per inference, above the explicit budget "
+                              "%.3f ms; the latency is sized for %.3f ms",
+                              subject.c_str(),
                               info.measured_ms,
                               info.budget_ms,
                               info.budget_ms);
@@ -3495,10 +3494,10 @@ void warn_added_latency([[maybe_unused]] const anira_handler& handler,
 #endif
 }
 
-// What a live build measured, as records of the group anira.capi: one per added plan (Info;
-// Warning for a marginal or not real-time one, as at prepare), then one Warning per plan whose
-// inference time is above the budget the playing stream is sized for. `first` is the dense
-// index of the first added plan.
+// What a live build measured, as records of the group anira.capi: one per added plan, the
+// record a prepare writes for a plan (log_plan_measurement), under the variant, the plan's
+// index and its entry; then one Warning per plan whose inference time is above the budget the
+// playing stream is sized for. `first` is the dense index of the first added plan.
 void log_added_plans([[maybe_unused]] const anira_handler& handler,
                      [[maybe_unused]] const anira::SessionElement& live,
                      [[maybe_unused]] const std::vector<anira::capi::Plan>& plans,
@@ -3507,53 +3506,18 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
 #ifdef ENABLE_LOGGING
     for (size_t plan = 0; plan < plans.size(); ++plan) {
         const anira_plan_info& info = plans[plan].m_info;
-        const auto index = static_cast<unsigned int>(first + plan);
-        const std::string label = plan_label(handler, plans[plan]);
-        if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
-            ANIRA_LOG_INFO(anira::log_group::k_capi,
-                           "anira_handler_add_variant: variants[%u]: plan %u (%s): no warm-up; "
-                           "real-time factor %.2f of %u from the explicit budget %.3f ms: "
-                           "unmeasured",
-                           info.variant,
-                           index,
-                           label.c_str(),
-                           info.rt_factor,
-                           info.rt_parallel,
-                           info.budget_ms);
-            continue;
-        }
-        const bool reused = measurements[plan].m_source == PlanMeasurement::Source::Reused;
-        std::array<char, 512> line{};
-        static_cast<void>(std::snprintf(
-            line.data(),
-            line.size(),
-            "anira_handler_add_variant: variants[%u]: plan %u (%s): %s, %u "
-            "inferences: %.3f ms (median %.3f ms); real-time factor %.2f of %u "
-            "(load %.2f): %s",
-            info.variant,
-            index,
-            label.c_str(),
-            reused ? "the model's figure from an earlier prepare" : "warmed up beside the stream",
-            info.warmup_iterations,
-            info.measured_ms,
-            info.median_ms,
-            info.rt_factor,
-            info.rt_parallel,
-            info.rt_factor / static_cast<double>(info.rt_parallel),
-            rt_verdict_word(info.rt_verdict)));
-        if (info.rt_verdict == ANIRA_RT_MARGINAL || info.rt_verdict == ANIRA_RT_NOT_REALTIME) {
-            ANIRA_LOG_WARNING(anira::log_group::k_capi, "%s", line.data());
-        } else {
-            ANIRA_LOG_INFO(anira::log_group::k_capi, "%s", line.data());
-        }
-        if (info.measured_ms > live.m_budget_ms) {
+        const std::string subject =
+            "anira_handler_add_variant: variants[" + std::to_string(info.variant) + "]: plan " +
+            std::to_string(first + plan) + " (" + plan_label(handler, plans[plan]) + ")";
+        log_plan_measurement(subject,
+                             info,
+                             measurements[plan],
+                             "on the inference threads, beside the playing stream");
+        if (info.rt_verdict != ANIRA_RT_UNMEASURED && info.measured_ms > live.m_budget_ms) {
             ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                              "anira_handler_add_variant: variants[%u]: plan %u (%s) needs %.3f "
-                              "ms per inference, the stream is sized for %.3f ms; expect misses "
-                              "on it until the next prepare",
-                              info.variant,
-                              index,
-                              label.c_str(),
+                              "%s needs %.3f ms per inference, the stream is sized for %.3f ms; "
+                              "expect misses on it until the next prepare",
+                              subject.c_str(),
                               info.measured_ms,
                               live.m_budget_ms);
         }

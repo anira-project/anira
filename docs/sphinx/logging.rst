@@ -241,6 +241,19 @@ These lines come from different prepares; one prepare writes one measurement rec
 its Warnings, the session record and the report. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
+**An add.** ``anira_handler_add_variant`` on a prepared handler (:ref:`usage-variant-set`) writes the
+same measurement record for each plan it brings, at the same levels, under the variant, the plan's
+index and the plan's entry, and a pass of its own says that it ran beside the playing stream:
+
+.. code-block:: text
+
+    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads, beside the playing stream; real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
+    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
+    anira_handler_add_variant: variants[3]: plan 3 (models[0] on onnxruntime): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12) from the explicit budget 5.000 ms: unmeasured
+
+An add writes no session record (the stream's budget, latency and entries do not move in it), and
+its own two Warnings are in :ref:`usage-variant-cost`.
+
 Delivery
 --------
 
