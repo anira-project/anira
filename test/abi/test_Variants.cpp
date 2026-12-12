@@ -9,9 +9,9 @@
 //   the form rule       every variant derives the form of the first (anira::capi::
 //                       check_same_form): one refusal per property, each naming the variant, the
 //                       slot and the property, at create and again under the contract at prepare;
-//                       what is free per variant may differ;
-//   the warnings        differing internal latencies warn once and the largest is reported; the
-//                       stream is sized for the fewest instances and each row reports its own;
+//                       max_instances is a property of a shared stage, compared as declared, and
+//                       none of an exclusive one; what is free per variant may differ;
+//   the warnings        differing internal latencies warn once and the largest is reported;
 //   the switch          a stream that switches variants equals, block by block, the model that
 //                       was selected when the block was formed; nothing fills, the latency stays,
 //                       and a chunk in flight finishes on its variant;
@@ -935,6 +935,17 @@ std::vector<FormCase> form_cases() {
                      },
                      "variants[1]: the model state is stateful (an exclusive handler), but "
                      "stateless (a shared handler) in variants[0]"});
+    // As declared: the rig's pool has two threads, so the first variant's ANIRA_INSTANCES_AUTO
+    // would resolve to the second one's count.
+    cases.push_back({"max_instances",
+                     base,
+                     [] {
+                         anira::ModelConfig config = FormParts{}.model();
+                         config.max_instances(2);
+                         return config;
+                     },
+                     "variants[1]: the max_instances is 2, but ANIRA_INSTANCES_AUTO in "
+                     "variants[0]"});
     return cases;
 }
 
@@ -1018,15 +1029,140 @@ TEST(Variants, TheFormIsComparedAgainUnderTheContract) {
     EXPECT_EQ(alone.prepare(plain_contract()), ANIRA_OK) << alone.m_message;
 }
 
+// The variants of a shared stage declare one max_instances, because the latency is computed for
+// one instance count. The values are compared as declared: two counts are refused with both
+// named, and ANIRA_INSTANCES_AUTO matches ANIRA_INSTANCES_AUTO alone, also on a pool that
+// resolves it to the other variant's count. Variants that declare one value are that count
+// everywhere: the session's, every loaded model's and every row's.
+TEST(Variants, ASharedStageHasOneInstanceCount) {
+    const std::string rule =
+        "; every variant of an inference stage has the form of the first one "
+        "(a model of another form is another handler)";
+    const anira::ModelConfig two = factor_model("2", k_engine, 2);
+    const anira::ModelConfig three = factor_model("4", k_engine, 3);
+    const anira::ModelConfig left_to_pool = factor_model("8", k_engine, ANIRA_INSTANCES_AUTO);
+
+    // Two counts, on a pool that has the threads for either.
+    {
+        const Rig rig({&two, &three}, {}, nullptr, /*threads=*/4);
+        EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG);
+        expect_contains(rig.m_message,
+                        "variants[1]: the max_instances is 3, but 2 in variants[0]" + rule);
+        EXPECT_EQ(rig.h(), nullptr);
+    }
+
+    // The sentinel against a count, in either order, on a pool of two threads: each of the two
+    // alone runs two inferences at once there.
+    {
+        const Rig rig({&left_to_pool, &two});
+        EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG);
+        expect_contains(rig.m_message,
+                        "variants[1]: the max_instances is 2, but ANIRA_INSTANCES_AUTO in "
+                        "variants[0]" +
+                            rule);
+        const Rig swapped({&two, &left_to_pool});
+        EXPECT_EQ(swapped.m_status, ANIRA_ERROR_CONFIG);
+        expect_contains(swapped.m_message,
+                        "variants[1]: the max_instances is ANIRA_INSTANCES_AUTO, but 2 in "
+                        "variants[0]" +
+                            rule);
+        for (const anira::ModelConfig* model : {&left_to_pool, &two}) {
+            Rig alone({model});
+            ASSERT_EQ(alone.m_status, ANIRA_OK) << alone.m_message;
+            ASSERT_EQ(alone.prepare(plain_contract()), ANIRA_OK) << alone.m_message;
+            EXPECT_EQ(alone.plans().at(0).rt_parallel, 2U);
+        }
+    }
+
+    // One value in every variant: a count, then the sentinel, on a pool of four threads.
+    const anira::ModelConfig three_too = factor_model("2", k_engine, 3);
+    const anira::ModelConfig left_to_pool_too = factor_model("2", k_engine, ANIRA_INSTANCES_AUTO);
+    struct Accepted {
+        const char* m_what;
+        const anira::ModelConfig* m_first;
+        const anira::ModelConfig* m_second;
+        uint32_t m_instances;
+    };
+    for (const Accepted& accepted : {Accepted{.m_what = "both 3",
+                                              .m_first = &three,
+                                              .m_second = &three_too,
+                                              .m_instances = 3U},
+                                     Accepted{.m_what = "both left to the pool",
+                                              .m_first = &left_to_pool,
+                                              .m_second = &left_to_pool_too,
+                                              .m_instances = 4U}}) {
+        SCOPED_TRACE(accepted.m_what);
+        Rig rig({accepted.m_first, accepted.m_second}, {}, nullptr, /*threads=*/4);
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+        ASSERT_EQ(rig.prepare(plain_contract()), ANIRA_OK) << rig.m_message;
+        const std::vector<anira_plan_info> rows = rig.plans();
+        ASSERT_EQ(rows.size(), 2U);
+        const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.h());
+        ASSERT_NE(session, nullptr);
+        EXPECT_EQ(session->m_num_instances, accepted.m_instances);
+        for (uint32_t plan = 0; plan < rows.size(); ++plan) {
+            EXPECT_EQ(rows[plan].rt_parallel, accepted.m_instances) << "plan " << plan;
+            EXPECT_EQ(session->m_plans.at(plan)->m_loaded->model().m_instances,
+                      accepted.m_instances)
+                << "plan " << plan;
+        }
+    }
+}
+
+// An exclusive stage runs one inference at a time whatever its variants declare, so
+// max_instances is no property of its form: variants that differ in it are created and
+// prepared, each row reports one parallel inference, and no loaded model has a shared instance.
+// Exclusive by a declared State pair, and by a model declared stateful.
+TEST(Variants, AnExclusiveStageIgnoresMaxInstances) {
+    anira::ModelConfig paired_one = step_model("1");
+    paired_one.max_instances(1);
+    anira::ModelConfig paired_three = step_model("10");
+    paired_three.max_instances(3);
+    const anira::ModelConfig paired_left_to_pool = step_model("100");
+
+    anira::ModelConfig stateful_one = factor_model("2", k_engine, 1);
+    stateful_one.state(ANIRA_MODEL_STATEFUL);
+    anira::ModelConfig stateful_three = factor_model("4", k_engine, 3);
+    stateful_three.state(ANIRA_MODEL_STATEFUL);
+    anira::ModelConfig stateful_left_to_pool = factor_model("8", k_engine, ANIRA_INSTANCES_AUTO);
+    stateful_left_to_pool.state(ANIRA_MODEL_STATEFUL);
+
+    struct Stage {
+        const char* m_what;
+        std::vector<const anira::ModelConfig*> m_variants;
+    };
+    for (const Stage& stage :
+         {Stage{.m_what = "a declared State pair",
+                .m_variants = {&paired_one, &paired_three, &paired_left_to_pool}},
+          Stage{.m_what = "a stateful model",
+                .m_variants = {&stateful_one, &stateful_three, &stateful_left_to_pool}}}) {
+        SCOPED_TRACE(stage.m_what);
+        Rig rig(stage.m_variants, {}, nullptr, /*threads=*/4);
+        ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
+        ASSERT_EQ(rig.prepare(plain_contract()), ANIRA_OK) << rig.m_message;
+        const std::vector<anira_plan_info> rows = rig.plans();
+        ASSERT_EQ(rows.size(), 3U);
+        const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.h());
+        ASSERT_NE(session, nullptr);
+        EXPECT_TRUE(session->exclusive());
+        EXPECT_EQ(session->m_num_instances, 1U);
+        for (uint32_t plan = 0; plan < rows.size(); ++plan) {
+            EXPECT_EQ(rows[plan].variant, plan);
+            EXPECT_EQ(rows[plan].rt_parallel, 1U) << "plan " << plan;
+            EXPECT_EQ(session->m_plans.at(plan)->m_loaded->model().m_instances, 0U)
+                << "plan " << plan;
+        }
+    }
+}
+
 // What is free per variant: the entries (their number, engines, providers and files), an
-// entry's layout and binding name, the default engine, max_instances, and how a window is
-// spelled (declared against derived from the Time extent, which resolve to the same one).
+// entry's layout and binding name, the default engine, and how a window is spelled (declared
+// against derived from the Time extent, which resolve to the same one).
 TEST(Variants, WhatIsFreePerVariantMayDiffer) {
     anira::ModelConfig first;
     first.add_model_path(k_engine, "2");
     first.input(anira_test::stream_tensor("in", 1, k_block, k_block));
     first.output(anira_test::stream_tensor("out", 1, k_block, k_block));
-    first.max_instances(1);
 
     anira::ModelConfig second;
     second.add_model_path(k_other_engine, "4");
@@ -1040,28 +1176,19 @@ TEST(Variants, WhatIsFreePerVariantMayDiffer) {
     second.tensor_name(laid_out, "in", "the_exports_input");
     const std::array<uint32_t, 2> time_first{1, 0};
     second.tensor_layout(laid_out, "in", time_first);
-    second.max_instances(3);
 
-    Rig rig({&first, &second}, {}, nullptr, /*threads=*/4);
+    Rig rig({&first, &second});
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
     ASSERT_EQ(rig.prepare(plain_contract()), ANIRA_OK) << rig.m_message;
     const std::vector<anira_plan_info> rows = rig.plans();
     ASSERT_EQ(rows.size(), 3U);
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U) << "the start is the first variant's";
 
-    // The instances: each row reports its own variant's, the stream is sized for the fewest.
-    EXPECT_EQ(rows[0].rt_parallel, 1U);
-    EXPECT_EQ(rows[1].rt_parallel, 3U);
-    EXPECT_EQ(rows[2].rt_parallel, 3U);
-    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.h());
-    ASSERT_NE(session, nullptr);
-    EXPECT_EQ(session->m_num_instances, 1U);
-    EXPECT_EQ(session->m_plans.at(0)->m_loaded->model().m_instances, 1U);
-    EXPECT_EQ(session->m_plans.at(2)->m_loaded->model().m_instances, 3U);
-    Rig fewest({&first}, {}, nullptr, /*threads=*/4);
-    ASSERT_EQ(fewest.prepare(plain_contract()), ANIRA_OK) << fewest.m_message;
-    EXPECT_EQ(anira_handler_get_latency(rig.h(), 0), anira_handler_get_latency(fewest.h(), 0));
-    EXPECT_EQ(anira_handler_num_entries(rig.h()), anira_handler_num_entries(fewest.h()));
+    // None of it is the stream's: the handler is sized as one over the first variant alone.
+    Rig alone({&first});
+    ASSERT_EQ(alone.prepare(plain_contract()), ANIRA_OK) << alone.m_message;
+    EXPECT_EQ(anira_handler_get_latency(rig.h(), 0), anira_handler_get_latency(alone.h(), 0));
+    EXPECT_EQ(anira_handler_num_entries(rig.h()), anira_handler_num_entries(alone.h()));
 
     // Whether a window was derived is the plan's own variant's.
     const anira_plan_report* report = anira_handler_plan_report(rig.h());
@@ -1108,7 +1235,7 @@ TEST(Variants, TheLargestInternalLatencyIsReportedWithOneWarning) {
     late.input(anira_test::stream_tensor("in", 1, k_block, k_block));
     late.output(anira_test::stream_tensor("out", 1, k_block, k_block)
                     .latency(static_cast<int64_t>(k_internal)));
-    late.max_instances(2);
+    late.max_instances(2);  // what factor_model() declares: the form has one max_instances
 
     anira_drain_log();
     RecordCollector collector;
@@ -1300,17 +1427,16 @@ TEST(Variants, EveryPlanOfEveryVariantIsWarmedUp) {
 // The bundled CNN twice, as two variants, on every built-in engine of the build: a stream that
 // moves to the next plan after every block (the other variant, the next engine) is, block by
 // block, the model of the block's plan run directly on the window anira's default fill builds
-// (anira_test::EngineOracle), behind the latency priming. The two variants allow different
-// instance counts, so each is a loaded model of its own.
+// (anira_test::EngineOracle), behind the latency priming. The two variants are one model file
+// loaded twice, equal in everything an engine loads, so the plans of both on one engine run one
+// loaded model of the pool, each on a prepared handle of its own.
 TEST(Variants, ABundledModelTwiceRunsOnEveryEngine) {
     constexpr size_t k_cnn_block = 2048;
     constexpr size_t k_cnn_window = 15380;
     const std::vector<anira_backend_id> candidates = anira_test::engine_candidates();
     if (candidates.empty()) { GTEST_SKIP() << "no built-in engine in this build"; }
-    anira::ModelConfig first = anira_test::cnn_model();
-    first.max_instances(2);
-    anira::ModelConfig second = anira_test::cnn_model();
-    second.max_instances(1);
+    const anira::ModelConfig first = anira_test::cnn_model();
+    const anira::ModelConfig second = anira_test::cnn_model();
     Rig rig({&first, &second}, candidates);
     ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
     ASSERT_EQ(rig.prepare(anira_test::file_contract(k_cnn_contract_json, k_cnn_block)), ANIRA_OK)
@@ -1325,8 +1451,15 @@ TEST(Variants, ABundledModelTwiceRunsOnEveryEngine) {
     for (uint32_t plan = 0; plan < rows.size(); ++plan) {
         EXPECT_EQ(rows[plan].variant, plan / per_variant) << "plan " << plan;
     }
-    EXPECT_NE(session->m_plans.at(0)->m_loaded, session->m_plans.at(per_variant)->m_loaded)
-        << "the two variants are two loaded models";
+    for (uint32_t engine = 0; engine < per_variant; ++engine) {
+        const anira::SessionElement::PlanSlot& of_first = *session->m_plans.at(engine);
+        const anira::SessionElement::PlanSlot& of_second =
+            *session->m_plans.at(per_variant + engine);
+        EXPECT_EQ(of_first.m_loaded, of_second.m_loaded)
+            << "the two variants' plans on engine " << engine << " are two loaded models";
+        EXPECT_NE(of_first.m_prepared, nullptr) << "variant 0 on engine " << engine;
+        EXPECT_NE(of_second.m_prepared, nullptr) << "variant 1 on engine " << engine;
+    }
     const uint32_t latency = anira_handler_get_latency(h, 0);
 
     // Variant 0 on engine e, then variant 1 on it, for every engine, twice over.

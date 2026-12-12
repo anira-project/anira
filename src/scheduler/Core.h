@@ -122,11 +122,11 @@ public:
      * @brief Creates and registers a new inference session
      *
      * Applies or reconciles the given context config (see the class description), resolves
-     * the session's instance count (1 for an exclusive session, else the fewest max_instances
-     * of the handler's variants, VariantBounds::m_max_instances: ANIRA_INSTANCES_AUTO becomes
+     * the session's instance count (1 for an exclusive session, else the max_instances the
+     * handler's variants declare, VariantBounds::m_max_instances: ANIRA_INSTANCES_AUTO becomes
      * the pool's size, at least 1, and a count above the pool's size is clamped to it, with a
-     * warning; every request's instance count, its own variant's, takes the same rule), builds
-     * the
+     * warning; every request's instance count, its own variant's, takes the same rule, and
+     * the variants of a shared handler declare one value), builds the
      * session over the handler's processor runner and configuration, builds its plan table
      * from the requests (one plan per request, in order: a built-in or a registered engine's
      * loaded model is taken from the pool when an equal one exists there and loaded once
@@ -142,7 +142,7 @@ public:
      * @param processor The handler's processor runner: the phases of every chunk, and the port
      * vectors that hold the session's rings
      * @param bounds What sizes the session over the handler's variants: the largest internal
-     * latency per output and the fewest instances (VariantBounds), copied
+     * latency per output and the instances they declare (VariantBounds), copied
      * @param derived The form of the stream: what the validator derived for the handler's
      * variants under the contract, read by the session
      * @param hard The Hard half of the contract of the prepare, read by the session (the two

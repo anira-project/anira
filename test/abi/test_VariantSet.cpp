@@ -16,6 +16,8 @@
 //   a failed add        a form difference, a model that does not load, a plan whose alignment the
 //                       playing stream's chunks lack: the report, the counts, the latency, the
 //                       entry count and rt_error are as before, and every load has its unload;
+//   the instances       an added variant declares the max_instances of a shared handler's
+//                       variants, compared as declared, and any value on an exclusive handler;
 //   an unprepared one   the variant joins the pipeline copy, and the next prepare builds it;
 //   the warnings        an internal latency other than the reported one, and a plan slower than
 //                       the budget the stream is sized for, are one Warning each;
@@ -74,6 +76,7 @@
 
 #include "../../extras/models/model_files.h"
 #include "../support/log_record_collector.h"
+#include "engines/Adapter.h"  // IWYU pragma: keep (the complete engine::Loaded)
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
@@ -958,6 +961,90 @@ TEST(VariantSet, AFailedAddLeavesTheHandlerAsItWas) {
     EXPECT_EQ(variant, 1U);
 }
 
+// An added variant declares the max_instances of the handler's variants, on an unprepared
+// handler as on a prepared one: another count, and ANIRA_INSTANCES_AUTO beside the count this
+// pool resolves it to, are ANIRA_ERROR_CONFIG naming both values before anything loads, and the
+// handler is as it was. A variant of the handler's value is added, and its plan runs as many
+// inferences at once as the plan the handler had.
+TEST(VariantSet, AnAddedVariantDeclaresTheInstancesOfTheStage) {
+    const anira::ModelConfig one = gain_model("1");  // max_instances 2, on a pool of two threads
+    anira::ModelConfig fewer = gain_model("2");
+    fewer.max_instances(1);
+    anira::ModelConfig left_to_pool = gain_model("3");
+    left_to_pool.max_instances(ANIRA_INSTANCES_AUTO);
+    const anira::ModelConfig alike = gain_model("4");
+
+    for (const bool prepared : {false, true}) {
+        SCOPED_TRACE(prepared ? "a prepared handler" : "an unprepared handler");
+        SetRig rig({&one});
+        if (prepared) { ASSERT_EQ(rig.prepare(set_contract()), ANIRA_OK) << rig.m_message; }
+        const HandlerState before(rig);
+        const int loads = rig.m_engine.m_loads.load();
+        uint32_t variant = 99;
+
+        EXPECT_EQ(rig.add(fewer, &variant), ANIRA_ERROR_CONFIG);
+        expect_contains(rig.m_message,
+                        "variants[1]: the max_instances is 1, but 2 in variants[0]; every variant "
+                        "of an inference stage has the form of the first one");
+        expect_unchanged(rig, before);
+
+        EXPECT_EQ(rig.add(left_to_pool, &variant), ANIRA_ERROR_CONFIG);
+        expect_contains(rig.m_message,
+                        "variants[1]: the max_instances is ANIRA_INSTANCES_AUTO, but 2 in "
+                        "variants[0]; every variant of an inference stage has the form of the "
+                        "first one");
+        expect_unchanged(rig, before);
+        EXPECT_EQ(variant, 99U) << "a refused add wrote the index";
+        EXPECT_EQ(rig.m_engine.m_loads.load(), loads) << "a refused add loaded a model";
+
+        ASSERT_EQ(rig.add(alike, &variant), ANIRA_OK) << rig.m_message;
+        EXPECT_EQ(variant, 1U);
+        if (!prepared) { ASSERT_EQ(rig.prepare(set_contract()), ANIRA_OK) << rig.m_message; }
+        const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+        ASSERT_EQ(rows.size(), 2U);
+        EXPECT_EQ(rows[0].rt_parallel, 2U);
+        EXPECT_EQ(rows[1].rt_parallel, rows[0].rt_parallel);
+        const std::shared_ptr<SessionElement> session = anira_test::session_of(rig.h());
+        ASSERT_NE(session, nullptr);
+        EXPECT_EQ(session->m_num_instances, 2U);
+        EXPECT_EQ(session->m_plans.at(1)->m_loaded->model().m_instances, 2U);
+    }
+}
+
+// An exclusive handler (a declared State pair) runs one inference at a time whatever its
+// variants declare, so an added variant may declare any max_instances, on an unprepared handler
+// as on a prepared one: its plan runs one inference at a time, like the handler's.
+TEST(VariantSet, AnAddToAnExclusiveHandlerIgnoresMaxInstances) {
+    const anira::ModelConfig one = state_model("1");  // ANIRA_INSTANCES_AUTO
+    anira::ModelConfig single = state_model("2");
+    single.max_instances(1);
+    anira::ModelConfig three = state_model("3");
+    three.max_instances(3);
+
+    for (const bool prepared : {false, true}) {
+        SCOPED_TRACE(prepared ? "a prepared handler" : "an unprepared handler");
+        SetRig rig({&one});
+        rig.m_engine.m_stateful = true;
+        if (prepared) { ASSERT_EQ(rig.prepare(set_contract()), ANIRA_OK) << rig.m_message; }
+        uint32_t variant = 0;
+        ASSERT_EQ(rig.add(single, &variant), ANIRA_OK) << rig.m_message;
+        EXPECT_EQ(variant, 1U);
+        ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
+        EXPECT_EQ(variant, 2U);
+        if (!prepared) { ASSERT_EQ(rig.prepare(set_contract()), ANIRA_OK) << rig.m_message; }
+        const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+        ASSERT_EQ(rows.size(), 3U);
+        for (uint32_t plan = 0; plan < rows.size(); ++plan) {
+            EXPECT_EQ(rows[plan].variant, plan);
+            EXPECT_EQ(rows[plan].rt_parallel, 1U) << "plan " << plan;
+        }
+        const std::shared_ptr<SessionElement> session = anira_test::session_of(rig.h());
+        ASSERT_NE(session, nullptr);
+        EXPECT_TRUE(session->exclusive());
+        EXPECT_EQ(session->m_num_instances, 1U);
+    }
+}
+
 // Under named candidates the set is the pipeline's and does not grow: a variant whose entries
 // run on none of them has no plan and is refused, and one that runs on a candidate is added.
 TEST(VariantSet, AVariantNoNamedCandidateRunsIsRefused) {
@@ -1163,7 +1250,7 @@ TEST(VariantSet, AnAddedVariantThatDiffersInItsLatencyOrItsSpeedOnlyWarns) {
     late.add_model_path(k_engine, "2");
     late.input(anira_test::stream_tensor("in", 1, k_hop, k_hop));
     late.output(anira_test::stream_tensor("out", 1, k_hop, k_hop).latency(k_internal));
-    late.max_instances(2);
+    late.max_instances(2);  // what gain_model() declares: the form has one max_instances
     const anira::ModelConfig slow = gain_model("3");
 
     anira_drain_log();

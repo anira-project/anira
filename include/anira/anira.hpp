@@ -1779,7 +1779,8 @@ public:
     }
     /// The shared instances of a stateless model, at least 1, or ANIRA_INSTANCES_AUTO (the
     /// default): as many as the inference pool has threads. Each is a full copy of the model in
-    /// memory; 1 keeps one.
+    /// memory; 1 keeps one. The variants of one inference stage declare the same value, unless
+    /// their handler is exclusive (Pipeline::add_inference).
     ModelConfig& max_instances(uint32_t value) {
         detail::check(anira_model_config_set_max_instances(m_config, value),
                       "anira_model_config_set_max_instances");
@@ -3780,8 +3781,11 @@ public:
      * together and runs them in one stream; the plan table spans them in this order
      * (anira_plan_info.variant is the position here), and InferenceHandler::set_plan switches
      * between them while audio runs. Free per variant: its model entries, layouts and binding
-     * names, extensions, default engine and provider, max_instances and the internal latency (the
-     * handler reports the largest per output; the stream is sized for the fewest instances).
+     * names, extensions, default engine and provider and the internal latency (the handler
+     * reports the largest per output). max_instances is part of the form unless the handler is
+     * exclusive (a stateful model or a declared State pair): the variants declare one value,
+     * compared as declared (ANIRA_INSTANCES_AUTO matches ANIRA_INSTANCES_AUTO alone), because
+     * the latency is computed for one instance count.
      * Empty candidates are the default set over the entries of every variant. A handler's
      * variants also change after its creation: InferenceHandler::add_variant and
      * remove_variant, on a prepared handler while its stream plays.

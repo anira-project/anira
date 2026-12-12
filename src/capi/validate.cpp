@@ -1212,6 +1212,21 @@ void check_same_form(const anira_model_config& first,
                    exclusivity(other_derived.m_exclusive),
                    exclusivity(first_derived.m_exclusive));
     }
+    // The shared instances, as declared: the latency is computed for one count, so a shared
+    // handler has one (ANIRA_INSTANCES_AUTO equals itself alone, whatever count the pool would
+    // resolve it to). An exclusive handler runs one inference at a time whatever its variants
+    // declare, and both are of one kind here.
+    if (!first_derived.m_exclusive && other.m_max_instances != first.m_max_instances) {
+        const auto instances_text = [](uint32_t max_instances) {
+            return max_instances == ANIRA_INSTANCES_AUTO ? std::string("ANIRA_INSTANCES_AUTO")
+                                                         : std::to_string(max_instances);
+        };
+        form_error(variant,
+                   {},
+                   "max_instances",
+                   instances_text(other.m_max_instances),
+                   instances_text(first.m_max_instances));
+    }
 }
 
 Derived form_of(const Derived& derived) {

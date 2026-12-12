@@ -2889,7 +2889,9 @@ export class AniraBindings {
    * The ceiling within which the planner allocates lanes and pool instances (v2's
    * num_parallel_processors). Each instance is a full copy of the model in memory; set 1
    * to keep one. A stateful model (or one with a declared State pair) has no shared
-   * instance whatever it says: each of its handlers runs on its own.
+   * instance whatever it says: each of its handlers runs on its own. The variants of one
+   * inference stage declare the same value, unless their handler is exclusive (the form
+   * rule of anira_pipeline_add_inference).
    *
    * @param config The config.
    * @param max_instances Memory ceiling of loaded model instances; >= 1, or
@@ -5298,37 +5300,41 @@ export class AniraBindings {
    * between them while audio runs, as it switches backends (anira_handler_set_plan). The
    * form rule, checked at anira_handler_create on the configurations alone and at
    * anira_handler_prepare under the contract (ANIRA_ERROR_CONFIG naming the variant, the
-   * side, the slot, the tensor's canonical name, the property and both values): every
-   * variant has the first one's number of tensors per side and, at every position, its
-   * role, canonical name, dtype, resolved extents, channel count, window in effect
-   * (minimum, maximum, overlap and the value a flexible one is pinned to), hop and Time
-   * axis; its anchor; its State pairs; and whether its handler is exclusive (a stateful
-   * model or a declared State pair). The comparison is on the resolved quantities, so two
-   * files that spell one window differently are variants. Free per variant: its model
-   * entries (engines, providers, files or bytes), their layouts and tensor binding names,
-   * its extensions, default_engine and default_provider, max_instances and the internal
-   * latency. A model of another form is another handler. Two differences only warn: the
-   * handler reports the largest internal latency per output over the variants, and a
-   * variant with less plays that many samples early (one Warning at prepare naming the
-   * variants and the figures); the stream is sized for the fewest instances any variant
-   * allows (anira_plan_info.rt_parallel is each plan's own). One plan is compiled per
-   * variant, model entry of that variant and candidate that names its engine and a
-   * provider it accepts (anira_handler_prepare; the plan table is in variant order, then
-   * entry order and, within an entry, candidate order, an equal provider once), so one
-   * entry under two providers of its engine is two plans, and two variants on one backend
-   * are two plans, which anira_handler_set_plan switches between; a candidate without an
-   * entry is not a plan and not an error; a variant whose entries match no candidate is
-   * ANIRA_ERROR_CONFIG at anira_handler_create, naming the variant. Every variant stays
-   * loaded for as long as the handler is prepared. The structure of every variant (axes,
-   * roles, windows, layouts, the engines of the named candidates against this build, the
-   * extensions on the model and its specs) is checked at anira_handler_create; the
-   * contract rules at prepare. A custom engine is part of this inference stage and never
-   * a processor of its own: it is one more implementation a candidate's engine_id
-   * resolves to, added to the pipeline with anira_pipeline_add_engine (before or after
-   * this call), and its call runs in ANIRA_PHASE_INFERENCE like a built-in engine's; an
-   * entry whose id no engine of the pipeline serves is ANIRA_ERROR_NOT_SUPPORTED at
-   * anira_handler_create: every custom id, anira.v2.custom included, needs an engine on
-   * the pipeline.
+   * property and both values, and for a tensor's property the side, the slot and the
+   * tensor's canonical name): every variant has the first one's number of tensors per
+   * side and, at every position, its role, canonical name, dtype, resolved extents,
+   * channel count, window in effect (minimum, maximum, overlap and the value a flexible
+   * one is pinned to), hop and Time axis; its anchor; its State pairs; whether its
+   * handler is exclusive (a stateful model or a declared State pair); and, unless the
+   * handler is exclusive, its max_instances. The comparison is on the resolved
+   * quantities, so two files that spell one window differently are variants;
+   * max_instances alone is compared as declared, before the pool resolves it
+   * (ANIRA_INSTANCES_AUTO matches ANIRA_INSTANCES_AUTO alone): the latency is computed
+   * for one instance count, and a variant with fewer instances would run below it. An
+   * exclusive handler runs one inference at a time whatever its variants declare, so the
+   * value is not compared there. Free per variant: its model entries (engines, providers,
+   * files or bytes), their layouts and tensor binding names, its extensions,
+   * default_engine and default_provider and the internal latency. A model of another form
+   * is another handler. One difference only warns: the handler reports the largest
+   * internal latency per output over the variants, and a variant with less plays that
+   * many samples early (one Warning at prepare naming the variants and the figures). One
+   * plan is compiled per variant, model entry of that variant and candidate that names
+   * its engine and a provider it accepts (anira_handler_prepare; the plan table is in
+   * variant order, then entry order and, within an entry, candidate order, an equal
+   * provider once), so one entry under two providers of its engine is two plans, and two
+   * variants on one backend are two plans, which anira_handler_set_plan switches between;
+   * a candidate without an entry is not a plan and not an error; a variant whose entries
+   * match no candidate is ANIRA_ERROR_CONFIG at anira_handler_create, naming the variant.
+   * Every variant stays loaded for as long as the handler is prepared. The structure of
+   * every variant (axes, roles, windows, layouts, the engines of the named candidates
+   * against this build, the extensions on the model and its specs) is checked at
+   * anira_handler_create; the contract rules at prepare. A custom engine is part of this
+   * inference stage and never a processor of its own: it is one more implementation a
+   * candidate's engine_id resolves to, added to the pipeline with
+   * anira_pipeline_add_engine (before or after this call), and its call runs in
+   * ANIRA_PHASE_INFERENCE like a built-in engine's; an entry whose id no engine of the
+   * pipeline serves is ANIRA_ERROR_NOT_SUPPORTED at anira_handler_create: every custom
+   * id, anira.v2.custom included, needs an engine on the pipeline.
    *
    * @param pipeline The pipeline.
    * @param variants The model configurations the stage may run, copied, in the order that

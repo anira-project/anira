@@ -134,8 +134,8 @@ four inference times) and ``median_ms``. Beside it the **real-time factor** ``rt
 inference time (``measured_ms``, or ``budget_ms`` without a measurement) over the anchor's hop
 period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0 is an inference as long as the
 audio it produces. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler,
-else the instances of the plan's own variant), and
-the **load** ``rt_factor / rt_parallel`` the share of that capacity one hop takes.
+else the model's ``max_instances`` as the pool resolves it, one value for every variant of the
+stage), and the **load** ``rt_factor / rt_parallel`` the share of that capacity one hop takes.
 ``rt_verdict`` (``anira_rt_verdict``) applies anira's thresholds:
 
 .. list-table::
@@ -315,23 +315,31 @@ model files that spell one window differently are variants.
        dtype, the resolved extents, the channel count, the window in effect (minimum, maximum,
        overlap, the value a flexible one is pinned to), the hop and the Time axis; the anchor; the
        State pairs (which input is fed from which output); whether the handler is exclusive (a
-       stateful model or a declared State pair).
+       stateful model or a declared State pair); and, unless the handler is exclusive,
+       ``max_instances``.
    * - **Free per variant**
      - Its model entries (engines, providers, files or bytes), their layouts and tensor binding
-       names, its extensions, ``default_engine`` and ``default_provider``, ``max_instances``, the
-       internal latency (``latency`` on an output spec).
+       names, its extensions, ``default_engine`` and ``default_provider``, the internal latency
+       (``latency`` on an output spec).
    * - **Reported, not refused**
-     - Differing internal latencies, an added variant slower than the stream is sized for, and
-       differing ``max_instances`` (:ref:`usage-variant-cost`).
+     - Differing internal latencies and an added variant slower than the stream is sized for
+       (:ref:`usage-variant-cost`).
+
+``max_instances`` is compared as declared, before the pool resolves it: ``ANIRA_INSTANCES_AUTO``
+matches ``ANIRA_INSTANCES_AUTO`` alone, also where the pool would resolve it to the other variant's
+count. The latency is computed for one instance count (:doc:`../latency`, :math:`n`), and a variant
+with fewer instances would run below it. An exclusive handler runs one inference at a time whatever
+its variants declare, so the value is not compared there.
 
 The rule is checked three times: at ``anira_handler_create`` on the configurations alone (a
 flexible window is compared as the smallest anchor hop pins it), at ``anira_handler_prepare`` under
 the contract, and at ``anira_handler_add_variant``. A difference is ``ANIRA_ERROR_CONFIG``, and the
-message names the variant, the slot, the property and both values:
+message names the variant, the property and both values, and for a tensor's property its slot:
 
 .. code-block:: text
 
     variants[1]: input slot 0 'in': the hop is 512, but 256 in variants[0]; every variant of an inference stage has the form of the first one (a model of another form is another handler)
+    variants[1]: the max_instances is 2, but ANIRA_INSTANCES_AUTO in variants[0]; every variant of an inference stage has the form of the first one (a model of another form is another handler)
 
 Every message about one variant of a stage with several carries the prefix ``variants[i]:``; the
 messages of a stage with one variant are what they were.
@@ -564,9 +572,8 @@ when the removed variant had the largest internal latency.
 Warnings and cost
 ~~~~~~~~~~~~~~~~~
 
-What differs between variants without breaking the form rule is reported, never refused. The
-first three are one Warning record each, in the group ``anira.capi`` (:doc:`../logging`); the
-fourth is in the plan rows alone.
+What differs between variants without breaking the form rule is reported, never refused: one
+Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
 
 - **Internal latencies at prepare.** The handler reports the largest internal latency per output
   over its variants. A variant with less plays that many samples early against the reported
@@ -578,8 +585,6 @@ fourth is in the plan rows alone.
   last prepare: under a measured budget, the figure of the slowest plan it was prepared with. An
   added plan whose measured inference time is above that budget can miss blocks while it is
   selected, until a prepare sizes the stream again; its row carries its own figure and verdict.
-- ``max_instances``. The stream is sized for the fewest instances any variant allows, and each
-  plan row reports its own (``rt_parallel``).
 
 .. code-block:: text
 

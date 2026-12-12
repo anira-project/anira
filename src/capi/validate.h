@@ -230,13 +230,18 @@ void validate(const anira_model_config& model,
 /// per side and, at every position, the role, the canonical name, the dtype, the resolved extents,
 /// the channel count, the window in effect (its minimum, its maximum, the overlap and the
 /// value a flexible one is pinned to), the hop and the Time axis; then the anchor, the State
-/// pairs (which output feeds which input) and whether the handler is exclusive. The comparison
-/// is on the resolved quantities, so two configs that spell a window differently (declared
-/// against derived from the Time extent) and resolve to the same one are variants. Never
-/// compared, free per variant: the model entries (engines, providers, files or bytes), their
-/// layouts and binding names, the extensions, default_engine and default_provider,
-/// max_instances and the internal latency. Throws StatusError with ANIRA_ERROR_CONFIG naming
-/// the variant, the side, the slot, the tensor's canonical name, the property and both values.
+/// pairs (which output feeds which input) and whether the handler is exclusive; and, for a
+/// handler that is not exclusive, max_instances. The comparison is on the resolved quantities,
+/// so two configs that spell a window differently (declared against derived from the Time
+/// extent) and resolve to the same one are variants; max_instances alone is compared as
+/// declared, before the pool resolves it: ANIRA_INSTANCES_AUTO equals ANIRA_INSTANCES_AUTO and
+/// no count, since the latency is computed for one instance count and a variant with fewer
+/// would run below it. An exclusive handler runs one inference at a time whatever its variants
+/// declare, so the value is not compared there. Never compared, free per variant: the model
+/// entries (engines, providers, files or bytes), their layouts and binding names, the
+/// extensions, default_engine and default_provider and the internal latency. Throws
+/// StatusError with ANIRA_ERROR_CONFIG naming the variant, the property and both values, and
+/// for a tensor's property the side, the slot and the tensor's canonical name.
 /// `other_variant` and `first_variant` are the two variants' indices in the stage, which the
 /// message names them by: the first one is variant 0 unless a handler removed that one.
 void check_same_form(const anira_model_config& first,

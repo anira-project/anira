@@ -1240,12 +1240,16 @@ std::vector<anira::capi::Derived> validate_variants(const anira_pipeline& pipeli
 }
 
 // What sizes the session over the variants (anira::VariantBounds): per output the largest
-// internal latency any variant the pipeline has declares, and the fewest instances any of them
-// allows. The variants have one form, so every one has the first one's output count.
+// internal latency any variant the pipeline has declares, and the instances the variants
+// declare, read off the first one: the variants of a shared handler declare one max_instances
+// (the form rule, anira::capi::check_same_form), and an exclusive session, whose variants may
+// differ in it, never reads the figure. The variants have one form, so every one has the first
+// one's output count.
 anira::VariantBounds variant_bounds(const anira_pipeline& pipeline) {
+    const anira_model_config& first = pipeline.m_variants[pipeline.first_variant()];
     anira::VariantBounds bounds;
-    bounds.m_internal_latency.assign(pipeline.m_variants[pipeline.first_variant()].m_outputs.size(),
-                                     0);
+    bounds.m_internal_latency.assign(first.m_outputs.size(), 0);
+    bounds.m_max_instances = first.m_max_instances;
     for (size_t index = 0; index < pipeline.m_variants.size(); ++index) {
         if (!pipeline.has_variant(index)) { continue; }
         const anira_model_config& variant = pipeline.m_variants[index];
@@ -1256,7 +1260,6 @@ anira::VariantBounds variant_bounds(const anira_pipeline& pipeline) {
                 std::max(bounds.m_internal_latency[slot],
                          static_cast<size_t>(variant.m_outputs[slot].m_latency));
         }
-        bounds.m_max_instances = std::min(bounds.m_max_instances, variant.m_max_instances);
     }
     return bounds;
 }
@@ -2289,9 +2292,16 @@ void set_real_time(anira_plan_info& info,
 }
 
 // The inferences of one plan that run at once (anira_plan_info.rt_parallel): 1 for an exclusive
-// session, else the shared instances of the plan's loaded model (`loaded`), its own variant's
-// max_instances as the core resolved and clamped it. The session is sized for the fewest over
-// the variants (anira::VariantBounds), which is this figure in a stage of one variant.
+// session, else the shared instances of the plan's loaded model (`loaded`): the max_instances
+// its variant declares, as the core resolved it and clamped it to the pool when it built the
+// plan. The row reads the model's count because that is the plan's own fact: the instances its
+// jobs claim. The variants of a shared handler declare one value (the form rule,
+// anira::capi::check_same_form), and Core::create_session resolves the session's count and its
+// plans' by one rule against one pool size, so in the rows of a prepare the figure is the
+// session's count, the one the latency is computed for. A plan anira_handler_add_variant adds
+// is resolved in the build's session, against the pool as it is then: where the pool shrank
+// under the playing stream since its prepare (issue #211) the added model has fewer instances
+// than the playing session's count, and its row carries the model's.
 uint32_t parallel_of(const anira::SessionElement& session,
                      const anira::engine::Loaded* loaded) noexcept {
     if (session.exclusive() || loaded == nullptr) {
@@ -2912,7 +2922,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                         anira::capi::QueryUse::Reuse);
     }
     // What sizes the session over the variants: the largest internal latency per output (a
-    // difference is one Warning, never a refusal) and the fewest instances.
+    // difference is one Warning, never a refusal) and the instances they declare.
     const anira::VariantBounds bounds = variant_bounds(handler.m_pipeline);
     warn_internal_latencies(handler.m_pipeline, bounds);
     // The processor's init, once per registration, at the first prepare of a handler of the
@@ -3655,9 +3665,13 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
 
     // The build's session over the new variant's plans alone, sized by what the playing stream
     // is sized by (its instance count, its internal latency), so that it has the stream's entry
-    // count when it is prepared. Core::create_session loads the models (a model the pool has
-    // is shared) and makes the prepared handles of the built-in engines' plans. A plan above
-    // the contract's edge cost leaves the variant's table, as at prepare.
+    // count when it is prepared. The new variant of a shared handler declares the max_instances
+    // the stream's count was resolved from (the form rule, checked above), so its loaded models
+    // are resolved from the same value (parallel_of names the one case in which the result
+    // differs); an exclusive handler's count is 1 whatever a variant declares.
+    // Core::create_session loads the models (a model the pool has is shared) and makes the
+    // prepared handles of the built-in engines' plans. A plan above the contract's edge cost
+    // leaves the variant's table, as at prepare.
     const anira::VariantBounds bounds{.m_internal_latency = live.m_internal_latency,
                                       .m_max_instances = live.m_num_instances};
     BuildSession build(handler, model);

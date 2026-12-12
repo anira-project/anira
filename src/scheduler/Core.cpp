@@ -933,8 +933,9 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     const auto resolved_auto = static_cast<uint32_t>(std::max<size_t>(pool_size, 1));
     // An exclusive session runs one inference at a time: one instance, whatever the model
     // configs say (its loaded models have no shared call slot either, the requests' count of
-    // 0). A shared one is sized for the fewest instances any of its variants allows; each
-    // request keeps its own variant's count.
+    // 0). A shared one is sized for the instances its variants declare, one value for all of
+    // them (the form rule, capi::check_same_form); each request brings its own variant's
+    // count, the same value, and is resolved and clamped as the session is.
     uint32_t num_instances = derived.m_exclusive ? 1U : bounds.m_max_instances;
     if (num_instances == ANIRA_INSTANCES_AUTO) { num_instances = resolved_auto; }
     for (engine::PlanRequest& request : requests) {

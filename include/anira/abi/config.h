@@ -1577,7 +1577,9 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_state(anira_model_confi
  * @brief The ceiling within which the planner allocates lanes and pool instances (v2's
  * num_parallel_processors). Each instance is a full copy of the model in memory; set 1
  * to keep one. A stateful model (or one with a declared State pair) has no shared
- * instance whatever it says: each of its handlers runs on its own.
+ * instance whatever it says: each of its handlers runs on its own. The variants of one
+ * inference stage declare the same value, unless their handler is exclusive (the form
+ * rule of anira_pipeline_add_inference).
  * @param config The config.
  * @param max_instances Memory ceiling of loaded model instances; >= 1, or ANIRA_INSTANCES_AUTO
  *        (the default): the inference pool's thread count.

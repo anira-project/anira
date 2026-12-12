@@ -80,7 +80,8 @@ The model file
 
 A model file describes one model. The variants of an inference stage are one model file each,
 loaded into one ``ModelConfig`` each and handed to ``add_inference`` as a list
-(:ref:`usage-variants`); a set of variants has no file form.
+(:ref:`usage-variants`); a set of variants has no file form. The files of a stateless model's
+variants spell the same ``max_instances``, or all leave it out (:ref:`usage-variant-form`).
 
 The contract file
 -----------------

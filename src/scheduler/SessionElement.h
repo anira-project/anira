@@ -122,9 +122,11 @@ struct CustomLatencies {
  * @brief What a session is sized by over the variants of its handler's inference stage.
  *
  * The variants of a stage have one form (capi::check_same_form), which the session reads from
- * the handler's derivation, and differ in what the stream cannot see. Two of those figures size
- * the session, so the handler resolves them over every variant and hands them over as values:
- * the session holds no model config.
+ * the handler's derivation, and differ in what the stream cannot see. Two figures of the model
+ * configs size the session beside the form, and the handler hands them over as values: the
+ * session holds no model config. The internal latency is free per variant, so the handler
+ * resolves it over every variant; the instance count is part of the form of a shared handler,
+ * one value for every variant.
  */
 struct VariantBounds {
     /// Per output tensor: the model's own latency in samples of its stream (the spec's
@@ -132,10 +134,13 @@ struct VariantBounds {
     /// receive ring is primed without it, so a variant with less plays that many samples
     /// early. One entry per tensor of the output list; 0 for an output without a stream.
     std::vector<size_t> m_internal_latency;
-    /// The shared instances of a stateless model: the fewest any variant allows (its
-    /// max_instances), ANIRA_INSTANCES_AUTO when every variant leaves the count to the pool.
-    /// What Core::create_session resolves the session's instance count from; each plan's
-    /// loaded model keeps its own variant's count.
+    /// The shared instances of a stateless model: the max_instances the variants declare, one
+    /// value under the form rule (ANIRA_INSTANCES_AUTO: the count is left to the pool), or a
+    /// count resolved before (the playing session's, for the session
+    /// anira_handler_add_variant builds its plans in). What Core::create_session resolves the
+    /// session's instance count from, by the rule every plan's loaded model takes for the
+    /// value its variant declares. Not read for an exclusive session, whose variants may
+    /// differ in it.
     uint32_t m_max_instances = ANIRA_INSTANCES_AUTO;
 };
 
@@ -181,7 +186,7 @@ public:
      * @param hard The Hard half of the contract the handler is prepared under (it outlives the
      * session)
      * @param num_instances The instance count, resolved by Core::create_session (1 for an
-     * exclusive session, else the fewest max_instances of the handler's variants,
+     * exclusive session, else the max_instances the handler's variants declare,
      * ANIRA_INSTANCES_AUTO the pool's size, clamped to the pool)
      * @param producer_token Producer token bound to the global inference queue, moved into the
      * session (see m_producer_token)
@@ -1054,8 +1059,8 @@ public:
     const capi::Derived& m_derived;    ///< The form of the stream: what the validator derived
                                        ///< for the handler's variants under the contract
     const capi::HardContract& m_hard;  ///< The Hard half of the contract of the prepare
-    /// The instance count (Core::create_session: 1 for an exclusive session, else the fewest
-    /// any variant allows, ANIRA_INSTANCES_AUTO resolved and clamped to the pool): the count
+    /// The instance count (Core::create_session: 1 for an exclusive session, else the count the
+    /// variants declare, ANIRA_INSTANCES_AUTO resolved and clamped to the pool): the count
     /// the session is sized for (LatencyCalculator's n), and the pending dispatch queue of an
     /// exclusive session is sized by it.
     const uint32_t m_num_instances;
