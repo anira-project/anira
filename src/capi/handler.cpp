@@ -883,6 +883,19 @@ void zero_state_ports(anira_handler& handler) noexcept {
     }
 }
 
+// The domain of every declared State pair of `inputs`, the input ports of a session: the
+// declared host-end domain of its slot (`host_domains`, off the contract), set while no chunk
+// of that session exists. The pair is the model's, in the engine domain of the plans that run
+// it, host memory for every engine of this pre-release; the declared domain of the slot
+// overrides it.
+void set_state_domains(anira::capi::Ports& inputs, const anira::capi::HostDomains& host_domains) {
+    for (size_t slot = 0; slot < inputs.size() && slot < host_domains.m_inputs.size(); ++slot) {
+        auto* state = std::get_if<anira::capi::StatePort>(&inputs[slot]);
+        if (state == nullptr || !state->m_value.has_value()) { continue; }
+        state->m_value->set_domain(host_domains.m_inputs[slot]);
+    }
+}
+
 /// The plan rows of a handler, built and not yet published: what stage_plan_rows() makes and
 /// thl::RCU::commit() publishes. Dropped without a commit, it frees its rows and the handler's
 /// published rows are as they were; until the commit its rows may still be changed.
@@ -1946,6 +1959,35 @@ bool drop_plans_over_edge_cost(anira_handler& handler,
     return any_dropped;
 }
 
+// A session over the plans of the variants `first_variant` up to `end_variant` that are within
+// the contract's edge cost. `make_session` makes one over the plans those variants' derivations
+// name when it is called (Core::create_session loads their models). The edge cost is checked on
+// the loaded plans (drop_plans_over_edge_cost: a plan's edges are its engine's), and a plan
+// above it leaves its variant's table: the session is then made again over the plans that
+// remain while the first one still holds their loaded models, so the pool hands the same ones
+// over and none loads twice; the first goes when this returns. `entry` names the running entry
+// in the records.
+template <class MakeSession>
+std::unique_ptr<anira::InferenceManager> make_session_within_edge_cost(
+    anira_handler& handler,
+    size_t first_variant,
+    size_t end_variant,
+    anira_edge_class worst_allowed,
+    const char* entry,
+    const MakeSession& make_session) {
+    std::unique_ptr<anira::InferenceManager> manager = make_session();
+    if (drop_plans_over_edge_cost(handler,
+                                  manager->session(),
+                                  first_variant,
+                                  end_variant,
+                                  worst_allowed,
+                                  entry)) {
+        const std::unique_ptr<anira::InferenceManager> over_cost = std::move(manager);
+        manager = make_session();
+    }
+    return manager;
+}
+
 // The rows of one plan, appended to a report: the plan's row, its slots (their edge and their
 // binding read off `loaded`, the plan's loaded model) and the extensions its candidate consumes
 // (`consumers` are the pipeline's: its processor and its registered engines, whose rows read
@@ -2348,6 +2390,63 @@ anira::FigureKey figure_key(const anira_handler& handler,
         }
     }
     return key;
+}
+
+// What known_figures() answers: what is known of each plan's inference time before any pass.
+struct KnownFigures {
+    /// One per plan, the key its pass publishes its figure under; none without a warm-up.
+    std::vector<anira::FigureKey> m_keys;
+    /// One per plan: the model's figure (Reused), or nothing yet.
+    std::vector<PlanMeasurement> m_measurements;
+    /// Whether a pass runs: the contract warms up and a plan has no figure.
+    bool m_pass = false;
+};
+
+// What is known of the inference time of each of `plans` before any pass; they are the plans
+// of `session`, in its order (a plan's loaded model is its slot's). The model's figure comes
+// first: the core's figure index (FigureKey) keeps what every pass measured for a model, under
+// either budget kind, and a plan whose model has a figure at least as thorough as the
+// contract's warm-up asks for reuses it and runs no pass. A contract without a warm-up neither
+// measures nor reads the index (its plans stay UNMEASURED).
+// `with_hooks` says whether the pass of `session` calls the pipeline's processor, and with it
+// which key a plan's figure is stored and looked up under (figure_key). A prepare's pass does:
+// the handler's own key. The pass of a live build does not (BuildSession), so what it measures
+// is the model as a pipeline without inference hooks runs it. A processor that fills an
+// inference hook makes the handler's own key another one: a figure an earlier prepare measured
+// under it, hooks included, is the better answer and is asked for first.
+KnownFigures known_figures(const anira_handler& handler,
+                           const anira::SessionElement& session,
+                           const std::vector<anira::capi::Plan>& plans,
+                           const anira::capi::HardContract& hard,
+                           bool with_hooks) {
+    KnownFigures known;
+    known.m_measurements.resize(plans.size());
+    if (!hard.warms_up()) { return known; }
+    const bool own_key_first =
+        !with_hooks && fills_inference_hook(handler.m_pipeline.m_processor.get());
+    known.m_keys.reserve(plans.size());
+    for (size_t plan = 0; plan < plans.size(); ++plan) {
+        const anira::engine::Loaded& loaded = *session.m_plans[plan]->m_loaded;
+        known.m_keys.push_back(figure_key(handler, loaded, plans[plan], with_hooks));
+        std::optional<anira::ModelFigure> figure;
+        if (own_key_first) {
+            figure = anira::Core::find_figure(figure_key(handler, loaded, plans[plan]),
+                                              hard.m_warmup,
+                                              hard.m_warmup_iterations);
+        }
+        if (!figure.has_value()) {
+            figure = anira::Core::find_figure(known.m_keys.back(),
+                                              hard.m_warmup,
+                                              hard.m_warmup_iterations);
+        }
+        if (figure.has_value()) {
+            known.m_measurements[plan] = {.m_source = PlanMeasurement::Source::Reused,
+                                          .m_figure = *figure};
+        } else {
+            known.m_pass = true;
+        }
+    }
+    return known;
 }
 
 // One plan's inference time for a contract that warms up, when the figure index had none for
@@ -2869,20 +2968,14 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
             &handler.m_rt,
             &handler.m_selected_plan);
     };
-    handler.m_manager = make_session();
-    // The contract's edge cost, checked on the loaded plans (a plan's edges are its engine's):
-    // a plan above it leaves the table, and the session is made again over the plans that
-    // remain while the first one still holds their loaded models, so the pool hands the same
-    // ones over and none loads twice; the first goes when the block ends.
-    if (drop_plans_over_edge_cost(handler,
-                                  handler.m_manager->session(),
-                                  0,
-                                  handler.m_variant_derived.size(),
-                                  prepared_contract.m_edge_cost,
-                                  "anira_handler_prepare")) {
-        const std::unique_ptr<anira::InferenceManager> first = std::move(handler.m_manager);
-        handler.m_manager = make_session();
-    }
+    // Over every variant's plans that are within the contract's edge cost: a plan above it
+    // leaves the table.
+    handler.m_manager = make_session_within_edge_cost(handler,
+                                                      0,
+                                                      handler.m_variant_derived.size(),
+                                                      prepared_contract.m_edge_cost,
+                                                      "anira_handler_prepare",
+                                                      make_session);
     handler.m_manager->set_miss_policy(prepared_hard.m_on_miss);
     handler.m_miss_fn = prepared_hard.m_miss_fn;
     handler.m_miss_user_data = prepared_hard.m_miss_user_data;
@@ -2952,33 +3045,13 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     };
 
     // The contract's warm-up (validate refused a MEASURED budget without one): what decides each
-    // plan's inference time, and with it a MEASURED budget. The model's figure comes first: the
-    // core's figure index (FigureKey) keeps what every pass measured for a model, under either
-    // budget kind, and a plan whose model has a figure at least as thorough as this contract's
-    // warm-up asks for reuses it and runs no pass. A contract without a warm-up neither measures
-    // nor reads the index (its plans stay UNMEASURED).
-    const bool warms = prepared_hard.warms_up();
+    // plan's inference time, and with it a MEASURED budget. The model's figure comes first
+    // (known_figures): a plan that has one runs no pass. This session's pass calls the
+    // processor, so its plans' figures are the handler's own key's.
     const bool measured = prepared_hard.m_budget == ANIRA_BUDGET_MEASURED;
     const auto num_plans = static_cast<uint32_t>(handler.m_plans.size());
-    std::vector<anira::FigureKey> keys;
-    std::vector<PlanMeasurement> measurements(num_plans);
-    if (warms) {
-        keys.reserve(num_plans);
-        for (uint32_t plan = 0; plan < num_plans; ++plan) {
-            keys.push_back(
-                figure_key(handler, *session.m_plans[plan]->m_loaded, handler.m_plans[plan]));
-            if (const std::optional<anira::ModelFigure> known =
-                    anira::Core::find_figure(keys.back(),
-                                             prepared_hard.m_warmup,
-                                             prepared_hard.m_warmup_iterations)) {
-                measurements[plan] = {.m_source = PlanMeasurement::Source::Reused,
-                                      .m_figure = *known};
-            }
-        }
-    }
-    const bool pass = warms && std::ranges::any_of(measurements, [](const PlanMeasurement& m) {
-                          return m.m_source == PlanMeasurement::Source::None;
-                      });
+    KnownFigures figures =
+        known_figures(handler, session, handler.m_plans, prepared_hard, /*with_hooks=*/true);
     // The first sizing: the explicit budget; under a MEASURED one the slowest plan's figure when
     // every plan has one (no pass: this is the only sizing), else for the pass the smallest
     // figure there is above the sizing's instant-inference tolerance (LatencyCalculator::
@@ -2987,8 +3060,8 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     double first_budget_ms = prepared_hard.m_budget_ms;
     if (measured) {
         first_budget_ms = anira::LatencyCalculator::pass_sizing_ms(prepared_hard);
-        if (!pass) {
-            for (const PlanMeasurement& known : measurements) {
+        if (!figures.m_pass) {
+            for (const PlanMeasurement& known : figures.m_measurements) {
                 first_budget_ms = std::max(first_budget_ms, known.m_figure.m_figure.m_measured_ms);
             }
         }
@@ -3003,25 +3076,17 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
 
     // The declared host-end domain per slot (validate refused a name that is no tensor's and,
     // in this pre-release, any domain but host memory): what the slot rows report, and the
-    // domain of every declared State pair (the pair is the model's, in the engine domain of the
-    // plans that run it, host memory for every engine of this pre-release; the declared domain
-    // of the slot overrides it), set while no chunk exists.
+    // domain of every declared State pair, set while no chunk exists.
     const anira::capi::HostDomains host_domains =
         anira::capi::host_domains_of(prepared_contract, model);
-    for (size_t slot = 0;
-         slot < handler.m_input_ports.size() && slot < host_domains.m_inputs.size();
-         ++slot) {
-        auto* state = std::get_if<anira::capi::StatePort>(&handler.m_input_ports[slot]);
-        if (state == nullptr || !state->m_value.has_value()) { continue; }
-        state->m_value->set_domain(host_domains.m_inputs[slot]);
-    }
+    set_state_domains(handler.m_input_ports, host_domains);
     // The report: its plan rows carry the budget of the contract, which reads 0 under a MEASURED
     // budget until the pass measured it, and no measurement yet (the real-time factor of the
     // declared budget, UNMEASURED: a prepare without a warm-up keeps that); a plan that reuses the
     // model's figure has it already.
     for (uint32_t plan = 0; plan < num_plans; ++plan) {
         set_measurement(handler.m_plans[plan].m_info,
-                        measurements[plan],
+                        figures.m_measurements[plan],
                         prepared,
                         prepared_hard,
                         parallel_of(session, loaded_of(session, plan)));
@@ -3083,7 +3148,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     };
     prepare_user_code();
 
-    if (pass) {
+    if (figures.m_pass) {
         // The pass, plan by plan in table order, for every plan without the model's figure, the
         // selected one or not, so that a plan selected later runs at the budget the session is
         // sized for. A plan's key is claimed for its pass alone: a prepare of the same model on
@@ -3092,9 +3157,10 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
         // (Core::warm_up_plan), and the claim goes back unpublished.
         double slowest_ms = 0.0;
         for (uint32_t plan = 0; plan < num_plans; ++plan) {
-            PlanMeasurement& measurement = measurements[plan];
+            PlanMeasurement& measurement = figures.m_measurements[plan];
             if (measurement.m_source == PlanMeasurement::Source::None) {
-                measurement = measure_plan(*handler.m_manager, plan, keys[plan], prepared_hard);
+                measurement =
+                    measure_plan(*handler.m_manager, plan, figures.m_keys[plan], prepared_hard);
             }
             slowest_ms = std::max(slowest_ms, measurement.m_figure.m_figure.m_measured_ms);
             // A MEASURED plan's budget is its figure; the session runs the slowest plan's. The
@@ -3132,7 +3198,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
         zero_state_ports(handler);
     }
 
-    log_measurement(handler, measurements);
+    log_measurement(handler, figures.m_measurements);
     log_report(handler);
     const uint32_t suppressed = handler.m_rt.rearm();
     if (suppressed > 0) {
@@ -3276,23 +3342,24 @@ private:
     bool m_committed = false;
 };
 
-// anira_handler_add_variant on an unprepared handler: the model through the structural rules
-// as anira_handler_create runs them (no contract), its form against the first variant's under
-// the same rules, and its plans' providers against the answers the handler kept at create (no
-// query runs here). The variant joins the pipeline copy; the next prepare builds it. Its index.
-size_t add_variant_unprepared(anira_handler& handler, const anira_model_config& model) {
-    const anira::capi::ProcessorFacts processors =
-        anira::capi::processor_facts(handler.m_pipeline.m_processor.get());
-    const anira::capi::EngineFacts engines =
-        anira::capi::engine_facts(handler.m_pipeline.m_engines);
-    PendingVariant pending(handler, model);
-    const size_t variant = pending.index();
+// What both forms of anira_handler_add_variant check of the variant they bring (`variant`, the
+// pending one of the pipeline copy), as a prepare checks every variant: the model through the
+// validator under `contract` (NULL: the structural rules alone, as anira_handler_create runs
+// them), its form against the first variant's (`first_derived`, the first variant's derivation
+// under the same `contract`), and its plans' providers against the answers the handler kept at
+// create (no query runs here). The variant's derivation.
+anira::capi::Derived derive_added_variant(anira_handler& handler,
+                                          size_t variant,
+                                          const anira_contract* contract,
+                                          const anira::capi::Derived& first_derived,
+                                          const anira::capi::ProcessorFacts& processors,
+                                          const anira::capi::EngineFacts& engines) {
     const anira_pipeline& pipeline = handler.m_pipeline;
     anira::capi::Derived derived =
-        validate_variant(pipeline, variant, nullptr, processors, engines);
+        validate_variant(pipeline, variant, contract, processors, engines);
     const size_t first = pipeline.first_variant();
     anira::capi::check_same_form(pipeline.m_variants[first],
-                                 validate_variant(pipeline, first, nullptr, processors, engines),
+                                 first_derived,
                                  pipeline.m_variants[variant],
                                  derived,
                                  variant,
@@ -3303,6 +3370,25 @@ size_t add_variant_unprepared(anira_handler& handler, const anira_model_config& 
                     derived,
                     handler.m_query_answers,
                     anira::capi::QueryUse::Reuse);
+    return derived;
+}
+
+// anira_handler_add_variant on an unprepared handler: the variant's checks without a contract
+// (derive_added_variant; a handler that is not prepared holds no derivation, so the first
+// variant's is made here, under the same structural rules). The variant joins the pipeline
+// copy; the next prepare builds it, so its derivation is not kept. Its index.
+size_t add_variant_unprepared(anira_handler& handler, const anira_model_config& model) {
+    const anira::capi::ProcessorFacts processors =
+        anira::capi::processor_facts(handler.m_pipeline.m_processor.get());
+    const anira::capi::EngineFacts engines =
+        anira::capi::engine_facts(handler.m_pipeline.m_engines);
+    PendingVariant pending(handler, model);
+    const size_t variant = pending.index();
+    const anira_pipeline& pipeline = handler.m_pipeline;
+    const anira::capi::Derived first_derived =
+        validate_variant(pipeline, pipeline.first_variant(), nullptr, processors, engines);
+    static_cast<void>(
+        derive_added_variant(handler, variant, nullptr, first_derived, processors, engines));
     pending.commit();
     return variant;
 }
@@ -3566,35 +3652,27 @@ void commit_added_plans(anira_handler& handler,
 // publishes nothing. The variant's index.
 size_t add_variant_live(anira_handler& handler, const anira_model_config& added) {
     static constexpr const char* k_entry = "anira_handler_add_variant";
-    const anira::capi::ProcessorCarrier* const processor = handler.m_pipeline.m_processor.get();
-    const anira::capi::ProcessorFacts processors = anira::capi::processor_facts(processor);
+    const anira::capi::ProcessorFacts processors =
+        anira::capi::processor_facts(handler.m_pipeline.m_processor.get());
     const anira::capi::EngineFacts engines =
         anira::capi::engine_facts(handler.m_pipeline.m_engines);
     const anira_contract& contract = handler.m_contract;
     const anira::capi::HardContract& hard = *contract.hard();
     const anira::SessionElement& live = handler.m_manager->session();
 
-    // The model under the contract of the last prepare, its form against the handler's (the
-    // first variant's derivation under that contract), and its plans' providers against what
-    // their engines serve, as a prepare checks them.
+    // The variant's checks under the contract of the last prepare (derive_added_variant): its
+    // form against the handler's, which is the first variant's derivation under that contract.
+    // Its derivation joins the handler's, behind every variant's the handler has.
     PendingVariant pending(handler, added);
     const size_t variant = pending.index();
     const anira_model_config& model = handler.m_pipeline.m_variants[variant];
     handler.m_variant_derived.push_back(
-        validate_variant(handler.m_pipeline, variant, &contract, processors, engines));
-    const size_t first = handler.m_pipeline.first_variant();
-    anira::capi::check_same_form(handler.m_pipeline.m_variants[first],
-                                 handler.m_variant_derived[first],
-                                 model,
-                                 handler.m_variant_derived[variant],
-                                 variant,
-                                 first);
-    check_providers(*handler.m_context,
-                    handler.m_pipeline,
-                    variant,
-                    handler.m_variant_derived[variant],
-                    handler.m_query_answers,
-                    anira::capi::QueryUse::Reuse);
+        derive_added_variant(handler,
+                             variant,
+                             &contract,
+                             handler.m_variant_derived[handler.m_pipeline.first_variant()],
+                             processors,
+                             engines));
 
     // The report of the call, declared ahead of the build's session, which it outlives: an
     // engine whose prepare kept the record's report pointer may read it in its unprepare.
@@ -3604,8 +3682,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // is sized by (its instance count, its internal latency), so that it has the stream's entry
     // count when it is prepared. Core::create_session loads the models (a model the pool has
     // is shared) and makes the prepared handles of the built-in engines' plans. A plan above
-    // the contract's edge cost leaves the variant's table, as at prepare, and the session is
-    // made again over the rest while the first one still holds their loaded models.
+    // the contract's edge cost leaves the variant's table, as at prepare.
     const anira::VariantBounds bounds{.m_internal_latency = live.m_internal_latency,
                                       .m_max_instances = live.m_num_instances};
     BuildSession build(handler, model);
@@ -3619,17 +3696,12 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                                                          std::move(requests),
                                                          handler.m_context->m_config);
     };
-    build.m_manager = make_session();
-    if (drop_plans_over_edge_cost(handler,
-                                  build.m_manager->session(),
-                                  variant,
-                                  variant + 1,
-                                  contract.m_edge_cost,
-                                  k_entry)) {
-        // Alive until the second session holds the loaded models: none loads twice.
-        const std::unique_ptr<anira::InferenceManager> over_cost = std::move(build.m_manager);
-        build.m_manager = make_session();
-    }
+    build.m_manager = make_session_within_edge_cost(handler,
+                                                    variant,
+                                                    variant + 1,
+                                                    contract.m_edge_cost,
+                                                    k_entry,
+                                                    make_session);
     anira::SessionElement& built = build.m_manager->session();
 
     // The rows of the new plans, in the build's order, which is the order they join the table in.
@@ -3640,38 +3712,12 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     const size_t first_index = handler.m_plans.size();
 
     // What is known of each plan's inference time before any pass: the model's figure, when the
-    // contract warms up. The pass of a build does not call the processor (BuildSession), so
-    // what it measures is the model as a pipeline without inference hooks runs it, and it is
-    // stored and looked up under that key. A processor that fills an inference hook makes the
-    // handler's own key another one: a figure an earlier prepare measured under it, hooks
-    // included, is the better answer and is asked for first.
-    const bool warms = hard.warms_up();
-    std::vector<anira::FigureKey> keys;
-    std::vector<PlanMeasurement> measurements(num_plans);
-    if (warms) {
-        keys.reserve(num_plans);
-        for (uint32_t plan = 0; plan < num_plans; ++plan) {
-            const anira::engine::Loaded& loaded = *built.m_plans[plan]->m_loaded;
-            keys.push_back(figure_key(handler, loaded, plans[plan], /*with_hooks=*/false));
-            std::optional<anira::ModelFigure> known;
-            if (fills_inference_hook(processor)) {
-                known = anira::Core::find_figure(figure_key(handler, loaded, plans[plan]),
-                                                 hard.m_warmup,
-                                                 hard.m_warmup_iterations);
-            }
-            if (!known.has_value()) {
-                known =
-                    anira::Core::find_figure(keys.back(), hard.m_warmup, hard.m_warmup_iterations);
-            }
-            if (known.has_value()) {
-                measurements[plan] = {.m_source = PlanMeasurement::Source::Reused,
-                                      .m_figure = *known};
-            }
-        }
-    }
+    // contract warms up (known_figures). The pass of a build does not call the processor
+    // (BuildSession), so its plans' figures are stored and looked up without the hooks' key.
+    KnownFigures figures = known_figures(handler, built, plans, hard, /*with_hooks=*/false);
     const auto set_row = [&](uint32_t plan) {
         set_measurement(plans[plan].m_info,
-                        measurements[plan],
+                        figures.m_measurements[plan],
                         handler.m_derived,
                         hard,
                         parallel_of(built, loaded_of(built, plan)));
@@ -3710,15 +3756,8 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // The pass, for every plan without a figure: the build's session sized as the playing one
     // is (its budget, the contract's host blocks), which gives it the stream's entry count, so
     // an engine's handle prepared for that count sees no entry beyond it.
-    const bool pass = std::ranges::any_of(measurements, [](const PlanMeasurement& measurement) {
-        return measurement.m_source == PlanMeasurement::Source::None;
-    });
-    if (warms && pass) {
-        for (size_t slot = 0; slot < build.m_ports.m_inputs.size(); ++slot) {
-            auto* state = std::get_if<anira::capi::StatePort>(&build.m_ports.m_inputs[slot]);
-            if (state == nullptr || !state->m_value.has_value()) { continue; }
-            state->m_value->set_domain(host_domains.m_inputs[slot]);
-        }
+    if (figures.m_pass) {
+        set_state_domains(build.m_ports.m_inputs, host_domains);
         build.m_manager->set_budget(live.m_budget_ms);
         build.m_manager->prepare(anira::capi::latencies_of(contract, model),
                                  anira::capi::ring_dtypes_of(contract, model));
@@ -3732,9 +3771,12 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                     std::to_string(handler.m_num_entries.load(std::memory_order_relaxed)));
         }
         for (uint32_t plan = 0; plan < num_plans; ++plan) {
-            if (measurements[plan].m_source != PlanMeasurement::Source::None) { continue; }
+            if (figures.m_measurements[plan].m_source != PlanMeasurement::Source::None) {
+                continue;
+            }
             try {
-                measurements[plan] = measure_plan(*build.m_manager, plan, keys[plan], hard);
+                figures.m_measurements[plan] =
+                    measure_plan(*build.m_manager, plan, figures.m_keys[plan], hard);
             } catch (const StatusError& failure) {
                 // The pass names the plan by its index in the build's session; a caller knows
                 // it by its variant and its entry.
@@ -3750,7 +3792,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     }
 
     warn_added_latency(handler, live, variant);
-    log_added_plans(handler, live, plans, measurements, first_index);
+    log_added_plans(handler, live, plans, figures.m_measurements, first_index);
 
     // The last thing that can fail: what the commit publishes and the room it writes into.
     StagedAddition staged = stage_added_plans(handler, built, plans);
