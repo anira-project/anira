@@ -1820,7 +1820,8 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
     return estimator.figure();
 }
 
-int64_t Core::warm_up_inference(const std::shared_ptr<SessionElement>& session, uint32_t plan) {
+InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& session,
+                                       uint32_t plan) {
     std::shared_ptr<SessionElement::ThreadSafeStruct> chunk;
     for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& candidate :
          session->m_struct_pool) {
@@ -1840,7 +1841,11 @@ int64_t Core::warm_up_inference(const std::shared_ptr<SessionElement>& session, 
     session->stamp_plan(*chunk, plan);
     chunk->m_completed_as_zeros = false;
     chunk->m_fills_after = 0;
+    // The three times the job writes (a hook the processor does not fill writes none, and a job
+    // that fails ahead of its after_inference leaves that one as it was).
     chunk->m_inference_ns = 0;
+    chunk->m_before_inference_ns = 0;
+    chunk->m_after_inference_ns = 0;
     chunk->m_dispatch_generation = session->m_generation.load(std::memory_order::relaxed);
     // The pass is no stream: its chunks carry the epoch as it stands and open none, whatever
     // variants its plans run (the prepare that runs it starts the state over behind it).
@@ -1885,7 +1890,9 @@ int64_t Core::warm_up_inference(const std::shared_ptr<SessionElement>& session, 
         }
     }
     const bool failed = chunk->m_completed_as_zeros;
-    const int64_t inference_ns = chunk->m_inference_ns;
+    const InferenceTimes times{.m_inference_ns = chunk->m_inference_ns,
+                               .m_before_inference_ns = chunk->m_before_inference_ns,
+                               .m_after_inference_ns = chunk->m_after_inference_ns};
     chunk->m_completed_as_zeros = false;
     chunk->m_free.store(true, std::memory_order::release);
     if (failed) {
@@ -1893,7 +1900,7 @@ int64_t Core::warm_up_inference(const std::shared_ptr<SessionElement>& session, 
                           "the warm-up inference of plan " + std::to_string(plan) +
                               " failed; the log record of the inference says why");
     }
-    return inference_ns;
+    return times;
 }
 
 namespace {

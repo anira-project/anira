@@ -193,7 +193,10 @@ public:
     /// whose failure completes the chunk as zeros without enqueueing it (Core::pre_process);
     /// before_inference and after_inference on the inference thread, whose failure skips the
     /// rest and zeroes the outputs (InferenceThread::do_inference); post_process on the driving
-    /// thread, which every chunk reaches (the rings stay aligned whatever it returns).
+    /// thread, which every chunk reaches (the rings stay aligned whatever it returns). The
+    /// processor's own call of each inference hook is timed into the chunk
+    /// (Chunk::m_before_inference_ns, m_after_inference_ns), which a warm-up pass reads; a hook
+    /// the processor does not fill reads no clock.
     anira_status pre_process(Chunk& chunk) noexcept;
     anira_status before_inference(Chunk& chunk) noexcept;
     anira_status after_inference(Chunk& chunk) noexcept;
@@ -217,6 +220,11 @@ private:
     /// Runs the processor's slot of one phase (the caller checked that it is filled) with the
     /// prepared pointer; a status that is not ANIRA_OK is recorded and returned.
     anira_status run_phase(const anira_processor_ctx& ctx) noexcept ANIRA_NONBLOCKING;
+    /// run_phase() for one of the two inference hooks, between two readings of steady_clock:
+    /// `hook_ns` gets the time of the processor's call alone, in ns, whatever its status
+    /// (Chunk::m_before_inference_ns, m_after_inference_ns). The two readings are why this is
+    /// no ANIRA_NONBLOCKING function; nothing else is added to the hook's path.
+    anira_status run_inference_hook(const anira_processor_ctx& ctx, int64_t& hook_ns) noexcept;
     /// The processor's reset boundary: when the dispatch stamp of `chunk` is not the one the last
     /// pre_process ran under, it is the first chunk of a new stream (after prepare, after
     /// anira_handler_reset), so the processor's reset slot runs for it, when filled, with the

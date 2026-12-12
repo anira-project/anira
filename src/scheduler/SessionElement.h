@@ -500,6 +500,18 @@ public:
         // lies before it). Written by the inference thread before the done signal, read after it
         // (the warm-up pass of a prepare reads it); 0 until the chunk's first job ran.
         int64_t m_inference_ns{0};
+        // How long the processor's own before_inference and after_inference took inside that
+        // job, in nanoseconds of steady_clock: the hook's call alone, between two readings the
+        // processor runner takes around it (capi::ProcessorRunner), so the declared state's
+        // feed and capture and the engine call are outside. A hook the processor does not fill
+        // is never timed, no clock is read for it and its field stays 0; a filled hook faster
+        // than one step of the clock reads 0 too. Written by the inference thread before the
+        // done signal and read after it, like m_inference_ns. A job that fails ahead of its
+        // after_inference leaves that field as an earlier job of the chunk wrote it: the
+        // warm-up pass, the one reader, zeroes both ahead of every job it submits and gives up
+        // on a job that failed (Core::warm_up_inference).
+        int64_t m_before_inference_ns{0};
+        int64_t m_after_inference_ns{0};
         // The struct's position in SessionElement::m_struct_pool: the chunk's entry
         // (anira_engine_ctx::entry, anira_processor_ctx::entry), set by prepare with the pool.
         uint32_t m_entry{0};

@@ -534,7 +534,9 @@ public:
      * not block), and given back to the free pool without post_process: the rings are never
      * touched. Its time is the job's on its inference thread
      * (SessionElement::ThreadSafeStruct::m_inference_ns: the declared state's feed and capture,
-     * the processor's inference hooks, the engine call). What the pass leaves in the session
+     * the processor's inference hooks, the engine call), and the processor's own call of each
+     * inference hook is timed inside it (m_before_inference_ns, m_after_inference_ns), which the
+     * figure carries beside the whole. What the pass leaves in the session
      * (the structs' outputs, the declared state, an exclusive engine's state) is the caller's to
      * clear: prepare_session() again, which drains, bumps the generation and rebuilds the pool.
      *
@@ -1004,10 +1006,12 @@ private:
      *
      * @param session The session, prepared, with no chunk in flight
      * @param plan The plan's index into the session's table
-     * @return The job's time on its inference thread, in ns
+     * @return The job's times on its inference thread, in ns: the whole job, and the
+     * processor's own call of each inference hook inside it
      * @throws StatusError as warm_up_plan() (no free struct: ANIRA_ERROR_INTERNAL)
      */
-    static int64_t warm_up_inference(const std::shared_ptr<SessionElement>& session, uint32_t plan);
+    static InferenceTimes warm_up_inference(const std::shared_ptr<SessionElement>& session,
+                                            uint32_t plan);
 
     /**
      * @brief Whether every streamable input ring holds a full hop for the next inference

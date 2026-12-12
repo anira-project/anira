@@ -1,10 +1,13 @@
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include <anira/anira.hpp>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -19,6 +22,7 @@
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/Warmup.h"
 
 // Generous hang-guard, not a performance bound: the loop below exits as soon as the
 // block is processed, so a large timeout only affects the (failing) hang case. 2s was
@@ -106,20 +110,46 @@ public:
     }
 };
 
-}  // namespace
+constexpr int64_t k_ns_per_ms = int64_t{1000} * 1000;
+constexpr int k_before_ms = 2;  ///< what the spinning before_inference takes at least
+constexpr int k_after_ms = 1;   ///< and the spinning after_inference
 
-// Every job records its time on the inference thread in its chunk (the hooks and the engine
-// call, the wait for an instance excluded): at least what the engine slept, never a figure
-// asserted beyond that bound.
-TEST(InferenceThreadTiming, EveryJobRecordsItsTimeOnTheInferenceThread) {
-    const anira_test::Context context(1);
-    SleepingEngine engine;
-    anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, {}, engine.engine());
-    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
-    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
-    ASSERT_NE(session, nullptr);
-    for (const auto& chunk : session->m_struct_pool) { EXPECT_EQ(chunk->m_inference_ns, 0); }
+/// Spins until `ms` milliseconds of steady_clock have passed: a hook whose time is known from
+/// below whatever the machine does, since the two readings the processor runner takes around a
+/// hook lie around the hook's own on the same clock.
+anira_status spin(int ms) noexcept {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < until) {}
+    return ANIRA_OK;
+}
 
+anira_status ANIRA_CALL spin_before(const anira_processor_ctx* /*ctx*/,
+                                    void* /*prepared*/,
+                                    void* /*user_data*/) noexcept {
+    return spin(k_before_ms);
+}
+
+anira_status ANIRA_CALL spin_after(const anira_processor_ctx* /*ctx*/,
+                                   void* /*prepared*/,
+                                   void* /*user_data*/) noexcept {
+    return spin(k_after_ms);
+}
+
+/// A processor of inference hooks alone, each spinning for its time: `before` and `after` say
+/// which of the two it fills.
+anira_processor_desc spinning_processor(bool before, bool after) {
+    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    if (before) { desc.before_inference = spin_before; }
+    if (after) { desc.after_inference = spin_after; }
+    return desc;
+}
+
+/// Pushes one block of the mono stream into a handler nothing else drives and waits for its
+/// job's done signal: the chunk that ran it (the times of the job are read behind that signal),
+/// or nothing when no job completed in time.
+std::shared_ptr<SessionElement::ThreadSafeStruct> run_one_job(
+    anira_handler* handler,
+    const std::shared_ptr<SessionElement>& session) {
     std::vector<float> samples(anira_test::k_block, 0.25F);
     const std::array<float*, 1> channels{samples.data()};
     const std::array<int64_t, 2> shape{1, static_cast<int64_t>(anira_test::k_block)};
@@ -130,21 +160,140 @@ TEST(InferenceThreadTiming, EveryJobRecordsItsTimeOnTheInferenceThread) {
                                   ANIRA_DTYPE_F32,
                                   2,
                                   shape.data());
-    ASSERT_EQ(anira_handler_push_data(handler.m_handler, &block, 0), ANIRA_OK);
+    EXPECT_EQ(anira_handler_push_data(handler, &block, 0), ANIRA_OK);
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(k_user_thread_timeout_s);
-    int64_t recorded = 0;
-    while (recorded == 0 && std::chrono::steady_clock::now() < deadline) {
+    while (std::chrono::steady_clock::now() < deadline) {
         for (const auto& chunk : session->m_struct_pool) {
-            if (chunk->m_done_atomic.load(std::memory_order::acquire)) {
-                recorded = chunk->m_inference_ns;
-            }
+            if (chunk->m_done_atomic.load(std::memory_order::acquire)) { return chunk; }
         }
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
-    ASSERT_GT(recorded, 0) << "no job completed";
-    EXPECT_GE(recorded, int64_t{SleepingEngine::k_sleep_ms} * 1000 * 1000)
+    return nullptr;
+}
+
+}  // namespace
+
+// Every job records its time on the inference thread in its chunk (the hooks and the engine
+// call, the wait for an instance excluded): at least what the engine slept, never a figure
+// asserted beyond that bound. A pipeline without a processor has no inference hook to time: the
+// two hook times stay 0.
+TEST(InferenceThreadTiming, EveryJobRecordsItsTimeOnTheInferenceThread) {
+    const anira_test::Context context(1);
+    SleepingEngine engine;
+    anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    for (const auto& chunk : session->m_struct_pool) { EXPECT_EQ(chunk->m_inference_ns, 0); }
+
+    const std::shared_ptr<SessionElement::ThreadSafeStruct> chunk =
+        run_one_job(handler.m_handler, session);
+    ASSERT_NE(chunk, nullptr) << "no job completed";
+    EXPECT_GE(chunk->m_inference_ns, int64_t{SleepingEngine::k_sleep_ms} * k_ns_per_ms)
         << "the job's time includes the engine call";
+    EXPECT_EQ(chunk->m_before_inference_ns, 0);
+    EXPECT_EQ(chunk->m_after_inference_ns, 0);
     EXPECT_EQ(engine.m_calls.load(), 1);
+}
+
+// The processor's own call of each inference hook is timed inside the job, each on its own: at
+// least what the hook spun, and the engine's sleep, which lies between the two hooks, is in the
+// job's time and in neither hook's.
+TEST(InferenceThreadTiming, AFilledInferenceHookIsTimedOnItsOwn) {
+    const anira_test::Context context(1);
+    SleepingEngine engine;
+    const std::array<anira_processor_desc, 1> processors{spinning_processor(true, true)};
+    anira_test::Handler handler(context,
+                                anira_test::mono_stream_model(),
+                                {},
+                                processors,
+                                engine.engine());
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    for (const auto& chunk : session->m_struct_pool) {
+        EXPECT_EQ(chunk->m_before_inference_ns, 0);
+        EXPECT_EQ(chunk->m_after_inference_ns, 0);
+    }
+
+    const std::shared_ptr<SessionElement::ThreadSafeStruct> chunk =
+        run_one_job(handler.m_handler, session);
+    ASSERT_NE(chunk, nullptr) << "no job completed";
+    EXPECT_GE(chunk->m_before_inference_ns, int64_t{k_before_ms} * k_ns_per_ms);
+    EXPECT_GE(chunk->m_after_inference_ns, int64_t{k_after_ms} * k_ns_per_ms);
+    EXPECT_GE(chunk->m_inference_ns - chunk->m_before_inference_ns - chunk->m_after_inference_ns,
+              int64_t{SleepingEngine::k_sleep_ms} * k_ns_per_ms)
+        << "a hook's time holds the engine call";
+}
+
+// A hook the processor does not fill is not timed: its field stays 0 beside the filled one's.
+TEST(InferenceThreadTiming, AHookTheProcessorDoesNotFillStaysZero) {
+    const anira_test::Context context(1);
+    {
+        const std::array<anira_processor_desc, 1> processors{spinning_processor(true, false)};
+        anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, processors);
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
+            << handler.m_err.message;
+        const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        const std::shared_ptr<SessionElement::ThreadSafeStruct> chunk =
+            run_one_job(handler.m_handler, session);
+        ASSERT_NE(chunk, nullptr) << "no job completed";
+        EXPECT_GE(chunk->m_before_inference_ns, int64_t{k_before_ms} * k_ns_per_ms);
+        EXPECT_EQ(chunk->m_after_inference_ns, 0);
+    }
+    {
+        const std::array<anira_processor_desc, 1> processors{spinning_processor(false, true)};
+        anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, processors);
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
+            << handler.m_err.message;
+        const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        const std::shared_ptr<SessionElement::ThreadSafeStruct> chunk =
+            run_one_job(handler.m_handler, session);
+        ASSERT_NE(chunk, nullptr) << "no job completed";
+        EXPECT_EQ(chunk->m_before_inference_ns, 0);
+        EXPECT_GE(chunk->m_after_inference_ns, int64_t{k_after_ms} * k_ns_per_ms);
+    }
+}
+
+// A warm-up pass's figure carries the two hook times beside the whole: each at least what its
+// hook spun in every inference of the pass, the whole at least both together (every job holds
+// its own two hooks). Without a processor both are 0.
+TEST(InferenceThreadTiming, AWarmUpPassGivesTheHookTimesBesideTheWhole) {
+    constexpr uint32_t k_pass = 2;  // the inferences of a pass (ANIRA_WARMUP_FIXED)
+    const anira_test::Context context(1);
+    const anira::ContractHandle contract = anira_test::explicit_contract(anira_test::k_block,
+                                                                         anira_test::k_rate,
+                                                                         ANIRA_MISS_BYPASS,
+                                                                         0.0,
+                                                                         5.0,
+                                                                         k_pass);
+    {
+        const std::array<anira_processor_desc, 1> processors{spinning_processor(true, true)};
+        anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, processors);
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        const WarmupFigure figure = Core::warm_up_plan(session, 0);
+        EXPECT_EQ(figure.m_iterations, k_pass);
+        EXPECT_GE(figure.m_before_inference_ms, static_cast<double>(k_before_ms));
+        EXPECT_GE(figure.m_after_inference_ms, static_cast<double>(k_after_ms));
+        EXPECT_GE(figure.m_measured_ms, static_cast<double>(k_before_ms + k_after_ms));
+        EXPECT_GE(figure.m_measured_ms, figure.m_before_inference_ms);
+        EXPECT_GE(figure.m_measured_ms, figure.m_after_inference_ms);
+    }
+    {
+        anira_test::Handler handler(context, anira_test::mono_stream_model());
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        const WarmupFigure figure = Core::warm_up_plan(session, 0);
+        EXPECT_EQ(figure.m_iterations, k_pass);
+        EXPECT_GT(figure.m_measured_ms, 0.0);
+        EXPECT_EQ(figure.m_before_inference_ms, 0.0);
+        EXPECT_EQ(figure.m_after_inference_ms, 0.0);
+    }
 }

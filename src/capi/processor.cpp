@@ -22,6 +22,7 @@
 #include <anira/abi/tensor.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -693,6 +694,16 @@ anira_status ProcessorRunner::run_phase(const anira_processor_ctx& ctx) noexcept
     return status;
 }
 
+anira_status ProcessorRunner::run_inference_hook(const anira_processor_ctx& ctx,
+                                                 int64_t& hook_ns) noexcept {
+    const auto started = std::chrono::steady_clock::now();
+    const anira_status status = run_phase(ctx);
+    hook_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - started)
+                  .count();
+    return status;
+}
+
 void ProcessorRunner::reset_if_new_stream(const Chunk& chunk) noexcept ANIRA_NONBLOCKING {
     if (chunk.m_dispatch_generation == m_pre_generation) { return; }
     // The first chunk of a new stream. The stamp is adopted whether the processor resets or not,
@@ -945,7 +956,7 @@ anira_status ProcessorRunner::before_inference(Chunk& chunk) noexcept {
     const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_BEFORE_INFERENCE, chunk, frame);
     // A failure skips the engine call and after_inference, and the chunk delivers zeros
     // (InferenceThread::do_inference).
-    return run_phase(ctx);
+    return run_inference_hook(ctx, chunk.m_before_inference_ns);
 }
 
 anira_status ProcessorRunner::after_inference(Chunk& chunk) noexcept {
@@ -955,7 +966,7 @@ anira_status ProcessorRunner::after_inference(Chunk& chunk) noexcept {
         const ProcessorFrame frame = make_frame_with_outputs(chunk);
         const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_AFTER_INFERENCE, chunk, frame);
         // do_inference zeroes the outputs of a chunk whose after_inference failed.
-        status = run_phase(ctx);
+        status = run_inference_hook(ctx, chunk.m_after_inference_ns);
     }
     // The declared state, the library's last step: every pair is promoted behind the processor's
     // hook, which saw the write buffer as the produced state. Not behind a failed hook (the

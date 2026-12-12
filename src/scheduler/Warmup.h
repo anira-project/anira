@@ -16,6 +16,9 @@
  *   start included.
  * - The figure is the maximum of the last min(4, i) times, unrounded, with no margin; their
  *   median is reported beside it.
+ * - The processor's own call of each inference hook is timed inside its inference
+ *   (InferenceTimes): the figure carries, per hook, the maximum over the same last min(4, i)
+ *   inferences, as the clock gave it. The stop reads the whole times alone.
  *
  * Why the window and not the pass's maximum: the first inferences carry the cold start
  * (allocations, a runtime's profiling, caches), which a maximum over the pass would turn into
@@ -30,6 +33,16 @@
 
 namespace anira {
 
+/// The times of one inference of a pass, in ns of steady_clock, each taken on the inference
+/// thread that ran the job: the whole job (SessionElement::ThreadSafeStruct::m_inference_ns)
+/// and, inside it, the processor's own call of each inference hook (m_before_inference_ns,
+/// m_after_inference_ns of the same struct; 0 for a hook the processor does not fill).
+struct InferenceTimes {
+    int64_t m_inference_ns = 0;
+    int64_t m_before_inference_ns = 0;
+    int64_t m_after_inference_ns = 0;
+};
+
 /// What one plan's warm-up pass measured.
 struct WarmupFigure {
     uint32_t m_iterations = 0;  ///< the inferences the pass ran
@@ -39,6 +52,13 @@ struct WarmupFigure {
     double m_measured_ms = 0.0;  ///< the maximum of the last min(4, m_iterations) times, in ms
     double m_median_ms = 0.0;    ///< their median, in ms
     double m_fastest_ms = 0.0;   ///< their minimum, in ms (what a CAPPED pass's record spans)
+    /// The processor's inference hooks inside those times, each on its own: the maximum of the
+    /// hook's time over the same last min(4, m_iterations) inferences, in ms, not raised to the
+    /// clock step (0: the processor does not fill the hook, or the hook is faster than one step).
+    /// The three maxima may come from different inferences: m_measured_ms is at least each of
+    /// the two, and not always their sum.
+    double m_before_inference_ms = 0.0;
+    double m_after_inference_ms = 0.0;
 };
 
 /// A model's figure: what a warm-up pass measured for one key of the core's figure index
@@ -52,8 +72,9 @@ struct ModelFigure {
 /**
  * @brief One plan's warm-up pass: when it stops, and the figure it gives
  *
- * Fed one inference time at a time, in the order the pass ran them; the contract's warm-up
- * decides the stop (the file comment). Plain arithmetic: no clock is read here.
+ * Fed the times of one inference at a time, in the order the pass ran them; the contract's
+ * warm-up decides the stop from the whole times (the file comment), and the hooks' times ride
+ * along into the figure. Plain arithmetic: no clock is read here.
  */
 class WarmupEstimator {
 public:
@@ -74,12 +95,13 @@ public:
     WarmupEstimator(anira_warmup_mode mode, uint32_t iterations, int64_t clock_step_ns) noexcept;
 
     /**
-     * @brief Adds the time of the pass's next inference
+     * @brief Adds the times of the pass's next inference
      *
-     * @param inference_ns The inference's time on its thread, in ns (raised to the clock step)
+     * @param inference The inference's times on its thread, in ns: the whole (raised to the
+     * clock step), which alone decides the stop, and the two inference hooks' (kept as taken)
      * @return true when the pass stops with it; nothing may be added after
      */
-    bool add(int64_t inference_ns) noexcept;
+    bool add(const InferenceTimes& inference) noexcept;
 
     /// Whether the pass stopped (also true before the first inference of a FIXED 0 pass).
     bool done() const noexcept { return m_done; }
@@ -95,6 +117,10 @@ private:
     uint32_t m_iterations;
     int64_t m_clock_step_ns;
     std::array<int64_t, k_window> m_last{};  ///< a ring of the last k_window times
+    /// The two inference hooks' times of the same inferences, at the same positions of two more
+    /// rings; a position no inference has written yet holds 0.
+    std::array<int64_t, k_window> m_last_before{};
+    std::array<int64_t, k_window> m_last_after{};
     uint32_t m_count = 0;
     bool m_done;
     anira_warmup_outcome m_outcome;
