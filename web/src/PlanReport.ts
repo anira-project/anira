@@ -88,6 +88,29 @@ export type PlanInfo = {
    * `InferenceHandler.removeVariant` took out, whose row stays at its index with what it said.
    */
   state: number
+  /**
+   * What the processor's own `beforeInference` took inside the inferences `measuredMs` is taken
+   * from, in milliseconds: the maximum of the hook's call over the same last four inferences,
+   * timed on the Worker around the call, as the clock gave it (a browser coarsens it: a hook
+   * faster than one step reads 0). `measuredMs` is at least this figure and at least
+   * `afterInferenceMs`, and not always their sum: the three are maxima of possibly different
+   * inferences. 0 wherever `hookSource` is `ANIRA_HOOK_SOURCE_NONE`. `preProcess` and
+   * `postProcess` run on the audio thread, outside the inference time, and are in no figure of
+   * the row.
+   */
+  beforeInferenceMs: number
+  /** The same for the processor's own `afterInference`. */
+  afterInferenceMs: number
+  /**
+   * `anira_hook_source`: where `beforeInferenceMs` and `afterInferenceMs` come from.
+   * `ANIRA_HOOK_SOURCE_MEASURED`: the pass of this prepare timed them; `ANIRA_HOOK_SOURCE_REUSED`:
+   * they came with the model's figure, which an earlier prepare measured with the same hooks;
+   * `ANIRA_HOOK_SOURCE_ESTIMATED`: a plan `InferenceHandler.addVariant` brought, whose pass does
+   * not call the processor (per hook the largest time the handler's ready plans report, with
+   * `measuredMs` and `medianMs` the engine's pass plus both); `ANIRA_HOOK_SOURCE_NONE`: the row
+   * has none (no processor, a processor that fills neither hook, or no measurement).
+   */
+  hookSource: number
 }
 
 /** One slot of a plan (`anira_plan_slot`): the edge its tensor takes into the engine. */
@@ -151,12 +174,13 @@ export type PlanExtension = {
 
 // The wasm32 layouts of the three Tier-2 rows (anira/abi/handler.h): 4-byte pointers, the
 // double of anira_plan_info at 24, its memory_kind in the tail at 44, the warm-up and
-// real-time fields behind it (the doubles at 56, 64 and 80) and the state at 96 (behind
-// reserved2 at 92; reserved3 at 100 ends the record), the two int64_t of
+// real-time fields behind it (the doubles at 56, 64 and 80), the state at 96 (behind
+// reserved2 at 92, with reserved3 at 100) and the hook fields behind that (the two doubles at
+// 104 and 112, their source at 120; reserved4 at 124 ends the record), the two int64_t of
 // anira_plan_slot's tail at 64 and 72. The rows are enumerated at these strides (the entries take
 // the caller's element size and write the fields the stride covers).
 const PLAN_INFO = {
-  size: 104,
+  size: 128,
   variant: 4,
   engine: 8,
   provider: 12,
@@ -175,6 +199,9 @@ const PLAN_INFO_TAIL = {
   rtFactor: 80,
   rtVerdict: 88,
   state: 96,
+  beforeInferenceMs: 104,
+  afterInferenceMs: 112,
+  hookSource: 120,
 }
 const PLAN_SLOT = {
   size: 80,
@@ -280,6 +307,10 @@ export class PlanReport {
         rtFactor: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.rtFactor) >>> 3],
         rtVerdict: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.rtVerdict) >>> 2],
         state: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.state) >>> 2],
+        beforeInferenceMs:
+          heap(m).HEAPF64[(row + PLAN_INFO_TAIL.beforeInferenceMs) >>> 3],
+        afterInferenceMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.afterInferenceMs) >>> 3],
+        hookSource: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.hookSource) >>> 2],
       })
     )
   }

@@ -120,7 +120,13 @@ Workers, so a prepare before they run is refused with ``ANIRA_ERROR_INVALID_STAT
 running Worker. The report's rows carry what the pass measured and the plan's real-time factor and
 verdict (``warmupIterations``, ``warmupOutcome``, ``measuredMs``, ``medianMs``, ``rtFactor``,
 ``rtParallel``, ``rtVerdict``; :ref:`usage-plan-report`); a re-prepare of the same model reuses its
-figure and runs no pass.
+figure and runs no pass. Under a JavaScript processor with a ``beforeInference`` or an
+``afterInference``, which run on the Worker inside the inference, the row also says what each of
+the two took of ``measuredMs`` (``beforeInferenceMs``, ``afterInferenceMs``) and where the two
+times come from (``hookSource``, an ``anira_hook_source``: measured by this prepare, reused with
+the model's figure, estimated for a variant added at run time, or none). A browser coarsens the
+clock the Worker reads, so a hook faster than one of its steps reads 0 ms; ``hookSource`` tells it
+from a hook that is not filled.
 
 Every prepare starts the handler on the config's default plan. A host that runs another one
 looks its index up in the report with :js:meth:`PlanReport.find`, which takes the fields of
@@ -237,7 +243,11 @@ move one axis of the selection, :js:meth:`InferenceHandler.addVariant` and
 - ``addVariant`` **warms up on the Workers.** Under a contract that warms up, the new plans without
   a stored figure are measured on the inference Workers, beside the stream's own inferences, while
   the main thread waits; the Workers must be in their loops (``await context.ready()``), as for a
-  prepare. Quanta may miss during the call.
+  prepare. Quanta may miss during the call. The pass does not call the JavaScript processor, so it
+  measures the engine alone: the row of an added plan adds what the processor's
+  ``beforeInference`` and ``afterInference`` took at the last prepare, and marks the two times as
+  an estimate (``PlanInfo.hookSource`` is ``ANIRA_HOOK_SOURCE_ESTIMATED``;
+  :ref:`usage-variant-set`).
 - ``removeVariant`` **waits** for the quantum in flight to return and for the variant's inferences
   on the Workers to end, then releases the variant's model. It throws ``ANIRA_ERROR_INVALID_STATE``
   for the variant of the selected plan and for the last variant, ``ANIRA_ERROR_NOT_FOUND`` for an

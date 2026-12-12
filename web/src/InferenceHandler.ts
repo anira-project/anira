@@ -242,8 +242,10 @@ export class InferenceHandler {
    * and no phase of it runs for the build, so the pass of an added plan measures the engine
    * alone. The plan's figure is that time plus the times the processor's `beforeInference` and
    * `afterInference` took at the last prepare (per hook the largest the handler's ready plans
-   * report), an estimate that is exact unless a hook takes longer for one variant or backend
-   * than for another; the next prepare measures the whole. An internal latency other than the
+   * report): `PlanInfo.measuredMs` and `medianMs` carry the sum, `beforeInferenceMs` and
+   * `afterInferenceMs` the two times, and `hookSource` reads `ANIRA_HOOK_SOURCE_ESTIMATED`. The
+   * estimate is exact unless a hook takes longer for one variant or backend than for another;
+   * the next prepare measures the whole. An internal latency other than the
    * reported one and an inference time above the budget the stream is sized for are one warning
    * each, never a refusal. The model is copied: `model` can be destroyed right after.
    *
