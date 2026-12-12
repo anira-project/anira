@@ -58,9 +58,15 @@ uint32_t WarmupEstimator::window(std::array<int64_t, k_window>& window) const no
     return count;
 }
 
-bool WarmupEstimator::add(int64_t inference_ns) noexcept {
+bool WarmupEstimator::add(const InferenceTimes& inference) noexcept {
     if (m_done) { return true; }
-    m_last[m_count % k_window] = std::max(inference_ns, m_clock_step_ns);
+    const uint32_t position = m_count % k_window;
+    m_last[position] = std::max(inference.m_inference_ns, m_clock_step_ns);
+    // The hooks' times stay as the clock gave them, never below 0 (figure() relies on that): 0
+    // is a hook the processor does not fill (or one faster than a clock step), and nothing
+    // below reads them for the stop.
+    m_last_before[position] = std::max<int64_t>(inference.m_before_inference_ns, 0);
+    m_last_after[position] = std::max<int64_t>(inference.m_after_inference_ns, 0);
     ++m_count;
     if (m_mode == ANIRA_WARMUP_FIXED) {
         m_done = m_count >= m_iterations;
@@ -97,6 +103,12 @@ WarmupFigure WarmupEstimator::figure() const noexcept {
     figure.m_fastest_ms =
         static_cast<double>(*std::min_element(times.begin(), times.begin() + count)) / k_ns_per_ms;
     figure.m_median_ms = median_of(times, count) / k_ns_per_ms;
+    // A position of the hooks' rings that no inference has written holds 0 and no time is below
+    // 0, so the maximum of a whole ring is the maximum of the last min(k_window, m_count)
+    // inferences: the window of the three figures above.
+    figure.m_before_inference_ms =
+        static_cast<double>(std::ranges::max(m_last_before)) / k_ns_per_ms;
+    figure.m_after_inference_ms = static_cast<double>(std::ranges::max(m_last_after)) / k_ns_per_ms;
     return figure;
 }
 

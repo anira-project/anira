@@ -14,6 +14,7 @@ import {
   Pipeline,
   anira_engine,
   anira_rt_verdict,
+  anira_status,
   measureRenderGeometry,
 } from '@anira-project/anira'
 // [module]
@@ -99,11 +100,14 @@ export async function createModelFileExample(
   const handler = InferenceHandler.create(context, pipeline)
   // Every prepare starts the handler on the config's default plan and returns the report of the
   // plans it compiled; a host that picks one looks it up in that report, here the ONNX entry on
-  // the built-in ONNX Runtime engine.
+  // the built-in ONNX Runtime engine. setPlan returns the entry's status, as anira.hpp's
+  // set_plan does: a refused selection throws nothing and leaves the handler on the plan it had.
   const selectPlan = (report: PlanReport) => {
     const plan = report.find({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })
     if (plan === null) throw new Error('anira: no plan on the ONNX Runtime engine')
-    handler.setPlan(plan)
+    const status = handler.setPlan(plan)
+    if (status !== anira_status.ANIRA_OK)
+      throw new Error(`anira: setPlan(${plan}) returned the status ${status}`)
   }
   selectPlan(handler.prepare(contract))
   pipeline.destroy() // the handler copied it

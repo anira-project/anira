@@ -83,8 +83,8 @@ private:
 };
 
 /// The answers of a handler's custom-engine queries, one per engine id: the bitmask over the
-/// engine's providers list its query returned. anira_handler_create asks the queries (the
-/// main thread, the query slot's thread contract) and keeps what they answered with the
+/// engine's providers list its query returned. anira_handler_create asks the queries (on
+/// its caller's thread: the query slot's thread contract) and keeps what they answered with the
 /// handler; anira_handler_prepare, which any control thread may call, checks the plans
 /// against these answers and never calls a query (providers.h, QueryUse).
 struct QueryAnswers {

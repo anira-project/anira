@@ -32,9 +32,19 @@
  * the prepared pointer in unprepare; a the anira_init_info in init; both 0 in release. For an
  * engine, a is the anira_engine_ctx and b the prepared pointer in ANIRA_PHASE_INFERENCE and
  * ANIRA_PHASE_RESET; a the anira_init_info and b the address of the uint64_t provider mask in
- * ANIRA_PHASE_QUERY. The hook returns an anira_status (a void slot ignores it). A hook that
- * throws, and a scope without a registry, are caught in the trampoline: the exception is
- * reported with console.error (rate-limited, not through the anira log, which may be what
+ * ANIRA_PHASE_QUERY. The prepared pointer of an engine call is anira's record of the call's
+ * loaded model, five 32-bit words: the entry's row, the address and the size of its bytes (0
+ * without), the address of its path (0 without), and the loaded model's serial, a number no
+ * other loaded model of the module's life has. An engine's own object of a loaded model lives
+ * in the scope that runs its calls: the registry builds it from the record at the scope's first
+ * call for the model, keeps it under the serial, and releases it in ANIRA_PHASE_UNLOAD, the one
+ * engine call without an engine (key 0): a the address of the uint32_t serials of the models
+ * loaded now, b their count, and whatever the scope built for another model goes. A thread that
+ * runs engine calls makes that call between two of its jobs once a model was unloaded since its
+ * last one, and with no serial at all when it leaves its inference loop; a registry that knows
+ * no such phase returns from it. The hook returns an anira_status (a void slot ignores it). A
+ * hook that throws, and a scope without a registry, are caught in the trampoline: the exception
+ * is reported with console.error (rate-limited, not through the anira log, which may be what
  * threw) and the call returns ANIRA_ERROR_UNKNOWN (a processor) or ANIRA_ERROR_ENGINE (an
  * engine), which fails the chunk the usual way (zeros, the real-time error latched); no
  * JavaScript exception unwinds through a C frame. The trampolines keep {js_key, the engine id}
@@ -66,7 +76,8 @@ extern "C" {
  * globalThis[Symbol.for('anira.registry')]): the functions the trampolines call and
  * their arguments. Appended to, never reordered. 2: the processor hook bits are 1u <<
  * ANIRA_PHASE_* (one index space with anira.hpp's Processor::k_* phase bits); 1 numbered
- * them 1u << n in their own order.
+ * them 1u << n in their own order. Appended under 2: the engine function's call in
+ * ANIRA_PHASE_UNLOAD.
  */
 #define ANIRA_EM_HOOKS_VERSION 2u
 
@@ -205,11 +216,21 @@ ANIRA_API anira_status ANIRA_CALL anira_em_pipeline_add_js_processor(anira_pipel
  * behind user_data without crossing into JavaScript. The init slot stays NULL: a
  * JavaScript engine is ready when its Worker's registry booted (its init resolved),
  * before the Worker enters its loop. load, unload, prepare and unprepare are C
- * trampolines that never cross into JavaScript: load reads the entry's model record once
- * on the control thread (its row, its path copied, its bytes borrowed), unload frees it,
- * prepare hands it to every process and reset call as their prepared pointer (what the
- * package's engineModel reads), and unprepare does nothing. edge answers the statement
- * of the slot's direction where one was given and leaves the provider rule of that
+ * trampolines that never cross into JavaScript, since the engine lives in the scopes of
+ * the threads that run its calls and not on the control thread: load builds anira's
+ * record of the loaded model (the entry's row, its path copied, its bytes borrowed, a
+ * serial) and enters the model in the list of the loaded ones, prepare hands the record
+ * to every process and reset call as their prepared pointer, unprepare does nothing, and
+ * unload takes the model out of the list, frees the record and wakes the inference
+ * threads. The engine's own object of a loaded model (what its load returns in the
+ * package, the twin of anira::Engine::Loaded) is built in each scope at the scope's
+ * first call for the model and released there behind the unload, by the registry's
+ * engine in ANIRA_PHASE_UNLOAD: at once on a thread parked in its loop, behind the
+ * inference it is running on a thread inside one (of another model: the unload comes
+ * behind the model's last inference), at its next call on a thread that drives
+ * anira_inference_thread_execute itself. The unload does not wait for them: the control
+ * entry that unloads returns before the scopes released. edge answers the statement of
+ * the slot's direction where one was given and leaves the provider rule of that
  * direction where none was, and stays NULL when neither was given. flags is
  * engine_flags; providers stay empty (the CPU path alone), for a C caller to fill before
  * anira_custom_engine_create. A descriptor that is never created keeps its record.
@@ -356,25 +377,25 @@ ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
  * context, and the node is created after both, from the main thread's event loop;
  * out_status turns from ANIRA_INCOMPLETE to the result. Per render quantum, on the audio
  * thread, the C render callback hands the node's buffers to the handler as planar host
- * tensors (no copy: the output tensor is the node's output), pushes an AudioParam's
- * value to its Static input when it changed and a tensor slot's value the main thread
- * wrote since the last push, and calls anira_handler_process_multi (or
- * anira_handler_process_multi_wait) once for every Streamed slot it serves, an empty
- * tensor at every other position, so a model with several streams keeps every guarantee
- * of the multi form (ANIRA_MISS_BYPASS passes the anchored input through to every
- * output, the wait credit of ANIRA_WAIT_CONTRACT, one anira_miss_fn call per block); the
- * miss rule: ANIRA_MISSED keeps the miss policy's fill, a failure is silence, a success
- * silences what an output was not delivered. Every Streamed slot of the model is served
- * by exactly one input or output of the node, unless
- * ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out (their positions stay empty).
- * Driving one handler from several nodes, one slot each, is not the supported form: the
- * streams stay aligned, but a non-anchored call loses BYPASS (zeros on a miss), the wait
- * credit and the miss callback's view of the block. A quantum other than the declared
- * one is silence. A JavaScript processor of the handler runs its worklet phases on the
- * worklet scope's registry, which the caller fills before (audioWorklet.addModule of a
- * module that calls defineProcessor) and anira boots over the worklet's instance at
- * every create. The render callback allocates nothing and locks nothing; nodes are at
- * most 256 at once.
+ * tensors (no copy: the output tensor is the node's output), stores an AudioParam's
+ * value in its Static input when it changed (a tensor slot's value is stored by
+ * anira_em_audio_node_set_static_input itself, on the main thread), and calls
+ * anira_handler_process_multi (or anira_handler_process_multi_wait) once for every
+ * Streamed slot it serves, an empty tensor at every other position, so a model with
+ * several streams keeps every guarantee of the multi form (ANIRA_MISS_BYPASS passes the
+ * anchored input through to every output, the wait credit of ANIRA_WAIT_CONTRACT, one
+ * anira_miss_fn call per block); the miss rule: ANIRA_MISSED keeps the miss policy's
+ * fill, a failure is silence, a success silences what an output was not delivered. Every
+ * Streamed slot of the model is served by exactly one input or output of the node,
+ * unless ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out (their positions stay
+ * empty). Driving one handler from several nodes, one slot each, is not the supported
+ * form: the streams stay aligned, but a non-anchored call loses BYPASS (zeros on a
+ * miss), the wait credit and the miss callback's view of the block. A quantum other than
+ * the declared one is silence. A JavaScript processor of the handler runs its worklet
+ * phases on the worklet scope's registry, which the caller fills before
+ * (audioWorklet.addModule of a module that calls defineProcessor) and anira boots over
+ * the worklet's instance at every create. The render callback allocates nothing and
+ * locks nothing; nodes are at most 256 at once.
  * @param handler A handler prepared under a Hard contract whose block range holds the context's
  *        render quantum; it must outlive the node (anira_em_audio_node_destroy first).
  * @param audio_context The audio context: what emscriptenRegisterAudioObject returned for an
@@ -440,17 +461,21 @@ ANIRA_API anira_status ANIRA_CALL anira_em_audio_node_create(anira_handler* hand
                                                              anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief Writes a Static input a node serves, for the render callback to push before its next
- * process call: a seqlock per slot (the main thread the one writer), so the audio thread
- * never pushes a torn value and never waits; a write it overlaps is pushed at a later
- * quantum, the handler keeping the previous value until then.
+ * @brief Stores a Static input a node serves in the node's handler, on the calling thread (the
+ * main thread): anira_handler_set_static_input over the caller's bytes, in the spec's
+ * shape and dtype. The render callback's next chunk takes the value stored last, never a
+ * torn one and without a wait.
  * @param node A node of anira_em_audio_node_create.
  * @param slot One of its tensor slots.
  * @param bytes The whole value, the spec's bytes in its layout; copied.
  * @param size Their count: exactly the spec's.
  * @param err Nullable.
- * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown node, a slot it does not
- *         serve, NULL bytes or a size other than the spec's.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for an unknown node, a slot it does not serve,
+ *         NULL bytes, a size other than the spec's, or bytes that do not start on a multiple of
+ *         the element size; ANIRA_ERROR_CONCURRENT_CALL, with nothing stored, when the store
+ *         meets another one of the same slot (the render callback storing an AudioParam's
+ *         value: a slot that is a parameter slot of a node as well has two sources): store
+ *         again.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.2

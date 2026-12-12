@@ -1,6 +1,7 @@
 // The generated bindings (src/abi/bindings.ts) over a stand-in module: an out parameter comes back
-// as the result, a failed status throws an AniraError with the entry's message, a string crosses
-// on the stack, an anira_bool is a boolean.
+// as the result, a failed status throws an AniraError with the entry's message (an entry the
+// registry marks ts_returns_status returns it instead), a string crosses on the stack, an
+// anira_bool is a boolean.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -84,6 +85,31 @@ test("a failed status throws an AniraError with the entry's message", () => {
       error instanceof AniraError &&
       error.status === anira_status.ANIRA_ERROR_JSON &&
       error.message === 'anira_model_config_from_json: malformed'
+  )
+})
+
+test('an entry marked ts_returns_status returns a failed status; an unmarked one of its shape throws it', () => {
+  const module = fakeModule({
+    _anira_handler_set_plan: () => anira_status.ANIRA_ERROR_CONCURRENT_CALL,
+    _anira_handler_set_variant: () => anira_status.ANIRA_ERROR_NOT_FOUND,
+    _anira_handler_set_backend: () => anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+    _anira_handler_rt_error: () => anira_status.ANIRA_ERROR_ENGINE,
+    _anira_handler_set_static_input: () => anira_status.ANIRA_ERROR_CONCURRENT_CALL,
+  })
+  const abi = new AniraBindings(module)
+  assert.equal(abi.anira_handler_set_plan(1, 2), anira_status.ANIRA_ERROR_CONCURRENT_CALL)
+  assert.equal(abi.anira_handler_set_variant(1, 2), anira_status.ANIRA_ERROR_NOT_FOUND)
+  assert.equal(
+    abi.anira_handler_set_backend(1, 0),
+    anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+  )
+  assert.equal(abi.anira_handler_rt_error(1), anira_status.ANIRA_ERROR_ENGINE)
+  // The same status from an entry the registry does not mark: thrown, as every other binding.
+  assert.throws(
+    () => abi.anira_handler_set_static_input(1, 0, 0),
+    (error: unknown) =>
+      error instanceof AniraError &&
+      error.status === anira_status.ANIRA_ERROR_CONCURRENT_CALL
   )
 })
 

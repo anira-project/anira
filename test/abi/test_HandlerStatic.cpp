@@ -29,9 +29,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -319,9 +321,12 @@ TEST(AbiHandlerStatic, ABufferSpecUnderAHardContractIsRefusedAtPrepare) {
     EXPECT_TRUE(std::holds_alternative<anira::capi::BufferPort>(h->m_input_ports[2]));
     EXPECT_TRUE(std::holds_alternative<anira::capi::BufferPort>(h->m_output_ports[2]));
     EXPECT_EQ(anira::capi::port_role(h->m_input_ports[2]), ANIRA_ROLE_BUFFER);
-    EXPECT_EQ(anira::capi::static_slot(h->m_input_ports, 2), nullptr);
-    EXPECT_EQ(anira::capi::static_slot(h->m_output_ports, 2), nullptr);
-    EXPECT_NE(anira::capi::static_slot(h->m_input_ports, 1), nullptr);
+    EXPECT_EQ(anira::capi::static_port(h->m_input_ports, 2), nullptr);
+    EXPECT_EQ(anira::capi::static_port(h->m_output_ports, 2), nullptr);
+    EXPECT_NE(anira::capi::static_input_slot(h->m_input_ports, 1), nullptr);
+    EXPECT_NE(anira::capi::static_output_slot(h->m_output_ports, 1), nullptr);
+    EXPECT_EQ(anira::capi::static_output_slot(h->m_input_ports, 1), nullptr)
+        << "an input's port holds an input's value";
     std::array<float, 4> four{1.5F, 2.5F, 3.5F, 4.5F};
     const anira_tensor four_tensor = whole_f32(four.data(), k_four_shape);
     EXPECT_EQ(anira_handler_set_static_input(h, 2, &four_tensor), ANIRA_ERROR_INVALID_ARGUMENT);
@@ -817,13 +822,19 @@ TEST(AbiHandlerStatic, AChunkCompletedAsZerosDoesNotOverwriteTheStore) {
 template <typename T>
 void typed_round_trip(anira_dtype dtype) {
     // What anira_handler_create builds: one port per tensor, made with the handler and the
-    // static port's value constructed in place (it holds atomics and does not move), and the
-    // slot counts, the lengths of the model config's two lists (one tensor per side here,
-    // slot 0).
+    // static port's value constructed in place for its side (it holds atomics and does not
+    // move), and the slot counts, the lengths of the model config's two lists (one tensor per
+    // side here, slot 0).
     auto handler = std::make_unique<anira_handler>(1, 1);
     const std::vector<int64_t> shape{2, 3};
-    handler->m_input_ports[0].emplace<anira::capi::StaticPort>(shape, dtype);
-    handler->m_output_ports[0].emplace<anira::capi::StaticPort>(shape, dtype);
+    handler->m_input_ports[0].emplace<anira::capi::StaticPort>(
+        std::in_place_type<anira::capi::StaticInputSlot>,
+        shape,
+        dtype);
+    handler->m_output_ports[0].emplace<anira::capi::StaticPort>(
+        std::in_place_type<anira::capi::StaticOutputSlot>,
+        shape,
+        dtype);
     handler->m_num_inputs = 1;
     handler->m_num_outputs = 1;
     const std::array<T, 6> values{T{-3}, T{2}, T{32767}, T{-32768}, T{5}, T{6}};
@@ -831,14 +842,16 @@ void typed_round_trip(anira_dtype dtype) {
     anira_tensor_init_host(&in, const_cast<T*>(values.data()), dtype, 2, shape.data());
     ASSERT_EQ(anira_handler_set_static_input(handler.get(), 0, &in), ANIRA_OK);
     // What the chain does between the two stores, without a session: packed out, packed in.
-    const anira::capi::StaticSlot* input_store =
-        anira::capi::static_slot(handler->m_input_ports, 0);
+    anira::capi::StaticInputSlot* input_store =
+        anira::capi::static_input_slot(handler->m_input_ports, 0);
+    anira::capi::StaticOutputSlot* output_store =
+        anira::capi::static_output_slot(handler->m_output_ports, 0);
     ASSERT_NE(input_store, nullptr);
-    ASSERT_NE(anira::capi::static_slot(handler->m_output_ports, 0), nullptr);
+    ASSERT_NE(output_store, nullptr);
     std::array<T, 6> model{};
     input_store->read_packed(model.data(), sizeof(model));
     EXPECT_EQ(model, values);
-    anira::capi::static_slot(handler->m_output_ports, 0)->write_packed(model.data(), sizeof(model));
+    output_store->write_packed(model.data(), sizeof(model));
     std::array<T, 6> out{};
     anira_tensor out_tensor{};
     anira_tensor_init_host(&out_tensor, out.data(), dtype, 2, shape.data());
@@ -863,21 +876,49 @@ TEST(AbiHandlerStatic, AnInt32AndAnInt16StoreTravelTyped) {
     typed_round_trip<int16_t>(ANIRA_DTYPE_I16);
 }
 
-// A writer that rewrites the whole tensor with one value per pass, a reader that spins: every
-// tensor the reader takes holds one value. Under TSan this is also the proof that a read which
-// overlaps a write is no data race (the values sit in atomics, the counter orders them).
-TEST(AbiHandlerStatic, ASpinningReaderNeverSeesATornTensor) {
+// ---- the two latches ---------------------------------------------------------------------------
+// An output has one writer (the chain's capture) and any number of readers; an input has one
+// reader (the chain's materialisation) and writers on any thread, one at a time. The first tests
+// drive the values themselves, the last ones the entries of a streaming handler.
+
+/// A thread that is told to stop and joined when the test leaves, a failed assertion included.
+class Helper {
+public:
+    template <typename Body>
+    explicit Helper(Body body) : m_thread([this, body] { body(m_stop); }) {}
+    ~Helper() { join(); }
+    Helper(const Helper&) = delete;
+    Helper& operator=(const Helper&) = delete;
+    Helper(Helper&&) = delete;
+    Helper& operator=(Helper&&) = delete;
+
+    void join() {
+        m_stop.store(true);
+        if (m_thread.joinable()) { m_thread.join(); }
+    }
+
+private:
+    std::atomic<bool> m_stop{false};
+    std::thread m_thread;  // last: the body reads m_stop
+};
+
+// A writer that rewrites the whole tensor with one value per pass (the chain's capture), a
+// reader on another thread that spins (anira_handler_get_static_output from a UI thread): every
+// tensor the reader takes holds one value. Under TSan this also shows that a read which
+// overlaps a write is no data race (the values sit in atomics). It does not prove the order of
+// the counter and the words: x86 and WebAssembly keep that order without the slot's two fences,
+// so only a run on arm64 can fail without them.
+TEST(AbiHandlerStatic, AReaderOfAnOutputNeverSeesATornTensor) {
     constexpr size_t k_elements = 67;  // not a multiple of the store's word
     constexpr int32_t k_passes = 20000;
     const std::vector<int64_t> shape{static_cast<int64_t>(k_elements)};
-    anira::capi::StaticSlot slot(shape, ANIRA_DTYPE_I32);
-    std::atomic<bool> done{false};
+    anira::capi::StaticOutputSlot slot(shape, ANIRA_DTYPE_I32);
     std::atomic<int> torn{0};
-    std::thread reader([&] {
+    Helper reader([&](const std::atomic<bool>& stop) {
         std::array<int32_t, k_elements> seen{};
         anira_tensor tensor{};
         anira_tensor_init_host(&tensor, seen.data(), ANIRA_DTYPE_I32, 1, shape.data());
-        while (!done.load()) {
+        while (!stop.load()) {
             slot.read(tensor);
             for (const int32_t value : seen) {
                 if (value != seen[0]) { torn.fetch_add(1); }
@@ -885,15 +926,291 @@ TEST(AbiHandlerStatic, ASpinningReaderNeverSeesATornTensor) {
         }
     });
     std::array<int32_t, k_elements> values{};
-    anira_tensor tensor{};
-    anira_tensor_init_host(&tensor, values.data(), ANIRA_DTYPE_I32, 1, shape.data());
     for (int32_t pass = 1; pass <= k_passes; ++pass) {
         values.fill(pass);
-        slot.write(tensor);
+        slot.write_packed(values.data(), sizeof(values));
     }
-    done.store(true);
     reader.join();
     EXPECT_EQ(torn.load(), 0);
+}
+
+/// A Static input's value of 67 int32 elements, stored and read as one number per tensor.
+struct InputValue {
+    static constexpr size_t k_elements = 67;  // more than one cache line, and not a whole one
+    using Values = std::array<int32_t, k_elements>;
+
+    static Values filled(int32_t value) {
+        Values values{};
+        values.fill(value);
+        return values;
+    }
+    /// A store of `value` in every element.
+    anira_status write(int32_t value) {
+        Values values = filled(value);
+        anira_tensor tensor{};
+        anira_tensor_init_host(&tensor, values.data(), ANIRA_DTYPE_I32, 1, m_shape.data());
+        return m_slot.write(tensor);
+    }
+    /// What the reader takes: the chain's packed read.
+    Values read() {
+        Values values = filled(-1);
+        m_slot.read_packed(values.data(), sizeof(values));
+        return values;
+    }
+    /// The number a whole tensor holds, or -2 for a torn one.
+    static int32_t number(const Values& values) {
+        for (const int32_t value : values) {
+            if (value != values[0]) { return -2; }
+        }
+        return values[0];
+    }
+
+    std::vector<int64_t> m_shape{static_cast<int64_t>(k_elements)};
+    anira::capi::StaticInputSlot m_slot{m_shape, ANIRA_DTYPE_I32};
+};
+
+// Zeros before the first store; then the value stored last, however many stores came between
+// two reads and whichever of the three buffers holds it, and the same one again for a read
+// that no store precedes.
+TEST(AbiHandlerStatic, AnInputHoldsTheValueStoredLast) {
+    InputValue input;
+    EXPECT_EQ(input.read(), InputValue::filled(0)) << "zeros before the first store";
+    EXPECT_EQ(input.read(), InputValue::filled(0));
+    ASSERT_EQ(input.write(1), ANIRA_OK);
+    EXPECT_EQ(input.read(), InputValue::filled(1));
+    EXPECT_EQ(input.read(), InputValue::filled(1)) << "a read takes the value and leaves it";
+    // Stores and reads in an order that walks every arrangement of the three buffers: runs of
+    // 0 to 4 stores between two reads, from a fixed generator.
+    uint32_t state = 12345;
+    int32_t last = 1;
+    for (int step = 0; step < 2000; ++step) {
+        state = (state * 1664525U) + 1013904223U;
+        const uint32_t stores = (state >> 16) % 5;
+        for (uint32_t k = 0; k < stores; ++k) { ASSERT_EQ(input.write(++last), ANIRA_OK); }
+        ASSERT_EQ(input.read(), InputValue::filled(last)) << "step " << step;
+    }
+}
+
+// A store that finds another writer inside its store of the same value stores nothing and says
+// so; the reader goes on beside the held writer, with the value stored before; and the next
+// store behind the writer lands.
+TEST(AbiHandlerStatic, ASecondWriterOfAnInputIsRefusedAndStoresNothing) {
+    InputValue input;
+    ASSERT_EQ(input.write(4), ANIRA_OK);
+    {
+        // A writer inside its store, held there.
+        const std::optional<anira::capi::StaticInputSlot::WriterClaim> claim =
+            input.m_slot.claim_writer();
+        ASSERT_TRUE(claim.has_value());
+        EXPECT_FALSE(input.m_slot.claim_writer().has_value());
+        EXPECT_EQ(input.write(5), ANIRA_ERROR_CONCURRENT_CALL);
+        EXPECT_EQ(input.read(), InputValue::filled(4)) << "the reader waits for no writer";
+        EXPECT_EQ(input.read(), InputValue::filled(4));
+    }
+    EXPECT_EQ(input.write(6), ANIRA_OK);
+    EXPECT_EQ(input.read(), InputValue::filled(6));
+}
+
+// One writer on another thread stores rising numbers, the reader reads beside it: every tensor
+// it takes holds one number, the numbers never go back (a read takes the newest value there
+// is), and behind the writer it holds the last one. Under TSan this is also the proof that the
+// reader's copy and a writer's copy never meet on one buffer.
+TEST(AbiHandlerStatic, TheReaderOfAnInputBesideAWriterNeverSeesATornTensor) {
+    constexpr int32_t k_stores = 40000;
+    InputValue input;
+    std::atomic<int> refused{0};
+    std::atomic<bool> written{false};
+    Helper writer([&](const std::atomic<bool>& /*stop*/) {
+        for (int32_t value = 1; value <= k_stores; ++value) {
+            if (input.write(value) != ANIRA_OK) { refused.fetch_add(1); }
+        }
+        written.store(true);
+    });
+    int32_t newest = 0;
+    size_t reads = 0;
+    while (!written.load()) {
+        const int32_t number = InputValue::number(input.read());
+        ASSERT_NE(number, -2) << "a torn tensor at read " << reads;
+        ASSERT_GE(number, newest) << "an older value at read " << reads;
+        newest = number;
+        ++reads;
+    }
+    writer.join();
+    EXPECT_EQ(refused.load(), 0) << "one writer meets no other";
+    EXPECT_EQ(input.read(), InputValue::filled(k_stores));
+}
+
+// Two writers on two threads store into one value as fast as they can, the reader reads beside
+// them (two overlapping writers once left the value's counter odd for good, and the reader
+// spun on it): every store either lands or is refused, every tensor the reader takes is one
+// writer's whole store, and behind both writers the writer's side is free again.
+TEST(AbiHandlerStatic, TwoWritersOfAnInputNeverHoldTheReader) {
+    constexpr int32_t k_stores = 40000;
+    InputValue input;
+    std::atomic<int> stored{0};
+    std::atomic<int> refused{0};
+    std::atomic<int> running{2};
+    const auto body = [&](int32_t base) {
+        return [&, base](const std::atomic<bool>& /*stop*/) {
+            for (int32_t k = 1; k <= k_stores; ++k) {
+                const anira_status status = input.write(base + k);
+                if (status == ANIRA_OK) {
+                    stored.fetch_add(1);
+                } else if (status == ANIRA_ERROR_CONCURRENT_CALL) {
+                    refused.fetch_add(1);
+                }
+            }
+            running.fetch_sub(1);
+        };
+    };
+    Helper first(body(1000000));
+    Helper second(body(2000000));
+    size_t reads = 0;
+    while (running.load() > 0) {
+        ASSERT_NE(InputValue::number(input.read()), -2) << "a torn tensor at read " << reads;
+        ++reads;
+    }
+    first.join();
+    second.join();
+    EXPECT_EQ(stored.load() + refused.load(), 2 * k_stores) << "a store lands or is refused";
+    EXPECT_GT(stored.load(), 0);
+    EXPECT_EQ(input.write(7), ANIRA_OK) << "no writer is left inside";
+    EXPECT_EQ(input.read(), InputValue::filled(7));
+}
+
+// The same overlap through the entries. anira_handler_set_static_input that meets another
+// thread inside its store of the slot returns ANIRA_ERROR_CONCURRENT_CALL: a legal overlap,
+// not recorded in rt_error and not logged, and another slot's store is not held up by it. A
+// multi form that carries the slot leaves the element out and processes its block: the driving
+// thread waits for no other writer.
+TEST(AbiHandlerStatic, AStoreThatMeetsAnotherWriterIsRefusedAndNotRecorded) {
+    anira_drain_log();
+    RecordCollector collector;
+    GateRig rig;
+    ASSERT_TRUE(rig.ready());
+    anira_handler* handler = rig.get();
+    ASSERT_NO_FATAL_FAILURE(run_through(rig, values_of(10.0F)));
+    ASSERT_EQ(stored_output(handler), values_of(10.0F));
+    anira::capi::StaticInputSlot* store = anira::capi::static_input_slot(handler->m_input_ports, 1);
+    ASSERT_NE(store, nullptr);
+    const StaticValues other = values_of(20.0F);
+    const anira_tensor other_tensor = whole_f32(other.data(), k_static_shape);
+    {
+        // Another thread inside its store of slot 1, held there.
+        const std::optional<anira::capi::StaticInputSlot::WriterClaim> claim =
+            store->claim_writer();
+        ASSERT_TRUE(claim.has_value());
+        EXPECT_EQ(anira_handler_set_static_input(handler, 1, &other_tensor),
+                  ANIRA_ERROR_CONCURRENT_CALL);
+        std::array<float, 4> four{1.5F, 2.5F, 3.5F, 4.5F};
+        const anira_tensor four_tensor = whole_f32(four.data(), k_four_shape);
+        EXPECT_EQ(anira_handler_set_static_input(handler, 2, &four_tensor), ANIRA_OK)
+            << "slot 2 is another value";
+
+        Block block(3);
+        const std::array<anira_tensor, 3> in = block.inputs();
+        const std::array<anira_tensor, 3> out = block.outputs();
+        std::array<size_t, 3> delivered{k_unset, k_unset, k_unset};
+        EXPECT_TRUE(ANIRA_SUCCEEDED(
+            anira_handler_process_multi(handler, in.data(), 3, out.data(), 3, delivered.data())))
+            << "the block is processed without the element";
+        rig.settle();
+        EXPECT_EQ(stored_output(handler), values_of(10.0F))
+            << "the model ran on the value stored before";
+        std::array<float, 4> four_seen{};
+        const anira_tensor four_out = whole_f32(four_seen.data(), k_four_shape);
+        ASSERT_EQ(anira_handler_get_static_output(handler, 2, &four_out), ANIRA_OK);
+        EXPECT_EQ(four_seen, block.m_four_in) << "the element of the free slot was stored";
+        EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK)
+            << "a legal overlap is not the stream's failure";
+    }
+    // Behind the other writer the same store lands.
+    EXPECT_EQ(anira_handler_set_static_input(handler, 1, &other_tensor), ANIRA_OK);
+    ASSERT_TRUE(ANIRA_SUCCEEDED(rig.stream_block()));
+    rig.settle();
+    EXPECT_EQ(stored_output(handler), values_of(20.0F));
+    EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK);
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "anira_handler_set_static_input", "rt"), 0U)
+        << "the overlap is returned, not logged";
+#endif
+}
+
+/// Whether six values are one whole store of values_of(): each its first plus its index.
+bool is_whole(const StaticValues& values) {
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (values.at(i) - values.at(0) != static_cast<float>(i)) { return false; }
+    }
+    return true;
+}
+
+// A UI thread stores a Static input as fast as it can while the driving thread streams: no
+// store is refused (the thread is the slot's one writer; a single form stores nothing), every
+// value the model ran on is one whole store, and the stream ends on the store that came last.
+TEST(AbiHandlerStatic, AnInputIsStoredFromAnotherThreadWhileTheStreamRuns) {
+    GateRig rig;
+    ASSERT_TRUE(rig.ready());
+    anira_handler* handler = rig.get();
+    ASSERT_NO_FATAL_FAILURE(run_through(rig, values_of(0.0F)));
+    std::atomic<int> refused{0};
+    std::atomic<int> last{0};
+    Helper ui([&](const std::atomic<bool>& stop) {
+        int k = 0;
+        do {
+            k = (k % 1000) + 1;
+            const StaticValues values = values_of(static_cast<float>(10 * k));
+            const anira_tensor tensor = whole_f32(values.data(), k_static_shape);
+            if (anira_handler_set_static_input(handler, 1, &tensor) != ANIRA_OK) {
+                refused.fetch_add(1);
+            }
+        } while (!stop.load());
+        last.store(k);
+    });
+    for (int block = 0; block < 200; ++block) {
+        ASSERT_TRUE(ANIRA_SUCCEEDED(rig.stream_block())) << "block " << block;
+        rig.settle();
+        ASSERT_TRUE(is_whole(stored_output(handler))) << "block " << block;
+    }
+    ui.join();
+    EXPECT_EQ(refused.load(), 0);
+    ASSERT_TRUE(ANIRA_SUCCEEDED(rig.stream_block()));
+    rig.settle();
+    EXPECT_EQ(stored_output(handler), values_of(static_cast<float>(10 * last.load())));
+    EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK);
+}
+
+// A UI thread reads a Static output as fast as it can while the driving thread streams and
+// collects (the chain's capture writes the value there): every read succeeds and takes one
+// whole captured value.
+TEST(AbiHandlerStatic, AnOutputIsReadFromAnotherThreadWhileTheStreamRuns) {
+    GateRig rig;
+    ASSERT_TRUE(rig.ready());
+    anira_handler* handler = rig.get();
+    ASSERT_NO_FATAL_FAILURE(run_through(rig, values_of(0.0F)));
+    std::atomic<int> failed{0};
+    std::atomic<int> torn{0};
+    std::atomic<size_t> reads{0};
+    Helper ui([&](const std::atomic<bool>& stop) {
+        do {
+            StaticValues seen{};
+            const anira_tensor tensor = whole_f32(seen.data(), k_static_shape);
+            if (anira_handler_get_static_output(handler, 1, &tensor) != ANIRA_OK) {
+                failed.fetch_add(1);
+            }
+            if (!is_whole(seen)) { torn.fetch_add(1); }
+            reads.fetch_add(1);
+        } while (!stop.load());
+    });
+    for (int k = 1; k <= 200; ++k) {
+        ASSERT_NO_FATAL_FAILURE(run_through(rig, values_of(static_cast<float>(10 * k))));
+    }
+    ui.join();
+    EXPECT_GT(reads.load(), 0U);
+    EXPECT_EQ(failed.load(), 0);
+    EXPECT_EQ(torn.load(), 0);
+    EXPECT_EQ(stored_output(handler), values_of(2000.0F));
+    EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK);
 }
 
 }  // namespace

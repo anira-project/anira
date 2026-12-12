@@ -87,7 +87,9 @@ Writing a registry entry
     without renaming it. A draft function is outside the promise, so ``--diff-against`` lists a
     changed, removed or promoted one as an addition; a changed arm of a frozen union (an appended
     one included), a changed signature, thread tag or ``nonblocking`` and a removed
-    ``callback_safe`` are breaks.
+    ``callback_safe`` are breaks. One change of a thread tag is an addition: a function's tag
+    widened to ``thread-safe`` with its ``nonblocking`` unchanged, since its callers lose nothing
+    (a callback's tag never widens without a break: the host would be called on more threads).
   - ``platform: emscripten`` makes a companion for one target (``file: anira_<name>.h``, its own
     ``guard:``). Its body sits inside ``#if defined(__EMSCRIPTEN__) || defined(DOXYGEN)``, so it is
     an empty header natively and a native consumer may include it. It declares functions,
@@ -110,6 +112,14 @@ Writing a registry entry
     per phase, checked at prepare).
   - The ``inference-thread`` typedef ``anira_engine_process_fn`` carries no ``nonblocking`` for the
     same reason: the engine's promise is ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``.
+
+- **A status the TypeScript binding returns:** ``ts_returns_status: true`` on a function makes its
+  method of :js:class:`AniraBindings` return the ``anira_status`` as the C entry does, where every
+  other binding throws a failed one as an :js:class:`AniraError`. For an entry whose status its
+  caller reads and acts on, a real-time caller included: the three selection entries of a handler
+  and ``anira_handler_rt_error``. The C headers do not change with it. The generator refuses it on
+  anything but a function that returns ``anira_status``, and on one with an out parameter or an
+  ``anira_error*`` (the binding would have a second result to hand back, or a message to drop).
 
 - **The 64-bit allowlist** is closed: ``anira_now_ns``, ``anira_tensor_init_vulkan``,
   ``anira_tensor_init_opaque_fd``, ``anira_tensor_init_wgpu_buffer``, ``anira_tensor_init_dmabuf``
@@ -187,8 +197,18 @@ The gates
        on a Wasm Worker), ``anira_em_mutex`` (two threads building and tearing down handlers),
        ``anira_em_pool`` (a context of two Worker threads with a worker module),
        ``anira_em_console`` (one warning reaches ``console.warn`` once), ``anira_em_runtime`` (a
-       library module keeps its runtime alive) and ``anira_em_oom`` (a full heap refuses a handler
-       with ``ANIRA_ERROR_OUT_OF_MEMORY``). ``build_web`` then checks that ``web/wasm/AniraWeb.d.ts``
-       exports exactly the three symbol lists plus ``_malloc`` and ``_free``.
+       library module keeps its runtime alive), ``anira_em_oom`` (a full heap refuses a handler
+       with ``ANIRA_ERROR_OUT_OF_MEMORY``) and ``anira_em_backoff`` (the backoff of the library's
+       polling loops waits on a Wasm Worker, which is no pthread). The gates link with Emscripten's
+       assertions, and each one that runs threads links ``test/abi/em_gate.pre.js``: an abort on
+       any of its threads, and an error no code of a Worker catches, ends the process with a
+       failure (a Worker's would otherwise end that Worker alone and leave the verdict to the main
+       thread). The gates' sources lie in ``test/abi/``, except the C++ ones that the Emscripten
+       toolchain alone compiles (``anira_em_backoff``'s ``em_backoff.cpp``), which lie in
+       ``test/emscripten/``: clang-tidy checks every ``.cpp`` under the directories of ``SOURCES``
+       (``.github/workflows/clang_tidy.yml``, ``test/abi/`` among them) against the native compile
+       database, which has no command for such a file. ``build_web`` then checks that
+       ``web/wasm/AniraWeb.d.ts`` exports exactly the three symbol lists plus ``_malloc`` and
+       ``_free``.
 
 An ``abidiff`` against the last tag joins the gates at the v3.0.0 freeze.

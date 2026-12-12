@@ -8,7 +8,9 @@ import {
   ANIRA_VARIANT_ANY,
   anira_edge_class,
   anira_engine,
+  anira_hook_source,
   anira_memory_kind,
+  anira_plan_state,
   anira_provider,
   anira_rt_verdict,
   anira_status,
@@ -190,7 +192,7 @@ test('a slot row reads the mover beside the class and the window in its tail, at
   assert.equal(row.hop, 2048)
 })
 
-test('a plan row reads the memory kind in its tail, at the wasm32 offset of anira_plan_info', () => {
+test('a plan row reads the memory kind, the state and the hook times in its tail, at the wasm32 offsets of anira_plan_info', () => {
   const buffer = new ArrayBuffer(65536)
   const u32 = new Uint32Array(buffer)
   let next = 1024
@@ -216,8 +218,15 @@ test('a plan row reads the memory kind in its tail, at the wasm32 offset of anir
       out: number
     ) => {
       strides.push(stride)
-      u32[count >>> 2] = 1
+      u32[count >>> 2] = 2
       if (out === 0) return anira_status.ANIRA_OK
+      // The second row: a plan of a removed variant. Its state is the word at 96, behind
+      // reserved2 at 92; a reader one word off would see the marker instead.
+      const second = out + stride
+      u32[(second + 4) >>> 2] = 1
+      u32[(second + 92) >>> 2] = 0xdead
+      u32[(second + 96) >>> 2] = anira_plan_state.ANIRA_PLAN_REMOVED
+      u32[(second + 100) >>> 2] = 0xdead
       u32[(out + 44) >>> 2] = anira_memory_kind.ANIRA_MEMORY_DEDICATED
       // The warm-up and real-time fields of the tail, at their wasm32 offsets.
       const f64 = new Float64Array(buffer)
@@ -228,11 +237,24 @@ test('a plan row reads the memory kind in its tail, at the wasm32 offset of anir
       u32[(out + 76) >>> 2] = 4
       f64[(out + 80) >>> 3] = 0.17
       u32[(out + 88) >>> 2] = anira_rt_verdict.ANIRA_RT_COMFORTABLE
+      // The hook fields behind the state: the two times at 104 and 112, their source at 120,
+      // between reserved3 at 100 and reserved4 at 124, which a reader one word off would see.
+      u32[(out + 100) >>> 2] = 0xdead
+      f64[(out + 104) >>> 3] = 0.804
+      f64[(out + 112) >>> 3] = 0.203
+      u32[(out + 120) >>> 2] = anira_hook_source.ANIRA_HOOK_SOURCE_MEASURED
+      u32[(out + 124) >>> 2] = 0xdead
+      f64[(second + 104) >>> 3] = 0.75
+      f64[(second + 112) >>> 3] = 0.25
+      u32[(second + 120) >>> 2] = anira_hook_source.ANIRA_HOOK_SOURCE_ESTIMATED
       return anira_status.ANIRA_OK
     },
   } as unknown as AniraBindings
-  const [plan] = new PlanReport(abi, 1024).plans()
-  assert.deepEqual(strides, [96, 96], 'the caller passes its sizeof as the stride')
+  const [plan, removed] = new PlanReport(abi, 1024).plans()
+  assert.deepEqual(strides, [128, 128], 'the caller passes its sizeof as the stride')
+  assert.equal(plan.state, anira_plan_state.ANIRA_PLAN_READY)
+  assert.equal(removed.variant, 1, 'the second row starts one stride behind the first')
+  assert.equal(removed.state, anira_plan_state.ANIRA_PLAN_REMOVED)
   assert.equal(plan.memoryKind, anira_memory_kind.ANIRA_MEMORY_DEDICATED)
   assert.equal(plan.warmupIterations, 6)
   assert.equal(plan.measuredMs, 1.842)
@@ -241,4 +263,10 @@ test('a plan row reads the memory kind in its tail, at the wasm32 offset of anir
   assert.equal(plan.rtParallel, 4)
   assert.equal(plan.rtFactor, 0.17)
   assert.equal(plan.rtVerdict, anira_rt_verdict.ANIRA_RT_COMFORTABLE)
+  assert.equal(plan.beforeInferenceMs, 0.804)
+  assert.equal(plan.afterInferenceMs, 0.203)
+  assert.equal(plan.hookSource, anira_hook_source.ANIRA_HOOK_SOURCE_MEASURED)
+  assert.equal(removed.beforeInferenceMs, 0.75)
+  assert.equal(removed.afterInferenceMs, 0.25)
+  assert.equal(removed.hookSource, anira_hook_source.ANIRA_HOOK_SOURCE_ESTIMATED)
 })

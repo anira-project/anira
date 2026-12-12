@@ -121,7 +121,10 @@ An ``ANIRA_NONBLOCKING`` entry that refuses does at most three things:
    slot's, a plan index out of range), ``ANIRA_ERROR_INVALID_STATE`` (a ``_wait`` entry without an
    inference thread inside its loop, an accessor asked outside its phase),
    ``ANIRA_ERROR_INVALID_ARGUMENT`` (a NULL buffer, a slot or channel out of range, a malformed host
-   tensor), ``ANIRA_ERROR_NOT_SUPPORTED`` (a host tensor with a flag bit this library does not know).
+   tensor), ``ANIRA_ERROR_NOT_SUPPORTED`` (a host tensor with a flag bit this library does not know),
+   ``ANIRA_ERROR_NOT_FOUND`` (a selection without a plan: ``set_variant`` or ``set_backend`` for a
+   variant that has no plan on that backend, ``set_plan`` on the index of a removed plan; the
+   selection stays as it was, :ref:`usage-variant-switch`).
 
 3. It pushes one fixed-size record into the core's lock-free log queue, at Error, flagged
    ``ANIRA_LOG_RECORD_REALTIME | ANIRA_LOG_RECORD_CONTRACT_VIOLATION``.
@@ -131,10 +134,16 @@ as a violation: ``ANIRA_ERROR_ENGINE`` from the inference thread (a failed infer
 zeros), and ``ANIRA_ERROR_CAPACITY`` from the scheduler, for a hop it drops because every inference
 slot is busy (the entry still returns its own status, the hop is filled under the miss policy at its
 position, and the site "no free inference queue" logs one Warning per prepare). The same status
-*returned* by an entry (no free ticket slot, a full ring) is back-pressure: the return value only. A
+*returned* by an entry (no free ticket slot, a full ring) is back-pressure: the return value only.
+``ANIRA_ERROR_CONCURRENT_CALL`` depends on who returns it: a driver-thread entry that overlapped
+another one (two threads drive one handler) records it and logs it as a violation, like every other
+refusal; a selection entry that met another one inside the handler (``set_plan``, ``set_variant``,
+``set_backend``) and a ``set_static_input`` that met another store of the same slot return it and
+record nothing: legal overlaps, the caller calls again. A
 chunk a queue of the core has no room for is recorded too (zeros at its position, logged once per prepare): a prepare reserves room for
 every chunk of its pool, so that takes an inference thread stalled inside its dequeue while the
-handler's other chunks go round, or no memory for a drain's requeue.
+handler's other chunks go round, or a drain of another handler (its prepare or destroy) that has
+no memory to set the chunk aside or to requeue it.
 
 **The latch.** A record is latched per handler and per kind of status: the first occurrence after
 ``prepare`` or ``reset`` is logged, later ones increment a suppressed counter with one relaxed add.
@@ -218,6 +227,8 @@ cannot keep up), then the report at Info:
 
     anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads; real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms) on the inference threads; real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms); real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 9.100 ms (median 8.870 ms) on the inference threads; real-time factor 0.85 of 1 parallel inference (load 0.85): marginal (15 % headroom); the stream may miss blocks under load
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 32 inferences (the last four 1.701-2.380 ms); the budget is their maximum, 2.380 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
@@ -231,6 +242,33 @@ cannot keep up), then the report at Info:
 These lines come from different prepares; one prepare writes one measurement record per plan, then
 its Warnings, the session record and the report. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
+
+**The hooks' times.** A plan whose row has hook times (``anira_plan_info.hook_source`` other than
+``ANIRA_HOOK_SOURCE_NONE``: the pipeline's processor fills ``before_inference`` or
+``after_inference``) names what the processor's two hooks took of the figure beside the median, as
+the third and fourth line do; both hooks are named when either is filled, an unfilled one with
+0.000 ms. A plan without hook times reads as the first two lines (:ref:`usage-plan-report`).
+
+**An add.** ``anira_handler_add_variant`` on a prepared handler (:ref:`usage-variant-set`) writes the
+same measurement record for each plan it brings, at the same levels, under the variant, the plan's
+index and the plan's entry, and a pass of its own says that it ran beside the playing stream:
+
+.. code-block:: text
+
+    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads, beside the playing stream; real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
+    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
+    anira_handler_add_variant: variants[3]: plan 3 (models[0] on onnxruntime): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12) from the explicit budget 5.000 ms: unmeasured
+    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare) on the inference threads, beside the playing stream; real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
+    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare); real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
+
+Under a processor that fills an inference hook (the last two lines) an added plan's figure is the
+engine's pass plus the hooks' times of the last prepare, since an add's pass does not call the
+processor: the record names the two times it added and says that they are an estimate
+(``ANIRA_HOOK_SOURCE_ESTIMATED``, :ref:`usage-variant-set`). An added plan that reuses a figure an
+earlier prepare measured with the hooks reads as a prepare's reused line, without that mark.
+
+An add writes no session record (the stream's budget, latency and entries do not move in it), and
+its own two Warnings are in :ref:`usage-variant-cost`.
 
 Delivery
 --------

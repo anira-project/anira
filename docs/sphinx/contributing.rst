@@ -86,10 +86,10 @@ over the same list:
 
 .. code-block:: bash
 
-    find src/engines/ src/capi/ src/scheduler/ src/utils/ examples/benchmark/fixture/ \
-         test/engines/ test/scheduler/ test/utils/ test/system/ test/support/ \
-         test/contracts/unload/ test/abi/ test/contracts/header_isolation.cpp \
-         test/contracts/test_EngineLinkage.cpp test/*.cpp -name '*.cpp' -type f \
+    find src/engines/ src/capi/ src/scheduler/ src/utils/ src/platform/memory_probe.cpp \
+         examples/benchmark/fixture/ test/engines/ test/scheduler/ test/utils/ test/platform/ \
+         test/support/ test/contracts/unload/ test/abi/ test/contracts/test_EngineLinkage.cpp \
+         test/*.cpp -name '*.cpp' -type f \
         | xargs -P "$(nproc)" -n 1 clang-tidy -p build/clang-tidy --warnings-as-errors='*'
 
 Keep that list in step with ``SOURCES``.

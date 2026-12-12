@@ -2,8 +2,9 @@
 // quantum on the browser's audio thread, in C: the node's inputs and outputs are the handler's
 // Streamed slots, their buffers its planar host tensors (no copy), one process_multi call per
 // quantum over all of them, the miss rule is applied here, the Static inputs a
-// node serves arrive as AudioParams (scalars) or through a seqlock block per slot (tensors), and
-// a JavaScript processor of the handler runs through the trampolines on the worklet scope's
+// node serves arrive as AudioParams (scalars, stored on the audio thread) or from the main thread
+// (tensors, stored straight into the handler, whose Static inputs take a store from any thread),
+// and a JavaScript processor of the handler runs through the trampolines on the worklet scope's
 // registry. Compiled on the Wasm binary format only.
 #include <anira/abi/config.h>
 #include <anira/abi/enums.h>
@@ -29,6 +30,7 @@
 
 #include "../../capi/capi_internal.h"
 #include "../../capi/handler.h"
+#include "../../capi/port.h"
 #include "../../capi/words.h"
 
 using anira::capi::translate_exception;
@@ -41,20 +43,6 @@ constexpr uint32_t k_max_channels = 64;
 constexpr uint32_t k_max_streams = 32;
 constexpr uint32_t k_max_params = 32;
 constexpr size_t k_align = 16;
-
-// One Static input a node serves from the main thread (anira_em_audio_node_set_static_input):
-// the writer makes the sequence word odd, writes the value and makes it even again; the render
-// callback copies a value whose word was even and unchanged across the copy and has not been
-// pushed yet, then hands the copy to the handler. Never torn, never waited for.
-struct StaticBlock {
-    uint32_t m_slot = 0;
-    std::atomic<uint32_t> m_sequence{0};
-    uint32_t m_pushed = 0;
-    std::vector<uint8_t> m_value;
-    std::vector<uint8_t> m_copy;
-    std::array<int64_t, ANIRA_MAX_RANK> m_shape{};
-    anira_tensor m_tensor{};
-};
 
 // One AudioParam of a node: the Static scalar input it drives and the value pushed last.
 struct ParamSlot {
@@ -90,7 +78,12 @@ struct NodeState {
     std::vector<anira_tensor> m_output_tensors;
     std::vector<size_t> m_delivered;
     std::vector<ParamSlot> m_params;
-    std::vector<std::unique_ptr<StaticBlock>> m_blocks;
+    /// The Static tensor inputs the node serves from the main thread
+    /// (anira_em_audio_node_set_static_input). Only their slots: a value is the handler's, stored
+    /// there by the main thread and taken by the next chunk the render callback submits. The
+    /// handler's Static inputs take a store from any thread and their one reader, the chain on
+    /// this node's audio thread, never waits for it (capi/port.h, StaticInputSlot).
+    std::vector<uint32_t> m_tensor_slots;
     bool m_counted = false;  ///< counted in the handler's m_audio_nodes (main thread)
 };
 
@@ -138,21 +131,11 @@ void push_params(NodeState& state, int num_params, const AudioParamFrame* params
         const float value = params[i].data[0];
         if (p.m_pushed && value == p.m_value) { continue; }
         p.m_value = value;
-        p.m_pushed = true;
-        static_cast<void>(anira_handler_set_static_input(state.m_handler, p.m_slot, &p.m_tensor));
-    }
-}
-
-void pull_blocks(NodeState& state) {
-    for (auto& block : state.m_blocks) {
-        StaticBlock& b = *block;
-        const uint32_t before = b.m_sequence.load(std::memory_order::acquire);
-        if ((before & 1U) != 0 || before == b.m_pushed) { continue; }
-        std::memcpy(b.m_copy.data(), b.m_value.data(), b.m_value.size());
-        std::atomic_thread_fence(std::memory_order::acquire);
-        if (b.m_sequence.load(std::memory_order::relaxed) != before) { continue; }
-        b.m_pushed = before;
-        static_cast<void>(anira_handler_set_static_input(state.m_handler, b.m_slot, &b.m_tensor));
+        // A store that meets another thread inside its store of the slot (the page drives the
+        // slot through the handler as well) stores nothing: the value counts as not pushed and
+        // goes with the next quantum.
+        p.m_pushed = anira_handler_set_static_input(state.m_handler, p.m_slot, &p.m_tensor) !=
+                     ANIRA_ERROR_CONCURRENT_CALL;
     }
 }
 
@@ -190,7 +173,6 @@ bool render(int num_inputs,
         return true;
     }
     push_params(state, num_params, params);
-    pull_blocks(state);
 
     const size_t quantum = state.m_quantum;
     for (size_t k = 0; k < state.m_inputs.size(); ++k) {
@@ -329,11 +311,12 @@ bool wait_until_idle(NodeSlot& slot, double bound_ms) {
     return true;
 }
 
-// The handler's empty tensors at every position of the multi call, with the served slots'
-// entries rewritten each quantum; rebuilt after a re-prepare, which rebuilds the handler's.
+// The empty tensors of the handler's slot signature at every position of the multi call, with
+// the served slots' entries rewritten each quantum; rebuilt after a re-prepare, which rebuilds
+// the signature's.
 void copy_empty_tensors(NodeState& state) {
-    state.m_input_tensors = state.m_handler->m_input_tensors;
-    state.m_output_tensors = state.m_handler->m_output_tensors;
+    state.m_input_tensors = state.m_handler->m_signature.m_inputs.m_empty;
+    state.m_output_tensors = state.m_handler->m_signature.m_outputs.m_empty;
     state.m_delivered.assign(state.m_output_tensors.size(), 0);
 }
 
@@ -358,6 +341,11 @@ void create_node(EMSCRIPTEN_WEBAUDIO_T context, const Pending& pending) {
     options.channelInterpretation = WEBAUDIO_CHANNEL_INTERPRETATION_DISCRETE;
     const uintptr_t key = encode(pending.m_slot_index, slot.m_generation.load());
     emscripten_audio_worklet_post_function_v(context, &boot_worklet_registry);
+    // Open before the node exists: the audio thread may render the node's first quantum before
+    // the call below has returned (an unconnected node is rendered too), and a render callback
+    // that finds its slot closed returns false, after which the browser never calls the node's
+    // processor again: the node would be silent for good.
+    slot.m_open.store(1, std::memory_order::seq_cst);
     const EMSCRIPTEN_AUDIO_WORKLET_NODE_T node =
         emscripten_create_wasm_audio_worklet_node(context,
                                                   pending.m_processor.c_str(),
@@ -365,12 +353,12 @@ void create_node(EMSCRIPTEN_WEBAUDIO_T context, const Pending& pending) {
                                                   &render,
                                                   reinterpret_cast<void*>(key));
     if (node == 0) {
+        slot.m_open.store(0, std::memory_order::seq_cst);
         free_state(slot);
         finish(pending, ANIRA_ERROR_UNKNOWN, 0);
         return;
     }
     slot.m_node = node;
-    slot.m_open.store(1, std::memory_order::seq_cst);
     finish(pending, ANIRA_OK, node);
 }
 
@@ -543,12 +531,12 @@ anira_status resolve_streams(const anira_handler& handler,
     return ANIRA_OK;
 }
 
-const anira_tensor_spec* static_spec(const anira_handler& handler, uint32_t slot) {
-    if (handler.m_pipeline.m_variants.empty() || slot >= handler.m_num_inputs) { return nullptr; }
-    const anira_tensor_spec* spec =
-        anira_model_config_input(&handler.m_pipeline.m_variants[0], slot);
-    if (spec == nullptr || anira_tensor_spec_role(spec) != ANIRA_ROLE_STATIC) { return nullptr; }
-    return spec;
+// The Static input at a slot as the handler itself holds it, or NULL for a slot that is none:
+// the role is the port's arm, the rank, the extents and the dtype are its stored value's (the
+// spec's, fixed at anira_handler_create). No read of the pipeline copy, whose variants may come
+// and go while the node streams.
+const anira::capi::StaticLayout* static_input(const anira_handler& handler, uint32_t slot) {
+    return anira::capi::static_layout(handler.m_input_ports, slot);
 }
 
 }  // namespace
@@ -649,17 +637,9 @@ anira_status ANIRA_CALL anira_em_audio_node_create(anira_handler* handler,
     // every slot the node does not serve, and of the Static ones (pushed separately).
     copy_empty_tensors(*state);
     for (uint32_t i = 0; i < num_param_slots; ++i) {
-        const anira_tensor_spec* spec = static_spec(*handler, param_slots[i]);
-        uint64_t elements = 1;
-        const uint32_t ndim = spec != nullptr ? anira_tensor_spec_ndim(spec) : 0;
-        for (uint32_t a = 0; a < ndim; ++a) {
-            anira_axis_tag tag{};
-            int64_t extent = 0;
-            static_cast<void>(anira_tensor_spec_axis(spec, a, &tag, &extent));
-            elements *= extent > 0 ? static_cast<uint64_t>(extent) : 0;
-        }
+        const anira::capi::StaticLayout* spec = static_input(*handler, param_slots[i]);
         ANIRA_CAPI_REQUIRE(
-            spec != nullptr && anira_tensor_spec_dtype(spec) == ANIRA_DTYPE_F32 && elements == 1,
+            spec != nullptr && spec->dtype() == ANIRA_DTYPE_F32 && spec->num_elements() == 1,
             err,
             ANIRA_ERROR_CONFIG,
             "audio node: AudioParam %u drives input slot %u, which is not a "
@@ -671,8 +651,8 @@ anira_status ANIRA_CALL anira_em_audio_node_create(anira_handler* handler,
     }
     for (ParamSlot& p : state->m_params) {
         // The spec's own rank and extents (all 1): the handler checks the tensor against them.
-        const anira_tensor_spec* spec = static_spec(*handler, p.m_slot);
-        const uint32_t ndim = anira_tensor_spec_ndim(spec);
+        const anira::capi::StaticLayout* spec = static_input(*handler, p.m_slot);
+        const auto ndim = static_cast<uint32_t>(spec->shape().size());
         anira_tensor_init_host(&p.m_tensor,
                                &p.m_value,
                                ANIRA_DTYPE_F32,
@@ -691,45 +671,13 @@ anira_status ANIRA_CALL anira_em_audio_node_create(anira_handler* handler,
         }
     }
     for (uint32_t i = 0; i < num_tensor_slots; ++i) {
-        const anira_tensor_spec* spec = static_spec(*handler, tensor_slots[i]);
+        const anira::capi::StaticLayout* spec = static_input(*handler, tensor_slots[i]);
         ANIRA_CAPI_REQUIRE(spec != nullptr,
                            err,
                            ANIRA_ERROR_CONFIG,
                            "audio node: tensor slot %u is not a Static input",
                            tensor_slots[i]);
-        auto block = std::make_unique<StaticBlock>();
-        block->m_slot = tensor_slots[i];
-        const anira_dtype dtype = anira_tensor_spec_dtype(spec);
-        const uint32_t ndim = anira_tensor_spec_ndim(spec);
-        ANIRA_CAPI_REQUIRE(ndim <= ANIRA_MAX_RANK,
-                           err,
-                           ANIRA_ERROR_CONFIG,
-                           "audio node: tensor slot %u has rank %u",
-                           tensor_slots[i],
-                           ndim);
-        uint64_t elements = 1;
-        for (uint32_t a = 0; a < ndim; ++a) {
-            anira_axis_tag tag{};
-            int64_t extent = 0;
-            static_cast<void>(anira_tensor_spec_axis(spec, a, &tag, &extent));
-            ANIRA_CAPI_REQUIRE(extent >= 0,
-                               err,
-                               ANIRA_ERROR_CONFIG,
-                               "audio node: tensor slot %u has a dynamic extent",
-                               tensor_slots[i]);
-            block->m_shape[a] = extent;
-            elements *= static_cast<uint64_t>(extent);
-        }
-        const size_t bytes = static_cast<size_t>(
-            elements * ((ANIRA_DTYPE_BITS(dtype) * ANIRA_DTYPE_LANES(dtype) + 7U) / 8U));
-        block->m_value.assign(bytes, 0);
-        block->m_copy.assign(bytes, 0);
-        anira_tensor_init_host(&block->m_tensor,
-                               block->m_copy.data(),
-                               dtype,
-                               ndim,
-                               block->m_shape.data());
-        state->m_blocks.push_back(std::move(block));
+        state->m_tensor_slots.push_back(tensor_slots[i]);
     }
 
     const auto context = static_cast<EMSCRIPTEN_WEBAUDIO_T>(audio_context);
@@ -794,18 +742,42 @@ anira_status ANIRA_CALL anira_em_audio_node_set_static_input(uint32_t node,
         if (s.m_node != static_cast<int>(node) || s.m_open.load() == 0 || s.m_state == nullptr) {
             continue;
         }
-        for (auto& block : s.m_state->m_blocks) {
-            if (block->m_slot != slot) { continue; }
-            ANIRA_CAPI_REQUIRE(bytes != nullptr && size == block->m_value.size(),
+        for (const uint32_t served : s.m_state->m_tensor_slots) {
+            if (served != slot) { continue; }
+            anira_handler* const handler = s.m_state->m_handler;
+            // A Static input: checked at create, and a port never changes its arm.
+            const anira::capi::StaticLayout* spec = static_input(*handler, slot);
+            ANIRA_CAPI_REQUIRE(bytes != nullptr && spec != nullptr && size == spec->num_bytes(),
                                err,
                                ANIRA_ERROR_INVALID_ARGUMENT,
                                "audio node: input slot %u takes %zu bytes, not %zu",
                                slot,
-                               block->m_value.size(),
+                               spec != nullptr ? spec->num_bytes() : size_t{0},
                                size);
-            block->m_sequence.fetch_add(1, std::memory_order::acq_rel);
-            std::memcpy(block->m_value.data(), bytes, size);
-            block->m_sequence.fetch_add(1, std::memory_order::release);
+            // The whole tensor in the spec's shape and dtype over the caller's bytes, stored
+            // into the handler from this thread; the render callback's next chunk takes it. The
+            // handler reads the memory and never writes it.
+            anira_tensor tensor{};
+            anira_tensor_init_host(&tensor,
+                                   const_cast<void*>(bytes),
+                                   spec->dtype(),
+                                   static_cast<uint32_t>(spec->shape().size()),
+                                   spec->shape().data());
+            tensor.flags = static_cast<uint32_t>(ANIRA_TENSOR_READ_ONLY);
+            const anira_status stored = anira_handler_set_static_input(handler, slot, &tensor);
+            ANIRA_CAPI_REQUIRE(stored != ANIRA_ERROR_CONCURRENT_CALL,
+                               err,
+                               ANIRA_ERROR_CONCURRENT_CALL,
+                               "audio node: another thread is storing into input slot %u at "
+                               "this moment; nothing was stored, store again",
+                               slot);
+            ANIRA_CAPI_REQUIRE(stored == ANIRA_OK,
+                               err,
+                               stored,
+                               "audio node: the handler refused the tensor of input slot %u "
+                               "(%s); its memory must start on a multiple of the element size",
+                               slot,
+                               anira_status_string(stored));
             return ANIRA_OK;
         }
         ANIRA_CAPI_REQUIRE(false,
@@ -875,13 +847,11 @@ anira_status ANIRA_CALL anira_em_audio_node_prepare(uint32_t node,
         slot.m_held.fetch_and(~k_held_prepare, std::memory_order::seq_cst);
         throw;
     }
-    // What depends on the prepare, rebuilt off the audio thread: the handler's empty tensors,
-    // and the Static inputs, pushed again at the next quantum.
+    // What depends on the prepare, rebuilt off the audio thread: the handler's empty tensors.
+    // The AudioParams are stored again at the next quantum. A tensor slot's value is the
+    // handler's own, which a prepare leaves as it is.
     copy_empty_tensors(state);
     for (ParamSlot& p : state.m_params) { p.m_pushed = false; }
-    for (auto& block : state.m_blocks) {
-        if (block->m_sequence.load(std::memory_order::acquire) != 0) { block->m_pushed = ~0U; }
-    }
     slot.m_held.fetch_and(~k_held_prepare, std::memory_order::seq_cst);
     return ANIRA_OK;
 } catch (...) { return translate_exception(err, __func__); }

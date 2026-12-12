@@ -137,7 +137,9 @@ four inferences; under an explicit budget the timings are only reported.
   table order, through the handler's session on the inference threads, each timed on the thread
   that runs it (the state's feed and capture, the processor's ``before_inference`` and
   ``after_inference``, the engine call; never ``pre_process``, ``post_process`` or the wait for a
-  thread).
+  thread). The processor's own call of each of the two hooks is timed inside it as well, and the
+  plan row reports them beside the whole (``before_inference_ms``, ``after_inference_ms``,
+  ``hook_source``: :ref:`usage-plan-report`).
 - **The warm-up modes:** ``ANIRA_WARMUP_UNTIL_STABLE`` (the default) stops at the first inference
   whose last four times lie within 20 % of their median, or within one clock step when that is more
   (a browser coarsens its clock), at most 32 (``ANIRA_WARMUP_OUTCOME_CAPPED`` then);
@@ -174,7 +176,9 @@ registration).
 
 - A later prepare of the model, by another handler or the same one at another block size or rate,
   reuses the figure and runs no pass (``ANIRA_WARMUP_OUTCOME_REUSED``): identical plugins report
-  identical latency, and a re-prepare is quick. A prepare whose every plan reuses its figure sizes
+  identical latency, and a re-prepare is quick. A figure measured with a processor's inference
+  hooks brings their two times along (``ANIRA_HOOK_SOURCE_REUSED``). A prepare whose every plan
+  reuses its figure sizes
   the session once and needs no running inference thread. The real-time factor and verdict are
   still the contract's.
 - A figure answers a warm-up at least as thorough: ``UNTIL_STABLE`` answers every one, ``FIXED n`` a
@@ -265,14 +269,15 @@ policy without a function is ``ANIRA_ERROR_CONFIG`` at prepare, and a contract f
 
 .. _usage-contract-options:
 
-Wait ratio, ring dtypes, latencies, host domains, edge cost
------------------------------------------------------------
+Wait ratio, ring dtypes, latencies, variant state, host domains, edge cost
+--------------------------------------------------------------------------
 
 .. code-block:: cpp
 
     hard.wait_ratio = 0.5;                                 // a _wait entry may wait half a block
     hard.ring_dtypes = {{"audio_in", ANIRA_DTYPE_I16}};    // the host streams int16 into a float32 model
     hard.latencies = {{"audio_out", 4096}};                // the reported latency of this output
+    hard.variant_state = ANIRA_VARIANT_STATE_KEEP;         // a switch to another variant keeps the state
     hard.edge_cost = ANIRA_EDGE_COPY;                      // no plan that crosses a domain
     contract.host_domain("audio_in", ANIRA_DOMAIN_HOST);   // where the host end lives (both kinds)
 
@@ -288,6 +293,13 @@ Wait ratio, ring dtypes, latencies, host domains, edge cost
   *replacing* the computed figure and priming its receive ring. ``ANIRA_ERROR_CONFIG`` at prepare
   below the model's internal latency, on an input, a Static output or an unknown name; above
   ``INT32_MAX`` the setter refuses it. Every output never named keeps the computed figure.
+- **Variant state** (``variant_state``, ``hard_variant_state``; ``"variant_state"`` in the file):
+  what the model's state is behind a switch to another variant of the inference stage.
+  ``ANIRA_VARIANT_STATE_FRESH``, the default, starts the other variant from its initial state;
+  ``ANIRA_VARIANT_STATE_KEEP`` hands it the state the stream holds. A backend switch inside one
+  variant keeps the state under either value, and a handler over one variant never switches
+  (:ref:`usage-variant-state`). A value ``anira_variant_state`` does not name is
+  ``ANIRA_ERROR_INVALID_ARGUMENT`` at the setter.
 - **Host domains** (``host_domain``, both kinds): where the host end of one tensor lives, by
   canonical name, ``ANIRA_DOMAIN_HOST`` for every tensor never named. The ring, the model tensor, the
   Static store, the state buffers and every processor phase live there, and the planner joins it to

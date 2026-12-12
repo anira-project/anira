@@ -964,9 +964,39 @@ TEST(AbiPrepare, StructuralRulesAtCreate) {
         expect_contains(err.message, "no inference stage");
         EXPECT_EQ(handler, nullptr);
     }
-    EXPECT_EQ(anira_pipeline_add_inference(pipeline, two.data(), 2, nullptr, 0, &err),
-              ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(err.message, "one variant per inference stage");
+    // Several variants are one inference stage: the pipeline takes them as they are, and
+    // anira_handler_create compares their form (test_Variants.cpp has the rule property by
+    // property).
+    {
+        anira_pipeline* twice = nullptr;
+        ASSERT_EQ(anira_pipeline_create(&twice, &err), ANIRA_OK) << err.message;
+        anira_test::add_passthrough(twice);
+        EXPECT_EQ(anira_pipeline_add_inference(twice, two.data(), 2, nullptr, 0, &err), ANIRA_OK)
+            << err.message;
+        anira_handler* handler = nullptr;
+        EXPECT_EQ(anira_handler_create(context.m_context, twice, &handler, &err), ANIRA_OK)
+            << err.message;
+        anira_handler_destroy(handler);
+        anira_pipeline_destroy(twice);
+    }
+    {
+        // A second variant of another form: the gain model beside a model of one mono stream.
+        const ModelConfig other = anira_test::mono_stream_model();
+        const std::array<const anira_model_config*, 2> mixed{model.native(), other.native()};
+        anira_pipeline* unlike = nullptr;
+        ASSERT_EQ(anira_pipeline_create(&unlike, &err), ANIRA_OK) << err.message;
+        anira_test::add_passthrough(unlike);
+        EXPECT_EQ(anira_pipeline_add_inference(unlike, mixed.data(), 2, nullptr, 0, &err), ANIRA_OK)
+            << err.message;
+        anira_handler* handler = nullptr;
+        EXPECT_EQ(anira_handler_create(context.m_context, unlike, &handler, &err),
+                  ANIRA_ERROR_CONFIG);
+        expect_contains(err.message, "variants[1]: the number of input tensors is 1, but 2 in");
+        expect_contains(err.message,
+                        "every variant of an inference stage has the form of the first one");
+        EXPECT_EQ(handler, nullptr);
+        anira_pipeline_destroy(unlike);
+    }
     // A candidate's provider: its syntax here (a value of the enum, never both a provider of
     // the enum and a provider_id, never an empty provider_id), whether the engine serves it at
     // anira_handler_create, against the context's capabilities.
@@ -1596,14 +1626,14 @@ ContractHandle measured_contract(uint32_t block = k_block, double rate = k_rate)
 
 /// The plan row `plan` of a prepared handler's report.
 const anira_plan_info& plan_row(const Handler& handler, uint32_t plan = 0) {
-    return handler.m_handler->m_report.m_plans.at(plan);
+    return handler.m_handler->m_reports.back()->m_plans.at(plan);
 }
 
 /// Every row of a prepared handler: a positive real-time factor over at least one parallel
 /// inference, the verdict the thresholds give its load (0.75, 1), or UNMEASURED with no pass; a
 /// measured row's median at or below its figure.
 void expect_rows_follow_the_thresholds(const Handler& handler) {
-    for (const anira_plan_info& row : handler.m_handler->m_report.m_plans) {
+    for (const anira_plan_info& row : handler.m_handler->m_reports.back()->m_plans) {
         EXPECT_GT(row.rt_factor, 0.0);
         EXPECT_GE(row.rt_parallel, 1U);
         if (row.rt_verdict == ANIRA_RT_UNMEASURED) {
@@ -1693,7 +1723,7 @@ TEST(AbiWarmup, FixedRunsItsCountPerPlan) {
         << handler.m_err.message;
     EXPECT_EQ(engine.m_calls.load(), 3);
     EXPECT_DOUBLE_EQ(plan_row(handler).budget_ms, 5.0) << "an explicit budget stays";
-    for (const anira_plan_info& row : handler.m_handler->m_report.m_plans) {
+    for (const anira_plan_info& row : handler.m_handler->m_reports.back()->m_plans) {
         EXPECT_EQ(row.warmup_iterations, 3U);
         EXPECT_EQ(row.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_FIXED));
     }
@@ -1703,7 +1733,7 @@ TEST(AbiWarmup, FixedRunsItsCountPerPlan) {
     measured.hard_warmup(ANIRA_WARMUP_FIXED, 4);
     ASSERT_EQ(handler.prepare(measured), ANIRA_OK) << handler.m_err.message;
     EXPECT_EQ(engine.m_calls.load(), 3 + 4);
-    for (const anira_plan_info& row : handler.m_handler->m_report.m_plans) {
+    for (const anira_plan_info& row : handler.m_handler->m_reports.back()->m_plans) {
         EXPECT_GT(row.budget_ms, 0.0) << "every plan was measured";
     }
 }
@@ -1718,7 +1748,7 @@ TEST(AbiWarmup, TheSessionRunsTheSlowestPlansFigure) {
     Handler handler(context, gain_with_custom(), candidates, {}, engine.engine());
     ASSERT_EQ(handler.prepare(measured_contract()), ANIRA_OK) << handler.m_err.message;
     double slowest = 0.0;
-    for (const anira_plan_info& row : handler.m_handler->m_report.m_plans) {
+    for (const anira_plan_info& row : handler.m_handler->m_reports.back()->m_plans) {
         EXPECT_GT(row.budget_ms, 0.0);
         slowest = std::max(slowest, row.budget_ms);
     }
@@ -1943,6 +1973,117 @@ TEST(AbiWarmup, ThePassLeavesNoTraceInTheStream) {
     EXPECT_TRUE(std::ranges::any_of(stream, [](float x) { return x != 0.0F; }));
 }
 
+namespace {
+
+/// The id of the spinning processor (anira_test::spinning_processor) in these cases: what two
+/// pipelines that each add one share the model's figure by.
+constexpr const char* k_spinning_hooks = "org.anira.test.spinning_hooks";
+
+anira_status ANIRA_CALL default_pre_process(const anira_processor_ctx* ctx,
+                                            void* /*prepared*/,
+                                            void* /*user_data*/) noexcept {
+    return anira_processor_default_pre_process(ctx);
+}
+
+/// A processor that fills pre_process alone, the phase of the driving thread: no inference hook.
+anira_processor_desc pre_process_alone() {
+    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    desc.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS);
+    desc.pre_process = &default_pre_process;
+    return desc;
+}
+
+/// A row without hook times: both 0, the source NONE.
+void expect_no_hook_times(const anira_plan_info& row, const char* what) {
+    EXPECT_EQ(row.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_NONE)) << what;
+    EXPECT_DOUBLE_EQ(row.before_inference_ms, 0.0) << what;
+    EXPECT_DOUBLE_EQ(row.after_inference_ms, 0.0) << what;
+    EXPECT_EQ(row.reserved4, 0U) << what;
+}
+
+}  // namespace
+
+// The pass times the processor's own before_inference and after_inference inside its
+// inferences, each on its own: a hook that spins 2 ms and one that spins 1 ms are reported with
+// at least those times, measured at this prepare, and the plan's figure, which every inference
+// of the pass took with both hooks in it, is at least their 3 ms and at least each reported
+// time. Under a measured budget that figure, hooks included, is the plan's budget. The record
+// of the plan names both times beside the median.
+TEST(AbiWarmup, ThePassTimesTheProcessorsInferenceHooksOnTheirOwn) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordCollector collector;
+    const ScriptedEngine engine([](int /*call*/) { return 0.0; }, Wait::Busy);
+    const std::array<anira_processor_desc, 1> processors{
+        anira_test::spinning_processor(k_spinning_hooks)};
+    Handler handler(context,
+                    anira_test::mono_stream_model(k_block, 1),
+                    {},
+                    processors,
+                    engine.engine());
+    ContractHandle measured = measured_contract();
+    measured.hard_warmup(ANIRA_WARMUP_FIXED, 2);
+    ASSERT_EQ(handler.prepare(measured), ANIRA_OK) << handler.m_err.message;
+    EXPECT_EQ(engine.m_calls.load(), 2);
+    const anira_plan_info& row = plan_row(handler);
+    EXPECT_EQ(row.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_MEASURED));
+    EXPECT_GE(row.before_inference_ms, static_cast<double>(anira_test::k_spin_before_ms));
+    EXPECT_GE(row.after_inference_ms, static_cast<double>(anira_test::k_spin_after_ms));
+    EXPECT_GE(row.measured_ms,
+              static_cast<double>(anira_test::k_spin_before_ms + anira_test::k_spin_after_ms))
+        << "every inference of the pass ran both hooks";
+    EXPECT_GE(row.measured_ms, row.before_inference_ms);
+    EXPECT_GE(row.measured_ms, row.after_inference_ms);
+    EXPECT_DOUBLE_EQ(row.budget_ms, row.measured_ms) << "a measured budget is the whole figure";
+    EXPECT_EQ(row.reserved4, 0U);
+    expect_rows_follow_the_thresholds(handler);
+#ifdef ENABLE_LOGGING
+    const char* at_prepare = " on the inference threads; real-time factor ";
+    ASSERT_EQ(count_records(collector, at_prepare, "native"), 1U);
+    const std::string record = find_record(collector, at_prepare, "native").m_message;
+    expect_contains(record, " ms; before_inference ");
+    expect_contains(record, " ms, after_inference ");
+    expect_contains(record, " ms) on the inference threads; real-time factor ");
+#endif
+}
+
+// A row has hook times only where a filled inference hook was timed: none without a processor,
+// none under a processor that fills a phase of the driving thread alone (pre_process is no
+// part of the inference time), and none under a contract without a warm-up, whatever the
+// processor fills. The record of such a plan names no hook.
+TEST(AbiWarmup, ARowWithoutATimedInferenceHookHasNoHookTimes) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordCollector collector;
+    const ContractHandle warmed = explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, 5.0, 2);
+    {
+        Handler handler(context, anira_test::mono_stream_model());
+        ASSERT_EQ(handler.prepare(warmed), ANIRA_OK) << handler.m_err.message;
+        EXPECT_GT(plan_row(handler).measured_ms, 0.0);
+        expect_no_hook_times(plan_row(handler), "no processor");
+    }
+    {
+        const std::array<anira_processor_desc, 1> processors{pre_process_alone()};
+        Handler handler(context, anira_test::mono_stream_model(), {}, processors);
+        ASSERT_EQ(handler.prepare(warmed), ANIRA_OK) << handler.m_err.message;
+        EXPECT_GT(plan_row(handler).measured_ms, 0.0);
+        expect_no_hook_times(plan_row(handler), "pre_process alone");
+    }
+    {
+        const std::array<anira_processor_desc, 1> processors{
+            anira_test::spinning_processor(k_spinning_hooks)};
+        Handler handler(context, anira_test::mono_stream_model(), {}, processors);
+        ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
+        EXPECT_EQ(plan_row(handler).rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+        expect_no_hook_times(plan_row(handler), "no warm-up");
+    }
+#ifdef ENABLE_LOGGING
+    EXPECT_GE(count_records(collector, " on the inference threads; real-time factor ", "native"),
+              1U);
+    EXPECT_EQ(count_records(collector, "before_inference", "native"), 0U);
+#endif
+}
+
 // ============================================================================================
 // The model's figure (the core's figure index)
 // ============================================================================================
@@ -2107,6 +2248,60 @@ TEST(AbiFigure, TheProcessorsInferenceHooksAreInTheKey) {
     const int plain = prepared_calls(unhooked);
     EXPECT_GT(plain, without_id) << "no hooks: the model's key alone, measured once";
     EXPECT_EQ(prepared_calls(unhooked), plain) << "another processor without hooks reuses it";
+}
+
+// A figure measured with a processor's inference hooks carries their times: a second handler of
+// the same model and the same hooks (one id) runs no pass and reports the first's three numbers,
+// the hook times marked as reused. A handler of the model without the processor does not take
+// that figure: it measures the model alone and reports no hook time.
+TEST(AbiFigure, AReusedFigureBringsItsHookTimes) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordCollector collector;
+    const ScriptedEngine engine([](int /*call*/) { return 0.0; }, Wait::Busy);
+    const ContractHandle contract =
+        explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, 5.0, 2);
+    const std::array<anira_processor_desc, 1> processors{
+        anira_test::spinning_processor(k_spinning_hooks)};
+    Handler first(context,
+                  anira_test::mono_stream_model(k_block, 1),
+                  {},
+                  processors,
+                  engine.engine());
+    ASSERT_EQ(first.prepare(contract), ANIRA_OK) << first.m_err.message;
+    ASSERT_EQ(engine.m_calls.load(), 2);
+    const anira_plan_info measured_row = plan_row(first);
+    ASSERT_EQ(measured_row.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_MEASURED));
+
+    Handler second(context,
+                   anira_test::mono_stream_model(k_block, 1),
+                   {},
+                   processors,
+                   engine.engine());
+    ASSERT_EQ(second.prepare(contract), ANIRA_OK) << second.m_err.message;
+    EXPECT_EQ(engine.m_calls.load(), 2) << "no pass";
+    const anira_plan_info reused_row = plan_row(second);
+    EXPECT_EQ(reused_row.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    EXPECT_EQ(reused_row.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_REUSED));
+    EXPECT_DOUBLE_EQ(reused_row.measured_ms, measured_row.measured_ms);
+    EXPECT_DOUBLE_EQ(reused_row.before_inference_ms, measured_row.before_inference_ms);
+    EXPECT_DOUBLE_EQ(reused_row.after_inference_ms, measured_row.after_inference_ms);
+    EXPECT_GE(reused_row.before_inference_ms, static_cast<double>(anira_test::k_spin_before_ms));
+    EXPECT_GE(reused_row.after_inference_ms, static_cast<double>(anira_test::k_spin_after_ms));
+
+    Handler plain(context, anira_test::mono_stream_model(k_block, 1), {}, {}, engine.engine());
+    ASSERT_EQ(plain.prepare(contract), ANIRA_OK) << plain.m_err.message;
+    EXPECT_EQ(engine.m_calls.load(), 4) << "the model without the hooks is measured itself";
+    EXPECT_NE(plan_row(plain).warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    expect_no_hook_times(plan_row(plain), "the model alone");
+#ifdef ENABLE_LOGGING
+    const char* figure = "the model's figure from an earlier prepare (";
+    ASSERT_EQ(count_records(collector, figure, "native"), 1U);
+    const std::string reused = find_record(collector, figure, "native").m_message;
+    expect_contains(reused, " ms; before_inference ");
+    expect_contains(reused, " ms, after_inference ");
+    expect_contains(reused, " ms); real-time factor ");
+#endif
 }
 
 namespace {

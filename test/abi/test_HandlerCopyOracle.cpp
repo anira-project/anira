@@ -333,7 +333,7 @@ public:
         const size_t call = ++m_calls;
         oracle::SlotBlock in = input_block(slot, num_in, call);
         const std::vector<std::vector<float>> in_before = runs_of(in);
-        if (const anira::capi::StaticSlot* store = static_input(slot); store != nullptr) {
+        if (const anira::capi::StaticLayout* store = static_input(slot); store != nullptr) {
             const anira_tensor tensor = anira_test::whole_f32(in.planes()[0], store->shape());
             const anira_status status =
                 anira_handler_set_static_input(m_handler.handler(), slot, &tensor);
@@ -378,7 +378,7 @@ public:
     /// "pop_data_f32": anira_handler_pop_data, one slot.
     void pop(size_t num_out, uint32_t slot = 0, CallOptions options = k_plain) {
         if (m_session == nullptr) { return; }
-        if (const anira::capi::StaticSlot* store = static_output(slot); store != nullptr) {
+        if (const anira::capi::StaticLayout* store = static_output(slot); store != nullptr) {
             const size_t call = ++m_calls;
             oracle::SlotBlock out(1, store->num_elements());
             const anira_tensor tensor = anira_test::whole_f32(out.planes()[0], store->shape());
@@ -465,11 +465,11 @@ public:
 
 private:
     /// The store of a Static slot, NULL for a Streamed one.
-    const anira::capi::StaticSlot* static_input(uint32_t slot) const {
-        return anira::capi::static_slot(m_handler.handler()->m_input_ports, slot);
+    const anira::capi::StaticLayout* static_input(uint32_t slot) const {
+        return anira::capi::static_layout(m_handler.handler()->m_input_ports, slot);
     }
-    const anira::capi::StaticSlot* static_output(uint32_t slot) const {
-        return anira::capi::static_slot(m_handler.handler()->m_output_ports, slot);
+    const anira::capi::StaticLayout* static_output(uint32_t slot) const {
+        return anira::capi::static_layout(m_handler.handler()->m_output_ports, slot);
     }
 
     /// The recorded counts of a multi form with every Static count above 0 replaced by the
@@ -477,7 +477,7 @@ private:
     std::vector<size_t> whole(const std::vector<size_t>& recorded, bool inputs) const {
         std::vector<size_t> counts = recorded;
         for (uint32_t slot = 0; slot < counts.size(); ++slot) {
-            const anira::capi::StaticSlot* store =
+            const anira::capi::StaticLayout* store =
                 inputs ? static_input(slot) : static_output(slot);
             if (store != nullptr && counts[slot] > 0) { counts[slot] = store->num_elements(); }
         }
@@ -491,12 +491,12 @@ private:
     void set_then_get(uint32_t slot, size_t num_out, bool in_place, const CallOptions& options) {
         const size_t call = ++m_calls;
         anira_handler* handler = m_handler.handler();
-        const anira::capi::StaticSlot* in_store = static_input(slot);
+        const anira::capi::StaticLayout* in_store = static_input(slot);
         oracle::SlotBlock in = input_block(slot, in_store->num_elements(), call);
         const std::vector<std::vector<float>> in_before = runs_of(in);
         const anira_tensor in_tensor = anira_test::whole_f32(in.planes()[0], in_store->shape());
         anira_status status = anira_handler_set_static_input(handler, slot, &in_tensor);
-        const anira::capi::StaticSlot* out_store = static_output(slot);
+        const anira::capi::StaticLayout* out_store = static_output(slot);
         if (out_store != nullptr) {
             oracle::SlotBlock separate(1, out_store->num_elements());
             oracle::SlotBlock& out = in_place ? in : separate;
@@ -865,7 +865,7 @@ private:
     }
     /// The element count of a Static slot (0 for any other).
     static size_t values_of(const anira::capi::Ports& ports, size_t slot) {
-        const anira::capi::StaticSlot* store = anira::capi::static_slot(ports, slot);
+        const anira::capi::StaticLayout* store = anira::capi::static_layout(ports, slot);
         return store != nullptr ? store->num_elements() : 0;
     }
     size_t input_values(size_t slot) const { return values_of(m_handler.input_ports(), slot); }

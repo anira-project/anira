@@ -128,7 +128,8 @@ struct Oracle {
     /// of the latest collected inference. The gain model's gain_out holds one element.
     float c_static_output(uint32_t slot) {
         float value = -1.0F;
-        const anira::capi::StaticSlot* store = anira::capi::static_slot(h()->m_output_ports, slot);
+        const anira::capi::StaticLayout* store =
+            anira::capi::static_layout(h()->m_output_ports, slot);
         EXPECT_NE(store, nullptr) << "output slot " << slot << " is not Static";
         if (store == nullptr) { return value; }
         EXPECT_EQ(store->num_elements(), 1U) << "output slot " << slot;
@@ -535,7 +536,9 @@ TEST(AbiHandler, SetPlanSwitchesTheRunningPlan) {
 // The selection is one atomic value (the dense plan index, held by the session), so callers
 // on several threads cannot leave get_plan and the running engine in disagreement: with an
 // index beside a backend, two interleaved calls could store the index of one plan and the
-// backend of the other.
+// backend of the other. A call that finds the other thread's call inside the handler stores
+// nothing and returns ANIRA_ERROR_CONCURRENT_CALL (the selection entries share one reader
+// slot): a legal overlap, which records nothing.
 TEST(AbiHandler, ConcurrentSetPlanLeavesOneSelection) {
     const Context context;
     const anira::ModelConfig model = gain_with_custom();
@@ -548,18 +551,28 @@ TEST(AbiHandler, ConcurrentSetPlanLeavesOneSelection) {
     if (info.size() < 2) { GTEST_SKIP() << "one plan: no engine in this build"; }
 
     // No audio runs: only the selection is exercised.
-    const auto hammer = [h](uint32_t plan) {
-        for (int i = 0; i < 20000; ++i) { EXPECT_EQ(anira_handler_set_plan(h, plan), ANIRA_OK); }
+    std::atomic<uint64_t> taken{0};
+    const auto hammer = [h, &taken](uint32_t plan) {
+        for (int i = 0; i < 20000; ++i) {
+            const anira_status status = anira_handler_set_plan(h, plan);
+            if (status == ANIRA_OK) {
+                taken.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                EXPECT_EQ(status, ANIRA_ERROR_CONCURRENT_CALL);
+            }
+        }
     };
     for (int round = 0; round < 20; ++round) {
         std::thread first(hammer, 0U);
         std::thread second(hammer, 1U);
         first.join();
         second.join();
+        EXPECT_GT(taken.load(), 0U) << "round " << round;
+        EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK) << "round " << round;
         const uint32_t selected = anira_handler_get_plan(h);
         ASSERT_LT(selected, 2U) << "round " << round;
         EXPECT_EQ(h->m_manager->get_plan(), selected) << "round " << round;
-        EXPECT_EQ(static_cast<uint32_t>(anira_test::session_of(h)->m_plans[selected].m_engine),
+        EXPECT_EQ(static_cast<uint32_t>(anira_test::session_of(h)->m_plans[selected]->m_engine),
                   h->m_plans[selected].m_info.engine)
             << "round " << round << ": get_plan names a plan whose engine is not the one running";
     }
@@ -832,7 +845,7 @@ TEST(AbiHandler, ThePortsKeepTheirAddressesAcrossPrepares) {
     for (const anira::capi::Port& port : h->m_input_ports) { ports.push_back(&port); }
     for (const anira::capi::Port& port : h->m_output_ports) { ports.push_back(&port); }
     const anira::RingBuffer* ring = &anira::capi::stream_port(h->m_input_ports, 0)->m_ring;
-    const anira::capi::StaticSlot* gain = anira::capi::static_slot(h->m_input_ports, 1);
+    const anira::capi::StaticInputSlot* gain = anira::capi::static_input_slot(h->m_input_ports, 1);
     ASSERT_NE(gain, nullptr);
     for (const size_t block : {k_block, k_block / 2}) {
         ASSERT_EQ(
@@ -843,7 +856,7 @@ TEST(AbiHandler, ThePortsKeepTheirAddressesAcrossPrepares) {
         for (const anira::capi::Port& port : h->m_input_ports) { EXPECT_EQ(&port, ports[i++]); }
         for (const anira::capi::Port& port : h->m_output_ports) { EXPECT_EQ(&port, ports[i++]); }
         EXPECT_EQ(&anira::capi::stream_port(h->m_input_ports, 0)->m_ring, ring);
-        EXPECT_EQ(anira::capi::static_slot(h->m_input_ports, 1), gain);
+        EXPECT_EQ(anira::capi::static_input_slot(h->m_input_ports, 1), gain);
     }
 }
 

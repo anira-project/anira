@@ -222,8 +222,9 @@ State, instances, anchor
   thread count (at least 1; 1 when the host brings its own threads), resolved at prepare; an
   explicit count is clamped to the pool's size, and the read-back and the JSON keep the sentinel.
   Each instance is a full copy of the model in memory, so a large model may set
-  ``max_instances(1)``; fewer instances can mean more latency (:doc:`../latency`, :math:`n`). How
-  the instances are dispatched: :doc:`../architecture`.
+  ``max_instances(1)``; fewer instances can mean more latency (:doc:`../latency`, :math:`n`). The
+  variants of one inference stage declare the same value, unless their handler is exclusive
+  (:ref:`usage-variant-form`). How the instances are dispatched: :doc:`../architecture`.
 - ``anchor(canonical)``: the Streamed tensor the host blocks count in (:ref:`usage-host-blocks`),
   and the one every other stream's time ratio is stated against. The default is the first Streamed
   input, else the first Streamed output (a generator). Name one when the host's stream is another
