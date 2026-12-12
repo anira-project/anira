@@ -139,7 +139,7 @@
  },
  {
   "name": "Windows-x86_64-clang",
-  "os": "windows-latest",
+  "os": "windows-2022",
   "preset": "windows-clang-tests-shared",
   "pr": false,
   "assert_grep": "disabling ANIRA_WITH_EXECUTORCH",
