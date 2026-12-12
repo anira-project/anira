@@ -423,6 +423,46 @@ inline void add_passthrough(anira_pipeline* pipeline) {
     anira_custom_engine_destroy(engine);
 }
 
+// ---- a processor whose inference hooks take a known time ---------------------------------------
+
+constexpr int k_spin_before_ms = 2;  ///< what spinning_processor()'s before_inference takes
+constexpr int k_spin_after_ms = 1;   ///< and its after_inference
+
+/// Spins until `ms` milliseconds of steady_clock have passed: a hook whose time is known from
+/// below whatever the machine does, since the two readings anira takes around a hook's call lie
+/// around the hook's own on the same clock. Preemption and a sanitizer only lengthen it.
+inline anira_status spin_for_ms(int ms) noexcept {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < until) {}
+    return ANIRA_OK;
+}
+
+inline anira_status ANIRA_CALL spin_before_inference(const anira_processor_ctx* /*ctx*/,
+                                                     void* /*prepared*/,
+                                                     void* /*user_data*/) noexcept {
+    return spin_for_ms(k_spin_before_ms);
+}
+
+inline anira_status ANIRA_CALL spin_after_inference(const anira_processor_ctx* /*ctx*/,
+                                                    void* /*prepared*/,
+                                                    void* /*user_data*/) noexcept {
+    return spin_for_ms(k_spin_after_ms);
+}
+
+/// A processor of inference hooks alone: before_inference spins k_spin_before_ms and
+/// after_inference k_spin_after_ms; `before` and `after` say which of the two it fills. `id`
+/// names its hooks for the model's figure (NULL: each registration is its own), so two
+/// pipelines that each add one under the same id share the figure measured with them.
+inline anira_processor_desc spinning_processor(const char* id = nullptr,
+                                               bool before = true,
+                                               bool after = true) noexcept {
+    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    desc.id = id;
+    if (before) { desc.before_inference = &spin_before_inference; }
+    if (after) { desc.after_inference = &spin_after_inference; }
+    return desc;
+}
+
 /// A C engine object over a virtual body, created under anira.v2.custom on the first engine()
 /// (user_data = this; process alone of the nine slots) and owned by the rig: its own pooling
 /// identity. process waits while the gate is closed, then fails (m_fail_next once, m_fail while

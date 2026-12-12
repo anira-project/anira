@@ -202,6 +202,14 @@ export const anira_warmup_outcome = {
 /** @internal */
 export type anira_warmup_outcome = (typeof anira_warmup_outcome)[keyof typeof anira_warmup_outcome]
 
+export const anira_hook_source = {
+  ANIRA_HOOK_SOURCE_NONE: 0,
+  ANIRA_HOOK_SOURCE_MEASURED: 1,
+  ANIRA_HOOK_SOURCE_REUSED: 2,
+} as const
+/** @internal */
+export type anira_hook_source = (typeof anira_hook_source)[keyof typeof anira_hook_source]
+
 export const anira_rt_verdict = {
   ANIRA_RT_UNMEASURED: 0,
   ANIRA_RT_COMFORTABLE: 1,

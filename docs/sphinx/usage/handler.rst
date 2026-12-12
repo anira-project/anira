@@ -106,7 +106,8 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
 
 - **One** ``anira_plan_info`` **per plan:** ``variant``, ``engine`` / ``engine_id``, ``provider`` /
   ``provider_id``, a registered engine's ``engine_flags``, ``budget_ms``, the device's
-  ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured (below), and ``state``
+  ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured and what the processor's
+  inference hooks took of it (below), and ``state``
   (``ANIRA_PLAN_READY``, or ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant).
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
@@ -177,6 +178,26 @@ runs:
 
 The JUCE, CLAP and web examples hold a ``NOT_REALTIME`` plan behind a "Try nonetheless" control
 (:doc:`../examples`).
+
+**What the processor's inference hooks took.** ``measured_ms`` is the whole job on its inference
+thread: the state's feed and capture, the processor's ``before_inference`` and ``after_inference``,
+and the engine call. The pass also times the processor's own call of each hook inside every
+inference, and the row reports the two beside the whole, so that a slow plan shows whether the
+model or the processor takes the time: ``before_inference_ms`` and ``after_inference_ms``, each the
+maximum over the same last four inferences, as the clock gave it (not raised to the clock step).
+The three maxima may come from different inferences: ``measured_ms`` is at least each hook's time,
+and not always their sum. ``hook_source`` (``anira_hook_source``) says where the two come from:
+
+- ``ANIRA_HOOK_SOURCE_MEASURED``: the pass of this prepare timed them;
+- ``ANIRA_HOOK_SOURCE_REUSED``: they came with the model's figure, which an earlier prepare
+  measured with the same hooks (:ref:`usage-budget-warmup`);
+- ``ANIRA_HOOK_SOURCE_NONE``: the row has none, and both read 0: a pipeline without a processor, a
+  processor that fills neither hook, a plan without a measurement, or a plan ``add_variant``
+  brought, whose pass does not call the processor (:ref:`usage-variant-set`).
+
+A filled hook faster than one clock step reads 0 ms under ``MEASURED``: ``hook_source`` tells it
+from a hook that is not filled. ``pre_process`` and ``post_process`` run on the driving thread,
+outside the inference time, and a pass never calls them: they are in none of these figures.
 
 **The log.** Every successful prepare logs the measurement, then the report, in the group
 ``anira.capi``: one record per plan's measurement (Info; Warning for a marginal or not real-time

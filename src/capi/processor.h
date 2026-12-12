@@ -221,9 +221,12 @@ private:
     /// prepared pointer; a status that is not ANIRA_OK is recorded and returned.
     anira_status run_phase(const anira_processor_ctx& ctx) noexcept ANIRA_NONBLOCKING;
     /// run_phase() for one of the two inference hooks, between two readings of steady_clock:
-    /// `hook_ns` gets the time of the processor's call alone, in ns, whatever its status
-    /// (Chunk::m_before_inference_ns, m_after_inference_ns). The two readings are why this is
-    /// no ANIRA_NONBLOCKING function; nothing else is added to the hook's path.
+    /// `hook_ns` gets the time between them, in ns (Chunk::m_before_inference_ns,
+    /// m_after_inference_ns): the processor's call, and for a hook that failed anira's record of
+    /// the failure as well, which run_phase() makes behind the call (fail(): the latch and the
+    /// log record). No time of a failed hook is ever reported: its chunk completes as zeros, and
+    /// a warm-up pass gives up on such a job. The two readings lie outside the scope RTSan
+    /// checks, as do_inference's own two do; run_phase() keeps the processor's call inside it.
     anira_status run_inference_hook(const anira_processor_ctx& ctx, int64_t& hook_ns) noexcept;
     /// The processor's reset boundary: when the dispatch stamp of `chunk` is not the one the last
     /// pre_process ran under, it is the first chunk of a new stream (after prepare, after

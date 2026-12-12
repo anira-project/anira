@@ -137,7 +137,9 @@ four inferences; under an explicit budget the timings are only reported.
   table order, through the handler's session on the inference threads, each timed on the thread
   that runs it (the state's feed and capture, the processor's ``before_inference`` and
   ``after_inference``, the engine call; never ``pre_process``, ``post_process`` or the wait for a
-  thread).
+  thread). The processor's own call of each of the two hooks is timed inside it as well, and the
+  plan row reports them beside the whole (``before_inference_ms``, ``after_inference_ms``,
+  ``hook_source``: :ref:`usage-plan-report`).
 - **The warm-up modes:** ``ANIRA_WARMUP_UNTIL_STABLE`` (the default) stops at the first inference
   whose last four times lie within 20 % of their median, or within one clock step when that is more
   (a browser coarsens its clock), at most 32 (``ANIRA_WARMUP_OUTCOME_CAPPED`` then);
@@ -174,7 +176,9 @@ registration).
 
 - A later prepare of the model, by another handler or the same one at another block size or rate,
   reuses the figure and runs no pass (``ANIRA_WARMUP_OUTCOME_REUSED``): identical plugins report
-  identical latency, and a re-prepare is quick. A prepare whose every plan reuses its figure sizes
+  identical latency, and a re-prepare is quick. A figure measured with a processor's inference
+  hooks brings their two times along (``ANIRA_HOOK_SOURCE_REUSED``). A prepare whose every plan
+  reuses its figure sizes
   the session once and needs no running inference thread. The real-time factor and verdict are
   still the contract's.
 - A figure answers a warm-up at least as thorough: ``UNTIL_STABLE`` answers every one, ``FIXED n`` a

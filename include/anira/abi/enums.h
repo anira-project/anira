@@ -425,6 +425,33 @@ typedef enum anira_warmup_outcome {
 } anira_warmup_outcome;
 
 /**
+ * @brief Where a plan row's times of the processor's two inference hooks come from
+ * (anira_plan_info.hook_source, beside before_inference_ms and after_inference_ms). It
+ * also tells a hook the processor does not fill from a filled one that is faster than
+ * one step of the clock: both read 0 ms.
+ */
+typedef enum anira_hook_source {
+    /**
+     * No hook times; before_inference_ms and after_inference_ms are 0. The pipeline has no
+     * processor, or its processor fills neither before_inference nor after_inference; or the
+     * plan has no measurement (ANIRA_WARMUP_OUTCOME_NONE); or anira_handler_add_variant brought
+     * the plan, whose pass does not call the processor.
+     */
+    ANIRA_HOOK_SOURCE_NONE = 0,
+    /**
+     * The warm-up pass of this prepare timed them, inside the inferences measured_ms is taken
+     * from.
+     */
+    ANIRA_HOOK_SOURCE_MEASURED = 1,
+    /**
+     * No pass: they are part of the model's figure, which an earlier prepare measured with the
+     * same inference hooks (ANIRA_WARMUP_OUTCOME_REUSED).
+     */
+    ANIRA_HOOK_SOURCE_REUSED = 2,
+    ANIRA_HOOK_SOURCE_FORCE32 = 0x7fffffff
+} anira_hook_source;
+
+/**
  * @brief Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict),
  * from its real-time factor over the inferences that run at once: the load, rt_factor /
  * rt_parallel, the share of the session's parallel capacity one hop's inference takes.

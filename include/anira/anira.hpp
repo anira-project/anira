@@ -2267,7 +2267,11 @@ public:
     /// One anira_plan_info per plan, in plan order. A plan keeps its index between two prepares:
     /// InferenceHandler::add_variant appends rows, and remove_variant leaves the rows of the
     /// variant it takes out where they are, their anira_plan_info::state ANIRA_PLAN_REMOVED
-    /// (ANIRA_PLAN_READY for every plan that runs). A prepare numbers the plans anew.
+    /// (ANIRA_PLAN_READY for every plan that runs). A prepare numbers the plans anew. A row says
+    /// what the warm-up measured for the plan (measured_ms, median_ms) and what the processor's
+    /// own before_inference and after_inference took of it (before_inference_ms,
+    /// after_inference_ms, with hook_source, an anira_hook_source, saying where the two come
+    /// from).
     std::vector<anira_plan_info> plans() const {
         return detail::enumerate<anira_plan_info>(
             [this](uint32_t* count, anira_plan_info* out) {
@@ -2766,10 +2770,11 @@ public:
     Processor() = default;
     /// A processor with an id (anira_processor_desc::id), a reverse-URI name: what its
     /// before_inference and after_inference are for the model's figure. A prepare's warm-up pass
-    /// times those hooks with the engine call, so every handler whose processor gives the same id
-    /// shares one figure of the model (identical plugins report identical latency); without an
-    /// id, a processor that fills an inference hook measures its own. A processor without
-    /// inference hooks needs none.
+    /// times those hooks with the engine call (and each on its own, for the plan row's
+    /// before_inference_ms and after_inference_ms), so every handler whose processor gives the
+    /// same id shares one figure of the model (identical plugins report identical latency);
+    /// without an id, a processor that fills an inference hook measures its own. A processor
+    /// without inference hooks needs none.
     explicit Processor(std::string id) : m_id(std::move(id)) {}
     virtual ~Processor() = default;
     Processor(const Processor&) = delete;

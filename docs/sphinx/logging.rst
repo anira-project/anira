@@ -227,6 +227,8 @@ cannot keep up), then the report at Info:
 
     anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads; real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms) on the inference threads; real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms); real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 9.100 ms (median 8.870 ms) on the inference threads; real-time factor 0.85 of 1 parallel inference (load 0.85): marginal (15 % headroom); the stream may miss blocks under load
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 32 inferences (the last four 1.701-2.380 ms); the budget is their maximum, 2.380 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
@@ -240,6 +242,12 @@ cannot keep up), then the report at Info:
 These lines come from different prepares; one prepare writes one measurement record per plan, then
 its Warnings, the session record and the report. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
+
+**The hooks' times.** A plan whose row has hook times (``anira_plan_info.hook_source`` other than
+``ANIRA_HOOK_SOURCE_NONE``: the pipeline's processor fills ``before_inference`` or
+``after_inference``) names what the processor's two hooks took of the figure beside the median, as
+the third and fourth line do; both hooks are named when either is filled, an unfilled one with
+0.000 ms. A plan without hook times reads as the first two lines (:ref:`usage-plan-report`).
 
 **An add.** ``anira_handler_add_variant`` on a prepared handler (:ref:`usage-variant-set`) writes the
 same measurement record for each plan it brings, at the same levels, under the variant, the plan's

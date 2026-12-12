@@ -2260,15 +2260,18 @@ anira_rt_verdict rt_verdict_of(double rt_factor, uint32_t rt_parallel) noexcept 
     return ANIRA_RT_COMFORTABLE;
 }
 
-// The warm-up and real-time fields of one plan row: what the pass measured, or the model's figure
-// an earlier prepare measured (`reused`; ANIRA_WARMUP_OUTCOME_REUSED, the stored measurement's
-// counts and times), nothing without either; the real-time factor of the plan's inference time (the
-// measurement, else the row's budget) over the anchor's hop period (LatencyCalculator::hop_periods,
-// the latency model's kappa), the session's parallel inferences and the verdict (UNMEASURED without
-// a measurement).
+// The warm-up, hook and real-time fields of one plan row: what the pass measured, or the model's
+// figure an earlier prepare measured (`reused`; ANIRA_WARMUP_OUTCOME_REUSED, the stored
+// measurement's counts and times), nothing without either; what the processor's two inference
+// hooks took of it, the figure's own two times, and where those come from (`hook_source`:
+// ANIRA_HOOK_SOURCE_NONE for a figure measured without the hooks, whose two times are 0); the
+// real-time factor of the plan's inference time (the measurement, else the row's budget) over
+// the anchor's hop period (LatencyCalculator::hop_periods, the latency model's kappa), the
+// session's parallel inferences and the verdict (UNMEASURED without a measurement).
 void set_real_time(anira_plan_info& info,
                    const anira::WarmupFigure* figure,
                    bool reused,
+                   anira_hook_source hook_source,
                    const anira::capi::Derived& derived,
                    const anira::capi::HardContract& hard,
                    uint32_t parallel) noexcept {
@@ -2278,15 +2281,24 @@ void set_real_time(anira_plan_info& info,
         info.warmup_outcome = ANIRA_WARMUP_OUTCOME_NONE;
         info.measured_ms = 0.0;
         info.median_ms = 0.0;
+        info.before_inference_ms = 0.0;
+        info.after_inference_ms = 0.0;
+        info.hook_source = ANIRA_HOOK_SOURCE_NONE;
         info.rt_factor = anira::LatencyCalculator::hop_periods(derived, hard, info.budget_ms);
         info.rt_verdict = ANIRA_RT_UNMEASURED;
         return;
     }
+    assert((hook_source != ANIRA_HOOK_SOURCE_NONE ||
+            (figure->m_before_inference_ms == 0.0 && figure->m_after_inference_ms == 0.0)) &&
+           "a figure measured without the inference hooks carries hook times");
     info.warmup_iterations = figure->m_iterations;
     info.warmup_outcome =
         static_cast<uint32_t>(reused ? ANIRA_WARMUP_OUTCOME_REUSED : figure->m_outcome);
     info.measured_ms = figure->m_measured_ms;
     info.median_ms = figure->m_median_ms;
+    info.before_inference_ms = figure->m_before_inference_ms;
+    info.after_inference_ms = figure->m_after_inference_ms;
+    info.hook_source = static_cast<uint32_t>(hook_source);
     info.rt_factor = anira::LatencyCalculator::hop_periods(derived, hard, figure->m_measured_ms);
     info.rt_verdict = static_cast<uint32_t>(rt_verdict_of(info.rt_factor, info.rt_parallel));
 }
@@ -2311,12 +2323,24 @@ uint32_t parallel_of(const anira::SessionElement& session,
 }
 
 // What a prepare knows of one plan's inference time: nothing (no warm-up, or not yet), what its
-// pass measured now, or the model's figure an earlier prepare measured.
+// pass measured now, or the model's figure an earlier prepare measured. And where the figure's
+// two hook times come from, which the key the figure is stored under decides (hook_source_of):
+// a figure can be reused without them.
 struct PlanMeasurement {
     enum class Source : uint8_t { None, Measured, Reused };
     Source m_source = Source::None;
+    anira_hook_source m_hook_source = ANIRA_HOOK_SOURCE_NONE;
     anira::ModelFigure m_figure;
 };
+
+// Where the hook times of a figure under `key` come from, for a plan that measured it now or
+// reuses it (`reused`): a key that names the processor's inference hooks holds a figure whose
+// pass called them and timed them; a key that names none holds the model's alone, without hook
+// times.
+anira_hook_source hook_source_of(const anira::FigureKey& key, bool reused) noexcept {
+    if (!key.with_hooks()) { return ANIRA_HOOK_SOURCE_NONE; }
+    return reused ? ANIRA_HOOK_SOURCE_REUSED : ANIRA_HOOK_SOURCE_MEASURED;
+}
 
 // A claim on one key of the figure index for the length of one plan's pass: published with what
 // the pass measured, abandoned when it does not get there (the pass threw), so that the next
@@ -2424,7 +2448,9 @@ struct KnownFigures {
 // the handler's own key. The pass of a live build does not (BuildSession), so what it measures
 // is the model as a pipeline without inference hooks runs it. A processor that fills an
 // inference hook makes the handler's own key another one: a figure an earlier prepare measured
-// under it, hooks included, is the better answer and is asked for first.
+// under it, hooks included, is the better answer and is asked for first. Which of the two keys
+// answered is in the entry's hook source (hook_source_of): the hook times come with a figure of
+// the handler's own key alone.
 KnownFigures known_figures(const anira_handler& handler,
                            const anira::SessionElement& session,
                            const std::vector<anira::capi::Plan>& plans,
@@ -2440,18 +2466,21 @@ KnownFigures known_figures(const anira_handler& handler,
         const anira::engine::Loaded& loaded = *session.m_plans[plan]->m_loaded;
         known.m_keys.push_back(figure_key(handler, loaded, plans[plan], with_hooks));
         std::optional<anira::ModelFigure> figure;
+        anira_hook_source hook_source = ANIRA_HOOK_SOURCE_NONE;
         if (own_key_first) {
-            figure = anira::Core::find_figure(figure_key(handler, loaded, plans[plan]),
-                                              hard.m_warmup,
-                                              hard.m_warmup_iterations);
+            const anira::FigureKey own_key = figure_key(handler, loaded, plans[plan]);
+            figure = anira::Core::find_figure(own_key, hard.m_warmup, hard.m_warmup_iterations);
+            hook_source = hook_source_of(own_key, /*reused=*/true);
         }
         if (!figure.has_value()) {
             figure = anira::Core::find_figure(known.m_keys.back(),
                                               hard.m_warmup,
                                               hard.m_warmup_iterations);
+            hook_source = hook_source_of(known.m_keys.back(), /*reused=*/true);
         }
         if (figure.has_value()) {
             known.m_measurements[plan] = {.m_source = PlanMeasurement::Source::Reused,
+                                          .m_hook_source = hook_source,
                                           .m_figure = *figure};
         } else {
             known.m_pass = true;
@@ -2466,6 +2495,8 @@ KnownFigures known_figures(const anira_handler& handler,
 // alone: a prepare of the same model on another thread waits for the figure instead of
 // measuring twice, and when one stored it meanwhile that figure is the answer and no pass runs.
 // A failed inference or one that never completes throws, and the claim goes back unpublished.
+// The hook times of either answer are the key's (hook_source_of): the pass of a session whose
+// runner has the processor timed them, and a key without the hooks has none.
 PlanMeasurement measure_plan(anira::InferenceManager& manager,
                              uint32_t plan,
                              const anira::FigureKey& key,
@@ -2473,9 +2504,12 @@ PlanMeasurement measure_plan(anira::InferenceManager& manager,
     FigureClaim claim(key);
     if (const std::optional<anira::ModelFigure> known =
             claim.take(hard.m_warmup, hard.m_warmup_iterations)) {
-        return {.m_source = PlanMeasurement::Source::Reused, .m_figure = *known};
+        return {.m_source = PlanMeasurement::Source::Reused,
+                .m_hook_source = hook_source_of(key, /*reused=*/true),
+                .m_figure = *known};
     }
     PlanMeasurement measurement{.m_source = PlanMeasurement::Source::Measured,
+                                .m_hook_source = hook_source_of(key, /*reused=*/false),
                                 .m_figure = {.m_figure = manager.warm_up_plan(plan),
                                              .m_mode = hard.m_warmup,
                                              .m_when = std::chrono::steady_clock::now()}};
@@ -2484,8 +2518,9 @@ PlanMeasurement measure_plan(anira::InferenceManager& manager,
 }
 
 // What a plan's row says of its inference time, from what is known of it: without a figure the
-// real-time factor of the declared budget and no verdict; with one the figure, its real-time
-// factor and its verdict, and under a MEASURED budget the figure as the plan's budget.
+// real-time factor of the declared budget and no verdict; with one the figure, its hook times
+// and their source, its real-time factor and its verdict, and under a MEASURED budget the
+// figure as the plan's budget.
 // `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of).
 void set_measurement(anira_plan_info& row,
                      const PlanMeasurement& measurement,
@@ -2493,7 +2528,7 @@ void set_measurement(anira_plan_info& row,
                      const anira::capi::HardContract& hard,
                      uint32_t parallel) noexcept {
     if (measurement.m_source == PlanMeasurement::Source::None) {
-        set_real_time(row, nullptr, false, form, hard, parallel);
+        set_real_time(row, nullptr, false, ANIRA_HOOK_SOURCE_NONE, form, hard, parallel);
         return;
     }
     const anira::WarmupFigure& figure = measurement.m_figure.m_figure;
@@ -2501,6 +2536,7 @@ void set_measurement(anira_plan_info& row,
     set_real_time(row,
                   &figure,
                   measurement.m_source == PlanMeasurement::Source::Reused,
+                  measurement.m_hook_source,
                   form,
                   hard,
                   parallel);
@@ -2529,8 +2565,10 @@ int verdict_rank(uint32_t verdict) {
 // One plan's measurement as a record of the group anira.capi, the same after a prepare and
 // after a live build: how the figure came about (a pass with its mode, its inferences and how
 // it ended; the model's figure from an earlier prepare with its age; or no warm-up), the figure
-// and its median, the real-time factor of the plan's parallel inferences, its load and the
-// verdict. Info, and Warning for a marginal or not real-time plan, so that a default run (log
+// and its median, beside the median what the processor's two inference hooks took of it when
+// the row has hook times (both are named when the processor fills either; a row without them
+// reads as it always did), the real-time factor of the plan's parallel inferences, its load and
+// the verdict. Info, and Warning for a marginal or not real-time plan, so that a default run (log
 // level Warning) shows the problem without reading the report. `subject` names the entry and
 // the plan in front of the record, `info` is the plan's row, `measurement` what its entry
 // knows of the plan, and `pass_ran` says where a pass of that entry runs.
@@ -2571,6 +2609,14 @@ void log_plan_measurement(const std::string& subject,
             "NOT real-time on this machine; the stream will miss blocks, which on_miss "
             "fills";
     }
+    std::array<char, 128> hooks{};
+    if (info.hook_source != ANIRA_HOOK_SOURCE_NONE) {
+        static_cast<void>(std::snprintf(hooks.data(),
+                                        hooks.size(),
+                                        "; before_inference %.3f ms, after_inference %.3f ms",
+                                        info.before_inference_ms,
+                                        info.after_inference_ms));
+    }
     std::array<char, 512> line{};
     if (reused) {
         const auto age = std::chrono::duration_cast<std::chrono::seconds>(
@@ -2578,7 +2624,7 @@ void log_plan_measurement(const std::string& subject,
         static_cast<void>(std::snprintf(line.data(),
                                         line.size(),
                                         "%s: the model's figure from an earlier prepare (%u "
-                                        "inferences%s, %lld s ago): %.3f ms (median %.3f ms); "
+                                        "inferences%s, %lld s ago): %.3f ms (median %.3f ms%s); "
                                         "real-time factor %.2f of %u %s (load %.2f): %s",
                                         subject.c_str(),
                                         info.warmup_iterations,
@@ -2586,6 +2632,7 @@ void log_plan_measurement(const std::string& subject,
                                         static_cast<long long>(age.count()),
                                         info.measured_ms,
                                         info.median_ms,
+                                        hooks.data(),
                                         info.rt_factor,
                                         info.rt_parallel,
                                         parallel,
@@ -2595,7 +2642,7 @@ void log_plan_measurement(const std::string& subject,
         static_cast<void>(std::snprintf(line.data(),
                                         line.size(),
                                         "%s: warm-up %s, %u inferences%s; measured %.3f ms "
-                                        "(median %.3f ms) %s; real-time factor %.2f of %u %s "
+                                        "(median %.3f ms%s) %s; real-time factor %.2f of %u %s "
                                         "(load %.2f): %s",
                                         subject.c_str(),
                                         fixed ? "fixed" : "until_stable",
@@ -2603,6 +2650,7 @@ void log_plan_measurement(const std::string& subject,
                                         ended,
                                         info.measured_ms,
                                         info.median_ms,
+                                        hooks.data(),
                                         pass_ran,
                                         info.rt_factor,
                                         info.rt_parallel,

@@ -1,7 +1,6 @@
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
-#include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
@@ -111,37 +110,14 @@ public:
 };
 
 constexpr int64_t k_ns_per_ms = int64_t{1000} * 1000;
-constexpr int k_before_ms = 2;  ///< what the spinning before_inference takes at least
-constexpr int k_after_ms = 1;   ///< and the spinning after_inference
+/// What the two hooks of anira_test::spinning_processor() take at least, in ms.
+constexpr int k_before_ms = anira_test::k_spin_before_ms;
+constexpr int k_after_ms = anira_test::k_spin_after_ms;
 
-/// Spins until `ms` milliseconds of steady_clock have passed: a hook whose time is known from
-/// below whatever the machine does, since the two readings the processor runner takes around a
-/// hook lie around the hook's own on the same clock.
-anira_status spin(int ms) noexcept {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    while (std::chrono::steady_clock::now() < until) {}
-    return ANIRA_OK;
-}
-
-anira_status ANIRA_CALL spin_before(const anira_processor_ctx* /*ctx*/,
-                                    void* /*prepared*/,
-                                    void* /*user_data*/) noexcept {
-    return spin(k_before_ms);
-}
-
-anira_status ANIRA_CALL spin_after(const anira_processor_ctx* /*ctx*/,
-                                   void* /*prepared*/,
-                                   void* /*user_data*/) noexcept {
-    return spin(k_after_ms);
-}
-
-/// A processor of inference hooks alone, each spinning for its time: `before` and `after` say
-/// which of the two it fills.
+/// anira_test::spinning_processor() without an id: `before` and `after` say which of the two
+/// inference hooks it fills.
 anira_processor_desc spinning_processor(bool before, bool after) {
-    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
-    if (before) { desc.before_inference = spin_before; }
-    if (after) { desc.after_inference = spin_after; }
-    return desc;
+    return anira_test::spinning_processor(nullptr, before, after);
 }
 
 /// Pushes one block of the mono stream into a handler nothing else drives and waits for its

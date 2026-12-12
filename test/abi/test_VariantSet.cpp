@@ -1670,6 +1670,27 @@ TEST(VariantSet, ARemovedVariantKeepsItsRowsAndGivesItsModelBack) {
     EXPECT_EQ(count, 3U);
     EXPECT_EQ(short_row.variant, 0U);
     EXPECT_EQ(short_row.state, 77U) << "a field behind the caller's header was written";
+    // So does a caller whose header ends before the hook times: it reads the state, and the
+    // three fields behind its record keep what they held.
+    anira_plan_info shorter_row = ANIRA_PLAN_INFO_INIT;
+    shorter_row.state = 77;
+    shorter_row.before_inference_ms = 7.0;
+    shorter_row.after_inference_ms = 8.0;
+    shorter_row.hook_source = 99;
+    shorter_row.reserved4 = 66;
+    count = 1;
+    EXPECT_EQ(anira_plan_report_plans(
+                  report,
+                  static_cast<uint32_t>(offsetof(anira_plan_info, before_inference_ms)),
+                  &count,
+                  &shorter_row),
+              ANIRA_INCOMPLETE);
+    EXPECT_EQ(count, 3U);
+    EXPECT_EQ(shorter_row.state, k_ready);
+    EXPECT_EQ(shorter_row.before_inference_ms, 7.0) << "a field behind the header was written";
+    EXPECT_EQ(shorter_row.after_inference_ms, 8.0) << "a field behind the header was written";
+    EXPECT_EQ(shorter_row.hook_source, 99U) << "a field behind the header was written";
+    EXPECT_EQ(shorter_row.reserved4, 66U) << "a field behind the header was written";
 
     // No lookup finds a removed plan and no entry selects one; the others are found as ever.
     uint32_t plan = 99;

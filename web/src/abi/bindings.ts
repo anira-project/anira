@@ -5796,7 +5796,10 @@ export class AniraBindings {
    * the pass reaches the stream; when that changes the entry count, the registered
    * engines and the processor are unprepared and prepared again with the final record.
    * Each plan row then carries what the pass measured and the plan's real-time factor and
-   * verdict (anira_plan_info.warmup_outcome, measured_ms, rt_factor, rt_verdict). Last it
+   * verdict (anira_plan_info.warmup_outcome, measured_ms, rt_factor, rt_verdict), and
+   * what the processor's two inference hooks took of the inference time, each hook's own
+   * call timed inside its inference (before_inference_ms, after_inference_ms,
+   * hook_source; a reused figure brings the hook times it was measured with). Last it
    * logs the measurement (one record per plan of the group anira.capi, at Warning for a
    * marginal or not real-time plan, a pass that did not settle and an explicit budget
    * below its measurement, then one record for the session: its budget, the worst

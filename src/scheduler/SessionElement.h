@@ -501,8 +501,9 @@ public:
         // (the warm-up pass of a prepare reads it); 0 until the chunk's first job ran.
         int64_t m_inference_ns{0};
         // How long the processor's own before_inference and after_inference took inside that
-        // job, in nanoseconds of steady_clock: the hook's call alone, between two readings the
-        // processor runner takes around it (capi::ProcessorRunner), so the declared state's
+        // job, in nanoseconds of steady_clock: the processor's call, between two readings the
+        // processor runner takes around it (capi::ProcessorRunner; for a hook that failed,
+        // anira's record of the failure lies between them as well), so the declared state's
         // feed and capture and the engine call are outside. A hook the processor does not fill
         // is never timed, no clock is read for it and its field stays 0; a filled hook faster
         // than one step of the clock reads 0 too. Written by the inference thread before the

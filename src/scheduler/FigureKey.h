@@ -41,6 +41,11 @@ struct FigureKey {
     std::string m_hook_id;                   ///< the processor's id, when it fills a hook
     std::weak_ptr<const void> m_hook_owner;  ///< its registration, when it has no id
     bool m_hooks_by_registration = false;    ///< whether m_hook_owner names one
+
+    /// Whether the key names a processor's inference hooks: a figure under it was measured by a
+    /// pass that called them, and carries their times (WarmupFigure::m_before_inference_ms,
+    /// m_after_inference_ms). A figure under a key that names none is the model's alone.
+    bool with_hooks() const noexcept { return !m_hook_id.empty() || m_hooks_by_registration; }
 };
 
 }  // namespace anira

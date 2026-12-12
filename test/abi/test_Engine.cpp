@@ -3833,6 +3833,12 @@ TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
     EXPECT_DOUBLE_EQ(init.rt_factor, 0.0);
     EXPECT_EQ(init.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
     EXPECT_EQ(init.reserved2, 0U);
+    EXPECT_EQ(init.state, static_cast<uint32_t>(ANIRA_PLAN_READY));
+    EXPECT_EQ(init.reserved3, 0U);
+    EXPECT_DOUBLE_EQ(init.before_inference_ms, 0.0);
+    EXPECT_DOUBLE_EQ(init.after_inference_ms, 0.0);
+    EXPECT_EQ(init.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_NONE));
+    EXPECT_EQ(init.reserved4, 0U);
 
     const Context context;
     GainEngine gain;
