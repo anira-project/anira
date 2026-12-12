@@ -1965,8 +1965,8 @@ bool drop_plans_over_edge_cost(anira_handler& handler,
 // the loaded plans (drop_plans_over_edge_cost: a plan's edges are its engine's), and a plan
 // above it leaves its variant's table: the session is then made again over the plans that
 // remain while the first one still holds their loaded models, so the pool hands the same ones
-// over and none loads twice; the first goes when this returns. `entry` names the running entry
-// in the records.
+// over and none loads twice; the first goes as soon as the second is made. `entry` names the
+// running entry in the records.
 template <class MakeSession>
 std::unique_ptr<anira::InferenceManager> make_session_within_edge_cost(
     anira_handler& handler,
@@ -2396,7 +2396,8 @@ anira::FigureKey figure_key(const anira_handler& handler,
 struct KnownFigures {
     /// One per plan, the key its pass publishes its figure under; none without a warm-up.
     std::vector<anira::FigureKey> m_keys;
-    /// One per plan: the model's figure (Reused), or nothing yet.
+    /// One per plan: the model's figure (Reused), or nothing where a pass has to measure the
+    /// plan; the caller's pass writes what it measured into the same entry.
     std::vector<PlanMeasurement> m_measurements;
     /// Whether a pass runs: the contract warms up and a plan has no figure.
     bool m_pass = false;
@@ -3373,9 +3374,10 @@ anira::capi::Derived derive_added_variant(anira_handler& handler,
 }
 
 // anira_handler_add_variant on an unprepared handler: the variant's checks without a contract
-// (derive_added_variant; a handler that is not prepared holds no derivation, so the first
-// variant's is made here, under the same structural rules). The variant joins the pipeline
-// copy; the next prepare builds it, so its derivation is not kept. Its index.
+// (derive_added_variant). A derivation the handler still holds is one of an earlier prepare,
+// made under that prepare's contract, so the first variant's is made here, under the same
+// structural rules as the new one's. The variant joins the pipeline copy; the next prepare
+// builds it, so its derivation is not kept. Its index.
 size_t add_variant_unprepared(anira_handler& handler, const anira_model_config& model) {
     const anira::capi::ProcessorFacts processors =
         anira::capi::processor_facts(handler.m_pipeline.m_processor.get());
@@ -3677,7 +3679,8 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
 
     // What is known of each plan's inference time before any pass: the model's figure, when the
     // contract warms up (known_figures). The pass of a build does not call the processor
-    // (BuildSession), so its plans' figures are stored and looked up without the hooks' key.
+    // (BuildSession), so its plans' figures are stored under the key without the inference
+    // hooks; a figure an earlier prepare measured with them is asked for first.
     KnownFigures figures = known_figures(handler, built, plans, hard, /*with_hooks=*/false);
     const auto set_row = [&](uint32_t plan) {
         set_measurement(plans[plan].m_info,
