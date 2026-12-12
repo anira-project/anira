@@ -4217,9 +4217,15 @@ public:
      * contract's (Hard::variant_state).
      *
      * The Processor is not called: it is not prepared again (every variant has the same
-     * shapes) and no phase of it runs for the build, so the figure of an added plan is the
-     * engine's alone, without the processor's before_inference and after_inference, until the
-     * next prepare measures the whole. An internal latency other than the reported one and an
+     * shapes) and no phase of it runs for the build, so the pass of an added plan measures the
+     * engine alone. The plan's figure is that time plus the times the processor's
+     * before_inference and after_inference took at the last prepare (per hook the largest the
+     * handler's ready plans report): anira_plan_info::measured_ms and median_ms carry the sum,
+     * before_inference_ms and after_inference_ms the two estimates, and hook_source reads
+     * ANIRA_HOOK_SOURCE_ESTIMATED. Every variant runs the same hooks, so the estimate is exact
+     * unless a hook takes longer for one variant or backend than for another (it branches on
+     * ProcessorContext::variant() or the backend, or its time depends on the tensors' values);
+     * the next prepare measures the whole. An internal latency other than the reported one and an
      * inference time above the budget the stream is sized for are one Warning each, never a
      * refusal. The model is copied: `model` may die when the call returns.
      * @throws Error with the status and the reason, and the handler as it was (nothing is

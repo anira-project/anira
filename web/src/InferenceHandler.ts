@@ -239,11 +239,13 @@ export class InferenceHandler {
    * model's state is the contract's (`HardContractOptions.variantState`).
    *
    * The processor is not called: it is not prepared again (every variant has the same shapes)
-   * and no phase of it runs for the build, so the figure of an added plan is the engine's
-   * alone, without the processor's `beforeInference` and `afterInference`, until the next
-   * prepare measures the whole. An internal latency other than the reported one and an
-   * inference time above the budget the stream is sized for are one warning each, never a
-   * refusal. The model is copied: `model` can be destroyed right after.
+   * and no phase of it runs for the build, so the pass of an added plan measures the engine
+   * alone. The plan's figure is that time plus the times the processor's `beforeInference` and
+   * `afterInference` took at the last prepare (per hook the largest the handler's ready plans
+   * report), an estimate that is exact unless a hook takes longer for one variant or backend
+   * than for another; the next prepare measures the whole. An internal latency other than the
+   * reported one and an inference time above the budget the stream is sized for are one warning
+   * each, never a refusal. The model is copied: `model` can be destroyed right after.
    *
    * A refused call throws an `AniraError` with the status and the reason and leaves the handler
    * as it was (nothing is published, everything the call built is released):

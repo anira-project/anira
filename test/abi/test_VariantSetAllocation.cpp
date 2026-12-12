@@ -16,7 +16,10 @@
 //                     (every load has its unload, every prepare its unprepare, the pool has the
 //                     models it had); the stream goes on; the same call then succeeds; and once
 //                     everything is torn down, as many blocks are alive in the process as before
-//                     the handler existed.
+//                     the handler existed;
+//   the hooks         an add under a processor that fills the inference hooks also takes the
+//                     hooks' estimate from the handler's rows and adds it to the figures of its
+//                     plans: both of the above hold for it too, and its rows carry the estimate.
 //
 // One part of an add is left out of "each allocation": the JSON record of the variant, which a
 // registered engine's plans are pooled by (anira::capi::model_config_json). It is made with
@@ -40,6 +43,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/lifecycle.h>
+#include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <gtest/gtest.h>
@@ -164,6 +168,25 @@ anira_status ANIRA_CALL gain_process(const anira_engine_ctx* ctx,
     return ANIRA_OK;
 }
 
+/// An inference hook that does nothing: it asks for no memory either.
+anira_status ANIRA_CALL quiet_hook(const anira_processor_ctx* /*ctx*/,
+                                   void* /*prepared*/,
+                                   void* /*user_data*/) noexcept {
+    return ANIRA_OK;
+}
+
+/// A processor that fills both inference hooks, under an id. The rows of a handler prepared
+/// over it have hook times, so an add on it takes the hooks' estimate from them and adds it to
+/// the figures of its own plans (handler.cpp, add_hook_estimate): the part of an add that a
+/// pipeline without such a processor never runs.
+anira_processor_desc hooked_processor() {
+    anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    desc.id = "org.example.variant_set_allocation_hooks";
+    desc.before_inference = quiet_hook;
+    desc.after_inference = quiet_hook;
+    return desc;
+}
+
 /// A mono stream of k_hop samples per inference on either side ("in", "out") over one entry of
 /// the engine whose path spells the model's factor.
 anira::ModelConfig gain_model(const char* factor) {
@@ -179,13 +202,15 @@ anira::ModelConfig gain_model(const char* factor) {
 // ---- the rig ---------------------------------------------------------------------------------
 
 /// A context, a pipeline with the engine and an inference stage over `variants` under the
-/// default candidate set, and the handler over it, prepared under an explicit budget with a
-/// warm-up pass of k_warmup inferences per plan (an add then runs a pass of its own on the
-/// inference threads) and with the probe of this file on its last parts.
+/// default candidate set, with `processor` when one is given, and the handler over it, prepared
+/// under an explicit budget with a warm-up pass of k_warmup inferences per plan (an add then
+/// runs a pass of its own on the inference threads) and with the probe of this file on its last
+/// parts.
 class Rig {
 public:
     Rig(std::initializer_list<const anira::ModelConfig*> variants,
-        anira_log_level level = ANIRA_LOG_ERROR)
+        anira_log_level level = ANIRA_LOG_ERROR,
+        const anira_processor_desc* processor = nullptr)
         : m_context(2, ANIRA_WAIT_SPIN_BACKOFF, level) {
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
@@ -212,6 +237,10 @@ public:
                                                &err),
                   ANIRA_OK)
             << err.message;
+        if (processor != nullptr) {
+            EXPECT_EQ(anira_pipeline_add_processor(m_pipeline, processor, &err), ANIRA_OK)
+                << err.message;
+        }
         EXPECT_EQ(anira_handler_create(m_context.m_context, m_pipeline, &m_handler, &err), ANIRA_OK)
             << err.message;
         const anira::ContractHandle contract =
@@ -276,14 +305,20 @@ private:
     anira_handler* m_handler = nullptr;
 };
 
-/// The states of the rows of a plan report, in order.
-std::vector<uint32_t> states_of(const anira_plan_report* report) {
+/// The rows of a plan report, in order.
+std::vector<anira_plan_info> rows_of(const anira_plan_report* report) {
     uint32_t count = anira_plan_report_num_plans(report);
     std::vector<anira_plan_info> rows(count);
     if (count != 0) {
         EXPECT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, rows.data()),
                   ANIRA_OK);
     }
+    return rows;
+}
+
+/// The states of the rows of a plan report, in order.
+std::vector<uint32_t> states_of(const anira_plan_report* report) {
+    const std::vector<anira_plan_info> rows = rows_of(report);
     std::vector<uint32_t> states;
     states.reserve(rows.size());
     for (const anira_plan_info& row : rows) { states.push_back(row.state); }
@@ -292,6 +327,18 @@ std::vector<uint32_t> states_of(const anira_plan_report* report) {
 
 constexpr auto k_ready = static_cast<uint32_t>(ANIRA_PLAN_READY);
 constexpr auto k_removed = static_cast<uint32_t>(ANIRA_PLAN_REMOVED);
+
+/// Where the hook times of the plans an add brought come from, the rows behind the one plan a
+/// rig is prepared with: under hooked_processor() they are the estimate (the part of the add
+/// this suite runs with that processor), without a processor a row has none.
+void expect_hook_sources_of_added_plans(const anira_plan_report* report, bool hooked) {
+    const std::vector<anira_plan_info> rows = rows_of(report);
+    const auto expected =
+        static_cast<uint32_t>(hooked ? ANIRA_HOOK_SOURCE_ESTIMATED : ANIRA_HOOK_SOURCE_NONE);
+    for (size_t row = 1; row < rows.size(); ++row) {
+        EXPECT_EQ(rows[row].hook_source, expected) << "row " << row;
+    }
+}
 
 /// What a call that failed must leave as it was: what a host reads of the handler, what its
 /// other threads read (the two published versions, by their addresses: a publication makes a
@@ -453,13 +500,13 @@ private:
 // The part of an add that makes the new plans visible asks for no memory: with nothing out,
 // and with a read lease out on the session's plan table and on the handler's plan rows, which
 // keeps the versions the commit replaces from being freed (they go into the room the stage
-// made for them).
-TEST(VariantSetAllocation, TheCommitOfAnAddAllocatesNothing) {
+// made for them). `processor`: the pipeline's, or none.
+void commit_of_an_add_allocates_nothing(const anira_processor_desc* processor) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira::ModelConfig two = gain_model("2");
     const anira::ModelConfig three = gain_model("3");
     const anira::ModelConfig four = gain_model("4");
-    Rig rig({&two});
+    Rig rig({&two}, ANIRA_LOG_ERROR, processor);
     Stream stream(rig.h());
     stream.run(stream.round_trip(), 2.0F);
 
@@ -489,10 +536,22 @@ TEST(VariantSetAllocation, TheCommitOfAnAddAllocatesNothing) {
     // What was committed is what the stream runs.
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready, k_ready}));
+    expect_hook_sources_of_added_plans(anira_handler_plan_report(rig.h()), processor != nullptr);
     ASSERT_EQ(anira_handler_set_variant(rig.h(), 2), ANIRA_OK);
     stream.run(stream.round_trip(), 4.0F);
     EXPECT_EQ(stream.last_factor(), 4.0F);
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+}
+
+TEST(VariantSetAllocation, TheCommitOfAnAddAllocatesNothing) {
+    commit_of_an_add_allocates_nothing(nullptr);
+}
+
+// Nor under a processor that fills the inference hooks, where the add takes the hooks' estimate
+// from the handler's rows and adds it to the figures of its plans ahead of the commit.
+TEST(VariantSetAllocation, TheCommitOfAnAddThatEstimatesTheHooksAllocatesNothing) {
+    const anira_processor_desc processor = hooked_processor();
+    commit_of_an_add_allocates_nothing(&processor);
 }
 
 // The part of a removal behind its first publication asks for no memory.
@@ -588,13 +647,14 @@ private:
     uint64_t m_exempted = t_probe.m_exempted;
 };
 
-// One add on a rig of its own, with the calling thread's `fail_in`-th request of the call
-// failing (0: none). A call that reports the failure must have changed nothing, and the same
-// call then goes through; a call that went through must have added the variant.
-Run add_with_failing_request(uint64_t fail_in) {
+// One add on a rig of its own (over `processor`, or none), with the calling thread's
+// `fail_in`-th request of the call failing (0: none). A call that reports the failure must have
+// changed nothing, and the same call then goes through; a call that went through must have
+// added the variant.
+Run add_with_failing_request(uint64_t fail_in, const anira_processor_desc* processor) {
     const anira::ModelConfig two = gain_model("2");
     const anira::ModelConfig three = gain_model("3");
-    Rig rig({&two});
+    Rig rig({&two}, ANIRA_LOG_ERROR, processor);
     Stream stream(rig.h());
     stream.run(stream.round_trip(), 2.0F);
     const Snapshot before(rig);
@@ -621,6 +681,7 @@ Run add_with_failing_request(uint64_t fail_in) {
     EXPECT_EQ(t_commit.m_requests, 0U) << "the commit of an add asked for memory";
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}));
+    expect_hook_sources_of_added_plans(anira_handler_plan_report(rig.h()), processor != nullptr);
     EXPECT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     stream.run(stream.round_trip(), 3.0F);
     EXPECT_EQ(stream.last_factor(), 3.0F);
@@ -716,7 +777,8 @@ Sweep fail_each_request(Call&& call) {
 // record, which nlohmann::json makes (see the head of this file).
 TEST(VariantSetAllocation, AnAddThatCannotAllocateChangesNothing) {
     ASSERT_TRUE(anira_test::fresh_core());
-    const Sweep sweep = fail_each_request(add_with_failing_request);
+    const Sweep sweep =
+        fail_each_request([](uint64_t nth) { return add_with_failing_request(nth, nullptr); });
     ASSERT_FALSE(HasFailure());
     // The two published versions, the report and the build's session alone are more than this.
     EXPECT_GE(sweep.m_failed, 32U) << "the operators of this file do not see the call";
@@ -728,6 +790,23 @@ TEST(VariantSetAllocation, AnAddThatCannotAllocateChangesNothing) {
     RecordProperty("requests", std::to_string(sweep.m_last.m_requests));
     RecordProperty("requests_failed", std::to_string(sweep.m_failed));
     RecordProperty("requests_of_the_model_record", std::to_string(sweep.m_last.m_exempted));
+}
+
+// The same sweep under a processor that fills the inference hooks: the add then also takes the
+// hooks' estimate from the handler's rows and adds it to the figures of its plans. That part
+// writes into the call's own measurements alone, so a request that fails on either side of it
+// leaves the handler's rows, its report and the core's figures as they were, and the same call
+// then adds the variant with the estimate in its row.
+TEST(VariantSetAllocation, AnAddThatEstimatesTheHooksAndCannotAllocateChangesNothing) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_processor_desc processor = hooked_processor();
+    const Sweep sweep = fail_each_request(
+        [&processor](uint64_t nth) { return add_with_failing_request(nth, &processor); });
+    ASSERT_FALSE(HasFailure());
+    EXPECT_GE(sweep.m_failed, 32U) << "the operators of this file do not see the call";
+    EXPECT_EQ(sweep.m_failed + sweep.m_last.m_exempted, sweep.m_last.m_requests);
+    RecordProperty("requests", std::to_string(sweep.m_last.m_requests));
+    RecordProperty("requests_failed", std::to_string(sweep.m_failed));
 }
 
 // anira_handler_remove_variant on a playing handler, each of its allocations failing in turn:

@@ -191,9 +191,11 @@ and not always their sum. ``hook_source`` (``anira_hook_source``) says where the
 - ``ANIRA_HOOK_SOURCE_MEASURED``: the pass of this prepare timed them;
 - ``ANIRA_HOOK_SOURCE_REUSED``: they came with the model's figure, which an earlier prepare
   measured with the same hooks (:ref:`usage-budget-warmup`);
+- ``ANIRA_HOOK_SOURCE_ESTIMATED``: an estimate, for a plan ``add_variant`` brought, whose pass does
+  not call the processor: per hook the largest time the handler's ready plans report, with
+  ``measured_ms`` and ``median_ms`` the engine's pass plus both (:ref:`usage-variant-set`);
 - ``ANIRA_HOOK_SOURCE_NONE``: the row has none, and both read 0: a pipeline without a processor, a
-  processor that fills neither hook, a plan without a measurement, or a plan ``add_variant``
-  brought, whose pass does not call the processor (:ref:`usage-variant-set`).
+  processor that fills neither hook, or a plan without a measurement.
 
 A filled hook faster than one clock step reads 0 ms under ``MEASURED``: ``hook_source`` tells it
 from a hook that is not filled. ``pre_process`` and ``post_process`` run on the driving thread,
@@ -517,9 +519,30 @@ the call, in order:
   The selection, the latency and the entry count do not change, and the build's session is dropped
   when the call returns.
 - **It never calls the processor.** The processor is prepared once per handler, for shapes every
-  variant has, and no phase of it runs for the build. The figure of an added plan is therefore the
-  engine's alone, without the processor's ``before_inference`` and ``after_inference``; a figure
-  an earlier prepare measured with them is reused, and the next prepare measures the whole.
+  variant has, and no phase of it runs for the build: its hooks would run beside the playing
+  stream's own calls, on the handler's one prepared object. The pass of an added plan therefore
+  measures the engine alone.
+- **An added plan's figure is the engine's pass plus the hooks' times of the last prepare.** Every
+  variant runs the same hooks, so what they take belongs to the processor, and the last prepare
+  timed it (:ref:`usage-plan-report`). Per hook the call takes the largest time the handler's
+  ready plans report and adds both to the new row's ``measured_ms`` and ``median_ms``; the row's
+  ``before_inference_ms`` and ``after_inference_ms`` are those two times and its ``hook_source``
+  is ``ANIRA_HOOK_SOURCE_ESTIMATED``. Its real-time factor and verdict, and its ``budget_ms``
+  under a measured budget, follow the sum.
+
+  - The estimate is exact only where a hook takes the same time for every variant and backend. A
+    hook that branches on ``ctx.variant()`` or on the backend, or whose time depends on the
+    tensors' values, can take longer on the added plan than the row says, until the next prepare
+    measures the whole.
+  - Nothing is estimated where there is nothing to take: under a contract without a warm-up the
+    row is unmeasured, and under a processor that fills neither inference hook it reads
+    ``ANIRA_HOOK_SOURCE_NONE``.
+  - A plan whose model has a figure an earlier prepare measured with the same hooks reuses it as
+    it is (``ANIRA_HOOK_SOURCE_REUSED``).
+  - The model's figure the core keeps for the added plan is the engine's alone: a handler
+    without the processor that prepares the same model reuses it and reports no hook time.
+  - ``pre_process`` and ``post_process`` run on the driving thread, outside the inference time:
+    they are in no figure, a prepare's or an add's.
 - **It logs** one measurement record per added plan, the record a prepare writes for a plan
   (:ref:`logging-prepare`): Info, and Warning for a marginal or not real-time plan.
 - **A failed add publishes nothing** and releases what it built: the report, the plan count, the
@@ -604,8 +627,9 @@ Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
   until a prepare computes the latency again.
 - **An added variant slower than the stream.** A playing stream is sized for the budget of its
   last prepare: under a measured budget, the figure of the slowest plan it was prepared with. An
-  added plan whose measured inference time is above that budget can miss blocks while it is
-  selected, until a prepare sizes the stream again; its row carries its own figure and verdict.
+  added plan whose inference time (its row's ``measured_ms``, the hooks' estimate included) is
+  above that budget can miss blocks while it is selected, until a prepare sizes the stream again;
+  its row carries its own figure and verdict.
 
 .. code-block:: text
 

@@ -310,8 +310,8 @@ typedef struct anira_plan_info {
     const char* engine_id;
     /**
      * The per-inference budget of this plan in milliseconds: its warm-up figure under a
-     * MEASURED budget (the maximum of its last four inferences), the contract's figure under an
-     * EXPLICIT one.
+     * MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's
+     * figure under an EXPLICIT one.
      */
     double budget_ms;
     /**
@@ -347,13 +347,17 @@ typedef struct anira_plan_info {
      * it (the declared state's feed and capture, the processor's before_inference and
      * after_inference, the engine call), never below one clock step; under an explicit budget
      * the observation beside the declared figure; 0 without a pass. What the processor's two
-     * hooks took of it is in before_inference_ms and after_inference_ms. A tail field: a caller
-     * whose header ends before it gets its rows without it.
+     * hooks took of it is in before_inference_ms and after_inference_ms. For a plan
+     * anira_handler_add_variant brought, whose pass does not call the processor, it is the
+     * engine's pass plus the two hook times the row reports as an estimate (hook_source
+     * ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header ends before it gets its
+     * rows without it.
      */
     double measured_ms;
     /**
      * The median of the same times, the jitter at a glance beside measured_ms; 0 without a
-     * pass. A tail field: a caller whose header ends before it gets its rows without it.
+     * pass. Under ANIRA_HOOK_SOURCE_ESTIMATED the median of the engine's pass plus the same two
+     * hook times. A tail field: a caller whose header ends before it gets its rows without it.
      */
     double median_ms;
     /**
@@ -405,9 +409,11 @@ typedef struct anira_plan_info {
      * measured_ms and of the two hooks may come from different inferences: measured_ms is at
      * least each hook's time, and not always at least their sum. 0 for a hook the processor
      * does not fill, for a filled hook faster than one clock step, and wherever hook_source is
-     * ANIRA_HOOK_SOURCE_NONE. pre_process and post_process run on the driving thread, outside
-     * the inference time, and are in no figure of the row. A tail field: a caller whose header
-     * ends before it gets its rows without it.
+     * ANIRA_HOOK_SOURCE_NONE. Under ANIRA_HOOK_SOURCE_ESTIMATED (a plan
+     * anira_handler_add_variant brought) not a time of this plan: the largest
+     * before_inference_ms over the handler's ready plans that have hook times. pre_process and
+     * post_process run on the driving thread, outside the inference time, and are in no figure
+     * of the row. A tail field: a caller whose header ends before it gets its rows without it.
      */
     double before_inference_ms;
     /**
@@ -1234,11 +1240,26 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * own State buffers, which is dropped afterwards. Nothing of the playing stream is
  * touched: not its chunks, not its rings, not its declared state. The processor is not
  * called: it is not prepared again (every variant has the same shapes) and no phase of
- * it runs for the build, so the figure of an added plan is the engine's alone, without
- * the processor's before_inference and after_inference (a figure an earlier prepare
- * measured with them is reused); the next anira_handler_prepare measures the whole. The
- * new plans are then appended to the plan table behind the existing ones, whose indices
- * do not move, each row with its figure and verdict, and a new plan report is published:
+ * it runs for the build, whose inferences would call its hooks beside the playing
+ * stream's own, on the handler's one prepared pointer. The pass of an added plan
+ * therefore measures the engine alone, and the plan's figure is that time plus the
+ * hooks' times of the last prepare: per hook the largest time the handler's ready plans
+ * report (anira_plan_info.before_inference_ms, after_inference_ms: measured or reused at
+ * the last prepare, or estimated from it by an earlier add), added to measured_ms and
+ * median_ms and reported in the row's own two hook fields with hook_source
+ * ANIRA_HOOK_SOURCE_ESTIMATED; under a MEASURED budget the row's budget_ms, and under
+ * either its real-time factor and verdict, follow that sum. Every variant runs the same
+ * hooks, so the estimate is exact where a hook takes the same time for every variant and
+ * backend; a hook that branches on the variant or the backend of its context, or whose
+ * time depends on the tensors' values, can take longer on the added plan than the
+ * estimate says, until the next anira_handler_prepare measures the whole. Nothing is
+ * estimated where there is nothing to take: a contract without a warm-up (the row is
+ * unmeasured), a processor that fills neither inference hook (ANIRA_HOOK_SOURCE_NONE),
+ * and a plan whose model has a figure an earlier prepare measured with the same hooks,
+ * which is reused as it is (ANIRA_HOOK_SOURCE_REUSED). The figure the core keeps for the
+ * added plan's model is the engine's alone, never the estimate. The new plans are then
+ * appended to the plan table behind the existing ones, whose indices do not move, each
+ * row with its figure and verdict, and a new plan report is published:
  * anira_handler_plan_report returns it from then on, and a report pointer taken earlier
  * stays valid, with the rows it had, until the next prepare. The selection, the latency,
  * the entry count and the processor's prepared pointer do not change;

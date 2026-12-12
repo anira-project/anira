@@ -6189,16 +6189,31 @@ export class AniraBindings {
    * own chunks and its own State buffers, which is dropped afterwards. Nothing of the
    * playing stream is touched: not its chunks, not its rings, not its declared state. The
    * processor is not called: it is not prepared again (every variant has the same shapes)
-   * and no phase of it runs for the build, so the figure of an added plan is the engine's
-   * alone, without the processor's before_inference and after_inference (a figure an
-   * earlier prepare measured with them is reused); the next anira_handler_prepare
-   * measures the whole. The new plans are then appended to the plan table behind the
-   * existing ones, whose indices do not move, each row with its figure and verdict, and a
-   * new plan report is published: anira_handler_plan_report returns it from then on, and
-   * a report pointer taken earlier stays valid, with the rows it had, until the next
-   * prepare. The selection, the latency, the entry count and the processor's prepared
-   * pointer do not change; anira_handler_set_variant or anira_handler_set_plan selects
-   * the new variant, and what the switch does to the model's state is the contract's
+   * and no phase of it runs for the build, whose inferences would call its hooks beside
+   * the playing stream's own, on the handler's one prepared pointer. The pass of an added
+   * plan therefore measures the engine alone, and the plan's figure is that time plus the
+   * hooks' times of the last prepare: per hook the largest time the handler's ready plans
+   * report (anira_plan_info.before_inference_ms, after_inference_ms: measured or reused
+   * at the last prepare, or estimated from it by an earlier add), added to measured_ms
+   * and median_ms and reported in the row's own two hook fields with hook_source
+   * ANIRA_HOOK_SOURCE_ESTIMATED; under a MEASURED budget the row's budget_ms, and under
+   * either its real-time factor and verdict, follow that sum. Every variant runs the same
+   * hooks, so the estimate is exact where a hook takes the same time for every variant
+   * and backend; a hook that branches on the variant or the backend of its context, or
+   * whose time depends on the tensors' values, can take longer on the added plan than the
+   * estimate says, until the next anira_handler_prepare measures the whole. Nothing is
+   * estimated where there is nothing to take: a contract without a warm-up (the row is
+   * unmeasured), a processor that fills neither inference hook (ANIRA_HOOK_SOURCE_NONE),
+   * and a plan whose model has a figure an earlier prepare measured with the same hooks,
+   * which is reused as it is (ANIRA_HOOK_SOURCE_REUSED). The figure the core keeps for
+   * the added plan's model is the engine's alone, never the estimate. The new plans are
+   * then appended to the plan table behind the existing ones, whose indices do not move,
+   * each row with its figure and verdict, and a new plan report is published:
+   * anira_handler_plan_report returns it from then on, and a report pointer taken earlier
+   * stays valid, with the rows it had, until the next prepare. The selection, the
+   * latency, the entry count and the processor's prepared pointer do not change;
+   * anira_handler_set_variant or anira_handler_set_plan selects the new variant, and what
+   * the switch does to the model's state is the contract's
    * (anira_contract_hard_set_variant_state). Differences that only warn (one Warning
    * record each, group anira.capi): an internal latency other than the one the handler
    * reports (the added variant plays that many samples early or late against the reported

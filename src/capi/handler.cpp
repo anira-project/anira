@@ -2342,6 +2342,55 @@ anira_hook_source hook_source_of(const anira::FigureKey& key, bool reused) noexc
     return reused ? ANIRA_HOOK_SOURCE_REUSED : ANIRA_HOOK_SOURCE_MEASURED;
 }
 
+// What the processor's two inference hooks take, as far as a handler's plan rows know it: per
+// hook the largest time over the ready rows that have hook times (measured or reused at the
+// last prepare, or estimated from it by an earlier add). Every variant runs the same hooks (one
+// processor, one form, one prepared pointer), so a hook's time belongs to the processor and
+// not to the plan that happened to measure it. Nothing known when no such row exists: the
+// contract of the last prepare has no warm-up, or the processor fills no inference hook.
+struct HookEstimate {
+    bool m_known = false;
+    double m_before_inference_ms = 0.0;
+    double m_after_inference_ms = 0.0;
+};
+
+HookEstimate hook_estimate_of(const std::vector<anira::capi::Plan>& plans) noexcept {
+    HookEstimate estimate;
+    for (const anira::capi::Plan& plan : plans) {
+        const anira_plan_info& row = plan.m_info;
+        if (row.state != ANIRA_PLAN_READY || row.hook_source == ANIRA_HOOK_SOURCE_NONE) {
+            continue;
+        }
+        estimate.m_known = true;
+        estimate.m_before_inference_ms =
+            std::max(estimate.m_before_inference_ms, row.before_inference_ms);
+        estimate.m_after_inference_ms =
+            std::max(estimate.m_after_inference_ms, row.after_inference_ms);
+    }
+    return estimate;
+}
+
+// The figure of a plan whose pass did not call the processor (a live build's), as its row
+// reports it: the engine's pass plus what the hooks take by `estimate`, in every time of the
+// figure, with the two hook times and their source saying so. `measurement` is the caller's own
+// copy: what the figure index holds for the model stays the engine's alone. Left as it is where
+// there is nothing to add or nothing to add to: no estimate, no figure, or a figure that has
+// its hook times (one an earlier prepare measured with them). Allocates nothing.
+void add_hook_estimate(PlanMeasurement& measurement, const HookEstimate& estimate) noexcept {
+    if (!estimate.m_known || measurement.m_source == PlanMeasurement::Source::None ||
+        measurement.m_hook_source != ANIRA_HOOK_SOURCE_NONE) {
+        return;
+    }
+    const double hooks_ms = estimate.m_before_inference_ms + estimate.m_after_inference_ms;
+    anira::WarmupFigure& figure = measurement.m_figure.m_figure;
+    figure.m_measured_ms += hooks_ms;
+    figure.m_median_ms += hooks_ms;
+    figure.m_fastest_ms += hooks_ms;
+    figure.m_before_inference_ms = estimate.m_before_inference_ms;
+    figure.m_after_inference_ms = estimate.m_after_inference_ms;
+    measurement.m_hook_source = ANIRA_HOOK_SOURCE_ESTIMATED;
+}
+
 // A claim on one key of the figure index for the length of one plan's pass: published with what
 // the pass measured, abandoned when it does not get there (the pass threw), so that the next
 // prepare of the key measures and nobody waits for it in vain.
@@ -2566,12 +2615,13 @@ int verdict_rank(uint32_t verdict) {
 // after a live build: how the figure came about (a pass with its mode, its inferences and how
 // it ended; the model's figure from an earlier prepare with its age; or no warm-up), the figure
 // and its median, beside the median what the processor's two inference hooks took of it when
-// the row has hook times (both are named when the processor fills either; a row without them
-// reads as it always did), the real-time factor of the plan's parallel inferences, its load and
-// the verdict. Info, and Warning for a marginal or not real-time plan, so that a default run (log
-// level Warning) shows the problem without reading the report. `subject` names the entry and
-// the plan in front of the record, `info` is the plan's row, `measurement` what its entry
-// knows of the plan, and `pass_ran` says where a pass of that entry runs.
+// the row has hook times (both are named when the processor fills either, and an added plan's
+// are marked as the estimate they are; a row without them reads as it always did), the
+// real-time factor of the plan's parallel inferences, its load and the verdict. Info, and Warning
+// for a marginal or not real-time plan, so that a default run (log level Warning) shows the problem
+// without reading the report. `subject` names the entry and the plan in front of the record, `info`
+// is the plan's row, `measurement` what its entry knows of the plan, and `pass_ran` says where a
+// pass of that entry runs.
 void log_plan_measurement(const std::string& subject,
                           const anira_plan_info& info,
                           const PlanMeasurement& measurement,
@@ -2613,9 +2663,12 @@ void log_plan_measurement(const std::string& subject,
     if (info.hook_source != ANIRA_HOOK_SOURCE_NONE) {
         static_cast<void>(std::snprintf(hooks.data(),
                                         hooks.size(),
-                                        "; before_inference %.3f ms, after_inference %.3f ms",
+                                        "; before_inference %.3f ms, after_inference %.3f ms%s",
                                         info.before_inference_ms,
-                                        info.after_inference_ms));
+                                        info.after_inference_ms,
+                                        info.hook_source == ANIRA_HOOK_SOURCE_ESTIMATED
+                                            ? ", estimated from the last prepare"
+                                            : ""));
     }
     std::array<char, 512> line{};
     if (reused) {
@@ -3753,7 +3806,16 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // (BuildSession), so its plans' figures are stored under the key without the inference
     // hooks; a figure an earlier prepare measured with them is asked for first.
     KnownFigures figures = known_figures(handler, built, plans, hard, /*with_hooks=*/false);
+    // A figure without the hooks is the engine's alone, while every chunk of the stream runs
+    // the hooks too. What they take is taken from the handler's rows (hook_estimate_of: the
+    // last prepare timed them) and added to the row's figure, a reused one here and a measured
+    // one behind its pass below. The row's budget under a MEASURED contract, its real-time
+    // factor, its verdict and the Warning for a plan above the stream's budget follow the sum.
+    // Only the entries of `figures` change, which are this call's own: the index keeps the
+    // engine's figure, and a call that fails leaves nothing of the estimate anywhere.
+    const HookEstimate hooks = hook_estimate_of(handler.m_plans);
     const auto set_row = [&](uint32_t plan) {
+        add_hook_estimate(figures.m_measurements[plan], hooks);
         set_measurement(plans[plan].m_info,
                         figures.m_measurements[plan],
                         handler.m_derived,

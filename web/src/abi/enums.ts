@@ -206,6 +206,7 @@ export const anira_hook_source = {
   ANIRA_HOOK_SOURCE_NONE: 0,
   ANIRA_HOOK_SOURCE_MEASURED: 1,
   ANIRA_HOOK_SOURCE_REUSED: 2,
+  ANIRA_HOOK_SOURCE_ESTIMATED: 3,
 } as const
 /** @internal */
 export type anira_hook_source = (typeof anira_hook_source)[keyof typeof anira_hook_source]

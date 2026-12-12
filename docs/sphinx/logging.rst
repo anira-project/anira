@@ -258,6 +258,14 @@ index and the plan's entry, and a pass of its own says that it ran beside the pl
     anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads, beside the playing stream; real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
     anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
     anira_handler_add_variant: variants[3]: plan 3 (models[0] on onnxruntime): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12) from the explicit budget 5.000 ms: unmeasured
+    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare) on the inference threads, beside the playing stream; real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
+    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare); real-time factor 0.45 of 4 parallel inferences (load 0.11): comfortable (89 % headroom)
+
+Under a processor that fills an inference hook (the last two lines) an added plan's figure is the
+engine's pass plus the hooks' times of the last prepare, since an add's pass does not call the
+processor: the record names the two times it added and says that they are an estimate
+(``ANIRA_HOOK_SOURCE_ESTIMATED``, :ref:`usage-variant-set`). An added plan that reuses a figure an
+earlier prepare measured with the hooks reads as a prepare's reused line, without that mark.
 
 An add writes no session record (the stream's budget, latency and entries do not move in it), and
 its own two Warnings are in :ref:`usage-variant-cost`.

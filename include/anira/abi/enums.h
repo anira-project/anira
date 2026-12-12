@@ -434,8 +434,7 @@ typedef enum anira_hook_source {
     /**
      * No hook times; before_inference_ms and after_inference_ms are 0. The pipeline has no
      * processor, or its processor fills neither before_inference nor after_inference; or the
-     * plan has no measurement (ANIRA_WARMUP_OUTCOME_NONE); or anira_handler_add_variant brought
-     * the plan, whose pass does not call the processor.
+     * plan has no measurement (ANIRA_WARMUP_OUTCOME_NONE).
      */
     ANIRA_HOOK_SOURCE_NONE = 0,
     /**
@@ -448,6 +447,15 @@ typedef enum anira_hook_source {
      * same inference hooks (ANIRA_WARMUP_OUTCOME_REUSED).
      */
     ANIRA_HOOK_SOURCE_REUSED = 2,
+    /**
+     * An estimate, for a plan anira_handler_add_variant brought: its pass runs beside the
+     * playing stream and does not call the processor, so it measures the engine alone. Each
+     * hook's time is the largest the handler's ready plans report for that hook (measured or
+     * reused at the last prepare, or estimated from it by an earlier add), and measured_ms and
+     * median_ms are the engine's pass plus both. Exact where the hooks take the same time for
+     * every variant and backend; the next anira_handler_prepare measures the whole.
+     */
+    ANIRA_HOOK_SOURCE_ESTIMATED = 3,
     ANIRA_HOOK_SOURCE_FORCE32 = 0x7fffffff
 } anira_hook_source;
 
