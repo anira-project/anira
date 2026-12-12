@@ -2632,8 +2632,13 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         const std::string provider =
             anira::capi::provider_label(static_cast<anira_provider>(info.provider),
                                         info.provider_id != nullptr ? info.provider_id : "");
-        const std::string subject = "anira_handler_prepare: plan " + std::to_string(i) + " (" +
-                                    engine + ", " + provider + ")";
+        std::string subject = "anira_handler_prepare: plan ";
+        subject += std::to_string(i);
+        subject += " (";
+        subject += engine;
+        subject += ", ";
+        subject += provider;
+        subject += ")";
         log_plan_measurement(subject, info, measurements[i], "on the inference threads");
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
         // A pass that did not settle said so at the prepare that ran it; a reuse does not.
@@ -3508,9 +3513,13 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
 #ifdef ENABLE_LOGGING
     for (size_t plan = 0; plan < plans.size(); ++plan) {
         const anira_plan_info& info = plans[plan].m_info;
-        const std::string subject =
-            "anira_handler_add_variant: variants[" + std::to_string(info.variant) + "]: plan " +
-            std::to_string(first + plan) + " (" + plan_label(handler, plans[plan]) + ")";
+        std::string subject = "anira_handler_add_variant: variants[";
+        subject += std::to_string(info.variant);
+        subject += "]: plan ";
+        subject += std::to_string(first + plan);
+        subject += " (";
+        subject += plan_label(handler, plans[plan]);
+        subject += ")";
         log_plan_measurement(subject,
                              info,
                              measurements[plan],
