@@ -166,9 +166,13 @@ The Bindings
 class :js:class:`AniraBindings`, one method per entry point under its C name, derived from the
 registry's types, so no hand-written wrapper can drift from the ABI. A string crosses as a JS
 string, the out parameters are returned, the ``anira_error`` is made on the stack and a failed
-status throws an :js:class:`AniraError`. Records are read through the generated offsets of
+status throws an :js:class:`AniraError`. The entries the registry marks ``ts_returns_status``
+(the three selection entries of a handler and ``anira_handler_rt_error``) return their status
+instead, as the C entry does: their caller reads it, a Worker or the worklet included, and a
+refused call allocates no ``Error``. Records are read through the generated offsets of
 ``abi/layout.ts``; the enums and defines are ``abi/enums.ts``. The classes of the package
-(:js:class:`Context`, :js:class:`Pipeline`, ...) are a few lines each over these methods.
+(:js:class:`Context`, :js:class:`Pipeline`, ...) are a few lines each over these methods; the
+four members of :js:class:`InferenceHandler` over the marked entries hand that status on.
 
 Lifecycle and Cleanup
 ---------------------

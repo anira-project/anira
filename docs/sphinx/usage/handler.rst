@@ -280,16 +280,21 @@ entries return their status:
     if (st == ANIRA_OK) { st = anira_handler_set_backend(h, &libtorch); }
     if (st == ANIRA_ERROR_NOT_FOUND) { /* no such plan: the selection is as it was */ }
 
-In TypeScript ``addInference`` takes the list, and the two selection methods throw an
-:js:class:`AniraError` where C returns a failure:
+In TypeScript ``addInference`` takes the list, and the two selection methods return the status,
+as the C++ members do (nothing is thrown):
 
 .. code-block:: ts
 
     const pipeline = Pipeline.create(anira).addInference([half, twice, inverted])
     const handler = InferenceHandler.create(context, pipeline)
     handler.prepare(contract)
-    handler.setVariant(2)
-    handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })
+    let status = handler.setVariant(2)
+    if (status === anira_status.ANIRA_OK) {
+      status = handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })
+    }
+    if (status === anira_status.ANIRA_ERROR_NOT_FOUND) {
+      // no such plan: the selection is as it was
+    }
 
 .. _usage-variant-form:
 
@@ -394,8 +399,8 @@ Three entries move the one selection ``get_plan()`` reads. All three are ``[thre
 - ``ANIRA_ERROR_NOT_FOUND`` **changes nothing.** When the variant has no plan on that backend (its
   entries run on other engines or providers, the index names no variant, or the variant was
   removed), the selection stays as it is, and the status is recorded in ``rt_error()`` and logged
-  once per prepare or reset. In C and C++ the entry returns the status; in TypeScript the method
-  throws.
+  once per prepare or reset. The entry returns the status, in C, C++ and TypeScript alike: nothing
+  is thrown.
 - ``set_backend`` refuses a backend against the pair rule (:ref:`usage-providers`) with
   ``ANIRA_ERROR_INVALID_ARGUMENT``. All three return ``ANIRA_ERROR_NOT_PREPARED`` before a
   successful prepare and ``ANIRA_ERROR_CONCURRENT_CALL`` while another of them is inside the

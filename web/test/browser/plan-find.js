@@ -162,10 +162,11 @@ const run = async () => {
       `id beside a built-in engine: ${strayId})`
   )
 
-  handler.setPlan(ofSecond[2])
+  const selected = handler.setPlan(ofSecond[2])
   check(
-    handler.getPlan() === custom + 2,
-    `setPlan selected plan ${handler.getPlan()}, the second variant's on the JavaScript engine`
+    selected === anira_status.ANIRA_OK && handler.getPlan() === custom + 2,
+    `setPlan returned the status ${selected} and selected plan ${handler.getPlan()}, the ` +
+      `second variant's on the JavaScript engine`
   )
   const latency = handler.getLatency()
   await context.ready()

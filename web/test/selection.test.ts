@@ -1,15 +1,16 @@
-// The selection by axis on the web (src/InferenceHandler.ts), the twins of
-// anira::InferenceHandler::set_variant and set_backend: setVariant hands the variant's index to
-// anira_handler_set_variant, setBackend writes the anira_backend_id anira_handler_set_backend
-// reads on the stack (the wasm32 layout of the C record; a field left out is any engine or any
-// provider) and restores the stack, and a refused call throws an AniraError with the C status
-// where the C++ members return it: ANIRA_ERROR_NOT_FOUND when the pair has no plan,
-// ANIRA_ERROR_INVALID_ARGUMENT for a backend against the pair rule. A stand-in module.
+// The selection on the web (src/InferenceHandler.ts), the twins of
+// anira::InferenceHandler::set_plan, set_variant and set_backend: setPlan and setVariant hand
+// their index to anira_handler_set_plan and anira_handler_set_variant, setBackend writes the
+// anira_backend_id anira_handler_set_backend reads on the stack (the wasm32 layout of the C
+// record; a field left out is any engine or any provider) and restores the stack. Each returns
+// the C status, as the C++ members do, and throws nothing: ANIRA_ERROR_NOT_FOUND when the pair
+// has no plan, ANIRA_ERROR_INVALID_ARGUMENT for a backend against the pair rule,
+// ANIRA_ERROR_CONCURRENT_CALL beside another call. rtError returns the recorded status the same
+// way. A stand-in module.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
 import { anira_engine, anira_provider, anira_status } from '../src/abi/enums'
-import { AniraError } from '../src/AniraError'
 import type { Context } from '../src/Context'
 import { InferenceHandler } from '../src/InferenceHandler'
 import type { Pipeline } from '../src/Pipeline'
@@ -22,8 +23,9 @@ type Backend = {
   providerId: string | null
 }
 
-// A module whose stack grows down from the end of a 64 KiB heap; the two entries record what
-// they were handed and answer with `status`.
+// A module whose stack grows down from the end of a 64 KiB heap; the three selection entries
+// record what they were handed and answer with `status`, which anira_handler_rt_error returns
+// too. Nothing a thrown AniraError would read (UTF8ToString, anira_status_string) is there.
 const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
   const buffer = new ArrayBuffer(65536)
   const u8 = new Uint8Array(buffer)
@@ -35,7 +37,8 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
     while (u8[end] !== 0) end++
     return new TextDecoder().decode(u8.subarray(ptr, end))
   }
-  const models: [number, number][] = []
+  const plans: [number, number][] = []
+  const variants: [number, number][] = []
   const backends: Backend[] = []
   const module = {
     HEAPU8: u8,
@@ -52,14 +55,16 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
       u8[sp + bytes.length] = 0
       return sp
     },
-    UTF8ToString: () => 'not found',
-    _anira_status_string: () => 0,
     _anira_handler_create: (_context: number, _pipeline: number, out: number) => {
       u32[out >>> 2] = 55
       return anira_status.ANIRA_OK
     },
+    _anira_handler_set_plan: (handler: number, plan: number) => {
+      plans.push([handler, plan])
+      return status()
+    },
     _anira_handler_set_variant: (handler: number, variant: number) => {
-      models.push([handler, variant])
+      variants.push([handler, variant])
       return status()
     },
     _anira_handler_set_backend: (_handler: number, backend: number) => {
@@ -72,22 +77,28 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
       })
       return status()
     },
+    _anira_handler_rt_error: (_handler: number) => status(),
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
   const handler = InferenceHandler.create(
     { abi, native: () => 1 } as unknown as Context,
     { native: () => 2, inputSpecs: () => [] } as unknown as Pipeline
   )
-  return { handler, models, backends, stack: () => sp }
+  return { handler, plans, variants, backends, stack: () => sp }
 }
 
-test('setVariant hands the variant to the C entry; setBackend writes the backend record it reads', () => {
-  const { handler, models, backends, stack } = fakes()
+test('setPlan and setVariant hand their index to the C entry; setBackend writes the backend record it reads; each returns ANIRA_OK', () => {
+  const { handler, plans, variants, backends, stack } = fakes()
   const before = stack()
-  handler.setVariant(1)
-  assert.deepEqual(models, [[55, 1]])
+  assert.equal(handler.setPlan(3), anira_status.ANIRA_OK)
+  assert.deepEqual(plans, [[55, 3]])
+  assert.equal(handler.setVariant(1), anira_status.ANIRA_OK)
+  assert.deepEqual(variants, [[55, 1]])
 
-  handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })
+  assert.equal(
+    handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME }),
+    anira_status.ANIRA_OK
+  )
   assert.deepEqual(backends[0], {
     structSize: 20,
     engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME,
@@ -95,12 +106,15 @@ test('setVariant hands the variant to the C entry; setBackend writes the backend
     engineId: null,
     providerId: null,
   })
-  handler.setBackend({
-    engine: anira_engine.ANIRA_ENGINE_CUSTOM,
-    engineId: 'org.example.double',
-    provider: anira_provider.ANIRA_PROVIDER_CUSTOM,
-    providerId: 'org.example.npu',
-  })
+  assert.equal(
+    handler.setBackend({
+      engine: anira_engine.ANIRA_ENGINE_CUSTOM,
+      engineId: 'org.example.double',
+      provider: anira_provider.ANIRA_PROVIDER_CUSTOM,
+      providerId: 'org.example.npu',
+    }),
+    anira_status.ANIRA_OK
+  )
   assert.deepEqual(backends[1], {
     structSize: 20,
     engine: anira_engine.ANIRA_ENGINE_CUSTOM,
@@ -108,7 +122,7 @@ test('setVariant hands the variant to the C entry; setBackend writes the backend
     engineId: 'org.example.double',
     providerId: 'org.example.npu',
   })
-  handler.setBackend({})
+  assert.equal(handler.setBackend({}), anira_status.ANIRA_OK)
   assert.deepEqual(backends[2], {
     structSize: 20,
     engine: anira_engine.ANIRA_ENGINE_NONE,
@@ -119,23 +133,46 @@ test('setVariant hands the variant to the C entry; setBackend writes the backend
   assert.equal(stack(), before, 'the stack is restored')
 })
 
-test('a pair without a plan throws ANIRA_ERROR_NOT_FOUND, a refused backend its status', () => {
-  const missing = fakes(() => anira_status.ANIRA_ERROR_NOT_FOUND)
-  const before = missing.stack()
-  assert.throws(
-    () => missing.handler.setVariant(7),
-    (error: AniraError) =>
-      error instanceof AniraError && error.status === anira_status.ANIRA_ERROR_NOT_FOUND
-  )
-  assert.throws(
-    () => missing.handler.setBackend({ provider: anira_provider.ANIRA_PROVIDER_COREML }),
-    (error: AniraError) => error.status === anira_status.ANIRA_ERROR_NOT_FOUND
-  )
-  assert.equal(missing.stack(), before, 'the stack is restored behind a throw')
+test('a refused selection returns the status of its C entry and throws nothing', () => {
+  // Every failure a selection entry returns: a refusal the caller reads, and the one it
+  // answers by calling again (ANIRA_ERROR_CONCURRENT_CALL).
+  const refusals = [
+    anira_status.ANIRA_ERROR_NOT_FOUND,
+    anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+    anira_status.ANIRA_ERROR_CONFIG,
+    anira_status.ANIRA_ERROR_NOT_PREPARED,
+    anira_status.ANIRA_ERROR_CONCURRENT_CALL,
+  ]
+  for (const refusal of refusals) {
+    const { handler, plans, variants, backends, stack } = fakes(() => refusal)
+    const before = stack()
+    assert.equal(handler.setPlan(9), refusal)
+    assert.equal(handler.setVariant(7), refusal)
+    assert.equal(
+      handler.setBackend({
+        engine: anira_engine.ANIRA_ENGINE_CUSTOM,
+        engineId: 'org.example.double',
+      }),
+      refusal
+    )
+    assert.equal(stack(), before, 'the stack is restored behind a refused setBackend')
+    // The C entries were reached: the status is theirs, not one made in TypeScript.
+    assert.deepEqual(plans, [[55, 9]])
+    assert.deepEqual(variants, [[55, 7]])
+    assert.equal(backends.length, 1)
+    assert.equal(handler.rtError(), refusal, 'rtError returns the recorded status')
+  }
+})
 
-  const refused = fakes(() => anira_status.ANIRA_ERROR_INVALID_ARGUMENT)
-  assert.throws(
-    () => refused.handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_CUSTOM }),
-    (error: AniraError) => error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT
-  )
+test('a selection that met another call is made again and returns ANIRA_OK then', () => {
+  const answers = [anira_status.ANIRA_ERROR_CONCURRENT_CALL, anira_status.ANIRA_OK]
+  const { handler, variants } = fakes(() => answers.shift() as number)
+  // The retry of a caller, spelled as it would write it: no try, no catch.
+  let status = handler.setVariant(2)
+  if (status === anira_status.ANIRA_ERROR_CONCURRENT_CALL) status = handler.setVariant(2)
+  assert.equal(status, anira_status.ANIRA_OK)
+  assert.deepEqual(variants, [
+    [55, 2],
+    [55, 2],
+  ])
 })

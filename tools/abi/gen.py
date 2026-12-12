@@ -658,6 +658,23 @@ def validate(reg: dict) -> None:
                 bare = t.replace("const ", "").strip()
                 if bare in struct_names and "*" not in t:
                     err(f"{h['file']}:{ent['name']}: struct {bare} passed by value")
+    # ts_returns_status: the TypeScript binding of the entry returns its anira_status where every
+    # other binding throws a failed one (emit_binding). The status has to be all the entry hands
+    # back: one with an out parameter or an anira_error has a result or a message beside it.
+    ts_model = ts_binding_model(reg)
+    for h, ent in entities(reg):
+        if not ent.get("ts_returns_status"):
+            continue
+        where = f"{h['file']}:{ent['name']}"
+        if ent["kind"] != "function" or ent.get("returns") != "anira_status":
+            err(f"{where}: ts_returns_status belongs on a function that returns anira_status")
+            continue
+        try:
+            roles = {row["role"] for row in ts_param_plan(ent, ts_model)}
+        except (KeyError, TypeError):
+            continue  # a malformed parameter, reported above
+        if roles & {"err", "out", "outstr", "json"}:
+            err(f"{where}: ts_returns_status on an entry with an out parameter or an anira_error")
     # struct_id: a constant of anira_struct_id (declared in a later header than anira_error), used once
     id_enum = next((e for _, e in entities(reg, "enum") if e["name"] == STRUCT_ID_ENUM), None)
     id_names = {v["name"] for v in id_enum["values"]} - {id_enum.get("terminator")} if id_enum else set()
@@ -1438,7 +1455,11 @@ def emit_binding(fn: dict, model: dict) -> list[str]:
     name = fn["name"]
     plan = ts_param_plan(fn, model)
     ret = fn["returns"]
-    status = ret == "anira_status"
+    # A status the binding checks: a failed one throws. An entry the registry marks
+    # ts_returns_status is not checked: its binding hands the status back as the C entry
+    # returns it, like any other return value, and throws nothing.
+    status_returned = bool(fn.get("ts_returns_status"))
+    status = ret == "anira_status" and not status_returned
     has_err = any(r["role"] == "err" for r in plan)
     outs = [r for r in plan if r["role"] in ("out", "outstr")]
     to_json = any(r["role"] == "json" for r in plan)
@@ -1483,6 +1504,8 @@ def emit_binding(fn: dict, model: dict) -> list[str]:
         returns.append(ts_doc_text(fn["return_doc"]))
     if status:
         returns.append("A failed status throws an AniraError" + (" with the entry's message." if has_err else "."))
+    if status_returned:
+        returns.append("The status is returned, never thrown.")
     if returns:
         for j, line in enumerate(textwrap.wrap("@returns " + " ".join(returns), width=TS_WIDTH - 5,
                                                break_long_words=False, break_on_hyphens=False)):
@@ -1617,8 +1640,9 @@ def emit_bindings_ts(reg: dict) -> str:
     draft and Emscripten ones, the module's exports) over a module instance. A string argument
     is a JS string, copied to the instance's stack; the values an entry writes through its out
     parameters are returned; the anira_error of an entry is made here and a failed status throws
-    an AniraError with its message (an entry without one throws with the status text); an
-    anira_bool is a boolean, a 64-bit integer a bigint, a pointer a number."""
+    an AniraError with its message (an entry without one throws with the status text), unless
+    the registry marks the entry ts_returns_status, whose binding returns the status as the C
+    entry does; an anira_bool is a boolean, a 64-bit integer a bigint, a pointer a number."""
     model = ts_binding_model(reg)
     fns = [ent for _, ent in entities(reg, "function")]
     out = [
@@ -1628,7 +1652,9 @@ def emit_bindings_ts(reg: dict) -> str:
         "// string argument is copied to that stack, a written value is returned (several as an object),",
         "// a failed anira_status throws an AniraError, an anira_bool is a boolean, a 64-bit integer a",
         "// bigint and a pointer or a size a number. An enumeration entry (a uint32_t* count) keeps its",
-        "// pointers as arguments.",
+        "// pointers as arguments. An entry the registry marks ts_returns_status (abi/anira.yml) hands",
+        "// its anira_status back, as the C entry does, where every other binding throws a failed one:",
+        "// its @returns says so.",
         "",
         "import { AniraError } from '../AniraError'",
         "import { anira_status } from './enums'",

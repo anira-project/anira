@@ -113,6 +113,14 @@ Writing a registry entry
   - The ``inference-thread`` typedef ``anira_engine_process_fn`` carries no ``nonblocking`` for the
     same reason: the engine's promise is ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``.
 
+- **A status the TypeScript binding returns:** ``ts_returns_status: true`` on a function makes its
+  method of :js:class:`AniraBindings` return the ``anira_status`` as the C entry does, where every
+  other binding throws a failed one as an :js:class:`AniraError`. For an entry whose status its
+  caller reads and acts on, a real-time caller included: the three selection entries of a handler
+  and ``anira_handler_rt_error``. The C headers do not change with it. The generator refuses it on
+  anything but a function that returns ``anira_status``, and on one with an out parameter or an
+  ``anira_error*`` (the binding would have a second result to hand back, or a message to drop).
+
 - **The 64-bit allowlist** is closed: ``anira_now_ns``, ``anira_tensor_init_vulkan``,
   ``anira_tensor_init_opaque_fd``, ``anira_tensor_init_wgpu_buffer``, ``anira_tensor_init_dmabuf``
   and ``anira_tensor_init_iosurface``, whose parameters are vendor handles at their wire width. A

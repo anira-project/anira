@@ -20,13 +20,14 @@ import { staticInputBytes, type InputSpec } from './staticInput'
  * of `anira::InferenceHandler` of `anira.hpp`, member for member (camelCase for snake_case).
  * Prepare it with a contract (a `PlanReport` back), then stream through it with an audio node
  * (`createAudioNode`). Where the web differs: the Hard process, push and pop forms are the audio
- * node's (`createAudioNode`: the C render callback calls them on the audio thread), a failed call
- * throws an `AniraError` instead of returning its status, and the handler is destroyed with
- * `destroy()` (no RAII): its audio nodes first, then the handler. `prepare`, `addVariant`,
- * `removeVariant` and `destroy` are the handler's control entries: each runs on the main thread
- * and blocks it until it is done. `addVariant` and `removeVariant` are made to run while an
- * audio node streams through the handler (the worklet's render callback is the driver thread);
- * `prepare` is refused then.
+ * node's (`createAudioNode`: the C render callback calls them on the audio thread), a failed
+ * `setStaticInput` throws an `AniraError` where `set_static_input` returns its status (`setPlan`,
+ * `setVariant`, `setBackend` and `rtError` return theirs, as in C++), and the handler is
+ * destroyed with `destroy()` (no RAII): its audio nodes first, then the handler. `prepare`,
+ * `addVariant`, `removeVariant` and `destroy` are the handler's control entries: each runs on
+ * the main thread and blocks it until it is done. `addVariant` and `removeVariant` are made to
+ * run while an audio node streams through the handler (the worklet's render callback is the
+ * driver thread); `prepare` is refused then.
  */
 export class InferenceHandler {
   readonly abi: AniraBindings
@@ -148,19 +149,22 @@ export class InferenceHandler {
    * thrown.
    */
   rtError(): number {
-    return this.abi.module._anira_handler_rt_error(this.handler)
+    return this.abi.anira_handler_rt_error(this.handler)
   }
 
   /**
    * Select the plan the next chunk runs on, a dense index of the report
-   * (`anira_handler_set_plan`). The row of a removed variant (`ANIRA_PLAN_REMOVED`) throws an
-   * `AniraError` with `ANIRA_ERROR_NOT_FOUND`, the selection as it was. Like `setVariant` and
-   * `setBackend` it throws one with `ANIRA_ERROR_CONCURRENT_CALL`, the selection as it was and
-   * nothing in `rtError()`, while another call of the three is inside the handler in another
-   * scope (a Worker or the worklet beside the main thread): call again.
+   * (`anira_handler_set_plan`), and return the entry's status, an `anira_status`, as
+   * `anira::InferenceHandler::set_plan` does: `ANIRA_OK`, or the refusal, with the selection as
+   * it was; never thrown. The row of a removed variant (`ANIRA_PLAN_REMOVED`) is
+   * `ANIRA_ERROR_NOT_FOUND`, an index out of range `ANIRA_ERROR_CONFIG` and a handler that is
+   * not prepared `ANIRA_ERROR_NOT_PREPARED`, each in `rtError()` too. Like `setVariant` and
+   * `setBackend` it returns `ANIRA_ERROR_CONCURRENT_CALL`, with nothing in `rtError()`, while
+   * another call of the three is inside the handler in another scope (a Worker or the worklet
+   * beside the main thread): call again.
    */
-  setPlan(plan: number): void {
-    this.abi.anira_handler_set_plan(this.handler, plan)
+  setPlan(plan: number): number {
+    return this.abi.anira_handler_set_plan(this.handler, plan)
   }
 
   /** The selected plan (`anira_handler_get_plan`). */
@@ -172,13 +176,14 @@ export class InferenceHandler {
    * Select the variant the next chunk runs, on the backend that runs now
    * (`anira_handler_set_variant`, as `anira::InferenceHandler::set_variant`): the plan of `variant`
    * (its position in the list `Pipeline.addInference` took) on the selected plan's engine and
-   * provider. One axis of the selection moves, the other stays. When the variant has no plan on
-   * that backend, or was removed, the selection stays as it was and the call throws an
-   * `AniraError` with `ANIRA_ERROR_NOT_FOUND` (where C++ returns the status). What the switch
+   * provider. One axis of the selection moves, the other stays. Returns the entry's status, an
+   * `anira_status`, never thrown: `ANIRA_ERROR_NOT_FOUND`, with the selection as it was and the
+   * status in `rtError()`, when the variant has no plan on that backend, or was removed;
+   * `ANIRA_ERROR_NOT_PREPARED` and `ANIRA_ERROR_CONCURRENT_CALL` as `setPlan`. What the switch
    * does to the model's state is the contract's (`HardContractOptions.variantState`).
    */
-  setVariant(variant: number): void {
-    this.abi.anira_handler_set_variant(this.handler, variant)
+  setVariant(variant: number): number {
+    return this.abi.anira_handler_set_variant(this.handler, variant)
   }
 
   /**
@@ -186,13 +191,15 @@ export class InferenceHandler {
    * (`anira_handler_set_backend`, as `anira::InferenceHandler::set_backend`): the first plan of
    * the selected plan's variant with every property `backend` names, an engine and a provider,
    * each exact or left out, as `PlanReport.find` reads them
-   * (`handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })`). When the variant
-   * has no plan there the selection stays as it was and the call throws an `AniraError` with
-   * `ANIRA_ERROR_NOT_FOUND`; a backend against the pair rule (`ANIRA_ENGINE_CUSTOM` without
-   * `engineId`, an id beside a built-in value) throws one with `ANIRA_ERROR_INVALID_ARGUMENT`.
-   * A backend switch inside one variant keeps the model's state.
+   * (`handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_ONNXRUNTIME })`). Returns the
+   * entry's status, an `anira_status`, never thrown. With the selection as it was and the status
+   * in `rtError()`: `ANIRA_ERROR_NOT_FOUND` when the variant has no plan there, and
+   * `ANIRA_ERROR_INVALID_ARGUMENT` for a backend against the pair rule (`ANIRA_ENGINE_CUSTOM`
+   * without `engineId`, an id beside a built-in value). `ANIRA_ERROR_NOT_PREPARED` and
+   * `ANIRA_ERROR_CONCURRENT_CALL` as `setPlan`. A backend switch inside one variant keeps the
+   * model's state.
    */
-  setBackend(backend: PlanQueryBackend): void {
+  setBackend(backend: PlanQueryBackend): number {
     const m = this.abi.module
     const sp = m.stackSave()
     try {
@@ -202,7 +209,7 @@ export class InferenceHandler {
         backend.providerId === undefined ? 0 : m.stringToUTF8OnStack(backend.providerId)
       const record = m.stackAlloc(BACKEND_ID_SIZE)
       writeBackendId(heap(m).HEAPU32, record, backend, engineId, providerId)
-      this.abi.anira_handler_set_backend(this.handler, record)
+      return this.abi.anira_handler_set_backend(this.handler, record)
     } finally {
       m.stackRestore(sp)
     }
@@ -261,7 +268,7 @@ export class InferenceHandler {
    * handler's copy of the pipeline. On a prepared handler its plans leave the table: their rows
    * stay at their indices, marked `ANIRA_PLAN_REMOVED` (`PlanInfo.state`) in a new report (read
    * `planReport()` again; a `PlanReport` taken earlier keeps the rows it had);
-   * `PlanReport.find`, `setVariant` and `setBackend` skip them, and `setPlan` on one throws with
+   * `PlanReport.find`, `setVariant` and `setBackend` skip them, and `setPlan` on one returns
    * `ANIRA_ERROR_NOT_FOUND`. The call then waits until the render quantum the worklet is inside
    * has returned and until the variant's inferences in flight have ended, without a timeout
    * (their chunks are delivered; a node that is not rendering holds nothing back), and releases

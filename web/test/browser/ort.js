@@ -24,6 +24,7 @@ import {
   InferenceHandler,
   ModelConfig,
   Pipeline,
+  anira_status,
   anira_warmup_mode,
   heap,
 } from '../../dist/index.js'
@@ -223,25 +224,29 @@ const sessionsOfVariants = async (anira, check) => {
   const beforePrepare = sessions()
   handler.prepare(contract)
   await step('prepare', FACTORS.half)
-  handler.setVariant(1)
+  // setVariant returns its status and throws nothing: a refused one would leave the stream on
+  // the variant it had, so every status of the page is kept and checked.
+  const selected = []
+  selected.push(handler.setVariant(1))
   await step('setVariant(1)', FACTORS.double)
-  handler.setVariant(0)
+  selected.push(handler.setVariant(0))
   await step('setVariant(0)', FACTORS.half)
   const inverted = await variantModel(anira, 'invert')
   const added = handler.addVariant(inverted)
   inverted.destroy()
   await step('addVariant', FACTORS.half)
-  handler.setVariant(added)
+  selected.push(handler.setVariant(added))
   await step(`setVariant(${added})`, FACTORS.invert)
   handler.removeVariant(0)
   const firstReleased = await released(1)
   await step('removeVariant(0)', FACTORS.invert)
-  handler.setVariant(1)
+  selected.push(handler.setVariant(1))
   await step('setVariant(1)', FACTORS.double)
   check(
     beforePrepare === '0/0' &&
       added === 2 &&
       firstReleased &&
+      selected.every((status) => status === anira_status.ANIRA_OK) &&
       steps.every((s) => s.exact) &&
       steps.map((s) => s.sessions).join(' ') === '2/0 2/0 2/0 3/0 3/0 3/1 3/1',
     `the ONNX Runtime Web engine holds a session per loaded model on its Worker: sessions ` +
@@ -249,8 +254,9 @@ const sessionsOfVariants = async (anira, check) => {
       steps
         .map((s) => `${s.what} ${s.sessions}${s.exact ? '' : ' (WRONG STREAM)'}`)
         .join(', ') +
-      ` (${beforePrepare} before the prepare); a switch creates none, an added variant one, ` +
-      `a removed one is released without a further inference, and every render is the ` +
+      ` (${beforePrepare} before the prepare; the statuses of the ${selected.length} ` +
+      `setVariant calls: ${selected.join(' ')}); a switch creates none, an added variant ` +
+      `one, a removed one is released without a further inference, and every render is the ` +
       `selected variant's model, sample for sample`
   )
 
@@ -259,6 +265,7 @@ const sessionsOfVariants = async (anira, check) => {
   const createdBefore = read(0)
   const cycle = ['half', 'invert', 'double']
   const wrong = []
+  const refused = []
   let previous = 1
   let rendered = 0
   for (let round = 0; round < ROUNDS; round++) {
@@ -266,7 +273,8 @@ const sessionsOfVariants = async (anira, check) => {
     const model = await variantModel(anira, name, `round ${round}`)
     const index = handler.addVariant(model)
     model.destroy()
-    handler.setVariant(index)
+    const status = handler.setVariant(index)
+    if (status !== anira_status.ANIRA_OK) refused.push(`${round} (status ${status})`)
     handler.removeVariant(previous)
     previous = index
     if (round % RENDER_EVERY === RENDER_EVERY - 1) {
@@ -280,12 +288,14 @@ const sessionsOfVariants = async (anira, check) => {
     read(0) === createdBefore + ROUNDS &&
       allReleased &&
       pagesAfter === pagesBefore &&
+      refused.length === 0 &&
       wrong.length === 0,
     `${ROUNDS} rounds of add, select and remove on the engine: ${read(0) - createdBefore} ` +
       `sessions created and ${read(1) - 1} released, one model's left; onnxruntime-web's ` +
       `memory is ${pagesAfter} pages of 64 KiB behind the rounds and was ${pagesBefore} ` +
-      `before them; ${rendered} renders in between, each the selected variant's model ` +
-      `(wrong in the rounds: ${wrong.join(' ') || 'none'})`
+      `before them; every setVariant returned ANIRA_OK (refused in the rounds: ` +
+      `${refused.join(', ') || 'none'}); ${rendered} renders in between, each the selected ` +
+      `variant's model (wrong in the rounds: ${wrong.join(' ') || 'none'})`
   )
 
   // ---- the handler's destroy -----------------------------------------------------------------

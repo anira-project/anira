@@ -9,7 +9,9 @@
 // the module's built-in ONNX Runtime engine, each with a second entry for a JavaScript engine
 // that computes half of that (so the stream shows the backend too): setVariant moves the variant
 // and keeps the backend, setBackend moves the backend and keeps the variant, setPlan sets both,
-// and a pair without a plan throws ANIRA_ERROR_NOT_FOUND and changes nothing.
+// and a pair without a plan returns ANIRA_ERROR_NOT_FOUND and changes nothing. The three return
+// their status and throw nothing, so the page keeps the status of every selection it makes:
+// where the expected stream follows getPlan(), a refused selection would pass unseen otherwise.
 //
 // Then the state of a variant switch: the stateful accumulator and its negated twin (the
 // running sum of the stream added to the block, or subtracted from it), again on the built-in
@@ -50,7 +52,6 @@ import {
   modelCounts,
   modelWithEngine,
   ramp,
-  refusal,
   renderThrough,
   wrongChunks,
 } from './variants-support.js'
@@ -146,43 +147,58 @@ const gainVariants = async (anira, context, check) => {
   const samples = ramp(CHUNKS * HOP)
   const latency = handler.getLatency()
   const seen = []
-  const expectPlan = (plan, what) =>
-    seen.push({ plan: handler.getPlan(), expected: plan, what })
+  // The statuses the selections of one step returned, and the plan they left selected.
+  const expectPlan = (statuses, plan, what) =>
+    seen.push({ statuses, plan: handler.getPlan(), expected: plan, what })
   let refusals = []
   let rtError = 0
   const { rendered, planOf } = await steppedRender(handler, gate, [samples], HOP, [
-    [2, () => (handler.setVariant(1), expectPlan(2, 'setVariant(1)'))],
+    [2, () => expectPlan([handler.setVariant(1)], 2, 'setVariant(1)')],
     [
       5,
-      () => (handler.setBackend(WEIGHT_BACKEND), expectPlan(3, 'setBackend(JavaScript)')),
+      () => expectPlan([handler.setBackend(WEIGHT_BACKEND)], 3, 'setBackend(JavaScript)'),
     ],
-    [8, () => (handler.setVariant(2), expectPlan(5, 'setVariant(2)'))],
-    [11, () => (handler.setBackend(BUILT_IN), expectPlan(4, 'setBackend(built-in)'))],
-    [14, () => (handler.setPlan(1), expectPlan(1, 'setPlan(1)'))],
+    [8, () => expectPlan([handler.setVariant(2)], 5, 'setVariant(2)')],
+    [11, () => expectPlan([handler.setBackend(BUILT_IN)], 4, 'setBackend(built-in)')],
+    [14, () => expectPlan([handler.setPlan(1)], 1, 'setPlan(1)')],
     [
       17,
       () => {
+        // The refusals are returned, as the C++ members return them: nothing is thrown.
         refusals = [
-          refusal(() => handler.setVariant(3)),
-          refusal(() => handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_TFLITE })),
+          handler.setVariant(3),
+          handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_TFLITE }),
         ]
         rtError = handler.rtError()
         refusals.push(
-          refusal(() => handler.setPlan(6)),
-          refusal(() => handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_CUSTOM }))
+          handler.setPlan(6),
+          handler.setBackend({ engine: anira_engine.ANIRA_ENGINE_CUSTOM })
         )
-        expectPlan(1, 'the refused selections')
+        expectPlan([], 1, 'the refused selections')
         // Two selections while one chunk is held: the next chunk runs what both left.
-        handler.setVariant(1)
-        handler.setBackend(BUILT_IN)
-        expectPlan(2, 'setVariant(1) and setBackend(built-in)')
+        expectPlan(
+          [handler.setVariant(1), handler.setBackend(BUILT_IN)],
+          2,
+          'setVariant(1) and setBackend(built-in)'
+        )
       },
     ],
   ])
   check(
-    seen.every((s) => s.plan === s.expected),
-    `setVariant keeps the backend, setBackend keeps the variant, setPlan sets both: ` +
-      seen.map((s) => `${s.what} selects plan ${s.plan}`).join(', ')
+    seen.every(
+      (s) =>
+        s.plan === s.expected &&
+        s.statuses.every((status) => status === anira_status.ANIRA_OK)
+    ),
+    `setVariant keeps the backend, setBackend keeps the variant, setPlan sets both, and ` +
+      `each returns ANIRA_OK: ` +
+      seen
+        .map(
+          (s) =>
+            `${s.what} selects plan ${s.plan}` +
+            (s.statuses.length > 0 ? ` (status ${s.statuses.join(' ')})` : '')
+        )
+        .join(', ')
   )
   check(
     refusals[0] === anira_status.ANIRA_ERROR_NOT_FOUND &&
@@ -190,11 +206,11 @@ const gainVariants = async (anira, context, check) => {
       refusals[2] === anira_status.ANIRA_ERROR_CONFIG &&
       refusals[3] === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
       rtError === anira_status.ANIRA_ERROR_NOT_FOUND,
-    `a variant the stage does not have and a backend the variant has no plan on throw ` +
+    `a variant the stage does not have and a backend the variant has no plan on return ` +
       `ANIRA_ERROR_NOT_FOUND (${refusals[0]}, ${refusals[1]}; rtError() ${rtError} behind ` +
       `them), a plan index out of range ANIRA_ERROR_CONFIG (${refusals[2]}), a backend ` +
-      `against the pair rule ANIRA_ERROR_INVALID_ARGUMENT (${refusals[3]}); the selection ` +
-      `stays`
+      `against the pair rule ANIRA_ERROR_INVALID_ARGUMENT (${refusals[3]}); nothing is ` +
+      `thrown and the selection stays`
   )
   const { wrong, chunks } = wrongChunks(
     rendered[0],
@@ -284,11 +300,12 @@ const variantState = async (anira, context, check, keep) => {
     ramp(CHUNKS * HOP, { positive: true, step: 53 }),
   ]
   const latency = handler.getLatency()
+  const selected = []
   const { rendered, planOf } = await steppedRender(handler, gate, samples, HOP, [
-    [3, () => handler.setBackend(ACCUMULATOR_BACKEND)], // plan 1: the same variant
-    [6, () => handler.setVariant(1)], // plan 3: the twin, on the JavaScript engine
-    [9, () => handler.setBackend(BUILT_IN)], // plan 2: the twin still
-    [12, () => handler.setVariant(0)], // plan 0: the accumulator again
+    [3, () => selected.push(handler.setBackend(ACCUMULATOR_BACKEND))], // plan 1: the same variant
+    [6, () => selected.push(handler.setVariant(1))], // plan 3: the twin, on the JavaScript engine
+    [9, () => selected.push(handler.setBackend(BUILT_IN))], // plan 2: the twin still
+    [12, () => selected.push(handler.setVariant(0))], // plan 0: the accumulator again
   ])
   const results = samples.map((channel, c) => {
     const expected = accumulated(channel, HOP, planOf, !keep)
@@ -300,9 +317,12 @@ const variantState = async (anira, context, check, keep) => {
   check(
     wrong.length === 0 &&
       results.every((r) => r.chunks >= 16) &&
+      selected.length === 4 &&
+      selected.every((status) => status === anira_status.ANIRA_OK) &&
       planOf.slice(0, 16).join(' ') === '0 0 0 0 1 1 1 3 3 3 2 2 2 0 0 0',
     `${mode}: over the plans ${planOf.slice(0, results[0].chunks).join(' ')} (0 and 1 the ` +
-      `accumulator, 2 and 3 its twin) ` +
+      `accumulator, 2 and 3 its twin; the statuses of the four selections: ` +
+      `${selected.join(' ')}) ` +
       (keep
         ? 'the running sum is carried through every switch'
         : 'the running sum starts over at each variant switch and is carried through each ' +
@@ -348,7 +368,9 @@ const engineLoads = async (anira, check) => {
   models.forEach((model) => model.destroy())
   // The stream starts on the first variant's plan on the JavaScript engine. A prepare without
   // a warm-up runs no inference, so nothing is loaded yet.
-  handler.setBackend(WEIGHT_BACKEND)
+  // The status of every selection: the expected stream below follows the plan each chunk was
+  // formed on, so a refused selection shows in its status alone.
+  const selected = [handler.setBackend(WEIGHT_BACKEND)]
   const atStart = counters.map((counter) => counter.loads())
 
   const HOP = 512
@@ -359,12 +381,12 @@ const engineLoads = async (anira, check) => {
   const seen = []
   const note = () => seen.push(counters.map((counter) => counter.loads()).join('+'))
   const { rendered, planOf } = await steppedRender(handler, gate, [samples], HOP, [
-    [2, () => (note(), handler.setVariant(1))],
-    [5, () => (note(), handler.setVariant(0))],
-    [8, () => (note(), handler.setVariant(1))],
-    [11, () => (note(), handler.setVariant(0))],
-    [14, () => (note(), handler.setBackend(BUILT_IN))],
-    [17, () => (note(), handler.setBackend(WEIGHT_BACKEND))],
+    [2, () => (note(), selected.push(handler.setVariant(1)))],
+    [5, () => (note(), selected.push(handler.setVariant(0)))],
+    [8, () => (note(), selected.push(handler.setVariant(1)))],
+    [11, () => (note(), selected.push(handler.setVariant(0)))],
+    [14, () => (note(), selected.push(handler.setBackend(BUILT_IN)))],
+    [17, () => (note(), selected.push(handler.setBackend(WEIGHT_BACKEND)))],
     [20, () => note()],
   ])
   const loads = counters.map((counter) => counter.loads())
@@ -381,13 +403,16 @@ const engineLoads = async (anira, check) => {
     atStart.join('+') === '0+0' &&
       loads.join('+') === '1+1' &&
       seen.join(' ') === '1+0 1+1 1+1 1+1 1+1 1+1 1+1' &&
+      selected.length === 7 &&
+      selected.every((status) => status === anira_status.ANIRA_OK) &&
       wrong.length === 0 &&
       chunks >= 21,
     `on one Worker a JavaScript engine loads a variant's model once, at the Worker's first ` +
       `chunk of it, and a switch loads nothing: ${loads[0]} load of the first variant and ` +
       `${loads[1]} of the second over the plans ${planOf.slice(0, chunks).join(' ')}, four ` +
       `switches between the variants and one to the built-in engine and back (loads at each ` +
-      `switch: ${seen.join(' ')}); the stream is exact (wrong chunks: ` +
+      `switch: ${seen.join(' ')}; the statuses of the seven selections: ` +
+      `${selected.join(' ')}); the stream is exact (wrong chunks: ` +
       `${wrong.join(' ') || 'none'})`
   )
 

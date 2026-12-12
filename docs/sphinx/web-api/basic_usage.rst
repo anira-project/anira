@@ -25,7 +25,11 @@ a thrown :js:class:`AniraError` instead of a returned status), the class's doc c
 Each class hands out its C handle with ``native()``, and the module's bindings are in ``abi``
 (:js:class:`AniraBindings`, one method per ``anira_*`` entry, generated from the ABI registry),
 so anything the classes do not cover is one ``anira.abi.anira_*`` call away. A failed call throws
-an :js:class:`AniraError` with the entry's message and its ``status``.
+an :js:class:`AniraError` with the entry's message and its ``status``. Four entries return their
+status instead, as C does, because their caller reads it: the handler's three selection entries
+and ``anira_handler_rt_error``, and with them :js:meth:`InferenceHandler.setPlan`,
+:js:meth:`InferenceHandler.setVariant`, :js:meth:`InferenceHandler.setBackend` and
+:js:meth:`InferenceHandler.rtError`.
 
 .. note::
    The page must be cross-origin isolated (``Cross-Origin-Opener-Policy: same-origin``,
@@ -126,10 +130,12 @@ engine, ``{ engine: anira_engine.ANIRA_ENGINE_CUSTOM, engineId: 'org.example.dou
 JavaScript engine, ``{ provider }`` for a provider whatever its engine. It returns null when no
 plan matches and throws an :js:class:`AniraError` for a query against the pair rule (an id beside
 a built-in value, ``ANIRA_ENGINE_CUSTOM`` without one), and the index goes to
-:js:meth:`InferenceHandler.setPlan`. A re-prepare starts on the default again, so the example
-picks its plan in the report of every prepare. :js:meth:`InferenceHandler.setBackend` selects a
-backend without the lookup, and :js:meth:`InferenceHandler.setVariant` another variant of the
-inference stage (`Model Variants`_).
+:js:meth:`InferenceHandler.setPlan`, which returns the entry's status as ``set_plan`` does
+(``anira_status.ANIRA_OK`` for a plan of the report) and throws nothing: the example reads it. A
+re-prepare starts on the default again, so the example picks its plan in the report of every
+prepare. :js:meth:`InferenceHandler.setBackend` selects a backend without the lookup, and
+:js:meth:`InferenceHandler.setVariant` another variant of the inference stage
+(`Model Variants`_).
 
 5. The Audio Node
 -----------------
@@ -203,7 +209,10 @@ move one axis of the selection, :js:meth:`InferenceHandler.addVariant` and
    handler.prepare(contract) // every plan of both variants, loaded and measured
    const audioNode = await handler.createAudioNode(audioContext)
 
-   handler.setVariant(1) // from the next chunk the render callback forms
+   // from the next chunk the render callback forms; the status is returned, never thrown
+   if (handler.setVariant(1) !== anira_status.ANIRA_OK) {
+     // no plan of variant 1 on the backend that runs: the selection is as it was
+   }
 
    // while the node renders
    const added = handler.addVariant(inverted) // variant 2; blocks this thread: the load, the warm-up
@@ -216,9 +225,9 @@ move one axis of the selection, :js:meth:`InferenceHandler.addVariant` and
 
 - **The selection** (``setPlan``, ``setVariant``, ``setBackend``) is a store the render callback
   reads when it forms its next chunk. A chunk in flight finishes on its plan, and nothing
-  restarts. ``setVariant`` and ``setBackend`` throw an :js:class:`AniraError` with
-  ``ANIRA_ERROR_NOT_FOUND`` when the variant has no plan on that backend; the selection is then as
-  it was (:ref:`usage-variant-switch`).
+  restarts. The three return the entry's status, as the C++ members do, and throw nothing:
+  ``setVariant`` and ``setBackend`` return ``ANIRA_ERROR_NOT_FOUND`` when the variant has no plan
+  on that backend, and the selection is then as it was (:ref:`usage-variant-switch`).
 - **The control entries run on the main thread while the worklet renders.**
   ``addVariant`` and ``removeVariant`` block the main thread like ``prepare``, and the audio thread
   keeps calling the handler meanwhile: the render callback is the driver thread and reads the plan

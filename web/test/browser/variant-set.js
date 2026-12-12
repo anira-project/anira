@@ -231,8 +231,12 @@ const underARenderingNode = async (anira, check, models, counters) => {
     return weightOf[plan.variant] * (custom ? 0.5 : 1)
   }
   const switches = [{ from: 0, factor: factorNow() }]
+  // `select` returns the statuses of the selections it made. They are kept and checked: the
+  // expected stream follows the plan that is selected, so a refused selection, which throws
+  // nothing, would pass unseen without its status.
+  const selected = []
   const selectAt = (held, select) => {
-    select()
+    for (const status of select()) selected.push({ held, status })
     switches.push({ from: held + 1, factor: factorNow() })
   }
   const statesOf = (report) => report.plans().map((p) => p.state)
@@ -281,11 +285,11 @@ const underARenderingNode = async (anira, check, models, counters) => {
           `(${handler.getLatency()}) and the entry count (${handler.numEntries()}), and does ` +
           `not prepare the processor again`
       )
-      selectAt(2, () => handler.setVariant(index))
+      selectAt(2, () => [handler.setVariant(index)])
     }
     gate.allow(5)
     await gate.heldAt(5)
-    selectAt(5, () => handler.setBackend(WEIGHT_BACKEND))
+    selectAt(5, () => [handler.setBackend(WEIGHT_BACKEND)])
 
     // ---- an add while the stream plays on the JavaScript engine ----------------------------
     gate.open(PACE_MS)
@@ -320,7 +324,7 @@ const underARenderingNode = async (anira, check, models, counters) => {
           `(${before.playing - loadedElsewhere} had before): no Worker loads a model twice`
       )
     }
-    selectAt(await gate.holdNext(), () => handler.setPlan(4))
+    selectAt(await gate.holdNext(), () => [handler.setPlan(4)])
 
     // ---- a removal while the stream plays --------------------------------------------------
     gate.open(PACE_MS)
@@ -343,10 +347,11 @@ const underARenderingNode = async (anira, check, models, counters) => {
           `find passes over them, the report taken before reads them ready, and the ` +
           `selection stays (plan ${handler.getPlan()})`
       )
+      // The selection entries return their refusal; the control entries throw theirs.
       const refused = [
-        refusal(() => handler.setPlan(0)),
-        refusal(() => handler.setPlan(1)),
-        refusal(() => handler.setVariant(0)),
+        handler.setPlan(0),
+        handler.setPlan(1),
+        handler.setVariant(0),
         refusal(() => handler.removeVariant(0)),
         refusal(() => handler.removeVariant(9)),
         refusal(() => handler.removeVariant(2)),
@@ -376,10 +381,12 @@ const underARenderingNode = async (anira, check, models, counters) => {
           refused[5] === INVALID_STATE &&
           last === INVALID_STATE &&
           handler.getPlan() === 4,
-        `setPlan and setVariant on the removed variant, a second removal of it and one of a ` +
-          `variant the stage never had throw ANIRA_ERROR_NOT_FOUND ` +
-          `(${refused.slice(0, 5).join(' ')}); the removal of the selected plan's variant ` +
-          `and of the last variant ANIRA_ERROR_INVALID_STATE (${refused[5]}, ${last})`
+        `setPlan and setVariant on the removed variant return ANIRA_ERROR_NOT_FOUND ` +
+          `(${refused.slice(0, 3).join(' ')}) and leave the selection (plan ` +
+          `${handler.getPlan()}); a second removal of it and one of a variant the stage ` +
+          `never had throw it (${refused.slice(3, 5).join(' ')}); the removal of the ` +
+          `selected plan's variant and of the last variant throw ` +
+          `ANIRA_ERROR_INVALID_STATE (${refused[5]}, ${last})`
       )
     }
 
@@ -423,9 +430,10 @@ const underARenderingNode = async (anira, check, models, counters) => {
       model.destroy()
       weightOf[index] = WEIGHTS[name]
       selectAt(await gate.holdNext(), () => {
-        handler.setVariant(index)
-        if (round === 0) handler.setBackend(WEIGHT_BACKEND)
-        if (round === ROUNDS / 2) handler.setBackend(BUILT_IN)
+        const statuses = [handler.setVariant(index)]
+        if (round === 0) statuses.push(handler.setBackend(WEIGHT_BACKEND))
+        if (round === ROUNDS / 2) statuses.push(handler.setBackend(BUILT_IN))
+        return statuses
       })
       gate.open(PACE_MS)
       handler.removeVariant(previous)
@@ -463,6 +471,16 @@ const underARenderingNode = async (anira, check, models, counters) => {
     )
   })
 
+  const refusedSelections = selected.filter((s) => s.status !== anira_status.ANIRA_OK)
+  check(
+    selected.length === ROUNDS + 5 && refusedSelections.length === 0,
+    `each of the page's ${selected.length} selections (setVariant, setBackend, setPlan) ` +
+      `returned ANIRA_OK (refused: ` +
+      (refusedSelections
+        .map((s) => `status ${s.status} behind chunk ${s.held}`)
+        .join(', ') || 'none') +
+      `)`
+  )
   const factorOf = (chunk) => {
     let factor = 0
     for (const s of switches) if (s.from <= chunk) factor = s.factor

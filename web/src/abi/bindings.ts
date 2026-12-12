@@ -4,7 +4,9 @@
 // string argument is copied to that stack, a written value is returned (several as an object),
 // a failed anira_status throws an AniraError, an anira_bool is a boolean, a 64-bit integer a
 // bigint and a pointer or a size a number. An enumeration entry (a uint32_t* count) keeps its
-// pointers as arguments.
+// pointers as arguments. An entry the registry marks ts_returns_status (abi/anira.yml) hands
+// its anira_status back, as the C entry does, where every other binding throws a failed one:
+// its @returns says so.
 
 import { AniraError } from '../AniraError'
 import { anira_status } from './enums'
@@ -6064,17 +6066,13 @@ export class AniraBindings {
    *   ANIRA_ERROR_CONCURRENT_CALL while another call of anira_handler_set_plan,
    *   anira_handler_set_variant or anira_handler_set_backend is inside the handler (the
    *   three read its plan rows through one reader slot): the selection unchanged and
-   *   nothing recorded; call again, a real-time caller with its next block. A failed status
-   *   throws an AniraError.
+   *   nothing recorded; call again, a real-time caller with its next block. The status is
+   *   returned, never thrown.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_set_plan(handler: number, plan: number): number {
     const m = this.module
-    return checkStatus(
-      m,
-      m._anira_handler_set_plan(handler, plan),
-      'anira_handler_set_plan'
-    )
+    return m._anira_handler_set_plan(handler, plan)
   }
 
   /**
@@ -6117,16 +6115,12 @@ export class AniraBindings {
    *   variant has no plan on the selected plan's backend (the selection unchanged);
    *   ANIRA_ERROR_CONCURRENT_CALL as anira_handler_set_plan, and when a control entry
    *   replaced the handler's plan rows under every read of them (the selection unchanged,
-   *   nothing recorded; call again). A failed status throws an AniraError.
+   *   nothing recorded; call again). The status is returned, never thrown.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_set_variant(handler: number, variant: number): number {
     const m = this.module
-    return checkStatus(
-      m,
-      m._anira_handler_set_variant(handler, variant),
-      'anira_handler_set_variant'
-    )
+    return m._anira_handler_set_variant(handler, variant)
   }
 
   /**
@@ -6157,16 +6151,12 @@ export class AniraBindings {
    *   provider); ANIRA_ERROR_NOT_PREPARED before a successful prepare;
    *   ANIRA_ERROR_NOT_FOUND when the selected plan's variant has no plan on that backend
    *   (the selection unchanged); ANIRA_ERROR_CONCURRENT_CALL as anira_handler_set_variant.
-   *   A failed status throws an AniraError.
+   *   The status is returned, never thrown.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
    */
   anira_handler_set_backend(handler: number, backend: number): number {
     const m = this.module
-    return checkStatus(
-      m,
-      m._anira_handler_set_backend(handler, backend),
-      'anira_handler_set_backend'
-    )
+    return m._anira_handler_set_backend(handler, backend)
   }
 
   /**
@@ -6799,12 +6789,12 @@ export class AniraBindings {
    *
    * @param handler The handler.
    * @returns ANIRA_OK when nothing was recorded since the last prepare or reset (or for a
-   *   NULL handler); else the status. A failed status throws an AniraError.
+   *   NULL handler); else the status. The status is returned, never thrown.
    * Thread: [thread-safe] [callback-safe] ANIRA_NONBLOCKING
    */
   anira_handler_rt_error(handler: number): number {
     const m = this.module
-    return checkStatus(m, m._anira_handler_rt_error(handler), 'anira_handler_rt_error')
+    return m._anira_handler_rt_error(handler)
   }
 
   /**
