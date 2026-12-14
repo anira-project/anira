@@ -223,8 +223,7 @@ public:
         slot->m_provider_id = from.m_provider_id;
         slot->m_state_alias = from.m_state_alias;
         slot->m_prepared = slot->m_loaded->prepare(
-            anira::engine::PrepareRequest{.m_exclusive = m_session->exclusive(),
-                                          .m_info = nullptr});
+            anira::engine::PrepareRequest{.m_exclusive = m_session->stateful(), .m_info = nullptr});
         return slot;
     }
 
@@ -964,7 +963,7 @@ TEST(PlanTable, AStoppedDrivingThreadDoesNotPinAPlanOfAnExclusiveSession) {
     anira_handler* const h = rig.handler();
     const std::shared_ptr<SessionElement>& session = rig.session();
     ASSERT_NE(session, nullptr);
-    ASSERT_TRUE(session->exclusive());
+    ASSERT_TRUE(session->stateful());
     const size_t primed = anira_test::available(h);
     ASSERT_EQ(anira_handler_set_plan(h, 1), ANIRA_OK);
     rig.m_b.m_open.store(false);

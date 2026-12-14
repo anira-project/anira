@@ -91,12 +91,14 @@ struct Derived {
                                    ///< Streamed output (2.x k_first_streamable)
     bool m_anchor_is_input = true;
     size_t m_anchor_index = 0;
-    /// The handler's inferences run one at a time and in order (the session-exclusive
-    /// dispatch gate, a loaded model with no shared call slot): a stateful model, or one with
-    /// a declared State pair, whatever it says (the state of inference k is the input of
+    /// The model carries state from one inference to the next: a stateful model, or one with a
+    /// declared State pair, whatever it says (the state of inference k is the input of
     /// inference k + 1, which also serialises the processor runner's feed, capture and
-    /// re-initialisation of the state).
-    bool m_exclusive = false;
+    /// re-initialisation of the state). So the handler's inferences run one at a time and in
+    /// order on a loaded model with no shared call slot, its engine resets at every stream
+    /// start (ANIRA_PREPARE_EXCLUSIVE), its session under worker execution has the dispatch
+    /// gate, and its variants agree on it (the form rule).
+    bool m_stateful = false;
 };
 
 /// What a pipeline's processor means to the validator (processor_facts() of processor.h builds it
@@ -230,15 +232,15 @@ void validate(const anira_model_config& model,
 /// per side and, at every position, the role, the canonical name, the dtype, the resolved extents,
 /// the channel count, the window in effect (its minimum, its maximum, the overlap and the
 /// value a flexible one is pinned to), the hop and the Time axis; then the anchor, the State
-/// pairs (which output feeds which input) and whether the handler is exclusive; and, for a
-/// handler that is not exclusive, max_instances. The comparison is on the resolved quantities,
+/// pairs (which output feeds which input) and whether the model is stateful; and, for a
+/// stateless model, max_instances. The comparison is on the resolved quantities,
 /// so two configs that spell a window differently (declared against derived from the Time
 /// extent) and resolve to the same one are variants; max_instances alone is compared as
 /// declared, before the pool resolves it: ANIRA_INSTANCES_AUTO equals ANIRA_INSTANCES_AUTO and
 /// no count, since the latency is computed for one instance count and a variant with fewer
-/// would run below it. An exclusive handler runs one inference at a time whatever its variants
-/// declare, so the value is not compared there. Never compared, free per variant: the model
-/// entries (engines, providers, files or bytes), their layouts and binding names, the
+/// would run below it. A stateful model's handler runs one inference at a time whatever its
+/// variants declare, so the value is not compared there. Never compared, free per variant: the
+/// model entries (engines, providers, files or bytes), their layouts and binding names, the
 /// extensions, default_engine and default_provider and the internal latency. Throws
 /// StatusError with ANIRA_ERROR_CONFIG naming the variant, the property and both values, and
 /// for a tensor's property the side, the slot and the tensor's canonical name.
@@ -251,7 +253,7 @@ void check_same_form(const anira_model_config& first,
                      size_t other_variant,
                      size_t first_variant = 0);
 
-/// The form of the stream alone: a derivation's tensors, anchor and exclusivity without its
+/// The form of the stream alone: a derivation's tensors, anchor and statefulness without its
 /// rows and plans, which are one variant's own. What a handler over several variants keeps
 /// beside each variant's derivation and its session reads by reference.
 Derived form_of(const Derived& derived);

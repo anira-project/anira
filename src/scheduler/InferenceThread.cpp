@@ -401,7 +401,7 @@ void InferenceThread::process_dequeued_inference() {
     // the jobs of other models queued behind this one are served meanwhile. The thread that
     // holds an instance takes the waiting jobs of the model, oldest first, before it gives the
     // instance back (take_waiting); nobody polls for a released instance under either wait
-    // strategy, since the releaser itself runs what waits. Every other job (an exclusive
+    // strategy, since the releaser itself runs what waits. Every other job (a gated
     // session's, whose dispatch gate is its claim; a 2.x backend's; a stale or uninitialised
     // one, which runs no engine) runs at once.
     engine::Loaded* loaded = nullptr;
@@ -556,7 +556,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
     // whatever path it takes (a second signal would let a later try_acquire succeed for a
     // struct nobody dispatched).
     bool signalled = false;
-    // The token of the dispatch gate this job holds (an exclusive session's chunk; unused
+    // The token of the dispatch gate this job holds (a gated session's chunk; unused
     // otherwise), read ahead of the done signal: behind it the struct is the driver thread's
     // again, to collect and to form the next chunk in, and every release below hands the token
     // back without reading the struct once more.
@@ -574,7 +574,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
         // dispatch whose stamp is now stale would have its output discarded anyway, so
         // skip the model — but still publish the completion signal a run would have set,
         // so the audio thread's Core::reclaim_stale_structs() can return this struct to
-        // the free pool. For a session-exclusive task the skipped dispatch still ends its
+        // the free pool. For a gated task the skipped dispatch still ends its
         // turn on the chain (release + dispatch-next), exactly like a completed one — a
         // skip path that missed the continuation would leave the gate wedged forever.
         const bool stale = thread_safe_struct->m_dispatch_generation !=
@@ -593,18 +593,18 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
                 thread_safe_struct->m_done_atomic.store(true, std::memory_order::release);
             }
             signalled = true;
-            // Session-exclusive processors: this task is fully done (its state write has
+            // A gated session: this task is fully done (its state write has
             // completed, or it was skipped), so release the dispatch slot and hand the next
             // pending task to the pool. Only one task per session is ever in flight, keeping
             // execution in order and mutually exclusive with no spinning.
-            if (session->exclusive()) {
+            if (session->has_dispatch_gate()) {
                 session->release_dispatch(gate_token);
                 dispatch_next_pending(session);
             }
         } else {
             // Session momentarily uninitialized (prepare/release drain in progress).
             // Complete as silence so the struct is not stranded without a completion
-            // signal, and end the exclusive task's turn on the chain without a successor:
+            // signal, and end the gated task's turn on the chain without a successor:
             // the chain stops here. That is what the flag is for in this branch, and all it
             // is for: a successor would only travel through the inference queue to be
             // completed as zeros by the drain or by a job like this one, and the drain would
@@ -623,11 +623,11 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
             // behind the drain, which waits for the job.
             session->complete_with_zeros(thread_safe_struct);
             signalled = true;
-            if (session->exclusive()) { session->release_dispatch(gate_token); }
+            if (session->has_dispatch_gate()) { session->release_dispatch(gate_token); }
         }
     } catch (...) {
         // Last resort (Core::run_inference catches what the model throws): a struct is never
-        // stranded without its done signal, and never signalled twice. The exclusive task's
+        // stranded without its done signal, and never signalled twice. The gated task's
         // turn on the chain ends here as at the end of a job: the gate is freed and the next
         // parked chunk dispatched, so the chunks behind this one do not wait for the driver
         // thread's next call. The test of the flag is the one of the branch above, for its
@@ -636,7 +636,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
         // job still counts on the session (see there).
         if (!signalled) {
             session->complete_with_zeros(thread_safe_struct);
-            if (session->exclusive()) {
+            if (session->has_dispatch_gate()) {
                 session->release_dispatch(gate_token);
                 if (session->m_initialized.load(std::memory_order::seq_cst)) {
                     dispatch_next_pending(session);

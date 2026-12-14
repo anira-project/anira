@@ -126,7 +126,7 @@ public:
      * @brief Creates and registers a new inference session
      *
      * Applies or reconciles the given context config (see the class description), resolves
-     * the session's instance count (1 for an exclusive session, else the max_instances the
+     * the session's instance count (1 for a stateful session, else the max_instances the
      * handler's variants declare, VariantBounds::m_max_instances: ANIRA_INSTANCES_AUTO becomes
      * the pool's size, at least 1, and a count above the pool's size is clamped to it, with a
      * warning; every request's instance count, its own variant's, takes the same rule, and
@@ -134,7 +134,7 @@ public:
      * session over the handler's processor runner and configuration, builds its plan table
      * from the requests (one plan per request, in order: a built-in or a registered engine's
      * loaded model is taken from the pool when an equal one exists there and loaded once
-     * else, whether the session is exclusive or not, with this session's prepared handle over
+     * else, whether the session is stateful or not, with this session's prepared handle over
      * it), and registers it. When this is the first session, the inference thread pool is
      * built from the configuration in effect (its threads are started by prepare_session()).
      *
@@ -295,7 +295,7 @@ public:
      * The slot left the published table and SessionElement::synchronize_plans() returned, so
      * no chunk is stamped with it any more: its count (PlanSlot::active_chunks) only falls. It
      * reaches 0 without the driver thread: an inference thread ends every chunk that is
-     * queued, waiting for an instance or running. For an exclusive session a pending chunk
+     * queued, waiting for an instance or running. For a gated session a pending chunk
      * whose dispatch passed the gate's release is otherwise kicked by the driver thread's next
      * call alone, so this call kicks the dispatch chain itself while it waits, and a stopped
      * transport does not pin it. Blocks for as long as an inference of the plan runs (an engine
@@ -533,7 +533,7 @@ public:
      * many, WarmupEstimator when to stop. Each inference is one job: a free struct of the
      * session's pool stamped with @p plan and the session's generation, its inputs the pool's
      * zero-filled storage (no pre_process), submitted as pre_process() submits a chunk (a shared
-     * session through the inference queue, an exclusive one through its pending queue and the
+     * session through the inference queue, a gated one through its pending queue and the
      * dispatch gate), waited for (natively blocking, on WebAssembly spinning: the main thread may
      * not block), and given back to the free pool without post_process: the rings are never
      * touched. Its time is the job's on its inference thread
@@ -541,7 +541,7 @@ public:
      * the processor's inference hooks, the engine call), and the processor's own call of each
      * inference hook is timed inside it (m_before_inference_ns, m_after_inference_ns), which the
      * figure carries beside the whole. What the pass leaves in the session
-     * (the structs' outputs, the declared state, an exclusive engine's state) is the caller's to
+     * (the structs' outputs, the declared state, a stateful engine's state) is the caller's to
      * clear: prepare_session() again, which drains, bumps the generation and rebuilds the pool.
      *
      * Control thread, after prepare_session() and before any chunk of the session exists; the
@@ -562,12 +562,12 @@ public:
     /// (a Worker that never runs, a dead engine), far above any inference a stream could run.
     static constexpr std::chrono::seconds k_warm_up_timeout{10};
 
-    /// How long the warm-up pass waits on a semaphore before it kicks an exclusive session's
+    /// How long the warm-up pass waits on a semaphore before it kicks a gated session's
     /// dispatch chain again (warm_up_inference()).
     static constexpr std::chrono::milliseconds k_warm_up_kick{1};
 
     /// The instance argument of run_inference() for a call without a claimed shared instance:
-    /// an exclusive session's, a 2.x backend's, or a call that claims nothing for another reason
+    /// a stateful session's, a 2.x backend's, or a call that claims nothing for another reason
     /// (the prepared handle's run decides).
     static constexpr uint32_t k_unclaimed = UINT32_MAX;
     /// The instance argument of run_inference() for a waiting job taken by an inference thread
@@ -596,8 +596,8 @@ public:
      * pre_process(); neither the session's selection nor its plan table is read. A call on a
      * claimed shared instance runs through Prepared::run_claimed; a waiting job given up at a
      * stop (@p instance k_given_up) fails with ANIRA_ERROR_INVALID_STATE without an engine call;
-     * every other call (an exclusive session's, a 2.x backend's) runs through Prepared::run,
-     * which claims nothing for it. On an exclusive session the chunk's dispatch stamp and state
+     * every other call (a stateful session's, a 2.x backend's) runs through Prepared::run,
+     * which claims nothing for it. On a stateful session the chunk's dispatch stamp and state
      * epoch are compared with the ones the plan's engine last ran under: a difference is the
      * plan's first inference of a new stream (after prepare, after a reset, behind a switch to
      * another variant under ANIRA_VARIANT_STATE_FRESH), so the adapter resets its engine's own
@@ -797,7 +797,7 @@ public:
      * blocking reset, which also discarded the in-flight result — it merely
      * waited first so it could safely wipe the struct memory.
      *
-     * Supported for all session types. For a session-exclusive (stateful)
+     * Supported for all session types. For a gated (stateful)
      * session, the pending-dispatch chain is reconciled without waiting: pending
      * entries are returned to the free pool by the gate-holder (this call when
      * the gate is free, otherwise the worker at its next task boundary — see
@@ -1104,7 +1104,7 @@ private:
      * A wait-free reset (reset_session) leaves in-flight structs of the previous
      * generation untouched. Once their worker publishes completion — after running
      * the model for a dispatch that raced the reset, or straight away for one it
-     * skipped as stale (session-exclusive dispatches included) — the audio thread
+     * skipped as stale (gated dispatches included) — the audio thread
      * can safely reclaim them: this scans the session's structs and, for any that
      * is stale (dispatch generation != current) and already done, drops its
      * (discarded) result and marks it free. Called on the audio thread from
@@ -1115,7 +1115,7 @@ private:
     static void reclaim_stale_structs(const std::shared_ptr<SessionElement>& session);
 
     /**
-     * @brief Dispatches the next stateful task of a session-exclusive session
+     * @brief Dispatches the next stateful task of a gated session
      *
      * Claims the session's next task awaiting dispatch and enqueues it into the
      * global inference queue. If the queue is momentarily full, the inference
@@ -1123,7 +1123,7 @@ private:
      * so the output remains time-aligned, the dispatch gate is freed and the
      * next task awaiting dispatch is claimed in its turn, until one is in the
      * queue or none waits: a task is never left waiting behind a free gate. No-op
-     * for sessions without a session-exclusive processor or while one of the
+     * for a session without the dispatch gate or while one of the
      * session's tasks is already in flight. Real-time safe; besides the session's
      * driver thread, a control thread calls it for a session that runs (the
      * warm-up pass, wait_until_unused, another session's drain that had to drop
@@ -1146,7 +1146,7 @@ private:
      * one a caller uses.
      *
      * Also kicks a pending stateful dispatch first, the guard of
-     * collect_completed(): should a session-exclusive processor's next task
+     * collect_completed(): should a gated session's next task
      * still be waiting to be dispatched with none in flight, no further
      * submission may be coming to restart the chain.
      *
@@ -1196,7 +1196,7 @@ private:
      * drain_inference_queue's way out when it has no memory to set the job aside or to requeue
      * it. A task completes as silence at its stream position, so that the other session's
      * stream stays time-aligned, and counts as a dropped hop in that handler's rt_error; when
-     * that session is exclusive, the gate the task held is freed, and while the session runs,
+     * that session is gated, the gate the task held is freed, and while the session runs,
      * its dispatch chain is continued from here (try_dispatch_stateful), so the tasks parked
      * behind the dropped one do not wait for its next call. A placeholder only gives its count
      * back. The count goes back last, after the job's references are dropped (as the inference
@@ -1240,7 +1240,7 @@ private:
      * initialised (a registered engine's init slot, once per engine object, with the facts
      * of the core in effect and the request's context), loaded once and entered into the
      * pool with a new InstanceWaitList, the jobs that wait for a free instance of it (shared
-     * by every session on the entry, like the loaded model). Exclusivity is no part of the key: a
+     * by every session on the entry, like the loaded model). Statefulness is no part of the key: a
      * stateful model is loaded once for every session that runs it, with no shared slot (the record
      * says so).
      *

@@ -85,7 +85,7 @@ struct HardContract;
  * The session's configuration is the C handler's, read by reference and never copied: the
  * model config of its variant, what the validator derived for it under the contract
  * (capi::Derived: every tensor's extents, hop and channel count, the anchor, the
- * exclusivity) and the contract's Hard half (capi::HardContract: the host blocks, the budget, the
+ * statefulness) and the contract's Hard half (capi::HardContract: the host blocks, the budget, the
  * wait ratio). The handler installs the three before it builds the session and keeps them
  * until the session is released.
  *
@@ -139,7 +139,7 @@ struct VariantBounds {
     /// count resolved before (the playing session's, for the session
     /// anira_handler_add_variant builds its plans in). What Core::create_session resolves the
     /// session's instance count from, by the rule every plan's loaded model takes for the
-    /// value its variant declares. Not read for an exclusive session, whose variants may
+    /// value its variant declares. Not read for a stateful session, whose variants may
     /// differ in it.
     uint32_t m_max_instances = ANIRA_INSTANCES_AUTO;
 };
@@ -186,7 +186,7 @@ public:
      * @param hard The Hard half of the contract the handler is prepared under (it outlives the
      * session)
      * @param num_instances The instance count, resolved by Core::create_session (1 for an
-     * exclusive session, else the max_instances the handler's variants declare,
+     * stateful session, else the max_instances the handler's variants declare,
      * ANIRA_INSTANCES_AUTO the pool's size, clamped to the pool)
      * @param producer_token Producer token bound to the global inference queue, moved into the
      * session (see m_producer_token)
@@ -330,13 +330,24 @@ public:
     /// ratio is above 0, so the driver thread waits for results there; without a wait it
     /// polls the chunk's atomic flag.
     bool uses_semaphore() const noexcept;
-    /// Whether the session runs one inference at a time and in order (capi::Derived::
-    /// m_exclusive: a stateful model or a declared State pair): the dispatch gate.
-    bool exclusive() const noexcept;
+    /// Whether the model carries state from one inference to the next (capi::Derived::
+    /// m_stateful: a stateful model or a declared State pair): the session runs one inference
+    /// at a time and in order, and its plans' engines reset at the first inference of every
+    /// stream. The model's fact, whatever the execution.
+    bool stateful() const noexcept;
+    /// Whether the session runs its inferences on the driver thread (inline or hybrid execution,
+    /// GLOSSARY.md): the execution's fact, whatever the model. False for worker execution, the
+    /// only one a session has until the Hard contract carries its execution.
+    bool on_driver_thread() const noexcept;
+    /// Whether the session's chunks pass the dispatch gate, which lets one job of the session be
+    /// queued or running at a time (a gated session): a stateful session under worker execution,
+    /// stateful() && !on_driver_thread(), the two facts together. The gate's pending queue, its
+    /// token and its continuation on the inference threads exist for such a session alone.
+    bool has_dispatch_gate() const noexcept;
     /// The most jobs of the session the inference queue can hold at once, what prepare reserves
-    /// for it there (Core::reserve_inference_capacity): one for an exclusive session (its
-    /// dispatch gate lets one job be queued or running), else the struct pool (a queued job
-    /// holds a struct that is not free until its chunk is collected). Valid after prepare.
+    /// for it there (Core::reserve_inference_capacity): one for a session with the dispatch gate
+    /// (it lets one job be queued or running), else the struct pool (a queued job holds a struct
+    /// that is not free until its chunk is collected). Valid after prepare.
     size_t queue_capacity() const noexcept;
     /** @} */
 
@@ -568,7 +579,7 @@ public:
      */
     struct PlanSlot {
         /// The loaded model the plan runs on (never null in a registered session): shared with
-        /// the core's pool and with every other session on the same model, exclusive sessions
+        /// the core's pool and with every other session on the same model, stateful sessions
         /// included, or this session's own (a 2.x custom backend, the roundtrip).
         std::shared_ptr<engine::Loaded> m_loaded;
         /// This session's handle over the loaded model, what the inference thread runs: made
@@ -616,7 +627,7 @@ public:
         /**
          * @brief The dispatch stamp this plan's engine last ran under: the plan's reset boundary
          *
-         * A session-exclusive session only, whose inferences run one at a time and in order
+         * A stateful session only, whose inferences run one at a time and in order
          * (the dispatch gate): Core::run_inference compares the chunk's dispatch stamp
          * with it, and a difference is this plan's first inference of a new stream (after
          * prepare, after a reset), so the plan's adapter resets its engine's own state right
@@ -625,7 +636,7 @@ public:
          * of the new stream, whichever plan ran first, and a plan switch alone is no boundary.
          * Read and written on the inference thread alone, between the gate's acquire and
          * release; set to k_no_generation by prepare, at quiescence. A shared (pooled) adapter
-         * is never reset: only an exclusive session gets here.
+         * is never reset: only a stateful session gets here.
          */
         uint64_t m_engine_generation = k_no_generation;
         /// The state epoch this plan's engine last ran under, beside m_engine_generation and
@@ -644,7 +655,7 @@ public:
          * (run, failed, skipped as stale or given up; after the thread took the next waiting job
          * of the slot's model or gave its instance back), or the chunk was dropped, discarded
          * or completed as zeros without one (ThreadSafeStruct::leave_slot). While it waits in an
-         * exclusive session's pending queue, in the inference queue or on the model's wait
+         * gated session's pending queue, in the inference queue or on the model's wait
          * list, it counts. An inference thread that put a chunk on the wait list counts once
          * more until it is done with the slot's model and list. The count does not wait for the
          * driver thread: a chunk whose inference finished and that nobody collected does not
@@ -942,7 +953,7 @@ public:
     std::atomic<bool> m_initialized{false};  ///< Atomic flag indicating if the session is fully
                                              ///< initialized
     /// The session's jobs outside the free pool, counted from before their enqueue into the
-    /// global queue (the audio thread's dispatch, an exclusive chain's continuation) until the
+    /// global queue (the audio thread's dispatch, a gated chain's continuation) until the
     /// worker finished the job or a drain completed it as zeros: what
     /// Core::drain_inference_queue waits down to zero, so that no job is invisible to it,
     /// however late its worker is. On a heap object of its own, which a worker holds beside the
@@ -1025,7 +1036,7 @@ public:
      * the reservation for the struct pool makes unreachable — it is completed with zeroed output
      * instead. */
     void enqueue_pending_dispatch(std::shared_ptr<ThreadSafeStruct> thread_safe_struct);
-    /** @brief prepare's step for an exclusive session, after force_reset_dispatch_chain(): gives
+    /** @brief prepare's step for a gated session, after force_reset_dispatch_chain(): gives
      * m_dispatch_producer_token the blocks for every struct of the pool at once (one allocating
      * enqueue_bulk of placeholders, QueueCapacity.h), then takes the placeholders back. Holds
      * the gate meanwhile: the gate holder is the pending queue's only consumer, so nobody else
@@ -1080,10 +1091,10 @@ public:
     const capi::Derived& m_derived;    ///< The form of the stream: what the validator derived
                                        ///< for the handler's variants under the contract
     const capi::HardContract& m_hard;  ///< The Hard half of the contract of the prepare
-    /// The instance count (Core::create_session: 1 for an exclusive session, else the count the
+    /// The instance count (Core::create_session: 1 for a stateful session, else the count the
     /// variants declare, ANIRA_INSTANCES_AUTO resolved and clamped to the pool): the count
     /// the session is sized for (LatencyCalculator's n), and the pending dispatch queue of an
-    /// exclusive session is sized by it.
+    /// gated session is sized by it.
     const uint32_t m_num_instances;
     /// The inference time the next prepare() sizes the session for, in ms (LatencyCalculator's
     /// T): the contract's explicit budget from the construction on; a 3.x handler sets it before

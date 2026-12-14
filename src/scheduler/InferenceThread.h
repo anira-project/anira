@@ -360,7 +360,7 @@ private:
      * reset) or its session is momentarily uninitialized (a prepare/release drain is in
      * progress), otherwise runs the chunk's inference on @p instance (Core::run_inference, the
      * body every inference runs through), then publishes the struct's done signal and, for a
-     * session-exclusive task, ends the task's turn on the dispatch chain (the gate freed, the
+     * gated task, ends the task's turn on the dispatch chain (the gate freed, the
      * next pending task dispatched). The stale skip does the same without the inference; the
      * uninitialized one completes the chunk as zeros and ends the task's turn without a
      * successor. The chunk's plan slot is taken off the chunk at the start and used from there
@@ -387,7 +387,7 @@ private:
      * inference queue. On a full queue the task completes as zeros at its stream
      * position, the gate is released and the next pending dispatch claimed in its
      * turn, until one is in the queue or none is pending: no task is left waiting
-     * behind a free gate. Shared continuation of every session-exclusive task
+     * behind a free gate. Shared continuation of every gated task
      * boundary except the uninitialized skip, where the chain stops and the
      * pending tasks are left to the session's drainer. That exception shortens a
      * drain; it is not what makes one safe. Every dispatch counts its task on the
