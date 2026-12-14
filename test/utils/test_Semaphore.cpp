@@ -1,12 +1,17 @@
-
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "utils/Semaphore.h"
+
+#if defined(_WIN32)
+#include "utils/HighResolutionTimer.h"
+#endif
 
 using namespace anira;
 
@@ -93,7 +98,8 @@ TEST(SemaphoreTest, TryAcquireUntilPastDeadlineDoesNotBlock) {
 // millisecond of slack for the clocks), and on Windows within a few milliseconds of it rather
 // than on the system's 15.6 ms timer tick (#282: the backend's high-resolution timer). Loose, as
 // a bound on a time must be on a shared machine: the median of 11 waits of 1 ms under 8 ms,
-// which a tick-bound wait (15-16 ms each) never meets.
+// which a tick-bound wait (15-16 ms each) never meets. Where Windows has no high-resolution
+// timer (before Windows 10 1803) only the lower bound holds.
 TEST(SemaphoreTest, TryAcquireUntilEndsCloseToItsDeadline) {
     constexpr int k_waits = 11;
     constexpr auto k_timeout = std::chrono::milliseconds(1);
@@ -108,8 +114,11 @@ TEST(SemaphoreTest, TryAcquireUntilEndsCloseToItsDeadline) {
     const std::chrono::nanoseconds median = waited[k_waits / 2];
     EXPECT_GE(median, k_timeout - std::chrono::microseconds(100));
 #if defined(_WIN32)
-    EXPECT_LT(median, std::chrono::milliseconds(8))
-        << "the timed wait ended on the system's timer tick, not at its deadline";
+    // The backend's timer is of the kind this one is.
+    if (const detail::HighResolutionTimer timer; timer.is_high_resolution()) {
+        EXPECT_LT(median, std::chrono::milliseconds(8))
+            << "the timed wait ended on the system's timer tick, not at its deadline";
+    }
 #endif
 }
 
@@ -163,4 +172,51 @@ TEST(SemaphoreTest, TimedWaitsThatRunOutTakeEveryReleaseOnce) {
     releaser.join();
     EXPECT_EQ(taken.load(), k_releases) << "a release was lost";
     EXPECT_FALSE(sem.try_acquire()) << "a release was taken twice or left over";
+}
+
+// Several threads in timed waits on one semaphore at once, with deadlines of their own (on
+// Windows they share the semaphore's one timer, which each re-arms), race the releases: every
+// release is taken by exactly one of them, none is lost and none left over. As above, a release
+// comes only once the one before it was taken.
+TEST(SemaphoreTest, ConcurrentTimedWaitersTakeEveryReleaseOnce) {
+    constexpr int k_waiters = 3;
+    constexpr int k_releases = 300;
+    Semaphore sem{0};
+    std::atomic<int> taken{0};
+    std::atomic<bool> stop{false};  // the end, or a lost release: everybody gives up
+    std::vector<std::thread> waiters;
+    waiters.reserve(k_waiters);
+    std::array<std::atomic<int>, k_waiters> taken_by{};
+    for (int w = 0; w < k_waiters; ++w) {
+        waiters.emplace_back([&, w] {
+            // Deadlines of 20, 50 and 140 us: the threads re-arm a shared timer at other moments.
+            const auto timeout = std::chrono::microseconds(20 + (w * w * 30));
+            while (!stop.load(std::memory_order::acquire)) {
+                if (sem.try_acquire_until(std::chrono::steady_clock::now() + timeout)) {
+                    taken_by[static_cast<std::size_t>(w)].fetch_add(1, std::memory_order::relaxed);
+                    taken.fetch_add(1, std::memory_order::release);
+                }
+            }
+        });
+    }
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (int i = 0; i < k_releases; ++i) {
+        while (taken.load(std::memory_order::acquire) < i &&
+               std::chrono::steady_clock::now() < give_up) {
+            std::this_thread::yield();
+        }
+        if (taken.load(std::memory_order::acquire) < i) { break; }  // a release was lost
+        sem.release();
+    }
+    while (taken.load(std::memory_order::acquire) < k_releases &&
+           std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order::release);
+    for (std::thread& waiter : waiters) { waiter.join(); }
+    EXPECT_EQ(taken.load(), k_releases) << "a release was lost or taken twice";
+    int sum = 0;
+    for (const std::atomic<int>& count : taken_by) { sum += count.load(); }
+    EXPECT_EQ(sum, k_releases);
+    EXPECT_FALSE(sem.try_acquire()) << "a release was left over";
 }

@@ -136,6 +136,7 @@ endfunction()
 
 anira_add_test_binary(test_utils WHITE_BOX
 	utils/test_Backoff.cpp
+	utils/test_HighResolutionTimer.cpp
 	utils/test_ContentHash.cpp
 	utils/test_RingBuffer.cpp
 	utils/test_Semaphore.cpp

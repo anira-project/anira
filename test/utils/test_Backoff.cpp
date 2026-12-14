@@ -80,10 +80,11 @@ TEST(Backoff, AFactorOfOneSleepsTheFirstSleepEveryTime) {
 
 // A sleep of the last phase (detail::sleep_for) lasts at least about its time, and on Windows, on
 // the thread's high-resolution timer (as an inference thread has one), ends close to it instead
-// of on the system's 15.6 ms tick (#282). The one bound on a time in these suites, so a loose
-// one: the median of 11 sleeps of 1 ms under 8 ms, which a tick-bound sleep (15-16 ms each) never
-// meets. Where Windows has no high-resolution timer (before Windows 10 1803) only the lower
-// bound holds.
+// of on the system's 15.6 ms tick (#282). One of the two bounds on a time in the suites (the
+// other: SemaphoreTest.TryAcquireUntilEndsCloseToItsDeadline), so a loose one: the median of 11
+// sleeps of 1 ms under 8 ms, which a tick-bound sleep (15-16 ms each) never meets, so the case
+// fails on Windows without the timer. Where Windows has no high-resolution timer (before
+// Windows 10 1803) only the lower bound holds.
 TEST(Backoff, AOneMillisecondSleepEndsCloseToIt) {
     constexpr int k_sleeps = 11;
     constexpr auto k_sleep = std::chrono::milliseconds(1);
