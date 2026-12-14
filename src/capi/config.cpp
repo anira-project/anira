@@ -179,8 +179,15 @@ bool valid_driver_ratio(double ratio) noexcept {
     return ratio == ANIRA_DRIVER_RATIO_AUTO || (ratio >= 0.0 && ratio <= 1.0);
 }
 
-double resolved_driver_ratio(double ratio) noexcept {
-    return ratio == ANIRA_DRIVER_RATIO_AUTO ? 0.0 : ratio;
+double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
+    if (ratio != ANIRA_DRIVER_RATIO_AUTO) { return ratio; }
+    // The share left to the execution: none under worker (its ordinary entries never wait),
+    // half a block's period under inline (Fares, 2026-09-21: the host's to tweak).
+    return execution == ANIRA_EXECUTION_INLINE ? 0.5 : 0.0;
+}
+
+bool valid_execution(anira_execution execution) noexcept {
+    return execution == ANIRA_EXECUTION_WORKER || execution == ANIRA_EXECUTION_INLINE;
 }
 
 }  // namespace anira::capi
@@ -413,6 +420,17 @@ anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_contract* co
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!valid_variant_state(state)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     hard->m_variant_state = state;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_hard_set_execution(anira_contract* contract,
+                                                          anira_execution execution) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_execution(execution)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    hard->m_execution = execution;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1443,6 +1461,16 @@ anira_status ANIRA_CALL anira_contract_hard_variant_state(const anira_contract* 
     const anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
     *state = hard->m_variant_state;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_hard_execution(const anira_contract* contract,
+                                                      anira_execution* execution) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr || execution == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *execution = hard->m_execution;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

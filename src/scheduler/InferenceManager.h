@@ -401,7 +401,9 @@ public:
     /**
      * @brief Whether an ordinary call waits for its block (process(), pop_data())
      *
-     * The session's resolved driver ratio is above 0, an inference thread is inside its loop
+     * The session runs on the inference threads (a session on the driver thread runs the call's
+     * inferences inside the call and never waits), its resolved driver ratio is above 0, an
+     * inference thread is inside its loop
      * (InferenceThread::any_loop_active(): a host that pumps the inference threads itself is
      * not counted, and nothing could complete during a wait of the driver thread), and the call
      * requests a Streamed output: `shape[1]` above 0 on a Streamed output slot. A call that

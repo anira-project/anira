@@ -187,6 +187,10 @@ const std::array<std::pair<const char*, anira_variant_state>, 2> k_variant_state
     {"fresh", ANIRA_VARIANT_STATE_FRESH},
     {"keep", ANIRA_VARIANT_STATE_KEEP},
 }};
+const std::array<std::pair<const char*, anira_execution>, 2> k_executions{{
+    {"worker", ANIRA_EXECUTION_WORKER},
+    {"inline", ANIRA_EXECUTION_INLINE},
+}};
 const std::array<std::pair<const char*, anira_late_policy>, 2> k_late{{
     {"finish", ANIRA_LATE_FINISH},
     {"drop", ANIRA_LATE_DROP},
@@ -800,6 +804,8 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
             hard.m_on_miss = vocabulary(value, key_path, k_miss);
         } else if (key == "variant_state") {
             hard.m_variant_state = vocabulary(value, key_path, k_variant_states);
+        } else if (key == "execution") {
+            hard.m_execution = vocabulary(value, key_path, k_executions);
         } else if (key == "driver_ratio") {
             // "auto" is ANIRA_DRIVER_RATIO_AUTO, as an absent key is; a number is the share.
             const bool is_auto = value.is_string() && value.get<std::string>() == "auto";

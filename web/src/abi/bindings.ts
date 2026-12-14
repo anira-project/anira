@@ -60,6 +60,7 @@ export interface AbiModule {
   _anira_contract_hard_set_ring_dtype(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_latency(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_variant_state(_0: number, _1: number): number
+  _anira_contract_hard_set_execution(_0: number, _1: number): number
   _anira_contract_async_set_deadline(_0: number, _1: number): number
   _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
@@ -155,6 +156,7 @@ export interface AbiModule {
   _anira_contract_hard_num_latencies(_0: number): number
   _anira_contract_hard_latency(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_hard_variant_state(_0: number, _1: number): number
+  _anira_contract_hard_execution(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
   _anira_context_config_threads(_0: number, _1: number, _2: number): number
   _anira_context_config_log(_0: number, _1: number): number
@@ -1255,17 +1257,18 @@ export class AniraBindings {
   /**
    * Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns
    * the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on
-   * miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, no edge-cost limit (ANIRA_EDGE_UNKNOWN).
-   * The blocks are both 0 (the host blocks left unset, completed by hard_set_host_blocks
-   * or refused at prepare: 0, 0, 0 is legal here) or both finite and > 0 with
-   * host_block_min <= host_block_max; host_block_min < host_block_max allows every
-   * smaller block. A block need not be whole: a fractional block (for a model with no
-   * stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is
-   * taken as the rational the latency calculation recovers from it (1e-6 relative,
-   * denominator at most 2^20), and the host moves an element of a stream only once a
-   * whole one has accumulated: after its k-th call it has pushed and popped floor(k * b)
-   * elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of
-   * them (0 or 1 for 0.25, the 1 on every fourth call).
+   * miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, worker execution
+   * (ANIRA_EXECUTION_WORKER), no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are
+   * both 0 (the host blocks left unset, completed by hard_set_host_blocks or refused at
+   * prepare: 0, 0, 0 is legal here) or both finite and > 0 with host_block_min <=
+   * host_block_max; host_block_min < host_block_max allows every smaller block. A block
+   * need not be whole: a fractional block (for a model with no stream at the host rate,
+   * e.g. a control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the
+   * latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and
+   * the host moves an element of a stream only once a whole one has accumulated: after
+   * its k-th call it has pushed and popped floor(k * b) elements of a stream whose block
+   * is b, so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on
+   * every fourth call).
    *
    * @param host_block_min Smallest block the host callback delivers, in Time-axis
    *   elements of the anchor tensor; may be fractional (0.25: one element every fourth
@@ -1474,14 +1477,18 @@ export class AniraBindings {
 
   /**
    * The share of each host block's period the driver thread may spend on inference,
-   * waiting for it: under worker execution the ordinary Hard entries that request a
-   * Streamed output (anira_handler_process, anira_handler_pop_data and their multi forms)
-   * wait for their block up to that share of the call's block (a pop: of host_block_max),
-   * and the latency is sized for that wait; a call that requests no Streamed output never
-   * waits in an ordinary entry. ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the
-   * handler is prepared: 0, no wait, under worker execution; an explicit value from 0 to
-   * 1 applies as it is; anira_handler_get_driver_ratio answers the resolved value.
-   * Replaces 3.0.0-alpha's wait_ratio; the 2.x blocking_ratio.
+   * running it or waiting for it: under worker execution the ordinary Hard entries that
+   * request a Streamed output (anira_handler_process, anira_handler_pop_data and their
+   * multi forms) wait for their block up to that share of the call's block (a pop: of
+   * host_block_max), and the latency is sized for that wait; a call that requests no
+   * Streamed output never waits in an ordinary entry. Under inline execution
+   * (anira_contract_hard_set_execution) nothing waits: a plan's verdict is
+   * ANIRA_RT_COMFORTABLE while the share of a block's period its inferences take stays
+   * below the ratio (anira_rt_verdict). ANIRA_DRIVER_RATIO_AUTO (the default) resolves
+   * when the handler is prepared: 0, no wait, under worker execution, 0.5 under inline
+   * execution; an explicit value from 0 to 1 applies to either as it is;
+   * anira_handler_get_driver_ratio answers the resolved value. Replaces 3.0.0-alpha's
+   * wait_ratio; the 2.x blocking_ratio.
    *
    * @param contract A Hard contract.
    * @param ratio ANIRA_DRIVER_RATIO_AUTO (the default), or a share from 0 to 1; the 2.x
@@ -1619,6 +1626,36 @@ export class AniraBindings {
       m,
       m._anira_contract_hard_set_variant_state(contract, state),
       'anira_contract_hard_set_variant_state'
+    )
+  }
+
+  /**
+   * Where the handler's inferences run (anira_execution; the JSON key "execution":
+   * "worker" or "inline" of the hard object). WORKER, the default: on the inference
+   * threads. INLINE: on the driver thread, inside the Hard entry that completes the hop,
+   * on an executor of the handler's own, with the latency's queue term dropped
+   * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
+   * runs the warm-up pass on the calling thread, and a context without a pool streams it.
+   * A processor that fills before_inference or after_inference must promise them in
+   * realtime_phases, since they run on the driver thread then (ANIRA_ERROR_CONFIG at
+   * prepare otherwise); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs
+   * with a Warning, outside RealtimeSanitizer's scope. Read at anira_handler_prepare with
+   * the rest of the contract; the handler's, for every plan of its table
+   * (anira_handler_get_execution, anira_plan_info.execution).
+   *
+   * @param contract A Hard contract.
+   * @param execution ANIRA_EXECUTION_WORKER (default) or ANIRA_EXECUTION_INLINE.
+   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a value anira_execution does not
+   *   name. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_hard_set_execution(contract: number, execution: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_contract_hard_set_execution(contract, execution),
+      'anira_contract_hard_set_execution'
     )
   }
 
@@ -4127,6 +4164,31 @@ export class AniraBindings {
         'anira_contract_hard_variant_state'
       )
       return heap(m).HEAPU32[state_ >>> 2]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The execution as anira_contract_hard_set_execution or the JSON key "execution" stored
+   * it; ANIRA_EXECUTION_WORKER when never set. What a prepared handler runs is
+   * anira_handler_get_execution's to say.
+   *
+   * @param contract A Hard contract.
+   * @returns What the entry writes to execution. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_hard_execution(contract: number): number {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const execution_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_hard_execution(contract, execution_),
+        'anira_contract_hard_execution'
+      )
+      return heap(m).HEAPU32[execution_ >>> 2]
     } finally {
       m.stackRestore(sp)
     }

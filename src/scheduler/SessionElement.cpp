@@ -372,8 +372,8 @@ bool SessionElement::stateful() const noexcept {
 }
 
 bool SessionElement::on_driver_thread() const noexcept {
-    // Every session runs on the inference threads until the Hard contract carries an execution.
-    return false;
+    // The execution the handler's prepare resolved, in the snapshot this session reads.
+    return capi::runs_on_driver_thread(m_hard);
 }
 
 bool SessionElement::has_dispatch_gate() const noexcept {
@@ -385,7 +385,7 @@ size_t SessionElement::queue_capacity() const noexcept {
 }
 
 bool SessionElement::own_executor() const noexcept {
-    return stateful();
+    return stateful() || on_driver_thread();
 }
 
 size_t SessionElement::output_model_latency(size_t slot) const noexcept {

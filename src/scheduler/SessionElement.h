@@ -185,9 +185,9 @@ public:
      * variants under the contract, the same for every one (it outlives the session)
      * @param hard The Hard half of the contract the handler is prepared under (it outlives the
      * session)
-     * @param num_instances The instance count, resolved by Core::create_session (1 for an
-     * stateful session, else the max_instances the handler's variants declare,
-     * ANIRA_INSTANCES_AUTO the pool's size, clamped to the pool)
+     * @param num_instances The instance count, resolved by Core::create_session (1 for a
+     * stateful session and for one on the driver thread, else the max_instances the handler's
+     * variants declare, ANIRA_INSTANCES_AUTO the pool's size, clamped to the pool)
      * @param producer_token Producer token bound to the global inference queue, moved into the
      * session (see m_producer_token)
      * @param rt_latch The real-time latch this session records its failures into (see m_rt):
@@ -336,9 +336,11 @@ public:
     /// at a time and in order, and its plans' engines reset at the first inference of every
     /// stream. The model's fact, whatever the execution.
     bool stateful() const noexcept;
-    /// Whether the session runs its inferences on the driver thread (inline or hybrid execution,
-    /// GLOSSARY.md): the execution's fact, whatever the model. False for worker execution, the
-    /// only one a session has until the Hard contract carries its execution.
+    /// Whether the session runs its inferences on the driver thread (inline execution,
+    /// GLOSSARY.md): the execution's fact, whatever the model, the one the handler's prepare
+    /// resolved into the contract it reads (capi::HardContract::m_execution). Such a session's
+    /// chunks never enter the inference queue: the call that forms them runs them
+    /// (Core::run_batch).
     bool on_driver_thread() const noexcept;
     /// Whether the session's chunks pass the dispatch gate, which lets one job of the session be
     /// queued or running at a time (a gated session): a stateful session under worker execution,
@@ -352,8 +354,10 @@ public:
     size_t queue_capacity() const noexcept;
     /// Whether the session runs on an executor of its own beside the shared slots of its plans'
     /// loaded models (engine::PrepareRequest::m_own_executor, anira_prepare_info.own_executors
-    /// 1 at the engines' prepare): a stateful session, whose calls claim no shared slot; the
-    /// sessions on the driver thread join it with their execution.
+    /// 1 at the engines' prepare): stateful() || on_driver_thread(). A stateful session's
+    /// calls claim no shared slot, and the driver thread of an inline session runs every call
+    /// there; the inference threads call the shared slots alone (a gated session's job excepted,
+    /// the own executor's one caller then).
     bool own_executor() const noexcept;
     /** @} */
 
@@ -632,18 +636,27 @@ public:
         /// (ANIRA_ENGINE_FLAG_STATE_ALIAS in its flags): the processor runner binds one stable
         /// buffer as both halves of every pair for a chunk of this plan and never flips it.
         bool m_state_alias = false;
+        /// The plan's engine promises real-time safety (ANIRA_ENGINE_FLAG_REALTIME_SAFE in its
+        /// loaded model's flags, engine::Loaded::flags): its reset and process allocate, lock and
+        /// block on nothing. A call on the session's own executor of an engine without the
+        /// promise (a forced inline handler's, which its prepare warns about) runs outside
+        /// RealtimeSanitizer's scope (Core::run_inference). Set by Core::create_session.
+        bool m_realtime_safe = false;
         /**
          * @brief The dispatch stamp this plan's engine last ran under: the plan's reset boundary
          *
-         * A stateful session only, whose inferences run one at a time and in order
-         * (the dispatch gate): Core::run_inference compares the chunk's dispatch stamp
+         * A stateful session only, whose inferences run one at a time and in order (the
+         * dispatch gate, or the driver thread of an inline session): Core::run_inference
+         * compares the chunk's dispatch stamp
          * with it, and a difference is this plan's first inference of a new stream (after
          * prepare, after a reset), so the plan's adapter resets its engine's own state right
          * before that inference's process and the stamp is adopted. Per plan, since every plan
          * runs its own executor: after a reset each plan is reset at its own first inference
          * of the new stream, whichever plan ran first, and a plan switch alone is no boundary.
-         * Read and written on the inference thread alone, between the gate's acquire and
-         * release; set to k_no_generation by prepare, at quiescence. A shared (pooled) adapter
+         * Read and written by the one thread that runs the session's inferences: an inference
+         * thread between the gate's acquire and release, the driver thread inside its call
+         * under inline execution, prepare's thread in a warm-up pass of such a session; set to
+         * k_no_generation by prepare, at quiescence. A shared (pooled) adapter
          * is never reset: only a stateful session gets here.
          */
         uint64_t m_engine_generation = k_no_generation;
@@ -1099,8 +1112,9 @@ public:
     const capi::Derived& m_derived;    ///< The form of the stream: what the validator derived
                                        ///< for the handler's variants under the contract
     const capi::HardContract& m_hard;  ///< The Hard half of the contract of the prepare
-    /// The instance count (Core::create_session: 1 for a stateful session, else the count the
-    /// variants declare, ANIRA_INSTANCES_AUTO resolved and clamped to the pool): the count
+    /// The instance count (Core::create_session: 1 for a stateful session and for one on the
+    /// driver thread, else the count the variants declare, ANIRA_INSTANCES_AUTO resolved and
+    /// clamped to the pool): the count
     /// the session is sized for (LatencyCalculator's n), and the pending dispatch queue of an
     /// gated session is sized by it.
     const uint32_t m_num_instances;

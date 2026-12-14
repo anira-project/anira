@@ -937,12 +937,15 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // that leave the count to the pool share one loaded model.
     const size_t pool_size = prospective_pool_size_locked(state, config);
     const auto resolved_auto = static_cast<uint32_t>(std::max<size_t>(pool_size, 1));
-    // A stateful session runs one inference at a time: one instance, whatever the model
-    // configs say (its loaded models have no shared call slot either, the requests' count of
-    // 0). A shared one is sized for the instances its variants declare, one value for all of
-    // them (the form rule, capi::check_same_form); each request brings its own variant's
-    // count, the same value, and is resolved and clamped as the session is.
-    uint32_t num_instances = derived.m_stateful ? 1U : bounds.m_max_instances;
+    // A stateful session runs one inference at a time, and so does a session on the driver
+    // thread (inline execution, which runs a call's inferences one after the other): one
+    // instance, whatever the model configs say (its loaded models have no shared call slot
+    // either, the requests' count of 0). A shared one is sized for the instances its variants
+    // declare, one value for all of them (the form rule, capi::check_same_form); each request
+    // brings its own variant's count, the same value, and is resolved and clamped as the
+    // session is.
+    uint32_t num_instances =
+        derived.m_stateful || capi::runs_on_driver_thread(hard) ? 1U : bounds.m_max_instances;
     if (num_instances == ANIRA_INSTANCES_AUTO) { num_instances = resolved_auto; }
     for (engine::PlanRequest& request : requests) {
         if (request.m_model.m_instances == ANIRA_INSTANCES_AUTO) {
@@ -1008,6 +1011,8 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
             acquire_loaded_locked(state, request, pool_size, slot);
             slot.m_state_alias = (slot.m_loaded->flags() &
                                   static_cast<uint32_t>(ANIRA_ENGINE_FLAG_STATE_ALIAS)) != 0;
+            slot.m_realtime_safe = (slot.m_loaded->flags() &
+                                    static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) != 0;
             // Into the table before the prepare: a prepare that throws (a stateful session's
             // own executor, its warm-up) leaves the slot where the rollback below finds its
             // loaded model and lets the pool entry go. The list has the room (reserved above).
@@ -1408,11 +1413,14 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
 
     session->prepare(custom_latencies, ring_dtypes);
 
-    // The session's room in the inference queue, now that its struct pool exists: before the
-    // session is initialised, so nothing of it is queued, and before the pool starts.
-    reserve_inference_capacity(session);
+    // A session on the driver thread (inline execution) never puts a chunk into the inference
+    // queue and needs no inference thread: no room is reserved for it there and no pool thread
+    // is started for it, so a process whose handlers all run inline starts none.
+    if (!session->on_driver_thread()) {
+        // The session's room in the inference queue, now that its struct pool exists: before
+        // the session is initialised, so nothing of it is queued, and before the pool starts.
+        reserve_inference_capacity(session);
 
-    {
         // Only the pool start touches shared state; the drain, the reservation and the
         // session's own prepare above are session-local and stay unlocked.
         State& state = get_state();
@@ -1443,17 +1451,19 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     // trying to claim one below. Cheap (O(num_structs)) and a no-op when no reset is
     // pending; keeps the free pool from draining across repeated onset re-anchors.
     reclaim_stale_structs(session);
+    // The chunks this call forms: a session on the driver thread runs them behind the loop.
+    size_t formed = 0;
     while (true) {
         if (session->m_input_driven) {
             // Push-driven: one inference per full hop of every streamable input.
-            if (!inputs_ready(session)) { return; }
+            if (!inputs_ready(session)) { break; }
         } else {
             // Generator (no streamable input): one inference per hop of demanded reference
             // output samples. The demand is consumed before the attempt, mirroring the
             // input-driven failure path below, which consumes one hop of input and produces
             // one hop of zeros -- so the demand stays bounded even when the pool is exhausted.
             size_t const hop = session->output_hop(session->reference_slot());
-            if (session->m_pending_pull_samples < hop) { return; }
+            if (session->m_pending_pull_samples < hop) { break; }
             session->m_pending_pull_samples -= hop;
         }
         bool const success = pre_process(session, plans);
@@ -1489,8 +1499,44 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                       "filled under the miss policy",
                                       session->m_session_id,
                                       dropped);
-            return;
+            break;
         }
+        ++formed;
+    }
+    // Inline execution: every pre_process of the call ran above, and now its inferences run, in
+    // the order the chunks were formed, on this thread, before the call collects anything.
+    if (session->on_driver_thread()) { run_batch(session, formed); }
+}
+
+void Core::run_batch(const std::shared_ptr<SessionElement>& session, size_t formed) noexcept {
+    // The call's chunks are the newest `formed` time stamps (pre_process puts each one in front),
+    // so the oldest of them sits at formed - 1. A stateful model carries its state from one to
+    // the next, in that order.
+    const std::vector<unsigned long>& stamps = session->m_time_stamps;
+    const uint64_t generation = session->m_generation.load(std::memory_order::relaxed);
+    for (size_t age = formed; age-- > 0;) {
+        const unsigned long stamp = stamps[age];
+        SessionElement::ThreadSafeStruct* chunk = nullptr;
+        for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& candidate :
+             session->m_struct_pool) {
+            if (!candidate->m_free.load(std::memory_order::relaxed) &&
+                candidate->m_time_stamp == stamp &&
+                candidate->m_dispatch_generation == generation) {
+                chunk = candidate.get();
+                break;
+            }
+        }
+        // A chunk whose pre_process failed completed as zeros at its formation: nothing to run.
+        if (chunk == nullptr || !chunk->m_completion.claim_for_driver()) { continue; }
+        // The item's plan slot is this call's from here, its count given back behind the body,
+        // inside the entry and its lease (a removal's wait for the slot finds 0 once the call
+        // returns).
+        SessionElement::PlanSlot* const slot = chunk->take_slot();
+        run_inference(session, *chunk, slot, k_own, engine::StopSignal{});
+        if (slot != nullptr) { slot->release_chunk(); }
+        // DONE, stored by the thread that ran it: nobody waits for a chunk of the driver thread
+        // (CompletionWord::awaits_driver), so the semaphore is never touched.
+        chunk->m_completion.complete();
     }
 }
 
@@ -1582,6 +1628,11 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     // The word alone: a step that does not wait, and a chunk already done, end here.
     if (word.done()) { return WaitOutcome::Done; }
     if (deadline == k_no_wait) { return WaitOutcome::Deadline; }
+    // A chunk only the driver thread completes (a session on the driver thread, its chunk not run
+    // yet): no completion could end the wait, which would last to its deadline, or forever. The
+    // call that forms such a chunk runs it before it collects (run_batch), so no wait meets one;
+    // should one, it does not start.
+    if (word.awaits_driver()) { return WaitOutcome::Deadline; }
     // From here on the thread waits, outside RealtimeSanitizer's scope: an ordinary Hard entry
     // waits here, inside its ANIRA_NONBLOCKING call, under a driver ratio above 0.
     [[maybe_unused]] const detail::RtsanExempt exempt;
@@ -1692,6 +1743,13 @@ bool Core::pre_process(const std::shared_ptr<SessionElement>& session,
                 // enqueued, the path a full queue takes, so exactly one chunk was consumed and
                 // exactly one (silent) chunk will be produced.
                 session->complete_with_zeros(session->m_struct_pool[i]);
+            } else if (session->on_driver_thread()) {
+                // A session on the driver thread (inline execution): the chunk stays this
+                // thread's, which runs it behind the call's formation loop (run_batch). Ahead of
+                // both dispatch branches: such a session has no dispatch gate, and its chunks
+                // must not reach the inference queue either, a stateful model's least of all,
+                // whose inferences run one at a time, in order, on the session's own executor.
+                session->m_struct_pool[i]->m_completion.form_unclaimed();
             } else if (session->has_dispatch_gate()) {
                 // A stateful session carries its state across calls, so
                 // its tasks must execute strictly in order and never concurrently.
@@ -1946,6 +2004,14 @@ anira_status Core::call_engine(const SessionElement& session,
             slot.m_engine_state_epoch = chunk.m_state_epoch;
             reset_first = true;
         }
+        // An engine that does not promise real-time safety (a forced inline handler's, which its
+        // prepare warns about) runs its reset and process outside RealtimeSanitizer's scope:
+        // what it does there is its own, and everything of anira around the call stays checked.
+        // On an inference thread nothing is in the scope to begin with.
+        if (!slot.m_realtime_safe) {
+            [[maybe_unused]] const detail::RtsanExempt exempt;
+            return slot.m_prepared->run_own(ctx, reset_first);
+        }
         return slot.m_prepared->run_own(ctx, reset_first);
     }
     // k_unclaimed: the claim loop on the shared slots, never an own executor the handle has
@@ -1965,8 +2031,9 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
     }
     // The pass's jobs are ordinary jobs: some thread must be inside its loop to take them. A
     // pool's threads are once prepare_session() started them (natively it waits for that); a
-    // context without a pool has only its host's threads.
-    if (scheduler::InferenceThread::get_num_loop_active() == 0) {
+    // context without a pool has only its host's threads. A session on the driver thread runs
+    // its pass on this thread (warm_up_inference) and needs none.
+    if (!session->on_driver_thread() && scheduler::InferenceThread::get_num_loop_active() == 0) {
 #ifdef __EMSCRIPTEN__
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
                           "a warm-up needs a running inference thread, and no Worker of the "
@@ -2019,14 +2086,25 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
     // The pass is no stream: its chunks carry the epoch as it stands and open none, whatever
     // variants its plans run (the prepare that runs it starts the state over behind it).
     chunk->m_state_epoch = session->m_state_epoch;
-    if (session->has_dispatch_gate()) {
+    if (session->on_driver_thread()) {
+        // A session on the driver thread (inline execution): the pass runs its inference on this
+        // thread, on the session's own executor, as the batch runner runs a stream's chunk
+        // (run_batch: the hooks, the declared state's feed and capture, the engine call), timed
+        // here. Its figure stands in for the driver thread's, which no pass can measure. No
+        // inference thread takes part, and the chunk is done when the wait below looks at it.
+        SessionElement::PlanSlot* const slot = chunk->take_slot();
+        run_inference(session, *chunk, slot, k_own, engine::StopSignal{});
+        if (slot != nullptr) { slot->release_chunk(); }
+        chunk->m_completion.complete();
+    } else if (session->has_dispatch_gate()) {
         session->enqueue_pending_dispatch(chunk);
         try_dispatch_stateful(session);
     } else {
         enqueue_inference_or_drop(session, chunk);
     }
     // Its done signal, which every path of the job publishes exactly once (a drop at the enqueue
-    // completes it as zeros on this thread), waited for in slices of k_warm_up_kick: a gated
+    // completes it as zeros on this thread, and so does the run above), waited for in slices of
+    // k_warm_up_kick: a gated
     // session's job that found the dispatch gate still held (an inference thread signals a job
     // done before it frees the gate) is dispatched by that thread's look at the pending queue
     // behind its release: this thread's enqueue and that release cannot pass each other

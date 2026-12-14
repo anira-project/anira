@@ -742,6 +742,12 @@ anira_status process_tensors_wait_body(anira_handler& handler,
                                        const char* entry,
                                        const anira::SessionElement::PlanTable& plans,
                                        const size_t*& counts) noexcept {
+    // An inline handler's call runs its inferences itself and collects them: the nonblocking
+    // stem delivers its block, with or without an inference thread, and nothing waits.
+    if (handler.m_manager->session().on_driver_thread()) {
+        counts = handler.m_manager->process_nowait(inputs, outputs, &plans);
+        return block_status(handler);
+    }
     if (!anira::scheduler::InferenceThread::any_loop_active()) {
         counts = handler.m_manager->process_nowait(inputs, outputs, &plans);
         rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
@@ -763,6 +769,11 @@ anira_status pop_tensors_wait_body(anira_handler& handler,
                                    const char* entry,
                                    const anira::SessionElement::PlanTable& plans,
                                    const size_t*& counts) noexcept {
+    // As process_tensors_wait_body: an inline handler's pop never waits.
+    if (handler.m_manager->session().on_driver_thread()) {
+        counts = handler.m_manager->pop_data_nowait(outputs, &plans);
+        return block_status(handler);
+    }
     if (!anira::scheduler::InferenceThread::any_loop_active()) {
         counts = handler.m_manager->pop_data_nowait(outputs, &plans);
         rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
@@ -1075,18 +1086,20 @@ void check_buffer_specs(const anira_model_config& model) {
 // checked against where its phases run. Every filled phase the contract runs on the driver
 // thread must carry its bit. Under a Hard contract (the only contract of this pre-release)
 // those are pre_process, post_process and reset (the reset right before the first pre_process
-// of a new stream); the two hooks run on an inference thread and need no promise. The default
-// bodies are real-time by construction, so a NULL slot needs nothing, and a promised phase that
-// is not filled is no error. anira's own side stays real-time whatever the bits say.
-void check_realtime_phases(const anira::capi::ProcessorCarrier* processor) {
+// of a new stream); under inline execution (`inline_execution`) before_inference and
+// after_inference join them, since the driver thread runs a call's inferences, hooks included.
+// Under worker execution the two hooks run on an inference thread and need no promise. The
+// default bodies are real-time by construction, so a NULL slot needs nothing, and a promised
+// phase that is not filled is no error. anira's own side stays real-time whatever the bits say.
+void check_realtime_phases(const anira::capi::ProcessorCarrier* processor, bool inline_execution) {
     if (processor == nullptr) { return; }
     const anira_processor_desc& desc = processor->desc();
-    struct DrivingPhase {
+    struct DriverPhase {
         anira_phase m_phase;
         bool m_filled;
         const char* m_bit;  // the bit's spelling, for the message
     };
-    const std::array<DrivingPhase, 3> driving{{
+    const std::array<DriverPhase, 5> on_driver{{
         {.m_phase = ANIRA_PHASE_PRE_PROCESS,
          .m_filled = desc.pre_process != nullptr,
          .m_bit = "ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS)"},
@@ -1096,17 +1109,26 @@ void check_realtime_phases(const anira::capi::ProcessorCarrier* processor) {
         {.m_phase = ANIRA_PHASE_RESET,
          .m_filled = desc.reset != nullptr,
          .m_bit = "ANIRA_PHASE_BIT(ANIRA_PHASE_RESET)"},
+        {.m_phase = ANIRA_PHASE_BEFORE_INFERENCE,
+         .m_filled = inline_execution && desc.before_inference != nullptr,
+         .m_bit = "ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE)"},
+        {.m_phase = ANIRA_PHASE_AFTER_INFERENCE,
+         .m_filled = inline_execution && desc.after_inference != nullptr,
+         .m_bit = "ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE)"},
     }};
-    for (const DrivingPhase& phase : driving) {
+    for (const DriverPhase& phase : on_driver) {
         if (!phase.m_filled || (desc.realtime_phases & ANIRA_PHASE_BIT(phase.m_phase)) != 0) {
             continue;
         }
+        const bool hook = phase.m_phase == ANIRA_PHASE_BEFORE_INFERENCE ||
+                          phase.m_phase == ANIRA_PHASE_AFTER_INFERENCE;
         const std::string word = anira::capi::phase_word(phase.m_phase);
         std::string message = "the processor: ";
         message += word;
-        message +=
-            " is filled and runs on the driver thread under a Hard contract, which requires its "
-            "bit, ";
+        message += hook ? " is filled and runs on the driver thread under inline execution "
+                          "(ANIRA_EXECUTION_INLINE), which requires its bit, "
+                        : " is filled and runs on the driver thread under a Hard contract, "
+                          "which requires its bit, ";
         message += phase.m_bit;
         message += ", in anira_processor_desc.realtime_phases (the processor's promise that ";
         message += word;
@@ -1520,12 +1542,14 @@ void check_providers(const anira_context& context,
 // canonical name; the export's name where the row's tensors record names the slot, else
 // empty, so that the load binds by the canonical name where its engine has one and by
 // position otherwise; the engine's extents under the row's layout; the spec's dtype), the
-// shared slots. Everything copied: a pooled loaded model never aliases this handler's
+// shared slots (none for a stateful handler or an inline one, `hard` the Hard half the handler
+// is prepared under). Everything copied: a pooled loaded model never aliases this handler's
 // configuration. The contract's warm-up is no part of it: it runs at prepare, through the
 // session, and every executor warms up once when it is made (ExecutorLoaded::k_creation_warm_up).
 anira::engine::Model model_of_row(const anira_model_config& model,
                                   const anira::capi::ModelEntry& row,
-                                  const anira::capi::Derived& derived) {
+                                  const anira::capi::Derived& derived,
+                                  const anira::capi::HardContract& hard) {
     anira::engine::Model record;
     record.m_engine = row.m_engine;
     record.m_engine_id = row.m_engine_id;
@@ -1572,8 +1596,11 @@ anira::engine::Model model_of_row(const anira_model_config& model,
     // reads the same count (0 says: the handlers of this model run on what their prepare
     // builds). The model config says whether its handlers are stateful (a stateful model, a
     // declared State pair), so every handler of one variant is of one kind and the pool shares
-    // one loaded model between them, prepared per handler.
-    record.m_instances = derived.m_stateful ? 0U : model.m_max_instances;
+    // one loaded model between them, prepared per handler. An inline handler runs every
+    // inference on the executor its prepare builds too, and builds no shared slot it would never
+    // use: a worker and an inline handler of one stateless model load it twice (another record).
+    record.m_instances =
+        derived.m_stateful || anira::capi::runs_on_driver_thread(hard) ? 0U : model.m_max_instances;
     return record;
 }
 
@@ -1602,7 +1629,7 @@ void append_plan_requests(const anira_handler& handler,
         const anira::capi::ModelEntry& row = model.m_models[row_index];
         anira::engine::PlanRequest request;
         request.m_variant = static_cast<uint32_t>(variant_index);
-        request.m_model = model_of_row(model, row, derived);
+        request.m_model = model_of_row(model, row, derived, *handler.m_contract.hard());
         // The provider is the plan's, part of the pool key: two providers of one row are two
         // loaded models, and so are two option sets of the context for one backend (the
         // "provider_options" extension of the handler's context config).
@@ -1779,6 +1806,40 @@ void build_plans(anira_handler& handler, const anira::capi::HardContract& hard) 
             ANIRA_ERROR_INTERNAL,
             "handler: the session refused the initial plan " + std::to_string(initial));
     }
+}
+
+// The Warning of an inline prepare whose plans run on engines without the real-time promise
+// (ANIRA_ENGINE_FLAG_REALTIME_SAFE in the loaded model's flags, SessionElement::PlanSlot::
+// m_realtime_safe): the contract forced inline, so they run, and one record names every such
+// plan, since their reset and process run on the driver thread with nothing promised, outside
+// RealtimeSanitizer's scope (Core::run_inference). Nothing when every engine promised.
+void warn_unpromised_engines([[maybe_unused]] const anira_handler& handler) {
+#ifdef ENABLE_LOGGING
+    const anira::SessionElement& session = handler.m_manager->session();
+    std::string plans;
+    size_t count = 0;
+    for (size_t plan = 0; plan < session.m_plans.size() && plan < handler.m_plans.size(); ++plan) {
+        const std::shared_ptr<anira::SessionElement::PlanSlot>& slot = session.m_plans[plan];
+        if (slot == nullptr || slot->m_realtime_safe) { continue; }
+        const anira_plan_info& info = handler.m_plans[plan].m_info;
+        plans += count++ == 0 ? "" : ", ";
+        plans += std::to_string(plan) + " (" +
+                 anira::capi::backend_label(static_cast<anira_engine>(info.engine),
+                                            info.engine_id != nullptr ? info.engine_id : "",
+                                            static_cast<anira_provider>(info.provider),
+                                            info.provider_id != nullptr ? info.provider_id : "") +
+                 ")";
+    }
+    if (count == 0) { return; }
+    ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                      "anira_handler_prepare: execution inline on %s without "
+                      "ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan%s %s: the engine's reset and process "
+                      "run on the driver thread, where they may allocate, lock or block, outside "
+                      "RealtimeSanitizer's scope",
+                      count == 1 ? "an engine" : "engines",
+                      count == 1 ? "" : "s",
+                      plans.c_str());
+#endif
 }
 
 // A slot row of the report: the declared host-end domain of the tensor (the contract's,
@@ -2289,7 +2350,8 @@ void set_real_time(anira_plan_info& info,
 }
 
 // The inferences of one plan that run at once (anira_plan_info.rt_parallel): 1 for a stateful
-// session, else the shared instances of the plan's loaded model (`loaded`): the max_instances
+// session and for an inline one (its driver thread runs a call's inferences one after the
+// other), else the shared instances of the plan's loaded model (`loaded`): the max_instances
 // its variant declares, as the core resolved it and clamped it to the pool when it built the
 // plan. The row reads the model's count because that is the plan's own fact: the instances its
 // jobs claim. The variants of a shared handler declare one value (the form rule,
@@ -2301,7 +2363,7 @@ void set_real_time(anira_plan_info& info,
 // than the playing session's count, and its row carries the model's.
 uint32_t parallel_of(const anira::SessionElement& session,
                      const anira::engine::Loaded* loaded) noexcept {
-    if (session.stateful() || loaded == nullptr) {
+    if (session.stateful() || session.on_driver_thread() || loaded == nullptr) {
         return std::max<uint32_t>(session.m_num_instances, 1);
     }
     return std::max<uint32_t>(loaded->model().m_instances, 1);
@@ -2994,14 +3056,16 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
-    // The driver ratio as this prepare resolves it (validate refused Async): the snapshot holds
-    // the share the session, the latency calculation and a later add_variant read, and
-    // anira_handler_get_driver_ratio answers it.
+    // The execution as the contract forces it (worker or inline; validate refused Async and any
+    // other value), then the driver ratio as this prepare resolves it under that execution: the
+    // snapshot holds the share the session, the latency calculation and a later add_variant
+    // read, and anira_handler_get_driver_ratio answers it.
     snapshot.hard()->m_driver_ratio =
-        anira::capi::resolved_driver_ratio(snapshot.hard()->m_driver_ratio);
+        anira::capi::resolved_driver_ratio(snapshot.hard()->m_driver_ratio,
+                                           snapshot.hard()->m_execution);
     const anira::capi::HardContract& hard = *snapshot.hard();
     check_buffer_specs(model);
-    check_realtime_phases(processor);
+    check_realtime_phases(processor, anira::capi::runs_on_driver_thread(hard));
     const anira::RingDtypes ring_dtypes = anira::capi::ring_dtypes_of(snapshot, model);
     check_host_blocks(hard);
     check_miss_policy(hard, model, derived, ring_dtypes);
@@ -3099,6 +3163,9 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
         &handler);
     // The report's plan rows and the initial selection, on the session before it is prepared.
     build_plans(handler, prepared_hard);
+    // A forced inline execution runs on every engine, and warns about each one that does not
+    // promise real-time safety.
+    if (anira::capi::runs_on_driver_thread(prepared_hard)) { warn_unpromised_engines(handler); }
 
     // The session sized for an inference time: the session's prepare (its structs, its rings in
     // their stream ports, the latency), the processor bound to it, and what the driver thread
@@ -3168,9 +3235,13 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // every plan has one (no pass: this is the only sizing), else for the pass the smallest
     // figure there is above the sizing's instant-inference tolerance (LatencyCalculator::
     // pass_sizing_ms: it sizes the session as every figure below the first struct edge does, so
-    // the second sizing below usually keeps the entry count).
-    double first_budget_ms = prepared_hard.m_budget_ms;
-    if (measured) {
+    // the second sizing below usually keeps the entry count). An inline session is sized at an
+    // inference time of 0 both times: a call collects its own inferences, so the latency has no
+    // queue term, the entry count never moves and the user code is prepared once; the rows keep
+    // the plans' budgets and figures, which the verdict reads.
+    const bool inline_execution = anira::capi::runs_on_driver_thread(prepared_hard);
+    double first_budget_ms = inline_execution ? 0.0 : prepared_hard.m_budget_ms;
+    if (measured && !inline_execution) {
         first_budget_ms = anira::LatencyCalculator::pass_sizing_ms(prepared_hard);
         if (!figures.m_pass) {
             for (const PlanMeasurement& known : figures.m_measurements) {
@@ -3287,7 +3358,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
         // model's engine is reset at the stream's first inference) and rebuilds the struct pool, so
         // nothing of the pass survives in it; the processor binds again.
         const uint32_t pass_entries = handler.m_num_entries.load(std::memory_order_relaxed);
-        size_session(measured ? slowest_ms : prepared_hard.m_budget_ms);
+        size_session(inline_execution ? 0.0 : measured ? slowest_ms : prepared_hard.m_budget_ms);
         // The user code saw the record of the pass's sizing: when the entry count moved, it is
         // unprepared and prepared again with the final one (the documented re-prepare sequence,
         // inside this one call). Below the first struct edge nothing moves, and the first prepare
