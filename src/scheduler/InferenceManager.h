@@ -381,13 +381,13 @@ public:
      * @brief The 2.x deadline pop over host tensors
      *
      * Registers the output demand (a generator is submitted here), then waits until
-     * `wait_until` for the block on the session's semaphore by the block rule
-     * (wait_for_block(); time_point::max() is no deadline: every chunk in flight) and pops.
-     * A session without a driver ratio has no semaphore to wait on: nothing is waited for and
-     * nothing is collected, the call pops what the receive rings hold, and the site
-     * RtSite::WaitWithoutSemaphore records it once. The 2.x
-     * face's deadline pop; pop_data_wait() is the 3.x form, which waits by either primitive
-     * and reports how the wait ended.
+     * `wait_until` for the block by the block rule (wait_for_block(), by the handler's
+     * driver_wait; time_point::max() is no deadline: every chunk in flight) and pops. As in 2.x
+     * a session without a driver ratio (2.x's blocking ratio) waits for nothing and collects
+     * nothing: the call pops what the receive rings hold, and the site
+     * RtSite::DeadlinePopWithoutRatio records it once. The 2.x face's deadline pop;
+     * pop_data_wait() is the 3.x form, which waits under any ratio and reports how the wait
+     * ended.
      *
      * @param outputs One tensor per output slot (see "The tensor stems")
      * @param wait_until Time point until which the call waits for the result

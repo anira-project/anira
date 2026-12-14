@@ -289,8 +289,14 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   was set. Above 0 the ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of its period (a pop: of ``host_block_max``'s), and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
-  never waits. It selects the completion primitive at prepare (a semaphore above 0, a backoff poll
-  otherwise). It replaces the alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
+  never waits. It replaces the alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
+- **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:
+  ``"blocking"`` or ``"spin_backoff"``): how the driver thread waits for a result, under a driver
+  ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
+  ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore;
+  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, polls with the backoff. ``Hard{}`` leaves
+  it unset (``std::nullopt``), which keeps the platform's default; ``hard()`` reads the stored one
+  back. How the inference threads wait for work is the context's (:doc:`context`).
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per
   Streamed tensor, by canonical name, where it differs from the model's. Nothing converts: it needs
   a processor that converts (:ref:`usage-dtypes`).

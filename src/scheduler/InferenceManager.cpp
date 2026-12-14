@@ -437,7 +437,8 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
     const size_t in_flight = m_session->m_time_stamps.size();
     if (!m_session->m_input_driven) { submit(nullptr); }
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
-    if (m_session->uses_semaphore()) {
+    // 2.x waited only under a blocking ratio, the driver ratio; the primitive is driver_wait's.
+    if (m_session->m_hard.m_driver_ratio > 0.0) {
         // A deadline is a bounded wait, the block rule; time_point::max() is none, every chunk.
         if (wait_until == Core::k_forever) {
             static_cast<void>(Core::wait_for_every_chunk(m_session));
@@ -445,10 +446,10 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
             static_cast<void>(wait_for_block(outputs, wait_until, formed));
         }
     } else {
-        ANIRA_LOG_RT_ERROR_ONCE(RtSite::WaitWithoutSemaphore,
+        ANIRA_LOG_RT_ERROR_ONCE(RtSite::DeadlinePopWithoutRatio,
                                 log_group::k_scheduler,
-                                "The contract has no driver ratio and does not use "
-                                "semaphores for data acquisition, cannot wait for data!");
+                                "The contract has no driver ratio: the 2.x deadline pop does not "
+                                "wait for data!");
     }
     return process_output(outputs,
                           m_output_counts.data(),

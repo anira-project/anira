@@ -222,7 +222,9 @@ Options
 ``waitMs``
    0 (the default): never wait, a live context. Above 0: wait up to this long per quantum for its
    inference, an offline render; the Workers must run, so ``await context.ready()`` first (a
-   prepare that warms up awaited it already).
+   prepare that warms up awaited it already). The worklet may not block: the wait spins, as every
+   wait of the driver thread on the web (the contract's ``driverWait``, always
+   ``ANIRA_WAIT_SPIN_BACKOFF`` here, :ref:`usage-driver-wait`).
 ``workletModules``
    Modules the context's ``audioWorklet`` loads before the node: the worklet side of the
    handler's JavaScript processor (:doc:`custom_pre_post_processing`), bundled into one file each.

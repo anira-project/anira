@@ -109,8 +109,17 @@ struct ModelEntry {
     }
 };
 
+/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING
+/// natively, SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's
+/// main thread) may not block.
+#ifdef __EMSCRIPTEN__
+inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_SPIN_BACKOFF;
+#else
+inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_BLOCKING;
+#endif
+
 /// The Hard (real-time) half of a contract: the host blocks, the budget, the warmup, the miss
-/// policy and the driver ratio, which the session reads by reference.
+/// policy, the driver ratio and the driver's wait, which the session reads by reference.
 /// Namespace-level (not nested in anira_contract): clang parses a nested class's default
 /// member initializers only once the enclosing class is complete, which would leave
 /// std::variant without a default constructor.
@@ -136,6 +145,11 @@ struct HardContract {
     /// snapshot holds it resolved (resolved_driver_ratio), so the session, the latency
     /// calculation and an added variant read a share from 0 to 1.
     double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
+    /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the JSON
+    /// key "driver_wait"): the platform's default (k_default_driver_wait) until a setter or a
+    /// contract file sets it. The handler's snapshot holds it resolved (resolved_driver_wait),
+    /// which Core::wait_for_chunk reads through the session and the plan slots report.
+    anira_wait_strategy m_driver_wait = k_default_driver_wait;
     /// What the model's state is when the stream moves to a plan of another variant
     /// (anira_contract_hard_set_variant_state, the JSON key "variant_state"): FRESH, the
     /// default, re-initialises the declared State pairs and resets the plan's exclusive engine
@@ -181,6 +195,15 @@ bool valid_driver_ratio(double ratio) noexcept;
 /// explicit share as it is, ANIRA_DRIVER_RATIO_AUTO 0 under worker execution (the one
 /// execution there is), where the ordinary entries wait for nothing.
 double resolved_driver_ratio(double ratio) noexcept;
+
+/// The driver_wait rule of anira_contract_hard_set_driver_wait, shared by the C setter, the JSON
+/// loader and the validator: an anira_wait_strategy, SPIN_BACKOFF or BLOCKING.
+bool valid_driver_wait(anira_wait_strategy wait) noexcept;
+
+/// What a prepare resolves a contract's driver_wait to, the value its snapshot holds: the
+/// contract's strategy as it is natively; SPIN_BACKOFF on WebAssembly, where the driver thread
+/// may not block (a BLOCKING there is always one the host set: the prepare logs it as Info).
+anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
 /// The Async half of a contract.
 struct AsyncContract {

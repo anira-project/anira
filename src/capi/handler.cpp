@@ -1993,8 +1993,12 @@ void append_report_rows(anira_plan_report& report,
                         const anira_contract& snapshot,
                         const std::vector<anira::capi::ExtConsumer>& consumers,
                         const anira::capi::HostDomains& host_domains) {
-    // The strategy the pool runs, first-wins across users: the handler's session is a user.
-    const anira_wait_strategy wait = anira::Core::get_wait_strategy();
+    // How the driver thread waits for a completion on a host edge: the handler's driver_wait as
+    // the prepare resolved it into the snapshot (the inference threads' strategy is the
+    // context's, which no slot reports).
+    const anira_wait_strategy wait = snapshot.hard() != nullptr
+                                         ? snapshot.hard()->m_driver_wait
+                                         : anira::capi::k_default_driver_wait;
     const anira_model_config& model = handler.m_pipeline.m_variants[plan.m_variant];
     const anira::capi::Derived& derived = handler.m_variant_derived[plan.m_variant];
     report.m_plans.push_back(plan.m_info);
@@ -2999,6 +3003,18 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // anira_handler_get_driver_ratio answers it.
     snapshot.hard()->m_driver_ratio =
         anira::capi::resolved_driver_ratio(snapshot.hard()->m_driver_ratio);
+    // The driver's wait likewise: what Core::wait_for_chunk reads through the session and the
+    // plan slots report. On WebAssembly a BLOCKING spins: a stored BLOCKING there is always one
+    // the host set (the setter, a contract file, TypeScript's driverWait), so the record appears
+    // only where the host asked for it.
+    const anira_wait_strategy asked_wait = snapshot.hard()->m_driver_wait;
+    snapshot.hard()->m_driver_wait = anira::capi::resolved_driver_wait(asked_wait);
+    if (snapshot.hard()->m_driver_wait != asked_wait) {
+        ANIRA_LOG_INFO(anira::log_group::k_capi,
+                       "driver_wait ANIRA_WAIT_BLOCKING resolves to ANIRA_WAIT_SPIN_BACKOFF on "
+                       "WebAssembly: the driver thread (the audio worklet, the page's main thread) "
+                       "may not block, so its waits spin");
+    }
     const anira::capi::HardContract& hard = *snapshot.hard();
     check_buffer_specs(model);
     check_realtime_phases(processor);

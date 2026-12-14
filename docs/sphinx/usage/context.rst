@@ -30,8 +30,9 @@ The configuration
 - **Threads:** ``threads(n, wait)``. ``ANIRA_THREADS_AUTO`` (the default) is half the hardware
   threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy
   (``ANIRA_WAIT_SPIN_BACKOFF``, the default, or ``ANIRA_WAIT_BLOCKING``) is what an idle inference
-  thread does: :doc:`../architecture` compares the two, and :ref:`usage-backoff` says how the
-  first one backs off.
+  thread does, and nothing else: :doc:`../architecture` compares the two, and
+  :ref:`usage-backoff` says how the first one backs off. How the driver thread waits for a result
+  is the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`).
 - **Logging:** ``log_level``, ``log_drain``, ``log_queue_capacity``, ``log_flags``,
   ``log_sink(callback, user_data)``, or all at once with ``log(desc)``; :doc:`../logging` says what
   each does.
@@ -50,8 +51,10 @@ How an idle inference thread backs off
 --------------------------------------
 
 Under ``ANIRA_WAIT_SPIN_BACKOFF`` an idle inference thread looks for a job, and between two empty
-looks it backs off by one schedule (``src/utils/Backoff.h``), which the engine room's wait for a
-free instance of a model and anira's short spin locks share:
+looks it backs off by one schedule (``src/utils/Backoff.h``), which the driver thread's wait under
+``driver_wait`` ``ANIRA_WAIT_SPIN_BACKOFF`` (every sleep no longer than the time left to its
+deadline), the engine room's wait for a free instance of a model and anira's short spin locks
+share:
 
 1. 16 looks at once, then 128 with a CPU pause hint before each: a few microseconds of spinning,
    which takes a job that comes right behind the last one;

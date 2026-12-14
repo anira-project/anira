@@ -183,6 +183,19 @@ double resolved_driver_ratio(double ratio) noexcept {
     return ratio == ANIRA_DRIVER_RATIO_AUTO ? 0.0 : ratio;
 }
 
+bool valid_driver_wait(anira_wait_strategy wait) noexcept {
+    return valid_wait_strategy(wait);
+}
+
+anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept {
+#ifdef __EMSCRIPTEN__
+    static_cast<void>(wait);
+    return ANIRA_WAIT_SPIN_BACKOFF;
+#else
+    return wait;
+#endif
+}
+
 }  // namespace anira::capi
 
 // ==== registry ==============================================================================
@@ -436,6 +449,17 @@ anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_contract* con
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!anira::capi::valid_driver_ratio(ratio)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     hard->m_driver_ratio = ratio;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_hard_set_driver_wait(anira_contract* contract,
+                                                            anira_wait_strategy wait) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_driver_wait(wait)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    hard->m_driver_wait = wait;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1465,6 +1489,16 @@ anira_status ANIRA_CALL anira_contract_hard_driver_ratio(const anira_contract* c
     const anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
     *ratio = hard->m_driver_ratio;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_hard_driver_wait(const anira_contract* contract,
+                                                        anira_wait_strategy* wait) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr || wait == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *wait = hard->m_driver_wait;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

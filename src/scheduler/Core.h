@@ -460,18 +460,6 @@ public:
     static unsigned int get_num_handlers();
 
     /**
-     * @brief The wait strategy the pool runs: the first user's
-     *
-     * Read under the lifecycle lock, from a control thread. ANIRA_WAIT_SPIN_BACKOFF without
-     * a core or without users (the configuration in effect is meaningful only while a
-     * user exists). What anira_plan_slot.wait_strategy reports: the strategy in effect,
-     * not the one a later context or session requested.
-     *
-     * @return The wait strategy of the configuration in effect
-     */
-    static anira_wait_strategy get_wait_strategy();
-
-    /**
      * @brief Size of the inference thread pool right now (0 without a core, before the
      * first prepared session and for a configuration that brings its own threads);
      * what anira_num_inference_threads reports.
@@ -728,14 +716,17 @@ public:
      *
      * Reads the chunk's completion word first: a chunk already done, and every chunk under
      * k_no_wait, costs one load and nothing else. Otherwise it kicks a gated session's
-     * dispatch chain (no submission comes while this thread waits) and waits by the session's
-     * primitive: on the chunk's semaphore when the contract's driver ratio is above 0
-     * (SessionElement::uses_semaphore; CompletionWord::wait_until, which touches the semaphore
-     * only as the chunk's registered waiter), in slices of at most k_wait_slice; else polling
-     * the word with the backoff, every sleep no longer than the time the deadline leaves
-     * (detail::Backoff::pause(limit)). On WebAssembly the wait spins on the pause hint and
-     * never sleeps or blocks (the audio worklet and the main thread may not), whatever the
-     * primitive. Between two slices or polls it checks InferenceThread::any_loop_active().
+     * dispatch chain (no submission comes while this thread waits) and waits by the handler's
+     * driver_wait as the prepare resolved it (the session's contract): the one place the driver
+     * thread's primitive is chosen. ANIRA_WAIT_BLOCKING sleeps on the chunk's semaphore
+     * (CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
+     * waiter), in slices of at most k_wait_slice; ANIRA_WAIT_SPIN_BACKOFF polls the word with
+     * the backoff, every sleep no longer than the time the deadline leaves
+     * (detail::Backoff::pause(limit)). On WebAssembly the resolved strategy is always
+     * SPIN_BACKOFF, and the wait spins on the pause hint and never sleeps or blocks (the audio
+     * worklet and the main thread may not). Between two slices or polls it checks
+     * InferenceThread::any_loop_active(). The context's strategy, the inference threads' wait
+     * for work, plays no part.
      *
      * @param session The session the chunk belongs to
      * @param chunk The chunk, formed and in flight

@@ -10,6 +10,7 @@
 #include <anira/abi/tensor.h>
 #include <anira/abi/thread.h>
 
+#include <anira/anira.hpp>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -94,19 +95,21 @@ public:
     std::atomic<int> m_entered{0};
 };
 
-/// A handler over the mono stream on a gate engine, prepared with a driver ratio (its waits sleep
-/// on the chunks' semaphores) or without one (its waits poll the words), `hops` hops per block,
-/// on a context of `threads` inference threads (0: none, a HostLoop may serve it).
+/// A handler over the mono stream on a gate engine, prepared with the driver's wait
+/// `driver_wait` (BLOCKING: its waits sleep on the chunks' semaphores; SPIN_BACKOFF: they poll
+/// the words) and a driver ratio of 0.5, `hops` hops per block, on a context of `threads`
+/// inference threads (0: none, a HostLoop may serve it).
 struct WaitRig {
-    explicit WaitRig(double driver_ratio, uint32_t threads = 2, size_t hops = 1)
+    explicit WaitRig(anira_wait_strategy driver_wait, uint32_t threads = 2, size_t hops = 1)
         : m_context(threads), m_block(hops * anira_test::k_block) {
-        EXPECT_EQ(m_handler.prepare(anira_test::explicit_contract(static_cast<uint32_t>(m_block),
-                                                                  anira_test::k_rate,
-                                                                  ANIRA_MISS_ZEROS,
-                                                                  driver_ratio,
-                                                                  5.0)),
-                  ANIRA_OK)
-            << m_handler.m_err.message;
+        anira::ContractHandle contract =
+            anira_test::explicit_contract(static_cast<uint32_t>(m_block),
+                                          anira_test::k_rate,
+                                          ANIRA_MISS_ZEROS,
+                                          0.5,
+                                          5.0);
+        contract.hard_driver_wait(driver_wait);
+        EXPECT_EQ(m_handler.prepare(contract), ANIRA_OK) << m_handler.m_err.message;
         m_session = anira_test::session_of(m_handler.m_handler);
     }
 
@@ -143,7 +146,7 @@ struct WaitRig {
     std::shared_ptr<SessionElement> m_session;
 };
 
-class WaitForChunk : public ::testing::TestWithParam<double> {};
+class WaitForChunk : public ::testing::TestWithParam<anira_wait_strategy> {};
 
 }  // namespace
 
@@ -188,12 +191,12 @@ TEST_P(WaitForChunk, ADeadlineThatPassedGivesUpWithoutASemaphoreCall) {
 }
 
 // A wait that began before its chunk completed ends when the chunk completes: under the wait
-// ratio the driver thread sleeps on the chunk's semaphore (its WAITER bit, one release), without
-// one it polls the word (no semaphore call at all).
+// driver_wait BLOCKING the driver thread sleeps on the chunk's semaphore (its WAITER bit, one
+// release), under SPIN_BACKOFF it polls the word (no semaphore call at all).
 TEST_P(WaitForChunk, AWaitEndsWhenItsChunkCompletes) {
     WaitRig rig(GetParam());
     ASSERT_NE(rig.m_session, nullptr);
-    const bool sleeps = GetParam() > 0.0;
+    const bool sleeps = GetParam() == ANIRA_WAIT_BLOCKING;
     rig.m_gate.m_open.store(false);
     ASSERT_FALSE(ANIRA_FAILED(rig.push()));
     SessionElement::ThreadSafeStruct* const chunk = rig.in_flight();
@@ -240,10 +243,10 @@ TEST_P(WaitForChunk, WithoutAnInferenceThreadItEndsLongBeforeItsDeadline) {
 
 INSTANTIATE_TEST_SUITE_P(Primitives,
                          WaitForChunk,
-                         ::testing::Values(0.0, 0.5),
-                         [](const ::testing::TestParamInfo<double>& info) {
-                             return info.param > 0.0 ? std::string("Semaphore")
-                                                     : std::string("Backoff");
+                         ::testing::Values(ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING),
+                         [](const ::testing::TestParamInfo<anira_wait_strategy>& info) {
+                             return info.param == ANIRA_WAIT_BLOCKING ? std::string("Semaphore")
+                                                                      : std::string("Backoff");
                          });
 
 // A wait asleep on its chunk's semaphore notices an inference thread that left its loop at the
@@ -252,7 +255,7 @@ INSTANTIATE_TEST_SUITE_P(Primitives,
 // the gate opened. The thread finishes the first chunk and leaves without the second, and the
 // wait ends with NoThread instead of sleeping to its deadline.
 TEST(WaitForChunkSemaphore, ASleepingWaitNoticesAThreadThatLeftItsLoop) {
-    WaitRig rig(/*driver_ratio=*/0.5, /*threads=*/0, /*hops=*/2);
+    WaitRig rig(ANIRA_WAIT_BLOCKING, /*threads=*/0, /*hops=*/2);
     ASSERT_NE(rig.m_session, nullptr);
     HostLoop loop(rig.m_context.m_context);
     rig.m_gate.m_open.store(false);
@@ -285,7 +288,7 @@ TEST(WaitForChunkSemaphore, ASleepingWaitNoticesAThreadThatLeftItsLoop) {
 // chunk on a closed gate while the pass's chunk waits in the queue behind it; the thread is asked
 // to stop and the gate opened, and it leaves without the pass's chunk.
 TEST(WarmUpPass, APassWhoseInferenceThreadsLeaveFailsAtOnce) {
-    WaitRig busy(/*driver_ratio=*/0.5, /*threads=*/0);
+    WaitRig busy(ANIRA_WAIT_BLOCKING, /*threads=*/0);
     ASSERT_NE(busy.m_session, nullptr);
     HostLoop loop(busy.m_context.m_context);
     anira_test::GateEngine gate;

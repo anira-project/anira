@@ -113,7 +113,8 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
   ``dtype`` and ``ring_dtype`` (0 without a ring), ``window``, ``hop`` and ``window_derived`` (0 on a
   slot without a window), the edge: ``from_domain`` / ``to_domain``, ``edge_class`` and
-  ``moved_by`` with its reason (:ref:`usage-edges`), the core's wait strategy, recipe ``"host"``.
+  ``moved_by`` with its reason (:ref:`usage-edges`), ``wait_strategy`` (the handler's
+  ``driver_wait`` as the prepare resolved it, :ref:`usage-driver-wait`), recipe ``"host"``.
 - **One** ``anira_plan_ext`` **per extension** a plan consumes, naming its consumer.
 
 ``report.find(query)`` (``anira_plan_report_find``) finds the first plan, in dense-index order,
@@ -215,7 +216,7 @@ record per plan, per slot and per consumed extension.
     anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans): not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
     anira_handler_prepare: plan report: plans 2, input slots 1, output slots 1, selected plan 0
     anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, budget 1.842 ms (measured), memory unified
-    anira_handler_prepare: plan 0: input 0 'audio_in': host -> host, edge zero_copy (allocate zero_copy), moved by none, wait spin_backoff, recipe host, dtype float32, ring float32, window 13844, hop 512, bound by position
+    anira_handler_prepare: plan 0: input 0 'audio_in': host -> host, edge zero_copy (allocate zero_copy), moved by none, wait blocking, recipe host, dtype float32, ring float32, window 13844, hop 512, bound by position
     ...
 
 A slot line names how a window was chosen where the spec did not fix it: ``derived from the Time
