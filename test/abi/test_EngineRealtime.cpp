@@ -32,6 +32,7 @@
 #include "../../extras/models/BypassEngine.h"
 #include "../../extras/models/hybrid-nn/HybridNNProcessor.h"
 #include "../../extras/models/model_files.h"
+#include "capi/validate.h"
 #include "engines/Adapter.h"
 #include "handler_support.h"
 #include "scheduler/SessionElement.h"
@@ -55,11 +56,10 @@ bool promises(anira_engine engine) {
            k_promising_built_in_engines.end();
 }
 
-/// The inferences of one run of the test's driver thread: how many it ran, how many did not
-/// return ANIRA_OK and the first status of those.
+/// The inferences of one run of the test's driver thread: how many returned ANIRA_OK, and the
+/// status of the first that did not.
 struct CallTally {
-    size_t m_calls = 0;
-    size_t m_failed = 0;
+    size_t m_ok = 0;
     anira_status m_first_failure = ANIRA_OK;
 };
 
@@ -75,6 +75,7 @@ struct CallTally {
 /// the first call (a stream's start) and halfway (a reset). Inside a nonblocking function: under
 /// RealtimeSanitizer an allocation, a lock or an intercepted system call aborts. No gtest
 /// assertion in here: a failing one allocates.
+// TODO(#261, #266): run the one inference body (#261) and the inline call (#266) here instead.
 CallTally drive_engine_calls(SessionElement& session,
                              SessionElement::PlanSlot& slot,
                              size_t count) noexcept ANIRA_NONBLOCKING {
@@ -99,10 +100,10 @@ CallTally drive_engine_calls(SessionElement& session,
             status = slot.m_prepared->run(ctx, reset_first);
         }
         if (status == ANIRA_OK) { status = session.m_processor.after_inference(chunk); }
-        ++tally.m_calls;
-        if (status != ANIRA_OK) {
-            if (tally.m_failed == 0) { tally.m_first_failure = status; }
-            ++tally.m_failed;
+        if (status == ANIRA_OK) {
+            ++tally.m_ok;
+        } else if (tally.m_first_failure == ANIRA_OK) {
+            tally.m_first_failure = status;
         }
     }
     return tally;
@@ -111,12 +112,14 @@ CallTally drive_engine_calls(SessionElement& session,
 #pragma clang diagnostic pop
 #endif
 
-/// A bundled model file, its contract file, the hop of its anchored stream and whether it runs
-/// behind HybridNNProcessor (the windows of the HybridNN model).
+/// A bundled model file, its contract file, the hop of its anchored stream (which PlanRig checks
+/// against the one the handler derived, so that a model file whose window moves fails here rather
+/// than moving the host blocks) and whether it runs behind HybridNNProcessor (the windows of the
+/// HybridNN model).
 struct BundledModel {
     const char* m_model_json;
     const char* m_contract_json;
-    uint32_t m_hop;
+    int64_t m_hop;
     bool m_hybridnn_processor = false;
 };
 
@@ -164,6 +167,13 @@ public:
         return (plan().m_loaded->flags() &
                 static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) != 0U;
     }
+    /// The hop of the anchored stream the prepare derived (white-box: the handler's form).
+    int64_t anchor_hop() const {
+        const anira::capi::Derived& derived = m_handler->m_derived;
+        const std::vector<anira::capi::DerivedSpec>& side =
+            derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
+        return side.at(derived.m_anchor_index).m_hop;
+    }
 
     /// `count` inferences on a thread of their own (drive_engine_calls).
     CallTally calls_on_a_fresh_thread(size_t count) const {
@@ -197,9 +207,10 @@ constexpr BundledModel k_rnn{.m_model_json = k_rnn_model_json,
                              .m_contract_json = k_rnn_contract_json,
                              .m_hop = 2048};
 
-/// Every bundled model file with rows for built-in engines; a file serves the engines it has a
-/// row for (has_row).
-constexpr std::array<BundledModel, 19> k_bundled_models{{
+/// Every bundled model file (extras/models/model_files.h); a file serves the built-in engines it
+/// has a row for (has_row). The ONNX dtype matrix and the quantised TFLite gain are model files
+/// without a model config, not bundled models.
+constexpr std::array<BundledModel, 22> k_bundled_models{{
     k_gain,
     {.m_model_json = k_stereo_gain_model_json,
      .m_contract_json = k_stereo_gain_contract_json,
@@ -208,6 +219,9 @@ constexpr std::array<BundledModel, 19> k_bundled_models{{
      .m_contract_json = k_stateful_accumulator_contract_json,
      .m_hop = 64},
     {.m_model_json = k_stateful_accumulator_negated_model_json,
+     .m_contract_json = k_stateful_accumulator_contract_json,
+     .m_hop = 64},
+    {.m_model_json = k_stateful_accumulator_mono_model_json,
      .m_contract_json = k_stateful_accumulator_contract_json,
      .m_hop = 64},
     {.m_model_json = k_typed_gain_int16_model_json,
@@ -249,6 +263,12 @@ constexpr std::array<BundledModel, 19> k_bundled_models{{
     {.m_model_json = k_rave_funk_drum_model_json,
      .m_contract_json = k_rave_funk_drum_contract_json,
      .m_hop = 2048},
+    {.m_model_json = k_rave_funk_drum_encoder_model_json,
+     .m_contract_json = k_rave_funk_drum_encoder_contract_json,
+     .m_hop = 2048},
+    {.m_model_json = k_rave_funk_drum_decoder_model_json,  // anchored on its audio output
+     .m_contract_json = k_rave_funk_drum_decoder_contract_json,
+     .m_hop = 2048},
 }};
 
 /// Whether the model file has an entry for `engine`.
@@ -262,37 +282,48 @@ bool has_row(const anira::ModelConfig& model, anira_engine engine) {
 /// The calls of a promising engine per bundled model and host block: the rule of the flag.
 constexpr size_t k_promised_calls = 10000;
 
-/// The host blocks of every run: a quarter, one and four hops of the model's anchored stream.
-std::array<uint32_t, 3> host_blocks_of(const BundledModel& model) {
-    return {model.m_hop / 4, model.m_hop, model.m_hop * 4};
+/// The rule of the flag on one model and backend: at host blocks of a quarter, one and four hops
+/// of the model's anchored stream, a handler on the backend whose plan carries the flag runs
+/// k_promised_calls inferences inside the nonblocking extent, every one ANIRA_OK.
+void expect_promised_calls_clean(const anira::ModelConfig& model,
+                                 const BundledModel& files,
+                                 const anira::BackendId& backend,
+                                 const std::shared_ptr<anira::Engine>& engine = nullptr) {
+    for (const int64_t block : {files.m_hop / 4, files.m_hop, files.m_hop * 4}) {
+        SCOPED_TRACE(block);
+        const PlanRig rig(model, files, backend, static_cast<uint32_t>(block), engine);
+        ASSERT_TRUE(rig.ready());
+        ASSERT_EQ(rig.anchor_hop(), files.m_hop) << "the model file's window moved";
+        ASSERT_TRUE(rig.flagged());
+        const CallTally tally = rig.calls_on_a_fresh_thread(k_promised_calls);
+        EXPECT_EQ(tally.m_ok, k_promised_calls) << "first failure: " << tally.m_first_failure;
+    }
+}
+
+/// A handler on the bundled gain model, on a built-in engine's CPU path, at host blocks of one
+/// hop.
+std::unique_ptr<PlanRig> gain_rig(anira_engine engine) {
+    return std::make_unique<PlanRig>(anira::ModelConfig::from_file(k_gain.m_model_json),
+                                     k_gain,
+                                     anira_test::cpu_backend(engine),
+                                     static_cast<uint32_t>(k_gain.m_hop));
 }
 
 /// A registered engine anira ships that carries ANIRA_ENGINE_FLAG_REALTIME_SAFE, with the
 /// bundled model files it runs on as their source-less row.
 struct ShippedEngine {
-    const char* m_name;
-    std::shared_ptr<anira::Engine> (*m_make)();
+    std::shared_ptr<anira::Engine> m_engine;
     std::vector<BundledModel> m_models;
 };
 
 std::vector<ShippedEngine> shipped_engines() {
     return {
         // The examples' bypass of the bundled audio models (extras/models/BypassEngine.h).
-        {.m_name = "BypassEngine",
-         .m_make = [] { return std::shared_ptr<anira::Engine>(std::make_shared<BypassEngine>()); },
-         .m_models = {k_cnn, k_hybridnn, k_rnn}},
+        {.m_engine = std::make_shared<BypassEngine>(), .m_models = {k_cnn, k_hybridnn, k_rnn}},
         // The advanced benchmark's baseline (ClearEngine.h) on the model it runs beside.
-        {.m_name = "ClearEngine",
-         .m_make = [] { return std::shared_ptr<anira::Engine>(std::make_shared<ClearEngine>()); },
-         .m_models = {k_hybridnn}},
+        {.m_engine = std::make_shared<ClearEngine>(), .m_models = {k_hybridnn}},
         // The 2.x pass-through a CUSTOM row of the compatibility layer runs.
-        {.m_name = "PassthroughEngine",
-         .m_make =
-             [] {
-                 return std::shared_ptr<anira::Engine>(
-                     std::make_shared<anira::v2::PassthroughEngine>());
-             },
-         .m_models = {k_gain}},
+        {.m_engine = std::make_shared<anira::v2::PassthroughEngine>(), .m_models = {k_gain}},
     };
 }
 
@@ -303,13 +334,10 @@ std::vector<ShippedEngine> shipped_engines() {
 TEST(EngineRealtime, ABuiltInEngineCarriesTheFlagItEarned) {
     for (const anira_engine engine : built_in_engines()) {
         SCOPED_TRACE(engine_word(engine));
-        const PlanRig rig(anira::ModelConfig::from_file(k_gain.m_model_json),
-                          k_gain,
-                          anira_test::cpu_backend(engine),
-                          anira_test::k_block);
-        ASSERT_TRUE(rig.ready());
-        ASSERT_EQ(rig.plan().m_engine, engine);
-        EXPECT_EQ(rig.flagged(), promises(engine));
+        const std::unique_ptr<PlanRig> rig = gain_rig(engine);
+        ASSERT_TRUE(rig->ready());
+        ASSERT_EQ(rig->plan().m_engine, engine);
+        EXPECT_EQ(rig->flagged(), promises(engine));
     }
 }
 
@@ -326,15 +354,7 @@ TEST(EngineRealtime, APromisingBuiltInEngineRunsItsCallsClean) {
             const anira::ModelConfig model = anira::ModelConfig::from_file(files.m_model_json);
             if (!has_row(model, engine)) { continue; }
             SCOPED_TRACE(files.m_model_json);
-            for (const uint32_t block : host_blocks_of(files)) {
-                SCOPED_TRACE(block);
-                const PlanRig rig(model, files, anira_test::cpu_backend(engine), block);
-                ASSERT_TRUE(rig.ready());
-                ASSERT_TRUE(rig.flagged());
-                const CallTally tally = rig.calls_on_a_fresh_thread(k_promised_calls);
-                EXPECT_EQ(tally.m_calls, k_promised_calls);
-                EXPECT_EQ(tally.m_failed, 0U) << "first failure: " << tally.m_first_failure;
-            }
+            expect_promised_calls_clean(model, files, anira_test::cpu_backend(engine));
         }
     }
     if (engines == 0) { GTEST_SKIP() << "no built-in engine of this build promises real-time"; }
@@ -347,25 +367,16 @@ TEST(EngineRealtime, APromisingBuiltInEngineRunsItsCallsClean) {
 // trampoline and the engine's body, clean under RealtimeSanitizer, every call ANIRA_OK.
 TEST(EngineRealtime, TheShippedRegisteredEnginesRunTheirCallsClean) {
     for (const ShippedEngine& shipped : shipped_engines()) {
-        SCOPED_TRACE(shipped.m_name);
-        const std::shared_ptr<anira::Engine> engine = shipped.m_make();
+        SCOPED_TRACE(shipped.m_engine->id());
         const anira::BackendId backend{.struct_size = sizeof(anira_backend_id),
                                        .engine = ANIRA_ENGINE_CUSTOM,
                                        .provider = ANIRA_PROVIDER_CPU,
-                                       .engine_id = engine->id().c_str()};
+                                       .engine_id = shipped.m_engine->id().c_str()};
         for (const BundledModel& files : shipped.m_models) {
             SCOPED_TRACE(files.m_model_json);
             anira::ModelConfig model = anira::ModelConfig::from_file(files.m_model_json);
-            model.add_model(engine->id());
-            for (const uint32_t block : host_blocks_of(files)) {
-                SCOPED_TRACE(block);
-                const PlanRig rig(model, files, backend, block, engine);
-                ASSERT_TRUE(rig.ready());
-                ASSERT_TRUE(rig.flagged());
-                const CallTally tally = rig.calls_on_a_fresh_thread(k_promised_calls);
-                EXPECT_EQ(tally.m_calls, k_promised_calls);
-                EXPECT_EQ(tally.m_failed, 0U) << "first failure: " << tally.m_first_failure;
-            }
+            model.add_model(shipped.m_engine->id());
+            expect_promised_calls_clean(model, files, backend, shipped.m_engine);
         }
     }
 }
@@ -382,12 +393,9 @@ TEST(EngineRealtimeDeathTest, AnUnflaggedBuiltInEngineIsReportedInItsFirstCalls)
         if (promises(engine)) { continue; }
         ++engines;
         SCOPED_TRACE(engine_word(engine));
-        const PlanRig rig(anira::ModelConfig::from_file(k_gain.m_model_json),
-                          k_gain,
-                          anira_test::cpu_backend(engine),
-                          anira_test::k_block);
-        ASSERT_TRUE(rig.ready());
-        EXPECT_DEATH(static_cast<void>(rig.calls_on_a_fresh_thread(4)), "RealtimeSanitizer");
+        const std::unique_ptr<PlanRig> rig = gain_rig(engine);
+        ASSERT_TRUE(rig->ready());
+        EXPECT_DEATH(static_cast<void>(rig->calls_on_a_fresh_thread(4)), "RealtimeSanitizer");
     }
     if (engines == 0) { GTEST_SKIP() << "every built-in engine of this build promises real-time"; }
 }
