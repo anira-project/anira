@@ -1990,14 +1990,14 @@ struct Context {
  * left in the other slots); a block above the HostConfig buffer size (ceil of it, scaled to each
  * stream) is refused, nothing moves and rt_error() reports ANIRA_ERROR_INVALID_ARGUMENT (2.x kept
  * its tail); push_data never waits, pop_data with a deadline polls on a handler
- * without a blocking ratio, the blocking ratio is the contract's driver_ratio (at most 1, a larger
- * one clamped with a Warning), under which process and pop_data wait for a requested stream's
- * block in the C handler's ordinary entries, as every 3.x host's do; process under a blocking
- * ratio and pop_data with a deadline wait for their own block alone, from the start of the call
- * (2.x waited for every inference in flight, from after the submit): an inference the block does
- * not need is collected by a later call, its Static output with it, unless it is done by then;
- * set_non_realtime still waits for every inference, and is never refused (a wait without an
- * inference loop fails the call instead, which rt_error() reports); set_inference_backend of a
+ * without a blocking ratio; the blocking ratio is the contract's driver_ratio (at most 1, a
+ * larger one clamped with a Warning), under which process and pop_data wait for a requested
+ * stream's block in the C handler's ordinary entries, as every 3.x host's do; process under a
+ * blocking ratio and pop_data with a deadline wait for their own block alone, from the start of
+ * the call (2.x waited for every inference in flight, from after the submit): an inference the
+ * block does not need is collected by a later call, its Static output with it, unless it is done
+ * by then; set_non_realtime still waits for every inference, and is never refused (a wait without
+ * an inference loop fails the call instead, which rt_error() reports); set_inference_backend of a
  * backend
  * without a plan keeps the selection and logs; get_num_inference_threads is the pool size, 0 until
  * the first prepare in the process; every failure is an anira::Error.

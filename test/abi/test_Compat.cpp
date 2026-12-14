@@ -1842,7 +1842,8 @@ TEST(AbiCompat, AMissedBlockZeroesTheStaticRequest) {
     open.store(true);
 }
 
-// The 2.x blocking ratio is the block rule through the shim's twins (ANIRA_WAIT_CONTRACT): with
+// The 2.x blocking ratio is the block rule through the C handler's ordinary entry under the
+// contract's driver_ratio (#264; the alpha's shim took the twin with ANIRA_WAIT_CONTRACT): with
 // the latency at one block, a process whose block an earlier inference completed returns it
 // without waiting for its own inference, which the gate holds (no semaphore wait); the next
 // process, whose block that inference is, waits for it up to the ratio's share of its block and
@@ -2023,9 +2024,9 @@ TEST(AbiCompat, PopDataWithDeadlineReturnsByTheDeadline) {
 // Case 12b: the blocking process is the C handler's ordinary entry (#264), which waits by the
 // contract's driver_ratio (the blocking_ratio), no longer the _wait twin the alpha called with
 // ANIRA_WAIT_CONTRACT. The seam: on a context without inference threads the twin refused with
-// ANIRA_ERROR_INVALID_STATE, which rt_error() recorded; the ordinary entry waits only while an
-// inference thread is in its loop, so it misses the block (nothing runs the inference: the ratio
-// 0.5 leaves no latency) and records nothing.
+// ANIRA_ERROR_INVALID_STATE, which rt_error() recorded; the ordinary entry waits to its deadline
+// (half a block, about 5 ms), misses the block (nothing runs the inference: the ratio 0.5 leaves
+// no latency) and records nothing.
 TEST(AbiCompat, TheBlockingProcessIsTheOrdinaryEntry) {
     const Arguments args = gain_custom_arguments(0.5F);
     v2::InferenceConfig config = make_shim(args);

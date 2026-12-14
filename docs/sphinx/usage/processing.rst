@@ -272,9 +272,11 @@ resolves to under worker execution, the block entries never wait and read no clo
 inference is not done is a miss. Above 0, ``process`` and ``pop_data`` (both forms) wait for the
 call's block when the call requests a Streamed output:
 
-- the deadline counts from the call's start: the ratio times the period of the call's block, measured
-  by ``shape[1]`` of the anchored tensor at ``host_rate``; a pop carries no input block, so its period
-  is ``host_block_max``'s;
+- the deadline counts from the call's start: the ratio times the period of the call's own block, the
+  ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot
+  (a pop of an input-driven model, a ``_multi`` form that leaves it out) takes the block the last call
+  that carried it moved, capped at ``host_block_max``. A host of 64-sample callbacks under a range up
+  to 1024 waits a share of 64 samples, as the latency counts it;
 - the wait ends as soon as the block is deliverable, by the rule of a ``_wait`` twin with a finite
   timeout (:ref:`usage-wait`); a block not done at the deadline is ``ANIRA_MISSED``, not recorded,
   and the next call discards its late samples;
@@ -282,13 +284,20 @@ call's block when the call requests a Streamed output:
   it is delivered, where at 0 the latency holds a block more;
 - a call that requests no Streamed output (a push, a sink's ``process``, a ``_multi`` form that pops
   nothing) never waits; later calls collect its inferences, and only a ``_wait`` twin waits for it;
-- the wait is made only while an inference thread is inside its loop (a host pumping ``execute``
-  does not count: the call does not wait).
+- the wait is made whether or not a pool thread is inside its loop, bounded by its deadline: a host
+  thread that runs ``anira_inference_thread_run_loop`` or pumps ``anira_inference_thread_execute``
+  meanwhile can complete the inference. On a context without pool threads ``prepare`` logs a Warning
+  for a ratio above 0; without any such host thread every block waits to its deadline and misses.
 
 The entries keep ``ANIRA_NONBLOCKING``: setting a ratio above 0 is the host's decision to accept a
-wait of that share of every block on its thread. The wait sleeps on the inference's semaphore and
-runs outside RealtimeSanitizer's scope; everything else of the call stays checked. The 2.x
-``blocking_ratio`` is this ratio: the 2.x class's blocking ``process`` is the ordinary entry.
+wait of that share of every block on its thread. The wait sleeps on the inference's semaphore (on
+WebAssembly it spins on the pause hint: the audio worklet and the main thread may not block), and
+the wait itself runs outside RealtimeSanitizer's scope; everything else of the call stays checked.
+The non-real-time mode (``set_non_realtime``) is not this wait: there every collection waits for
+every inference, and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio
+is its own: several handlers on one driver thread may each spend their share of every block, and
+together more than one period. The 2.x ``blocking_ratio`` is this ratio: the 2.x class's blocking
+``process`` is the ordinary entry.
 
 .. _usage-wait:
 
@@ -320,7 +329,7 @@ What a twin waits for depends on its timeout:
 
 A twin waits for each inference on its completion word: it sleeps on the inference's semaphore when
 ``driver_ratio`` is above 0, else it polls the word with a short backoff whose every sleep ends at the
-deadline at the latest. A collection that does not wait reads the words alone and never touches a
+deadline at the latest; on WebAssembly every wait spins on the pause hint instead. A collection that does not wait reads the words alone and never touches a
 semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is

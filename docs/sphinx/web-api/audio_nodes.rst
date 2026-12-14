@@ -220,9 +220,11 @@ Options
    two sources, and a ``setStaticInput`` that meets the callback's store of the AudioParam's
    value stores nothing and throws (``ANIRA_ERROR_CONCURRENT_CALL``).
 ``waitMs``
-   0 (the default): never wait, a live context. Above 0: wait up to this long per quantum for its
-   inference, an offline render; the Workers must run, so ``await context.ready()`` first (a
-   prepare that warms up awaited it already).
+   0 (the default): a live context; a quantum waits only under the handler's driver ratio, and
+   then spins up to that share of the quantum for its inference (``driverRatio`` of the
+   contract, :ref:`usage-ratio-wait`; at 0, the default under worker execution, it never waits).
+   Above 0: wait up to this long per quantum for its inference, an offline render; the Workers
+   must run, so ``await context.ready()`` first (a prepare that warms up awaited it already).
 ``workletModules``
    Modules the context's ``audioWorklet`` loads before the node: the worklet side of the
    handler's JavaScript processor (:doc:`custom_pre_post_processing`), bundled into one file each.

@@ -977,9 +977,10 @@ struct Hard {
     /// prepared (0 under worker execution, 0.5 under inline execution;
     /// InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1. Under worker
     /// execution above 0 the process and pop entries wait for a requested Streamed block up to
-    /// that share of its period (a pop: of host_block_max's), and the latency is sized for that
-    /// wait; under inline execution a plan is comfortable while its inferences take less than
-    /// that share of a block's period. The 2.x blocking_ratio.
+    /// that share of the call's own block's period (a call that does not carry the anchored
+    /// slot: of the block the last one that did moved), and the latency is sized for that wait;
+    /// under inline execution a plan is comfortable while its inferences take less than that
+    /// share of a block's period. The 2.x blocking_ratio.
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// The ring dtype per Streamed tensor by canonical name (anira_contract_hard_set_ring_dtype;
     /// the spec's dtype for every tensor not named): the element type of the host's samples, set
