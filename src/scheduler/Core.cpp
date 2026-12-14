@@ -2114,8 +2114,8 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
         enqueue_inference_or_drop(session, chunk);
     }
     // Its done signal, which every path of the job publishes exactly once (a drop at the enqueue
-    // completes it as zeros on this thread, and so does the run above), waited for in slices of
-    // k_warm_up_kick: a gated
+    // completes it as zeros on this thread; a driver-thread session's run above completes it
+    // here too), waited for in slices of k_warm_up_kick: a gated
     // session's job that found the dispatch gate still held (an inference thread signals a job
     // done before it frees the gate) is dispatched by that thread's look at the pending queue
     // behind its release: this thread's enqueue and that release cannot pass each other

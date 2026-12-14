@@ -248,7 +248,7 @@ When inline is the wrong choice: the inference does not fit the host's callback 
 the host's whole graph, and no miss policy fills it); the block is shorter than the hop (worker
 spreads one hop's inference over several callbacks, inline puts all of it into the one that
 completes the hop); the engine allocates or locks (most runtimes do, as built); the model needs
-inferences in parallel; the provider is a device (a GPU round trip on the audio thread).
+inferences in parallel; the provider is a device (a GPU round trip on the host's callback).
 
 .. _usage-miss-policy:
 
