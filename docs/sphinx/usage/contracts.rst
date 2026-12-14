@@ -289,8 +289,10 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   was set. Above 0 the ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of its period (a pop: of ``host_block_max``'s), and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
-  never waits. It selects the completion primitive at prepare (a semaphore above 0, a backoff poll
-  otherwise). It replaces the alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
+  never waits. A wait is for the call's own block alone, from the start of the call; it sleeps on
+  the inference's semaphore when the ratio is above 0, else a ``_wait`` twin polls the inference's
+  completion word with a short backoff that never sleeps past the deadline. It replaces the
+  alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per
   Streamed tensor, by canonical name, where it differs from the model's. Nothing converts: it needs
   a processor that converts (:ref:`usage-dtypes`).

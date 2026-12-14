@@ -15,8 +15,9 @@ The node's render callback is C, on the browser's audio thread, once per render 
   slot, each with the slot's channels; their buffers are the handler's planar host tensors,
   ``[channels, quantum]``, without a copy: an output tensor is the node's output;
 * the call is one ``anira_handler_process_multi`` over every slot (with ``waitMs``,
-  ``anira_handler_process_multi_wait``: an offline render that waits for every inference), an
-  empty tensor at each position the node does not serve;
+  ``anira_handler_process_multi_wait``: an offline render whose every quantum waits for its own
+  block, at most ``waitMs`` from the start of the call), an empty tensor at each position the
+  node does not serve;
 * the miss rule: ``ANIRA_MISSED`` keeps the miss policy's fill (bypass, hold the last, the
   callback), a failure is silence, a success silences the samples an output was not delivered;
 * a quantum other than the one the handler is prepared for is silence (the creation refuses a

@@ -552,7 +552,8 @@ public:
      * @return What the pass measured
      * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread is inside its loop
      * (a context without a pool whose host threads do not run; on WebAssembly a pool whose Workers
-     * have not started yet) or when an inference has not completed within k_warm_up_timeout;
+     * have not started yet), at once when every inference thread left its loop while the pass
+     * waits, or when an inference has not completed within k_warm_up_timeout;
      * ANIRA_ERROR_ENGINE when an inference failed (its hook or its engine; the inference thread
      * logged why)
      */
@@ -771,8 +772,8 @@ public:
      * (wait_for_chunk(), without limit in the non-real-time mode whatever the deadline), and
      * post-processes it, which frees its struct and clears its completion word. Samples come
      * out in order, so the oldest chunk in flight is always the one a block needs next. The
-     * one step under every collection: the nonblocking one (collect_completed()), the
-     * every-chunk rule (new_data_request() with a deadline) and the block rule
+     * one step under every collection (collect_while()): the nonblocking one
+     * (collect_completed()), the every-chunk rule (wait_for_every_chunk()) and the block rule
      * (InferenceManager::wait_for_block). The driver thread (or the thread inside a _wait
      * twin).
      *
@@ -786,10 +787,33 @@ public:
     static Collect collect_next(const std::shared_ptr<SessionElement>& session, Deadline deadline);
 
     /**
+     * @brief collect_next() step after step while a step collects: the loop under every
+     * collection
+     *
+     * @param session The session to collect for
+     * @param deadline_of Called before every step, its deadline: a collection that waits for
+     * some chunks and not for others decides it per step (the block rule)
+     * @return The step that collected nothing and ended the loop (never Collect::Collected)
+     */
+    template <typename DeadlineOf>
+    static Collect collect_while(const std::shared_ptr<SessionElement>& session,
+                                 DeadlineOf&& deadline_of) {
+        while (true) {
+            const Collect step = collect_next(session, deadline_of());
+            if (step != Collect::Collected) { return step; }
+        }
+    }
+
+    /// What a wait ended with, read off the step that ended its loop (collect_while()):
+    /// Deadline and NoThread as they are, every other step (nothing in flight, stale, no room)
+    /// Done: nothing more can be collected now.
+    static WaitOutcome outcome_of(Collect last_step) noexcept;
+
+    /**
      * @brief Collects completed inferences on the push side, as far as they fit
      *
      * Post-processes finished inferences in submission order and frees their
-     * structs, exactly like the non-waiting new_data_request(), with one extra
+     * structs, exactly like new_data_request(), with one extra
      * guard: a result is only placed while every streamable receive ring can take
      * it (SessionElement::receive_rings_have_room()). Otherwise the result stays in
      * its struct and false is returned -- the host is producing streamed output it
@@ -823,26 +847,23 @@ public:
     static void new_data_request(const std::shared_ptr<SessionElement>& session);
 
     /**
-     * @brief The every-chunk rule: collects every chunk in flight, waiting for each until the
-     * deadline
+     * @brief The every-chunk rule: collects every chunk in flight, waiting for each without
+     * limit
      *
-     * collect_next() with the deadline until a step collects nothing: the session's pending
-     * results in submission order, each waited for by wait_for_chunk(). The rule of the waits
-     * without a deadline (ANIRA_WAIT_FOREVER, k_forever), which promise every inference
-     * collected, its own included; a bounded wait follows its block instead
+     * collect_while() under k_forever: the session's pending results in submission order, each
+     * waited for by wait_for_chunk(). The rule of the waits without a deadline
+     * (ANIRA_WAIT_FOREVER, the 2.x deadline pop until time_point::max()), which promise every
+     * inference collected, its own included; a wait with a deadline follows its block instead
      * (InferenceManager::wait_for_block). Completed results are placed only while the
      * streamable receive rings have room for them (see collect_completed()).
      *
-     * @param session Shared pointer to the session requesting data processing
-     * @param wait_until The deadline (wait_for_chunk())
-     * @return Done when nothing is left in flight (or nothing more fits), Deadline, NoThread
+     * @param session Shared pointer to the session to collect for
+     * @return Done when nothing is left in flight (or nothing more fits), NoThread when no
+     * inference thread runs its loop
      *
-     * @note If the session is in non-real-time mode (see
-     *       InferenceManager::set_non_realtime()), this blocks until the pending
-     *       inference completes instead of honoring wait_until.
+     * @note Not real-time safe: waits for as long as the inferences take.
      */
-    static WaitOutcome new_data_request(const std::shared_ptr<SessionElement>& session,
-                                        std::chrono::steady_clock::time_point wait_until);
+    static WaitOutcome wait_for_every_chunk(const std::shared_ptr<SessionElement>& session);
 
     /**
      * @brief Gets a snapshot of all registered sessions

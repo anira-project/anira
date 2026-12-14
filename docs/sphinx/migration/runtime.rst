@@ -48,11 +48,14 @@ is an :cpp:class:`anira::Tensor`, the ``anira_tensor`` of :doc:`../usage/tensors
      - The ``_wait`` twins: ``handler.pop_data_wait(out, slot, timeout_ms, &delivered)``
        with an explicit timeout or ``ANIRA_WAIT_FOREVER``, and their forms over every slot
        (``anira_handler_pop_data_wait`` and the other C twins, each its bare form with
-       ``double timeout_ms`` appended as the last parameter).
+       ``double timeout_ms`` appended as the last parameter). A finite timeout counts from
+       the start of the call and waits for the call's own block alone; 2.x waited for every
+       inference in flight. ``ANIRA_WAIT_FOREVER`` waits for every one, as
+       ``set_non_realtime`` did (:ref:`usage-wait`).
    * - the wait inside ``process`` under ``blocking_ratio``
      - The ordinary ``process`` and ``pop_data`` under the contract's ``driver_ratio`` (the
-       ``blocking_ratio``): they wait for a requested block up to that share of its period
-       (:ref:`usage-ratio-wait`).
+       ``blocking_ratio``): they wait for a requested block up to that share of its period, for
+       the call's own block alone, from the start of the call (:ref:`usage-ratio-wait`).
    * - the returned sample count
      - ``delivered``, a nullable pure out parameter written on every return; the returned
        ``anira_status`` says what happened: ``ANIRA_OK``, ``ANIRA_MISSED`` for a block the miss
