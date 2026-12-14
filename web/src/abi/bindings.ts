@@ -7490,8 +7490,9 @@ export class AniraBindings {
    * @param num_tensor_slots Their count.
    * @param flags ANIRA_EM_AUDIO_NODE_FLAG_*; 0 for none.
    * @param wait_ms 0: every quantum calls anira_handler_process_multi (a live context);
-   *   above 0: anira_handler_process_multi_wait with this bound (an offline render that
-   *   waits for every inference).
+   *   above 0: anira_handler_process_multi_wait with this bound, which waits for each
+   *   quantum's own block (an offline render that never misses a block the bound allows;
+   *   only ANIRA_WAIT_FOREVER waits for every inference in flight).
    * @param out_status Written later: ANIRA_INCOMPLETE now, the creation's status once it
    *   completed (written last, with release ordering); the caller keeps the word alive
    *   until then.

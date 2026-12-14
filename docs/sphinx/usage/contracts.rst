@@ -283,9 +283,10 @@ Wait ratio, ring dtypes, latencies, variant state, host domains, edge cost
 
 - **Wait ratio** (``wait_ratio``, default 0): the share of a block period a ``_wait`` entry waits
   for its inference under ``ANIRA_WAIT_CONTRACT`` (:ref:`usage-wait`); the ``ANIRA_NONBLOCKING``
-  entries never wait. It selects the completion primitive at prepare (a semaphore above 0, a 1 ms
-  poll otherwise), and the latency counts the wait credit whether or not the host calls a ``_wait``
-  entry (:doc:`../latency`).
+  entries never wait. A ``_wait`` entry waits for its own block alone, from the start of the call,
+  and sleeps on the inference's semaphore when the ratio is above 0, else it polls the inference's
+  completion word with a short backoff that never sleeps past the deadline. The latency counts the
+  wait credit whether or not the host calls a ``_wait`` entry (:doc:`../latency`).
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per
   Streamed tensor, by canonical name, where it differs from the model's. Nothing converts: it needs
   a processor that converts (:ref:`usage-dtypes`).

@@ -45,11 +45,16 @@ namespace anira {
  * Why a wake is only a hint: a waiter that wakes re-reads the word, and sleeps again without
  * DONE until its deadline. A wake from this chunk's completer always finds DONE: the
  * completer's fetch_or is sequenced before its release, and the release happens before the
- * acquire it ends. A wake without DONE is a count left behind for an earlier chunk of the same
- * struct, by a waiter that gave up at its deadline after the completer had seen its WAITER bit
- * (or that saw DONE before the completer's release arrived): it costs the next waiter of this
- * struct one spurious wake and nothing else, and the semaphore counts, so a second release on
- * top of it never overflows.
+ * acquire it ends. A wake without DONE is a count left behind by an earlier chunk of the same
+ * struct.
+ *
+ * Where a leftover count comes from: only from a waiter that returned true without consuming
+ * the release its completer owed it, because it read DONE in the word instead. That is a slice
+ * that timed out and whose re-read then found DONE, the withdrawal's fetch_and that read DONE,
+ * and a wake on a leftover count whose re-read found DONE: each time the completer had seen the
+ * WAITER bit, and its release lands on the semaphore after the waiter stopped taking. Such a
+ * count costs the next waiter of this struct one spurious wake and nothing else, and the
+ * semaphore counts, so a second release on top of it never overflows.
  */
 class CompletionWord {
 public:

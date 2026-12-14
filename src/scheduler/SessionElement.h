@@ -1125,7 +1125,7 @@ public:
 
     // Written by InferenceManager::set_non_realtime() -- typically from a control/UI
     // thread, e.g. a host toggling offline bounce/render mode -- and read on the
-    // audio thread inside Core::collect_next(). A plain bool would be a
+    // driver thread inside Core::collect_next(). A plain bool would be a
     // data race between those two threads, so this needs real synchronization.
     std::atomic<bool> m_is_non_real_time{false};  ///< True forces every collection to
                                                   ///< block until each pending inference
