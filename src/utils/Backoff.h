@@ -31,6 +31,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
 #include <immintrin.h>
+#elif defined(_M_ARM64) && !defined(__aarch64__)
+#include <intrin.h>  // MSVC on ARM64: __yield() (cpu_pause())
 #endif
 
 #if defined(__EMSCRIPTEN__) && defined(__wasm_atomics__)
@@ -76,6 +78,20 @@ inline void cpu_pause() noexcept {
     asm volatile("isb sy");
     asm volatile("isb sy");
     asm volatile("isb sy");
+#elif defined(_M_ARM64)
+    // MSVC on ARM64, which defines _M_ARM64 and not __aarch64__ (clang-cl defines both and takes
+    // the branch above) and has no GCC-style asm: without this branch the pause was empty. The
+    // ARM YIELD hint (__yield() of <intrin.h>) says "this is a spin-wait loop", as x86's PAUSE
+    // does; MSVC documents it for exactly that (a thread spinning on a lock), and Windows'
+    // YieldProcessor() issues a YIELD on ARM64 too. Not __isb(_ARM64_BARRIER_SY), the GCC/Clang
+    // path's instruction: its delay is a side effect of a pipeline flush, which no Windows
+    // toolchain names as a spin hint. On a core without SMT a YIELD may retire like a NOP, so
+    // this phase can be shorter than on the other paths; the backoff probe's Windows arm64 leg
+    // measures it. Four hints, as the 32-bit ARM path below.
+    __yield();
+    __yield();
+    __yield();
+    __yield();
 #elif __arm__
     asm volatile("yield");
     asm volatile("yield");
