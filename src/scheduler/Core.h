@@ -12,6 +12,7 @@
 #include <optional>
 #include <vector>
 
+#include "../utils/Backoff.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
@@ -722,25 +723,29 @@ public:
      * (CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
      * waiter), in slices of at most k_wait_slice; ANIRA_WAIT_SPIN_BACKOFF polls the word with
      * the backoff, every sleep no longer than the time the deadline leaves
-     * (detail::Backoff::pause(limit)). On WebAssembly the resolved strategy is always
-     * SPIN_BACKOFF, and the wait spins on the pause hint and never sleeps or blocks (the audio
-     * worklet and the main thread may not). Between two slices or polls it checks
-     * InferenceThread::any_loop_active(). The context's strategy, the inference threads' wait
-     * for work, plays no part.
+     * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for). On WebAssembly
+     * the resolved strategy is always SPIN_BACKOFF, and the wait spins on the pause hint and
+     * never sleeps or blocks (the audio worklet and the main thread may not). Between two
+     * slices or polls it checks InferenceThread::any_loop_active(). The context's strategy,
+     * the inference threads' wait for work, plays no part.
      *
      * @param session The session the chunk belongs to
      * @param chunk The chunk, formed and in flight
      * @param deadline Until when: k_no_wait reads the word once, k_forever waits without limit,
      * any other point waits until it passes (one in the past reads the word once more)
+     * @param schedule The backoff of a SPIN_BACKOFF wait: the library's (every caller in the
+     * library); another one is the seam of anira_backoff_probe, which measures this wait
      * @return Done, Deadline (not done at the deadline), or NoThread
      *
      * @note Not real-time safe for as long as it waits, and the wait runs outside
      * RealtimeSanitizer's scope (detail::RtsanExempt): an ordinary Hard entry, ANIRA_NONBLOCKING,
      * waits here under a driver ratio above 0. Under k_no_wait one acquire load.
      */
-    static WaitOutcome wait_for_chunk(const std::shared_ptr<SessionElement>& session,
-                                      SessionElement::ThreadSafeStruct& chunk,
-                                      Deadline deadline);
+    static WaitOutcome wait_for_chunk(
+        const std::shared_ptr<SessionElement>& session,
+        SessionElement::ThreadSafeStruct& chunk,
+        Deadline deadline,
+        const detail::BackoffSchedule& schedule = detail::k_backoff_schedule);
 
     /**
      * @brief How one collection step ended (collect_next())

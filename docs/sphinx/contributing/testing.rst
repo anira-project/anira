@@ -140,7 +140,7 @@ The backoff probe
 time, so it is no test and has no ctest entry; it is built with every desktop test tree. A shape
 is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
-driver-thread wait on the completion's semaphore). Per shape it writes CSV rows of p50, p99 and max:
+driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``, asleep on the chunk's semaphore). Per shape it writes CSV rows of p50, p99 and max:
 
 - ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
   gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
@@ -155,8 +155,11 @@ Each event's gap, delay or deadline is its condition's value times a factor draw
 [0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
 about 100 µs with the kernel's timer slack, and ends right at a 0.1 ms gap every time).
 
-The driver-thread wait is the probe's stand-in for the scheduler's spin wait (the flag polled with
-the schedule, no sleep past the deadline). Build it optimised; the engines do not matter:
+The driver-thread wait is the scheduler's own, ``Core::wait_for_chunk``, over a chunk of a stand-in
+session whose ``driver_wait`` is the shape's (``ANIRA_WAIT_SPIN_BACKOFF`` with the shape's schedule,
+every sleep no longer than the time left to the deadline); an idle inference thread parked on
+``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile. Build it optimised; the engines do not
+matter:
 
 .. code-block:: bash
 
