@@ -29,6 +29,9 @@
  *   idle_cpu    the CPU time of `threads` idle inference threads per wall second, per thread,
  *               sampled in windows of 100 ms over --idle-seconds.
  *
+ * Each event's gap, delay or deadline is its condition's times a factor drawn from [0.5, 1.5),
+ * so that no fixed time locks onto a schedule's grid of wake-ups.
+ *
  * --rounds N splits every condition into N rounds, each of which runs every shape in turn, and
  * writes the rows once all ran: a load that comes and goes then falls on every shape alike.
  *
@@ -53,6 +56,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -105,6 +109,22 @@ constexpr nanoseconds k_spin_margin = std::chrono::milliseconds(2);
 constexpr nanoseconds k_idle_settle = std::chrono::milliseconds(200);
 /// The window over which an idle rate is sampled.
 constexpr nanoseconds k_idle_window = std::chrono::milliseconds(100);
+
+/// Every gap, delay and deadline of an event is its condition's times a factor drawn uniformly
+/// from [0.5, 1.5): fixed times lock onto a schedule's grid of wake-ups (a 50 us sleep, which the
+/// kernel's 50 us timer slack makes about 100 us, ends right at a 0.1 ms gap every time), and a
+/// job comes at any phase of the sleep it ends.
+class Jitter {
+public:
+    nanoseconds operator()(nanoseconds nominal) {
+        return nanoseconds(
+            static_cast<int64_t>(static_cast<double>(nominal.count()) * m_factor(m_random)));
+    }
+
+private:
+    std::mt19937_64 m_random{0x5eedU};  // a fixed seed: a run draws the same times as the last
+    std::uniform_real_distribution<double> m_factor{0.5, 1.5};
+};
 
 // ---- clocks ----------------------------------------------------------------------------
 
@@ -467,6 +487,7 @@ void measure_pickup(Samples& samples,
                     const Shape& shape,
                     const std::vector<double>& gaps_ms,
                     const Budget& budget) {
+    Jitter jitter;
     InferenceQueue queue{0};
     StandInSession session(queue);
     anira::scheduler::InferenceThread thread(queue, strategy_of(shape), shape.m_schedule);
@@ -490,7 +511,7 @@ void measure_pickup(Samples& samples,
         for (int event = -k_warmup_events; event < events; ++event) {
             const int64_t process_before = process_cpu_ns();
             const int64_t own_before = thread_cpu_ns();
-            wait_until(last + gap);
+            wait_until(last + jitter(gap));
             const Clock::time_point submitted = Clock::now();
             if (!session.submit()) {
                 std::fprintf(stderr, "pickup: the queue refused a job\n");
@@ -605,6 +626,7 @@ void measure_completion(Samples& samples,
                         const Shape& shape,
                         const std::vector<double>& after_ms,
                         const Budget& budget) {
+    Jitter jitter;
     Completer completer(shape.m_blocking);
     // A deadline far behind every completion: the wait ends by the completion.
     constexpr nanoseconds k_far = std::chrono::seconds(10);
@@ -615,7 +637,7 @@ void measure_completion(Samples& samples,
         std::vector<double> cpu_percent;
         for (int event = -k_warmup_events; event < events; ++event) {
             const Clock::time_point start = Clock::now();
-            completer.arm(start + delay);
+            completer.arm(start + jitter(delay));
             const int64_t cpu_before = thread_cpu_ns();
             const bool completed = driver_wait(shape, completer, start + k_far);
             const Clock::time_point returned = Clock::now();
@@ -640,6 +662,7 @@ void measure_deadline(Samples& samples,
                       const Shape& shape,
                       const std::vector<double>& deadlines_ms,
                       const Budget& budget) {
+    Jitter jitter;
     Completer completer(shape.m_blocking);
     for (const double deadline_ms : deadlines_ms) {
         const nanoseconds timeout(static_cast<int64_t>(deadline_ms * k_ns_per_ms));
@@ -647,7 +670,7 @@ void measure_deadline(Samples& samples,
         std::vector<double> overshoot_us;
         for (int event = -k_warmup_events; event < events; ++event) {
             completer.arm(std::nullopt);
-            const Clock::time_point deadline = Clock::now() + timeout;
+            const Clock::time_point deadline = Clock::now() + jitter(timeout);
             const bool completed = driver_wait(shape, completer, deadline);
             const Clock::time_point returned = Clock::now();
             if (completed) {

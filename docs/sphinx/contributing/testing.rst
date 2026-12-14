@@ -149,6 +149,10 @@ driver-thread wait on the completion's semaphore). Per shape it writes CSV rows 
 - ``deadline``: the overshoot past the deadline of a wait whose completion never comes;
 - ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread.
 
+Each event's gap, delay or deadline is its condition's value times a factor drawn from
+[0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
+about 100 µs with the kernel's timer slack, and ends right at a 0.1 ms gap every time).
+
 The driver-thread wait is the probe's stand-in for the scheduler's spin wait (the flag polled with
 the schedule, no sleep past the deadline). Build it optimised; the engines do not matter:
 
