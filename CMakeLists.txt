@@ -84,8 +84,9 @@ message(STATUS "Building ${PROJECT_NAME} for ${CMAKE_SYSTEM_NAME} on ${CMAKE_SYS
 message(STATUS "Project version: ${PROJECT_VERSION_SHORT} (${PROJECT_VERSION_FULL})")
 
 # Minimum macOS version 11.0 (the first release with full C++20 <semaphore> support)
-# unless the caller set one — anira::Semaphore falls back to a portable backend below
-# 11.0 (e.g. -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13). Never FORCE'd (cmake/tanh/apple.cmake).
+# unless the caller set one (e.g. -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13); anira::Semaphore
+# needs no <semaphore> on Apple platforms (a Mach semaphore on every release, #281).
+# Never FORCE'd (cmake/tanh/apple.cmake).
 include(cmake/tanh/apple.cmake)
 tanh_apple_deployment_target(MACOS 11.0)
 # Arch defaults + CMAKE_SYSTEM_PROCESSOR mirror for the engine asset picker. The
