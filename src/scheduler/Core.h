@@ -587,7 +587,8 @@ public:
      * (SessionElement::m_rt) with one log record naming the status on the first occurrence since
      * the latch's re-arm, and skips after_inference, the rule of a failed hook. A hook or an
      * engine that throws does not unwind the caller either: the chunk delivers zeros and the
-     * failure is ENGINE on the latch.
+     * failure is ENGINE on the latch. So the body never throws (noexcept), whether an inference
+     * thread or the driver thread calls it.
      *
      * The engine call builds the anira_engine_ctx of the chunk on this stack (instance 0 until
      * the adapter claims one, the chunk's entry, the two descriptor arrays of the struct in slot
@@ -625,7 +626,7 @@ public:
                               SessionElement::ThreadSafeStruct& chunk,
                               SessionElement::PlanSlot* slot,
                               uint32_t instance,
-                              engine::StopSignal stop);
+                              engine::StopSignal stop) noexcept;
 
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up

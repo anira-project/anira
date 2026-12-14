@@ -1796,11 +1796,35 @@ void Core::post_process(
     thread_safe_struct->m_free.store(true, std::memory_order::release);
 }
 
+namespace {
+
+/// A failed inference: the chunk delivers zeros at its stream position (Core::run_inference).
+void fail_as_zeros(SessionElement::ThreadSafeStruct& chunk) noexcept {
+    chunk.zero_outputs();
+    chunk.m_completed_as_zeros = true;
+}
+
+/// An inference that threw (a hook or an engine): zeros, ENGINE on the session's latch, and the
+/// log record of `what` on the latch's first occurrence since its re-arm.
+void fail_on_throw(const SessionElement& session,
+                   SessionElement::ThreadSafeStruct& chunk,
+                   const char* what) noexcept {
+    fail_as_zeros(chunk);
+    if (session.m_rt->record(ANIRA_ERROR_ENGINE)) {
+        ANIRA_LOG_RT_ERROR(log_group::k_scheduler,
+                           "inference failed in session %d: %s; delivering zeros",
+                           session.m_session_id,
+                           what);
+    }
+}
+
+}  // namespace
+
 void Core::run_inference(const std::shared_ptr<SessionElement>& session,
                          SessionElement::ThreadSafeStruct& chunk,
                          SessionElement::PlanSlot* slot,
                          uint32_t instance,
-                         engine::StopSignal stop) {
+                         engine::StopSignal stop) noexcept {
     // The plan the chunk was submitted under (the index stamped in pre_process, and the slot
     // stamped with it), never the session's atomic or its table: the hooks and the engine call
     // below agree with each other and with the chunk's pre_process and post_process, whatever
@@ -1829,13 +1853,12 @@ void Core::run_inference(const std::shared_ptr<SessionElement>& session,
             if (engine == ANIRA_OK) {
                 status = session->m_processor.after_inference(chunk);
             } else {
-                // The engine failed the chunk: zeros at its stream position, no
+                // The engine failed the chunk: zeros at its stream position (below), no
                 // after_inference (the rule of a failed hook), ENGINE on the latch with the
                 // status the adapter returned. A waiting job an inference thread told to stop
                 // gave up fails the same way (ANIRA_ERROR_INVALID_STATE, no engine call); the
                 // log says so, since no engine ran.
-                chunk.zero_outputs();
-                chunk.m_completed_as_zeros = true;
+                status = engine;
                 if (engine == ANIRA_ERROR_INVALID_STATE && stop.stopping()) {
                     if (session->m_rt->record(ANIRA_ERROR_ENGINE)) {
                         ANIRA_LOG_RT_ERROR(log_group::k_scheduler,
@@ -1858,28 +1881,10 @@ void Core::run_inference(const std::shared_ptr<SessionElement>& session,
                 }
             }
         }
-        if (status != ANIRA_OK) {
-            chunk.zero_outputs();
-            chunk.m_completed_as_zeros = true;
-        }
-    } catch (const std::exception& e) {
-        chunk.zero_outputs();
-        chunk.m_completed_as_zeros = true;
-        if (session->m_rt->record(ANIRA_ERROR_ENGINE)) {
-            ANIRA_LOG_RT_ERROR(log_group::k_scheduler,
-                               "inference failed in session %d: %s; delivering zeros",
-                               session->m_session_id,
-                               e.what());
-        }
-    } catch (...) {
-        chunk.zero_outputs();
-        chunk.m_completed_as_zeros = true;
-        if (session->m_rt->record(ANIRA_ERROR_ENGINE)) {
-            ANIRA_LOG_RT_ERROR(log_group::k_scheduler,
-                               "inference failed in session %d: non-std exception; delivering "
-                               "zeros",
-                               session->m_session_id);
-        }
+        // A failed hook or engine call: the chunk delivers zeros.
+        if (status != ANIRA_OK) { fail_as_zeros(chunk); }
+    } catch (const std::exception& e) { fail_on_throw(*session, chunk, e.what()); } catch (...) {
+        fail_on_throw(*session, chunk, "non-std exception");
     }
     if (timed) {
         chunk.m_inference_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
