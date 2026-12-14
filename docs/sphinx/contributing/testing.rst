@@ -130,6 +130,68 @@ with ASan or LSan.
    (``-DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ -DCMAKE_OSX_SYSROOT=$(xcrun --show-sdk-path)``).
    LeakSanitizer does not exist on macOS.
 
+.. _contributing-backoff-probe:
+
+The backoff probe
+-----------------
+
+``anira_backoff_probe`` (``test/scheduler/backoff_probe.cpp``) measures what a backoff schedule
+(``src/utils/Backoff.h``) gives and costs on the machine it runs on. The suites never measure a
+time, so it is no test and has no ctest entry; it is built with every desktop test tree. A shape
+is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
+build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
+driver-thread wait on the completion's semaphore). Per shape it writes CSV rows of p50, p99 and max:
+
+- ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
+  gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
+  the probe's own and a stand-in session's placeholder jobs);
+- ``gap_cpu``: the inference thread's CPU over each of those idle gaps;
+- ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.01 to
+  10 ms after its start, and the waiting thread's CPU;
+- ``deadline``: the overshoot past the deadline of a wait whose completion never comes;
+- ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread.
+
+Each event's gap, delay or deadline is its condition's value times a factor drawn from
+[0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
+about 100 µs with the kernel's timer slack, and ends right at a 0.1 ms gap every time).
+
+The driver-thread wait is the probe's stand-in for the scheduler's spin wait (the flag polled with
+the schedule, no sleep past the deadline). Build it optimised; the engines do not matter:
+
+.. code-block:: bash
+
+    cmake -S . -B build/probe -G Ninja -DCMAKE_BUILD_TYPE=Release -DANIRA_WITH_TESTS=ON \
+          -DANIRA_WITH_LIBTORCH=OFF -DANIRA_WITH_ONNXRUNTIME=OFF -DANIRA_WITH_LITERT=OFF \
+          -DANIRA_WITH_EXECUTORCH=OFF -DANIRA_WITH_TFLITE=OFF
+    cmake --build build/probe --target anira_backoff_probe
+    # the shipped schedule and the reference, the full metric set (about four minutes a shape),
+    # on two cores nothing else uses
+    taskset -c 2,3 build/probe/test/anira_backoff_probe --shape library --shape blocking --out backoff.csv
+    # the CI's comparison (the shapes of BACKOFF_SHAPES), interleaved
+    taskset -c 2,3 build/probe/test/anira_backoff_probe --shape blocking --shape 4:32:1:100:1:100 \
+          --shape 16:128:0:10:2:100 --rounds 5 --out compare.csv
+    # a quick look at one shape: fewer events, no condition longer than 3 s
+    build/probe/test/anira_backoff_probe --shape 4:32:1:10:2:100 --events 200 --budget 3 --idle-seconds 2
+
+``--help`` lists the options (the metrics, the gaps, delays and deadlines, the events per condition
+and the time budget that shortens the long ones). ``--rounds N`` splits every condition into N
+rounds, each running every shape in turn, so that a load that comes and goes falls on every shape
+alike; use it to rank shapes on a machine others use. Pin it to cores nothing else uses, and give
+the inference threads real-time rights where the numbers should be an audio machine's: without
+them (``ulimit -r`` 0 on Linux) they run in the scheduler's normal class, and a loaded machine
+delays every wake-up by milliseconds.
+
+On CI the probe runs on a dispatch of ``build_benchmark`` alone (job ``backoff_probe``), never on a
+pull request or in the queue: on ``ubuntu-24.04``, ``ubuntu-24.04-arm``, ``macOS-latest``,
+``windows-latest`` and ``windows-11-arm``, each leg measuring the shapes of the job's
+``BACKOFF_SHAPES`` and uploading its CSV as the artifact ``backoff-probe-<leg>``. Each Linux image
+has a second leg, ``-rt``, which runs the probe under ``sudo``, where its threads get
+``SCHED_FIFO``. Each leg interleaves the shapes in five rounds. To measure other shapes, change
+``BACKOFF_SHAPES`` on a branch and dispatch the workflow on that branch's ref (the Actions tab's
+"Run workflow", or ``gh workflow run build_benchmark.yml --ref <branch>``); the benchmark legs run
+too. The runners are shared virtual machines: their numbers rank shapes and promise no latency.
+:ref:`usage-backoff` has the table of the measurement behind the shipped schedule.
+
 The web package
 ---------------
 

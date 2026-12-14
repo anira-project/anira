@@ -99,11 +99,13 @@ How an idle inference thread waits is the context's wait strategy (``context.thr
 ``anira_context_config_set_threads``):
 
 - ``ANIRA_WAIT_SPIN_BACKOFF`` (the default) polls the job queue with an exponential backoff, a
-  short hot spin, then a yield and sleep loop of about 100 µs: the lowest pickup latency when work
-  arrives within microseconds of the thread going idle, at the cost of wake-ups while idle.
+  spin of a few microseconds, then sleeps from 10 µs doubling to 100 µs (the measured schedule of
+  :ref:`usage-backoff`): the lowest pickup latency when work arrives within microseconds of the
+  thread going idle, at the cost of wake-ups while idle. On Windows a sleep ends at the next timer
+  tick (15.6 ms on the CI images), so there a pickup after an idle gap takes up to that.
 - ``ANIRA_WAIT_BLOCKING`` blocks on the queue's semaphore, which an enqueue signals when a thread
   sleeps (one bounded, non-blocking signal on the submitting thread, the kind audio servers issue
-  every cycle): no idle CPU.
+  every cycle): almost no idle CPU (a wake-up every 5 ms that looks for a stop).
 
 For models whose inference dominates the round trip the two have the same throughput: choose
 ``BLOCKING`` to remove the idle CPU and power, ``SPIN_BACKOFF`` when sub-microsecond pickup
