@@ -94,6 +94,12 @@ std::unique_ptr<Prepared> Loaded::prepare(const PrepareRequest& request) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
                           "the model was never loaded: nothing to prepare a session on");
     }
+    // An exclusive session's calls claim no shared slot (its model has none): without an
+    // executor of its own it would run on nothing, which is anira's own bug.
+    if (request.m_exclusive && !request.m_own_executor) {
+        throw StatusError(ANIRA_ERROR_INTERNAL,
+                          "an exclusive session was prepared without an executor of its own");
+    }
     // One prepare of this loaded model at a time (a custom engine's runs on the handler's
     // thread, outside the lifecycle lock; the pooled model is every equal handler's).
     const std::scoped_lock<std::mutex> lock(m_prepare_mutex);
@@ -148,14 +154,16 @@ anira_status Prepared::run(const anira_engine_ctx& ctx,
     if (!m_loaded->m_loaded) { return ANIRA_ERROR_INVALID_STATE; }
     anira_engine_ctx call = ctx;
     call.loaded = m_loaded->engine_loaded();
-    if (m_exclusive) {
-        // The dispatch gate is the claim: one call of this session at a time, on what the
-        // session keeps.
+    if (m_own_executor) {
+        // The session's own executor: no claim; one call on it at a time is the caller's (an
+        // exclusive session's dispatch gate). Only an exclusive session keeps something per
+        // stream, so only its executor is reset.
         call.instance = 0;
         call.flags |= ANIRA_ENGINE_CALL_EXCLUSIVE;
-        if (reset_first) { reset(call); }
+        if (reset_first && m_exclusive) { reset(call); }
         return process(call);
     }
+    call.flags &= ~ANIRA_ENGINE_CALL_EXCLUSIVE;
     return m_loaded->claim_and_run(*this, call, stop);
 }
 
@@ -164,6 +172,8 @@ anira_status Prepared::run_claimed(const anira_engine_ctx& ctx, uint32_t instanc
     anira_engine_ctx call = ctx;
     call.loaded = m_loaded->engine_loaded();
     call.instance = instance;
+    // A shared call: the flag would send it to the session's own executor.
+    call.flags &= ~ANIRA_ENGINE_CALL_EXCLUSIVE;
     return process(call);
 }
 
@@ -181,7 +191,7 @@ void ExecutorLoaded::adopt(std::unique_ptr<Executor> probe) {
     m_shared.clear();
     m_spare.reset();
     if (model().m_instances == 0) {
-        // No shared slot: the probe waits for the first exclusive session.
+        // No shared slot: the probe waits for the first session with an executor of its own.
         m_spare = std::move(probe);
         m_spare->warm_up(k_creation_warm_up);
         return;
@@ -196,9 +206,10 @@ void ExecutorLoaded::adopt(std::unique_ptr<Executor> probe) {
 
 std::unique_ptr<Prepared> ExecutorLoaded::do_prepare(const PrepareRequest& request) {
     std::unique_ptr<Executor> own;
-    if (request.m_exclusive) {
-        // The session's own executor: the spare of load when one is left, else one more over
-        // the loaded object, warmed up here (the spare was at load).
+    if (request.m_own_executor) {
+        // The session's own executor, never one of the shared slots': the spare of load when
+        // one is left (a record without a shared slot), else one more over the loaded object,
+        // warmed up here (the spare was at load).
         if (m_spare != nullptr) {
             own = std::move(m_spare);
         } else {
@@ -206,17 +217,26 @@ std::unique_ptr<Prepared> ExecutorLoaded::do_prepare(const PrepareRequest& reque
             own->warm_up(k_creation_warm_up);
         }
     }
-    return std::make_unique<ExecutorPrepared>(*this, request.m_exclusive, std::move(own));
+    return std::make_unique<ExecutorPrepared>(*this, request, std::move(own));
 }
 
 anira_status ExecutorPrepared::process(const anira_engine_ctx& call) noexcept {
-    if (m_own != nullptr) { return m_own->process(call); }
+    if ((call.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U) {
+        // A call on the session's own executor; one the prepare did not build is anira's own
+        // bug (run sets the flag for a session with one alone).
+        if (m_own == nullptr) { return ANIRA_ERROR_INTERNAL; }
+        return m_own->process(call);
+    }
     if (call.instance >= m_loaded->num_instances()) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     return m_loaded->executor(call.instance).process(call);
 }
 
 void ExecutorPrepared::reset(const anira_engine_ctx& call) noexcept {
-    if (m_own != nullptr) { m_own->reset(call); }
+    // Only the session's own executor keeps something per stream; a shared slot's is never
+    // reset.
+    if ((call.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U && m_own != nullptr) {
+        m_own->reset(call);
+    }
 }
 
 void* host_packed(const anira_tensor& tensor, anira_dtype dtype, size_t expected) noexcept {

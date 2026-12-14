@@ -1,6 +1,7 @@
 // The engine room's interface (src/engines/Adapter.h: Loaded, Prepared, Executor) and the
 // legacy adapter over the 2.x virtual, driven directly: no core, no session. The claim loop
-// under several threads, the exclusive path, the float32 helpers of the built-in adapters, the
+// under several threads, the exclusive path, a session's own executor beside the shared slots
+// (on every built-in engine of the build too), the float32 helpers of the built-in adapters, the
 // 2.x plan table as requests, and the copies the legacy adapter makes around a descriptor that
 // names other memory than the struct's buffer.
 
@@ -39,6 +40,7 @@
 #endif
 
 #include "capi/validate.h"
+#include "engine_test_support.h"
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
 #include "gtest/gtest.h"
@@ -134,10 +136,12 @@ anira_init_info init_info() {
 
 /// What every executor of a RecordingLoaded records: the calls, whether two calls ever ran at
 /// once on one executor, the calls per shared slot, the calls out of range, the resets and the
-/// flags of the last call. A closed gate (m_open false) holds every call inside process, after
-/// it counted itself in m_entered, until the gate opens.
+/// flags of the last call, and the calls and resets per executor (in the order they were made:
+/// the probe is 0). A closed gate (m_open false) holds every call inside process, after it
+/// counted itself in m_entered, until the gate opens.
 struct Recording {
     static constexpr uint32_t k_max_instances = 8;
+    static constexpr uint32_t k_max_executors = 8;
 
     std::atomic<bool> m_open{true};
     std::atomic<uint32_t> m_entered{0};
@@ -150,6 +154,8 @@ struct Recording {
     std::atomic<uint32_t> m_own_calls{0};
     std::atomic<uint32_t> m_executors_made{0};
     std::array<std::atomic<uint32_t>, k_max_instances> m_per_instance{};
+    std::array<std::atomic<uint32_t>, k_max_executors> m_per_executor{};
+    std::array<std::atomic<uint32_t>, k_max_executors> m_resets_per_executor{};
     anira_status m_status = ANIRA_OK;
     std::chrono::microseconds m_hold{200};
 };
@@ -157,11 +163,16 @@ struct Recording {
 /// One executor: records into the shared Recording; its own busy flag tells an overlap.
 class RecordingExecutor final : public Executor {
 public:
-    explicit RecordingExecutor(Recording& recording) : m_recording(&recording) {
-        m_recording->m_executors_made.fetch_add(1);
-    }
+    explicit RecordingExecutor(Recording& recording)
+        : m_recording(&recording)
+        , m_id(std::min(m_recording->m_executors_made.fetch_add(1),
+                        Recording::k_max_executors - 1)) {}
+
+    /// The executor's place in the order they were made, the probe 0.
+    uint32_t id() const noexcept { return m_id; }
 
     anira_status process(const anira_engine_ctx& ctx) noexcept override {
+        m_recording->m_per_executor.at(m_id).fetch_add(1);
         if (m_in_use.exchange(true)) { m_recording->m_overlaps.fetch_add(1); }
         m_recording->m_entered.fetch_add(1);
         while (!m_recording->m_open.load()) {
@@ -183,11 +194,13 @@ public:
 
     void reset(const anira_engine_ctx& ctx) noexcept override {
         m_recording->m_resets.fetch_add(1);
+        m_recording->m_resets_per_executor.at(m_id).fetch_add(1);
         m_recording->m_reset_instance.store(ctx.instance);
     }
 
 private:
     Recording* m_recording;
+    uint32_t m_id;
     std::atomic<bool> m_in_use{false};
 };
 
@@ -238,12 +251,21 @@ protected:
 
 /// A shared session's handle over `loaded` (no record: a built-in engine's shape).
 std::unique_ptr<Prepared> shared_session(Loaded& loaded) {
-    return loaded.prepare(PrepareRequest{.m_exclusive = false, .m_info = nullptr});
+    return loaded.prepare(
+        PrepareRequest{.m_exclusive = false, .m_own_executor = false, .m_info = nullptr});
+}
+
+/// The handle over `loaded` of a session with an executor of its own that is not exclusive:
+/// what a stateless handler whose prepare carries own_executors 1 asks for.
+std::unique_ptr<Prepared> own_executor_session(Loaded& loaded) {
+    return loaded.prepare(
+        PrepareRequest{.m_exclusive = false, .m_own_executor = true, .m_info = nullptr});
 }
 
 /// An exclusive session's handle over `loaded`.
 std::unique_ptr<Prepared> exclusive_session(Loaded& loaded) {
-    return loaded.prepare(PrepareRequest{.m_exclusive = true, .m_info = nullptr});
+    return loaded.prepare(
+        PrepareRequest{.m_exclusive = true, .m_own_executor = true, .m_info = nullptr});
 }
 
 // The context of one call over `inputs` and `outputs`, instance 0, no ticket.
@@ -405,6 +427,123 @@ TEST(Adapter, AnExclusiveSessionRunsOnItsOwnExecutorAndResetsWhenAsked) {
     EXPECT_EQ(shared.m_recording.m_resets.load(), 0U);
     const std::unique_ptr<Prepared> shared_none = shared_session(loaded);
     EXPECT_EQ(shared_none->run(ctx, false), ANIRA_ERROR_INVALID_STATE) << "no shared slot to claim";
+}
+
+// A session with an executor of its own beside the loaded model's shared slots (a stateless
+// handler whose prepare carries own_executors 1): the prepare makes one more executor, none of
+// the slots'. The session's run carries ANIRA_ENGINE_CALL_EXCLUSIVE with instance 0 onto that
+// executor and claims nothing, with every slot held and its thread told to stop; it is never
+// reset, since the session is not exclusive. A call on a slot the caller claimed runs on that
+// slot's executor with the flag cleared. A second such session gets an executor of its own
+// again, and a session without one sends a call that arrives with the flag through the claim
+// loop.
+TEST(Adapter, AnOwnExecutorBesideTheSharedSlotsIsNoneOfThem) {
+    RecordingLoaded loaded;
+    loaded.load(gain_model(2));
+    Recording& recording = loaded.m_recording;
+    ASSERT_EQ(recording.m_executors_made.load(), 2U);
+    const std::unique_ptr<Prepared> session = own_executor_session(loaded);
+    EXPECT_EQ(recording.m_executors_made.load(), 3U) << "one more, made at the prepare";
+    EXPECT_TRUE(session->own_executor());
+    EXPECT_FALSE(session->exclusive());
+    EXPECT_TRUE(session->claims_instance()) << "the shared slots stay the session's too";
+    const auto* prepared = dynamic_cast<const anira::engine::ExecutorPrepared*>(session.get());
+    ASSERT_NE(prepared, nullptr);
+    const auto* own = dynamic_cast<const RecordingExecutor*>(prepared->own());
+    ASSERT_NE(own, nullptr);
+    EXPECT_EQ(own->id(), 2U);
+    EXPECT_NE(prepared->own(), &loaded.executor(0));
+    EXPECT_NE(prepared->own(), &loaded.executor(1));
+
+    uint32_t first = 0;
+    uint32_t second = 0;
+    ASSERT_TRUE(loaded.try_claim(first));
+    ASSERT_TRUE(loaded.try_claim(second));
+    ASSERT_EQ(second, 1U);
+    const std::atomic<bool> stop{true};
+    anira_engine_ctx ctx{};
+    ctx.instance = 5;  // the caller's copy stays as it is
+    EXPECT_EQ(session->run(ctx, true, stop_signal_over(stop)), ANIRA_OK);
+    EXPECT_EQ(ctx.instance, 5U);
+    EXPECT_EQ(recording.m_per_executor.at(2).load(), 1U);
+    EXPECT_EQ(recording.m_own_calls.load(), 1U);
+    EXPECT_EQ(recording.m_last_flags.load(), ANIRA_ENGINE_CALL_EXCLUSIVE);
+    EXPECT_EQ(recording.m_resets.load(), 0U) << "a session that is not exclusive is never reset";
+
+    anira_engine_ctx flagged{};
+    flagged.flags = ANIRA_ENGINE_CALL_EXCLUSIVE;
+    EXPECT_EQ(session->run_claimed(flagged, second), ANIRA_OK);
+    EXPECT_EQ(recording.m_per_executor.at(1).load(), 1U) << "the claimed slot's executor";
+    EXPECT_EQ(recording.m_per_instance.at(1).load(), 1U);
+    EXPECT_EQ(recording.m_last_flags.load(), 0U) << "a claimed call carries no flag";
+    EXPECT_EQ(recording.m_per_executor.at(2).load(), 1U) << "the own executor ran it";
+    loaded.release(second);
+    loaded.release(first);
+
+    const std::unique_ptr<Prepared> another = own_executor_session(loaded);
+    EXPECT_EQ(recording.m_executors_made.load(), 4U) << "every such session has its own";
+    const std::unique_ptr<Prepared> shared = shared_session(loaded);
+    EXPECT_FALSE(shared->own_executor());
+    EXPECT_EQ(dynamic_cast<const anira::engine::ExecutorPrepared&>(*shared).own(), nullptr);
+    EXPECT_EQ(shared->run(flagged, false), ANIRA_OK);
+    EXPECT_EQ(recording.m_last_flags.load(), 0U) << "a shared session's call claimed a slot";
+    EXPECT_EQ(recording.m_own_calls.load(), 1U);
+    EXPECT_EQ(recording.m_executors_made.load(), 4U);
+}
+
+// An exclusive session runs on an executor of its own (its model has no shared slot): one
+// asked for without it would run on nothing, anira's own bug, refused at the prepare. The
+// spare of the load stays for the next session.
+TEST(Adapter, AnExclusiveSessionWithoutAnOwnExecutorIsRefused) {
+    RecordingLoaded loaded;
+    loaded.load(gain_model(0));
+    const StatusError error = status_error_of([&loaded] {
+        loaded.prepare(
+            PrepareRequest{.m_exclusive = true, .m_own_executor = false, .m_info = nullptr});
+    });
+    EXPECT_EQ(error.status(), ANIRA_ERROR_INTERNAL);
+    const std::unique_ptr<Prepared> session = exclusive_session(loaded);
+    EXPECT_EQ(loaded.m_recording.m_executors_made.load(), 1U) << "the spare went to this one";
+}
+
+// The calls on a session's own executor and its calls on the shared slots run at once, never
+// two at once on one executor: one thread runs the session's own calls while two others claim
+// slots and run the session's shared calls on them.
+TEST(Adapter, AnOwnExecutorsCallsRunBesideTheSharedSlotsCalls) {
+    RecordingLoaded loaded;
+    loaded.load(gain_model(2));
+    const std::unique_ptr<Prepared> session = own_executor_session(loaded);
+    constexpr uint32_t k_calls = 40;
+    std::atomic<uint32_t> failures{0};
+    std::thread driver([&session, &failures]() {
+        const anira_engine_ctx ctx{};
+        for (uint32_t call = 0; call < k_calls; ++call) {
+            if (session->run(ctx, false) != ANIRA_OK) { failures.fetch_add(1); }
+        }
+    });
+    std::vector<std::thread> helpers;
+    helpers.reserve(2);
+    for (int helper = 0; helper < 2; ++helper) {
+        helpers.emplace_back([&loaded, &session, &failures]() {
+            const anira_engine_ctx ctx{};
+            for (uint32_t call = 0; call < k_calls; ++call) {
+                uint32_t instance = 0;
+                while (!loaded.try_claim(instance)) { std::this_thread::yield(); }
+                if (session->run_claimed(ctx, instance) != ANIRA_OK) { failures.fetch_add(1); }
+                loaded.release(instance);
+            }
+        });
+    }
+    driver.join();
+    for (std::thread& helper : helpers) { helper.join(); }
+    const Recording& recording = loaded.m_recording;
+    EXPECT_EQ(failures.load(), 0U);
+    EXPECT_EQ(recording.m_overlaps.load(), 0U) << "two calls at once on one executor";
+    EXPECT_EQ(recording.m_per_executor.at(2).load(), k_calls) << "the own executor";
+    EXPECT_EQ(recording.m_own_calls.load(), k_calls);
+    EXPECT_EQ(recording.m_per_executor.at(0).load() + recording.m_per_executor.at(1).load(),
+              2 * k_calls)
+        << "the shared slots";
 }
 
 // A shared call that finds every slot busy backs off instead of spinning: a second thread
@@ -969,8 +1108,9 @@ public:
         m_prepared.reset();
         m_loaded->init(init_info());
         m_loaded->load(model);
-        m_prepared = m_loaded->prepare(
-            PrepareRequest{.m_exclusive = model.m_instances == 0, .m_info = nullptr});
+        m_prepared = m_loaded->prepare(PrepareRequest{.m_exclusive = model.m_instances == 0,
+                                                      .m_own_executor = model.m_instances == 0,
+                                                      .m_info = nullptr});
     }
     bool prepared() const noexcept { return m_loaded->loaded() && m_prepared != nullptr; }
     const Model& model() const noexcept { return m_loaded->model(); }
@@ -1288,6 +1428,14 @@ TEST(AdapterOnnxRuntime, ADescriptorTheAdapterCannotBindFailsTheCall) {
     EXPECT_EQ(audio_out[0], 0.125F);
 }
 
+// A session with an executor of its own beside the gain graph's two shared slots runs on that
+// executor (a session of its own), never on a slot's, and a claimed call still runs on its slot
+// (anira_test::expect_own_executor_beside_shared_slots).
+TEST(AdapterOnnxRuntime, AnOwnExecutorRunsBesideTheSharedSlots) {
+    anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_ONNXRUNTIME,
+                                                        onnx_gain_model());
+}
+
 #endif  // USE_ONNXRUNTIME
 
 // ============================================================================================
@@ -1587,6 +1735,14 @@ TEST(AdapterTFLite, AnAlignedSlotIsBoundInPlaceAndAnotherCopied) {
     expect_bound_on_the_boundary(*adapter);
 }
 
+// A session with an executor of its own beside the gain export's two shared slots runs on that
+// executor (an interpreter of its own), never on a slot's, and a claimed call still runs on its
+// slot (anira_test::expect_own_executor_beside_shared_slots).
+TEST(AdapterTFLite, AnOwnExecutorRunsBesideTheSharedSlots) {
+    anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_TFLITE,
+                                                        tensorflow_gain_model(ANIRA_ENGINE_TFLITE));
+}
+
 #endif  // USE_TFLITE
 
 #ifdef USE_LITERT
@@ -1718,6 +1874,14 @@ TEST(AdapterLiteRt, AnAlignedSlotIsBoundInPlaceAndAnotherCopied) {
     ASSERT_NE(adapter, nullptr);
     adapter->prepare(tensorflow_gain_model(ANIRA_ENGINE_LITERT));
     expect_bound_on_the_boundary(*adapter);
+}
+
+// A session with an executor of its own beside the gain export's two shared slots runs on that
+// executor (a compiled model of its own), never on a slot's, and a claimed call still runs on
+// its slot (anira_test::expect_own_executor_beside_shared_slots).
+TEST(AdapterLiteRt, AnOwnExecutorRunsBesideTheSharedSlots) {
+    anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_LITERT,
+                                                        tensorflow_gain_model(ANIRA_ENGINE_LITERT));
 }
 
 // On a GPU accelerator, where the runtime registers one (a LiteRT -gpu package: the WebGPU

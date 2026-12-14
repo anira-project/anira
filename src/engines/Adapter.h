@@ -21,11 +21,12 @@
  *             here once more for a caller that runs a shared call directly.
  *   Prepared  one session's handle over a loaded model (the C prepared pointer): what
  *             Loaded::prepare hands back per session, held in the session's plan table beside
- *             the loaded model, and what the inference thread runs (run). For an exclusive
- *             session (a model declared stateful or with a declared State pair: its inferences
- *             run one at a time under the dispatch gate) it owns what the session keeps per
- *             stream, its own executor included, and its calls claim no shared slot; for a
- *             shared session it runs every call on a claimed slot of the loaded model.
+ *             the loaded model, and what the inference thread runs (run). For a session with
+ *             an executor of its own (anira_prepare_info.own_executors 1: an exclusive
+ *             session's, a model declared stateful or with a declared State pair, whose
+ *             inferences run one at a time under the dispatch gate) it owns that executor,
+ *             and a call that carries ANIRA_ENGINE_CALL_EXCLUSIVE runs on it and claims no
+ *             shared slot; every other call runs on a claimed slot of the loaded model.
  *   Executor  one call slot of a loaded model: the engine's executor (a session, an
  *             interpreter, a method), what one process call runs on, never two at once. The
  *             built-in engines make them (ExecutorLoaded); a registered engine sizes its own.
@@ -184,11 +185,15 @@ struct Bindings {
 
 /// What a session asks of a loaded model at its prepare (Loaded::prepare): whether the session
 /// is exclusive (ANIRA_PREPARE_EXCLUSIVE: its inferences run one at a time and in order under
-/// the dispatch gate, with a reset at every stream start, so its calls claim no shared slot
-/// and run on an executor of the session's own), and the C record of the prepare for a
-/// registered engine (NULL for a built-in engine, which reads none).
+/// the dispatch gate, with a reset at every stream start), whether it runs on an executor of
+/// its own beside the loaded model's shared slots (anira_prepare_info.own_executors 1: the
+/// calls that carry ANIRA_ENGINE_CALL_EXCLUSIVE run on it and claim no shared slot; an
+/// exclusive session always has one), and the C record of the prepare for a registered engine
+/// (NULL for a built-in engine, which reads none; a registered engine reads own_executors in
+/// it, the same fact as m_own_executor).
 struct PrepareRequest {
     bool m_exclusive = false;
+    bool m_own_executor = false;
     const anira_prepare_info* m_info = nullptr;
 };
 
@@ -372,13 +377,14 @@ public:
 
     /// Control thread, once per session that runs this model, at the session's prepare: the
     /// session's Prepared (do_prepare), which the session's plan slot holds and its inference
-    /// thread runs. For an exclusive session the Prepared owns what the session keeps per
-    /// stream (a built-in engine's own executor, made and warmed up here); for a shared one it
-    /// routes every call through the claim loop. Throws anira::StatusError (ENGINE, CONFIG,
-    /// INVALID_STATE on a model that was never loaded) with the message the caller reads.
-    /// Holds prepare_mutex() around do_prepare: the prepares of one loaded model never overlap
-    /// (a custom engine's prepare runs on the handler's thread, outside the core's lifecycle
-    /// lock, and a pooled loaded model is every equal handler's).
+    /// thread runs. For a session with an executor of its own the Prepared owns it (a built-in
+    /// engine's, made and warmed up here) and what the session keeps per stream; its other
+    /// calls, and every call of a session without one, run on a claimed shared slot. Throws
+    /// anira::StatusError (ENGINE, CONFIG, INVALID_STATE on a model that was never loaded,
+    /// INTERNAL for an exclusive request without an executor of its own) with the message the
+    /// caller reads. Holds prepare_mutex() around do_prepare: the prepares of one loaded model
+    /// never overlap (a custom engine's prepare runs on the handler's thread, outside the
+    /// core's lifecycle lock, and a pooled loaded model is every equal handler's).
     std::unique_ptr<Prepared> prepare(const PrepareRequest& request);
 
     /// The lock of prepare and unprepare on this loaded model: prepare holds it around
@@ -532,9 +538,10 @@ public:
     Prepared& operator=(Prepared&&) = delete;
 
     /// Inference thread: one inference of this session over the context's tensors. Copies the
-    /// context (the caller's stays as it is) and writes the loaded pointer into it; an
-    /// exclusive session's call carries ANIRA_ENGINE_CALL_EXCLUSIVE with instance 0, claims no
-    /// slot, is reset first when `reset_first` and runs on what this session keeps; a shared
+    /// context (the caller's stays as it is) and writes the loaded pointer into it. A session
+    /// with an executor of its own runs the call there: it carries ANIRA_ENGINE_CALL_EXCLUSIVE
+    /// with instance 0, claims no slot, and is reset first when `reset_first` and the session
+    /// is exclusive (a session that keeps nothing per stream is never reset). Any other
     /// session's call goes through the loaded model's claim loop, which writes the claimed
     /// slot's index into the call, and gives up waiting for one once `stop` says the thread is
     /// being stopped. Returns process's status; ANIRA_ERROR_INVALID_STATE, and no engine call,
@@ -543,49 +550,62 @@ public:
 
     /// Inference thread: one shared call of this session on a slot the caller claimed
     /// (Loaded::try_claim) and gives back (Loaded::release) itself: copies the context, writes
-    /// the loaded pointer and `instance` into it and runs process on it, without the claim
-    /// loop. For a session whose calls claim a slot (claims_instance()). Returns process's
-    /// status; ANIRA_ERROR_INVALID_STATE, and no engine call, over a model that was never
-    /// loaded.
+    /// the loaded pointer and `instance` into it, clears ANIRA_ENGINE_CALL_EXCLUSIVE and runs
+    /// process on it, without the claim loop. For a session whose calls claim a slot
+    /// (claims_instance()), whether it has an executor of its own beside or not. Returns
+    /// process's status; ANIRA_ERROR_INVALID_STATE, and no engine call, over a model that was
+    /// never loaded.
     anira_status run_claimed(const anira_engine_ctx& ctx, uint32_t instance) noexcept;
 
-    /// Whether this session's calls run on a claimed shared slot of the loaded model: a shared
-    /// session over a model with at least one. False for an exclusive session, whose calls run
-    /// on what it keeps.
-    bool claims_instance() const noexcept { return !m_exclusive && m_loaded->num_instances() > 0; }
+    /// Whether calls of this session can run on a claimed shared slot of the loaded model: a
+    /// model with at least one, whether the session has an executor of its own beside or not.
+    /// False over a model without a shared slot (an exclusive session's), whose calls run on
+    /// the session's own executor.
+    bool claims_instance() const noexcept { return m_loaded->num_instances() > 0; }
 
-    /// Whether this session's calls run exclusively (ANIRA_PREPARE_EXCLUSIVE at its prepare).
+    /// Whether this session's calls run exclusively (ANIRA_PREPARE_EXCLUSIVE at its prepare):
+    /// one at a time and in order, with a reset at every stream start.
     bool exclusive() const noexcept { return m_exclusive; }
+
+    /// Whether this session has an executor of its own beside the loaded model's shared slots
+    /// (anira_prepare_info.own_executors 1 at its prepare), which run() runs on.
+    bool own_executor() const noexcept { return m_own_executor; }
 
     /// The loaded model this handle is over.
     Loaded& loaded() const noexcept { return *m_loaded; }
 
 protected:
-    Prepared(Loaded& loaded, bool exclusive) noexcept : m_loaded(&loaded), m_exclusive(exclusive) {}
+    Prepared(Loaded& loaded, const PrepareRequest& request) noexcept
+        : m_loaded(&loaded)
+        , m_exclusive(request.m_exclusive)
+        , m_own_executor(request.m_own_executor) {}
 
-    /// One inference of this session: on the shared slot the call names (call.instance, claimed
-    /// by the loaded model) or, under ANIRA_ENGINE_CALL_EXCLUSIVE, on what this session keeps.
-    /// Any status but ANIRA_OK fails the chunk in the scheduler; nothing is cleared or recorded
-    /// here.
+    /// One inference of this session: under ANIRA_ENGINE_CALL_EXCLUSIVE on the session's own
+    /// executor, else on the shared slot the call names (call.instance, claimed by the loaded
+    /// model or by the caller). Any status but ANIRA_OK fails the chunk in the scheduler;
+    /// nothing is cleared or recorded here.
     virtual anira_status process(const anira_engine_ctx& call) noexcept = 0;
-    /// Re-initialises what this session keeps per stream, right before the process of the
-    /// first inference of a new stream (exclusive sessions alone); nothing by default.
+    /// Re-initialises what this session keeps per stream on its own executor (the call carries
+    /// ANIRA_ENGINE_CALL_EXCLUSIVE), right before the process of the first inference of a new
+    /// stream (exclusive sessions alone); nothing by default.
     virtual void reset(const anira_engine_ctx& call) noexcept { static_cast<void>(call); }
 
 private:
     friend class Loaded;
     Loaded* m_loaded;
     bool m_exclusive;
+    bool m_own_executor;
 };
 
 /// A loaded model whose call slots are executors of the engine (Executor): the shape of the
 /// five built-in engines. do_load loads the engine's shared object, makes one executor over it
 /// (the probe, whose view of the model the binding rule runs over), binds, and hands the probe
 /// to adopt, which makes the executors of the shared slots with make_executor (the probe is
-/// slot 0) or keeps the probe as the spare of the first exclusive session when the record has
-/// no shared slot, and warms every one of them up; make_executor makes one more for an
-/// exclusive session at its prepare. The Prepared of such a model (ExecutorPrepared) runs a
-/// shared call on the executor of the claimed slot and an exclusive call on the session's own.
+/// slot 0) or keeps the probe as the spare of the first session with an executor of its own
+/// when the record has no shared slot, and warms every one of them up; make_executor makes one
+/// more for a session with an executor of its own at its prepare. The Prepared of such a model
+/// (ExecutorPrepared) runs a call that carries ANIRA_ENGINE_CALL_EXCLUSIVE on the session's
+/// own executor and every other call on the executor of the claimed slot.
 class ExecutorLoaded : public Loaded {
 public:
     /// Over the engine object of the engine (the core's one per built-in engine,
@@ -605,9 +625,9 @@ public:
 
     /// The inferences every executor runs over its own scratch when it is made (Executor::
     /// warm_up): its first-run cost (allocations, a runtime's first-call work) is paid at load or
-    /// at an exclusive session's prepare, never by a stream's first chunk, and a record whose
-    /// outputs the runtime cannot produce is refused there. A constant of the engine room, not the
-    /// contract's warm-up.
+    /// at the prepare of a session with an executor of its own, never by a stream's first
+    /// chunk, and a record whose outputs the runtime cannot produce is refused there. A constant
+    /// of the engine room, not the contract's warm-up.
     static constexpr uint32_t k_creation_warm_up = 1;
 
 protected:
@@ -615,16 +635,16 @@ protected:
     void require_initialised() const override;
 
     /// One more executor over the loaded object, bound as the shared ones are, not yet warmed
-    /// up (the caller warms it, k_creation_warm_up): what an exclusive session's prepare takes
-    /// when no spare is left. Control thread; throws anira::StatusError with the message the
-    /// caller reads.
+    /// up (the caller warms it, k_creation_warm_up): what the prepare of a session with an
+    /// executor of its own takes when no spare is left. Control thread; throws
+    /// anira::StatusError with the message the caller reads.
     virtual std::unique_ptr<Executor> make_executor() = 0;
 
     /// The end of every do_load: `probe`, the one executor do_load read the binding off (bound
     /// already), becomes the executor of shared slot 0, with one of make_executor's per further
-    /// slot of the record, or, for a record without a shared slot, the spare the first exclusive
-    /// session takes; every one of them is warmed up here (k_creation_warm_up). Throws what
-    /// make_executor and the warm-ups throw.
+    /// slot of the record, or, for a record without a shared slot, the spare the first session
+    /// with an executor of its own takes; every one of them is warmed up here
+    /// (k_creation_warm_up). Throws what make_executor and the warm-ups throw.
     void adopt(std::unique_ptr<Executor> probe);
 
     std::unique_ptr<Prepared> do_prepare(const PrepareRequest& request) override;
@@ -636,14 +656,17 @@ private:
     std::unique_ptr<Executor> m_spare;
 };
 
-/// The Prepared of an ExecutorLoaded: an exclusive session's own executor, or the routing of a
-/// shared session's calls to the executor of the claimed slot.
+/// The Prepared of an ExecutorLoaded: the session's own executor where it has one, which a call
+/// that carries ANIRA_ENGINE_CALL_EXCLUSIVE runs on, and the routing of every other call to the
+/// executor of the claimed slot.
 class ExecutorPrepared final : public Prepared {
 public:
-    ExecutorPrepared(ExecutorLoaded& loaded, bool exclusive, std::unique_ptr<Executor> own) noexcept
-        : Prepared(loaded, exclusive), m_loaded(&loaded), m_own(std::move(own)) {}
+    ExecutorPrepared(ExecutorLoaded& loaded,
+                     const PrepareRequest& request,
+                     std::unique_ptr<Executor> own) noexcept
+        : Prepared(loaded, request), m_loaded(&loaded), m_own(std::move(own)) {}
 
-    /// This session's own executor; NULL for a shared session.
+    /// This session's own executor; NULL for a session without one.
     Executor* own() const noexcept { return m_own.get(); }
 
 protected:

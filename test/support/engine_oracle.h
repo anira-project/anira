@@ -46,8 +46,9 @@ public:
         info.log_level = static_cast<uint32_t>(anira::get_log_level());
         m_loaded->init(info);
         m_loaded->load(record);
-        m_prepared = m_loaded->prepare(
-            anira::engine::PrepareRequest{.m_exclusive = true, .m_info = nullptr});
+        m_prepared = m_loaded->prepare(anira::engine::PrepareRequest{.m_exclusive = true,
+                                                                     .m_own_executor = true,
+                                                                     .m_info = nullptr});
     }
 
     bool ready() const noexcept { return m_prepared != nullptr; }

@@ -1009,7 +1009,9 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
             SessionElement::PlanSlot& placed = *session->m_plans.back();
             if (!placed.m_registered) {
                 placed.m_prepared = placed.m_loaded->prepare(
-                    engine::PrepareRequest{.m_exclusive = session->exclusive(), .m_info = nullptr});
+                    engine::PrepareRequest{.m_exclusive = session->exclusive(),
+                                           .m_own_executor = session->own_executor(),
+                                           .m_info = nullptr});
             }
         }
         // The table the driving thread stamps from: the list as built, published before the

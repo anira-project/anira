@@ -161,8 +161,9 @@ private:
     /// The engine's view of one call: the context with its descriptors copied and given the
     /// engine-side extents of the record (the load record's templates: the entry's layout
     /// applied to the spec's), over the chunk's memory as it is. One per shared slot, since a
-    /// shared handle's calls run on distinct slots at once (an exclusive handle's one at a
-    /// time, on index 0); sized at prepare, so nothing is allocated per call.
+    /// handle's shared calls run on distinct slots at once, and one more, the last, for the
+    /// calls on the handle's own executor (ANIRA_ENGINE_CALL_EXCLUSIVE), which may run beside
+    /// them; sized at prepare, so nothing is allocated per call.
     struct View {
         anira_engine_ctx m_ctx{};
         std::vector<anira_tensor> m_inputs;

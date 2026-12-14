@@ -2973,7 +2973,9 @@ void prepare_registered_plans(anira::SessionElement& session, const anira_prepar
     for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : session.m_plans) {
         if (slot == nullptr || !slot->m_registered || slot->m_prepared != nullptr) { continue; }
         slot->m_prepared = slot->m_loaded->prepare(
-            anira::engine::PrepareRequest{.m_exclusive = session.exclusive(), .m_info = &info});
+            anira::engine::PrepareRequest{.m_exclusive = session.exclusive(),
+                                          .m_own_executor = session.own_executor(),
+                                          .m_info = &info});
     }
 }
 

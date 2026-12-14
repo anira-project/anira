@@ -67,9 +67,10 @@ public:
         info.log_level = static_cast<uint32_t>(anira::get_log_level());
         m_loaded->init(info);
         m_loaded->load(model);
-        m_prepared =
-            m_loaded->prepare(anira::engine::PrepareRequest{.m_exclusive = model.m_instances == 0,
-                                                            .m_info = nullptr});
+        m_prepared = m_loaded->prepare(
+            anira::engine::PrepareRequest{.m_exclusive = model.m_instances == 0,
+                                          .m_own_executor = model.m_instances == 0,
+                                          .m_info = nullptr});
     }
     bool prepared() const noexcept { return m_loaded->loaded() && m_prepared != nullptr; }
     const anira::engine::Model& model() const noexcept { return m_loaded->model(); }
@@ -347,6 +348,17 @@ TEST(AdapterExecuTorch, TheMethodMetasPlannedBoundsAreTheCheck) {
         EXPECT_NE(std::string(error.what()).find("the ranks differ"), std::string::npos)
             << error.what();
     }
+}
+
+// A session with an executor of its own beside the gain program's two shared slots runs on
+// that executor, never on a slot's, and a claimed call still runs on its slot
+// (anira_test::expect_own_executor_beside_shared_slots).
+TEST(AdapterExecuTorch, AnOwnExecutorRunsBesideTheSharedSlots) {
+    anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_EXECUTORCH,
+                                                        model_record(ANIRA_ENGINE_EXECUTORCH,
+                                                                     gain_model_path(),
+                                                                     {{1, 1, 512}, {1}},
+                                                                     {{1, 1, 512}, {1}}));
 }
 
 // The engine object's init sets the XNNPACK delegate's runtime options for the process (a

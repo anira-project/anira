@@ -224,6 +224,7 @@ public:
         slot->m_state_alias = from.m_state_alias;
         slot->m_prepared = slot->m_loaded->prepare(
             anira::engine::PrepareRequest{.m_exclusive = m_session->exclusive(),
+                                          .m_own_executor = m_session->own_executor(),
                                           .m_info = nullptr});
         return slot;
     }

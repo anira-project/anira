@@ -222,12 +222,14 @@ std::unique_ptr<Prepared> DescriptorLoaded::do_prepare(const PrepareRequest& req
 // ---- DescriptorPrepared ---------------------------------------------------------------------
 
 DescriptorPrepared::DescriptorPrepared(DescriptorLoaded& loaded, const PrepareRequest& request)
-    : Prepared(loaded, request.m_exclusive), m_carrier(&loaded.carrier()) {
+    : Prepared(loaded, request), m_carrier(&loaded.carrier()) {
     // The engine's view of every call: one copy of the descriptors per shared slot of the
-    // loaded model (a shared handle's calls run on distinct slots at once), one for an
-    // exclusive handle, sized here so that a call allocates nothing.
+    // loaded model (a handle's shared calls run on distinct slots at once), and one more, the
+    // last, for the handle's own executor where it has one (its calls may run beside the
+    // shared ones), sized here so that a call allocates nothing.
     const Model& model = loaded.model();
-    m_views.resize(request.m_exclusive ? 1U : std::max<uint32_t>(model.m_instances, 1U));
+    const size_t own_views = request.m_own_executor ? 1U : 0U;
+    m_views.resize(std::max<size_t>(model.m_instances + own_views, 1U));
     for (View& view : m_views) {
         view.m_inputs.resize(model.m_inputs.size());
         view.m_outputs.resize(model.m_outputs.size());
@@ -290,8 +292,11 @@ void copy_with_engine_extents(std::vector<anira_tensor>& dst,
 }  // namespace
 
 const anira_engine_ctx& DescriptorPrepared::engine_view(const anira_engine_ctx& call) noexcept {
-    // The slot's view: the claimed shared slot's, or index 0 for an exclusive call.
-    View& view = m_views[std::min<size_t>(call.instance, m_views.size() - 1)];
+    // The call's view: the last one for a call on the handle's own executor
+    // (ANIRA_ENGINE_CALL_EXCLUSIVE, instance 0), else the claimed shared slot's.
+    const size_t last = m_views.size() - 1;
+    const bool own = (call.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U;
+    View& view = m_views[own ? last : std::min<size_t>(call.instance, last)];
     view.m_ctx = call;
     const Model& model = loaded().model();
     if (call.inputs != nullptr && call.num_inputs == view.m_inputs.size()) {
