@@ -199,6 +199,7 @@ TEST(NativeSemaphoreTest, EveryReleaseIsTakenOnceAndNoWaiterStays) {
     std::atomic<bool> releasing{true};
     std::atomic<int> acquired{0};
     std::vector<std::thread> waiters;
+    waiters.reserve(k_waiters);
     for (int w = 0; w < k_waiters; ++w) {
         waiters.emplace_back([&] {
             while (releasing.load()) {
@@ -207,6 +208,7 @@ TEST(NativeSemaphoreTest, EveryReleaseIsTakenOnceAndNoWaiterStays) {
         });
     }
     std::vector<std::thread> releasers;
+    releasers.reserve(k_releasers);
     for (int r = 0; r < k_releasers; ++r) {
         releasers.emplace_back([&] {
             for (int i = 0; i < k_releases_each; ++i) {
