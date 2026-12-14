@@ -209,7 +209,8 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
      - Once per handler and loaded model, on the caller of ``anira_handler_prepare``, after the plan
        report is built and while the handler already counts as prepared (its getters answer), before
        the processor's ``prepare``. Build
-       what the engine keeps per handler (an exclusive handler's own executor). The prepares and
+       what the engine keeps per handler (the executor of its own ``own_executors`` asks for,
+       an exclusive handler's state per stream). The prepares and
        unprepares of one loaded model never overlap (two handlers prepared on two threads reach it one
        after the other; different loaded models may run at once). It may call the
        ``[callback-safe]`` entries, the handler's getters and the two Static entries, never a Hard
@@ -223,10 +224,11 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
        (:ref:`a prepare beside running phases <engines-live>`).
    * - ``process(ctx, prepared, user_data)``
      - One inference, on an inference thread, in ``ANIRA_PHASE_INFERENCE`` (between the processor's
-       ``before_inference`` and ``after_inference``). A **shared call** (a handler that is not
-       exclusive) claims one of the loaded model's shared slots and runs on it; an **exclusive call**
-       claims nothing and runs on what the handler's ``prepare`` built. It may block, never allocate
-       per call.
+       ``before_inference`` and ``after_inference``). A **shared call** claims one of the loaded
+       model's shared slots and runs on it; an **own call** (``ANIRA_ENGINE_CALL_EXCLUSIVE``)
+       claims nothing and runs on the executor of the handler's own that its ``prepare`` built
+       (``own_executors``); the two kinds of one handler may run at once. It may block, never
+       allocate per call.
    * - ``reset(ctx, prepared, user_data)``
      - Re-initialises what an **exclusive** handler keeps per stream (a hidden state the model does
        not declare, a variable tensor, a filter's history): at the first inference of a new stream
@@ -292,7 +294,8 @@ it keeps):
 - ``instances``: the **shared call slots**, the ``process`` calls that may run at once, each on its
   ``ctx->instance`` below this count: a stateless model's ``max_instances`` (``ANIRA_INSTANCES_AUTO``
   resolved to the pool's size, at least 1), clamped to the pool's size; 0 for a model declared
-  ``ANIRA_MODEL_STATEFUL`` or with a State pair, whose handlers are all **exclusive**.
+  ``ANIRA_MODEL_STATEFUL`` or with a State pair, whose handlers are all **exclusive**, each on an
+  executor of its own.
 
 **The warm-up** is no part of the record: the contract's pass runs at ``anira_handler_prepare``
 through the handler's session and reaches the engine as ordinary ``process`` calls, which it times
@@ -303,19 +306,27 @@ the engine's id with the rest of the model's key: engine objects of one id share
 instances that each register their own engine report the same latency (an id names one
 implementation); ``anira.v2.custom``, which names every 2.x custom backend, is keyed per engine
 object. An engine that wants its first-run cost gone before the pass runs a warm inference itself,
-over the shared slots at load and over an exclusive handler's executor at prepare, as the built-in
+over the shared slots at load and over a handler's own executor at prepare, as the built-in
 engines do over every executor they make.
 
 **The prepare record**, ``anira_prepare_info`` (Tier 2; the handler pointer and the report stay valid
 while the handler stays prepared, the arrays for the call): ``handler``, ``report``,
 ``num_entries`` (the chunks in flight at once; ``ctx->entry`` stays below it), one template per slot
 of the **model end** as the processor sees it (the spec's dtype and shape at the pinned window, the
-slot's host domain, no memory), the canonical names, and ``flags``: ``ANIRA_PREPARE_EXCLUSIVE`` when
-the handler's inferences run one at a time and in order (a stateful model or a State pair), its calls
-claim no shared slot, and the engine builds what it keeps per stream here, its executor included;
-without the bit the handler's calls run on the shared slots, and an engine that keeps nothing per
-handler hands back nothing. ``ANIRA_PREPARE_LIVE`` says the prepare runs while the handler's
-stream plays (below).
+slot's host domain, no memory), the canonical names, ``flags`` and ``own_executors``:
+
+- ``ANIRA_PREPARE_EXCLUSIVE`` in ``flags`` when the handler's inferences run one at a time and in
+  order (a stateful model or a State pair), with a ``reset`` at every stream start: the engine builds
+  what it keeps per stream here. The bit says nothing about where the calls run.
+- ``own_executors``: how many executors of its own the engine builds for the handler here, beside
+  the load's shared slots, 0 or 1 in 3.x (an engine handed a count it does not build refuses it
+  with ``ANIRA_ERROR_NOT_SUPPORTED``). A call carrying ``ANIRA_ENGINE_CALL_EXCLUSIVE`` runs on that
+  executor, every other call on the shared slot its ``instance`` names, and the two kinds of one
+  handler may run at once. 1 for a stateful handler, beside ``ANIRA_PREPARE_EXCLUSIVE`` (its load
+  has no shared slot); 0 for a stateless handler, whose calls run on the shared slots, so an engine
+  that keeps nothing per handler hands back nothing.
+- ``ANIRA_PREPARE_LIVE`` in ``flags`` says the prepare runs while the handler's stream plays
+  (below).
 
 .. _engines-live:
 
@@ -349,11 +360,12 @@ the same moment for another prepared handle of the same handler.
 
 **The call context**, ``anira_engine_ctx`` (Tier 1, 64 bytes on anira's stack for the call):
 ``instance`` (the shared slot, ``0 .. instances - 1``, never two calls at once on one; 0 under
-``ANIRA_ENGINE_CALL_EXCLUSIVE``), ``entry`` (the processor context's ``entry`` of the same chunk),
+``ANIRA_ENGINE_CALL_EXCLUSIVE``, so an engine that indexes per-slot state by ``instance`` checks the
+flag first), ``entry`` (the processor context's ``entry`` of the same chunk),
 ``inputs`` / ``outputs`` (one descriptor per slot, State included, the spec's dtype and the
 engine-side extents, with the data), ``ticket`` (``ANIRA_TICKET_INVALID`` under Hard), ``flags``
-(``ANIRA_ENGINE_CALL_EXCLUSIVE`` for an exclusive call) and ``loaded``; two reserved words and a
-reserved pointer read 0 and ``NULL``.
+(``ANIRA_ENGINE_CALL_EXCLUSIVE`` for a call on the handler's own executor) and ``loaded``; two
+reserved words and a reserved pointer read 0 and ``NULL``.
 
 **The adapter rule**, which every engine follows, built in or registered: read every extent and every
 memory handle (the data pointer, ``byte_offset``, the strides, the domain) from the tensors of
@@ -365,9 +377,9 @@ pre-release hands a caller's Buffer tensor over in place. Every tensor is in its
 only an ``after_inference`` hook reads them afterwards and sees what the engine left. A Time extent
 below the template's is legal only under ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``. The other half is the
 executor's: what one call runs on owns everything with run-time state, so an engine keeps a shared
-slot's objects behind ``loaded``, indexed by ``ctx->instance``, and an exclusive handler's behind
-``prepared``, and never lets two calls meet on one (what the built-in engines share:
-:doc:`architecture`).
+slot's objects behind ``loaded``, indexed by ``ctx->instance``, and the handler's own executor
+behind ``prepared``, picked by ``ANIRA_ENGINE_CALL_EXCLUSIVE`` before any index, and never lets two
+calls meet on one (what the built-in engines share: :doc:`architecture`).
 
 A ``process`` that returns any status but ``ANIRA_OK`` fails the chunk as a built-in engine's failure
 does: ``rt_error`` reads ``ANIRA_ERROR_ENGINE`` with one latched record naming the status, anira
@@ -396,8 +408,9 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
-No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE`` and ``ANIRA_ENGINE_CALL_EXCLUSIVE``
-are anira's flags, not the engine's: they say what the handler is. Wherever the engine appears, the
+No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE``, ``own_executors`` and
+``ANIRA_ENGINE_CALL_EXCLUSIVE`` are anira's, not the engine's: they say what the handler is and
+where a call runs. Wherever the engine appears, the
 pair is ``ANIRA_ENGINE_CUSTOM`` with the id and the plan's provider beside it (``ANIRA_PROVIDER_CUSTOM``
 with ``provider_id`` for a custom one): ``anira_plan_info.engine`` / ``engine_id`` / ``provider`` /
 ``provider_id``, ``anira_processor_ctx`` (whole through ``anira_processor_engine`` / ``_provider``),
@@ -428,7 +441,8 @@ pointers, split as the C levels are:
   ``instances()``, ``provider()`` (an :cpp:struct:`anira::ProviderRef`),
   ``option_keys()`` / ``option_values()``), :cpp:class:`anira::PrepareInfo` (``handler()``,
   ``report()``, ``num_entries()``, ``inputs()`` / ``outputs()``, the names, ``flags()``,
-  ``exclusive()``) and :cpp:class:`anira::EngineContext` (``instance()``, ``entry()``, ``ticket()``,
+  ``exclusive()``, ``own_executors()``) and :cpp:class:`anira::EngineContext` (``instance()``,
+  ``entry()``, ``ticket()``,
   ``flags()``, ``exclusive()``, ``loaded()``, ``inputs()`` and the writable ``outputs()``; every
   method a ``noexcept`` field read).
 - ``init``, ``load`` and ``prepare`` may throw: an ``anira::Error`` fails the prepare with its status,
@@ -438,8 +452,8 @@ pointers, split as the C levels are:
 - **Ownership:** the ``Loaded`` is anira's from ``load`` on (deleted at the C ``unload``), the
   ``Prepared`` from ``prepare`` on (deleted at ``unprepare``), the engine object shared by every
   pipeline and handler (a ``std::shared_ptr``). What every handler shares is a member of the
-  ``Loaded``, what an exclusive handler keeps per stream a member of the ``Prepared``, nothing an
-  inference needs a member of the ``Engine``.
+  ``Loaded``, the executor of a handler's own and what an exclusive handler keeps per stream a
+  member of the ``Prepared``, nothing an inference needs a member of the ``Engine``.
 - **Identity:** ``Pipeline::add_engine(impl)`` is the one way to add it. The first registration of an
   object creates its C engine under the object's id; every later registration of **the same object**,
   on another ``Pipeline``, reuses that C engine while anything holds it (the object keeps a detached
