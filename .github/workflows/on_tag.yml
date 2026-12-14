@@ -12,10 +12,20 @@ permissions:
 jobs:
   # Every artifact and the npm package are gated on the desktop and mobile
   # suites.
+  # Their result jobs (ci-actions' aggregate-result) may read the run's jobs, and a
+  # called workflow gets no permission its caller does not grant.
   build_test:
     uses: ./.github/workflows/build_test.yml
+    permissions:
+      contents: read
+      actions: read
+      checks: read
   build_test_mobile:
     uses: ./.github/workflows/build_test_mobile.yml
+    permissions:
+      contents: read
+      actions: read
+      checks: read
   # The wasm build, the node ABI gates, the export check and the npm build of the PR leg.
   build_web:
     uses: ./.github/workflows/build_web.yml
