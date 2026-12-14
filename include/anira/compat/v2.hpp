@@ -2563,7 +2563,7 @@ private:
         return custom.value_or(0);
     }
 
-    /// The driving thread's half of set_inference_backend, at the start of every block: a
+    /// The driver thread's half of set_inference_backend, at the start of every block: a
     /// request that met another call inside the C handler (select) is applied now. One load
     /// while there is none.
     void apply_requested() noexcept ANIRA_NONBLOCKING {
@@ -2704,7 +2704,7 @@ private:
     std::atomic<bool> m_non_realtime{false};
     std::atomic<uint32_t> m_requested{k_no_request};
     /// A set_inference_backend met another one inside the C handler and stored nothing
-    /// (select): the driving thread applies m_requested with its next block.
+    /// (select): the driver thread applies m_requested with its next block.
     std::atomic<bool> m_reselect{false};
     bool m_blocking = false;       ///< the configuration's blocking_ratio is above 0
     bool m_caller_engine = false;  ///< the CUSTOM row runs the caller's engine

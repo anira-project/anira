@@ -183,7 +183,7 @@ Whether a body is real-time is the processor's own promise, per phase, its ``rea
 (C++ ``realtime_phases()``): the bit of a phase, ``ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS)`` in C
 and ``k_pre_process`` in C++, the bits of ``phases()``, says that phase allocates nothing, locks
 nothing and blocks on nothing; 0 promises nothing. A real-time body calls only the
-``[callback-safe]`` entries of anira. Every filled phase that the contract runs on the driving
+``[callback-safe]`` entries of anira. Every filled phase that the contract runs on the driver
 thread must carry its bit, else prepare is ``ANIRA_ERROR_CONFIG``, naming the phase and
 ``realtime_phases``. Under a Hard contract those are ``pre_process``, ``post_process`` and
 ``reset``, so a processor of ``before_inference`` and ``after_inference`` alone needs no promise;
@@ -379,7 +379,7 @@ At setup, beside ``anira_pipeline_add_inference`` (``user_data``, ``init`` and `
 .. code-block:: c
 
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
-    desc.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS);   /* required: it runs on the driving thread */
+    desc.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS);   /* required: it runs on the driver thread */
     desc.pre_process = convert_pre_process;        /* post_process stays NULL: the default push */
     desc.prepare = convert_prepare;                /* per handler: hands the scratch back */
     desc.unprepare = convert_unprepare;            /* once per prepare: frees it */

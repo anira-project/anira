@@ -58,7 +58,7 @@ SessionElement::SessionElement(int new_session_id,
     : m_current_plan(selection != nullptr ? *selection : m_current_plan_own)
     , m_session_id(new_session_id)
     , m_producer_token(std::move(producer_token))
-    // No blocks: an exclusive session's prepare reserves them for its struct pool through the
+    // No blocks: a gated session's prepare reserves them for its struct pool through the
     // token (reserve_pending_dispatch), so enqueue_pending_dispatch() never allocates.
     , m_dispatch_pending(0)
     , m_dispatch_producer_token(m_dispatch_pending)
@@ -150,10 +150,10 @@ void SessionElement::stamp_slot(ThreadSafeStruct& chunk,
         chunk.m_state_alias = false;
         return;
     }
-    // Counted before anything else can see the chunk: the slot is needed from here until the
-    // chunk's worker side is finished, whatever path the chunk takes. On the driving thread
-    // this is inside the entry's read lease, so whoever takes the slot out of the table and
-    // waits for the leases (synchronize_plans) reads a count that has this chunk in it.
+    // Counted before anything else can see the chunk: the slot is needed from here until
+    // whoever runs the chunk's inference is done with it, whatever path the chunk takes. On the
+    // driver thread this is inside the entry's read lease, so whoever takes the slot out of the
+    // table and waits for the leases (synchronize_plans) reads a count that has this chunk in it.
     slot->retain_chunk();
     chunk.m_slot = slot;
     chunk.m_variant = slot->m_variant;
@@ -367,12 +367,21 @@ bool SessionElement::uses_semaphore() const noexcept {
     return m_hard.m_wait_ratio > 0.0;
 }
 
-bool SessionElement::exclusive() const noexcept {
-    return m_derived.m_exclusive;
+bool SessionElement::stateful() const noexcept {
+    return m_derived.m_stateful;
+}
+
+bool SessionElement::on_driver_thread() const noexcept {
+    // Every session runs on the inference threads until the Hard contract carries an execution.
+    return false;
+}
+
+bool SessionElement::has_dispatch_gate() const noexcept {
+    return stateful() && !on_driver_thread();
 }
 
 size_t SessionElement::queue_capacity() const noexcept {
-    return exclusive() ? 1 : m_num_structs;
+    return has_dispatch_gate() ? 1 : m_num_structs;
 }
 
 size_t SessionElement::output_model_latency(size_t slot) const noexcept {
@@ -449,11 +458,11 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> SessionElement::try_acquire_ne
     // Only one task may be dispatched at a time. Whoever flips the busy bit from
     // 0 to 1 (same epoch) owns the right to release the next pending task.
     //
-    // The driving thread enqueues a chunk and then calls this function; the gate's holder
+    // The driver thread enqueues a chunk and then calls this function; the gate's holder
     // releases the gate and then looks at the queue once more (below). Each side writes one
     // word and then reads the other's, which is the store-buffering pattern: without a full
     // barrier between its write and its read, both may read the old value, the enqueuer "busy"
-    // and the holder "empty", and the chunk stays parked behind a free gate until the driving
+    // and the holder "empty", and the chunk stays parked behind a free gate until the driver
     // thread's next call. One sequentially consistent fence per side, between that side's write
     // and its read, rules it out: of the two fences one comes first, and the read behind the
     // later one observes the write ahead of the earlier one. The queue's own stores and loads
@@ -504,12 +513,12 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> SessionElement::try_acquire_ne
         // function behind the release, whose first fence, acquire and dequeue are that look,
         // repeated until a chunk is in the inference queue (the gate stays busy with it) or
         // this function returns none: the end of a job and a dispatch the inference queue
-        // refused (InferenceThread::dispatch_next_pending), the same refusal on the driving
+        // refused (InferenceThread::dispatch_next_pending), the same refusal on the driver
         // thread (Core::try_dispatch_stateful), the last resort of a job that threw
         // (InferenceThread::process_job) and a drain that could not set aside or requeue
         // another session's job (Core::drop_taken_job). A release without the look leaves the
-        // chunks behind it parked until the driving thread's next call. The releases that need
-        // none: the driving thread's discard_pending_dispatches, which emptied the queue while
+        // chunks behind it parked until the driver thread's next call. The releases that need
+        // none: the driver thread's discard_pending_dispatches, which emptied the queue while
         // it held the gate and is the queue's one producer; reserve_pending_dispatch, at a
         // prepare; and every release for a session that does not run (found uninitialised by
         // a job, by its last resort or by another session's drain, or drained itself), whose
@@ -542,7 +551,7 @@ void SessionElement::release_dispatch(uint64_t token) {
 }
 
 void SessionElement::discard_pending_dispatches() {
-    // Reset kick, driving thread only, immediately after the generation bump: every
+    // Reset kick, driver thread only, immediately after the generation bump: every
     // pending entry was prepared before the bump (same thread), so all are stale.
     // Free them all without dispatching anything — this keeps the reset path free
     // of queue/semaphore/logging syscalls. If the gate is busy, an in-flight task
@@ -570,7 +579,7 @@ void SessionElement::discard_pending_dispatches() {
 
 void SessionElement::force_reset_dispatch_chain() {
     // Quiescent contexts only (Core::drain_inference_queue has run): no task of
-    // this session is queued or running, its driving thread is in no call, and nothing holds
+    // this session is queued or running, its driver thread is in no call, and nothing holds
     // the gate. A job counts on the session from before its enqueue until its thread is done
     // with it (m_active_inferences), an inference thread touches the gate only inside such a
     // job, and the drain returns at a count of zero: the laggard worker this function was
@@ -763,10 +772,10 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
     // into the rebuilt session. Also opens a new dispatch epoch: a gate token from
     // before the drain, should a release still carry one, is inert.
     force_reset_dispatch_chain();
-    // An exclusive session parks its chunks in the pending queue until the gate lets one go:
-    // room for every struct of the pool there, as the inference queue gets (Core::
+    // A session with the dispatch gate parks its chunks in the pending queue until the gate lets
+    // one go: room for every struct of the pool there, as the inference queue gets (Core::
     // reserve_inference_capacity).
-    if (exclusive()) { reserve_pending_dispatch(); }
+    if (has_dispatch_gate()) { reserve_pending_dispatch(); }
 
     // Create the session's struct pool, each struct with its storage and the
     // descriptors of its tensors over it, and its position in the pool, the chunk's entry. A
@@ -803,7 +812,7 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
     }
 
     // The first inference of the new session is the first of a new stream: the engine of each
-    // session-exclusive plan resets before its own first one. The state epoch starts over with
+    // stateful plan resets before its own first one. The state epoch starts over with
     // it: no chunk has been formed, so the stream's first one is no variant switch.
     for (const std::shared_ptr<PlanSlot>& plan : m_plans) {
         if (plan == nullptr) { continue; }  // an index whose plan was taken out

@@ -656,7 +656,7 @@ anira_processor_ctx ProcessorRunner::make_ctx(anira_phase phase,
     // The plan the chunk was stamped with (Core::pre_process), never the session's atomic: all
     // four phases of a chunk report one plan, and one entry. The chunk carries the plan's
     // variant, engine and provider, copied at the stamp: no phase reads the session's table or
-    // the plan's slot, which nothing keeps for a phase on the driving thread behind the
+    // the plan's slot, which nothing keeps for a phase on the driver thread behind the
     // inference.
     anira_processor_ctx ctx{};  // every slot NULL, the high halves of the pointer slots zero
     ctx.phase = static_cast<uint32_t>(phase);
@@ -695,7 +695,9 @@ anira_status ProcessorRunner::run_phase(const anira_processor_ctx& ctx) noexcept
 }
 
 anira_status ProcessorRunner::run_inference_hook(const anira_processor_ctx& ctx,
+                                                 bool timed,
                                                  int64_t& hook_ns) noexcept {
+    if (!timed) { return run_phase(ctx); }
     const auto started = std::chrono::steady_clock::now();
     const anira_status status = run_phase(ctx);
     hook_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -955,8 +957,8 @@ anira_status ProcessorRunner::before_inference(Chunk& chunk) noexcept {
     const ProcessorFrame frame = make_frame_with_inputs(chunk);
     const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_BEFORE_INFERENCE, chunk, frame);
     // A failure skips the engine call and after_inference, and the chunk delivers zeros
-    // (InferenceThread::do_inference).
-    return run_inference_hook(ctx, chunk.m_before_inference_ns);
+    // (Core::run_inference).
+    return run_inference_hook(ctx, chunk.m_timed, chunk.m_before_inference_ns);
 }
 
 anira_status ProcessorRunner::after_inference(Chunk& chunk) noexcept {
@@ -965,8 +967,8 @@ anira_status ProcessorRunner::after_inference(Chunk& chunk) noexcept {
     if (m_fills_after) {
         const ProcessorFrame frame = make_frame_with_outputs(chunk);
         const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_AFTER_INFERENCE, chunk, frame);
-        // do_inference zeroes the outputs of a chunk whose after_inference failed.
-        status = run_inference_hook(ctx, chunk.m_after_inference_ns);
+        // Core::run_inference zeroes the outputs of a chunk whose after_inference failed.
+        status = run_inference_hook(ctx, chunk.m_timed, chunk.m_after_inference_ns);
     }
     // The declared state, the library's last step: every pair is promoted behind the processor's
     // hook, which saw the write buffer as the produced state. Not behind a failed hook (the

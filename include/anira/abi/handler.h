@@ -412,7 +412,7 @@ typedef struct anira_plan_info {
      * ANIRA_HOOK_SOURCE_NONE. Under ANIRA_HOOK_SOURCE_ESTIMATED (a plan
      * anira_handler_add_variant brought) not a time of this plan: the largest
      * before_inference_ms over the handler's ready plans that have hook times. pre_process and
-     * post_process run on the driving thread, outside the inference time, and are in no figure
+     * post_process run on the driver thread, outside the inference time, and are in no figure
      * of the row. A tail field: a caller whose header ends before it gets its rows without it.
      */
     double before_inference_ms;
@@ -936,7 +936,7 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * tensor, or one that differs from its spec's dtype while the processor does not fill
  * the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor
  * with a filled pre_process, post_process or reset whose bit is missing from its
- * realtime_phases, since under a Hard contract those three phases run on the driving
+ * realtime_phases, since under a Hard contract those three phases run on the driver
  * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
  * @param handler The handler.
  * @param contract A Hard contract, copied; the handle may be destroyed when the call returns.
