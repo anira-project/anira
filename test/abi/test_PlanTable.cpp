@@ -1055,3 +1055,38 @@ TEST(PlanTable, AStatelessChunkNeverRunsOnTheOwnExecutorOfItsHandle) {
         << "an inference thread ran a stateless chunk on the handle's own executor";
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK);
 }
+
+// The inference body runs a call where its caller names, never where the prepared handle has
+// an executor: Core::k_unclaimed goes through the claim loop on the shared slots, never on the
+// own executor a stateless session's handle has beside them (as an inline session's will),
+// and Core::k_own runs on that own executor. A handle without one refuses k_own: no engine
+// call, and the chunk delivers zeros. White-box, straight through the body on a struct of the
+// session's pool, no stream running.
+TEST(PlanTable, TheBodyRunsACallWhereItsCallerNames) {
+    const TableRig rig;
+    const std::shared_ptr<SessionElement>& session = rig.session();
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->stateful());
+    const std::shared_ptr<PlanSlot> own = rig.make_slot(0, k_first_marker, /*own_executor=*/true);
+    ASSERT_TRUE(own->m_prepared->own_executor());
+    ASSERT_TRUE(own->m_prepared->claims_instance()) << "the shared slots beside it";
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.at(0);
+    const anira::engine::StopSignal never{};
+
+    Core::run_inference(session, chunk, own.get(), Core::k_unclaimed, never);
+    EXPECT_EQ(rig.m_a.m_calls.load(), 1);
+    EXPECT_EQ(rig.m_a.m_own_executor_calls.load(), 0) << "k_unclaimed ran on the own executor";
+    EXPECT_FALSE(chunk.m_completed_as_zeros);
+
+    Core::run_inference(session, chunk, own.get(), Core::k_own, never);
+    EXPECT_EQ(rig.m_a.m_calls.load(), 2);
+    EXPECT_EQ(rig.m_a.m_own_executor_calls.load(), 1) << "k_own ran on a shared slot";
+    EXPECT_FALSE(chunk.m_completed_as_zeros);
+
+    const std::shared_ptr<PlanSlot> plain = rig.make_slot(0, k_first_marker + 1);
+    ASSERT_FALSE(plain->m_prepared->own_executor());
+    Core::run_inference(session, chunk, plain.get(), Core::k_own, never);
+    EXPECT_EQ(rig.m_a.m_calls.load(), 2) << "an engine call on an own executor nobody built";
+    EXPECT_TRUE(chunk.m_completed_as_zeros);
+    EXPECT_EQ(anira_handler_rt_error(rig.handler()), ANIRA_ERROR_ENGINE);
+}

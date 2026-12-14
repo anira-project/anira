@@ -402,12 +402,17 @@ void InferenceThread::process_dequeued_inference() {
     // holds an instance takes the waiting jobs of the model, oldest first, before it gives the
     // instance back (take_waiting); nobody polls for a released instance under either wait
     // strategy, since the releaser itself runs what waits. Every other job (a gated
-    // session's, whose dispatch gate is its claim; a 2.x backend's; a stale or uninitialised
-    // one, which runs no engine) runs at once.
+    // session's, whose dispatch gate is its claim and which runs on the session's own
+    // executor; a stale or uninitialised one, which runs no engine) runs at once.
     engine::Loaded* loaded = nullptr;
     InstanceWaitList* const waiting = wait_list_of(job, loaded);
     if (waiting == nullptr) {
-        process_job(job, Core::k_unclaimed, nullptr);
+        // This thread names the executor: a gated session's own (the gate makes this thread its
+        // one caller), any other job's the claim loop on the shared slots, never an own
+        // executor beside them, which is the driver thread's.
+        process_job(job,
+                    job.m_session->has_dispatch_gate() ? Core::k_own : Core::k_unclaimed,
+                    nullptr);
         return;
     }
     InstanceHold hold{.m_waiting = waiting, .m_loaded = loaded};
