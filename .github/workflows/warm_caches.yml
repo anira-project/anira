@@ -17,14 +17,26 @@ concurrency:
 
 jobs:
   warm:
-    name: seed sccache + model fixtures
-    uses: tanh-lab/ci-actions/.github/workflows/warm-caches.yml@v0.3.16
+    name: seed ccache + model fixtures
+    uses: tanh-lab/ci-actions/.github/workflows/warm-caches.yml@v0.4.3
+    # cmake-build deletes the previous generation of each ccache entry, which needs
+    # actions: write; without it the old entries stay until the cache service evicts them.
+    permissions:
+      contents: read
+      actions: write
     with:
-      # One build-only leg per platform family (the PR-tier presets), so PR and
-      # queue runs restore warm compile caches from main's scope.
+      # One build-only leg per configuration of the PR tier, so PR and queue runs restore
+      # warm compile caches from main's scope. The ccache entry is keyed by runner OS and
+      # architecture, preset and the exact args string: a row warms only the legs of
+      # .github/build_test_matrix.json with the same preset and byte-identical args, and
+      # a configuration without a row compiles cold.
       warm_matrix: >-
         [{"name":"Linux-x86_64","os":"ubuntu-24.04","preset":"ci-tests-shared",
           "args":"-DANIRA_WITH_LIBTORCH=ON -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=ON -DANIRA_WITH_EXECUTORCH=ON -DANIRA_WITH_TFLITE=OFF"},
+         {"name":"Linux-x86_64-static","os":"ubuntu-24.04","preset":"ci-tests-static",
+          "args":"-DANIRA_WITH_LIBTORCH=ON -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=ON -DANIRA_WITH_EXECUTORCH=ON -DANIRA_WITH_TFLITE=OFF"},
+         {"name":"Linux-x86_64-tflite","os":"ubuntu-24.04","preset":"ci-tests-shared",
+          "args":"-DANIRA_WITH_LIBTORCH=OFF -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=OFF -DANIRA_WITH_EXECUTORCH=OFF -DANIRA_WITH_TFLITE=ON"},
          {"name":"Windows-x86_64","os":"windows-2025-vs2026","preset":"windows-msvc-tests-shared","vcvars":"x64",
           "args":"-DANIRA_WITH_LIBTORCH=ON -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=ON -DANIRA_WITH_EXECUTORCH=ON -DANIRA_WITH_TFLITE=OFF"},
          {"name":"macOS-universal","os":"macos-26","preset":"macos-universal-tests-shared",

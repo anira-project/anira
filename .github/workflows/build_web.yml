@@ -47,7 +47,7 @@ jobs:
       # wasm-abi is wasm-release (the module the package ships) plus ANIRA_WITH_ABI_TESTS:
       # the ABI gates that run under node, in the same build.
       - name: build wasm
-        uses: tanh-lab/ci-actions/cmake-build-wasm@v0.3.16
+        uses: tanh-lab/ci-actions/cmake-build-wasm@v0.4.3
         with:
           PRESET: wasm-abi
 
