@@ -55,8 +55,17 @@ using anira_test::RecordCollector;
 using anira_test::SleepingParamFillEngine;
 
 constexpr size_t k_hop = 2048;
-/// The timeout argument that makes a helper call the ordinary entry instead of its twin.
-constexpr double k_ordinary = std::numeric_limits<double>::quiet_NaN();
+/// Which entry a helper calls: the ordinary one, or its _wait twin with a timeout.
+struct Entry {
+    bool m_twin = false;
+    double m_timeout_ms = 0.0;
+};
+/// The ordinary entry (it waits by the contract's driver_ratio, never by a timeout).
+constexpr Entry k_ordinary{};
+/// The _wait twin with `timeout_ms`.
+constexpr Entry twin(double timeout_ms) {
+    return {.m_twin = true, .m_timeout_ms = timeout_ms};
+}
 constexpr int k_thread_timeout_s = 30;
 
 /// The NONE entry alone: the custom row is the generator's only plan.
@@ -67,9 +76,9 @@ std::vector<anira_backend_id> none_only() {
              .engine_id = anira_test::k_custom}};
 }
 
-/// One pull through anira_handler_process_multi_wait over planar float32 tensors, or through
-/// the ordinary anira_handler_process_multi when `timeout_ms` is NaN: the parameter travels with
-/// the multi form ([1, 4], a Static slot), the stream comes back in `out`.
+/// One pull through anira_handler_process_multi, or its twin anira_handler_process_multi_wait,
+/// over planar float32 tensors: the parameter travels with the multi form ([1, 4], a Static
+/// slot), the stream comes back in `out`.
 struct Pull {
     anira_status m_status = ANIRA_OK;
     size_t m_received = 0;   ///< the samples of a delivered block (ANIRA_OK), else 0
@@ -77,7 +86,7 @@ struct Pull {
     std::chrono::milliseconds m_elapsed{0};
 };
 
-Pull pull(anira_handler* handler, float param, std::vector<float>& out, double timeout_ms) {
+Pull pull(anira_handler* handler, float param, std::vector<float>& out, Entry entry) {
     const size_t n = out.size();
     const std::array<float, 4> params{param, 0.0F, 0.0F, 0.0F};
     std::ranges::fill(out, -1.0F);
@@ -88,15 +97,15 @@ Pull pull(anira_handler* handler, float param, std::vector<float>& out, double t
     std::array<size_t, 1> delivered{7};
     Pull result;
     const auto start = std::chrono::steady_clock::now();
-    result.m_status = std::isnan(timeout_ms)
-                          ? anira_handler_process_multi(handler, &in, 1, &outs, 1, delivered.data())
-                          : anira_handler_process_multi_wait(handler,
-                                                             &in,
-                                                             1,
-                                                             &outs,
-                                                             1,
-                                                             delivered.data(),
-                                                             timeout_ms);
+    result.m_status =
+        entry.m_twin ? anira_handler_process_multi_wait(handler,
+                                                        &in,
+                                                        1,
+                                                        &outs,
+                                                        1,
+                                                        delivered.data(),
+                                                        entry.m_timeout_ms)
+                     : anira_handler_process_multi(handler, &in, 1, &outs, 1, delivered.data());
     result.m_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
     result.m_delivered = delivered[0];
@@ -236,7 +245,8 @@ TEST_P(AbiHandlerWaitRatio, ForeverIsTheDeterministicGenerator) {
     std::vector<float> out(k_hop);
     size_t position = 0;
     for (size_t block = 0; block < 10; ++block) {
-        const Pull result = pull(h, 1.0F + static_cast<float>(block), out, ANIRA_WAIT_FOREVER);
+        const Pull result =
+            pull(h, 1.0F + static_cast<float>(block), out, twin(ANIRA_WAIT_FOREVER));
         ASSERT_EQ(result.m_status, ANIRA_OK) << "block " << block;
         ASSERT_EQ(result.m_received, k_hop) << "block " << block << ": never a miss";
         for (size_t s = 0; s < k_hop; ++s, ++position) {
@@ -339,10 +349,10 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
         // expected to miss.
 
         // The first pull delivers the priming zeros; the second finds the ring starved.
-        const Pull first = pull(h, 1.0F, out, 20.0);
+        const Pull first = pull(h, 1.0F, out, twin(20.0));
         EXPECT_EQ(first.m_status, ANIRA_OK);
         EXPECT_EQ(first.m_received, k_hop);
-        const Pull second = pull(h, 2.0F, out, 20.0);
+        const Pull second = pull(h, 2.0F, out, twin(20.0));
         EXPECT_EQ(second.m_status, ANIRA_MISSED) << "a miss, not a refusal";
         EXPECT_TRUE(ANIRA_SUCCEEDED(second.m_status));
         EXPECT_EQ(second.m_received, 0U);
@@ -350,7 +360,7 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
         EXPECT_LT(second.m_elapsed, std::chrono::milliseconds(500))
             << "the deadline, not the stall";
         EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK);
-        const Pull forever = pull(h, 3.0F, out, ANIRA_WAIT_FOREVER);
+        const Pull forever = pull(h, 3.0F, out, twin(ANIRA_WAIT_FOREVER));
         EXPECT_EQ(forever.m_status, ANIRA_OK);
         EXPECT_EQ(forever.m_received, k_hop);
 
@@ -372,7 +382,7 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
         EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK);
 
         // A timeout at or above 1e12 ms is without limit: the pull delivers, never early.
-        const Pull huge = pull(h, 4.0F, out, 1e13);
+        const Pull huge = pull(h, 4.0F, out, twin(1e13));
         EXPECT_EQ(huge.m_status, ANIRA_OK);
         EXPECT_EQ(huge.m_received, k_hop);
         EXPECT_GE(huge.m_elapsed, std::chrono::milliseconds(100)) << "it waited for the stall";
@@ -428,7 +438,7 @@ TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
 
     // Both primitives refuse at once; the stem ran first: the priming block on the first
     // call, a miss on the second.
-    const Pull first = pull(h, 1.0F, out, ANIRA_WAIT_FOREVER);
+    const Pull first = pull(h, 1.0F, out, twin(ANIRA_WAIT_FOREVER));
     EXPECT_EQ(first.m_status, ANIRA_ERROR_INVALID_STATE);
     EXPECT_LT(first.m_elapsed, std::chrono::milliseconds(500)) << "refused, not waited for";
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_INVALID_STATE);
@@ -443,7 +453,7 @@ TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
         EXPECT_TRUE(delivered == 0 || delivered == k_hop) << what << ": " << delivered;
         if (delivered == k_hop) { anira_test::expect_all(out, 0.0F, what); }
     };
-    const Pull second = pull(h, 2.0F, out, ANIRA_WAIT_FOREVER);
+    const Pull second = pull(h, 2.0F, out, twin(ANIRA_WAIT_FOREVER));
     EXPECT_EQ(second.m_status, ANIRA_ERROR_INVALID_STATE);
     expect_stem_count(second.m_delivered, "the multi twin's second stem");
     // The single-tensor pop twin refuses the same way, and its count is the stem's too. (A
@@ -482,7 +492,7 @@ TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
     }
     ASSERT_NE(anira_inference_thread_is_running(thread), 0U);
     ASSERT_GT(anira::scheduler::InferenceThread::get_num_loop_active(), 0U);
-    const Pull served = pull(h, 3.0F, out, ANIRA_WAIT_FOREVER);
+    const Pull served = pull(h, 3.0F, out, twin(ANIRA_WAIT_FOREVER));
     EXPECT_EQ(served.m_status, ANIRA_OK);
     EXPECT_EQ(served.m_received, k_hop);
     anira_inference_thread_stop(thread);
@@ -581,14 +591,14 @@ private:
     std::thread m_thread;  ///< last: it starts in the constructor's initialiser list
 };
 
-/// One process call over a mono block: the ordinary entry (timeout_ms NaN) or its twin.
+/// One process call over a mono block: the ordinary entry or its twin.
 struct Block {
     anira_status m_status = ANIRA_OK;
     size_t m_delivered = 0;
     std::vector<float> m_out;
 };
 
-Block process(anira_handler* handler, const std::vector<float>& in, double timeout_ms) {
+Block process(anira_handler* handler, const std::vector<float>& in, Entry entry) {
     Block result;
     result.m_out.assign(in.size(), -1.0F);
     const std::array<const float*, 1> in_planes{in.data()};
@@ -596,15 +606,15 @@ Block process(anira_handler* handler, const std::vector<float>& in, double timeo
     const anira_tensor in_tensor = anira_test::planar_f32(in_planes.data(), 1, in.size());
     const anira_tensor out_tensor = anira_test::planar_f32(out_planes.data(), 1, in.size());
     result.m_status =
-        std::isnan(timeout_ms)
-            ? anira_handler_process(handler, &in_tensor, 0, &out_tensor, 0, &result.m_delivered)
-            : anira_handler_process_wait(handler,
+        entry.m_twin
+            ? anira_handler_process_wait(handler,
                                          &in_tensor,
                                          0,
                                          &out_tensor,
                                          0,
                                          &result.m_delivered,
-                                         timeout_ms);
+                                         entry.m_timeout_ms)
+            : anira_handler_process(handler, &in_tensor, 0, &out_tensor, 0, &result.m_delivered);
     return result;
 }
 
@@ -873,14 +883,14 @@ TEST(AbiHandlerBlockRule, AFiniteTimeoutCountsFromTheStartOfTheCall) {
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(h);
     ASSERT_NE(session, nullptr);
 
-    ASSERT_EQ(process(h, ramp(1), k_long_ms).m_status, ANIRA_OK);
+    ASSERT_EQ(process(h, ramp(1), twin(k_long_ms)).m_status, ANIRA_OK);
     ASSERT_TRUE(settle(*session));
     gate.m_open.store(false);
-    ASSERT_EQ(process(h, ramp(2), k_long_ms).m_status, ANIRA_OK) << "chunk 0's block";
+    ASSERT_EQ(process(h, ramp(2), twin(k_long_ms)).m_status, ANIRA_OK) << "chunk 0's block";
     const uint32_t waits = semaphore_waits(*session);
 
     slow.m_slow.store(true);
-    const Block late = process(h, ramp(3), SlowSubmit::k_slow_submit_ms / 4.0);
+    const Block late = process(h, ramp(3), twin(SlowSubmit::k_slow_submit_ms / 4.0));
     slow.m_slow.store(false);
     EXPECT_EQ(late.m_status, ANIRA_MISSED) << "its block is the held chunk";
     EXPECT_EQ(semaphore_waits(*session), waits)
@@ -946,7 +956,7 @@ TEST(AbiHandlerBlockRule, ForeverCollectsEveryChunk) {
     ASSERT_NE(rig.m_session, nullptr);
     rig.m_gate.m_open.store(false);
     OpenOnWaiter opener(rig.m_gate, *rig.m_session);
-    const Block result = process(rig.h(), ramp(1), ANIRA_WAIT_FOREVER);
+    const Block result = process(rig.h(), ramp(1), twin(ANIRA_WAIT_FOREVER));
     EXPECT_TRUE(opener.saw_waiter());
     EXPECT_EQ(result.m_status, ANIRA_OK);
     anira_test::expect_all(result.m_out, 0.0F, "the priming block");
@@ -962,7 +972,7 @@ TEST(AbiHandlerBlockRule, ACallWithoutAStreamedOutputWaitsOnlyInATwin) {
     ASSERT_NE(rig.m_session, nullptr);
     const anira::SessionElement& session = *rig.m_session;
     std::vector<float> level(k_block, -1.0F);
-    const auto call = [&](size_t index, double timeout_ms) {
+    const auto call = [&](size_t index, Entry entry) {
         const std::vector<float> in = ramp(index);
         const std::array<const float*, 1> planes{in.data()};
         const anira_tensor in_tensor = anira_test::planar_f32(planes.data(), 1, k_block);
@@ -970,19 +980,19 @@ TEST(AbiHandlerBlockRule, ACallWithoutAStreamedOutputWaitsOnlyInATwin) {
             anira_test::whole_f32(level.data(), {1, static_cast<int64_t>(k_block)});
         std::ranges::fill(level, -1.0F);
         std::array<size_t, 1> delivered{7};
-        return std::isnan(timeout_ms) ? anira_handler_process_multi(rig.h(),
-                                                                    &in_tensor,
-                                                                    1,
-                                                                    &out_tensor,
-                                                                    1,
-                                                                    delivered.data())
-                                      : anira_handler_process_multi_wait(rig.h(),
-                                                                         &in_tensor,
-                                                                         1,
-                                                                         &out_tensor,
-                                                                         1,
-                                                                         delivered.data(),
-                                                                         timeout_ms);
+        return entry.m_twin ? anira_handler_process_multi_wait(rig.h(),
+                                                               &in_tensor,
+                                                               1,
+                                                               &out_tensor,
+                                                               1,
+                                                               delivered.data(),
+                                                               entry.m_timeout_ms)
+                            : anira_handler_process_multi(rig.h(),
+                                                          &in_tensor,
+                                                          1,
+                                                          &out_tensor,
+                                                          1,
+                                                          delivered.data());
     };
 
     rig.m_gate.m_open.store(false);
@@ -998,7 +1008,7 @@ TEST(AbiHandlerBlockRule, ACallWithoutAStreamedOutputWaitsOnlyInATwin) {
 
     {
         OpenOnWaiter opener(rig.m_gate, session);
-        EXPECT_EQ(call(3, k_long_ms), ANIRA_OK);
+        EXPECT_EQ(call(3, twin(k_long_ms)), ANIRA_OK);
         EXPECT_TRUE(opener.saw_waiter());
     }
     EXPECT_EQ(level, ramp(3)) << "the twin waited for its own chunk";
@@ -1006,14 +1016,14 @@ TEST(AbiHandlerBlockRule, ACallWithoutAStreamedOutputWaitsOnlyInATwin) {
 
     rig.m_gate.m_open.store(false);
     const uint32_t waits = semaphore_waits(session);
-    EXPECT_EQ(call(4, 30.0), ANIRA_OK) << "no block, no miss";
+    EXPECT_EQ(call(4, twin(30.0)), ANIRA_OK) << "no block, no miss";
     EXPECT_GT(semaphore_waits(session), waits) << "it waited, then gave up";
     EXPECT_EQ(level, ramp(3)) << "chunk 4 is still in flight";
     EXPECT_EQ(session.m_time_stamps.size(), 1U);
 
     {
         OpenOnWaiter opener(rig.m_gate, session);
-        EXPECT_EQ(call(5, ANIRA_WAIT_FOREVER), ANIRA_OK);
+        EXPECT_EQ(call(5, twin(ANIRA_WAIT_FOREVER)), ANIRA_OK);
         EXPECT_TRUE(opener.saw_waiter());
     }
     EXPECT_EQ(level, ramp(5));
@@ -1137,14 +1147,14 @@ TEST(AbiHandlerBlockRule, ALongerCallWaitsForTheChunkAnEarlierShortCallFormed) {
 
     rig.m_gate.m_open.store(false);
     const uint32_t waits = semaphore_waits(session);
-    const Block short_call = process(rig.h(), input_block(0, k_block), k_long_ms);
+    const Block short_call = process(rig.h(), input_block(0, k_block), twin(k_long_ms));
     EXPECT_EQ(short_call.m_status, ANIRA_OK);
     EXPECT_TRUE(is_delayed_input(short_call.m_out, 0, latency));
     EXPECT_EQ(semaphore_waits(session), waits) << "its block needed no chunk in flight";
     EXPECT_EQ(session.m_time_stamps.size(), 1U) << "chunk 0, held";
 
     OpenOnWaiter opener(rig.m_gate, session);
-    const Block long_call = process(rig.h(), input_block(k_block, 2 * k_block), k_long_ms);
+    const Block long_call = process(rig.h(), input_block(k_block, 2 * k_block), twin(k_long_ms));
     EXPECT_TRUE(opener.saw_waiter()) << "the longer call waited for chunk 0";
     EXPECT_EQ(long_call.m_status, ANIRA_OK) << "and delivered it without a miss";
     EXPECT_TRUE(is_delayed_input(long_call.m_out, k_block, latency));
@@ -1154,7 +1164,7 @@ TEST(AbiHandlerBlockRule, ALongerCallWaitsForTheChunkAnEarlierShortCallFormed) {
     size_t position = 3 * k_block;
     for (size_t call = 0; call < 200; ++call) {
         const size_t n = size(random);
-        const Block result = process(rig.h(), input_block(position, n), k_long_ms);
+        const Block result = process(rig.h(), input_block(position, n), twin(k_long_ms));
         ASSERT_EQ(result.m_status, ANIRA_OK) << "call " << call << " of " << n << " samples";
         ASSERT_TRUE(is_delayed_input(result.m_out, position, latency))
             << "call " << call << " of " << n << " samples";
