@@ -130,6 +130,45 @@ with ASan or LSan.
    (``-DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ -DCMAKE_OSX_SYSROOT=$(xcrun --show-sdk-path)``).
    LeakSanitizer does not exist on macOS.
 
+The backoff probe
+-----------------
+
+``anira_backoff_probe`` (``test/scheduler/backoff_probe.cpp``) measures what a backoff schedule
+(``src/utils/Backoff.h``) gives and costs on the machine it runs on. The suites never measure a
+time, so it is no test and has no ctest entry; it is built with every desktop test tree. A shape
+is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
+build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
+driver-thread wait on the completion's semaphore). Per shape it writes CSV rows of p50, p99 and max:
+
+- ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
+  gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
+  the probe's own and a stand-in session's placeholder jobs);
+- ``gap_cpu``: the inference thread's CPU over each of those idle gaps;
+- ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.01 to
+  10 ms after its start, and the waiting thread's CPU;
+- ``deadline``: the overshoot past the deadline of a wait whose completion never comes;
+- ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread.
+
+The driver-thread wait is the probe's stand-in for the scheduler's spin wait (the flag polled with
+the schedule, no sleep past the deadline). Build it optimised; the engines do not matter:
+
+.. code-block:: bash
+
+    cmake -S . -B build/probe -G Ninja -DCMAKE_BUILD_TYPE=Release -DANIRA_WITH_TESTS=ON \
+          -DANIRA_WITH_LIBTORCH=OFF -DANIRA_WITH_ONNXRUNTIME=OFF -DANIRA_WITH_LITERT=OFF \
+          -DANIRA_WITH_EXECUTORCH=OFF -DANIRA_WITH_TFLITE=OFF
+    cmake --build build/probe --target anira_backoff_probe
+    # today's schedule and the reference, the full metric set (about four minutes a shape)
+    taskset -c 12-15 build/probe/test/anira_backoff_probe --shape library --shape blocking --out backoff.csv
+    # a quick look at one shape: fewer events, no condition longer than 3 s
+    build/probe/test/anira_backoff_probe --shape 4:32:1:10:2:100 --events 200 --budget 3 --idle-seconds 2
+
+``--help`` lists the options (the metrics, the gaps, delays and deadlines, the events per condition
+and the time budget that shortens the long ones). Pin it to cores nothing else uses, and give the
+inference threads real-time rights where the numbers should be an audio machine's: without them
+(``ulimit -r`` 0 on Linux) they run in the scheduler's normal class, and a loaded machine delays
+every wake-up by milliseconds.
+
 The web package
 ---------------
 

@@ -1,20 +1,26 @@
 /*
  * The backoff of anira's polling loops, private to the library: a few immediate retries, then
- * retries with a CPU pause hint between them, then a yield and a 100 us sleep before every
- * further retry. The inference thread's wait for work (InferenceThread::exponential_backoff,
- * ANIRA_WAIT_SPIN_BACKOFF), the engine room's wait for a free instance of a loaded model
- * (engine::Loaded::claim_and_run, for a caller that runs a shared call directly) and the spin
- * locks of the scheduler's wait lists (InstanceWaitList) and of the JavaScript engines' list of
- * loaded models (em_hooks.cpp) poll with it. Inference and control threads only: the last phase
- * sleeps, so the audio thread never waits here.
+ * retries with a CPU pause hint between them, then a sleep before every further retry, the
+ * sleeps growing from a first one by a factor up to a cap, each after a yield where the
+ * schedule asks for one (BackoffSchedule; the library's is k_backoff_schedule). The inference
+ * thread's wait for work (InferenceThread::exponential_backoff, ANIRA_WAIT_SPIN_BACKOFF), the
+ * engine room's wait for a free instance of a loaded model (engine::Loaded::claim_and_run, for
+ * a caller that runs a shared call directly) and the spin locks of the scheduler's wait lists
+ * (InstanceWaitList) and of the JavaScript engines' list of loaded models (em_hooks.cpp) poll
+ * with it. Inference and control threads only: the last phase sleeps, so the audio thread
+ * never waits here.
  *
  * On WebAssembly the last phase of a Wasm Worker (every inference thread there is one) is a
  * wait on a word nobody notifies, with the sleep's time as its timeout, instead of the yield
  * and the sleep: see pause().
+ *
+ * The probe anira_backoff_probe (test/scheduler/backoff_probe.cpp) measures a schedule's
+ * pickup, overshoot and CPU; contributing/testing.rst says how to run it.
  */
 #ifndef ANIRA_UTILS_BACKOFF_H
 #define ANIRA_UTILS_BACKOFF_H
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -55,36 +61,61 @@ inline void cpu_pause() noexcept {
 #endif
 }
 
-/// The wait between two retries of a polling loop, one pause() per failed retry: nothing for
-/// the first `immediate` retries, cpu_pause() for the next `paused`, then a yield and a 100 us
-/// sleep for every retry after that.
+/// The shape of a Backoff: what a polling loop does between two failed retries. Nothing for the
+/// first `m_immediate` retries, cpu_pause() for the next `m_paused`, then a sleep before every
+/// retry after that (the last phase), each after a yield when `m_yield` is set: the first sleep
+/// is `m_first_sleep`, each further one `m_factor` times the one before, none longer than
+/// `m_cap`.
+struct BackoffSchedule {
+    int m_immediate = 0;                        ///< retries without a wait
+    int m_paused = 0;                           ///< then retries behind a cpu_pause() each
+    bool m_yield = false;                       ///< a yield before every sleep
+    std::chrono::nanoseconds m_first_sleep{0};  ///< the first sleep of the last phase
+    int m_factor = 1;                           ///< each sleep is the one before times this
+    std::chrono::nanoseconds m_cap{0};          ///< and none is longer than this
+};
+
+/// The library's schedule, every polling loop's: 4 immediate retries, 32 paused ones (about
+/// 100 ns each), then a yield and a 100 us sleep per retry.
+inline constexpr BackoffSchedule k_backoff_schedule{
+    .m_immediate = 4,
+    .m_paused = 32,
+    .m_yield = true,
+    .m_first_sleep = std::chrono::microseconds(100),
+    .m_factor = 1,
+    .m_cap = std::chrono::microseconds(100),
+};
+
+/// The wait between two retries of a polling loop, one pause() per failed retry, by a
+/// BackoffSchedule (the library's k_backoff_schedule unless one is given).
 class Backoff {
 public:
-    /// The inference thread's schedule: 4 immediate retries, then 32 paused ones (about
-    /// 100 ns each).
-    static constexpr int k_immediate = 4;
-    static constexpr int k_paused = 32;
-    static constexpr std::chrono::microseconds k_sleep{100};
-
     constexpr Backoff() noexcept = default;
-    constexpr Backoff(int immediate, int paused) noexcept
-        : m_immediate(immediate), m_paused(paused) {}
+    explicit constexpr Backoff(const BackoffSchedule& schedule) noexcept
+        : m_schedule(schedule), m_sleep(std::min(schedule.m_first_sleep, schedule.m_cap)) {}
 
-    /// Whether the retries have reached the last phase, where pause() yields and sleeps: the
-    /// inference thread parks on its wake word there instead on WebAssembly.
-    [[nodiscard]] bool in_last_phase() const noexcept { return m_step >= m_immediate + m_paused; }
+    /// Whether the retries have reached the last phase, where pause() sleeps: the inference
+    /// thread parks on its wake word there instead on WebAssembly.
+    [[nodiscard]] bool in_last_phase() const noexcept {
+        return m_step >= m_schedule.m_immediate + m_schedule.m_paused;
+    }
+
+    /// The sleep the next pause() of the last phase takes.
+    [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return m_sleep; }
 
     /// Waits before the next retry, by the phase the retries so far have reached.
     void pause() noexcept {
-        if (m_step < m_immediate) {
+        if (m_step < m_schedule.m_immediate) {
             ++m_step;
             return;
         }
-        if (m_step < m_immediate + m_paused) {
+        if (m_step < m_schedule.m_immediate + m_schedule.m_paused) {
             ++m_step;
             cpu_pause();
             return;
         }
+        const std::chrono::nanoseconds sleep = m_sleep;
+        m_sleep = std::min(m_sleep * m_schedule.m_factor, m_schedule.m_cap);
         // The sleep is what matters: without it the thread consumes a whole core, the pause
         // hints (ISB, WFE) included, and on Linux a thread spinning like that was seen to be
         // suspended by the OS for a while now and then (missing samples).
@@ -101,20 +132,19 @@ public:
         // thread, a host's pthread) sleeps through the libc below, as everywhere.
         if (pthread_self() == pthread_t{}) {
             int32_t unnotified = 0;
-            __builtin_wasm_memory_atomic_wait32(&unnotified,
-                                                0,
-                                                std::chrono::nanoseconds(k_sleep).count());
+            __builtin_wasm_memory_atomic_wait32(&unnotified, 0, sleep.count());
             return;
         }
 #endif
-        std::this_thread::yield();
-        std::this_thread::sleep_for(k_sleep);
+        if (m_schedule.m_yield) { std::this_thread::yield(); }
+        std::this_thread::sleep_for(sleep);
     }
 
 private:
-    int m_immediate = k_immediate;
-    int m_paused = k_paused;
+    BackoffSchedule m_schedule = k_backoff_schedule;
     int m_step = 0;
+    std::chrono::nanoseconds m_sleep =
+        std::min(k_backoff_schedule.m_first_sleep, k_backoff_schedule.m_cap);
 };
 
 }  // namespace anira::detail
