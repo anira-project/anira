@@ -683,7 +683,7 @@ TEST(PlanTable, SynchronizeWaitsForAnEntryInsideItsCall) {
 // it, and the stream goes on with the first plan the table has. The stream stays ordered and
 // complete, every chunk runs the plan it was stamped with, and no chunk is stamped with a slot
 // behind the synchronize of its removal (the address sanitizer would report the stamp of a
-// freed one). The driving thread calls the ordinary entry, or the twin with a finite timeout,
+// freed one). The driver thread calls the ordinary entry, or the twin with a finite timeout,
 // which waits for its block alone and leaves its own chunk to a later call (the block rule).
 class PlanTableDriven : public ::testing::TestWithParam<BackgroundDriver::Entry> {};
 

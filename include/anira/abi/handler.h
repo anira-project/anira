@@ -1864,18 +1864,18 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  * waits only until the call's block is deliverable, at most to the timeout: every
  * requested Streamed output's ring holds the block, and the late samples of a missed
  * block before it, which the call discards first. Later inferences in flight are not
- * waited for; a later call collects them when they are done, and a Static output they
- * capture arrives with that call. A call that requests no Streamed output (a _multi form
- * that pops nothing, a model without a Streamed output) waits until the inferences it
- * submitted itself are collected. ANIRA_WAIT_FOREVER waits for every inference in
- * flight, this call's included. Each inference is waited for on its completion word:
- * asleep on its semaphore when the resolved driver_ratio is above 0, else polling the
- * word with a backoff whose every sleep ends at the deadline at the latest. A block not
- * completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry,
- * ANIRA_MISSED. Without an inference thread inside its loop
- * (anira_inference_thread_run_loop, or the core's pool) the call does what the
- * ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
- * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
+ * waited for: one done by the time the block is ready is collected by this call, one not
+ * done yet by a later call, and a Static output it captures arrives with the call that
+ * collects it. A call that requests no Streamed output (a _multi form that pops nothing,
+ * a model without a Streamed output) waits until the inferences it submitted itself are
+ * collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this call's
+ * included. Each inference is waited for on its completion word: asleep on its semaphore
+ * when the resolved driver_ratio is above 0, else polling the word with a backoff whose
+ * every sleep ends at the deadline at the latest. A block not completed at the timeout
+ * is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an
+ * inference thread inside its loop (anira_inference_thread_run_loop, or the core's pool)
+ * the call does what the ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE
+ * in anira_handler_rt_error and returns it at once; a thread leaving during a wait is
  * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not
  * counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from
  * the driver thread only if the host accepts a wait there; on WebAssembly every wait
