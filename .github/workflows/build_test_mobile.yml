@@ -35,7 +35,7 @@ concurrency:
 jobs:
   ios:
     name: iOS
-    runs-on: macos-latest # Apple Silicon -> arm64 device + arm64 simulator slices
+    runs-on: macos-26 # Apple Silicon -> arm64 device + arm64 simulator slices
     env:
       GITHUB_TOKEN: ${{ github.token }} # authenticated backend integrity check
       IOS_FLAGS: >-

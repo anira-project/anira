@@ -38,20 +38,20 @@ jobs:
         # auto-disables LibTorch (shared-only upstream), so a *-static zip ships
         # ONNX Runtime + LiteRT only.
         include:
-          - { name: Linux-x86_64-shared,      os: ubuntu-24.04,    preset: ci-tests-shared}
-          - { name: Linux-x86_64-static,      os: ubuntu-24.04,    preset: ci-tests-static}
-          - { name: Linux-aarch64-shared,     os: ubuntu-24.04-arm, preset: ci-tests-shared}
-          - { name: Linux-aarch64-static,     os: ubuntu-24.04-arm, preset: ci-tests-static}
-          - { name: Windows-x86_64-shared,    os: windows-latest,   preset: windows-msvc-tests-shared, vcvars: x64 }
-          - { name: Windows-x86_64-static,    os: windows-latest,   preset: windows-msvc-tests-static, vcvars: x64 }
-          - { name: Windows-arm64-shared,     os: windows-11-arm,   preset: windows-msvc-tests-shared, vcvars: arm64 }
-          - { name: Windows-arm64-static,     os: windows-11-arm,   preset: windows-msvc-tests-static, vcvars: arm64 }
-          - { name: macOS-x86_64-shared,      os: macOS-latest,     preset: ci-tests-shared, arch: x86_64 }
-          - { name: macOS-x86_64-static,      os: macOS-latest,     preset: ci-tests-static, arch: x86_64 }
-          - { name: macOS-arm64-shared,       os: macOS-latest,     preset: ci-tests-shared}
-          - { name: macOS-arm64-static,       os: macOS-latest,     preset: ci-tests-static}
-          - { name: macOS-universal-shared,   os: macOS-latest,     preset: macos-universal-tests-shared}
-          - { name: macOS-universal-static,   os: macOS-latest,     preset: macos-universal-tests-static}
+          - { name: Linux-x86_64-shared,      os: ubuntu-24.04,          preset: ci-tests-shared}
+          - { name: Linux-x86_64-static,      os: ubuntu-24.04,          preset: ci-tests-static}
+          - { name: Linux-aarch64-shared,     os: ubuntu-24.04-arm,      preset: ci-tests-shared}
+          - { name: Linux-aarch64-static,     os: ubuntu-24.04-arm,      preset: ci-tests-static}
+          - { name: Windows-x86_64-shared,    os: windows-2025-vs2026,   preset: windows-msvc-tests-shared, vcvars: x64 }
+          - { name: Windows-x86_64-static,    os: windows-2025-vs2026,   preset: windows-msvc-tests-static, vcvars: x64 }
+          - { name: Windows-arm64-shared,     os: windows-11-vs2026-arm, preset: windows-msvc-tests-shared, vcvars: arm64 }
+          - { name: Windows-arm64-static,     os: windows-11-vs2026-arm, preset: windows-msvc-tests-static, vcvars: arm64 }
+          - { name: macOS-x86_64-shared,      os: macos-26,              preset: ci-tests-shared, arch: x86_64 }
+          - { name: macOS-x86_64-static,      os: macos-26,              preset: ci-tests-static, arch: x86_64 }
+          - { name: macOS-arm64-shared,       os: macos-26,              preset: ci-tests-shared}
+          - { name: macOS-arm64-static,       os: macos-26,              preset: ci-tests-static}
+          - { name: macOS-universal-shared,   os: macos-26,              preset: macos-universal-tests-shared}
+          - { name: macOS-universal-static,   os: macos-26,              preset: macos-universal-tests-static}
     runs-on: ${{ matrix.os }}
     env:
       GITHUB_TOKEN: ${{ github.token }} # authenticated backend integrity check
@@ -97,7 +97,7 @@ jobs:
   build_release_ios:
     needs: [build_test, build_test_mobile]
     name: iOS-xcframework
-    runs-on: macos-latest
+    runs-on: macos-26
     env:
       GITHUB_TOKEN: ${{ github.token }} # lets anira's backend integrity check avoid API rate limits
     steps:

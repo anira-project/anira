@@ -25,9 +25,9 @@ jobs:
       warm_matrix: >-
         [{"name":"Linux-x86_64","os":"ubuntu-24.04","preset":"ci-tests-shared",
           "args":"-DANIRA_WITH_LIBTORCH=ON -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=ON -DANIRA_WITH_EXECUTORCH=ON -DANIRA_WITH_TFLITE=OFF"},
-         {"name":"Windows-x86_64","os":"windows-latest","preset":"windows-msvc-tests-shared","vcvars":"x64",
+         {"name":"Windows-x86_64","os":"windows-2025-vs2026","preset":"windows-msvc-tests-shared","vcvars":"x64",
           "args":"-DANIRA_WITH_LIBTORCH=ON -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=ON -DANIRA_WITH_EXECUTORCH=ON -DANIRA_WITH_TFLITE=OFF"},
-         {"name":"macOS-universal","os":"macOS-latest","preset":"macos-universal-tests-shared",
+         {"name":"macOS-universal","os":"macos-26","preset":"macos-universal-tests-shared",
           "args":"-DANIRA_WITH_LIBTORCH=ON -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=ON -DANIRA_WITH_EXECUTORCH=ON -DANIRA_WITH_TFLITE=OFF"}]
       models_cache_prefix: anira-models-v1
       models_hash_glob: extras/fetch-models.cmake
