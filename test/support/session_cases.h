@@ -104,10 +104,10 @@ inline anira::ModelConfig sizing_model(const std::vector<SizingSlot>& inputs,
 
 /// The contract of a case: its host blocks (host_block_min half the block when smaller blocks are
 /// admitted, the block otherwise), an explicit budget, no warm-up, ZEROS on a miss (the 2.x
-/// manager's policy; BYPASS asks for channel counts the cases do not keep) and the wait ratio.
+/// manager's policy; BYPASS asks for channel counts the cases do not keep) and the driver ratio.
 inline anira::ContractHandle sizing_contract(const SizingHostBlocks& blocks,
                                              double budget_ms,
-                                             double wait_ratio) {
+                                             double driver_ratio) {
     anira::Hard hard{.host_block_min = blocks.m_allow_smaller ? blocks.m_block / 2 : blocks.m_block,
                      .host_block_max = blocks.m_block,
                      .host_rate = blocks.m_host_rate,
@@ -115,7 +115,7 @@ inline anira::ContractHandle sizing_contract(const SizingHostBlocks& blocks,
     hard.warmup = ANIRA_WARMUP_FIXED;
     hard.warmup_iterations = 0;
     hard.on_miss = ANIRA_MISS_ZEROS;
-    hard.wait_ratio = wait_ratio;
+    hard.driver_ratio = driver_ratio;
     return anira::ContractHandle(hard);
 }
 

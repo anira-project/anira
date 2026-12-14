@@ -183,14 +183,14 @@ TEST(Backoff, TheLastPhaseSleepsNoLongerThanTheDeadlineLeaves) {
 
 namespace {
 
-/// A handler over the mono stream on a gate engine, prepared with a wait ratio (its waits sleep
+/// A handler over the mono stream on a gate engine, prepared with a driver ratio (its waits sleep
 /// on the chunks' semaphores) or without one (its waits poll the words).
 struct WaitRig {
-    explicit WaitRig(double wait_ratio) {
+    explicit WaitRig(double driver_ratio) {
         EXPECT_EQ(m_handler.prepare(anira_test::explicit_contract(anira_test::k_block,
                                                                   anira_test::k_rate,
                                                                   ANIRA_MISS_ZEROS,
-                                                                  wait_ratio,
+                                                                  driver_ratio,
                                                                   5.0)),
                   ANIRA_OK)
             << m_handler.m_err.message;

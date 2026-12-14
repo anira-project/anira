@@ -49,7 +49,7 @@ is an :cpp:class:`anira::Tensor`, the ``anira_tensor`` of :doc:`../usage/tensors
      - The ``_wait`` twins: ``handler.pop_data_wait(out, slot, timeout_ms, &delivered)``
        with an explicit timeout or ``ANIRA_WAIT_FOREVER``, ``handler.process_wait(in,
        in_slot, out, out_slot, ANIRA_WAIT_CONTRACT, &delivered)`` for the contract's
-       ``wait_ratio`` times the block duration, and their forms over every slot
+       ``driver_ratio`` times the block duration, and their forms over every slot
        (``anira_handler_pop_data_wait`` and the other C twins, each its bare form with
        ``double timeout_ms`` appended as the last parameter).
    * - the returned sample count

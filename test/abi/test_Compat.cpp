@@ -450,7 +450,7 @@ TEST(AbiCompatConfig, TheConstructorUpgradesLikeTheDocument) {
     EXPECT_EQ(actual.warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(actual.warmup_iterations, 1U);
     EXPECT_EQ(actual.on_miss, ANIRA_MISS_ZEROS);
-    EXPECT_DOUBLE_EQ(actual.wait_ratio, expected.wait_ratio);
+    EXPECT_DOUBLE_EQ(actual.driver_ratio, expected.driver_ratio);
     EXPECT_EQ(actual.host_block_max, 0U) << "no host blocks: the handler's prepare sets them";
     EXPECT_TRUE(actual.ring_dtypes.empty());
     EXPECT_TRUE(actual.latencies.empty());
@@ -470,6 +470,25 @@ TEST(AbiCompatConfig, TheGettersFollowTheArguments) {
          }) {
         SCOPED_TRACE(name);
         expect_getters_of(args, make_shim(args));
+    }
+}
+
+// blocking_ratio is the contract's driver_ratio one-to-one up to 1 (#264): the class's legacy
+// contract carries it, and the class reads it back; a ratio above 1 waited past the block's
+// period, and is clamped to 1 (the upgrade's Warning, test_DriverRatio).
+TEST(AbiCompatConfig, TheBlockingRatioIsTheDriverRatioUpToOne) {
+    Arguments args;
+    args.m_rows = {{v2::CUSTOM, "placeholder"}};
+    args.m_shapes = {{{{1, 1, 512}}, {{1, 1, 512}}}};
+    args.m_in_sizes = {512};
+    args.m_out_sizes = {512};
+    for (const auto& [given, expected] :
+         {std::pair{0.F, 0.0}, std::pair{0.25F, 0.25}, std::pair{1.F, 1.0}, std::pair{1.5F, 1.0}}) {
+        SCOPED_TRACE(given);
+        args.m_blocking_ratio = given;
+        const v2::InferenceConfig shim = make_shim(args);
+        EXPECT_DOUBLE_EQ(shim.hard().driver_ratio, expected);
+        EXPECT_FLOAT_EQ(shim.m_blocking_ratio, static_cast<float>(expected));
     }
 }
 

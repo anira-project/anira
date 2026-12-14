@@ -364,7 +364,7 @@ size_t SessionElement::reference_slot() const noexcept {
 }
 
 bool SessionElement::uses_semaphore() const noexcept {
-    return m_hard.m_wait_ratio > 0.0;
+    return m_hard.m_driver_ratio > 0.0;
 }
 
 bool SessionElement::stateful() const noexcept {

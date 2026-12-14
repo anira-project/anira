@@ -109,7 +109,7 @@ public:
     /**
      * @brief Prepares the session for the Hard contract it reads
      *
-     * Sizes the session for the contract's host blocks, budget and wait ratio (Core::
+     * Sizes the session for the contract's host blocks, budget and driver ratio (Core::
      * prepare_session()), with the caller's latencies and the element type of every send and
      * receive ring named per slot, and readies the copy path. This method must be called
      * before processing begins, and again whenever the contract changes.
@@ -203,7 +203,7 @@ public:
      *
      * None of them allocates. process_nowait(), push_data() and pop_data() never wait and
      * are real-time safe; process_wait(), pop_data_wait() and the deadline form of pop_data()
-     * wait, and process() waits when the contract has a wait ratio.
+     * wait, and process() waits when the contract has a driver ratio.
      *
      * The plan table. Every stem that submits a chunk stamps it from a published version of
      * the session's plan table, read through a lease (SessionElement::claim_plans). `plans` is
@@ -217,7 +217,7 @@ public:
     ///@{
 
     /**
-     * @brief A read lease on the session's plan table for one call of the driving thread
+     * @brief A read lease on the session's plan table for one call of the driver thread
      *
      * SessionElement::claim_plans(): what a C entry claims before its stem, holds until it
      * returns, and passes the stem as `plans` (`&lease->data()`).
@@ -235,7 +235,7 @@ public:
      * results that have completed (Core::new_data_request() without a deadline) before
      * popping; a block that has not completed is delivered through the miss policy
      * (set_miss_policy()) and counted as missing. The 3.x path's process form; process() is
-     * this when the contract's wait ratio is 0.
+     * this when the contract's driver ratio is 0.
      *
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
@@ -335,7 +335,7 @@ public:
      * @brief The 2.x process call over host tensors: the dispatcher on the contract's wait
      * ratio
      *
-     * With a wait ratio above 0 this is process_wait() with the budget of
+     * With a driver ratio above 0 this is process_wait() with the budget of
      * contract_wait_budget() (the block's own duration times the ratio, waited for on the
      * semaphore) and the outcome dropped; without one it is process_nowait(). The tensors
      * pass through as they are.
@@ -344,7 +344,7 @@ public:
      * @param outputs One tensor per output slot; the same tensor as the input for in place
      * @return The delivered count per output slot (0 on a miss)
      *
-     * @note Real-time safe without a wait ratio; with one it waits up to the budget.
+     * @note Real-time safe without a driver ratio; with one it waits up to the budget.
      */
     const size_t* process(const anira_tensor* inputs, const anira_tensor* outputs);
 
@@ -354,7 +354,7 @@ public:
      * Registers the output demand (a generator is submitted here), then waits until
      * `wait_until` for the block on the session's semaphore by the block rule
      * (wait_for_block(); time_point::max() is no deadline: every chunk in flight) and pops.
-     * A session without a wait ratio has no semaphore to wait on: nothing is waited for and
+     * A session without a driver ratio has no semaphore to wait on: nothing is waited for and
      * nothing is collected, the call pops what the receive rings hold, and the site
      * RtSite::WaitWithoutSemaphore records it once. The 2.x
      * face's deadline pop; pop_data_wait() is the 3.x form, which waits by either primitive
@@ -370,9 +370,9 @@ public:
                            std::chrono::steady_clock::time_point wait_until);
 
     /**
-     * @brief The wait of one process call under the contract's wait ratio
+     * @brief The wait of one process call under the contract's driver ratio
      *
-     * The contract's wait ratio times the reference block's duration: `shape[1]` of the
+     * The contract's driver ratio times the reference block's duration: `shape[1]` of the
      * anchored tensor over the contract's host_rate, truncated to whole microseconds. What a
      * waiting entry computes before it calls process_wait(). The process forms only: a pop has no
      * input block to measure.
@@ -577,7 +577,7 @@ public:
      *
      * When enabled, every collection (Core::collect_next()) blocks the calling thread until
      * every pending inference for this session completes, instead of returning
-     * early (a wait ratio of 0) or giving up at a deadline (a wait ratio above 0).
+     * early (a driver ratio of 0) or giving up at a deadline (a driver ratio above 0).
      * This means process()/pop_data() always yield complete output -- never a
      * dropped/zero-filled chunk -- at the cost of an unbounded wait, so it is
      * intended for offline rendering (e.g. bounce-to-disk), not the live audio

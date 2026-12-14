@@ -504,7 +504,7 @@ public:
     /**
      * @brief Prepares a session for the Hard contract it reads
      *
-     * Configures the specified session for the host blocks, budget and wait ratio of its
+     * Configures the specified session for the host blocks, budget and driver ratio of its
      * contract, with optional custom latency values. This method handles buffer allocation, latency
      * calculation, and session state updates, and starts the inference thread pool if it is
      * not running yet. Every prepare of every session also re-arms the process-wide latches
@@ -728,7 +728,7 @@ public:
      * Reads the chunk's completion word first: a chunk already done, and every chunk under
      * k_no_wait, costs one load and nothing else. Otherwise it kicks a gated session's
      * dispatch chain (no submission comes while this thread waits) and waits by the session's
-     * primitive: on the chunk's semaphore when the contract's wait ratio is above 0
+     * primitive: on the chunk's semaphore when the contract's driver ratio is above 0
      * (SessionElement::uses_semaphore; CompletionWord::wait_until, which touches the semaphore
      * only as the chunk's registered waiter), in slices of at most k_wait_slice; else polling
      * the word with the backoff, every sleep no longer than the time the deadline leaves

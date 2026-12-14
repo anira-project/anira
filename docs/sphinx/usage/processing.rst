@@ -265,7 +265,7 @@ The ``_wait`` twins
 -------------------
 
 ``process_wait`` and ``pop_data_wait`` (each in both forms) wait for the block's inference:
-``timeout_ms >= 0`` explicitly, ``ANIRA_WAIT_CONTRACT`` for the contract's ``wait_ratio`` times the
+``timeout_ms >= 0`` explicitly, ``ANIRA_WAIT_CONTRACT`` for the contract's ``driver_ratio`` times the
 block duration (the call's block on the process forms, ``host_block_max`` on the pop forms), or
 ``ANIRA_WAIT_FOREVER``. In C++ the timeout comes before the optional ``delivered``; the C twins
 (``anira_handler_process_wait``, ``_process_multi_wait``, ``_pop_data_wait``,
@@ -286,7 +286,7 @@ What a twin waits for depends on its timeout:
   with all of them: a deterministic stream for an offline render.
 
 A twin waits for each inference on its completion word: it sleeps on the inference's semaphore when
-``wait_ratio`` is above 0, else it polls the word with a short backoff whose every sleep ends at the
+``driver_ratio`` is above 0, else it polls the word with a short backoff whose every sleep ends at the
 deadline at the latest. The nonblocking entries read the words alone and never touch a semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is

@@ -1154,6 +1154,22 @@ ANIRA_API uint32_t ANIRA_CALL anira_handler_get_plan(const anira_handler* handle
                                                      ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
+ * @brief The driver ratio the last prepare resolved from its contract
+ * (anira_contract_hard_set_driver_ratio): the value the contract set, or what
+ * ANIRA_DRIVER_RATIO_AUTO resolved to, 0 under worker execution. What the latency is
+ * sized with and the driver thread's waits follow until the next prepare. One relaxed
+ * load. Not while anira_handler_prepare runs.
+ * @param handler The handler.
+ * @return The resolved ratio, from 0 to 1; ANIRA_DRIVER_RATIO_AUTO for a NULL or unprepared
+ *         handler.
+ * @par Thread contract
+ * [thread-safe] ANIRA_NONBLOCKING
+ * @since ABI 0.4
+ */
+ANIRA_API double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* handler)
+                                                           ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
  * @brief Selects the variant the next submitted chunk runs, on the backend that runs now: the
  * plan of that variant on the engine and the provider of the selected plan. One axis of
  * the selection moves, the other stays; anira_handler_set_backend moves the other one,
@@ -1701,12 +1717,12 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_get_static_output(anira_handler*
 
 /**
  * @brief The stream latency of one output in samples of that output, valid from prepare on and
- * not while anira_handler_prepare runs: the 2.x arithmetic including the wait_ratio
- * credit, so a host that calls the ANIRA_NONBLOCKING entries on a wait_ratio above 0
- * handler gets the same figure and more on_miss events. A generator counts from its
- * first process or pop after prepare or reset. Where the Hard contract declared a stream
- * latency for the slot (anira_contract_hard_set_latency), that figure replaces the
- * computed one.
+ * not while anira_handler_prepare runs: the 2.x arithmetic including the driver_ratio
+ * credit, so a host that calls the ANIRA_NONBLOCKING entries on a handler whose resolved
+ * driver_ratio is above 0 gets the same figure and more on_miss events. A generator
+ * counts from its first process or pop after prepare or reset. Where the Hard contract
+ * declared a stream latency for the slot (anira_contract_hard_set_latency), that figure
+ * replaces the computed one.
  * @param handler A prepared handler.
  * @param slot The slot: the tensor's position in the model config's output list.
  * @return The latency; 0 for an output that is not Streamed (Static, State), a NULL or
@@ -1822,7 +1838,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  * nothing, a model without a Streamed output) waits until the inferences it submitted
  * itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this
  * call's included. Each inference is waited for on its completion word: asleep on its
- * semaphore when the contract's wait_ratio is above 0, else polling the word with a
+ * semaphore when the resolved driver_ratio is above 0, else polling the word with a
  * backoff whose every sleep ends at the deadline at the latest. A block not completed at
  * the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED.
  * Without an inference thread inside its loop (anira_inference_thread_run_loop, or the
@@ -1848,10 +1864,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  *        where it holds what the nonblocking stem delivered.
  * @param timeout_ms How long to wait for the block, counted from the start of the call: 0 or
  *        more milliseconds (a value at or above 1e12 is without limit);
- *        ANIRA_WAIT_CONTRACT for wait_ratio times the duration of this call's block
- *        on the anchor, measured by shape[1] of the anchored tensor (the 2.x
- *        blocking_ratio); ANIRA_WAIT_FOREVER, or any other negative value, without
- *        limit and for every inference in flight.
+ *        ANIRA_WAIT_CONTRACT for the resolved driver_ratio times the duration of
+ *        this call's block on the anchor, measured by shape[1] of the anchored
+ *        tensor (the 2.x blocking_ratio); ANIRA_WAIT_FOREVER, or any other negative
+ *        value, without limit and for every inference in flight.
  * @return As anira_handler_process (ANIRA_MISSED for a block not completed at the timeout), or
  *         ANIRA_ERROR_INVALID_STATE without an active inference thread.
  * @par Thread contract
@@ -1909,9 +1925,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler
  *        holds what the nonblocking stem delivered.
  * @param timeout_ms How long to wait for the block, counted from the start of the call: 0 or
  *        more milliseconds (a value at or above 1e12 is without limit);
- *        ANIRA_WAIT_CONTRACT for wait_ratio times the contract's host_block_max
- *        duration (a pop has no input block to measure); ANIRA_WAIT_FOREVER, or any
- *        other negative value, without limit and for every inference in flight.
+ *        ANIRA_WAIT_CONTRACT for the resolved driver_ratio times the contract's
+ *        host_block_max duration (a pop has no input block to measure);
+ *        ANIRA_WAIT_FOREVER, or any other negative value, without limit and for
+ *        every inference in flight.
  * @return As anira_handler_pop_data (ANIRA_MISSED for a block not completed at the timeout), or
  *         ANIRA_ERROR_INVALID_STATE without an active inference thread.
  * @par Thread contract

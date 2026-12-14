@@ -14,7 +14,11 @@ no limit, every edge admitted. ``hardVariantState`` (the ``variantState`` field 
 ``"keep"``) is the model's state behind a switch to another variant of the inference stage:
 ``ANIRA_VARIANT_STATE_FRESH``, the default, starts the other variant from its initial state,
 ``ANIRA_VARIANT_STATE_KEEP`` hands it the state the stream holds (:ref:`usage-variant-state`).
+``hardDriverRatio`` (the ``driverRatio`` field of ``ContractHandle.hard``'s options, the contract
+file's ``"driver_ratio"``) is the share of each host block the driver thread may spend on
+inference, from 0 to 1; left out, ``ANIRA_DRIVER_RATIO_AUTO``, which the prepare resolves
+(:ref:`usage-contract-options`).
 
 .. js:autoclass:: ContractHandle.ContractHandle
    :short-name:
-   :members: fromUrl, fromJson, hard, hardHostBlocks, hardBudget, hardWarmup, hardRingDtype, hardVariantState, edgeCost, native, destroy
+   :members: fromUrl, fromJson, hard, hardHostBlocks, hardBudget, hardWarmup, hardDriverRatio, hardRingDtype, hardVariantState, edgeCost, native, destroy

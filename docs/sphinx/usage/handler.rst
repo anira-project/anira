@@ -259,7 +259,9 @@ on and constant until the next one: what a plugin reports to its host for compen
 computes the figure from the host blocks, the budget and the model (:doc:`../latency`); a contract
 that declares one per output replaces it (:ref:`usage-contract-options`). The first ``latency``
 samples of the stream are zeros. A plan switch does not change it, and neither does a variant
-added or removed at run time.
+added or removed at run time. The latency is sized for the contract's driver ratio as the prepare
+resolved it, which ``get_driver_ratio()`` (``anira_handler_get_driver_ratio``) answers
+(:ref:`usage-contract-options`).
 
 .. _usage-variants:
 

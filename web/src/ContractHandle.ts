@@ -39,6 +39,14 @@ export type HardContractOptions = {
   /** `ANIRA_WARMUP_FIXED`'s count (`anira::Hard::warmup_iterations`); default 0. */
   warmupIterations?: number
   /**
+   * The share of each host block's period the driver thread may spend on inference, waiting for
+   * it (`anira::Hard::driver_ratio`, `anira_contract_hard_set_driver_ratio`): a share from 0 to
+   * 1; the latency is sized for that wait. Left out (the default): `ANIRA_DRIVER_RATIO_AUTO`,
+   * which the prepare resolves, to 0 under worker execution (`InferenceHandler.getDriverRatio`
+   * answers what it resolved to).
+   */
+  driverRatio?: number
+  /**
    * The ring dtype per Streamed tensor by canonical name (`anira::Hard::ring_dtypes`,
    * `anira_contract_hard_set_ring_dtype`; the spec's dtype for every tensor not named): the
    * element type of the host's samples, set only where it differs from the model's, and then a
@@ -130,6 +138,7 @@ export class ContractHandle {
         options.warmup ?? anira_warmup_mode.ANIRA_WARMUP_UNTIL_STABLE,
         options.warmupIterations ?? 0
       )
+      if (options.driverRatio !== undefined) contract.hardDriverRatio(options.driverRatio)
       for (const [canonical, dtype] of Object.entries(options.ringDtypes ?? {})) {
         contract.hardRingDtype(canonical, dtype)
       }
@@ -176,6 +185,16 @@ export class ContractHandle {
    */
   hardWarmup(mode: number, iterations = 0): this {
     this.abi.anira_contract_hard_set_warmup(this.contract, mode, iterations)
+    return this
+  }
+
+  /**
+   * The driver ratio of this Hard contract (`anira_contract_hard_set_driver_ratio`,
+   * `anira::ContractHandle::hard_driver_ratio`): `ANIRA_DRIVER_RATIO_AUTO` or a share from 0 to
+   * 1; see `HardContractOptions.driverRatio`.
+   */
+  hardDriverRatio(ratio: number): this {
+    this.abi.anira_contract_hard_set_driver_ratio(this.contract, ratio)
     return this
   }
 

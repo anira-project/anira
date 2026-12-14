@@ -90,7 +90,7 @@ Pull pull(anira_handler* handler, float param, std::vector<float>& out, double t
 }
 
 /// The port of test_OneSidedStreaming's drive_blocking_generator: a generator with
-/// wait_ratio 1 pulled through ANIRA_WAIT_CONTRACT for `blocks` host blocks by an engine
+/// driver_ratio 1 pulled through ANIRA_WAIT_CONTRACT for `blocks` host blocks by an engine
 /// that sleeps `sleep_us` per inference (`first_sleep_us` for its very first one). A starved
 /// pull is tolerated as long as the twin demonstrably waited for the reference stream's
 /// deadline; the block is then pulled again with its full demand. The delivered samples are
@@ -110,7 +110,7 @@ void drive_contract_wait(int first_sleep_us,
     ASSERT_EQ(handler.prepare(explicit_contract(static_cast<uint32_t>(host_block),
                                                 k_rate,
                                                 ANIRA_MISS_ZEROS,
-                                                /*wait_ratio=*/1.0,
+                                                /*driver_ratio=*/1.0,
                                                 10.0)),
               ANIRA_OK)
         << handler.m_err.message;
@@ -358,8 +358,8 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
         EXPECT_GE(huge.m_elapsed, std::chrono::milliseconds(100)) << "it waited for the stall";
     }
     {
-        // ANIRA_WAIT_CONTRACT on the pop twin is wait_ratio x host_block_max / host_rate: about the
-        // block's duration on a stalled block.
+        // ANIRA_WAIT_CONTRACT on the pop twin is driver_ratio x host_block_max / host_rate: about
+        // the block's duration on a stalled block.
         SleepingParamFillEngine generator;
         generator.m_first_sleep_us = 1000000;
         generator.m_sleep_us = 1000000;
@@ -404,7 +404,7 @@ TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
     anira_drain_log();
     RecordCollector collector;
     std::vector<float> out(k_hop);
-    // Under wait_ratio 1 the latency model counts on the host's wait: no priming block.
+    // Under driver_ratio 1 the latency model counts on the host's wait: no priming block.
     const size_t priming = anira_handler_get_latency(h, 0) > 0 ? k_hop : 0;
 
     // Both primitives refuse at once; the stem ran first: the priming block on the first
@@ -419,7 +419,7 @@ TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
     EXPECT_EQ(first.m_delivered, priming) << "the stem's count";
     // A later stem delivers a miss, or, once the pulls have claimed every inference struct the
     // session has, the hop of zeros an exhausted pool delivers (Core::new_data_submitted);
-    // which of the two depends on the struct count wait_ratio selects.
+    // which of the two depends on the struct count driver_ratio selects.
     const auto expect_stem_count = [&](size_t delivered, const char* what) {
         EXPECT_TRUE(delivered == 0 || delivered == k_hop) << what << ": " << delivered;
         if (delivered == k_hop) { anira_test::expect_all(out, 0.0F, what); }
@@ -480,7 +480,7 @@ INSTANTIATE_TEST_SUITE_P(WaitRatio, AbiHandlerWaitRatio, ::testing::Values(0.0, 
 // it formed. Counts and orders: a gate engine holds the chunks, the semaphore's call counts
 // (anira::Semaphore::waits) say whether a call slept, and a chunk that must be waited for is
 // released by a thread of its own once the driver thread sleeps on it. Every case runs under a
-// wait ratio, so a wait sleeps on the chunk's semaphore and registers as its waiter.
+// driver ratio, so a wait sleeps on the chunk's semaphore and registers as its waiter.
 
 namespace {
 
@@ -489,7 +489,7 @@ using anira_test::ramp;
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t k_block = anira_test::k_block;
-/// A wait ratio and an explicit budget that put the latency at one block of one hop: the
+/// A driver ratio and an explicit budget that put the latency at one block of one hop: the
 /// inference takes 0.75 of the block's period, the driver thread may wait 0.5 of it.
 constexpr double k_ratio = 0.5;
 constexpr double k_budget_ms = 8.0;
@@ -588,7 +588,7 @@ Block process(anira_handler* handler, const std::vector<float>& in, double timeo
 constexpr double k_ordinary = std::numeric_limits<double>::quiet_NaN();
 
 /// The mono stream on a gate engine, prepared under `hard` (one host block of a hop under the
-/// wait ratio unless the case says otherwise).
+/// driver ratio unless the case says otherwise).
 struct BlockRig {
     explicit BlockRig(
         const anira::ModelConfig& model,
@@ -843,7 +843,7 @@ anira::ContractHandle range_contract() {
     hard.warmup = ANIRA_WARMUP_FIXED;
     hard.warmup_iterations = 0;
     hard.on_miss = ANIRA_MISS_ZEROS;
-    hard.wait_ratio = k_ratio;
+    hard.driver_ratio = k_ratio;
     return anira::ContractHandle(hard);
 }
 

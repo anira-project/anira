@@ -56,7 +56,7 @@ export interface AbiModule {
   _anira_contract_hard_set_warmup(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_on_miss(_0: number, _1: number): number
   _anira_contract_hard_set_miss_fn(_0: number, _1: number, _2: number): number
-  _anira_contract_hard_set_wait_ratio(_0: number, _1: number): number
+  _anira_contract_hard_set_driver_ratio(_0: number, _1: number): number
   _anira_contract_hard_set_ring_dtype(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_latency(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_variant_state(_0: number, _1: number): number
@@ -149,7 +149,7 @@ export interface AbiModule {
   _anira_contract_hard_warmup(_0: number, _1: number, _2: number): number
   _anira_contract_hard_on_miss(_0: number, _1: number): number
   _anira_contract_hard_miss_fn(_0: number, _1: number, _2: number): number
-  _anira_contract_hard_wait_ratio(_0: number, _1: number): number
+  _anira_contract_hard_driver_ratio(_0: number, _1: number): number
   _anira_contract_hard_num_ring_dtypes(_0: number): number
   _anira_contract_hard_ring_dtype(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_hard_num_latencies(_0: number): number
@@ -226,6 +226,7 @@ export interface AbiModule {
   _anira_plan_report_find(_0: number, _1: number, _2: number): number
   _anira_handler_set_plan(_0: number, _1: number): number
   _anira_handler_get_plan(_0: number): number
+  _anira_handler_get_driver_ratio(_0: number): number
   _anira_handler_set_variant(_0: number, _1: number): number
   _anira_handler_set_backend(_0: number, _1: number): number
   _anira_handler_add_variant(_0: number, _1: number, _2: number, _3: number): number
@@ -1254,17 +1255,17 @@ export class AniraBindings {
   /**
    * Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns
    * the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on
-   * miss, wait_ratio 0, no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0
-   * (the host blocks left unset, completed by hard_set_host_blocks or refused at prepare:
-   * 0, 0, 0 is legal here) or both finite and > 0 with host_block_min <= host_block_max;
-   * host_block_min < host_block_max allows every smaller block. A block need not be
-   * whole: a fractional block (for a model with no stream at the host rate, e.g. a
-   * control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the
-   * latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and
-   * the host moves an element of a stream only once a whole one has accumulated: after
-   * its k-th call it has pushed and popped floor(k * b) elements of a stream whose block
-   * is b, so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on
-   * every fourth call).
+   * miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, no edge-cost limit (ANIRA_EDGE_UNKNOWN).
+   * The blocks are both 0 (the host blocks left unset, completed by hard_set_host_blocks
+   * or refused at prepare: 0, 0, 0 is legal here) or both finite and > 0 with
+   * host_block_min <= host_block_max; host_block_min < host_block_max allows every
+   * smaller block. A block need not be whole: a fractional block (for a model with no
+   * stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is
+   * taken as the rational the latency calculation recovers from it (1e-6 relative,
+   * denominator at most 2^20), and the host moves an element of a stream only once a
+   * whole one has accumulated: after its k-th call it has pushed and popped floor(k * b)
+   * elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of
+   * them (0 or 1 for 0.25, the 1 on every fourth call).
    *
    * @param host_block_min Smallest block the host callback delivers, in Time-axis
    *   elements of the anchor tensor; may be fractional (0.25: one element every fourth
@@ -1472,22 +1473,28 @@ export class AniraBindings {
   }
 
   /**
-   * The wait ratio consumed by the _wait twins only: how long, as a fraction of the block
-   * duration, a wait entry may block for a result.
+   * The share of each host block's period the driver thread may spend on inference,
+   * waiting for it: the latency is sized for a wait of that share of a block, and a _wait
+   * twin given ANIRA_WAIT_CONTRACT waits that share of its block. ANIRA_DRIVER_RATIO_AUTO
+   * (the default) resolves when the handler is prepared: 0, no wait, under worker
+   * execution; anira_handler_get_driver_ratio answers the resolved value. Replaces
+   * 3.0.0-alpha's wait_ratio.
    *
    * @param contract A Hard contract.
-   * @param ratio 0 (default) = never wait; v2's blocking_ratio one-to-one.
+   * @param ratio ANIRA_DRIVER_RATIO_AUTO (the default), or a share from 0 to 1; the 2.x
+   *   blocking_ratio one-to-one.
    * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
-   *   ANIRA_ERROR_INVALID_ARGUMENT for a negative ratio. A failed status throws an
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a ratio that is neither
+   *   ANIRA_DRIVER_RATIO_AUTO nor from 0 to 1 (NaN included). A failed status throws an
    *   AniraError.
    * Thread: [main-thread]
    */
-  anira_contract_hard_set_wait_ratio(contract: number, ratio: number): number {
+  anira_contract_hard_set_driver_ratio(contract: number, ratio: number): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_contract_hard_set_wait_ratio(contract, ratio),
-      'anira_contract_hard_set_wait_ratio'
+      m._anira_contract_hard_set_driver_ratio(contract, ratio),
+      'anira_contract_hard_set_driver_ratio'
     )
   }
 
@@ -3163,9 +3170,10 @@ export class AniraBindings {
    * Loads a model config from JSON text (section 8.1). A version 2 document is upgraded
    * (section 8.4): the result carries the models, tensors and scalars, holds back
    * max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for
-   * anira_model_config_take_legacy_contract, logs one warning per process, and returns
-   * ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions and fail prepare by
-   * name.
+   * anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio,
+   * one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per
+   * process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions
+   * and fail prepare by name.
    *
    * @param utf8 The document text (a v3 model file, or a v2 document with an
    *   inference_config root).
@@ -3979,21 +3987,23 @@ export class AniraBindings {
   }
 
   /**
-   * The wait ratio as anira_contract_hard_set_wait_ratio stored it.
+   * The driver ratio as anira_contract_hard_set_driver_ratio stored it:
+   * ANIRA_DRIVER_RATIO_AUTO when never set (a prepare resolves it;
+   * anira_handler_get_driver_ratio answers what it resolved to).
    *
    * @param contract A Hard contract.
    * @returns What the entry writes to ratio. A failed status throws an AniraError.
    * Thread: [main-thread]
    */
-  anira_contract_hard_wait_ratio(contract: number): number {
+  anira_contract_hard_driver_ratio(contract: number): number {
     const m = this.module
     const sp = m.stackSave()
     try {
       const ratio_ = stackSlot(m)
       checkStatus(
         m,
-        m._anira_contract_hard_wait_ratio(contract, ratio_),
-        'anira_contract_hard_wait_ratio'
+        m._anira_contract_hard_driver_ratio(contract, ratio_),
+        'anira_contract_hard_driver_ratio'
       )
       return heap(m).HEAPF64[ratio_ >>> 3]
     } finally {
@@ -6098,6 +6108,23 @@ export class AniraBindings {
   }
 
   /**
+   * The driver ratio the last prepare resolved from its contract
+   * (anira_contract_hard_set_driver_ratio): the value the contract set, or what
+   * ANIRA_DRIVER_RATIO_AUTO resolved to, 0 under worker execution. What the latency is
+   * sized with and the driver thread's waits follow until the next prepare. One relaxed
+   * load. Not while anira_handler_prepare runs.
+   *
+   * @param handler The handler.
+   * @returns The resolved ratio, from 0 to 1; ANIRA_DRIVER_RATIO_AUTO for a NULL or
+   *   unprepared handler.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
+   */
+  anira_handler_get_driver_ratio(handler: number): number {
+    const m = this.module
+    return m._anira_handler_get_driver_ratio(handler)
+  }
+
+  /**
    * Selects the variant the next submitted chunk runs, on the backend that runs now: the
    * plan of that variant on the engine and the provider of the selected plan. One axis of
    * the selection moves, the other stays; anira_handler_set_backend moves the other one,
@@ -6694,12 +6721,12 @@ export class AniraBindings {
 
   /**
    * The stream latency of one output in samples of that output, valid from prepare on and
-   * not while anira_handler_prepare runs: the 2.x arithmetic including the wait_ratio
-   * credit, so a host that calls the ANIRA_NONBLOCKING entries on a wait_ratio above 0
-   * handler gets the same figure and more on_miss events. A generator counts from its
-   * first process or pop after prepare or reset. Where the Hard contract declared a
-   * stream latency for the slot (anira_contract_hard_set_latency), that figure replaces
-   * the computed one.
+   * not while anira_handler_prepare runs: the 2.x arithmetic including the driver_ratio
+   * credit, so a host that calls the ANIRA_NONBLOCKING entries on a handler whose
+   * resolved driver_ratio is above 0 gets the same figure and more on_miss events. A
+   * generator counts from its first process or pop after prepare or reset. Where the Hard
+   * contract declared a stream latency for the slot (anira_contract_hard_set_latency),
+   * that figure replaces the computed one.
    *
    * @param handler A prepared handler.
    * @param slot The slot: the tensor's position in the model config's output list.
@@ -6832,7 +6859,7 @@ export class AniraBindings {
    * nothing, a model without a Streamed output) waits until the inferences it submitted
    * itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this
    * call's included. Each inference is waited for on its completion word: asleep on its
-   * semaphore when the contract's wait_ratio is above 0, else polling the word with a
+   * semaphore when the resolved driver_ratio is above 0, else polling the word with a
    * backoff whose every sleep ends at the deadline at the latest. A block not completed
    * at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED.
    * Without an inference thread inside its loop (anira_inference_thread_run_loop, or the
@@ -6856,10 +6883,10 @@ export class AniraBindings {
    *   list; a Streamed tensor, independent of in_slot, as in anira_handler_process.
    * @param timeout_ms How long to wait for the block, counted from the start of the call:
    *   0 or more milliseconds (a value at or above 1e12 is without limit);
-   *   ANIRA_WAIT_CONTRACT for wait_ratio times the duration of this call's block on the
-   *   anchor, measured by shape[1] of the anchored tensor (the 2.x blocking_ratio);
-   *   ANIRA_WAIT_FOREVER, or any other negative value, without limit and for every
-   *   inference in flight.
+   *   ANIRA_WAIT_CONTRACT for the resolved driver_ratio times the duration of this call's
+   *   block on the anchor, measured by shape[1] of the anchored tensor (the 2.x
+   *   blocking_ratio); ANIRA_WAIT_FOREVER, or any other negative value, without limit and
+   *   for every inference in flight.
    * @returns What the entry writes to delivered. A failed status throws an AniraError.
    * Thread: [any-thread, blocking]
    */
@@ -6953,9 +6980,9 @@ export class AniraBindings {
    * @param slot The slot: the tensor's position in the model config's output list.
    * @param timeout_ms How long to wait for the block, counted from the start of the call:
    *   0 or more milliseconds (a value at or above 1e12 is without limit);
-   *   ANIRA_WAIT_CONTRACT for wait_ratio times the contract's host_block_max duration (a
-   *   pop has no input block to measure); ANIRA_WAIT_FOREVER, or any other negative value,
-   *   without limit and for every inference in flight.
+   *   ANIRA_WAIT_CONTRACT for the resolved driver_ratio times the contract's host_block_max
+   *   duration (a pop has no input block to measure); ANIRA_WAIT_FOREVER, or any other
+   *   negative value, without limit and for every inference in flight.
    * @returns What the entry writes to delivered. A failed status throws an AniraError.
    * Thread: [any-thread, blocking]
    */

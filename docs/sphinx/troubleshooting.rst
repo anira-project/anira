@@ -23,8 +23,8 @@ How does anira stay real-time safe?
 
 What latency can I get?
    The figure anira computes from the host blocks, the model, the contract's inference budget and
-   wait ratio, and the instance count (:doc:`latency`); a declared latency replaces it. A ``_wait``
-   entry with a wait ratio can collect a result in the callback that submitted it, at the price of
+   driver ratio, and the instance count (:doc:`latency`); a declared latency replaces it. A ``_wait``
+   entry with a driver ratio can collect a result in the callback that submitted it, at the price of
    waiting on the audio thread.
 
 Can I run several models at once?

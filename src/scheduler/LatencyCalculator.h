@@ -32,8 +32,8 @@ struct HardContract;
  *   contract's explicit budget, or what a warm-up pass measured under a MEASURED one)
  *   measured in hop periods (@f$f_s@f$ is the contract's host_rate, in samples of the reference
  *   stream per second).
- * - @f$\beta@f$, the contract's wait ratio: the driving thread waits @f$\beta@f$ host block
- *   periods for results inside every callback.
+ * - @f$\beta@f$, the contract's driver ratio as the prepare resolved it: the driver thread
+ *   waits @f$\beta@f$ host block periods for results inside every callback.
  * - @f$n@f$, the session's instance count (the model config's max_instances, resolved
  *   against the thread pool by Core::create_session).
  * - @f$H@f$, the largest hop of any streamable tensor: the stream in which the host's
@@ -121,7 +121,7 @@ public:
      * count of every tensor, its extents (the history an input peeks at), the anchor
      * @param hard The contract's Hard half: host_block_max and host_rate (samples of the anchor's
      * stream), host_block_min (below host_block_max: the smaller-block grid applies), the budget in
-     * ms and the wait ratio
+     * ms and the resolved driver ratio
      * @param num_instances The session's instance count, @f$n@f$ (at least 1 is used)
      * @throws std::invalid_argument if the anchor has no stream, or if host_block_max or host_rate
      * is not positive or the block too small to represent
@@ -374,7 +374,7 @@ private:
         int64_t m_p = 1;          ///< Host block in hops, numerator
         int64_t m_q = 1;          ///< Host block in hops, denominator
         double m_kappa = 0.0;     ///< Inference time in hop periods
-        double m_beta = 0.0;      ///< Blocking ratio
+        double m_beta = 0.0;      ///< Driver ratio
         int64_t m_n = 1;          ///< Parallel processors
         int64_t m_batch_cap = 0;  ///< Batches to consider; 0 = until the bound closes
     };
@@ -383,7 +383,7 @@ private:
      * @brief Callbacks after submission at which a batch is collected, @f$d_m@f$
      *
      * @param host_blocks Inference time of the batch in host blocks, @f$(m+1)\tau@f$
-     * @param beta Blocking ratio
+     * @param beta Driver ratio
      * @return @f$\max(0, \lceil host\_blocks - \beta \rceil)@f$
      */
     static int64_t batch_delay(double host_blocks, double beta);
@@ -409,7 +409,7 @@ private:
      * @param max_block Largest block on the grid, @f$J@f$
      * @param grid_hop The grid unit, @f$H@f$
      * @param kappa Inference time in hop periods
-     * @param beta Blocking ratio
+     * @param beta Driver ratio
      * @param n Parallel processors
      * @param feasible Whether @f$\kappa < n@f$
      * @param latency_numerator Out: @f$\max_{m, j} [j\, d_m - m n H]@f$ (over @f$H@f$)
@@ -429,7 +429,7 @@ private:
     std::vector<size_t> m_input_history;   ///< Past samples a receptive-field input peeks at
     Rational m_rho;                        ///< Host block in hops
     double m_kappa = 0.0;                  ///< Inference time in hop periods
-    double m_beta = 0.0;                   ///< Blocking ratio
+    double m_beta = 0.0;                   ///< Driver ratio
     int64_t m_n = 1;                       ///< Parallel processors
     int64_t m_max_hop = 1;                 ///< Largest streamable hop, @f$H@f$
     bool m_feasible = true;                ///< @f$\kappa < n@f$

@@ -654,9 +654,9 @@ int anira_header_cxx20_probe() {
                            .host_block_max = 2048,
                            .host_rate = 48000.0,
                            .budget = std::chrono::milliseconds(5)};
-    // The two maps in their place between wait_ratio and edge_cost.
+    // The two maps in their place between driver_ratio and edge_cost.
     const anira::Hard typed{.budget = anira::Budget::measured(),
-                            .wait_ratio = 0.5,
+                            .driver_ratio = 0.5,
                             .ring_dtypes = {{"audio_in", ANIRA_DTYPE_I16}},
                             .latencies = {{"audio_out", 4096}},
                             .edge_cost = ANIRA_EDGE_ZERO_COPY};

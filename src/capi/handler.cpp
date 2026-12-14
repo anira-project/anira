@@ -704,9 +704,9 @@ anira_status block_status(const anira_handler& handler) noexcept ANIRA_NONBLOCKI
 
 // ==== the wait budget =========================================================================
 
-// timeout_ms -> the budget a _wait twin hands the manager: ANIRA_WAIT_CONTRACT is wait_ratio
-// times the block's duration (the pop forms have no input block to measure by, so theirs is
-// the constant computed at prepare); 0 or more milliseconds below k_max_wait_ms is that
+// timeout_ms -> the budget a _wait twin hands the manager: ANIRA_WAIT_CONTRACT is the resolved
+// driver_ratio times the block's duration (the pop forms have no input block to measure by, so
+// theirs is the constant computed at prepare); 0 or more milliseconds below k_max_wait_ms is that
 // budget; ANIRA_WAIT_FOREVER, any other negative value, NaN and anything at or above
 // k_max_wait_ms wait without limit.
 std::chrono::steady_clock::duration explicit_wait(double timeout_ms) noexcept {
@@ -3008,7 +3008,12 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
-    const anira::capi::HardContract& hard = *snapshot.hard();  // validate refused Async
+    // The driver ratio as this prepare resolves it (validate refused Async): the snapshot holds
+    // the share the session, the latency calculation and a later add_variant read, and
+    // anira_handler_get_driver_ratio answers it.
+    snapshot.hard()->m_driver_ratio =
+        anira::capi::resolved_driver_ratio(snapshot.hard()->m_driver_ratio);
+    const anira::capi::HardContract& hard = *snapshot.hard();
     check_buffer_specs(model);
     check_realtime_phases(processor);
     const anira::RingDtypes ring_dtypes = anira::capi::ring_dtypes_of(snapshot, model);
@@ -3189,11 +3194,11 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     }
     size_session(first_budget_ms);
 
-    // ANIRA_WAIT_CONTRACT of the pop twins: wait_ratio x host_block_max / host_rate, the block a
-    // pop has no input to measure by.
+    // ANIRA_WAIT_CONTRACT of the pop twins: driver_ratio x host_block_max / host_rate, the block
+    // a pop has no input to measure by.
     handler.m_contract_wait = std::chrono::microseconds(static_cast<std::chrono::microseconds::rep>(
         prepared_hard.m_host_block_max / prepared_hard.m_host_rate * 1e6 *
-        prepared_hard.m_wait_ratio));
+        prepared_hard.m_driver_ratio));
 
     // The declared host-end domain per slot (validate refused a name that is no tensor's and,
     // in this pre-release, any domain but host memory): what the slot rows report, and the
@@ -3223,8 +3228,10 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                  prepared_contract,
                  anira::capi::pipeline_consumers(&processors, &engines),
                  host_domains);
-    // The getters answer from here on: the report first, then the flag they check first (the
-    // entries and the latencies were stored by the sizing above, the selection by build_plans).
+    // The getters answer from here on: the report and the resolved driver ratio first, then the
+    // flag they check first (the entries and the latencies were stored by the sizing above, the
+    // selection by build_plans).
+    handler.m_driver_ratio.store(prepared_hard.m_driver_ratio, std::memory_order_relaxed);
     handler.m_published_report.store(&report, std::memory_order_release);
     handler.m_prepared.store(true, std::memory_order_release);
 
@@ -4971,6 +4978,16 @@ uint32_t ANIRA_CALL anira_handler_get_plan(const anira_handler* handler)
     // The selection is the handler's own atomic (the session refers to it): one load, and no
     // read of the session, which a prepare on another thread may be replacing.
     return handler->m_selected_plan.load(std::memory_order_relaxed);
+}
+
+double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* handler)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (handler == nullptr || !handler->m_prepared.load(std::memory_order_acquire)) {
+        return ANIRA_DRIVER_RATIO_AUTO;
+    }
+    // The handler's own atomic, which prepare stores from its resolved snapshot: no read of the
+    // snapshot or the session, which a prepare on another thread may be replacing.
+    return handler->m_driver_ratio.load(std::memory_order_relaxed);
 }
 
 anira_status ANIRA_CALL anira_handler_set_variant(anira_handler* handler, uint32_t variant)

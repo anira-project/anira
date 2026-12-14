@@ -4,7 +4,7 @@ Contracts
 =========
 
 A **contract** names the run. A **Hard** contract is the real-time stream: the host blocks, the
-inference budget, the warm-up, what a missed block delivers, the wait ratio. An **Async** contract
+inference budget, the warm-up, what a missed block delivers, the driver ratio. An **Async** contract
 is for jobs without a real-time deadline (refused at prepare in this pre-release,
 :ref:`usage-pre-release`). Its file form is the contract file (:ref:`usage-json`).
 
@@ -269,23 +269,28 @@ policy without a function is ``ANIRA_ERROR_CONFIG`` at prepare, and a contract f
 
 .. _usage-contract-options:
 
-Wait ratio, ring dtypes, latencies, variant state, host domains, edge cost
---------------------------------------------------------------------------
+Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
+----------------------------------------------------------------------------
 
 .. code-block:: cpp
 
-    hard.wait_ratio = 0.5;                                 // a _wait entry may wait half a block
+    hard.driver_ratio = 0.5;                               // the driver thread may wait half a block
     hard.ring_dtypes = {{"audio_in", ANIRA_DTYPE_I16}};    // the host streams int16 into a float32 model
     hard.latencies = {{"audio_out", 4096}};                // the reported latency of this output
     hard.variant_state = ANIRA_VARIANT_STATE_KEEP;         // a switch to another variant keeps the state
     hard.edge_cost = ANIRA_EDGE_COPY;                      // no plan that crosses a domain
     contract.host_domain("audio_in", ANIRA_DOMAIN_HOST);   // where the host end lives (both kinds)
 
-- **Wait ratio** (``wait_ratio``, default 0): the share of a block period a ``_wait`` entry waits
-  for its inference under ``ANIRA_WAIT_CONTRACT`` (:ref:`usage-wait`); the ``ANIRA_NONBLOCKING``
-  entries never wait. It selects the completion primitive at prepare (a semaphore above 0, a 1 ms
-  poll otherwise), and the latency counts the wait credit whether or not the host calls a ``_wait``
-  entry (:doc:`../latency`).
+- **Driver ratio** (``driver_ratio``, ``hard_driver_ratio``; ``"driver_ratio"`` in the file): the
+  share of each host block's period the driver thread may spend on inference, waiting for it, from
+  0 to 1. ``ANIRA_DRIVER_RATIO_AUTO``, the default (``"auto"`` in the file, or no key), is resolved
+  by the prepare: to 0 under worker execution. ``get_driver_ratio()``
+  (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
+  was set. A ``_wait`` entry waits that share of its block for its inference under
+  ``ANIRA_WAIT_CONTRACT`` (:ref:`usage-wait`); the ``ANIRA_NONBLOCKING`` entries never wait. It
+  selects the completion primitive at prepare (a semaphore above 0, a backoff poll otherwise), and
+  the latency counts the wait credit whether or not the host calls a ``_wait`` entry
+  (:doc:`../latency`). It replaces the alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per
   Streamed tensor, by canonical name, where it differs from the model's. Nothing converts: it needs
   a processor that converts (:ref:`usage-dtypes`).

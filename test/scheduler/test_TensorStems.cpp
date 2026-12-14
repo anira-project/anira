@@ -96,12 +96,12 @@ std::vector<anira_processor_desc> processors_for(anira_dtype ring_dtype) {
 /// The recording contract (oracle::recording_contract), BYPASS prepared as ZEROS (the rig sets
 /// it on the manager), the rings of the "in" and "out" tensors in `ring_dtype`.
 anira::ContractHandle contract_of(anira_miss_policy policy,
-                                  double wait_ratio,
+                                  double driver_ratio,
                                   anira_dtype ring_dtype) {
     anira::ContractHandle contract =
         oracle::recording_contract(policy == ANIRA_MISS_BYPASS ? ANIRA_MISS_ZEROS : policy,
                                    oracle::k_hop,
-                                   wait_ratio);
+                                   driver_ratio);
     if (ring_dtype != ANIRA_DTYPE_F32) {
         contract.hard_ring_dtype("in", ring_dtype).hard_ring_dtype("out", ring_dtype);
     }
@@ -355,10 +355,10 @@ public:
         Layouts layouts = {},
         Mode mode = Mode::Clocked,
         Model engine = Model::PassThrough,
-        double wait_ratio = 0.0,
+        double driver_ratio = 0.0,
         anira_dtype ring_dtype = ANIRA_DTYPE_F32)
         : m_handler(model,
-                    contract_of(policy, wait_ratio, ring_dtype),
+                    contract_of(policy, driver_ratio, ring_dtype),
                     engine,
                     processors_for(ring_dtype))
         , m_face(face)
@@ -841,10 +841,10 @@ void expect_recording(const anira::ModelConfig& model,
                       std::string_view golden,
                       Mode mode = Mode::Clocked,
                       Model engine = Model::PassThrough,
-                      double wait_ratio = 0.0) {
+                      double driver_ratio = 0.0) {
     const std::vector<std::string_view> expected = oracle::split_lines(golden);
     for (const Layouts& layouts : k_descriptions) {
-        Rig rig(model, policy, Face::Tensor, layouts, mode, engine, wait_ratio);
+        Rig rig(model, policy, Face::Tensor, layouts, mode, engine, driver_ratio);
         script(rig);
         expect_transcript(
             std::string(name_of(layouts.m_in)) + " in, " + name_of(layouts.m_out) + " out",

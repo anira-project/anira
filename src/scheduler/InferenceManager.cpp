@@ -408,7 +408,7 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
 }
 
 const size_t* InferenceManager::process(const anira_tensor* inputs, const anira_tensor* outputs) {
-    // The 2.x call: with a wait ratio the block's own duration times the ratio is
+    // The 2.x call: with a driver ratio the block's own duration times the ratio is
     // waited for on the semaphore, else nothing is waited for.
     if (m_session->uses_semaphore()) {
         Core::WaitOutcome ignored = Core::WaitOutcome::Done;
@@ -419,7 +419,7 @@ const size_t* InferenceManager::process(const anira_tensor* inputs, const anira_
 
 const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                                          std::chrono::steady_clock::time_point wait_until) {
-    // The 2.x deadline form keeps its own body: the wait ratio branch and its record.
+    // The 2.x deadline form keeps its own body: the driver ratio branch and its record.
     load_counts(m_empty_inputs.data(), m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     request_output(m_output_counts.data());
@@ -436,7 +436,7 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
     } else {
         ANIRA_LOG_RT_ERROR_ONCE(RtSite::WaitWithoutSemaphore,
                                 log_group::k_scheduler,
-                                "The contract has no wait ratio and does not use "
+                                "The contract has no driver ratio and does not use "
                                 "semaphores for data acquisition, cannot wait for data!");
     }
     return process_output(outputs,
@@ -461,7 +461,7 @@ std::chrono::steady_clock::duration InferenceManager::wait_budget_of(
     const double block_seconds =
         static_cast<double>(reference_samples) / m_session->m_hard.m_host_rate;
     return std::chrono::microseconds(
-        static_cast<long>(block_seconds * 1e6 * m_session->m_hard.m_wait_ratio));
+        static_cast<long>(block_seconds * 1e6 * m_session->m_hard.m_driver_ratio));
 }
 
 Core::WaitOutcome InferenceManager::wait_for_block(Core::Deadline deadline, size_t formed) {

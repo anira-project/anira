@@ -810,7 +810,7 @@ public:
     float m_max_inference_time = 0;              ///< ms, the legacy contract's explicit budget
     unsigned m_warm_up = 0;                      ///< the legacy contract's fixed warm-up count
     bool m_session_exclusive_processor = false;  ///< the model's state is STATEFUL
-    float m_blocking_ratio = 0;                  ///< the legacy contract's wait ratio
+    float m_blocking_ratio = 0;                  ///< the legacy contract's driver ratio (at most 1)
     unsigned m_num_parallel_processors = 0;      ///< the model's max_instances (2.x's default for
                                                  ///< ANIRA_INSTANCES_AUTO); 1 when exclusive
 
@@ -861,8 +861,8 @@ public:
         return copy;
     }
     /// The legacy Hard contract read back: the explicit budget (max_inference_time), the fixed
-    /// warm-up, the wait ratio (blocking_ratio), ANIRA_MISS_ZEROS; no host blocks, which the
-    /// handler's prepare sets.
+    /// warm-up, the driver ratio (blocking_ratio, clamped to 1), ANIRA_MISS_ZEROS; no host
+    /// blocks, which the handler's prepare sets.
     /// @throws Error{ANIRA_ERROR_INVALID_STATE} on an empty configuration.
     anira::Hard hard() const {
         if (!m_legacy.has_value()) {
@@ -1266,7 +1266,11 @@ private:
                              "anira_contract_hard_budget");
         m_max_inference_time = static_cast<float>(budget_ms);
         m_warm_up = legacy.warmup_iterations;
-        m_blocking_ratio = static_cast<float>(legacy.wait_ratio);
+        // The contract's driver_ratio, which the upgrade set from blocking_ratio (clamped to 1);
+        // a document without the key leaves it ANIRA_DRIVER_RATIO_AUTO, 2.x's 0 under worker.
+        m_blocking_ratio = legacy.driver_ratio == ANIRA_DRIVER_RATIO_AUTO
+                               ? 0.F
+                               : static_cast<float>(legacy.driver_ratio);
         m_session_exclusive_processor = model.state() == ANIRA_MODEL_STATEFUL;
         // 2.x ran a session-exclusive configuration on one processor whatever the count said;
         // a count left to the pool (ANIRA_INSTANCES_AUTO, what a document without the key
