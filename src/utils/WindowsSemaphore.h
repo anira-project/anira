@@ -33,8 +33,9 @@ namespace anira::detail {
 
 class WindowsSemaphore {
 public:
-    /// A semaphore of `initial_count` free units. Throws std::system_error when Windows refuses
-    /// its kernel semaphore or its timer.
+    /// A semaphore of `initial_count` free units. Throws anira::StatusError with
+    /// ANIRA_ERROR_OUT_OF_MEMORY when Windows refuses its kernel semaphore or its timer, as for a
+    /// thread it refuses.
     explicit WindowsSemaphore(int initial_count);
     ~WindowsSemaphore();
     WindowsSemaphore(const WindowsSemaphore&) = delete;
@@ -45,7 +46,8 @@ public:
     /// Adds a unit, and hands it to a parked waiter when there is one (the one system call).
     void release() noexcept;
 
-    /// Takes a unit, parking until a release() brings one.
+    /// Takes a unit, parking until a release() brings one (a timed wait with a deadline far
+    /// away, again until it gets one).
     void acquire() noexcept;
 
     /// Takes a unit if one is free; never waits and never calls the system.
@@ -63,12 +65,23 @@ public:
     }
 
     /// Takes a unit, parking until a release() brings one or `deadline` passes, whichever comes
-    /// first. False at the deadline.
+    /// first. False at the deadline; a deadline that passed already is a poll (try_acquire()).
     bool try_acquire_until(std::chrono::steady_clock::time_point deadline) noexcept;
 
 private:
+    /// How a park ended.
+    enum class Woken : unsigned char {
+        Unit,    ///< a release's unit, taken
+        Time,    ///< the timer's due time (or the tick of the fallback's timeout)
+        Failed,  ///< the wait failed (a broken handle, never seen): no unit
+    };
+
+    /// Parks the calling thread, counted among the waiters, until a unit comes or `left` passed.
+    Woken park(std::chrono::nanoseconds left) noexcept;
+
     /// After a wait that ended without a unit: leaves the waiters (false), unless a release()
-    /// counted this one's wait already, whose unit this one then takes (true).
+    /// counted this one's wait already, whose unit this one then takes (true), parking in short
+    /// steps until it is there.
     bool leave_or_take() noexcept;
 
     std::atomic<std::ptrdiff_t> m_count;
