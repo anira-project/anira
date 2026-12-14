@@ -71,7 +71,9 @@ schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING`` and a wait on a s
 pickup is from an enqueue to the dequeue after an idle gap; the overshoot is a driver-thread
 wait's, past a completion 0.01 ms after the wait began. CI's runners are shared virtual
 machines, so their numbers rank schedules and promise no latency; "RT" is the probe under
-``sudo``, where its threads run ``SCHED_FIFO``.
+``sudo``, where its threads run ``SCHED_FIFO``. The Windows rows are a later run's (#282, with the
+high-resolution timers below and the CPU counted by cycles); the others are the measurement that
+chose the schedule.
 
 .. list-table::
    :header-rows: 1
@@ -211,46 +213,46 @@ machines, so their numbers rank schedules and promise no latency; "RT" is the pr
      - 0.09
    * - Windows x86_64 (CI)
      - before
-     - 16,111
-     - 15,401
-     - 16,351
-     - 16,175
-     - 0.00
+     - 506
+     - 524
+     - 517
+     - 539
+     - 1.34
    * - Windows x86_64 (CI)
      - after
-     - 16,069
-     - 15,575
-     - 16,368
-     - 16,220
-     - 0.14
+     - 499
+     - 519
+     - 520
+     - 537
+     - 1.26
    * - Windows x86_64 (CI)
      - blocking
-     - 44
-     - 46
-     - 45
-     - 48
-     - 0.14
+     - 22
+     - 27
+     - 156
+     - 146
+     - 0.12
    * - Windows arm64 (CI)
      - before
-     - 16,802
-     - 15,922
-     - 16,084
-     - 16,940
-     - 0.00
+     - 462
+     - 496
+     - 504
+     - 542
+     - 0.61
    * - Windows arm64 (CI)
      - after
-     - 16,506
-     - 15,737
-     - 16,642
-     - 16,570
-     - 0.00
+     - 465
+     - 502
+     - 832
+     - 531
+     - 0.46
    * - Windows arm64 (CI)
      - blocking
-     - 9.2
      - 10
-     - 97
-     - 7.8
-     - 0.00
+     - 23
+     - 122
+     - 10
+     - 0.09
 
 What the numbers say beyond the choice:
 
@@ -260,20 +262,25 @@ What the numbers say beyond the choice:
 - **macOS** (the CI's arm64 image) ended a sleep of 100 µs or less after about 1.1 to 1.4 ms;
   the short first sleeps take a job that comes soon after the last one sooner.
 - **Windows** ended every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
-  images (the table's Windows rows): under ``ANIRA_WAIT_SPIN_BACKOFF`` a pickup after any idle
-  gap longer than the spin, and a driver-thread spin wait past its completion, took up to that,
-  whatever the schedule, and its CPU clock, which counts at the same tick, said nothing. A timed
-  wait on a semaphore ended on the same tick past its deadline, while a release woke its waiter
-  at once: ``ANIRA_WAIT_BLOCKING`` picked a job up in 0.11 ms or less (p99) there. Since then
-  (#282) each inference thread sleeps on a high-resolution waitable timer of its own, made with
-  the thread (a host thread lent to the pool sleeps on it in the loop or within each
+  images: under ``ANIRA_WAIT_SPIN_BACKOFF`` a pickup after any idle gap longer than the spin, and
+  a driver-thread spin wait past its completion, took 15 to 17 ms (p99), whatever the schedule,
+  and its CPU clock, which counts at the same tick, said nothing (0 to 0.14 %). A timed wait on a
+  semaphore ended on the same tick past its deadline, while a release woke its waiter at once.
+  Since #282 each inference thread sleeps on a high-resolution waitable timer of its own, made
+  with the thread (a host thread lent to the pool sleeps on it in the loop or within each
   ``anira_inference_thread_execute`` call), and the semaphore a driver thread waits on for a
-  chunk carries one too, made with the
-  chunk at the prepare: both end within about half a millisecond of their time, and a release
-  still wakes the waiter at once (Windows 10 1803 and later; before it the timers are ordinary
-  ones and end on the tick). No timer is made by a wait, and the system's timer resolution is
-  left alone (``timeBeginPeriod`` would speed up the tick for every process, and cost power, for
-  as long as anira's threads run). The probe counts Windows' CPU by the threads' cycle counts.
+  chunk carries one too, made with the chunk at the prepare (Windows 10 1803 and later; before it
+  the timers are ordinary ones and end on the tick). The table's Windows rows are that run: a
+  sleep ends about half a millisecond after its time, the timer's resolution, so every shape with
+  a cap of 0.1 ms picks a job up after 0.46 to 0.61 ms (p99; one condition 0.83 ms), a job right
+  behind the last one included (the spin is over before the probe's next job comes there), and a
+  spin wait overshoots its completion or deadline by about the same, while the 1 ms cap takes
+  1.5 ms. A timed semaphore wait ends 0.51 to 0.94 ms (p99) past its deadline, and a release still
+  wakes its waiter at once. The CPU, now counted by the threads' cycles, ranks the shapes as on
+  the other machines: the chosen schedule's idle thread costs 1.26 % of a core for the earlier
+  schedule's 1.34 % (x86_64) and 0.46 for 0.61 % (arm64). No timer is made by a wait, and the
+  system's timer resolution is left alone (``timeBeginPeriod`` would speed up the tick for every
+  process, and cost power, for as long as anira's threads run).
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
   core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it
