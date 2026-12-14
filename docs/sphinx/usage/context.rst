@@ -259,11 +259,19 @@ What the numbers say beyond the choice:
   that. Real-time threads sleep to the microsecond.
 - **macOS** (the CI's arm64 image) ended a sleep of 100 µs or less after about 1.1 to 1.4 ms;
   the short first sleeps take a job that comes soon after the last one sooner.
-- **Windows** ends every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
-  images: under ``ANIRA_WAIT_SPIN_BACKOFF`` a pickup after any idle gap longer than the spin, and
-  a driver-thread spin wait past its completion, take up to that, whatever the schedule. A
-  timed wait on a semaphore ends on the same tick past its deadline, while a release wakes its
-  waiter at once: ``ANIRA_WAIT_BLOCKING`` picks a job up in 0.11 ms or less (p99) there.
+- **Windows** ended every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
+  images (the table's Windows rows): under ``ANIRA_WAIT_SPIN_BACKOFF`` a pickup after any idle
+  gap longer than the spin, and a driver-thread spin wait past its completion, took up to that,
+  whatever the schedule, and its CPU clock, which counts at the same tick, said nothing. A timed
+  wait on a semaphore ended on the same tick past its deadline, while a release woke its waiter
+  at once: ``ANIRA_WAIT_BLOCKING`` picked a job up in 0.11 ms or less (p99) there. Since then
+  (#282) each inference thread sleeps on a high-resolution waitable timer of its own, made at its
+  start, and the semaphore a driver thread waits on for a chunk carries one too, made with the
+  chunk at the prepare: both end within about half a millisecond of their time, and a release
+  still wakes the waiter at once (Windows 10 1803 and later; before it the timers are ordinary
+  ones and end on the tick). No timer is made by a wait, and the system's timer resolution is
+  left alone (``timeBeginPeriod`` would speed up the tick for every process, and cost power, for
+  as long as anira's threads run). The probe counts Windows' CPU by the threads' cycle counts.
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
   core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it

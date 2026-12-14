@@ -155,6 +155,13 @@ Each event's gap, delay or deadline is its condition's value times a factor draw
 [0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
 about 100 µs with the kernel's timer slack, and ends right at a 0.1 ms gap every time).
 
+The CPU figures come from the thread's and the process's CPU clocks. Windows counts those at its
+timer's tick, to whichever thread the tick finds running, so there the probe counts the threads'
+cycles (``QueryThreadCycleTime``, ``QueryProcessCycleTime``) and turns them into time at the rate
+a busy thread shows when the probe starts; the CSV's first line names that rate and whether the
+probe thread's timer is a high-resolution one. Windows gives no clock for the cycle count, so its
+figures rank schedules on one machine and compare loosely with other machines'.
+
 The driver-thread wait is the probe's stand-in for the scheduler's spin wait (the flag polled with
 the schedule, no sleep past the deadline). Build it optimised; the engines do not matter:
 
