@@ -29,6 +29,9 @@
  *   idle_cpu    the CPU time of `threads` idle inference threads per wall second, per thread,
  *               sampled in windows of 100 ms over --idle-seconds.
  *
+ * --rounds N splits every condition into N rounds, each of which runs every shape in turn, and
+ * writes the rows once all ran: a load that comes and goes then falls on every shape alike.
+ *
  * The driver-thread wait is a stand-in for Core::wait_for_chunk's SPIN_BACKOFF branch as the
  * PR 4b digest specifies it (section 4.9): the completion flag polled with a detail::Backoff of
  * the shape, each sleep the schedule's or the time left to the deadline, whichever is shorter.
@@ -47,6 +50,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -316,6 +320,53 @@ private:
     std::string m_machine;
 };
 
+/// The samples of every shape, metric and condition, gathered over the rounds (--rounds) and
+/// written once all ran: a round runs every shape in turn, so a load that comes and goes falls on
+/// every shape alike.
+class Samples {
+public:
+    void add(const Shape& shape,
+             const char* metric,
+             const std::string& condition,
+             const char* unit,
+             const std::vector<double>& values) {
+        const std::string key = shape.m_name + "\n" + metric + "\n" + condition;
+        auto found = std::ranges::find(m_keys, key);
+        if (found == m_keys.end()) {
+            m_keys.push_back(key);
+            m_series.push_back(Series{.m_shape = shape,
+                                      .m_metric = metric,
+                                      .m_condition = condition,
+                                      .m_unit = unit});
+            found = std::prev(m_keys.end());
+        }
+        std::vector<double>& series =
+            m_series[static_cast<size_t>(found - m_keys.begin())].m_values;
+        series.insert(series.end(), values.begin(), values.end());
+    }
+
+    void write(Csv& csv) const {
+        for (const Series& series : m_series) {
+            csv.row(series.m_shape,
+                    series.m_metric,
+                    series.m_condition,
+                    summarise(series.m_values),
+                    series.m_unit);
+        }
+    }
+
+private:
+    struct Series {
+        Shape m_shape;
+        const char* m_metric = "";
+        std::string m_condition;
+        const char* m_unit = "";
+        std::vector<double> m_values;
+    };
+    std::vector<std::string> m_keys;
+    std::vector<Series> m_series;
+};
+
 std::string condition(const char* key, double value) {
     std::string text = std::to_string(value);
     if (text.find('.') != std::string::npos) {
@@ -398,17 +449,21 @@ anira_wait_strategy strategy_of(const Shape& shape) {
 struct Budget {
     int m_events = 1000;
     double m_seconds = 60.0;
+    int m_rounds = 1;
 
-    /// The events of a condition whose event takes about `per_event_ms`: m_events, or as many
-    /// as fit m_seconds, at least 10.
+    /// The events one round gives a condition whose event takes about `per_event_ms`: of
+    /// m_events, or as many as fit m_seconds (at least 10), the round's share.
     [[nodiscard]] int events_for(double per_event_ms) const {
-        if (per_event_ms <= 0.0) { return m_events; }
-        const double fit = m_seconds * 1e3 / per_event_ms;
-        return std::max(10, std::min(m_events, static_cast<int>(fit)));
+        int total = m_events;
+        if (per_event_ms > 0.0) {
+            const double fit = m_seconds * 1e3 / per_event_ms;
+            total = std::max(10, std::min(m_events, static_cast<int>(fit)));
+        }
+        return (total + m_rounds - 1) / m_rounds;
     }
 };
 
-void measure_pickup(Csv& csv,
+void measure_pickup(Samples& samples,
                     const Shape& shape,
                     const std::vector<double>& gaps_ms,
                     const Budget& budget) {
@@ -454,8 +509,8 @@ void measure_pickup(Csv& csv,
             }
             last = taken;
         }
-        csv.row(shape, "pickup", condition("gap_ms", gap_ms), summarise(pickup_us), "us");
-        csv.row(shape, "gap_cpu", condition("gap_ms", gap_ms), summarise(cpu_percent), "%core");
+        samples.add(shape, "pickup", condition("gap_ms", gap_ms), "us", pickup_us);
+        samples.add(shape, "gap_cpu", condition("gap_ms", gap_ms), "%core", cpu_percent);
     }
     thread.stop();
 }
@@ -546,7 +601,7 @@ bool driver_wait(const Shape& shape, Completer& completer, Clock::time_point dea
     return spin_wait(completer.done(), deadline, shape.m_schedule);
 }
 
-void measure_completion(Csv& csv,
+void measure_completion(Samples& samples,
                         const Shape& shape,
                         const std::vector<double>& after_ms,
                         const Budget& budget) {
@@ -576,12 +631,12 @@ void measure_completion(Csv& csv,
             cpu_percent.push_back(
                 wall > 0.0 ? static_cast<double>(cpu_after - cpu_before) / wall * k_percent : 0.0);
         }
-        csv.row(shape, "completion", condition("after_ms", after), summarise(overshoot_us), "us");
-        csv.row(shape, "driver_cpu", condition("after_ms", after), summarise(cpu_percent), "%core");
+        samples.add(shape, "completion", condition("after_ms", after), "us", overshoot_us);
+        samples.add(shape, "driver_cpu", condition("after_ms", after), "%core", cpu_percent);
     }
 }
 
-void measure_deadline(Csv& csv,
+void measure_deadline(Samples& samples,
                       const Shape& shape,
                       const std::vector<double>& deadlines_ms,
                       const Budget& budget) {
@@ -604,17 +659,13 @@ void measure_deadline(Csv& csv,
                                        k_ns_per_us);
             }
         }
-        csv.row(shape,
-                "deadline",
-                condition("deadline_ms", deadline_ms),
-                summarise(overshoot_us),
-                "us");
+        samples.add(shape, "deadline", condition("deadline_ms", deadline_ms), "us", overshoot_us);
     }
 }
 
 // ---- idle_cpu --------------------------------------------------------------------------
 
-void measure_idle(Csv& csv,
+void measure_idle(Samples& samples,
                   const Shape& shape,
                   const std::vector<unsigned int>& counts,
                   double seconds) {
@@ -653,7 +704,7 @@ void measure_idle(Csv& csv,
         }
         for (const auto& thread : threads) { thread->request_stop(); }
         threads.clear();  // joins
-        csv.row(shape, "idle_cpu", condition("threads", count), summarise(rates), "%core");
+        samples.add(shape, "idle_cpu", condition("threads", count), "%core", rates);
     }
 }
 
@@ -704,6 +755,9 @@ void usage() {
         "  --events N         events per condition (default 1000)\n"
         "  --budget S         the most seconds a condition takes, which shortens the long ones\n"
         "                     (default 60)\n"
+        "  --rounds N         split every condition's events and idle time into N rounds, each\n"
+        "                     running every shape in turn, so that a passing load falls on all\n"
+        "                     shapes alike (default 1)\n"
         "  --machine NAME     the CSV's machine column (default os-arch)\n"
         "  --out FILE         the CSV (default stdout)\n");
 }
@@ -765,13 +819,16 @@ std::optional<Options> parse(const std::vector<std::string>& args) {
                     options.m_idle_threads.push_back(static_cast<unsigned int>(count));
                 }
             }
-        } else if (arg == "--idle-seconds" || arg == "--events" || arg == "--budget") {
+        } else if (arg == "--idle-seconds" || arg == "--events" || arg == "--budget" ||
+                   arg == "--rounds") {
             const std::optional<double> number = parse_number(value);
             if (!number) { return std::nullopt; }
             if (arg == "--idle-seconds") {
                 options.m_idle_seconds = *number;
             } else if (arg == "--events") {
                 options.m_budget.m_events = static_cast<int>(*number);
+            } else if (arg == "--rounds") {
+                options.m_budget.m_rounds = std::max(1, static_cast<int>(*number));
             } else {
                 options.m_budget.m_seconds = *number;
             }
@@ -811,18 +868,29 @@ int run(const Options& options) {
                 std::to_string(std::thread::hardware_concurrency()) + "; real-time priority " +
                 (realtime ? "granted" : "denied") + "; library schedule " +
                 spell(anira::detail::k_backoff_schedule));
-    for (const Shape& shape : options.m_shapes) {
-        if (options.m_pickup) { measure_pickup(csv, shape, options.m_gaps, options.m_budget); }
-        if (options.m_completion) {
-            measure_completion(csv, shape, options.m_after, options.m_budget);
-        }
-        if (options.m_deadline) {
-            measure_deadline(csv, shape, options.m_deadlines, options.m_budget);
-        }
-        if (options.m_idle) {
-            measure_idle(csv, shape, options.m_idle_threads, options.m_idle_seconds);
+    const Budget& budget = options.m_budget;
+    const double idle_seconds = options.m_idle_seconds / budget.m_rounds;
+    Samples samples;
+    for (int round = 0; round < budget.m_rounds; ++round) {
+        for (const Shape& shape : options.m_shapes) {
+            std::fprintf(stderr,
+                         "round %d of %d: %s\n",
+                         round + 1,
+                         budget.m_rounds,
+                         shape.m_name.c_str());
+            if (options.m_pickup) { measure_pickup(samples, shape, options.m_gaps, budget); }
+            if (options.m_completion) {
+                measure_completion(samples, shape, options.m_after, budget);
+            }
+            if (options.m_deadline) {
+                measure_deadline(samples, shape, options.m_deadlines, budget);
+            }
+            if (options.m_idle) {
+                measure_idle(samples, shape, options.m_idle_threads, idle_seconds);
+            }
         }
     }
+    samples.write(csv);
     if (file != stdout) { std::fclose(file); }
     return 0;
 }

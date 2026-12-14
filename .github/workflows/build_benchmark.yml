@@ -155,7 +155,7 @@ jobs:
           probe="${{ matrix.tree }}/test/anira_backoff_probe"
           run=()
           if [ "${{ matrix.sudo }}" = "true" ]; then run=(sudo); fi
-          "${run[@]}" "$probe" --machine "${{ matrix.name }}" "${shapes[@]}" --out "backoff-${{ matrix.name }}.csv"
+          "${run[@]}" "$probe" --machine "${{ matrix.name }}" "${shapes[@]}" --rounds 5 --out "backoff-${{ matrix.name }}.csv"
       - name: upload the CSV
         if: always()
         uses: actions/upload-artifact@v4

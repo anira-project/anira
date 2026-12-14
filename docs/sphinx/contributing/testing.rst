@@ -164,10 +164,12 @@ the schedule, no sleep past the deadline). Build it optimised; the engines do no
     build/probe/test/anira_backoff_probe --shape 4:32:1:10:2:100 --events 200 --budget 3 --idle-seconds 2
 
 ``--help`` lists the options (the metrics, the gaps, delays and deadlines, the events per condition
-and the time budget that shortens the long ones). Pin it to cores nothing else uses, and give the
-inference threads real-time rights where the numbers should be an audio machine's: without them
-(``ulimit -r`` 0 on Linux) they run in the scheduler's normal class, and a loaded machine delays
-every wake-up by milliseconds.
+and the time budget that shortens the long ones). ``--rounds N`` splits every condition into N
+rounds, each running every shape in turn, so that a load that comes and goes falls on every shape
+alike; use it to rank shapes on a machine others use. Pin it to cores nothing else uses, and give
+the inference threads real-time rights where the numbers should be an audio machine's: without
+them (``ulimit -r`` 0 on Linux) they run in the scheduler's normal class, and a loaded machine
+delays every wake-up by milliseconds.
 
 On CI the probe runs on a dispatch of ``build_benchmark`` alone (job ``backoff_probe``), never on a
 pull request or in the queue: on ``ubuntu-24.04``, ``ubuntu-24.04-arm``, ``macOS-latest``,
