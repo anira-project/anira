@@ -23,6 +23,11 @@
 #include "scheduler/SessionElement.h"
 #include "scheduler/Warmup.h"
 
+#if defined(_WIN32)
+#include "scheduler/InferenceThread.h"
+#include "utils/HighResolutionTimer.h"
+#endif
+
 // Generous hang-guard, not a performance bound: the loop below exits as soon as the
 // block is processed, so a large timeout only affects the (failing) hang case. 2s was
 // too tight and flaked on busy CI runners that starve the inference thread briefly.
@@ -329,3 +334,77 @@ TEST(InferenceThreadTiming, AWarmUpPassGivesTheHookTimesBesideTheWhole) {
         EXPECT_EQ(figure.m_after_inference_ms, 0.0);
     }
 }
+
+#if defined(_WIN32)
+namespace {
+
+/// The pass-through that looks, on the thread of every call, whether that thread has a
+/// high-resolution timer to sleep on (detail::HighResolutionTimer::of_this_thread(), #282), and
+/// whether the call ran on the thread m_caller names.
+class TimerSeamEngine final : public anira_test::GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        if (detail::HighResolutionTimer::of_this_thread() == nullptr) {
+            m_without_timer.fetch_add(1);
+        }
+        if (std::this_thread::get_id() == m_caller) { m_on_caller.fetch_add(1); }
+        return anira_test::passthrough(ctx);
+    }
+
+    std::thread::id m_caller;  ///< set before the first call
+    std::atomic<int> m_without_timer{0};
+    std::atomic<int> m_on_caller{0};
+};
+
+}  // namespace
+
+// A pool thread runs every job with its object's timer installed, a warm-up pass's and a stream's:
+// the backoffs inside a job (the engine room's wait for a free instance) sleep on it.
+TEST(InferenceThreadTimer, APoolThreadRunsItsJobsWithItsTimer) {
+    const anira_test::Context context(1);
+    TimerSeamEngine engine;
+    anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(one_pass_contract()), ANIRA_OK) << handler.m_err.message;
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    ASSERT_NE(run_one_job(handler.m_handler, session), nullptr) << "no job completed";
+    EXPECT_GE(engine.m_calls.load(), 2) << "the warm-up's job and the stream's";
+    EXPECT_EQ(engine.m_without_timer.load(), 0);
+}
+
+// A host thread lent to the pool through execute() (anira_inference_thread_execute) runs the jobs
+// it takes with the object's timer installed, for the call alone: after the call the thread has
+// none again. Without a pool thread in the process only the host thread can have run the job.
+TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
+    const anira_test::Context context(0);
+    TimerSeamEngine engine;
+    engine.m_caller = std::this_thread::get_id();
+    anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    const std::unique_ptr<scheduler::InferenceThread> lent = Core::make_inference_thread();
+    ASSERT_NE(lent, nullptr);
+    const bool no_pool = scheduler::InferenceThread::get_num_active_threads() == 0;
+
+    std::vector<float> samples(anira_test::k_block, 0.25F);
+    const std::array<float*, 1> channels{samples.data()};
+    const std::array<int64_t, 2> shape{1, static_cast<int64_t>(anira_test::k_block)};
+    anira_tensor block{};
+    anira_tensor_init_host_planar(&block,
+                                  static_cast<const void*>(channels.data()),
+                                  1,
+                                  ANIRA_DTYPE_F32,
+                                  2,
+                                  shape.data());
+    ASSERT_EQ(anira_handler_push_data(handler.m_handler, &block, 0), ANIRA_OK);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(k_user_thread_timeout_s);
+    while (engine.m_calls.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(lent->execute());
+        EXPECT_EQ(detail::HighResolutionTimer::of_this_thread(), nullptr)
+            << "execute() leaves the timer installed";
+    }
+    ASSERT_GE(engine.m_calls.load(), 1) << "no job ran";
+    EXPECT_EQ(engine.m_without_timer.load(), 0);
+    if (no_pool) { EXPECT_GE(engine.m_on_caller.load(), 1) << "execute() ran no job"; }
+}
+#endif

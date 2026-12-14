@@ -242,12 +242,11 @@ bool InferenceThread::is_in_loop() const {
 
 void InferenceThread::run_loop() {
 #if defined(_WIN32)
-    // Windows: the timer this thread's backoffs sleep on (detail::sleep_for), the idle wait's and
-    // the engine room's claim loop's, so that a sleep ends close to its time instead of on the
-    // system's 15.6 ms tick (src/utils/HighResolutionTimer.h). Made here, before the loop, so no
-    // wait makes one; a host thread lent to the pool gets its own for the loop's life too.
-    detail::HighResolutionTimer timer;
-    const detail::HighResolutionTimer::ThreadScope timer_scope(timer);
+    // Windows: the object's timer is this thread's for the loop's life (a host thread lent to
+    // the pool included), so its backoffs, the idle wait's and the engine room's claim loop's,
+    // end close to their time instead of on the system's 15.6 ms tick
+    // (src/utils/HighResolutionTimer.h). The object made it; nothing here makes one.
+    const detail::HighResolutionTimer::ThreadScope timer_scope(m_timer);
 #endif
     // Count this thread as inside its loop, and mark the exit on the object, on every
     // platform: natively the active count, everywhere what release_core_if_idle() and
@@ -341,7 +340,7 @@ void InferenceThread::exponential_backoff() {
         // returns at once instead of missing the job.
         const uint32_t seen = s_wake.load(std::memory_order::acquire);
 #endif
-        if (execute()) { return; }
+        if (run_next_job()) { return; }
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // WebAssembly: the last phase parks on the wake word, bounded, instead of the Backoff's
         // own last phase (a wait nobody ends before its sleep): an enqueue or a stop ends this
@@ -360,6 +359,14 @@ void InferenceThread::exponential_backoff() {
 }
 
 bool InferenceThread::execute() {
+#if defined(_WIN32)
+    // Windows: the object's timer is the calling thread's for the call (see run_loop()).
+    const detail::HighResolutionTimer::ThreadScope timer_scope(m_timer);
+#endif
+    return run_next_job();
+}
+
+bool InferenceThread::run_next_job() {
 #ifdef __EMSCRIPTEN__
     // WebAssembly: a JavaScript engine's object of a loaded model lives in the realm of the
     // thread that runs its calls, so the model's unload cannot release it from the control

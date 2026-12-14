@@ -15,6 +15,9 @@
 
 #include "../utils/Backoff.h"
 #include "SessionElement.h"
+#if defined(_WIN32)
+#include "../utils/HighResolutionTimer.h"
+#endif
 #ifdef __x86_64__
 #include <immintrin.h>
 #endif
@@ -107,6 +110,11 @@ public:
      * built for models unloaded since its last call (em::release_unloaded_js_models): such an
      * object lives in the realm of the thread that runs the engine's calls, so the thread
      * releases it itself, between two requests; one atomic load when nothing was unloaded.
+     *
+     * On Windows the calling thread (a host thread lent to the pool, which calls this through
+     * anira_inference_thread_execute) sleeps on this object's high-resolution timer for the
+     * call's duration, as run_loop() does for its life: a backoff inside a request (the engine
+     * room's wait for a free instance) ends close to its time.
      *
      * The method handles:
      * - Dequeuing inference data from the concurrent queue
@@ -276,11 +284,15 @@ private:
     /**
      * @brief The spin-with-backoff wait for work: runs one job, or returns at a stop.
      *
-     * Retries the dequeue (execute()) with a detail::Backoff of the thread's schedule
+     * Retries the dequeue (run_next_job()) with a detail::Backoff of the thread's schedule
      * (m_backoff) between two empty looks, until a job ran or the thread is told to stop. On
      * WebAssembly the last phase parks on the wake word instead (notify_work()).
      */
     void exponential_backoff();
+
+    /// execute()'s body, without its scope of the timer on Windows: run_loop() calls it under
+    /// the scope it holds for its whole life.
+    bool run_next_job();
 
 #ifndef __EMSCRIPTEN__
     /**
@@ -410,6 +422,12 @@ private:
     anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for new work when the queue
                                           ///< is empty
     detail::BackoffSchedule m_backoff;    ///< The schedule of exponential_backoff()
+#if defined(_WIN32)
+    /// The timer the thread's backoffs sleep on (src/utils/HighResolutionTimer.h): made with the
+    /// object, on the thread that makes it, so no wait makes one; run_loop() and execute() make
+    /// it the calling thread's while they run.
+    detail::HighResolutionTimer m_timer;
+#endif
 
     // The thread counters (see get_num_active_threads()) are defined in
     // InferenceThread.cpp rather than as inline static members: an exported inline
