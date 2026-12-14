@@ -1022,7 +1022,7 @@ typedef enum anira_phase {
  * anira_processor_desc.realtime_phases is an OR of them, the processor's real-time
  * promise per phase (ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS) |
  * ANIRA_PHASE_BIT(ANIRA_PHASE_POST_PROCESS) | ANIRA_PHASE_BIT(ANIRA_PHASE_RESET) for a
- * processor whose three driving-thread phases are real-time). The index space of
+ * processor whose three driver-thread phases are real-time). The index space of
  * anira.hpp's Processor::phase_bit and its k_* phase bits.
  */
 #define ANIRA_PHASE_BIT(phase) (1u << (phase))

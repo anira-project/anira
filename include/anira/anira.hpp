@@ -2682,7 +2682,7 @@ private:
  * (anira_processor_desc::realtime_phases), in the bits of phases(): the bit of a phase says that
  * phase allocates nothing, locks nothing and blocks on nothing; the default promises nothing.
  * anira_handler_prepare checks the promise against the placement: every filled phase that the
- * contract runs on the driving thread must carry its bit, else prepare fails with
+ * contract runs on the driver thread must carry its bit, else prepare fails with
  * ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are pre_process, post_process
  * and reset, so a processor of inference hooks alone needs no promise; a promised phase that is
  * not filled is no error. A processor whose bodies are all real-time says so in one line:
@@ -2793,7 +2793,7 @@ public:
     /// The processor's real-time promise, per phase, written into
     /// anira_processor_desc::realtime_phases by Pipeline::add_processor: an OR of the k_* bits of
     /// phases() whose bodies allocate nothing, lock nothing and block on nothing; 0 (the default)
-    /// promises nothing. Every filled phase the contract runs on the driving thread must carry its
+    /// promises nothing. Every filled phase the contract runs on the driver thread must carry its
     /// bit, else anira_handler_prepare refuses the processor with ANIRA_ERROR_CONFIG naming the
     /// phase: under a Hard contract k_pre_process, k_post_process and k_reset, so one of
     /// before_inference and after_inference alone needs no promise there. A promised phase that is
