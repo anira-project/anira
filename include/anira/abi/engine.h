@@ -62,11 +62,11 @@
  * declared ANIRA_MODEL_STATEFUL or with a declared State pair is loaded once too, with 0 shared
  * slots: its handlers are exclusive (ANIRA_PREPARE_EXCLUSIVE at their prepare; their inferences
  * run one at a time and in order, under the dispatch gate) and their prepare carries
- * own_executors 1: their calls carry ANIRA_ENGINE_CALL_EXCLUSIVE with instance 0, claim no
+ * own_executors 1: their calls carry ANIRA_ENGINE_CALL_OWN_EXECUTOR with instance 0, claim no
  * shared slot and run on the executor their prepare built. A handler's prepare asks for an
  * executor of its own in anira_prepare_info.own_executors (0 or 1 in 3.x), beside the load's
- * shared slots: a call carrying ANIRA_ENGINE_CALL_EXCLUSIVE runs on it, every other call on the
- * shared slot its instance names, and the two kinds of one handler may run at once, so an
+ * shared slots: a call carrying ANIRA_ENGINE_CALL_OWN_EXECUTOR runs on it, every other call on
+ * the shared slot its instance names, and the two kinds of one handler may run at once, so an
  * engine never lets them meet on one executor or one piece of per-slot state. The engine binds
  * by name where its side has names: the load record carries the name each slot binds to (the
  * entry's tensors record, else the canonical name), and an engine that cannot bind a slot
@@ -203,7 +203,7 @@ typedef struct anira_engine_ctx {
     /**
      * The shared slot of the loaded model this call runs on, 0 ..
      * anira_engine_load_info.instances - 1; never two calls at once on one instance. 0 under
-     * ANIRA_ENGINE_CALL_EXCLUSIVE, where the call runs on the handler's own executor and no
+     * ANIRA_ENGINE_CALL_OWN_EXECUTOR, where the call runs on the handler's own executor and no
      * slot was claimed: an engine that indexes per-slot state by instance checks the flag
      * first.
      */
@@ -226,7 +226,7 @@ typedef struct anira_engine_ctx {
      */
     uint32_t ticket;
     /**
-     * Per-call flags: ANIRA_ENGINE_CALL_EXCLUSIVE for a call on the handler's own executor
+     * Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the handler's own executor
      * (anira_prepare_info.own_executors 1: it runs on what that handler's prepare built, no
      * shared slot was claimed, instance is 0); no other bit is defined in this pre-release (the
      * warm-up pass's calls at prepare are ordinary calls).
@@ -325,16 +325,17 @@ typedef void (ANIRA_CALL* anira_engine_unload_fn)(void* loaded, void* user_data)
  * anira_handler_prepare. It may allocate: this is where an engine builds what it keeps
  * per handler, the executor of the handler's own (a session, an interpreter, a method)
  * included when the record's own_executors is 1, since the process calls carrying
- * ANIRA_ENGINE_CALL_EXCLUSIVE claim no shared slot of the loaded model; an engine handed
- * a count it does not build refuses it with ANIRA_ERROR_NOT_SUPPORTED. A handler whose
- * prepare carries own_executors 0 runs on the shared slots alone and may get NULL back.
- * Of anira it may call the [callback-safe] entries, the handler's getters and the two
- * Static entries, never prepare, destroy or a Hard entry. The prepares and unprepares of
- * one loaded model never overlap: anira serialises them per loaded model, so two
- * handlers prepared on two threads reach the same loaded pointer one after the other
- * (those of different loaded models may run at once, each on its handler's thread). A
- * status other than ANIRA_OK fails anira_handler_prepare with that status, the message
- * naming the engine, and leaves the handler unprepared; unprepare is not called then.
+ * ANIRA_ENGINE_CALL_OWN_EXECUTOR claim no shared slot of the loaded model; an engine
+ * handed a count it does not build refuses it with ANIRA_ERROR_NOT_SUPPORTED. A handler
+ * whose prepare carries own_executors 0 runs on the shared slots alone and may get NULL
+ * back. Of anira it may call the [callback-safe] entries, the handler's getters and the
+ * two Static entries, never prepare, destroy or a Hard entry. The prepares and
+ * unprepares of one loaded model never overlap: anira serialises them per loaded model,
+ * so two handlers prepared on two threads reach the same loaded pointer one after the
+ * other (those of different loaded models may run at once, each on its handler's
+ * thread). A status other than ANIRA_OK fails anira_handler_prepare with that status,
+ * the message naming the engine, and leaves the handler unprepared; unprepare is not
+ * called then.
  * @param info The record; valid until the callback returns.
  * @param loaded What the load of the model this handler runs on handed back.
  * @param user_data The descriptor's user_data.
@@ -369,7 +370,7 @@ typedef void (ANIRA_CALL* anira_engine_unprepare_fn)(void* prepared, void* user_
 /**
  * @brief The engine call, ANIRA_PHASE_INFERENCE, on an inference thread: one inference over the
  * context's tensors, on the shared slot the context names (ctx->instance) or, under
- * ANIRA_ENGINE_CALL_EXCLUSIVE, on the executor of the handler's own that its prepare
+ * ANIRA_ENGINE_CALL_OWN_EXECUTOR, on the executor of the handler's own that its prepare
  * built (anira_prepare_info.own_executors); the two kinds of one handler may run at
  * once. It may block; it must not allocate per call. The engine rule of the file
  * comment: every extent and every memory handle comes from the tensors of THIS call,
@@ -404,7 +405,7 @@ typedef anira_status (ANIRA_CALL* anira_engine_process_fn)(const anira_engine_ct
  * ANIRA_VARIANT_STATE_KEEP, is none. Never for a handler whose model is stateless, whose
  * calls run on the shared slots and keep nothing between them. NULL: nothing to reset.
  * @param ctx The context of the first inference of the new stream, the one whose process
- *        follows; ANIRA_ENGINE_CALL_EXCLUSIVE is set.
+ *        follows; ANIRA_ENGINE_CALL_OWN_EXECUTOR is set.
  * @param prepared What this handler's prepare on this loaded model handed back.
  * @param user_data The descriptor's user_data.
  * @par Thread contract

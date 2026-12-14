@@ -307,9 +307,9 @@ struct GainEngine {
                                               ///< off
     std::atomic<uint32_t> m_bad_prepared{0};  ///< a prepared pointer that is no GainPrepared
     std::atomic<uint32_t> m_bad_loaded{0};    ///< ctx->loaded unlike the handle's loaded model
-    std::atomic<uint32_t> m_shared_calls{0};  ///< calls without ANIRA_ENGINE_CALL_EXCLUSIVE
+    std::atomic<uint32_t> m_shared_calls{0};  ///< calls without ANIRA_ENGINE_CALL_OWN_EXECUTOR
     std::atomic<uint32_t> m_exclusive_calls{0};  ///< calls with it
-    /// The context the last call with ANIRA_ENGINE_CALL_EXCLUSIVE saw, and the one the last call
+    /// The context the last call with ANIRA_ENGINE_CALL_OWN_EXECUTOR saw, and the one the last call
     /// on each of the first shared slots saw: anira's view of the call, one per slot and one for
     /// the handle's own executor.
     std::atomic<const anira_engine_ctx*> m_own_call_ctx{nullptr};
@@ -549,15 +549,15 @@ anira_status ANIRA_CALL gain_process(const anira_engine_ctx* ctx, void* prepared
     // The scalars: no ticket, nothing reserved; a call on the handle's own executor carries the
     // flag and instance 0 (it claimed no shared slot), only on a handle that has one; every
     // other call carries no flag and a slot below the loaded model's count.
-    const bool exclusive_call = (ctx->flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U;
+    const bool exclusive_call = (ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U;
     if (exclusive_call) {
         engine->m_exclusive_calls.fetch_add(1);
     } else {
         engine->m_shared_calls.fetch_add(1);
     }
-    const bool instance_ok = exclusive_call
-                                 ? ctx->flags == ANIRA_ENGINE_CALL_EXCLUSIVE && ctx->instance == 0
-                                 : ctx->flags == 0 && ctx->instance < kept->m_instances;
+    const bool instance_ok =
+        exclusive_call ? ctx->flags == ANIRA_ENGINE_CALL_OWN_EXECUTOR && ctx->instance == 0
+                       : ctx->flags == 0 && ctx->instance < kept->m_instances;
     if (ctx->ticket != ANIRA_TICKET_INVALID || ctx->reserved0 != 0 || ctx->reserved1 != 0 ||
         ctx->reserved_ptr1 != nullptr || (exclusive_call && !handle->m_own_executor) ||
         !instance_ok) {
@@ -3307,7 +3307,7 @@ TEST(AbiEngine, AMissingFileOnARealEngineIsModelLoadOrNoSuchFile) {
 // processor's record and that loaded pointer, and both handlers run on it (shared calls, a slot
 // each). A stateful model is loaded once too: exclusivity is the handler's, not the model's,
 // so the load says 0 shared slots, each handler's prepare carries ANIRA_PREPARE_EXCLUSIVE and
-// builds what it runs on, and every call of theirs carries ANIRA_ENGINE_CALL_EXCLUSIVE with
+// builds what it runs on, and every call of theirs carries ANIRA_ENGINE_CALL_OWN_EXECUTOR with
 // instance 0. Either way unprepare runs per handler, unload once with the last of them, and
 // never before the handles are back.
 TEST(AbiEngine, EqualConfigsShareOneLoadedModelStatefulOrNot) {
@@ -3472,7 +3472,7 @@ TEST(AbiEngine, AnEngineMayRefuseAnExecutorOfItsOwn) {
 // A registered engine's prepared handle with an executor of its own beside the loaded model's
 // shared slots (what own_executors 1 asks for of a stateless handler's engine), made here on a
 // prepared handler's pooled model with a record of its own: the engine's prepare sees
-// own_executors 1, the calls with ANIRA_ENGINE_CALL_EXCLUSIVE reach the engine through a view
+// own_executors 1, the calls with ANIRA_ENGINE_CALL_OWN_EXECUTOR reach the engine through a view
 // of their own, never a shared slot's, and one thread's own calls beside two threads' calls on
 // claimed slots compute the gain and never meet on one view (a data race under TSan if they
 // did).

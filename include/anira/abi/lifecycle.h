@@ -126,11 +126,11 @@ typedef struct anira_prepare_info {
      * How many executors of its own the engine builds for this handler at this prepare, beside
      * the shared slots of its load (anira_engine_load_info.instances): 0 or 1 in 3.x; an engine
      * may refuse another count with ANIRA_ERROR_NOT_SUPPORTED. A process or reset call carrying
-     * ANIRA_ENGINE_CALL_EXCLUSIVE runs on it; every other call on the shared slot its instance
-     * names, and the calls on the own executor and on the shared slots of one handler may run
-     * at once. 1 for a stateful handler (beside ANIRA_PREPARE_EXCLUSIVE, over a load without
-     * shared slots); 0 for a stateless handler, whose calls run on the shared slots. For a
-     * processor the count is informational.
+     * ANIRA_ENGINE_CALL_OWN_EXECUTOR runs on it; every other call on the shared slot its
+     * instance names, and the calls on the own executor and on the shared slots of one handler
+     * may run at once. 1 for a stateful handler (beside ANIRA_PREPARE_EXCLUSIVE, over a load
+     * without shared slots); 0 for a stateless handler, whose calls run on the shared slots.
+     * For a processor the count is informational.
      */
     uint32_t own_executors;
 } anira_prepare_info;

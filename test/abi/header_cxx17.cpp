@@ -54,7 +54,7 @@ static_assert(std::is_same_v<decltype(anira_prepare_info::own_executors), uint32
 static_assert(std::is_same_v<decltype(anira_init_info::num_threads), uint32_t>,
               "the shared init record's thread count");
 static_assert(ANIRA_PREPARE_EXCLUSIVE == k_bit0, "the exclusive bit of a prepare");
-static_assert(ANIRA_ENGINE_CALL_EXCLUSIVE == k_bit0, "the exclusive bit of an engine call");
+static_assert(ANIRA_ENGINE_CALL_OWN_EXECUTOR == k_bit0, "the exclusive bit of an engine call");
 static_assert(ANIRA_ENGINE_FLAG_STATE_ALIAS == (k_bit0 << 3), "the fourth engine promise");
 // anira/abi/processor.h: the processor context is frozen at 64 bytes, eight scalars and four
 // pointer slots (the frame, the pair's two ids and a reserved one), and travels by value like the

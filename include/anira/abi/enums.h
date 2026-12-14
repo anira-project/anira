@@ -1106,9 +1106,10 @@ typedef enum anira_phase {
  * its prepare built (anira_prepare_info.own_executors 1): no shared slot of the loaded
  * model was claimed, and instance is 0. An engine that keeps per-slot state indexed by
  * instance checks this bit first. Every call without it runs on the shared slot its
- * instance names.
+ * instance names. Named ANIRA_ENGINE_CALL_EXCLUSIVE in 3.0.0-alpha.3, when only an
+ * exclusive handler's calls carried it.
  */
-#define ANIRA_ENGINE_CALL_EXCLUSIVE 1u
+#define ANIRA_ENGINE_CALL_OWN_EXECUTOR 1u
 
 /**
  * @brief How a plan bound a slot to the engine's tensor (anira_plan_slot.binding): by name

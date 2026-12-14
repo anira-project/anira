@@ -180,7 +180,7 @@ public:
         }
         std::this_thread::sleep_for(m_recording->m_hold);
         m_recording->m_last_flags.store(ctx.flags);
-        if ((ctx.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U) {
+        if ((ctx.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U) {
             m_recording->m_own_calls.fetch_add(1);
         } else if (ctx.instance >= Recording::k_max_instances) {
             m_recording->m_out_of_range.fetch_add(1);
@@ -398,7 +398,7 @@ TEST(Adapter, TheClaimLoopHandsOutDistinctInstancesUnderThreads) {
         << "six threads on three slots never used a second one";
 }
 
-// An exclusive session claims nothing: its calls carry ANIRA_ENGINE_CALL_EXCLUSIVE with
+// An exclusive session claims nothing: its calls carry ANIRA_ENGINE_CALL_OWN_EXECUTOR with
 // instance 0 and run on its own executor, reset runs on it right before the call when asked,
 // and the status process returns is run's. A shared session is never reset.
 TEST(Adapter, AnExclusiveSessionRunsOnItsOwnExecutorAndResetsWhenAsked) {
@@ -410,7 +410,7 @@ TEST(Adapter, AnExclusiveSessionRunsOnItsOwnExecutorAndResetsWhenAsked) {
     EXPECT_EQ(session->run(ctx, false), ANIRA_OK);
     EXPECT_EQ(recording.m_resets.load(), 0U);
     EXPECT_EQ(recording.m_own_calls.load(), 1U);
-    EXPECT_EQ(recording.m_last_flags.load() & ANIRA_ENGINE_CALL_EXCLUSIVE, 1U);
+    EXPECT_EQ(recording.m_last_flags.load() & ANIRA_ENGINE_CALL_OWN_EXECUTOR, 1U);
     EXPECT_EQ(session->run(ctx, true), ANIRA_OK);
     EXPECT_EQ(recording.m_resets.load(), 1U);
     EXPECT_EQ(recording.m_reset_instance.load(), 0U);
@@ -431,7 +431,7 @@ TEST(Adapter, AnExclusiveSessionRunsOnItsOwnExecutorAndResetsWhenAsked) {
 
 // A session with an executor of its own beside the loaded model's shared slots (a stateless
 // handler whose prepare carries own_executors 1): the prepare makes one more executor, none of
-// the slots'. The session's run carries ANIRA_ENGINE_CALL_EXCLUSIVE with instance 0 onto that
+// the slots'. The session's run carries ANIRA_ENGINE_CALL_OWN_EXECUTOR with instance 0 onto that
 // executor and claims nothing, with every slot held and its thread told to stop; it is never
 // reset, since the session is not exclusive. A call on a slot the caller claimed runs on that
 // slot's executor with the flag cleared. A second such session gets an executor of its own
@@ -467,11 +467,11 @@ TEST(Adapter, AnOwnExecutorBesideTheSharedSlotsIsNoneOfThem) {
     EXPECT_EQ(ctx.instance, 5U);
     EXPECT_EQ(recording.m_per_executor.at(2).load(), 1U);
     EXPECT_EQ(recording.m_own_calls.load(), 1U);
-    EXPECT_EQ(recording.m_last_flags.load(), ANIRA_ENGINE_CALL_EXCLUSIVE);
+    EXPECT_EQ(recording.m_last_flags.load(), ANIRA_ENGINE_CALL_OWN_EXECUTOR);
     EXPECT_EQ(recording.m_resets.load(), 0U) << "a session that is not exclusive is never reset";
 
     anira_engine_ctx flagged{};
-    flagged.flags = ANIRA_ENGINE_CALL_EXCLUSIVE;
+    flagged.flags = ANIRA_ENGINE_CALL_OWN_EXECUTOR;
     EXPECT_EQ(session->run_claimed(flagged, second), ANIRA_OK);
     EXPECT_EQ(recording.m_per_executor.at(1).load(), 1U) << "the claimed slot's executor";
     EXPECT_EQ(recording.m_per_instance.at(1).load(), 1U);

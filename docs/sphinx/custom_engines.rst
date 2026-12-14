@@ -225,7 +225,7 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
    * - ``process(ctx, prepared, user_data)``
      - One inference, on an inference thread, in ``ANIRA_PHASE_INFERENCE`` (between the processor's
        ``before_inference`` and ``after_inference``). A **shared call** claims one of the loaded
-       model's shared slots and runs on it; an **own call** (``ANIRA_ENGINE_CALL_EXCLUSIVE``)
+       model's shared slots and runs on it; an **own call** (``ANIRA_ENGINE_CALL_OWN_EXECUTOR``)
        claims nothing and runs on the executor of the handler's own that its ``prepare`` built
        (``own_executors``); the two kinds of one handler may run at once. It may block, never
        allocate per call.
@@ -320,7 +320,7 @@ slot's host domain, no memory), the canonical names, ``flags`` and ``own_executo
   what it keeps per stream here. The bit says nothing about where the calls run.
 - ``own_executors``: how many executors of its own the engine builds for the handler here, beside
   the load's shared slots, 0 or 1 in 3.x (an engine handed a count it does not build refuses it
-  with ``ANIRA_ERROR_NOT_SUPPORTED``). A call carrying ``ANIRA_ENGINE_CALL_EXCLUSIVE`` runs on that
+  with ``ANIRA_ERROR_NOT_SUPPORTED``). A call carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` runs on that
   executor, every other call on the shared slot its ``instance`` names, and the two kinds of one
   handler may run at once. 1 for a stateful handler, beside ``ANIRA_PREPARE_EXCLUSIVE`` (its load
   has no shared slot); 0 for a stateless handler, whose calls run on the shared slots, so an engine
@@ -360,11 +360,11 @@ the same moment for another prepared handle of the same handler.
 
 **The call context**, ``anira_engine_ctx`` (Tier 1, 64 bytes on anira's stack for the call):
 ``instance`` (the shared slot, ``0 .. instances - 1``, never two calls at once on one; 0 under
-``ANIRA_ENGINE_CALL_EXCLUSIVE``, so an engine that indexes per-slot state by ``instance`` checks the
+``ANIRA_ENGINE_CALL_OWN_EXECUTOR``, so an engine that indexes per-slot state by ``instance`` checks the
 flag first), ``entry`` (the processor context's ``entry`` of the same chunk),
 ``inputs`` / ``outputs`` (one descriptor per slot, State included, the spec's dtype and the
 engine-side extents, with the data), ``ticket`` (``ANIRA_TICKET_INVALID`` under Hard), ``flags``
-(``ANIRA_ENGINE_CALL_EXCLUSIVE`` for a call on the handler's own executor) and ``loaded``; two
+(``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` for a call on the handler's own executor) and ``loaded``; two
 reserved words and a reserved pointer read 0 and ``NULL``.
 
 **The adapter rule**, which every engine follows, built in or registered: read every extent and every
@@ -378,7 +378,7 @@ only an ``after_inference`` hook reads them afterwards and sees what the engine 
 below the template's is legal only under ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``. The other half is the
 executor's: what one call runs on owns everything with run-time state, so an engine keeps a shared
 slot's objects behind ``loaded``, indexed by ``ctx->instance``, and the handler's own executor
-behind ``prepared``, picked by ``ANIRA_ENGINE_CALL_EXCLUSIVE`` before any index, and never lets two
+behind ``prepared``, picked by ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` before any index, and never lets two
 calls meet on one (what the built-in engines share: :doc:`architecture`).
 
 A ``process`` that returns any status but ``ANIRA_OK`` fails the chunk as a built-in engine's failure
@@ -409,7 +409,7 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
 No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE``, ``own_executors`` and
-``ANIRA_ENGINE_CALL_EXCLUSIVE`` are anira's, not the engine's: they say what the handler is and
+``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the
 pair is ``ANIRA_ENGINE_CUSTOM`` with the id and the plan's provider beside it (``ANIRA_PROVIDER_CUSTOM``
 with ``provider_id`` for a custom one): ``anira_plan_info.engine`` / ``engine_id`` / ``provider`` /
@@ -443,7 +443,7 @@ pointers, split as the C levels are:
   ``report()``, ``num_entries()``, ``inputs()`` / ``outputs()``, the names, ``flags()``,
   ``exclusive()``, ``own_executors()``) and :cpp:class:`anira::EngineContext` (``instance()``,
   ``entry()``, ``ticket()``,
-  ``flags()``, ``exclusive()``, ``loaded()``, ``inputs()`` and the writable ``outputs()``; every
+  ``flags()``, ``own_executor()``, ``loaded()``, ``inputs()`` and the writable ``outputs()``; every
   method a ``noexcept`` field read).
 - ``init``, ``load`` and ``prepare`` may throw: an ``anira::Error`` fails the prepare with its status,
   ``std::bad_alloc`` with ``ANIRA_ERROR_OUT_OF_MEMORY``, anything else (and a null return from

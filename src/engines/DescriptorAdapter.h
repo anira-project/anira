@@ -162,7 +162,7 @@ private:
     /// engine-side extents of the record (the load record's templates: the entry's layout
     /// applied to the spec's), over the chunk's memory as it is. One per shared slot, since a
     /// handle's shared calls run on distinct slots at once, and one more, the last, for the
-    /// calls on the handle's own executor (ANIRA_ENGINE_CALL_EXCLUSIVE), which may run beside
+    /// calls on the handle's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR), which may run beside
     /// them; sized at prepare, so nothing is allocated per call.
     struct View {
         anira_engine_ctx m_ctx{};

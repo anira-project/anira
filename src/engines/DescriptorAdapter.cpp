@@ -293,9 +293,9 @@ void copy_with_engine_extents(std::vector<anira_tensor>& dst,
 
 const anira_engine_ctx& DescriptorPrepared::engine_view(const anira_engine_ctx& call) noexcept {
     // The call's view: the last one for a call on the handle's own executor
-    // (ANIRA_ENGINE_CALL_EXCLUSIVE, instance 0), else the claimed shared slot's.
+    // (ANIRA_ENGINE_CALL_OWN_EXECUTOR, instance 0), else the claimed shared slot's.
     const size_t last = m_views.size() - 1;
-    const bool own = (call.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U;
+    const bool own = (call.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U;
     View& view = m_views[own ? last : std::min<size_t>(call.instance, last)];
     view.m_ctx = call;
     const Model& model = loaded().model();

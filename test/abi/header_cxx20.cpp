@@ -126,10 +126,12 @@ static_assert(
     std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().report()),
                    anira::PlanReport> &&
     std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().exclusive()), bool> &&
+    std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().own_executors()), uint32_t> &&
     noexcept(std::declval<const anira::PrepareInfo&>().num_entries()) &&
     noexcept(std::declval<const anira::PrepareInfo&>().input_names()) &&
     noexcept(std::declval<const anira::PrepareInfo&>().flags()) &&
-    noexcept(std::declval<const anira::PrepareInfo&>().exclusive()));
+    noexcept(std::declval<const anira::PrepareInfo&>().exclusive()) &&
+    noexcept(std::declval<const anira::PrepareInfo&>().own_executors()));
 static_assert(anira::Processor::k_pre_process == 1U && anira::Processor::k_post_process == 2U &&
               anira::Processor::k_before_inference == 4U &&
               anira::Processor::k_after_inference == 16U &&
@@ -266,13 +268,13 @@ static_assert(
                    std::span<anira::Tensor>> &&
     std::is_same_v<decltype(std::declval<const anira::EngineContext&>().ticket()), anira_ticket> &&
     std::is_same_v<decltype(std::declval<const anira::EngineContext&>().loaded()), void*> &&
-    std::is_same_v<decltype(std::declval<const anira::EngineContext&>().exclusive()), bool> &&
+    std::is_same_v<decltype(std::declval<const anira::EngineContext&>().own_executor()), bool> &&
     noexcept(std::declval<const anira::EngineContext&>().instance()) &&
     noexcept(std::declval<const anira::EngineContext&>().entry()) &&
     noexcept(std::declval<const anira::EngineContext&>().ticket()) &&
     noexcept(std::declval<const anira::EngineContext&>().flags()) &&
     noexcept(std::declval<const anira::EngineContext&>().loaded()) &&
-    noexcept(std::declval<const anira::EngineContext&>().exclusive()) &&
+    noexcept(std::declval<const anira::EngineContext&>().own_executor()) &&
     noexcept(std::declval<const anira::EngineContext&>().inputs()) &&
     noexcept(std::declval<const anira::EngineContext&>().outputs()));
 // Every per-inference virtual of the Prepared is noexcept; init and load of the registration
@@ -452,7 +454,7 @@ public:
     std::unique_ptr<anira::Processor::Prepared> prepare(const anira::PrepareInfo& info) override {
         if (info.handler() == nullptr || info.report().num_plans() == 0 ||
             info.inputs().size() != info.input_names().size() || info.exclusive() ||
-            info.flags() != 0) {
+            info.flags() != 0 || info.own_executors() != 0) {
             throw anira::Error(ANIRA_ERROR_CONFIG, "nothing to prepare");
         }
         return std::make_unique<ProbePrepared>(info.num_entries());
@@ -472,7 +474,7 @@ public:
 
     anira_status process(anira::EngineContext& ctx) noexcept override {
         if (ctx.inputs().empty() || ctx.outputs().empty() || ctx.loaded() == nullptr ||
-            (ctx.exclusive() && ctx.instance() != 0)) {
+            (ctx.own_executor() && ctx.instance() != 0)) {
             return ANIRA_ERROR_INVALID_ARGUMENT;
         }
         const float* const in = ctx.inputs()[0].data_f32();

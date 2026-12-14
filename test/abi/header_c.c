@@ -584,7 +584,7 @@ int anira_header_c_probe(void) {
                       : 0;
         checks += engine_ctx.inputs_bits != 0u && engine_ctx.outputs == NULL &&
                           engine_ctx.loaded_bits == 0u && engine_ctx.loaded == NULL &&
-                          (engine_ctx.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) == 0u
+                          (engine_ctx.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) == 0u
                       ? 1
                       : 0;
         /* The two tail fields of the plan records and the binding enum. */

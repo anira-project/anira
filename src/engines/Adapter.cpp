@@ -159,11 +159,11 @@ anira_status Prepared::run(const anira_engine_ctx& ctx,
         // exclusive session's dispatch gate). Only an exclusive session keeps something per
         // stream, so only its executor is reset.
         call.instance = 0;
-        call.flags |= ANIRA_ENGINE_CALL_EXCLUSIVE;
+        call.flags |= ANIRA_ENGINE_CALL_OWN_EXECUTOR;
         if (reset_first && m_exclusive) { reset(call); }
         return process(call);
     }
-    call.flags &= ~ANIRA_ENGINE_CALL_EXCLUSIVE;
+    call.flags &= ~ANIRA_ENGINE_CALL_OWN_EXECUTOR;
     return m_loaded->claim_and_run(*this, call, stop);
 }
 
@@ -173,7 +173,7 @@ anira_status Prepared::run_claimed(const anira_engine_ctx& ctx, uint32_t instanc
     call.loaded = m_loaded->engine_loaded();
     call.instance = instance;
     // A shared call: the flag would send it to the session's own executor.
-    call.flags &= ~ANIRA_ENGINE_CALL_EXCLUSIVE;
+    call.flags &= ~ANIRA_ENGINE_CALL_OWN_EXECUTOR;
     return process(call);
 }
 
@@ -221,7 +221,7 @@ std::unique_ptr<Prepared> ExecutorLoaded::do_prepare(const PrepareRequest& reque
 }
 
 anira_status ExecutorPrepared::process(const anira_engine_ctx& call) noexcept {
-    if ((call.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U) {
+    if ((call.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U) {
         // A call on the session's own executor; one the prepare did not build is anira's own
         // bug (run sets the flag for a session with one alone).
         if (m_own == nullptr) { return ANIRA_ERROR_INTERNAL; }
@@ -234,7 +234,7 @@ anira_status ExecutorPrepared::process(const anira_engine_ctx& call) noexcept {
 void ExecutorPrepared::reset(const anira_engine_ctx& call) noexcept {
     // Only the session's own executor keeps something per stream; a shared slot's is never
     // reset.
-    if ((call.flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U && m_own != nullptr) {
+    if ((call.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U && m_own != nullptr) {
         m_own->reset(call);
     }
 }

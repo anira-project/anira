@@ -75,7 +75,7 @@ read but not opened, since this engine has no file to load:
         p->exclusive = (info->flags & ANIRA_PREPARE_EXCLUSIVE) != 0;
         p->own_executors = info->own_executors;
         /* An engine with an executor builds it here when own_executors is 1 (the calls with
-           ANIRA_ENGINE_CALL_EXCLUSIVE run on it), and its state per stream when exclusive. */
+           ANIRA_ENGINE_CALL_OWN_EXECUTOR run on it), and its state per stream when exclusive. */
         *out_prepared = p;                       /* every process, reset and unprepare gets it */
         return ANIRA_OK;
     }
@@ -96,7 +96,7 @@ read but not opened, since this engine has no file to load:
             return ANIRA_ERROR_CONFIG;
         }
         /* A shared call runs on slot ctx->instance (below l->instances) of the loaded model, a
-           call with ANIRA_ENGINE_CALL_EXCLUSIVE (instance 0) on the executor of the handler's own
+           call with ANIRA_ENGINE_CALL_OWN_EXECUTOR (instance 0) on the executor of the handler's own
            that p holds, possibly at the same time: an engine with per-slot state checks the
            flag before it indexes by instance. This one keeps nothing per slot, so both do the
            same work. */
@@ -151,8 +151,8 @@ The same in C++
 ---------------
 
 The ``Loaded`` holds what every handler of the model shares, immutable after load; the ``Prepared``
-is one handler on it, where ``process`` runs (a shared call on the slot the context names, an
-exclusive call on what it built at prepare: nothing, since the gain keeps no state).
+is one handler on it, where ``process`` runs (a shared call on the slot the context names, a call
+with ``ctx.own_executor()`` on what it built at prepare: nothing, since the gain keeps no state).
 
 .. code-block:: cpp
 
@@ -189,8 +189,8 @@ exclusive call on what it built at prepare: nothing, since the gain keeps no sta
         std::size_t m_elements;
     };
 
-    // One handler on it: process runs here, a shared call on the slot the context names, an
-    // exclusive call on what this object built at prepare (nothing: the gain keeps no state).
+    // One handler on it: process runs here, a shared call on the slot the context names, a call
+    // with ctx.own_executor() on what this object built at prepare (nothing: no state).
     class Gain::Run : public anira::Engine::Prepared {
     public:
         Run(float gain, std::size_t elements) : m_gain(gain), m_elements(elements) {}
@@ -221,7 +221,7 @@ exclusive call on what it built at prepare: nothing, since the gain keeps no sta
     std::unique_ptr<anira::Engine::Prepared>
     Gain::Shared::prepare(const anira::PrepareInfo& info) {
         // An engine with an executor builds one more here when info.own_executors() is 1 (the
-        // calls with ctx.exclusive() run on it), and its state per stream when info.exclusive().
+        // calls with ctx.own_executor() run on it), and its state per stream when info.exclusive().
         // This one keeps neither: every call does the same work.
         static_cast<void>(info);
         return std::make_unique<Run>(m_gain, m_elements);   // anira owns it
@@ -308,7 +308,7 @@ Declare both subclasses in the ``.cpp`` alone, so the header a plugin includes n
             : m_model(model), m_own(std::move(own)) {}
         anira_status process(anira::EngineContext& ctx) noexcept override {
             // Ort::Value over ctx.inputs()[i] and ctx.outputs()[i] of THIS call, run on m_own
-            // when ctx.exclusive(), else on m_model.session(ctx.instance())
+            // when ctx.own_executor(), else on m_model.session(ctx.instance())
             return ANIRA_OK;
         }
     private:
