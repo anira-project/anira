@@ -3284,9 +3284,9 @@ export class AniraBindings {
   }
 
   /**
-   * Hands out the Hard contract a version 2 upgrade held back (budget, warmup and wait
-   * ratio; no host blocks). Non-NULL only once after an upgrade: a second call, or a v3
-   * document, yields NULL.
+   * Hands out the Hard contract a version 2 upgrade held back (budget, warmup and driver
+   * ratio, from blocking_ratio; no host blocks). Non-NULL only once after an upgrade: a
+   * second call, or a v3 document, yields NULL.
    *
    * @param config The config.
    * @returns What the entry writes to out. A failed status throws an AniraError.

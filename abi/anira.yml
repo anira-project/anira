@@ -2534,7 +2534,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "Hands out the Hard contract a version 2 upgrade held back (budget, warmup and wait ratio; no host blocks). Non-NULL only once after an upgrade: a second call, or a v3 document, yields NULL."
+        doc: "Hands out the Hard contract a version 2 upgrade held back (budget, warmup and driver ratio, from blocking_ratio; no host blocks). Non-NULL only once after an upgrade: a second call, or a v3 document, yields NULL."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out."
       - kind: function
         name: anira_context_config_from_json

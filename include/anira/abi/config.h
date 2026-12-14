@@ -1826,9 +1826,9 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_to_json(const anira_model_c
                                                              size_t* out_len) ANIRA_NOEXCEPT;
 
 /**
- * @brief Hands out the Hard contract a version 2 upgrade held back (budget, warmup and wait
- * ratio; no host blocks). Non-NULL only once after an upgrade: a second call, or a v3
- * document, yields NULL.
+ * @brief Hands out the Hard contract a version 2 upgrade held back (budget, warmup and driver
+ * ratio, from blocking_ratio; no host blocks). Non-NULL only once after an upgrade: a
+ * second call, or a v3 document, yields NULL.
  * @param config The config.
  * @param out Receives the contract (caller destroys it), or NULL when there is none.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out.
