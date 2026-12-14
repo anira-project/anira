@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../support/log_record_collector.h"
+#include "../support/rtsan_disabled.h"
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
@@ -925,7 +926,9 @@ struct SlowSubmit {
         processor.user_data = this;
         processor.pre_process = &SlowSubmit::pre_process;
         // A Hard contract takes a filled pre_process only with its bit. The sleep breaks the
-        // promise, which only a twin of this case ever calls (not ANIRA_NONBLOCKING).
+        // promise on purpose, and a phase with its bit runs in RealtimeSanitizer's real-time
+        // context (ProcessorRunner::run_phase) even inside a twin: the one call that sleeps runs
+        // under anira_test::RtsanDisabled.
         processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS);
         return processor;
     }
@@ -967,7 +970,11 @@ TEST(AbiHandlerBlockRule, AFiniteTimeoutCountsFromTheStartOfTheCall) {
     const uint32_t waits = semaphore_waits(*session);
 
     slow.m_slow.store(true);
-    const Block late = process(h, ramp(3), twin(SlowSubmit::k_slow_submit_ms / 4.0));
+    const Block late = [&] {
+        // The slow submit is the case's point, not a finding: exempt from RTSan's report.
+        const anira_test::RtsanDisabled sleeping_on_purpose;
+        return process(h, ramp(3), twin(SlowSubmit::k_slow_submit_ms / 4.0));
+    }();
     slow.m_slow.store(false);
     EXPECT_EQ(late.m_status, ANIRA_MISSED) << "its block is the held chunk";
     EXPECT_EQ(semaphore_waits(*session), waits)
