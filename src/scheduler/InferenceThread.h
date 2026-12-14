@@ -269,67 +269,6 @@ public:
 
 private:
     /**
-     * @brief Performs inference processing for a specific session
-     *
-     * One chunk on the inference thread: before_inference; when the chunk's processor status is
-     * still ANIRA_OK, the engine call (inference()); when that returned ANIRA_OK,
-     * after_inference. A failed engine call (any other status) zeroes the outputs, marks the
-     * chunk as completed as zeros, records ANIRA_ERROR_ENGINE on the session's latch
-     * (SessionElement::m_rt) with one log line naming the status on the first occurrence
-     * since the latch's re-arm, and skips after_inference, the same rule as a failed hook. A
-     * hook or an engine that throws does not unwind the thread either: the failed
-     * inference delivers zeros, the done signal is published exactly as on success, and the
-     * failure is ENGINE on the latch.
-     *
-     * @param session Shared pointer to the SessionElement containing inference configuration
-     * @param thread_safe_struct Shared pointer to thread-safe data structures for the session
-     * @param slot The plan slot the chunk was stamped with, which process_job() took off it
-     * (see inference())
-     * @param signalled Set to true right after the struct's done signal is published (on
-     * success and on a failed inference alike), so the caller's last-resort handler never
-     * signals a struct twice
-     * @param instance What inference() runs the chunk on (see there)
-     */
-    void do_inference(const std::shared_ptr<SessionElement>& session,
-                      const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct,
-                      SessionElement::PlanSlot* slot,
-                      bool& signalled,
-                      uint32_t instance);
-
-    /**
-     * @brief The engine call of one chunk
-     *
-     * Builds the anira_engine_ctx of the chunk on this stack (instance 0 until the adapter
-     * claims one, the chunk's entry, the two descriptor arrays of the struct in slot order,
-     * ANIRA_TICKET_INVALID under the Hard contract, no flags) and runs the plan's prepared
-     * handle on it: exactly one plan runs per call, the one of @p plan_slot, the slot the chunk
-     * was stamped with in Core::pre_process; neither the session's m_current_plan nor its plan
-     * table is read here.
-     * A shared session's call runs on the instance process_dequeued_inference() claimed for
-     * the job (Prepared::run_claimed); a waiting job a thread told to stop gave up fails with
-     * ANIRA_ERROR_INVALID_STATE without an engine call; every other call (an exclusive
-     * session's, a 2.x backend's) runs through Prepared::run.
-     * On a session-exclusive session the chunk's dispatch stamp is compared with the
-     * plan's engine generation: a difference is the plan's first inference of a new stream
-     * (after prepare, after a reset), so the adapter resets its engine's own state right
-     * before this call's process and the stamp is adopted (per plan: a plan switched to
-     * after a reset resets at its first inference too).
-     *
-     * @param session Shared pointer to the SessionElement the chunk belongs to
-     * @param plan_slot The slot of the plan the chunk was submitted under, which the job holds
-     * (ThreadSafeStruct::m_slot until process_job() took it); nullptr fails the chunk with
-     * ANIRA_ERROR_INTERNAL
-     * @param chunk The chunk: its descriptors, its buffers, its stamps
-     * @param instance The shared instance claimed for the chunk; UINT32_MAX for a call that
-     * claims none; UINT32_MAX - 1 for a waiting job given up at a stop
-     * @return What the adapter returned: ANIRA_OK, or the status that fails the chunk
-     */
-    anira_status inference(const std::shared_ptr<SessionElement>& session,
-                           SessionElement::PlanSlot* plan_slot,
-                           SessionElement::ThreadSafeStruct& chunk,
-                           uint32_t instance);
-
-    /**
      * @brief Implements exponential backoff strategy for CPU optimization
      *
      * Applies an exponential backoff algorithm to reduce CPU usage when the
@@ -419,9 +358,12 @@ private:
      *
      * Skips the request if it is stale (its session's generation was bumped by a wait-free
      * reset) or its session is momentarily uninitialized (a prepare/release drain is in
-     * progress), otherwise runs do_inference() on @p instance. Skip paths still publish the
-     * completion signal, and for session-exclusive tasks end the task's turn on the dispatch
-     * chain. The chunk's plan slot is taken off the chunk at the start and used from there
+     * progress), otherwise runs the chunk's inference on @p instance (Core::run_inference, the
+     * body every inference runs through), then publishes the struct's done signal and, for a
+     * session-exclusive task, ends the task's turn on the dispatch chain (the gate freed, the
+     * next pending task dispatched). The stale skip does the same without the inference; the
+     * uninitialized one completes the chunk as zeros and ends the task's turn without a
+     * successor. The chunk's plan slot is taken off the chunk at the start and used from there
      * (ThreadSafeStruct::take_slot). The chunk's count on that slot and the session's
      * active-inference count are released and @p job emptied on every
      * exit path, and a last-resort handler completes a struct that was not signalled yet with
@@ -430,7 +372,7 @@ private:
      * dispatched) and records ANIRA_ERROR_ENGINE on the session's latch.
      *
      * @param job The request; empty on return
-     * @param instance What inference() runs the chunk on (see there)
+     * @param instance What Core::run_inference() runs the chunk on (see there)
      * @param hold The instance this thread holds for the request, or nullptr: on every exit
      * path, before the request stops counting, the next waiting request of the model is taken
      * into it (InstanceHold::m_taken) or the instance given back

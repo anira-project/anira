@@ -2,6 +2,7 @@
 #define ANIRA_CORE_H
 
 #include <anira/abi/enums.h>
+#include <anira/abi/status.h>
 
 #include <atomic>
 #include <chrono>
@@ -30,6 +31,9 @@ class Loaded;
 /// The engine object of a built-in engine (src/engines/Adapter.h); a return type here,
 /// complete in Core.cpp and at every caller.
 class BuiltinEngine;
+/// Whether the thread that runs an engine call was told to stop (src/engines/Adapter.h); a
+/// parameter type here, complete in Core.cpp and at every caller.
+struct StopSignal;
 }  // namespace anira::engine
 
 namespace anira {
@@ -227,7 +231,7 @@ public:
      * The control side of a plan that joins or leaves a session behind its create: the list
      * that owns the plan slots (SessionElement::m_plans) changes under the lifecycle lock,
      * because the release of another session walks the lists of all registered sessions under
-     * it. None of the five publishes anything: the driving thread stamps from the table the
+     * it. None of the five publishes anything: the driver thread stamps from the table the
      * session's handler publishes (SessionElement::publish_plans, or stage_plans and
      * commit_plans around the change), and a slot that left the list is freed by its remover
      * once SessionElement::synchronize_plans() and wait_until_unused() returned. Control
@@ -290,9 +294,9 @@ public:
      *
      * The slot left the published table and SessionElement::synchronize_plans() returned, so
      * no chunk is stamped with it any more: its count (PlanSlot::active_chunks) only falls. It
-     * reaches 0 without the driving thread: an inference thread ends every chunk that is
+     * reaches 0 without the driver thread: an inference thread ends every chunk that is
      * queued, waiting for an instance or running. For an exclusive session a pending chunk
-     * whose dispatch passed the gate's release is otherwise kicked by the driving thread's next
+     * whose dispatch passed the gate's release is otherwise kicked by the driver thread's next
      * call alone, so this call kicks the dispatch chain itself while it waits, and a stopped
      * transport does not pin it. Blocks for as long as an inference of the plan runs (an engine
      * call that never returns never lets it return).
@@ -562,6 +566,67 @@ public:
     /// dispatch chain again (warm_up_inference()).
     static constexpr std::chrono::milliseconds k_warm_up_kick{1};
 
+    /// The instance argument of run_inference() for a call without a claimed shared instance:
+    /// an exclusive session's, a 2.x backend's, or a call that claims nothing for another reason
+    /// (the prepared handle's run decides).
+    static constexpr uint32_t k_unclaimed = UINT32_MAX;
+    /// The instance argument of run_inference() for a waiting job taken by an inference thread
+    /// told to stop: the job is given up (ANIRA_ERROR_INVALID_STATE from the engine call, the
+    /// chunk fails as zeros) instead of run.
+    static constexpr uint32_t k_given_up = UINT32_MAX - 1;
+
+    /**
+     * @brief One inference of a chunk, on the thread that calls it: the one body every
+     * inference runs through, whichever thread runs it
+     *
+     * The processor's before_inference (the processor runner feeds the declared state inside it,
+     * ahead of the processor's own hook); when that returned ANIRA_OK, the engine call; when that
+     * returned ANIRA_OK, after_inference (the processor's hook, then the declared state's
+     * capture). A failed engine call (any other status) zeroes the outputs, marks the chunk as
+     * completed as zeros, records ANIRA_ERROR_ENGINE on the session's latch
+     * (SessionElement::m_rt) with one log record naming the status on the first occurrence since
+     * the latch's re-arm, and skips after_inference, the rule of a failed hook. A hook or an
+     * engine that throws does not unwind the caller either: the chunk delivers zeros and the
+     * failure is ENGINE on the latch.
+     *
+     * The engine call builds the anira_engine_ctx of the chunk on this stack (instance 0 until
+     * the adapter claims one, the chunk's entry, the two descriptor arrays of the struct in slot
+     * order, ANIRA_TICKET_INVALID under the Hard contract, no flags) and runs exactly one plan's
+     * prepared handle on it, the one of @p slot, the slot the chunk was stamped with in
+     * pre_process(); neither the session's selection nor its plan table is read. A call on a
+     * claimed shared instance runs through Prepared::run_claimed; a waiting job given up at a
+     * stop (@p instance k_given_up) fails with ANIRA_ERROR_INVALID_STATE without an engine call;
+     * every other call (an exclusive session's, a 2.x backend's) runs through Prepared::run,
+     * which claims nothing for it. On an exclusive session the chunk's dispatch stamp and state
+     * epoch are compared with the ones the plan's engine last ran under: a difference is the
+     * plan's first inference of a new stream (after prepare, after a reset, behind a switch to
+     * another variant under ANIRA_VARIANT_STATE_FRESH), so the adapter resets its engine's own
+     * state right before this call's process and the stamps are adopted, per plan.
+     *
+     * Only a timed chunk (ThreadSafeStruct::m_timed: a warm-up pass's) reads the clock: its time
+     * from before_inference to the end of after_inference goes into m_inference_ns, and the
+     * processor runner times the processor's own call of each inference hook inside it. A
+     * stream's chunk reads no clock and leaves its three times as they were.
+     *
+     * The caller holds the chunk and publishes its done signal behind this call; nothing here
+     * signals, frees or dispatches.
+     *
+     * @param session The session the chunk belongs to
+     * @param chunk The chunk: its descriptors, its buffers, its stamps
+     * @param slot The slot of the plan the chunk was stamped with, which the caller holds
+     * (ThreadSafeStruct::take_slot); nullptr fails the chunk as anira's own bug
+     * (ANIRA_ERROR_INTERNAL)
+     * @param instance The shared instance claimed for the chunk; k_unclaimed for a call that
+     * claims none; k_given_up for a waiting job given up at a stop
+     * @param stop Whether the calling thread was told to stop: what the claim loop of a shared
+     * call without a wait list gives up on, and what the record of a given-up job says
+     */
+    static void run_inference(const std::shared_ptr<SessionElement>& session,
+                              SessionElement::ThreadSafeStruct& chunk,
+                              SessionElement::PlanSlot* slot,
+                              uint32_t instance,
+                              engine::StopSignal stop);
+
     /**
      * @brief The figure the index holds for a key, when it answers a warm-up
      *
@@ -673,7 +738,7 @@ public:
      * Collects the session's pending results in submission order, waiting for each on the
      * completion primitive the session runs on: the semaphore when
      * the contract's wait ratio is above 0 (SessionElement::uses_semaphore();
-     * InferenceThread::do_inference() signals it
+     * InferenceThread::process_job() signals it
      * then), else the atomic flag polled every millisecond. Completed results are placed
      * only while the streamable receive rings have room for them (see
      * collect_completed()).
@@ -721,7 +786,7 @@ public:
     static size_t get_num_loaded_models();
 
     /**
-     * @brief Wait-free reset of a session, safe on the session's driving (audio) thread.
+     * @brief Wait-free reset of a session, safe on the session's driver (audio) thread.
      *
      * NEVER blocks the caller on in-flight inferences: it bumps the session
      * generation (invalidating every already-dispatched inference) and then calls
@@ -739,7 +804,7 @@ public:
      * SessionElement::try_acquire_next_dispatch). Nothing is ever enqueued from
      * this call, so it performs no queue, semaphore, or logging syscalls.
      *
-     * Must be called from the session's single driving thread (the thread that
+     * Must be called from the session's single driver thread (the thread that
      * runs process()/push_data()/pop_data()), or with no such call concurrent.
      *
      * @param session Shared pointer to the session to reset
@@ -1014,6 +1079,18 @@ private:
                                             uint32_t plan);
 
     /**
+     * @brief The engine call of run_inference(): the chunk's plan's prepared handle run on the
+     * chunk, its reset boundary first (see there)
+     *
+     * @return What the adapter returned: ANIRA_OK, or the status that fails the chunk
+     */
+    static anira_status call_engine(const SessionElement& session,
+                                    SessionElement::PlanSlot* plan_slot,
+                                    SessionElement::ThreadSafeStruct& chunk,
+                                    uint32_t instance,
+                                    engine::StopSignal stop);
+
+    /**
      * @brief Whether every streamable input ring holds a full hop for the next inference
      *
      * @param session Shared pointer to the session to check
@@ -1048,7 +1125,7 @@ private:
      * queue or none waits: a task is never left waiting behind a free gate. No-op
      * for sessions without a session-exclusive processor or while one of the
      * session's tasks is already in flight. Real-time safe; besides the session's
-     * driving thread, a control thread calls it for a session that runs (the
+     * driver thread, a control thread calls it for a session that runs (the
      * warm-up pass, wait_until_unused, another session's drain that had to drop
      * this session's task), which the gate allows: whoever takes it dispatches.
      *
@@ -1060,7 +1137,7 @@ private:
      * @brief Blocks until a session's queued inference completes (non-real-time mode)
      *
      * Waits on whichever synchronization primitive the session actually signals
-     * on completion: InferenceThread::do_inference() releases m_done_semaphore
+     * on completion: InferenceThread::process_job() releases m_done_semaphore
      * when the session uses semaphores (SessionElement::uses_semaphore()), and stores to
      * m_done_atomic
      * otherwise, for the whole lifetime of the session. Mirroring that same
