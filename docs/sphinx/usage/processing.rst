@@ -269,13 +269,32 @@ The ``_wait`` twins
 block duration (the call's block on the process forms, ``host_block_max`` on the pop forms), or
 ``ANIRA_WAIT_FOREVER``. In C++ the timeout comes before the optional ``delivered``; the C twins
 (``anira_handler_process_wait``, ``_process_multi_wait``, ``_pop_data_wait``,
-``_pop_data_multi_wait``) append it as the last parameter. They wait on the completion semaphore
-when ``wait_ratio`` is above 0, else by polling every millisecond.
+``_pop_data_multi_wait``) append it as the last parameter.
+
+What a twin waits for depends on its timeout:
+
+- **A finite timeout** (an explicit one, ``ANIRA_WAIT_CONTRACT``) counts from the start of the call
+  and waits only until the call's block is deliverable: until every requested Streamed output's ring
+  holds the block, and the late samples a missed block before it left to discard. It does not wait
+  for later inferences in flight: one done by the time the block is ready is collected by this
+  call, one not done yet by a later call, and a Static output it captures arrives with the call
+  that collects it.
+- **A call that requests no Streamed output** (a sink's ``process``, a ``_multi`` form that pops
+  nothing) has no block: with a finite timeout its twin waits until the inferences the call itself
+  submitted are collected, so their Static outputs arrive with it. The nonblocking entries never wait
+  for such a call; later calls collect its inferences.
+- **ANIRA_WAIT_FOREVER** collects every inference in flight, the call's own included, and returns
+  with all of them: a deterministic stream for an offline render.
+
+A twin waits for each inference on its completion word: it sleeps on the inference's semaphore when
+``wait_ratio`` is above 0, else it polls the word with a short backoff whose every sleep ends at the
+deadline at the latest. The nonblocking entries read the words alone and never touch a semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is
 the host's decision, trading
 real-time safety for a smaller latency (on WebAssembly every wait spins). A block not completed at
-the timeout is ``ANIRA_MISSED``. Without an inference thread inside its loop (the pool, or a host
+the timeout is ``ANIRA_MISSED``; the next call discards its late samples before it delivers its own
+block. Without an inference thread inside its loop (the pool, or a host
 thread in ``anira_inference_thread_run_loop``; a host pumping ``execute`` does not count) a twin
 does what the nonblocking entry does and returns ``ANIRA_ERROR_INVALID_STATE`` with the counts that
 delivered. A push never waits.

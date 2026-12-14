@@ -176,8 +176,9 @@ The node is a Wasm Audio Worklet node whose render callback is C: per quantum it
 node's buffers to ``anira_handler_process`` as tensors and applies the miss rule
 (:doc:`audio_nodes`). Connect ``audioNode.node`` into the graph. ``params`` serves float32 Static scalars as AudioParams of the node;
 ``staticInputs`` serves Static inputs of any shape through ``audioNode.setStaticInput``. For an
-``OfflineAudioContext`` render that waits for every inference, pass ``waitMs`` (the Workers
-are running already: the prepare awaited ``context.ready()``).
+``OfflineAudioContext`` render that waits for its inferences, pass ``waitMs``: every quantum
+then waits for its own block, at most ``waitMs`` (the Workers are running already: the
+prepare awaited ``context.ready()``).
 
 6. Teardown
 -----------
