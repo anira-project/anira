@@ -233,17 +233,18 @@ What each virtual of a custom ``anira::BackendBase`` becomes on the engine (the 
        ``input_names`` / ``output_names``; size ``instances`` shared call slots (``0`` for a
        model whose handlers are exclusive). A status other than ``ANIRA_OK`` fails
        ``anira_handler_prepare`` naming the engine (``refused load``); a C++ ``load`` may
-       throw. Then ``prepare``, per handler: what an exclusive handler keeps per stream
-       (``ANIRA_PREPARE_EXCLUSIVE`` in ``info->flags``), its own executor included; a handler
-       whose model is stateless may hand back ``NULL``.
+       throw. Then ``prepare``, per handler: the executor of the handler's own when
+       ``info->own_executors`` is 1 and what an exclusive handler keeps per stream
+       (``ANIRA_PREPARE_EXCLUSIVE`` in ``info->flags``); a handler with ``own_executors`` 0 runs
+       on the shared slots and may get ``NULL`` back.
    * - ``process(std::vector<BufferF>& input, std::vector<BufferF>& output,
        std::shared_ptr<SessionElement> session)``
      - ``process(const anira_engine_ctx* ctx, void* prepared, void* user_data)`` /
        ``Engine::Prepared::process(EngineContext& ctx)``: one ``anira_tensor`` per slot of
        either side in ``ctx->inputs`` / ``ctx->outputs`` (``ctx.inputs()`` / ``ctx.outputs()``),
        State tensors included, the shared slot in ``ctx->instance`` (``0`` under
-       ``ANIRA_ENGINE_CALL_EXCLUSIVE`` in ``ctx->flags``, the call of an exclusive handler,
-       which runs on what its prepare built), the loaded pointer in ``ctx->loaded``, no
+       ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` in ``ctx->flags``, a call on the handler's own executor,
+       which its prepare built), the loaded pointer in ``ctx->loaded``, no
        session; every pointer and extent read from this call's descriptors, never from load
        or prepare. A status other than ``ANIRA_OK`` fails the chunk (zeros at its stream
        position, ``ANIRA_ERROR_ENGINE`` latched in ``anira_handler_rt_error``) where a 2.x

@@ -240,7 +240,7 @@ TEST(AbiValidate, TheMinimalConfigDerivesOneStreamEachWay) {
     EXPECT_FALSE(d.m_anchor_named);
     EXPECT_TRUE(d.m_anchor_is_input);
     EXPECT_EQ(d.m_anchor_index, 0U);
-    EXPECT_FALSE(d.m_exclusive);
+    EXPECT_FALSE(d.m_stateful);
 }
 
 // A stateful model runs one inference at a time, whatever its instance count says (the core
@@ -250,13 +250,13 @@ TEST(AbiValidate, AStatefulModelIsExclusive) {
     model.state(ANIRA_MODEL_STATEFUL).max_instances(3);
     const Outcome outcome = derive(model);
     ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
-    EXPECT_TRUE(outcome.m_derived.m_exclusive);
+    EXPECT_TRUE(outcome.m_derived.m_stateful);
 
     ModelConfig stateless = minimal();
     stateless.state(ANIRA_MODEL_STATELESS);
     const Outcome plain = derive(stateless);
     ASSERT_EQ(plain.m_status, ANIRA_OK) << plain.m_message;
-    EXPECT_FALSE(plain.m_derived.m_exclusive);
+    EXPECT_FALSE(plain.m_derived.m_stateful);
 }
 
 // The CNN shape: window 15380 with overlap 13332 is a hop of 2048 over a {1, 1, 15380} tensor.
@@ -377,7 +377,7 @@ TEST(AbiValidate, AStatePairKeepsItsListPositionsAndForcesStateful) {
     EXPECT_EQ(channels(cfg.m_outputs), (std::vector<size_t>{2, 1}));
     EXPECT_EQ(dims(cfg.m_inputs), (Shapes{{1, 2, 2}, {1, 2, 512}}));
     EXPECT_EQ(dims(cfg.m_outputs), (Shapes{{1, 2, 512}, {1, 2, 2}}));
-    EXPECT_TRUE(cfg.m_exclusive) << "a pair forces Stateful";
+    EXPECT_TRUE(cfg.m_stateful) << "a pair forces Stateful";
 
     const std::vector<anira::capi::StateLink> links = anira::capi::state_links(*model.native());
     ASSERT_EQ(links.size(), 1U);
@@ -389,7 +389,7 @@ TEST(AbiValidate, AStatePairKeepsItsListPositionsAndForcesStateful) {
     stateless.state(ANIRA_MODEL_STATELESS);
     const Outcome plain = derive(stateless);
     ASSERT_EQ(plain.m_status, ANIRA_OK) << plain.m_message;
-    EXPECT_FALSE(plain.m_derived.m_exclusive);
+    EXPECT_FALSE(plain.m_derived.m_stateful);
     EXPECT_TRUE(anira::capi::state_links(*minimal().native()).empty());
 }
 
@@ -703,7 +703,7 @@ TEST(AbiValidate, UpgradedSimpleGainDerivesTheV2FixturesFigures) {
     EXPECT_EQ(hops(d.m_outputs), (std::vector<size_t>{512, 0}));
     EXPECT_EQ(channels(d.m_inputs), (std::vector<size_t>{1, 1}));
     EXPECT_EQ(channels(d.m_outputs), (std::vector<size_t>{1, 1}));
-    EXPECT_FALSE(d.m_exclusive);
+    EXPECT_FALSE(d.m_stateful);
 
     // One row per engine of the build, each on the fixture's file. The TensorFlow export holds
     // the static gain at rank 3: the two TensorFlow rows of the document say so, and the upgrade

@@ -159,7 +159,7 @@ extern "C" {
  * (it frees the record behind user_data, after the hook's release when
  * ANIRA_EM_PROCESSOR_HOOK_RELEASE is set), and realtime_phases as given. The promise is
  * stated, never derived from the hook bits: under a Hard contract a processor with a
- * pre_process, post_process or reset hook runs it on the driving thread (the audio
+ * pre_process, post_process or reset hook runs it on the driver thread (the audio
  * worklet), and anira_handler_prepare refuses it with ANIRA_ERROR_CONFIG, naming the
  * phase, unless realtime_phases carries that phase's bit. The descriptor is for
  * anira_pipeline_add_processor; one that is never added keeps its record, so
