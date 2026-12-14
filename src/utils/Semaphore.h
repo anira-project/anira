@@ -33,6 +33,10 @@
 // MOODYCAMEL_DELETE_FUNCTION macro that concurrentqueue.h pulls in first.
 #include <concurrentqueue.h>
 #include <lightweightsemaphore.h>
+#elif defined(_WIN32)
+// Windows: the MSVC STL's timed wait ends on the system's 15.6 ms timer tick; this backend's
+// ends at its deadline (WindowsSemaphore.h, #282).
+#include "WindowsSemaphore.h"
 #else
 #include <semaphore>
 #endif
@@ -45,6 +49,9 @@ namespace anira {
  * Backed either by std::binary_semaphore (modern platforms) or
  * moodycamel::LightweightSemaphore (older Apple deployment targets), selected
  * at compile time. Call sites use a single uniform API regardless of backend.
+ * On Windows the backend is detail::WindowsSemaphore (WindowsSemaphore.h), a
+ * counting semaphore whose timed wait ends at its deadline instead of on the
+ * system's timer tick.
  */
 class Semaphore {
 public:
@@ -52,9 +59,10 @@ public:
 
     /** Increment the counter and unblock a waiter (std::semaphore::release). Does not throw:
      * the standard lets release report an error with std::system_error, and none of the
-     * implementations behind this wrapper has one to report (libstdc++ and the MSVC STL
-     * declare theirs noexcept, libc++'s is an atomic add and a notify, the lightweight
-     * semaphore's signal repeats its system call until it succeeds). A chunk's done signal
+     * implementations behind this wrapper has one to report (libstdc++ declares its
+     * noexcept, libc++'s is an atomic add and a notify, the lightweight
+     * semaphore's signal repeats its system call until it succeeds, the Windows backend's is
+     * an atomic add and, with a waiter parked, a ReleaseSemaphore). A chunk's done signal
      * relies on it (SessionElement::complete_with_zeros). */
     void release() noexcept {
 #if ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
@@ -101,6 +109,8 @@ public:
 private:
 #if ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
     moodycamel::LightweightSemaphore m_semaphore;
+#elif defined(_WIN32)
+    detail::WindowsSemaphore m_semaphore;  // std::binary_semaphore's interface
 #else
     std::binary_semaphore m_semaphore;
 #endif
