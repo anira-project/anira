@@ -15,7 +15,9 @@ name: build_test_mobile
 #
 # Every build goes through ci-actions' cmake-build, so each configuration
 # (preset + exact args) restores its own ccache entry, which warm_caches.yml
-# saves on main.
+# saves on main. The Android rows come from .github/mobile_matrix.json; the iOS
+# job's four builds are listed in .github/scripts/warm_matrix.py: change a preset
+# or a backend set below there too, or that build compiles cold.
 
 on:
   merge_group:
