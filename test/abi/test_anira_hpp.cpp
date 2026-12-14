@@ -3749,11 +3749,14 @@ TEST(AbiCxx, TheHardFormsAndTheirTwinsCarryTheStereoStream) {
     }
     stream.expect_delayed(latency, "push_data + pop_data_wait");
 
-    // The plain pop delivers what the ring holds and never waits.
+    // The plain pop delivers what the ring holds and never waits: a miss when the last pushed
+    // block's inference is still in flight (the pop twin before it waited for its own block
+    // alone, not for every inference in flight).
     size_t waiting = 0;
     ASSERT_EQ(handler.get_available_samples(0, 0, &waiting), ANIRA_OK);
     size_t delivered = 0;
-    ASSERT_EQ(handler.pop_data(stream.m_sink, 0, &delivered), ANIRA_OK);
+    const anira_status popped = handler.pop_data(stream.m_sink, 0, &delivered);
+    EXPECT_TRUE(popped == ANIRA_OK || popped == ANIRA_MISSED) << popped;
     EXPECT_LE(delivered, k_hop);
     EXPECT_EQ(handler.rt_error(), ANIRA_OK);
 }
