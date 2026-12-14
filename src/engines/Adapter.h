@@ -17,16 +17,17 @@
  *             a slot claimed for it (the first whose busy flag was clear), and the claimed
  *             slot's index travels in the context. The inference thread claims before it
  *             takes a job and never waits for a slot (try_claim, release, run_claimed); the
- *             claim loop the five 2.x processors each carried (claim_and_run, under run) is
- *             here once more for a caller that runs a shared call directly.
+ *             claim loop the five 2.x processors each carried (claim_and_run, under
+ *             run_shared) is here once more for a caller that runs a shared call directly.
  *   Prepared  one session's handle over a loaded model (the C prepared pointer): what
  *             Loaded::prepare hands back per session, held in the session's plan table beside
- *             the loaded model, and what the inference thread runs (run). For a session with
- *             an executor of its own (anira_prepare_info.own_executors 1: an exclusive
- *             session's, a model declared stateful or with a declared State pair, whose
- *             inferences run one at a time under the dispatch gate) it owns that executor,
- *             and a call that carries ANIRA_ENGINE_CALL_OWN_EXECUTOR runs on it and claims no
- *             shared slot; every other call runs on a claimed slot of the loaded model.
+ *             the loaded model, and what the inference thread runs. For a session with an
+ *             executor of its own (anira_prepare_info.own_executors 1: an exclusive session's,
+ *             a model declared stateful or with a declared State pair, whose inferences run one
+ *             at a time under the dispatch gate) it owns that executor. The caller chooses
+ *             where a call runs, never the handle: run_own puts it on the own executor
+ *             (ANIRA_ENGINE_CALL_OWN_EXECUTOR, no claim), run_shared and run_claimed on a
+ *             claimed shared slot of the loaded model.
  *   Executor  one call slot of a loaded model: the engine's executor (a session, an
  *             interpreter, a method), what one process call runs on, never two at once. The
  *             built-in engines make them (ExecutorLoaded); a registered engine sizes its own.
@@ -196,6 +197,13 @@ struct PrepareRequest {
     bool m_own_executor = false;
     const anira_prepare_info* m_info = nullptr;
 };
+
+/// Whether a call runs on its session's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR in its
+/// flags) rather than on the shared slot its instance names: the one test of the flag in the
+/// engine room.
+inline bool on_own_executor(const anira_engine_ctx& call) noexcept {
+    return (call.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U;
+}
 
 /// Whether the thread that runs a call is being stopped, asked by the claim loop of a shared
 /// call (Loaded::claim_and_run) whenever no instance was free. The inference thread passes
@@ -500,7 +508,7 @@ protected:
 
 private:
     friend class Prepared;
-    /// A shared session's call run directly (Prepared::run): claims a free slot of the model
+    /// A shared call run directly (Prepared::run_shared): claims a free slot of the model
     /// (try_claim; the flag is released on every path out), writes its index into the call and
     /// runs the prepared's process on it. The inference thread never gets here for a pooled
     /// model: it claims before it takes a job (InferenceThread) and runs the call with
@@ -537,16 +545,30 @@ public:
     Prepared(Prepared&&) = delete;
     Prepared& operator=(Prepared&&) = delete;
 
-    /// Inference thread: one inference of this session over the context's tensors. Copies the
-    /// context (the caller's stays as it is) and writes the loaded pointer into it. A session
-    /// with an executor of its own runs the call there: it carries ANIRA_ENGINE_CALL_OWN_EXECUTOR
-    /// with instance 0, claims no slot, and is reset first when `reset_first` and the session
-    /// is exclusive (a session that keeps nothing per stream is never reset). Any other
-    /// session's call goes through the loaded model's claim loop, which writes the claimed
-    /// slot's index into the call, and gives up waiting for one once `stop` says the thread is
-    /// being stopped. Returns process's status; ANIRA_ERROR_INVALID_STATE, and no engine call,
-    /// over a model that was never loaded and for a shared call that gave up.
-    anira_status run(const anira_engine_ctx& ctx, bool reset_first, StopSignal stop = {}) noexcept;
+    /// The caller says where a call runs, never the handle: the session's own executor
+    /// (run_own) or a shared slot of the loaded model (run_shared, run_claimed). A handle with an
+    /// executor of its own may be driven both ways at once (its own executor by one thread, its
+    /// shared slots by others), so a thread that may not run on the own executor never reaches
+    /// it: an inference thread takes it for a stateful session alone, whose dispatch gate makes
+    /// it the one caller.
+    ///
+    /// One inference on the session's own executor: copies the context (the caller's stays as it
+    /// is), writes the loaded pointer, instance 0 and ANIRA_ENGINE_CALL_OWN_EXECUTOR into it,
+    /// claims no slot, resets the executor first when `reset_first` (the caller's reset
+    /// boundary, which only a stateful session has: the plan's first inference of a new stream)
+    /// and runs process. One call at a time is the caller's to keep. Returns process's status;
+    /// ANIRA_ERROR_INVALID_STATE, and no engine call, over a model that was never loaded;
+    /// ANIRA_ERROR_INTERNAL, and no engine call, for a session without an own executor.
+    anira_status run_own(const anira_engine_ctx& ctx, bool reset_first) noexcept;
+
+    /// One shared call of this session through the loaded model's claim loop: copies the
+    /// context, writes the loaded pointer into it, clears ANIRA_ENGINE_CALL_OWN_EXECUTOR, and
+    /// runs on the first free shared slot, whose index the loop writes into the call; never on
+    /// the session's own executor, and never reset. Gives up waiting for a slot once `stop`
+    /// says the thread is being stopped. Returns process's status; ANIRA_ERROR_INVALID_STATE,
+    /// and no engine call, over a model that was never loaded or has no shared slot, and for a
+    /// call that gave up.
+    anira_status run_shared(const anira_engine_ctx& ctx, StopSignal stop = {}) noexcept;
 
     /// Inference thread: one shared call of this session on a slot the caller claimed
     /// (Loaded::try_claim) and gives back (Loaded::release) itself: copies the context, writes
@@ -568,7 +590,7 @@ public:
     bool exclusive() const noexcept { return m_exclusive; }
 
     /// Whether this session has an executor of its own beside the loaded model's shared slots
-    /// (anira_prepare_info.own_executors 1 at its prepare), which run() runs on.
+    /// (anira_prepare_info.own_executors 1 at its prepare), which run_own runs on.
     bool own_executor() const noexcept { return m_own_executor; }
 
     /// The loaded model this handle is over.
@@ -582,12 +604,15 @@ protected:
 
     /// One inference of this session: under ANIRA_ENGINE_CALL_OWN_EXECUTOR on the session's own
     /// executor, else on the shared slot the call names (call.instance, claimed by the loaded
-    /// model or by the caller). Any status but ANIRA_OK fails the chunk in the scheduler;
-    /// nothing is cleared or recorded here.
+    /// model or by the caller). A call it cannot place runs nothing: ANIRA_ERROR_INTERNAL for a
+    /// flagged call on a session without an own executor, ANIRA_ERROR_INVALID_ARGUMENT for a
+    /// slot at or above the loaded model's count. Any status but ANIRA_OK fails the chunk in
+    /// the scheduler; nothing is cleared or recorded here.
     virtual anira_status process(const anira_engine_ctx& call) noexcept = 0;
     /// Re-initialises what this session keeps per stream on its own executor (the call carries
     /// ANIRA_ENGINE_CALL_OWN_EXECUTOR), right before the process of the first inference of a new
-    /// stream (exclusive sessions alone); nothing by default.
+    /// stream (stateful sessions alone); a call it cannot place resets nothing. Nothing by
+    /// default.
     virtual void reset(const anira_engine_ctx& call) noexcept { static_cast<void>(call); }
 
 private:

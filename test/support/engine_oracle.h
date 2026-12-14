@@ -82,7 +82,7 @@ public:
         ctx.ticket = ANIRA_TICKET_INVALID;
         ctx.inputs = in_tensors.data();
         ctx.outputs = out_tensors.data();
-        if (m_prepared->run(ctx, false) != ANIRA_OK) { return {}; }
+        if (m_prepared->run_own(ctx, false) != ANIRA_OK) { return {}; }
         return outputs;
     }
 

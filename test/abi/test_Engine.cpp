@@ -3554,9 +3554,25 @@ TEST(AbiEngine, ARegisteredEnginesOwnExecutorCallsTakeAViewOfTheirOwn) {
             return true;
         };
 
+        // A call the handle has no view for reaches the engine neither in process nor in
+        // reset: run_own on the handler's own handle, which has no own executor, is anira's
+        // own bug; a claimed slot at or above the count is the caller's.
+        anira::engine::Prepared& handle =
+            *anira_test::session_of(handler)->m_plans.at(0)->m_prepared;
+        ASSERT_FALSE(handle.own_executor());
+        Call refused;
+        make_call(refused);
+        const int processed = gain.m_processed.load();
+        const int resets = gain.m_resets.load();
+        EXPECT_EQ(handle.run_own(refused.m_ctx, true), ANIRA_ERROR_INTERNAL);
+        EXPECT_EQ(prepared->run_claimed(refused.m_ctx, 2), ANIRA_ERROR_INVALID_ARGUMENT)
+            << "slot 2 of two, beside the own executor's view";
+        EXPECT_EQ(gain.m_processed.load(), processed) << "an engine call";
+        EXPECT_EQ(gain.m_resets.load(), resets) << "a reset";
+
         Call own;
         make_call(own);
-        ASSERT_EQ(prepared->run(own.m_ctx, false), ANIRA_OK);
+        ASSERT_EQ(prepared->run_own(own.m_ctx, false), ANIRA_OK);
         EXPECT_TRUE(tripled(own));
         Call shared;
         make_call(shared);
@@ -3577,7 +3593,7 @@ TEST(AbiEngine, ARegisteredEnginesOwnExecutorCallsTakeAViewOfTheirOwn) {
             Call call;
             make_call(call);
             for (int k = 0; k < k_calls; ++k) {
-                if (prepared->run(call.m_ctx, false) != ANIRA_OK || !tripled(call)) {
+                if (prepared->run_own(call.m_ctx, false) != ANIRA_OK || !tripled(call)) {
                     wrong.fetch_add(1);
                 }
             }

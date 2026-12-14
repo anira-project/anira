@@ -6,7 +6,6 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -226,10 +225,11 @@ DescriptorPrepared::DescriptorPrepared(DescriptorLoaded& loaded, const PrepareRe
     // The engine's view of every call: one copy of the descriptors per shared slot of the
     // loaded model (a handle's shared calls run on distinct slots at once), and one more, the
     // last, for the handle's own executor where it has one (its calls may run beside the
-    // shared ones), sized here so that a call allocates nothing.
+    // shared ones), sized here so that a call allocates nothing. A call without a view is
+    // refused (view_of).
     const Model& model = loaded.model();
     const size_t own_views = request.m_own_executor ? 1U : 0U;
-    m_views.resize(std::max<size_t>(model.m_instances + own_views, 1U));
+    m_views.resize(static_cast<size_t>(model.m_instances) + own_views);
     for (View& view : m_views) {
         view.m_inputs.resize(model.m_inputs.size());
         view.m_outputs.resize(model.m_outputs.size());
@@ -291,12 +291,17 @@ void copy_with_engine_extents(std::vector<anira_tensor>& dst,
 
 }  // namespace
 
-const anira_engine_ctx& DescriptorPrepared::engine_view(const anira_engine_ctx& call) noexcept {
-    // The call's view: the last one for a call on the handle's own executor
-    // (ANIRA_ENGINE_CALL_OWN_EXECUTOR, instance 0), else the claimed shared slot's.
-    const size_t last = m_views.size() - 1;
-    const bool own = (call.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U;
-    View& view = m_views[own ? last : std::min<size_t>(call.instance, last)];
+DescriptorPrepared::View* DescriptorPrepared::view_of(const anira_engine_ctx& call) noexcept {
+    const size_t shared = loaded().num_instances();
+    if (on_own_executor(call)) {
+        // The last view, the own executor's; a handle without one has none.
+        return own_executor() ? &m_views[shared] : nullptr;
+    }
+    return call.instance < shared ? &m_views[call.instance] : nullptr;
+}
+
+const anira_engine_ctx& DescriptorPrepared::engine_view(View& view,
+                                                        const anira_engine_ctx& call) noexcept {
     view.m_ctx = call;
     const Model& model = loaded().model();
     if (call.inputs != nullptr && call.num_inputs == view.m_inputs.size()) {
@@ -311,13 +316,22 @@ const anira_engine_ctx& DescriptorPrepared::engine_view(const anira_engine_ctx& 
 }
 
 anira_status DescriptorPrepared::process(const anira_engine_ctx& call) noexcept {
+    View* view = view_of(call);
+    if (view == nullptr) {
+        // No engine call, as the built-in engines refuse: a call on an own executor the handle
+        // does not have is anira's own bug, a shared slot at or above the count the caller's.
+        return on_own_executor(call) ? ANIRA_ERROR_INTERNAL : ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     const anira_engine_desc& desc = m_carrier->desc();
-    return desc.process(&engine_view(call), m_prepared, desc.user_data);
+    return desc.process(&engine_view(*view, call), m_prepared, desc.user_data);
 }
 
 void DescriptorPrepared::reset(const anira_engine_ctx& call) noexcept {
     const anira_engine_desc& desc = m_carrier->desc();
-    if (desc.reset != nullptr) { desc.reset(&engine_view(call), m_prepared, desc.user_data); }
+    if (desc.reset == nullptr) { return; }
+    View* view = view_of(call);
+    if (view == nullptr) { return; }  // a call without a view resets nothing
+    desc.reset(&engine_view(*view, call), m_prepared, desc.user_data);
 }
 
 }  // namespace anira::engine

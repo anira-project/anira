@@ -838,17 +838,21 @@ anira_status InferenceThread::inference(const std::shared_ptr<SessionElement>& s
     if (instance == k_given_up) { return ANIRA_ERROR_INVALID_STATE; }
     // A shared call on the instance process_dequeued_inference claimed for the job.
     if (instance != k_unclaimed) { return slot.m_prepared->run_claimed(ctx, instance); }
-    // Everything else (an exclusive session's call) through run, which claims nothing for it. A
-    // shared call reaches its claim loop only without a wait list, which a pooled model always has;
-    // the stop flag is for that loop: a thread told to stop gives up waiting for a free instance
-    // instead of holding up the join of its pool.
+    // Everything else, by the session and never by the handle: an exclusive session's call on
+    // the session's own executor (its dispatch gate makes this thread the one caller), reset
+    // first at the plan's boundary. Any other session's call through the claim loop on the
+    // shared slots, never on an own executor the handle may have beside them (that one is the
+    // driver thread's). A shared call reaches the loop only without a wait list, which a pooled
+    // model always has; the stop flag is for that loop: a thread told to stop gives up waiting
+    // for a free instance instead of holding up the join of its pool.
+    if (session->exclusive()) { return slot.m_prepared->run_own(ctx, reset_first); }
     const engine::StopSignal stop{
         .m_stopping =
             [](const void* thread) noexcept {
                 return static_cast<const InferenceThread*>(thread)->should_exit();
             },
         .m_context = this};
-    return slot.m_prepared->run(ctx, reset_first, stop);
+    return slot.m_prepared->run_shared(ctx, stop);
 }
 
 }  // namespace scheduler

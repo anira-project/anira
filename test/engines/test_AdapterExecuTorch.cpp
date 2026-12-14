@@ -76,7 +76,8 @@ public:
     const anira::engine::Model& model() const noexcept { return m_loaded->model(); }
     const anira::engine::Bindings& bindings() const noexcept { return m_loaded->bindings(); }
     anira_status run(const anira_engine_ctx& ctx, bool reset_first) noexcept {
-        return m_prepared->run(ctx, reset_first);
+        return m_prepared->own_executor() ? m_prepared->run_own(ctx, reset_first)
+                                          : m_prepared->run_shared(ctx);
     }
     const anira::engine::Loaded& loaded() const noexcept { return *m_loaded; }
     /// The executor the session runs on: its own for an exclusive session, else shared slot 0.

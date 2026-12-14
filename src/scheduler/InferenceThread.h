@@ -307,8 +307,11 @@ private:
      * table is read here.
      * A shared session's call runs on the instance process_dequeued_inference() claimed for
      * the job (Prepared::run_claimed); a waiting job a thread told to stop gave up fails with
-     * ANIRA_ERROR_INVALID_STATE without an engine call; every other call (an exclusive
-     * session's, a 2.x backend's) runs through Prepared::run.
+     * ANIRA_ERROR_INVALID_STATE without an engine call; every other call is placed by the
+     * session, never by the handle: an exclusive session's on its own executor
+     * (Prepared::run_own), any other's through the claim loop on the shared slots
+     * (Prepared::run_shared, a 2.x backend's and a model without a wait list), never on an own
+     * executor its handle has beside them.
      * On a session-exclusive session the chunk's dispatch stamp is compared with the
      * plan's engine generation: a difference is the plan's first inference of a new stream
      * (after prepare, after a reset), so the adapter resets its engine's own state right

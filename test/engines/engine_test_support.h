@@ -143,9 +143,9 @@ inline std::vector<char> read_model_file(const std::string& path) {
 /// session is prepared on it with an executor of its own. The checks:
 /// - the session's executor is none of the shared slots' (those are made at load, it at the
 ///   prepare);
-/// - with every shared slot claimed by the caller, the session's run claims nothing and runs on
-///   its own executor (a claim would give up at once: the stop signal says stop), and the copies
-///   the executors count land on it alone;
+/// - with every shared slot claimed by the caller, run_own claims nothing and runs on the own
+///   executor, the copies the executors count landing on it alone, and run_shared gives up at
+///   once (the stop signal says stop) instead of falling back on the own executor;
 /// - a call on a claimed slot (run_claimed) runs on that slot's executor, its copies landing
 ///   there and none on the own one;
 /// - every call writes the stream times the gain.
@@ -210,12 +210,16 @@ inline void expect_own_executor_beside_shared_slots(anira_engine engine,
                                          .m_context = nullptr};
     const uint64_t slot_copies = copies_of(slots.executor(0)) + copies_of(slots.executor(1));
     for (int call = 0; call < 2; ++call) {
-        ASSERT_EQ(session->run(context_of(input_tensors, output_tensors), false, stop), ANIRA_OK)
-            << "the session's call claimed a shared slot";
+        ASSERT_EQ(session->run_own(context_of(input_tensors, output_tensors), false), ANIRA_OK);
         ASSERT_NO_FATAL_FAILURE(expect_the_gain("own executor"));
     }
     EXPECT_EQ(copies_of(slots.executor(0)) + copies_of(slots.executor(1)), slot_copies)
         << "a call of the session ran on a shared slot";
+    const uint64_t own_before = copies_of(*own);
+    EXPECT_EQ(session->run_shared(context_of(input_tensors, output_tensors), stop),
+              ANIRA_ERROR_INVALID_STATE)
+        << "every shared slot is held and the thread is told to stop";
+    EXPECT_EQ(copies_of(*own), own_before) << "the shared call ran on the own executor";
 
     const uint64_t own_copies = copies_of(*own);
     ASSERT_EQ(session->run_claimed(context_of(input_tensors, output_tensors), second), ANIRA_OK);
