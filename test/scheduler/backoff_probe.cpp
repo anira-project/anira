@@ -34,9 +34,8 @@
  *   std_spin    (the std shape, libstdc++ only) how long libstdc++'s timed semaphore wait spins
  *               before its backoff policy first reads the clock: 16 rounds of a load and a CPU
  *               pause hint (rounds 1 to 12, x86_64 only) or a sched_yield (bits/atomic_wait.h,
- *               __atomic_spin). Above 4 us the wait never reaches its futex and sleeps half the
- *               time waited so far per round instead (bits/atomic_timed_wait.h,
- *               __timed_backoff_spin_policy; src/utils/NativeSemaphore.h, #281).
+ *               __atomic_spin), the time that decides whether that wait reaches its futex
+ *               (src/utils/NativeSemaphore.h says how, #281).
  *
  * Each event's gap, delay or deadline is its condition's times a factor drawn from [0.5, 1.5),
  * so that no fixed time locks onto a schedule's grid of wake-ups.
@@ -732,8 +731,7 @@ void measure_deadline(Samples& samples,
 #if defined(__GLIBCXX__)
 /// How long libstdc++'s timed semaphore wait spins before its backoff policy first reads the
 /// clock (see the file's comment): __atomic_spin's 16 rounds of the semaphore's load, then a
-/// CPU pause hint in rounds 1 to 12 on x86_64 and a sched_yield in every other round. The policy
-/// hands the wait to the futex only when they took 4 us or less.
+/// CPU pause hint in rounds 1 to 12 on x86_64 and a sched_yield in every other round.
 void measure_std_spin(Samples& samples, const Shape& shape, const Budget& budget) {
     constexpr int k_rounds = 16;
     constexpr int k_relaxed_rounds = 12;  // __atomic_spin_count_relax

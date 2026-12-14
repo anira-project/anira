@@ -265,16 +265,13 @@ What the numbers say beyond the choice:
   timed wait on a semaphore ends on the same tick past its deadline, while a release wakes its
   waiter at once: ``ANIRA_WAIT_BLOCKING`` picks a job up in 0.11 ms or less (p99) there.
 - **A timed wait on a semaphore** (a driver-thread wait for a chunk's completion) sleeps in the
-  operating system's own wait on Linux, Android and Apple platforms: a futex with the deadline on
-  ``CLOCK_MONOTONIC``, a Mach semaphore (``src/utils/NativeSemaphore.h``). It ends at its deadline
-  as late as the kernel's timer allows (about 50 µs on Linux outside the real-time class) and at
-  once for a completion. The standard library's ``std::binary_semaphore``, on which the table's
-  blocking rows of Linux and macOS were measured, sleeps half the time waited so far per round
-  there instead, looking at the deadline only between two sleeps and deaf to a release while it
-  sleeps: libc++ always, libstdc++ once its first 16 spin rounds outlast 4 µs, which they do on
-  the CI's arm64 image. Such a wait ended 0.6 ms past a 1 ms deadline and 7 ms past a 10 ms one
-  on Linux arm64 (p99), 2.9 ms past a 1 ms deadline on macOS (p50), for a completion as for a
-  missed deadline (#281).
+  operating system's own wait on Linux, Android and Apple platforms, a futex or a Mach semaphore:
+  it ends at its deadline as late as the kernel's timer allows (about 50 µs on Linux outside the
+  real-time class) and at once for a completion. The table's blocking rows of Linux and macOS
+  were measured on ``std::binary_semaphore``, whose timed wait ended 0.6 ms past a 1 ms deadline
+  and 7 ms past a 10 ms one on Linux arm64 (p99), and 2.9 ms past a 1 ms deadline on macOS
+  (p50), for a completion as for a missed deadline (#281; ``src/utils/NativeSemaphore.h`` says
+  why).
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
   core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it
