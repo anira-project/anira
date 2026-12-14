@@ -629,7 +629,7 @@ TEST(AbiDriverRatio, ACallWithoutTheAnchorTakesTheLastAnchoredBlock) {
 }
 
 // Under a ratio above 0 the ordinary entry waits whether or not a pool thread is inside its loop,
-// bounded by its deadline (Fares, round 1 of #286): on a context without pool threads, a host
+// bounded by its deadline (the review of #286): on a context without pool threads, a host
 // thread that pumps anira_inference_thread_execute runs the chunk during the wait, and every
 // block is delivered at the latency the ratio sized (none). The wait is the ratio's (counted),
 // and nothing is recorded.
