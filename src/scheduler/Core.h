@@ -552,7 +552,8 @@ public:
      * @return What the pass measured
      * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread is inside its loop
      * (a context without a pool whose host threads do not run; on WebAssembly a pool whose Workers
-     * have not started yet) or when an inference has not completed within k_warm_up_timeout;
+     * have not started yet), at once when every inference thread left its loop while the pass
+     * waits, or when an inference has not completed within k_warm_up_timeout;
      * ANIRA_ERROR_ENGINE when an inference failed (its hook or its engine; the inference thread
      * logged why)
      */

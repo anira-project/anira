@@ -683,15 +683,18 @@ TEST(PlanTable, SynchronizeWaitsForAnEntryInsideItsCall) {
 // it, and the stream goes on with the first plan the table has. The stream stays ordered and
 // complete, every chunk runs the plan it was stamped with, and no chunk is stamped with a slot
 // behind the synchronize of its removal (the address sanitizer would report the stamp of a
-// freed one).
-TEST(PlanTable, TheTableIsReplacedBesideARunningStream) {
+// freed one). The driving thread calls the ordinary entry, or the twin with a finite timeout,
+// which waits for its block alone and leaves its own chunk to a later call (the block rule).
+class PlanTableDriven : public ::testing::TestWithParam<BackgroundDriver::Entry> {};
+
+TEST_P(PlanTableDriven, TheTableIsReplacedBesideARunningStream) {
     constexpr uint32_t k_cycles = 120;
     TableRig rig;
     anira_handler* const h = rig.handler();
     const std::shared_ptr<SessionElement>& session = rig.session();
     ASSERT_NE(session, nullptr);
     StampRecorder& recorder = rig.recorder();
-    BackgroundDriver driver(h, k_hop);
+    BackgroundDriver driver(h, k_hop, GetParam());
     driver.run_free(StampRecorder::k_capacity);
     std::vector<uint32_t> stamped_at_synchronize(k_cycles, 0);
     for (uint32_t cycle = 0; cycle < k_cycles; ++cycle) {
@@ -744,6 +747,16 @@ TEST(PlanTable, TheTableIsReplacedBesideARunningStream) {
                session->m_plans[1]->active_chunks() == 0;
     }));
 }
+
+INSTANTIATE_TEST_SUITE_P(PlanTable,
+                         PlanTableDriven,
+                         ::testing::Values(BackgroundDriver::Entry::Process,
+                                           BackgroundDriver::Entry::ProcessWaitBounded),
+                         [](const ::testing::TestParamInfo<BackgroundDriver::Entry>& info) {
+                             return info.param == BackgroundDriver::Entry::Process
+                                        ? std::string("Process")
+                                        : std::string("ProcessWaitBounded");
+                         });
 
 // The getters and the selection entries beside a table that is replaced under a running
 // stream: eight threads call them all while this one appends and empties slots nobody selects.
