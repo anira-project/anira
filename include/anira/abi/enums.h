@@ -591,8 +591,8 @@ typedef enum anira_delivery {
 } anira_delivery;
 
 /**
- * @brief timeout_ms sentinel of the _wait twins: wait without limit (the v2 set_non_realtime
- * behaviour).
+ * @brief timeout_ms sentinel of the _wait twins: wait without limit, and for every inference in
+ * flight, the call's own included (the v2 set_non_realtime behaviour).
  */
 #define ANIRA_WAIT_FOREVER (-1.0)
 

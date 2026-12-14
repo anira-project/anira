@@ -3974,7 +3974,10 @@ private:
  * rank 0 and is not empty) that leaves its slot out. `delivered` receives the samples written
  * per output (one count for the single forms, one per output slot for the multi forms), or is
  * NULL. The _wait twins wait for the inference the call needs, up to timeout_ms or with
- * ANIRA_WAIT_CONTRACT / ANIRA_WAIT_FOREVER; they are not nonblocking.
+ * ANIRA_WAIT_CONTRACT / ANIRA_WAIT_FOREVER; they are not nonblocking. A finite timeout counts from
+ * the start of the call and ends once the call's block is deliverable (a call without a Streamed
+ * output: once the inferences it submitted are collected); ANIRA_WAIT_FOREVER collects every
+ * inference in flight.
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,

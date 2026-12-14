@@ -372,17 +372,18 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
                                              std::chrono::steady_clock::duration budget,
                                              Core::WaitOutcome& outcome,
                                              const SessionElement::PlanTable* plans) {
+    // A finite budget counts from the call's start: the clock is read before anything moves.
+    const bool forever = budget == std::chrono::steady_clock::duration::max();
+    const Core::Deadline start = forever ? Core::Deadline{} : std::chrono::steady_clock::now();
     load_counts(inputs, m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     process_input(inputs, m_input_counts.data());
     request_output(m_output_counts.data());
+    const size_t in_flight = m_session->m_time_stamps.size();
     submit(plans);
-    // The clock is read after the submit, where the 2.x process() read it.
-    const std::chrono::steady_clock::time_point deadline =
-        budget == std::chrono::steady_clock::duration::max()
-            ? std::chrono::steady_clock::time_point::max()
-            : std::chrono::steady_clock::now() + budget;
-    outcome = Core::new_data_request(m_session, deadline);
+    const size_t formed = m_session->m_time_stamps.size() - in_flight;
+    outcome = forever ? Core::new_data_request(m_session, Core::k_forever)
+                      : wait_for_block(start + budget, formed);
     return process_output(outputs, m_output_counts.data(), inputs, m_input_counts.data());
 }
 
@@ -390,15 +391,16 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
                                               std::chrono::steady_clock::duration budget,
                                               Core::WaitOutcome& outcome,
                                               const SessionElement::PlanTable* plans) {
+    const bool forever = budget == std::chrono::steady_clock::duration::max();
+    const Core::Deadline start = forever ? Core::Deadline{} : std::chrono::steady_clock::now();
     load_counts(m_empty_inputs.data(), m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     request_output(m_output_counts.data());
+    const size_t in_flight = m_session->m_time_stamps.size();
     if (!m_session->m_input_driven) { submit(plans); }
-    const std::chrono::steady_clock::time_point deadline =
-        budget == std::chrono::steady_clock::duration::max()
-            ? std::chrono::steady_clock::time_point::max()
-            : std::chrono::steady_clock::now() + budget;
-    outcome = Core::new_data_request(m_session, deadline);
+    const size_t formed = m_session->m_time_stamps.size() - in_flight;
+    outcome = forever ? Core::new_data_request(m_session, Core::k_forever)
+                      : wait_for_block(start + budget, formed);
     return process_output(outputs,
                           m_output_counts.data(),
                           m_empty_inputs.data(),
@@ -421,9 +423,16 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
     load_counts(m_empty_inputs.data(), m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     request_output(m_output_counts.data());
+    const size_t in_flight = m_session->m_time_stamps.size();
     if (!m_session->m_input_driven) { submit(nullptr); }
+    const size_t formed = m_session->m_time_stamps.size() - in_flight;
     if (m_session->uses_semaphore()) {
-        Core::new_data_request(m_session, wait_until);
+        // A deadline is a bounded wait, the block rule; time_point::max() is none, every chunk.
+        if (wait_until == Core::k_forever) {
+            static_cast<void>(Core::new_data_request(m_session, Core::k_forever));
+        } else {
+            static_cast<void>(wait_for_block(wait_until, formed));
+        }
     } else {
         ANIRA_LOG_RT_ERROR_ONCE(RtSite::WaitWithoutSemaphore,
                                 log_group::k_scheduler,
@@ -453,6 +462,44 @@ std::chrono::steady_clock::duration InferenceManager::wait_budget_of(
         static_cast<double>(reference_samples) / m_session->m_hard.m_host_rate;
     return std::chrono::microseconds(
         static_cast<long>(block_seconds * 1e6 * m_session->m_hard.m_wait_ratio));
+}
+
+Core::WaitOutcome InferenceManager::wait_for_block(Core::Deadline deadline, size_t formed) {
+    // One collection step after another: each waits until the deadline while the call's block
+    // is not deliverable, and only collects what is done once it is. A step that collects
+    // nothing ends the loop: the block is either deliverable then, or it is a miss (a chunk it
+    // needs not done at the deadline, no inference thread, nothing left in flight, a full ring).
+    while (true) {
+        const bool deliverable = block_deliverable(formed);
+        const Core::Collect step =
+            Core::collect_next(m_session, deliverable ? Core::k_no_wait : deadline);
+        if (step == Core::Collect::Collected) { continue; }
+        if (deliverable) { return Core::WaitOutcome::Done; }
+        switch (step) {
+            case Core::Collect::Deadline: return Core::WaitOutcome::Deadline;
+            case Core::Collect::NoThread: return Core::WaitOutcome::NoThread;
+            case Core::Collect::Collected:
+            case Core::Collect::Empty:
+            case Core::Collect::NoRoom: return Core::WaitOutcome::Done;
+        }
+    }
+}
+
+bool InferenceManager::block_deliverable(size_t formed) const {
+    // process_output()'s own test, with the samples its catch-up discards first added to each
+    // requested Streamed output's need: the wait and the delivery agree on every sample.
+    bool requests_stream = false;
+    for (size_t i = 0; i < m_output_counts.size(); ++i) {
+        if (m_session->output_hop(i) == 0 || m_output_counts[i] == 0) { continue; }
+        requests_stream = true;
+        if (m_session->receive_ring(i).available(0) < m_missing_samples[i] + m_output_counts[i]) {
+            return false;
+        }
+    }
+    // A call that requests no Streamed output (a sink, a push, a multi form that pops nothing)
+    // has no block: its wait ends once the chunks it formed are collected. Samples come out in
+    // order and nothing is formed while it waits, so that is when nothing is in flight any more.
+    return requests_stream || formed == 0 || m_session->m_time_stamps.empty();
 }
 
 void InferenceManager::push_data(const anira_tensor* inputs,

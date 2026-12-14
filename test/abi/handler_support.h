@@ -840,8 +840,9 @@ inline RecordCollector::Record find_record(RecordCollector& collector,
  *
  * The entry is anira_handler_process, after which the thread waits for the block's inference
  * through anira_handler_get_available_samples (so the stream is complete: no block misses), or
- * anira_handler_process_wait, which waits inside the call: with the block's engine held on a
- * closed gate the thread is parked inside the entry, its read lease out (inside_call()).
+ * anira_handler_process_wait under ANIRA_WAIT_FOREVER, which waits inside the call for every
+ * chunk in flight, its own included: with the block's engine held on a closed gate the thread is
+ * parked inside the entry, its read lease out (inside_call()).
  *
  * Stepped (step(): so many more blocks, then parked between two calls) or free-running
  * (run_free(), until stop()). The results are read while the thread is parked (wait() returned
@@ -954,6 +955,8 @@ private:
         const size_t before = m_entry == Entry::Process ? available(m_handler) : 0;
         size_t delivered = 0;
         m_inside.store(true, std::memory_order_release);
+        // ANIRA_WAIT_FOREVER: the every-chunk rule waits for the call's own chunk too. A finite
+        // timeout follows the block, and the block of a call is one an earlier call formed.
         const anira_status status =
             m_entry == Entry::Process ? anira_handler_process(m_handler, &io, 0, &io, 0, &delivered)
                                       : anira_handler_process_wait(m_handler,
@@ -962,7 +965,7 @@ private:
                                                                    &io,
                                                                    0,
                                                                    &delivered,
-                                                                   1000.0 * k_wait_s);
+                                                                   ANIRA_WAIT_FOREVER);
         m_inside.store(false, std::memory_order_release);
         m_statuses.push_back(status);
         m_factors.push_back(factor_of(block, expected, index));

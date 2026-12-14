@@ -6822,20 +6822,29 @@ export class AniraBindings {
   }
 
   /**
-   * anira_handler_process that waits for the block's inference: each inference on its
-   * completion word, asleep on its semaphore when the contract's wait_ratio is above 0,
-   * else polling the word with a backoff whose every sleep ends at the deadline at the
-   * latest. A block not completed at the timeout is an on_miss event as in the
-   * ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an inference thread inside its loop
-   * (anira_inference_thread_run_loop, or the core's pool) the call does what the
-   * ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
-   * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
-   * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not
-   * counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from
-   * the driver thread only if the host accepts a wait there; on WebAssembly every wait
-   * spins. Whatever thread calls it is the handler's driver thread for the length of the
-   * call, the wait included: a _wait twin never overlaps another driver-thread entry or
-   * _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
+   * anira_handler_process that waits for the block's inference. A finite timeout (an
+   * explicit one, ANIRA_WAIT_CONTRACT) counts from the start of the call and waits only
+   * until the call's block is deliverable, at most to the timeout: every requested
+   * Streamed output's ring holds the block, and the late samples of a missed block before
+   * it, which the call discards first. Later inferences in flight are not waited for; a
+   * later call collects them when they are done, and a Static output they capture arrives
+   * with that call. A call that requests no Streamed output (a _multi form that pops
+   * nothing, a model without a Streamed output) waits until the inferences it submitted
+   * itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this
+   * call's included. Each inference is waited for on its completion word: asleep on its
+   * semaphore when the contract's wait_ratio is above 0, else polling the word with a
+   * backoff whose every sleep ends at the deadline at the latest. A block not completed
+   * at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED.
+   * Without an inference thread inside its loop (anira_inference_thread_run_loop, or the
+   * core's pool) the call does what the ANIRA_NONBLOCKING entry does, records
+   * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
+   * leaving during a wait is noticed within 10 ms. A host that pumps
+   * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
+   * entries. Accepts a planar tensor. Legal from the driver thread only if the host
+   * accepts a wait there; on WebAssembly every wait spins. Whatever thread calls it is
+   * the handler's driver thread for the length of the call, the wait included: a _wait
+   * twin never overlaps another driver-thread entry or _wait twin of the same handler
+   * (ANIRA_ERROR_CONCURRENT_CALL).
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot, as in anira_handler_process.
@@ -6845,11 +6854,12 @@ export class AniraBindings {
    *   as in for in place.
    * @param out_slot The slot of out: the tensor's position in the model config's output
    *   list; a Streamed tensor, independent of in_slot, as in anira_handler_process.
-   * @param timeout_ms How long to wait for the block's inference: 0 or more milliseconds
-   *   (a value at or above 1e12 is without limit); ANIRA_WAIT_CONTRACT for wait_ratio times
-   *   the duration of this call's block on the anchor, measured by shape[1] of the anchored
-   *   tensor (the 2.x blocking_ratio); ANIRA_WAIT_FOREVER, or any other negative value,
-   *   without limit.
+   * @param timeout_ms How long to wait for the block, counted from the start of the call:
+   *   0 or more milliseconds (a value at or above 1e12 is without limit);
+   *   ANIRA_WAIT_CONTRACT for wait_ratio times the duration of this call's block on the
+   *   anchor, measured by shape[1] of the anchored tensor (the 2.x blocking_ratio);
+   *   ANIRA_WAIT_FOREVER, or any other negative value, without limit and for every
+   *   inference in flight.
    * @returns What the entry writes to delivered. A failed status throws an AniraError.
    * Thread: [any-thread, blocking]
    */
@@ -6932,18 +6942,20 @@ export class AniraBindings {
 
   /**
    * anira_handler_pop_data that waits for the block's inference, as
-   * anira_handler_process_wait does. A block not completed at the timeout is ANIRA_MISSED
-   * (ANIRA_MISS_BYPASS delivers zeros, a pop has no input block to pass through). Accepts
-   * a planar tensor.
+   * anira_handler_process_wait does: a finite timeout until the block is deliverable,
+   * ANIRA_WAIT_FOREVER for every inference in flight. A block not completed at the
+   * timeout is ANIRA_MISSED (ANIRA_MISS_BYPASS delivers zeros, a pop has no input block
+   * to pass through). Accepts a planar tensor.
    *
    * @param handler The handler.
    * @param out The output block of the slot, as in anira_handler_process; shape[1] is the
    *   request.
    * @param slot The slot: the tensor's position in the model config's output list.
-   * @param timeout_ms How long to wait for the block's inference: 0 or more milliseconds
-   *   (a value at or above 1e12 is without limit); ANIRA_WAIT_CONTRACT for wait_ratio times
-   *   the contract's host_block_max duration (a pop has no input block to measure);
-   *   ANIRA_WAIT_FOREVER, or any other negative value, without limit.
+   * @param timeout_ms How long to wait for the block, counted from the start of the call:
+   *   0 or more milliseconds (a value at or above 1e12 is without limit);
+   *   ANIRA_WAIT_CONTRACT for wait_ratio times the contract's host_block_max duration (a
+   *   pop has no input block to measure); ANIRA_WAIT_FOREVER, or any other negative value,
+   *   without limit and for every inference in flight.
    * @returns What the entry writes to delivered. A failed status throws an AniraError.
    * Thread: [any-thread, blocking]
    */
