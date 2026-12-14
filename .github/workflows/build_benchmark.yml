@@ -1,7 +1,8 @@
 name: build_benchmark
 
 # Builds the benchmark executables and runs the Benchmark.* suites in the
-# merge queue; pull requests report only the result stub.
+# merge queue; pull requests report only the result stub. A dispatch also runs
+# the backoff probe (job backoff_probe) on five images.
 
 on:
   # PR runs are stubs: only the result job reports (queue entry requires it);
@@ -93,6 +94,74 @@ jobs:
           # Only the Benchmark.* suites (the unit tests run in build_test), and
           # serially — the test preset's -j4 would distort benchmark timing.
           CTEST_ARGS: "-R ^Benchmark --no-tests=error -j 1"
+
+  # The backoff probe (test/scheduler/backoff_probe.cpp): what each schedule of
+  # BACKOFF_SHAPES gives and costs on the image, as a CSV artifact per leg. On a
+  # dispatch alone, never on a pull request or in the queue, and no gate: the
+  # runners are shared virtual machines, so their numbers rank schedules and
+  # promise no latency. It lives in this workflow because a dispatch reaches a
+  # workflow only when its file is on the default branch: this one is, so a
+  # branch with a new list of shapes dispatches it on its own ref
+  # (contributing/testing.rst). Each Linux image has two legs: the probe as
+  # the runner's user (the scheduler's normal class, as on a machine without
+  # real-time rights) and, on the "-rt" leg, under sudo (SCHED_FIFO for the
+  # probe's threads).
+  backoff_probe:
+    name: backoff probe / ${{ matrix.name }}
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Linux-x86_64, os: ubuntu-24.04, preset: ci-tests-shared, tree: build/ci/tests-shared}
+          - {name: Linux-x86_64-rt, os: ubuntu-24.04, preset: ci-tests-shared, tree: build/ci/tests-shared, sudo: true}
+          - {name: Linux-arm64, os: ubuntu-24.04-arm, preset: ci-tests-shared, tree: build/ci/tests-shared}
+          - {name: Linux-arm64-rt, os: ubuntu-24.04-arm, preset: ci-tests-shared, tree: build/ci/tests-shared, sudo: true}
+          - {name: macOS-arm64, os: macOS-latest, preset: ci-tests-shared, tree: build/ci/tests-shared}
+          - {name: Windows-x86_64, os: windows-latest, preset: windows-msvc-tests-shared, vcvars: x64, tree: build/ci/windows-msvc-shared}
+          - {name: Windows-arm64, os: windows-11-arm, preset: windows-msvc-tests-shared, vcvars: arm64, tree: build/ci/windows-msvc-shared}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      # The schedules measured, as anira_backoff_probe --shape spells them
+      # (immediate:paused:yield:first_sleep_us:factor:cap_us, "library" for
+      # the one the build ships, "blocking" for the reference).
+      BACKOFF_SHAPES: >-
+        library
+        blocking
+        4:32:1:100:1:100
+    steps:
+      - name: get repo
+        uses: actions/checkout@v4
+      - name: setup build tools
+        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.3.16
+      - name: MSVC environment
+        if: matrix.vcvars
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.vcvars }}
+      - name: build
+        uses: tanh-lab/ci-actions/cmake-build@v0.3.16
+        with:
+          PRESET: ${{ matrix.preset }}
+          TARGETS: anira_backoff_probe
+          # The probe runs no engine.
+          CMAKE_BUILD_ARGS: "-DANIRA_WITH_LIBTORCH=OFF -DANIRA_WITH_ONNXRUNTIME=OFF -DANIRA_WITH_LITERT=OFF -DANIRA_WITH_EXECUTORCH=OFF -DANIRA_WITH_TFLITE=OFF"
+      - name: run the probe
+        shell: bash
+        run: |
+          shapes=()
+          for shape in $BACKOFF_SHAPES; do shapes+=(--shape "$shape"); done
+          probe="${{ matrix.tree }}/test/anira_backoff_probe"
+          run=()
+          if [ "${{ matrix.sudo }}" = "true" ]; then run=(sudo); fi
+          "${run[@]}" "$probe" --machine "${{ matrix.name }}" "${shapes[@]}" --out "backoff-${{ matrix.name }}.csv"
+      - name: upload the CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backoff-probe-${{ matrix.name }}
+          path: backoff-*.csv
 
   # The queue's required status for this workflow.
   result:

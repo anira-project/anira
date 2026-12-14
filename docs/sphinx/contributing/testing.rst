@@ -169,6 +169,16 @@ inference threads real-time rights where the numbers should be an audio machine'
 (``ulimit -r`` 0 on Linux) they run in the scheduler's normal class, and a loaded machine delays
 every wake-up by milliseconds.
 
+On CI the probe runs on a dispatch of ``build_benchmark`` alone (job ``backoff_probe``), never on a
+pull request or in the queue: on ``ubuntu-24.04``, ``ubuntu-24.04-arm``, ``macOS-latest``,
+``windows-latest`` and ``windows-11-arm``, each leg measuring the shapes of the job's
+``BACKOFF_SHAPES`` and uploading its CSV as the artifact ``backoff-probe-<leg>``. Each Linux image
+has a second leg, ``-rt``, which runs the probe under ``sudo``, where its threads get
+``SCHED_FIFO``. To measure other shapes, change
+``BACKOFF_SHAPES`` on a branch and dispatch the workflow on that branch's ref (the Actions tab's
+"Run workflow", or ``gh workflow run build_benchmark.yml --ref <branch>``); the benchmark legs run
+too. The runners are shared virtual machines: their numbers rank shapes and promise no latency.
+
 The web package
 ---------------
 
