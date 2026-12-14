@@ -141,6 +141,10 @@ anira_add_test_binary(test_utils WHITE_BOX
 	utils/test_Semaphore.cpp
 	utils/test_Logger.cpp
 )
+# The native semaphore (src/utils/NativeSemaphore.h) exists where it backs anira::Semaphore.
+if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|Android|macOS|iOS)$")
+    target_sources(test_utils PRIVATE utils/test_NativeSemaphore.cpp)
+endif()
 # test_Logger reads its C handlers white-box through test/abi/handler_support.h, which includes
 # the private headers.
 

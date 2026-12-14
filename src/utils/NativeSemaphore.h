@@ -4,8 +4,9 @@
  * own wait, a futex on Linux and Android, a Mach semaphore on Apple platforms, until a release
  * wakes it or its deadline passes.
  *
- * Why not std::counting_semaphore there: neither standard library's timed wait keeps its
- * deadline, and neither wakes for a release once it backs off (#281).
+ * Why not std::counting_semaphore there (#281; the docs, the CHANGELOG and the backoff probe
+ * point here): neither standard library's timed wait keeps its deadline, and neither wakes for a
+ * release once it backs off.
  * - libstdc++ (bits/atomic_timed_wait.h, __timed_waiter::_M_do_wait_until, GCC 11 to 15) first
  *   spins 16 rounds (12 CPU pause hints and 4 sched_yield on x86_64, 16 sched_yield on every
  *   other architecture) and then asks its backoff policy (__timed_backoff_spin_policy), which
@@ -17,7 +18,8 @@
  *   longer than 4 us on the CI's Linux arm64 image, so there every timed wait took that path:
  *   0.6 ms late on a 1 ms wait and 7 ms on a 10 ms one (p99, the backoff probe), for a release
  *   and for a missed deadline alike. On x86_64 the rounds mostly fit; a yield that lets another
- *   thread run sends a wait down the same path there too.
+ *   thread run sends a wait down the same path there too. The probe's std_spin metric times the
+ *   16 rounds.
  * - libc++ (<semaphore>, __thread/poll_with_backoff.h, __thread/timed_backoff_policy.h; LLVM 19,
  *   which Apple's and the NDK's follow) never waits in the kernel at all: try_acquire_until
  *   polls the count, yields from 4 us on, sleeps half the time waited so far from 64 us on
@@ -26,12 +28,13 @@
  *   seen 2.7 ms later.
  *
  * This semaphore never spins and never sleeps by a schedule. A waiter registers in m_waiters,
- * looks at the count, and sleeps in the kernel: on Linux in FUTEX_WAIT_BITSET on the count's own
- * word with the deadline as an absolute CLOCK_MONOTONIC time (std::chrono::steady_clock's clock
- * on Linux, in libstdc++ and libc++ alike), on Apple platforms in semaphore_timedwait for the
- * time left, recomputed after every early return. The kernel ends the sleep at the deadline, as
- * late as its timer allows (on Linux about 50 us for a thread in the normal scheduling class,
- * none in a real-time class). A release adds one to the count and wakes one sleeper (FUTEX_WAKE,
+ * looks at the count, and sleeps in the kernel (KernelWait): on Linux in FUTEX_WAIT_BITSET on the
+ * count's own word with the deadline as an absolute CLOCK_MONOTONIC time
+ * (std::chrono::steady_clock's clock on Linux, in libstdc++ and libc++ alike), on Apple platforms
+ * in semaphore_timedwait for the time left. After every return from the kernel the waiter looks
+ * at the count and then at its clock. The kernel ends the sleep at the deadline, as late as its
+ * timer allows (on Linux about 50 us for a thread in the normal scheduling class, none in a
+ * real-time class). A release adds one to the count and wakes one sleeper (FUTEX_WAKE,
  * semaphore_signal) only when a waiter is registered: without one it is an atomic add and a
  * load, no lock and no system call. Nothing spins on another thread's progress: a waiter that
  * gives up at its deadline leaves without waiting for a release in flight.
@@ -48,89 +51,226 @@
  * again and sleep again while it is 0 and the deadline has not passed. On Apple platforms a
  * signal for a waiter that took the count before it slept, or gave up at its deadline, stays on
  * the Mach semaphore and costs a later sleep one early return, nothing else.
+ *
+ * A broken kernel wait: the Mach semaphore is made with the semaphore, and a kernel that refuses
+ * it fails the construction with std::bad_alloc, as a struct without memory does: the prepare
+ * that builds a session's chunk structs fails, and the C entry returns
+ * ANIRA_ERROR_OUT_OF_MEMORY. A wait the kernel refuses (an unexpected error, such as a futex a
+ * seccomp filter forbids) sleeps k_refused_wait_sleep, never past the deadline, before the
+ * waiter looks at the count again: a poll, not a hot loop.
+ *
+ * Lifetime: release() reads m_waiters, and may wake a sleeper, after it published the count, so
+ * the releasing thread keeps the semaphore alive until release() returns, as for
+ * std::counting_semaphore. A chunk's completer does: its job holds the session, and with it the
+ * chunk's struct.
  */
 #ifndef ANIRA_UTILS_NATIVESEMAPHORE_H
 #define ANIRA_UTILS_NATIVESEMAPHORE_H
 
 #if defined(__APPLE__)
 #include <mach/mach.h>  // mach_task_self, semaphore_*, mach_timespec_t, KERN_*
-#else
+
+#include <new>  // std::bad_alloc
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
 #include <linux/futex.h>  // FUTEX_WAIT_BITSET_PRIVATE, FUTEX_WAKE_PRIVATE, FUTEX_BITSET_MATCH_ANY
 #include <sys/syscall.h>  // SYS_futex
 #include <unistd.h>       // syscall
 
 #include <cerrno>
+#else
+#error "detail::NativeSemaphore waits on a futex (Linux, Android) or a Mach semaphore (Apple) only"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <thread>
+#include <type_traits>
 
 namespace anira::detail {
 
-/// A counting semaphore over the operating system's wait, with std::counting_semaphore's members
-/// (anira::Semaphore's backend on Linux, Android and Apple platforms; see the file's comment).
-class NativeSemaphore {
+/// How one wait in the kernel ended.
+enum class KernelWaitEnd : uint8_t {
+    /// Woken, timed out, interrupted or spurious: the waiter looks at the count, then its clock.
+    Returned,
+    /// The kernel refused the wait (an unexpected error): the waiter did not sleep.
+    Refused,
+};
+
+#if defined(__APPLE__)
+/// The kernel wait of Apple platforms: a Mach semaphore a release signals, which counts a
+/// signal nobody waited for.
+class KernelWait {
 public:
-    /// A count of `initial_count`, which must not be negative.
-    explicit NativeSemaphore(int initial_count) noexcept
-        : m_count(static_cast<uint32_t>(initial_count)) {
-#if defined(__APPLE__)
-        // A failure (no kernel resources) leaves MACH_PORT_NULL: every wait then returns at once
-        // and a timed one polls the count until its deadline.
-        if (semaphore_create(mach_task_self(), &m_kernel, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
-            m_kernel = MACH_PORT_NULL;
+    using Clock = std::chrono::steady_clock;
+
+    /// @throws std::bad_alloc when the kernel refuses the Mach semaphore (no kernel resources)
+    KernelWait() {
+        if (semaphore_create(mach_task_self(), &m_semaphore, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+            throw std::bad_alloc();
         }
-#endif
     }
-    ~NativeSemaphore() {
-#if defined(__APPLE__)
-        if (m_kernel != MACH_PORT_NULL) { semaphore_destroy(mach_task_self(), m_kernel); }
-#endif
+    ~KernelWait() { semaphore_destroy(mach_task_self(), m_semaphore); }
+    KernelWait(const KernelWait&) = delete;
+    KernelWait& operator=(const KernelWait&) = delete;
+    KernelWait(KernelWait&&) = delete;
+    KernelWait& operator=(KernelWait&&) = delete;
+
+    /// Wakes one waiter, or lets the next wait return at once.
+    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept { semaphore_signal(m_semaphore); }
+
+    /// One sleep until a signal, or until `until` at most (none: no deadline).
+    KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/, const Clock::time_point* until) noexcept {
+        kern_return_t result = KERN_SUCCESS;
+        if (until == nullptr) {
+            result = semaphore_wait(m_semaphore);
+        } else {
+            const std::chrono::nanoseconds left = *until - Clock::now();
+            if (left.count() <= 0) { return KernelWaitEnd::Returned; }
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(left);
+            const unsigned int max_seconds = std::numeric_limits<unsigned int>::max();
+            mach_timespec_t timeout{};
+            timeout.tv_sec = seconds.count() >= max_seconds
+                                 ? max_seconds
+                                 : static_cast<unsigned int>(seconds.count());
+            timeout.tv_nsec = static_cast<clock_res_t>((left - seconds).count());
+            result = semaphore_timedwait(m_semaphore, timeout);
+        }
+        if (result == KERN_SUCCESS || result == KERN_OPERATION_TIMED_OUT ||
+            result == KERN_ABORTED) {
+            return KernelWaitEnd::Returned;
+        }
+        return KernelWaitEnd::Refused;
     }
-    NativeSemaphore(const NativeSemaphore&) = delete;
-    NativeSemaphore& operator=(const NativeSemaphore&) = delete;
-    NativeSemaphore(NativeSemaphore&&) = delete;
-    NativeSemaphore& operator=(NativeSemaphore&&) = delete;
+
+private:
+    semaphore_t m_semaphore = MACH_PORT_NULL;
+};
+#else
+/// The kernel wait of Linux and Android: a futex on the semaphore's count, which holds no state
+/// of its own.
+class KernelWait {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    /// Wakes one waiter sleeping on `word`.
+    void wake_one(std::atomic<uint32_t>& word) noexcept {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) syscall() is the futex's only entry
+        syscall(SYS_futex, futex_word(word), FUTEX_WAKE_PRIVATE, 1);
+    }
+
+    /// One sleep while `word` is 0, until a wake, or until `until` at most (none: no deadline).
+    KernelWaitEnd wait(std::atomic<uint32_t>& word, const Clock::time_point* until) noexcept {
+        KernelTimespec deadline{};
+        if (until != nullptr) { deadline = kernel_time(*until); }
+        // FUTEX_WAIT_BITSET's timeout is absolute, and without FUTEX_CLOCK_REALTIME it is a
+        // CLOCK_MONOTONIC time.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) syscall() is the futex's only entry
+        const long result = syscall(SYS_futex,  // NOLINT(google-runtime-int) syscall's type
+                                    futex_word(word),
+                                    FUTEX_WAIT_BITSET_PRIVATE,
+                                    uint32_t{0},
+                                    until != nullptr ? &deadline : nullptr,
+                                    nullptr,
+                                    FUTEX_BITSET_MATCH_ANY);
+        // Woken (by a release, or spuriously), the word moved before the sleep (EAGAIN), a
+        // signal (EINTR), the deadline (ETIMEDOUT).
+        if (result == 0 || errno == EAGAIN || errno == EINTR || errno == ETIMEDOUT) {
+            return KernelWaitEnd::Returned;
+        }
+        return KernelWaitEnd::Refused;
+    }
+
+private:
+    /// The timeout the futex system call takes: the kernel's native timespec, two longs on every
+    /// Linux ABI anira builds for (the 64-bit ones, and the 32-bit ARM and x86 of Android, whose
+    /// SYS_futex takes the 32-bit form).
+    struct KernelTimespec {
+        long m_seconds;      // NOLINT(google-runtime-int) the kernel's type (tv_sec)
+        long m_nanoseconds;  // NOLINT(google-runtime-int) the kernel's type (tv_nsec)
+    };
+
+    /// `until` as an absolute CLOCK_MONOTONIC time. The waiter calls it only for a deadline
+    /// still ahead, so the time is past the clock's start.
+    static KernelTimespec kernel_time(Clock::time_point until) noexcept {
+        using Long = long;  // NOLINT(google-runtime-int) the kernel's type
+        const std::chrono::nanoseconds since_start = until.time_since_epoch();
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(since_start);
+        // Reached on the 32-bit ABIs alone (Android's armeabi-v7a and x86), whose long holds 68
+        // years of seconds, short of the latest time_point (292 years): the latest a long says.
+        if (seconds.count() >= std::numeric_limits<Long>::max()) {
+            return KernelTimespec{.m_seconds = std::numeric_limits<Long>::max(),
+                                  .m_nanoseconds = 0};
+        }
+        return KernelTimespec{.m_seconds = static_cast<Long>(seconds.count()),
+                              .m_nanoseconds = static_cast<Long>((since_start - seconds).count())};
+    }
+
+    static void* futex_word(std::atomic<uint32_t>& word) noexcept {
+        return static_cast<void*>(&word);
+    }
+
+    static_assert(std::atomic<uint32_t>::is_always_lock_free &&
+                      sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+                  "the futex word is the count's 32 bits");
+};
+#endif
+
+/// A counting semaphore over a kernel wait, with std::counting_semaphore's members: the count,
+/// the registration of its waiters and the deadline here, the sleep and the wake in `Kernel`
+/// (KernelWait; the tests put a counting or a refusing one in). See the file's comment.
+template <typename Kernel>
+class BasicNativeSemaphore {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    /// How long a waiter sleeps between two looks at the count when the kernel refuses its wait.
+    static constexpr std::chrono::milliseconds k_refused_wait_sleep{1};
+
+    /// A count of `initial_count`, which must not be negative.
+    /// @throws std::bad_alloc when the kernel refuses the wait's object (Apple platforms)
+    explicit BasicNativeSemaphore(int initial_count) noexcept(
+        std::is_nothrow_default_constructible_v<Kernel>)
+        : m_count(static_cast<uint32_t>(initial_count)) {}
+    ~BasicNativeSemaphore() = default;
+    BasicNativeSemaphore(const BasicNativeSemaphore&) = delete;
+    BasicNativeSemaphore& operator=(const BasicNativeSemaphore&) = delete;
+    BasicNativeSemaphore(BasicNativeSemaphore&&) = delete;
+    BasicNativeSemaphore& operator=(BasicNativeSemaphore&&) = delete;
 
     /// Adds one to the count and wakes one sleeping waiter. Without a registered waiter an
-    /// atomic add and a load: no lock, no system call.
+    /// atomic add and a load: no lock, no system call. The caller keeps the semaphore alive
+    /// until this returns (see the file's comment).
     void release() noexcept {
         m_count.fetch_add(1, std::memory_order::seq_cst);
-        if (m_waiters.load(std::memory_order::seq_cst) != 0) {
-            m_wakes.fetch_add(1, std::memory_order::relaxed);
-            wake_one();
-        }
+        if (m_waiters.load(std::memory_order::seq_cst) != 0) { m_kernel.wake_one(m_count); }
     }
 
     /// Takes one from the count if it is above 0, without waiting: no system call, no yield.
     [[nodiscard]] bool try_acquire() noexcept { return take(std::memory_order::relaxed); }
 
     /// Waits until the count is above 0 and takes one.
-    void acquire() noexcept { (void)wait(nullptr); }
+    void acquire() noexcept { (void)wait_for_unit(nullptr); }
 
     /// Takes one from the count, waiting for a release until `until` at most; whether it took
     /// one. Returns false no earlier than `until`, and as soon after it as the kernel's timer
     /// allows; a deadline that passed already makes it a try_acquire().
-    [[nodiscard]] bool try_acquire_until(std::chrono::steady_clock::time_point until) noexcept {
+    [[nodiscard]] bool try_acquire_until(Clock::time_point until) noexcept {
         if (take(std::memory_order::relaxed)) { return true; }
-        if (std::chrono::steady_clock::now() >= until) { return false; }
-        return wait(&until);
+        if (Clock::now() >= until) { return false; }
+        return wait_for_unit(&until);
     }
 
     /// How many waiters are registered (a test seam).
     [[nodiscard]] uint32_t waiters() const noexcept {
         return m_waiters.load(std::memory_order::seq_cst);
     }
-    /// How many releases found a registered waiter and made the wake's system call (a test seam).
-    [[nodiscard]] uint32_t wakes() const noexcept {
-        return m_wakes.load(std::memory_order::relaxed);
-    }
+    /// The kernel wait (a test seam: a test's kernel counts its calls).
+    [[nodiscard]] const Kernel& kernel() const noexcept { return m_kernel; }
 
 private:
-    using Clock = std::chrono::steady_clock;
-
     bool take(std::memory_order load_order) noexcept {
         uint32_t count = m_count.load(load_order);
         while (count != 0) {
@@ -144,113 +284,39 @@ private:
         return false;
     }
 
-    /// Registers as a waiter and sleeps until it can take one from the count, or until `until`
-    /// passes (none: no deadline). Whether it took one.
-    bool wait(const Clock::time_point* until) noexcept {
+    /// Registers as a waiter and sleeps in the kernel until it can take one from the count, or
+    /// until `until` passes (none: no deadline). Whether it took one.
+    bool wait_for_unit(const Clock::time_point* until) noexcept {
         m_waiters.fetch_add(1, std::memory_order::seq_cst);
         bool taken = false;
-        while (!(taken = take(std::memory_order::seq_cst))) {
-            // Woken, early or late: the count decides, then the deadline.
-            if (!sleep(until)) {
-                taken = take(std::memory_order::seq_cst);
-                break;
+        while (true) {
+            // Every return from the kernel is a hint: the count decides, then the deadline.
+            taken = take(std::memory_order::seq_cst);
+            if (taken) { break; }
+            if (until != nullptr && Clock::now() >= *until) { break; }
+            if (m_kernel.wait(m_count, until) == KernelWaitEnd::Refused) {
+                pause_after_refusal(until);
             }
         }
         m_waiters.fetch_sub(1, std::memory_order::seq_cst);
         return taken;
     }
 
-#if defined(__APPLE__)
-    void wake_one() noexcept { semaphore_signal(m_kernel); }
-
-    /// One sleep on the Mach semaphore, for the time left until `until` (none: until a signal).
-    /// False once `until` has passed.
-    bool sleep(const Clock::time_point* until) noexcept {
-        if (until == nullptr) {
-            semaphore_wait(m_kernel);
-            return true;
-        }
-        const std::chrono::nanoseconds left = *until - Clock::now();
-        if (left.count() <= 0) { return false; }
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(left);
-        const unsigned int max_seconds = std::numeric_limits<unsigned int>::max();
-        mach_timespec_t timeout{};
-        timeout.tv_sec = seconds.count() >= max_seconds
-                             ? max_seconds
-                             : static_cast<unsigned int>(seconds.count());
-        timeout.tv_nsec = static_cast<clock_res_t>((left - seconds).count());
-        // KERN_SUCCESS (a signal), KERN_OPERATION_TIMED_OUT, KERN_ABORTED (an interruption): the
-        // caller looks at the count, then this looks at the clock. Without a kernel semaphore
-        // (see the constructor) the count is polled until the deadline.
-        semaphore_timedwait(m_kernel, timeout);
-        return true;
+    /// The poll's sleep after a wait the kernel refused: k_refused_wait_sleep, none past
+    /// `until`.
+    static void pause_after_refusal(const Clock::time_point* until) noexcept {
+        std::chrono::nanoseconds pause = k_refused_wait_sleep;
+        if (until != nullptr) { pause = std::min(pause, *until - Clock::now()); }
+        if (pause.count() > 0) { std::this_thread::sleep_for(pause); }
     }
 
-    semaphore_t m_kernel = MACH_PORT_NULL;
-#else
-    /// The timeout the futex system call takes: the kernel's native timespec, two longs on every
-    /// Linux ABI anira builds for (the 64-bit ones, and the 32-bit ARM and x86 of Android, whose
-    /// SYS_futex takes the 32-bit form).
-    struct KernelTimespec {
-        long m_seconds;      // NOLINT(google-runtime-int) the kernel's type (tv_sec)
-        long m_nanoseconds;  // NOLINT(google-runtime-int) the kernel's type (tv_nsec)
-    };
-
-    /// `until` as an absolute CLOCK_MONOTONIC time; a time before the clock's start is its start
-    /// (long past), one beyond a long's seconds the latest a long can say.
-    static KernelTimespec kernel_time(Clock::time_point until) noexcept {
-        using Long = long;  // NOLINT(google-runtime-int) the kernel's type
-        const std::chrono::nanoseconds since_start = until.time_since_epoch();
-        if (since_start.count() <= 0) { return KernelTimespec{.m_seconds = 0, .m_nanoseconds = 0}; }
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(since_start);
-        if (seconds.count() >= std::numeric_limits<Long>::max()) {
-            return KernelTimespec{.m_seconds = std::numeric_limits<Long>::max(),
-                                  .m_nanoseconds = 0};
-        }
-        return KernelTimespec{.m_seconds = static_cast<Long>(seconds.count()),
-                              .m_nanoseconds = static_cast<Long>((since_start - seconds).count())};
-    }
-
-    void* futex_word() noexcept { return static_cast<void*>(&m_count); }
-
-    void wake_one() noexcept {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) syscall() is the futex's only entry
-        syscall(SYS_futex, futex_word(), FUTEX_WAKE_PRIVATE, 1);
-    }
-
-    /// One sleep on the count's word while it is 0, until `until` (none: until a wake). False
-    /// once `until` has passed.
-    bool sleep(const Clock::time_point* until) noexcept {
-        KernelTimespec deadline{};
-        if (until != nullptr) { deadline = kernel_time(*until); }
-        // FUTEX_WAIT_BITSET's timeout is absolute, and without FUTEX_CLOCK_REALTIME it is a
-        // CLOCK_MONOTONIC time.
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) syscall() is the futex's only entry
-        const long result = syscall(SYS_futex,  // NOLINT(google-runtime-int) syscall's type
-                                    futex_word(),
-                                    FUTEX_WAIT_BITSET_PRIVATE,
-                                    uint32_t{0},
-                                    until != nullptr ? &deadline : nullptr,
-                                    nullptr,
-                                    FUTEX_BITSET_MATCH_ANY);
-        // Woken (by a release, or spuriously), the count moved before the sleep (EAGAIN), or a
-        // signal (EINTR): the caller looks at the count again.
-        if (result == 0 || errno == EAGAIN || errno == EINTR) { return true; }
-        if (errno == ETIMEDOUT) { return false; }
-        // No other error is expected (a futex refused by a seccomp filter would be one): a timed
-        // wait then polls the count until its deadline rather than past it.
-        return until == nullptr || Clock::now() < *until;
-    }
-
-    static_assert(std::atomic<uint32_t>::is_always_lock_free &&
-                      sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
-                  "the futex word is the count's 32 bits");
-#endif
-
+    [[no_unique_address]] Kernel m_kernel;
     std::atomic<uint32_t> m_count;
     std::atomic<uint32_t> m_waiters{0};
-    std::atomic<uint32_t> m_wakes{0};
 };
+
+/// anira::Semaphore's backend on Linux, Android and Apple platforms.
+using NativeSemaphore = BasicNativeSemaphore<KernelWait>;
 
 }  // namespace anira::detail
 

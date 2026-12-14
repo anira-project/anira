@@ -1,7 +1,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdint>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -11,8 +10,8 @@ using namespace anira;
 
 // These tests exercise whichever backend anira::Semaphore selected at compile time:
 // detail::NativeSemaphore on Linux, Android and Apple platforms, std::binary_semaphore
-// elsewhere. The observable behavior is expected to be identical for all of them. The
-// NativeSemaphoreTest cases at the end look inside the native backend.
+// elsewhere. The observable behavior is expected to be identical for all of them.
+// test_NativeSemaphore.cpp looks inside the native backend.
 
 namespace {
 
@@ -174,120 +173,3 @@ TEST(SemaphoreTest, TimedWaitsLoseNoRelease) {
     partner.join();
     EXPECT_FALSE(missed.load());
 }
-
-#if ANIRA_NATIVE_SEMAPHORE
-
-#include "utils/NativeSemaphore.h"
-
-using anira::detail::NativeSemaphore;
-
-namespace {
-
-// Spins until `count` waiters are registered on `sem`, then gives them the time to fall asleep
-// in the kernel, so that a release after it wakes a sleeper.
-void until_waiters_sleep(const NativeSemaphore& sem, uint32_t count) {
-    while (sem.waiters() != count) { std::this_thread::yield(); }
-    std::this_thread::sleep_for(k_release_after);
-}
-
-}  // namespace
-
-// Nobody waits: a release is an add, no wake's system call.
-TEST(NativeSemaphoreTest, AReleaseWithoutAWaiterMakesNoSystemCall) {
-    NativeSemaphore sem{0};
-    sem.release();
-    sem.release();
-    EXPECT_EQ(sem.wakes(), 0U);
-    EXPECT_TRUE(sem.try_acquire());
-    EXPECT_TRUE(sem.try_acquire());
-    EXPECT_FALSE(sem.try_acquire());
-}
-
-// A release during a timed wait: the waiter registered, the release wakes it
-// with one system call, and the wait returns long before its deadline.
-TEST(NativeSemaphoreTest, AReleaseWakesARegisteredWaiter) {
-    NativeSemaphore sem{0};
-    const auto start = Clock::now();
-    bool acquired = false;
-    std::thread waiter([&] { acquired = sem.try_acquire_until(start + k_far); });
-    until_waiters_sleep(sem, 1);
-    sem.release();
-    waiter.join();
-    const auto elapsed = Clock::now() - start;
-
-    EXPECT_TRUE(acquired);
-    EXPECT_LT(elapsed, k_woken_within);
-    EXPECT_EQ(sem.wakes(), 1U);
-    EXPECT_EQ(sem.waiters(), 0U);
-}
-
-// A missed deadline leaves no registration behind: the next release makes no
-// system call, and its count waits for the next acquire.
-TEST(NativeSemaphoreTest, AMissedDeadlineLeavesNoWaiter) {
-    NativeSemaphore sem{0};
-    const auto deadline = Clock::now() + std::chrono::milliseconds(5);
-    EXPECT_FALSE(sem.try_acquire_until(deadline));
-    EXPECT_GE(Clock::now(), deadline);
-    EXPECT_EQ(sem.waiters(), 0U);
-    sem.release();
-    EXPECT_EQ(sem.wakes(), 0U);
-    EXPECT_TRUE(sem.try_acquire());
-}
-
-// A deadline that passed already registers nobody.
-TEST(NativeSemaphoreTest, APastDeadlineRegistersNobody) {
-    NativeSemaphore sem{0};
-    EXPECT_FALSE(sem.try_acquire_until(Clock::now() - std::chrono::seconds(1)));
-    EXPECT_FALSE(sem.try_acquire_until(Clock::time_point{}));
-    EXPECT_EQ(sem.waiters(), 0U);
-}
-
-// The semaphore counts: two sleeping waiters, two releases, both take one, and
-// each release finds a waiter to wake (the second waiter stays registered until
-// the second release).
-TEST(NativeSemaphoreTest, TwoWaitersTakeTwoReleases) {
-    NativeSemaphore sem{0};
-    const auto deadline = Clock::now() + k_far;
-    bool first = false;
-    bool second = false;
-    std::thread one([&] { first = sem.try_acquire_until(deadline); });
-    std::thread two([&] { second = sem.try_acquire_until(deadline); });
-    until_waiters_sleep(sem, 2);
-    sem.release();
-    sem.release();
-    one.join();
-    two.join();
-
-    EXPECT_TRUE(first);
-    EXPECT_TRUE(second);
-    EXPECT_FALSE(sem.try_acquire());
-    EXPECT_EQ(sem.wakes(), 2U);
-    EXPECT_EQ(sem.waiters(), 0U);
-}
-
-// The latest deadline steady_clock can name is a wait without a deadline, and a
-// release ends it (the timeout's seconds are clamped to what the kernel takes).
-TEST(NativeSemaphoreTest, TheLatestDeadlineWaitsForARelease) {
-    NativeSemaphore sem{0};
-    bool acquired = false;
-    std::thread waiter([&] { acquired = sem.try_acquire_until(Clock::time_point::max()); });
-    until_waiters_sleep(sem, 1);
-    sem.release();
-    waiter.join();
-    EXPECT_TRUE(acquired);
-    EXPECT_EQ(sem.wakes(), 1U);
-}
-
-// acquire() sleeps until a release.
-TEST(NativeSemaphoreTest, AcquireSleepsUntilARelease) {
-    NativeSemaphore sem{0};
-    std::thread waiter([&sem] { sem.acquire(); });
-    until_waiters_sleep(sem, 1);
-    sem.release();
-    waiter.join();
-    EXPECT_EQ(sem.wakes(), 1U);
-    EXPECT_EQ(sem.waiters(), 0U);
-    EXPECT_FALSE(sem.try_acquire());
-}
-
-#endif  // ANIRA_NATIVE_SEMAPHORE
