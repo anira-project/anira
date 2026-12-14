@@ -433,6 +433,12 @@ target_sources(anira_objects
 
         # System
 )
+# Windows: the high-resolution timer the backoff's sleeps end by (src/utils/HighResolutionTimer.h).
+# Every line of the file is Windows code, so another platform does not compile it.
+if(TANH_OPERATING_SYSTEM STREQUAL "Windows")
+    target_sources(anira_objects PRIVATE
+        src/utils/HighResolutionTimer.cpp)
+endif()
 
 # include the public headers of the anira library in the top-level project include directory
 target_include_directories(anira_objects

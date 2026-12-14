@@ -5,6 +5,10 @@
 #include "gtest/gtest.h"
 #include "utils/Backoff.h"
 
+#if defined(_WIN32)
+#include "utils/HighResolutionTimer.h"
+#endif
+
 using anira::detail::Backoff;
 using anira::detail::BackoffSchedule;
 using anira::detail::k_backoff_schedule;
@@ -12,8 +16,9 @@ using std::chrono::microseconds;
 using std::chrono::nanoseconds;
 
 // The steps of a Backoff by counts: how many pauses each phase takes and the sleeps of the last
-// phase, in order (Backoff::next_sleep() before each pause). Nothing here reads a clock; the
-// last phase's pauses do sleep, for the few microseconds the schedules below ask for.
+// phase, in order (Backoff::next_sleep() before each pause). Nothing here reads a clock but
+// AOneMillisecondSleepEndsCloseToIt; the last phase's pauses do sleep, for the few microseconds
+// the schedules below ask for.
 
 namespace {
 
@@ -71,6 +76,41 @@ TEST(Backoff, AFactorOfOneSleepsTheFirstSleepEveryTime) {
     Backoff capped(
         BackoffSchedule{.m_first_sleep = microseconds(9), .m_factor = 2, .m_cap = microseconds(5)});
     EXPECT_EQ(sleeps(capped, 2), std::vector<nanoseconds>(2, microseconds(5)));
+}
+
+// A sleep of the last phase (detail::sleep_for) lasts at least about its time, and on Windows, on
+// the thread's high-resolution timer (as an inference thread has one), ends close to it instead
+// of on the system's 15.6 ms tick (#282). The one bound on a time in these suites, so a loose
+// one: the median of 11 sleeps of 1 ms under 8 ms, which a tick-bound sleep (15-16 ms each) never
+// meets. Where Windows has no high-resolution timer (before Windows 10 1803) only the lower
+// bound holds.
+TEST(Backoff, AOneMillisecondSleepEndsCloseToIt) {
+    constexpr int k_sleeps = 11;
+    constexpr auto k_sleep = std::chrono::milliseconds(1);
+#if defined(_WIN32)
+    anira::detail::HighResolutionTimer timer;
+    ASSERT_TRUE(timer.valid());
+    const anira::detail::HighResolutionTimer::ThreadScope scope(timer);
+#endif
+    Backoff backoff(BackoffSchedule{.m_first_sleep = k_sleep, .m_factor = 1, .m_cap = k_sleep});
+    ASSERT_TRUE(backoff.in_last_phase());
+    std::vector<nanoseconds> slept;
+    for (int i = 0; i < k_sleeps; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        backoff.pause();
+        slept.emplace_back(std::chrono::steady_clock::now() - start);
+    }
+    std::ranges::sort(slept);
+    const nanoseconds median = slept[k_sleeps / 2];
+    // The high-resolution timer's due time is in the system's interrupt time, which may run a
+    // little apart from the steady clock: a tenth of the sleep of slack below.
+    EXPECT_GE(median, k_sleep - microseconds(100));
+#if defined(_WIN32)
+    if (timer.is_high_resolution()) {
+        EXPECT_LT(median, std::chrono::milliseconds(8))
+            << "the sleep ended on the system's timer tick, not on the high-resolution timer";
+    }
+#endif
 }
 
 // A default Backoff runs the library's schedule: its spin phases, then its first sleep, each

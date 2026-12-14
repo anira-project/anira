@@ -29,6 +29,10 @@
 #include "../platform/emscripten/em_worker.h"
 #endif
 
+#if defined(_WIN32)
+#include "../utils/HighResolutionTimer.h"
+#endif
+
 namespace anira {
 
 namespace {
@@ -237,6 +241,14 @@ bool InferenceThread::is_in_loop() const {
 }
 
 void InferenceThread::run_loop() {
+#if defined(_WIN32)
+    // Windows: the timer this thread's backoffs sleep on (detail::sleep_for), the idle wait's and
+    // the engine room's claim loop's, so that a sleep ends close to its time instead of on the
+    // system's 15.6 ms tick (src/utils/HighResolutionTimer.h). Made here, before the loop, so no
+    // wait makes one; a host thread lent to the pool gets its own for the loop's life too.
+    detail::HighResolutionTimer timer;
+    const detail::HighResolutionTimer::ThreadScope timer_scope(timer);
+#endif
     // Count this thread as inside its loop, and mark the exit on the object, on every
     // platform: natively the active count, everywhere what release_core_if_idle() and
     // (on WebAssembly) the destroy of a user-driven thread consult.
