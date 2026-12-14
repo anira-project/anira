@@ -423,38 +423,44 @@ As measured, no built-in engine qualifies: each one's call allocates inside the 
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 8 70
+   :widths: 20 6 62 12
 
    * - Engine (version)
      - Flag
      - What the call allocates or locks
+     - Follow-up
    * - ONNX Runtime 1.26.0
      - no
      - ``Ort::Value::CreateTensor`` per slot and call (an ``OrtValue`` over the chunk's memory);
        ``Session::Run`` allocates its execution frame and its feed names, and locks the session's
        memory-pattern mutex and the CPU arena's.
+     - `#273 <https://github.com/anira-project/anira/issues/273>`_
    * - LibTorch 2.12.0
      - no
      - ``torch::from_blob`` per input; the TorchScript method's call (a copy of the argument list,
        the interpreter's frames, every intermediate and result tensor through c10's CPU allocator,
        and mutexes); a thread's first call initialises the thread's intra-op settings
        (``at::init_num_threads``).
+     - `#274 <https://github.com/anira-project/anira/issues/274>`_
    * - LiteRT 2.1.5
      - no
      - ``LiteRtRunCompiledModel`` (the buffer lists, each buffer's registration with a formatted
        string, the XNNPACK delegate's mutex); ``LiteRtCreateTensorBufferFromHostMemory`` for a chunk
        memory the executor has not seen yet.
+     - `#275 <https://github.com/anira-project/anira/issues/275>`_
    * - TensorFlow Lite 2.17.0
      - no
      - The invoke's kernels resize their temporaries on every call (the reductions and the
        concatenation of the bundled models), so it depends on the model, and the flag is never per
        model.
+     - `#276 <https://github.com/anira-project/anira/issues/276>`_
    * - ExecuTorch 1.3.1
      - no
      - ``Module::execute`` returns the outputs in a new ``std::vector``; a kernel outside the
        XNNPACK delegate (the CNN's ``where`` and ``slice_copy``) reaches ``parallel_for``, which
        locks the thread pool's mutex though the pool has no worker. The rest of the method's
        execution (XNNPACK, one workspace per executor) ran clean.
+     - `#277 <https://github.com/anira-project/anira/issues/277>`_
 
 The registered engines anira ships with the flag, ``BypassEngine`` (``extras/models/BypassEngine.h``),
 the benchmark's ``ClearEngine`` and the 2.x ``PassthroughEngine`` (``anira/compat/v2.hpp``), run the
