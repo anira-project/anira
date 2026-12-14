@@ -742,7 +742,9 @@ public:
      * any other point waits until it passes (one in the past reads the word once more)
      * @return Done, Deadline (not done at the deadline), or NoThread
      *
-     * @note Not real-time safe for as long as it waits; under k_no_wait one acquire load.
+     * @note Not real-time safe for as long as it waits, and the wait runs outside
+     * RealtimeSanitizer's scope (detail::RtsanExempt): an ordinary Hard entry, ANIRA_NONBLOCKING,
+     * waits here under a driver ratio above 0. Under k_no_wait one acquire load.
      */
     static WaitOutcome wait_for_chunk(const std::shared_ptr<SessionElement>& session,
                                       SessionElement::ThreadSafeStruct& chunk,

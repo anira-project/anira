@@ -1,9 +1,12 @@
-// anira/abi/handler.h: the _wait twins over a generator engine on the custom row.
-// ANIRA_WAIT_CONTRACT reproduces the 2.x blocking_ratio deadline, ANIRA_WAIT_FOREVER makes the
-// generator deterministic, an explicit timeout is a miss and not a refusal, and a twin without
-// an active inference thread refuses with ANIRA_ERROR_INVALID_STATE after running its
-// nonblocking stem. The twins are not ANIRA_NONBLOCKING: these cases run under RTSan. The block
-// rule (a finite timeout waits for its block alone) has its own cases at the end.
+// anira/abi/handler.h: the _wait twins over a generator engine on the custom row, and the
+// ordinary entries' wait under a driver_ratio above 0. The ordinary entry under driver_ratio 1
+// reproduces the 2.x blocking_ratio deadline (#264: where the alpha's twins took
+// ANIRA_WAIT_CONTRACT), ANIRA_WAIT_FOREVER makes the generator deterministic, an explicit timeout
+// is a miss and not a refusal, and a twin without an active inference thread refuses with
+// ANIRA_ERROR_INVALID_STATE after running its nonblocking stem. The twins are not
+// ANIRA_NONBLOCKING, and the ordinary entries' wait runs outside RealtimeSanitizer's scope: these
+// cases run under RTSan. The block rule (a finite timeout waits for its block alone) has its own
+// cases at the end.
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/handler.h>
@@ -46,6 +49,8 @@ using anira_test::RecordCollector;
 using anira_test::SleepingParamFillEngine;
 
 constexpr size_t k_hop = 2048;
+/// The timeout argument that makes a helper call the ordinary entry instead of its twin.
+constexpr double k_ordinary = std::numeric_limits<double>::quiet_NaN();
 constexpr int k_thread_timeout_s = 30;
 
 /// The NONE entry alone: the custom row is the generator's only plan.
@@ -56,8 +61,9 @@ std::vector<anira_backend_id> none_only() {
              .engine_id = anira_test::k_custom}};
 }
 
-/// One pull through anira_handler_process_multi_wait over planar float32 tensors: the
-/// parameter travels with the multi form ([1, 4], a Static slot), the stream comes back in `out`.
+/// One pull through anira_handler_process_multi_wait over planar float32 tensors, or through
+/// the ordinary anira_handler_process_multi when `timeout_ms` is NaN: the parameter travels with
+/// the multi form ([1, 4], a Static slot), the stream comes back in `out`.
 struct Pull {
     anira_status m_status = ANIRA_OK;
     size_t m_received = 0;   ///< the samples of a delivered block (ANIRA_OK), else 0
@@ -76,8 +82,15 @@ Pull pull(anira_handler* handler, float param, std::vector<float>& out, double t
     std::array<size_t, 1> delivered{7};
     Pull result;
     const auto start = std::chrono::steady_clock::now();
-    result.m_status =
-        anira_handler_process_multi_wait(handler, &in, 1, &outs, 1, delivered.data(), timeout_ms);
+    result.m_status = std::isnan(timeout_ms)
+                          ? anira_handler_process_multi(handler, &in, 1, &outs, 1, delivered.data())
+                          : anira_handler_process_multi_wait(handler,
+                                                             &in,
+                                                             1,
+                                                             &outs,
+                                                             1,
+                                                             delivered.data(),
+                                                             timeout_ms);
     result.m_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
     result.m_delivered = delivered[0];
@@ -90,16 +103,17 @@ Pull pull(anira_handler* handler, float param, std::vector<float>& out, double t
 }
 
 /// The port of test_OneSidedStreaming's drive_blocking_generator: a generator with
-/// driver_ratio 1 pulled through ANIRA_WAIT_CONTRACT for `blocks` host blocks by an engine
-/// that sleeps `sleep_us` per inference (`first_sleep_us` for its very first one). A starved
-/// pull is tolerated as long as the twin demonstrably waited for the reference stream's
-/// deadline; the block is then pulled again with its full demand. The delivered samples are
-/// checked against the parameter range the starvation lag allows.
-void drive_contract_wait(int first_sleep_us,
-                         int sleep_us,
-                         size_t host_block,
-                         size_t blocks,
-                         int& starved) {
+/// driver_ratio 1 pulled through the ordinary multi entry (which waits by the ratio, where the
+/// alpha's twin took ANIRA_WAIT_CONTRACT) for `blocks` host blocks by an engine that sleeps
+/// `sleep_us` per inference (`first_sleep_us` for its very first one). A starved pull is
+/// tolerated as long as the entry demonstrably waited for the reference stream's deadline; the
+/// block is then pulled again with its full demand. The delivered samples are checked against
+/// the parameter range the starvation lag allows.
+void drive_ratio_wait(int first_sleep_us,
+                      int sleep_us,
+                      size_t host_block,
+                      size_t blocks,
+                      int& starved) {
     const Context context;
     const std::vector<anira_backend_id> none = none_only();
     SleepingParamFillEngine generator;
@@ -137,7 +151,7 @@ void drive_contract_wait(int first_sleep_us,
             // Every call is a pull, a starved one included: one hop per k_hop demanded
             // samples, capturing the parameter current at that pull.
             while ((submitted.size() + 1) * k_hop <= demand + n) { submitted.push_back(param); }
-            const Pull result = pull(h, param, out, ANIRA_WAIT_CONTRACT);
+            const Pull result = pull(h, param, out, k_ordinary);
             received = result.m_received;
             if (received == n) {
                 ASSERT_EQ(result.m_status, ANIRA_OK) << "block " << block;
@@ -171,29 +185,29 @@ class AbiHandlerWaitRatio : public ::testing::TestWithParam<double> {};
 
 }  // namespace
 
-TEST(AbiHandlerWait, ContractReproducesTheBlockingRatioDeadline) {
+TEST(AbiHandlerWait, TheRatioReproducesTheBlockingRatioDeadline) {
     // The engine sleeps 1 ms per inference: far shorter than the 85 ms deadline of a
     // 4096-sample block, so every pull is expected to succeed; a loaded runner may still
-    // starve one, which drive_contract_wait tolerates.
+    // starve one, which drive_ratio_wait tolerates.
     int starved = 0;
-    drive_contract_wait(/*first_sleep_us=*/0,
-                        /*sleep_us=*/1000,
-                        /*host_block=*/4096,
-                        /*blocks=*/20,
-                        starved);
+    drive_ratio_wait(/*first_sleep_us=*/0,
+                     /*sleep_us=*/1000,
+                     /*host_block=*/4096,
+                     /*blocks=*/20,
+                     starved);
     RecordProperty("starved_pops", starved);
 }
 
-TEST(AbiHandlerWait, StarvedContractWaitIsRetriedWithFullDemand) {
+TEST(AbiHandlerWait, AStarvedRatioWaitIsRetriedWithFullDemand) {
     // The first inference stalls for 500 ms against a 341 ms deadline (a 16384-sample
     // block): the first pull starves whatever the runner does, and the retry pulls the block
     // again with its full demand.
     int starved = 0;
-    drive_contract_wait(/*first_sleep_us=*/500000,
-                        /*sleep_us=*/1000,
-                        /*host_block=*/16384,
-                        /*blocks=*/3,
-                        starved);
+    drive_ratio_wait(/*first_sleep_us=*/500000,
+                     /*sleep_us=*/1000,
+                     /*host_block=*/16384,
+                     /*blocks=*/3,
+                     starved);
     EXPECT_GT(starved, 0) << "a 500 ms stall must starve the first pull of a 341 ms deadline";
     RecordProperty("starved_pops", starved);
 }
@@ -358,8 +372,9 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
         EXPECT_GE(huge.m_elapsed, std::chrono::milliseconds(100)) << "it waited for the stall";
     }
     {
-        // ANIRA_WAIT_CONTRACT on the pop twin is driver_ratio x host_block_max / host_rate: about
-        // the block's duration on a stalled block.
+        // The ordinary pop under driver_ratio 1 waits driver_ratio x host_block_max / host_rate
+        // (where the alpha's pop twin took ANIRA_WAIT_CONTRACT): about the block's duration on
+        // a stalled block.
         SleepingParamFillEngine generator;
         generator.m_first_sleep_us = 1000000;
         generator.m_sleep_us = 1000000;
@@ -373,14 +388,12 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
         const anira_tensor popped = anira_test::planar_f32(out_ch.data(), 1, k_hop);
         size_t delivered = 0;
         if (anira_handler_get_latency(h, 0) > 0) {
-            EXPECT_EQ(anira_handler_pop_data_wait(h, &popped, 0, &delivered, ANIRA_WAIT_CONTRACT),
-                      ANIRA_OK)
+            EXPECT_EQ(anira_handler_pop_data(h, &popped, 0, &delivered), ANIRA_OK)
                 << "the priming block";
             EXPECT_EQ(delivered, k_hop) << "the priming block";
         }
         const auto start = std::chrono::steady_clock::now();
-        EXPECT_EQ(anira_handler_pop_data_wait(h, &popped, 0, &delivered, ANIRA_WAIT_CONTRACT),
-                  ANIRA_MISSED);
+        EXPECT_EQ(anira_handler_pop_data(h, &popped, 0, &delivered), ANIRA_MISSED);
         EXPECT_EQ(delivered, 0U);
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start);
@@ -433,8 +446,7 @@ TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
     const std::array<float*, 1> out_ch{out.data()};
     const anira_tensor io = anira_test::planar_f32(out_ch.data(), 1, k_hop);
     size_t delivered = 7;
-    EXPECT_EQ(anira_handler_pop_data_wait(h, &io, 0, &delivered, ANIRA_WAIT_CONTRACT),
-              ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(anira_handler_pop_data_wait(h, &io, 0, &delivered, 20.0), ANIRA_ERROR_INVALID_STATE);
     expect_stem_count(delivered, "the pop twin's stem");
     anira_drain_log();
 #ifdef ENABLE_LOGGING
@@ -475,12 +487,13 @@ INSTANTIATE_TEST_SUITE_P(WaitRatio, AbiHandlerWaitRatio, ::testing::Values(0.0, 
 
 // ---- the block rule (#263) -------------------------------------------------------------------
 // A wait with a deadline waits until the call's block is deliverable, at most to the deadline;
-// a wait without one (ANIRA_WAIT_FOREVER) collects every chunk in flight; an ordinary call never
-// waits, and a call that requests no Streamed output waits only in a _wait twin, for the chunks
-// it formed. Counts and orders: a gate engine holds the chunks, the semaphore's call counts
-// (anira::Semaphore::waits) say whether a call slept, and a chunk that must be waited for is
-// released by a thread of its own once the driver thread sleeps on it. Every case runs under a
-// driver ratio, so a wait sleeps on the chunk's semaphore and registers as its waiter.
+// a wait without one (ANIRA_WAIT_FOREVER) collects every chunk in flight; an ordinary call waits
+// by the same rule under the driver ratio (#264, its own cases in test_DriverRatio.cpp), and a call
+// that requests no Streamed output waits only in a _wait twin, for the chunks it formed. Counts and
+// orders: a gate engine holds the chunks, the semaphore's call counts (anira::Semaphore::waits) say
+// whether a call slept, and a chunk that must be waited for is released by a thread of its own once
+// the driver thread sleeps on it. Every case runs under a driver ratio, so a wait sleeps on the
+// chunk's semaphore and registers as its waiter.
 
 namespace {
 
@@ -585,8 +598,6 @@ Block process(anira_handler* handler, const std::vector<float>& in, double timeo
     return result;
 }
 
-constexpr double k_ordinary = std::numeric_limits<double>::quiet_NaN();
-
 /// The mono stream on a gate engine, prepared under `hard` (one host block of a hop under the
 /// driver ratio unless the case says otherwise).
 struct BlockRig {
@@ -622,9 +633,10 @@ anira::ModelConfig sink_model() {
 
 }  // namespace
 
-// The ordinary entries read the completion words alone: whatever they collect, under a wait
-// ratio too, and across a reset whose stale chunks a later call reclaims, no semaphore is
-// called (#249's yield came from the semaphore the collection polled).
+// A collection that does not wait reads the completion words alone: whatever the ordinary
+// entries collect, under a driver ratio too (each call's block is done before the call, so none
+// waits), and across a reset whose stale chunks a later call reclaims, no semaphore is called
+// (#249's yield came from the semaphore the collection polled).
 TEST(AbiHandlerBlockRule, ANonWaitingCollectionCallsNoSemaphore) {
     BlockRig rig(anira_test::mono_stream_model());
     ASSERT_NE(rig.m_session, nullptr);

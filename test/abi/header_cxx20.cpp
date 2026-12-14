@@ -771,9 +771,7 @@ int anira_header_cxx20_probe() {
                     ANIRA_OK
                 ? 1
                 : 0;
-        checks += handler.process_wait(waited_slots, waited_slots, ANIRA_WAIT_CONTRACT) == ANIRA_OK
-                      ? 1
-                      : 0;
+        checks += handler.process_wait(waited_slots, waited_slots, 10.0) == ANIRA_OK ? 1 : 0;
         checks += handler.pop_data_wait(waited_block, 0, 10.0) == ANIRA_OK ? 1 : 0;
         checks += handler.pop_data_wait(waited_slots, 10.0, &waited) == ANIRA_OK ? 1 : 0;
         checks += handler.native() != nullptr ? 1 : 0;

@@ -162,8 +162,8 @@ for every stream's ring), but
 
 * ``ANIRA_MISS_BYPASS`` passes the input through only on the call that carries the anchored
   slot: the other node gets zeros on a miss;
-* the wait credit of ``ANIRA_WAIT_CONTRACT`` (the ``_wait`` forms' budget from the anchored
-  tensor) is never taken for the other call;
+* the driver ratio's wait (its deadline measured on the anchored tensor) is never made for the
+  other call;
 * an ``anira_miss_fn`` is called once per node, each time with one slot, instead of once per
   block with all of them.
 

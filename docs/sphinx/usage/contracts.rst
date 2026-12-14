@@ -286,11 +286,11 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   0 to 1. ``ANIRA_DRIVER_RATIO_AUTO``, the default (``"auto"`` in the file, or no key), is resolved
   by the prepare: to 0 under worker execution. ``get_driver_ratio()``
   (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
-  was set. A ``_wait`` entry waits that share of its block for its inference under
-  ``ANIRA_WAIT_CONTRACT`` (:ref:`usage-wait`); the ``ANIRA_NONBLOCKING`` entries never wait. It
-  selects the completion primitive at prepare (a semaphore above 0, a backoff poll otherwise), and
-  the latency counts the wait credit whether or not the host calls a ``_wait`` entry
-  (:doc:`../latency`). It replaces the alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
+  was set. Above 0 the ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
+  to that share of its period (a pop: of ``host_block_max``'s), and the latency counts on that wait
+  (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
+  never waits. It selects the completion primitive at prepare (a semaphore above 0, a backoff poll
+  otherwise). It replaces the alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per
   Streamed tensor, by canonical name, where it differs from the model's. Nothing converts: it needs
   a processor that converts (:ref:`usage-dtypes`).

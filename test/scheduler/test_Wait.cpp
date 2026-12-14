@@ -197,12 +197,13 @@ struct WaitRig {
         m_session = anira_test::session_of(m_handler.m_handler);
     }
 
-    /// One ordinary process call of a block of ones.
-    anira_status process() {
+    /// One push of a block of ones: it forms one chunk and never waits (a process call under the
+    /// driver ratio would wait for its block, #264).
+    anira_status push() {
         std::vector<float> block(anira_test::k_block, 1.0F);
         const std::array<float*, 1> planes{block.data()};
-        const anira_tensor io = anira_test::planar_f32(planes.data(), 1, anira_test::k_block);
-        return anira_handler_process(m_handler.m_handler, &io, 0, &io, 0, nullptr);
+        const anira_tensor in = anira_test::planar_f32(planes.data(), 1, anira_test::k_block);
+        return anira_handler_push_data(m_handler.m_handler, &in, 0);
     }
 
     /// The struct of the oldest chunk in flight (the collection's next one), or none.
@@ -238,7 +239,7 @@ TEST_P(WaitForChunk, UnderNoWaitReadsTheWordAlone) {
     WaitRig rig(GetParam());
     ASSERT_NE(rig.m_session, nullptr);
     rig.m_gate.m_open.store(false);
-    ASSERT_FALSE(ANIRA_FAILED(rig.process()));
+    ASSERT_FALSE(ANIRA_FAILED(rig.push()));
     SessionElement::ThreadSafeStruct* const chunk = rig.oldest();
     ASSERT_NE(chunk, nullptr) << "the call formed a chunk";
     EXPECT_EQ(Core::wait_for_chunk(rig.m_session, *chunk, Core::k_no_wait),
@@ -262,7 +263,7 @@ TEST_P(WaitForChunk, ADeadlineThatPassedGivesUpWithoutASemaphoreCall) {
     WaitRig rig(GetParam());
     ASSERT_NE(rig.m_session, nullptr);
     rig.m_gate.m_open.store(false);
-    ASSERT_FALSE(ANIRA_FAILED(rig.process()));
+    ASSERT_FALSE(ANIRA_FAILED(rig.push()));
     SessionElement::ThreadSafeStruct* const chunk = rig.oldest();
     ASSERT_NE(chunk, nullptr);
     EXPECT_EQ(Core::wait_for_chunk(rig.m_session, *chunk, Clock::now() - std::chrono::seconds(1)),
@@ -271,7 +272,7 @@ TEST_P(WaitForChunk, ADeadlineThatPassedGivesUpWithoutASemaphoreCall) {
     rig.m_gate.m_open.store(true);
 }
 
-// A wait that began before its chunk completed ends when the chunk completes: under the wait
+// A wait that began before its chunk completed ends when the chunk completes: under the driver
 // ratio the driver thread sleeps on the chunk's semaphore (its WAITER bit, one release), without
 // one it polls the word (no semaphore call at all).
 TEST_P(WaitForChunk, AWaitEndsWhenItsChunkCompletes) {
@@ -279,7 +280,7 @@ TEST_P(WaitForChunk, AWaitEndsWhenItsChunkCompletes) {
     ASSERT_NE(rig.m_session, nullptr);
     const bool sleeps = GetParam() > 0.0;
     rig.m_gate.m_open.store(false);
-    ASSERT_FALSE(ANIRA_FAILED(rig.process()));
+    ASSERT_FALSE(ANIRA_FAILED(rig.push()));
     SessionElement::ThreadSafeStruct* const chunk = rig.oldest();
     ASSERT_NE(chunk, nullptr);
     Core::WaitOutcome outcome = Core::WaitOutcome::Deadline;

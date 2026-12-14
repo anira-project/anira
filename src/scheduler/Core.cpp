@@ -30,6 +30,7 @@
 
 #include "../utils/Backoff.h"
 #include "../utils/Logger.h"
+#include "../utils/RealtimeSanitizer.h"
 #include "../utils/RtLatch.h"
 #include "CompletionWord.h"
 #include "FigureKey.h"
@@ -1590,6 +1591,9 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     // The word alone: a step that does not wait, and a chunk already done, end here.
     if (word.done()) { return WaitOutcome::Done; }
     if (deadline == k_no_wait) { return WaitOutcome::Deadline; }
+    // From here on the thread waits, outside RealtimeSanitizer's scope: an ordinary Hard entry
+    // waits here, inside its ANIRA_NONBLOCKING call, under a driver ratio above 0.
+    [[maybe_unused]] const detail::RtsanExempt exempt;
     // The guard of the stateful dispatch chain, as in collect_completed(): no further
     // submission may be coming to restart a chain whose next task a release left parked
     // with none in flight, so kick it before waiting.

@@ -983,8 +983,9 @@ TEST(TensorStems, GeneratorReproducesTheRecording) {
                      Model::ParamRamp);
 }
 
-// process_wait and pop_data_wait over tensors, and the two 2.x forms: the dispatcher (process
-// with contract_wait_budget under the blocking ratio) and the deadline form of pop_data.
+// process_wait and pop_data_wait over tensors, the ordinary stems (process and pop_data, which
+// wait by ratio_budget / pop_ratio_budget under the driver ratio) and the 2.x deadline form of
+// pop_data. In non-real-time mode every collection waits for every chunk, whichever stem.
 TEST(TensorStems, WaitingStemsReproduceTheRecording) {
     expect_recording(oracle::stereo_model(),
                      ANIRA_MISS_BYPASS,

@@ -1990,8 +1990,11 @@ struct Context {
  * left in the other slots); a block above the HostConfig buffer size (ceil of it, scaled to each
  * stream) is refused, nothing moves and rt_error() reports ANIRA_ERROR_INVALID_ARGUMENT (2.x kept
  * its tail); push_data never waits, pop_data with a deadline polls on a handler
- * without a blocking ratio, and set_non_realtime is never refused (a wait without an inference
- * loop fails the call instead, which rt_error() reports); set_inference_backend of a backend
+ * without a blocking ratio, the blocking ratio is the contract's driver_ratio (at most 1, a larger
+ * one clamped with a Warning), under which process and pop_data wait for a requested stream's
+ * block in the C handler's ordinary entries, as every 3.x host's do, and set_non_realtime is never
+ * refused (a wait without an inference loop fails the call instead, which rt_error() reports);
+ * set_inference_backend of a backend
  * without a plan keeps the selection and logs; get_num_inference_threads is the pool size, 0 until
  * the first prepare in the process; every failure is an anira::Error.
  *
@@ -2150,9 +2153,10 @@ public:
         take_inputs(input_data, num_input_samples);
         present_outputs(output_data, num_output_samples);
         anira_status status = ANIRA_OK;
-        bool waited = false;
-        if (m_non_realtime.load(std::memory_order_relaxed)) {
-            waited = true;
+        // A blocking_ratio is the contract's driver_ratio, under which the ordinary entry waits
+        // for the block itself: only set_non_realtime takes the twin.
+        const bool waited = m_non_realtime.load(std::memory_order_relaxed);
+        if (waited) {
             status = anira_handler_process_multi_wait(m_handler,
                                                       m_inputs.data(),
                                                       num_slots(m_inputs),
@@ -2160,15 +2164,6 @@ public:
                                                       num_slots(m_outputs),
                                                       m_delivered.data(),
                                                       ANIRA_WAIT_FOREVER);
-        } else if (m_blocking) {
-            waited = true;
-            status = anira_handler_process_multi_wait(m_handler,
-                                                      m_inputs.data(),
-                                                      num_slots(m_inputs),
-                                                      m_outputs.data(),
-                                                      num_slots(m_outputs),
-                                                      m_delivered.data(),
-                                                      ANIRA_WAIT_CONTRACT);
         } else {
             status = anira_handler_process_multi(m_handler,
                                                  m_inputs.data(),
@@ -2311,8 +2306,7 @@ private:
         , m_config(inference_config)
         , m_pp(pp_processor)
         , m_model(inference_config.model_config_copy())
-        , m_processor(std::make_shared<LegacyProcessor>(pp_processor))
-        , m_blocking(inference_config.m_blocking_ratio > 0.F) {
+        , m_processor(std::make_shared<LegacyProcessor>(pp_processor)) {
         bool has_custom_row = false;
         for (uint32_t e = 0; e < m_model.model_count(); ++e) {
             has_custom_row = has_custom_row || names(m_model.model_engine(e), CUSTOM);
@@ -2710,7 +2704,6 @@ private:
     /// A set_inference_backend met another one inside the C handler and stored nothing
     /// (select): the driver thread applies m_requested with its next block.
     std::atomic<bool> m_reselect{false};
-    bool m_blocking = false;       ///< the configuration's blocking_ratio is above 0
     bool m_caller_engine = false;  ///< the CUSTOM row runs the caller's engine
     InferenceBackend m_initial_backend = CUSTOM;
     std::vector<InferenceBackend> m_plan_backend;  ///< per plan of the last report

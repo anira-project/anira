@@ -6,7 +6,8 @@ Real-time processing
 In the host's audio callback every value crosses as an :cpp:class:`anira::Tensor`, a plain
 descriptor of your memory: the audio blocks as planar tensors over the host's channel pointers,
 built once at prepare, the Static values whole. The entries are ``noexcept`` and
-``ANIRA_NONBLOCKING``: they never wait, allocate or throw.
+``ANIRA_NONBLOCKING``: they never allocate or throw, and they wait only where the contract's
+driver ratio asks for it (:ref:`usage-ratio-wait`).
 
 .. code-block:: cpp
 
@@ -113,7 +114,8 @@ The entries
     inference_handler.pop_data(output, 0, &received);            // ... and pop, at most shape[1]
     inference_handler.process(inputs, outputs, delivered.data()); // one tensor per slot of each side
 
-The block entries are ``[driver-thread]`` and ``ANIRA_NONBLOCKING``.
+The block entries are ``[driver-thread]`` and ``ANIRA_NONBLOCKING``; ``process`` and ``pop_data``
+wait for their block only under a driver ratio above 0 (:ref:`usage-ratio-wait`).
 
 - ``process(in, in_slot, out, out_slot, &delivered)`` moves one block in and one out, of any size up
   to ``host_block_max``. The output tensor's ``shape[1]`` is the request.
@@ -259,35 +261,66 @@ Streams may sit on one side only, and the anchor resolves to that side.
   (``get_static_output``), which updates whenever results are collected (by any ``process``,
   ``push_data``, ``pop_data`` or ``get_available_samples``) and reads 0 before the first.
 
+.. _usage-ratio-wait:
+
+The driver ratio's wait
+-----------------------
+
+The contract's ``driver_ratio`` (:ref:`usage-contract-options`) is the share of each host block's
+period the driver thread may spend waiting for inference. At 0, what ``ANIRA_DRIVER_RATIO_AUTO``
+resolves to under worker execution, the block entries never wait and read no clock: a block whose
+inference is not done is a miss. Above 0, ``process`` and ``pop_data`` (both forms) wait for the
+call's block when the call requests a Streamed output:
+
+- the deadline counts from the call's start: the ratio times the period of the call's block, measured
+  by ``shape[1]`` of the anchored tensor at ``host_rate``; a pop carries no input block, so its period
+  is ``host_block_max``'s;
+- the wait ends as soon as the block is deliverable, by the rule of a ``_wait`` twin with a finite
+  timeout (:ref:`usage-wait`); a block not done at the deadline is ``ANIRA_MISSED``, not recorded,
+  and the next call discards its late samples;
+- the latency is sized for that wait (:doc:`../latency`), so a block the inference completes within
+  it is delivered, where at 0 the latency holds a block more;
+- a call that requests no Streamed output (a push, a sink's ``process``, a ``_multi`` form that pops
+  nothing) never waits; later calls collect its inferences, and only a ``_wait`` twin waits for it;
+- the wait is made only while an inference thread is inside its loop (a host pumping ``execute``
+  does not count: the call does not wait).
+
+The entries keep ``ANIRA_NONBLOCKING``: setting a ratio above 0 is the host's decision to accept a
+wait of that share of every block on its thread. The wait sleeps on the inference's semaphore and
+runs outside RealtimeSanitizer's scope; everything else of the call stays checked. The 2.x
+``blocking_ratio`` is this ratio: the 2.x class's blocking ``process`` is the ordinary entry.
+
 .. _usage-wait:
 
 The ``_wait`` twins
 -------------------
 
-``process_wait`` and ``pop_data_wait`` (each in both forms) wait for the block's inference:
-``timeout_ms >= 0`` explicitly, ``ANIRA_WAIT_CONTRACT`` for the contract's ``driver_ratio`` times the
-block duration (the call's block on the process forms, ``host_block_max`` on the pop forms), or
-``ANIRA_WAIT_FOREVER``. In C++ the timeout comes before the optional ``delivered``; the C twins
-(``anira_handler_process_wait``, ``_process_multi_wait``, ``_pop_data_wait``,
-``_pop_data_multi_wait``) append it as the last parameter.
+``process_wait`` and ``pop_data_wait`` (each in both forms) wait for the block's inference by the
+host's timeout instead of the driver ratio: ``timeout_ms >= 0`` milliseconds, or
+``ANIRA_WAIT_FOREVER``. Any other negative value, and NaN, is ``ANIRA_ERROR_INVALID_ARGUMENT``,
+recorded (the alpha's ``ANIRA_WAIT_CONTRACT`` is gone: the ordinary entry waits by the ratio). In C++
+the timeout comes before the optional ``delivered``; the C twins (``anira_handler_process_wait``,
+``_process_multi_wait``, ``_pop_data_wait``, ``_pop_data_multi_wait``) append it as the last
+parameter.
 
 What a twin waits for depends on its timeout:
 
-- **A finite timeout** (an explicit one, ``ANIRA_WAIT_CONTRACT``) counts from the start of the call
+- **A finite timeout** counts from the start of the call
   and waits only until the call's block is deliverable: until every requested Streamed output's ring
   holds the block, and the late samples a missed block before it left to discard. It does not wait
   for later inferences in flight; they are collected by a later call when they are done, and a
   Static output they capture arrives with that call.
 - **A call that requests no Streamed output** (a sink's ``process``, a ``_multi`` form that pops
   nothing) has no block: with a finite timeout its twin waits until the inferences the call itself
-  submitted are collected, so their Static outputs arrive with it. The nonblocking entries never wait
-  for such a call; later calls collect its inferences.
+  submitted are collected, so their Static outputs arrive with it. The ordinary entries never wait
+  for such a call, whatever the driver ratio; later calls collect its inferences.
 - **ANIRA_WAIT_FOREVER** collects every inference in flight, the call's own included, and returns
   with all of them: a deterministic stream for an offline render.
 
 A twin waits for each inference on its completion word: it sleeps on the inference's semaphore when
 ``driver_ratio`` is above 0, else it polls the word with a short backoff whose every sleep ends at the
-deadline at the latest. The nonblocking entries read the words alone and never touch a semaphore.
+deadline at the latest. A collection that does not wait reads the words alone and never touches a
+semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is
 the host's decision, trading

@@ -82,8 +82,8 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
        still runs one inference when it is made.
    * - ``anira::InferenceConfig::blocking_ratio``
      - ``hard.driver_ratio`` (``anira_contract_hard_set_driver_ratio``), one-to-one from 0 to 1; a
-       ratio above 1 is clamped to 1 with a Warning. Consumed by the ``_wait`` twins with
-       ``ANIRA_WAIT_CONTRACT``.
+       ratio above 1 is clamped to 1 with a Warning. The ordinary ``process`` and ``pop_data``
+       wait by it (:ref:`usage-ratio-wait`).
    * - ``anira::InferenceConfig::session_exclusive_processor``
      - ``cfg.state(ANIRA_MODEL_STATEFUL)`` (``anira_model_config_set_state``).
    * - ``anira::InferenceConfig::num_parallel_processors``

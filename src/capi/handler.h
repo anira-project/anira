@@ -11,7 +11,6 @@
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -248,15 +247,12 @@ struct anira_handler {
     /// writes them: destroyed after.
     anira::capi::Ports m_input_ports;
     anira::capi::Ports m_output_ports;
-    std::unique_ptr<anira::capi::ProcessorRunner> m_pp;      ///< the processor runner over
-                                                             ///< m_pipeline.m_processor, rebuilt by
-                                                             ///< every prepare
-    std::unique_ptr<anira::InferenceManager> m_manager;      ///< the session; null while
-                                                             ///< unprepared (declared after m_pp:
-                                                             ///< destroyed first)
-    std::chrono::steady_clock::duration m_contract_wait{0};  ///< ANIRA_WAIT_CONTRACT of the pop
-                                                             ///< twins: driver_ratio x
-                                                             ///< host_block_max / host_rate
+    std::unique_ptr<anira::capi::ProcessorRunner> m_pp;  ///< the processor runner over
+                                                         ///< m_pipeline.m_processor, rebuilt by
+                                                         ///< every prepare
+    std::unique_ptr<anira::InferenceManager> m_manager;  ///< the session; null while
+                                                         ///< unprepared (declared after m_pp:
+                                                         ///< destroyed first)
     /// dense index -> variant/row/backend, over every variant in variant order; rebuilt at
     /// prepare, in the order the session's plan table is built in from the same derivations
     /// (plan_requests), and extended by anira_handler_add_variant, which appends the plans of

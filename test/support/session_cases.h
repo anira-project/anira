@@ -1,6 +1,6 @@
 // The session-sizing cases of the scheduler suites (test_SessionElement, test_InferenceManager):
 // a model described by the facts a session is sized from, per slot its element count, its
-// channels and the samples it moves per inference, the host blocks, the budget, the wait
+// channels and the samples it moves per inference, the host blocks, the budget, the driver
 // ratio and the instances, built into a C model config and contract and prepared on a C
 // handler over the custom row (its pass-through engine; no case runs an inference). What the
 // suites read back is the prepared session: the latencies, the struct pool and the ring sizes.

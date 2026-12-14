@@ -969,7 +969,9 @@ struct Hard {
     /// for it (anira_contract_hard_set_driver_ratio, the contract file's "driver_ratio"):
     /// ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is prepared (0 under
     /// worker execution; InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1.
-    /// The latency is sized for that wait. The 2.x blocking_ratio.
+    /// Above 0 the process and pop entries wait for a requested Streamed block up to that share
+    /// of its period (a pop: of host_block_max's), and the latency is sized for that wait. The
+    /// 2.x blocking_ratio.
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// The ring dtype per Streamed tensor by canonical name (anira_contract_hard_set_ring_dtype;
     /// the spec's dtype for every tensor not named): the element type of the host's samples, set
@@ -4000,11 +4002,15 @@ private:
  * empty element (a rank of 1 or more with an extent of 0; a value-initialised Tensor{} has
  * rank 0 and is not empty) that leaves its slot out. `delivered` receives the samples written
  * per output (one count for the single forms, one per output slot for the multi forms), or is
- * NULL. The _wait twins wait for the inference the call needs, up to timeout_ms or with
- * ANIRA_WAIT_CONTRACT / ANIRA_WAIT_FOREVER; they are not nonblocking. A finite timeout counts from
- * the start of the call and ends once the call's block is deliverable (a call without a Streamed
- * output: once the inferences it submitted are collected); ANIRA_WAIT_FOREVER collects every
- * inference in flight.
+ * NULL. The process and pop entries wait for their block under a driver ratio above 0
+ * (Hard::driver_ratio, get_driver_ratio()) when the call requests a Streamed output, up to that
+ * share of the block's period, outside RealtimeSanitizer's scope; at 0, the default under worker
+ * execution, and for a push or a call that requests no Streamed output they never wait and read
+ * no clock. The _wait twins wait for the inference the call needs, up to timeout_ms (0 or more,
+ * or ANIRA_WAIT_FOREVER; any other negative value or NaN is ANIRA_ERROR_INVALID_ARGUMENT); they
+ * are not nonblocking. A finite timeout counts from the start of the call and ends once the
+ * call's block is deliverable (a call without a Streamed output: once the inferences it
+ * submitted are collected); ANIRA_WAIT_FOREVER collects every inference in flight.
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
@@ -4061,7 +4067,8 @@ public:
     /// anira_handler_num_entries: the chunks that can be in flight at once.
     uint32_t num_entries() const noexcept { return anira_handler_num_entries(m_handler); }
 
-    // Hard entries: never wait.
+    // Hard entries: wait only under a driver ratio above 0, for a call that requests a Streamed
+    // output (see the class comment).
     anira_status process(const Tensor& in,
                          uint32_t in_slot,
                          const Tensor& out,

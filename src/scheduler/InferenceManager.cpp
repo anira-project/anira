@@ -21,6 +21,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "Core.h"
+#include "InferenceThread.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
@@ -407,14 +408,24 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
                           m_input_counts.data());
 }
 
-const size_t* InferenceManager::process(const anira_tensor* inputs, const anira_tensor* outputs) {
-    // The 2.x call: with a driver ratio the block's own duration times the ratio is
-    // waited for on the semaphore, else nothing is waited for.
-    if (m_session->uses_semaphore()) {
-        Core::WaitOutcome ignored = Core::WaitOutcome::Done;
-        return process_wait(inputs, outputs, contract_wait_budget(inputs, outputs), ignored);
-    }
-    return process_nowait(inputs, outputs);
+const size_t* InferenceManager::process(const anira_tensor* inputs,
+                                        const anira_tensor* outputs,
+                                        const SessionElement::PlanTable* plans) {
+    // The ordinary entry: under a driver ratio above 0 it waits for the call's block up to the
+    // ratio's share of the block's period, the wait the latency was sized for. Every other
+    // call is the wait-free stem, which reads no clock.
+    if (!waits_by_ratio(outputs)) { return process_nowait(inputs, outputs, plans); }
+    Core::WaitOutcome ignored = Core::WaitOutcome::Done;
+    return process_wait(inputs, outputs, ratio_budget(inputs, outputs), ignored, plans);
+}
+
+const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
+                                         const SessionElement::PlanTable* plans) {
+    // The ordinary pop, as process(): its block is host_block_max, a pop has no input to
+    // measure one by.
+    if (!waits_by_ratio(outputs)) { return pop_data_nowait(outputs, plans); }
+    Core::WaitOutcome ignored = Core::WaitOutcome::Done;
+    return pop_data_wait(outputs, pop_ratio_budget(), ignored, plans);
 }
 
 const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
@@ -445,21 +456,33 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                           m_input_counts.data());
 }
 
-std::chrono::steady_clock::duration InferenceManager::contract_wait_budget(
+bool InferenceManager::waits_by_ratio(const anira_tensor* outputs) const noexcept {
+    // The ratio first: at 0, the default under worker, nothing else is read.
+    if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
+    if (!scheduler::InferenceThread::any_loop_active()) { return false; }
+    for (size_t slot = 0; slot < m_output_slots.size(); ++slot) {
+        if (m_output_slots[slot].m_streamed && outputs[slot].shape[1] > 0) { return true; }
+    }
+    return false;
+}
+
+std::chrono::steady_clock::duration InferenceManager::ratio_budget(
     const anira_tensor* inputs,
     const anira_tensor* outputs) const noexcept {
     const anira_tensor& reference = m_session->reference_is_input()
                                         ? inputs[m_session->reference_slot()]
                                         : outputs[m_session->reference_slot()];
-    return wait_budget_of(reference.shape[1] > 0 ? static_cast<size_t>(reference.shape[1]) : 0);
+    return ratio_budget_of(reference.shape[1] > 0 ? static_cast<double>(reference.shape[1]) : 0.0);
 }
 
-std::chrono::steady_clock::duration InferenceManager::wait_budget_of(
-    size_t reference_samples) const noexcept {
-    // The host block is measured in samples of the reference stream (input or output), at
-    // the contract's host_rate; the wait is truncated to whole microseconds.
-    const double block_seconds =
-        static_cast<double>(reference_samples) / m_session->m_hard.m_host_rate;
+std::chrono::steady_clock::duration InferenceManager::pop_ratio_budget() const noexcept {
+    return ratio_budget_of(m_session->m_hard.m_host_block_max);
+}
+
+std::chrono::steady_clock::duration InferenceManager::ratio_budget_of(double block) const noexcept {
+    // The block is measured in elements of the reference stream (input or output), at the
+    // contract's host_rate; the wait is truncated to whole microseconds.
+    const double block_seconds = block / m_session->m_hard.m_host_rate;
     return std::chrono::microseconds(
         static_cast<long>(block_seconds * 1e6 * m_session->m_hard.m_driver_ratio));
 }
@@ -538,8 +561,8 @@ void InferenceManager::collect_nonblocking() {
     Core::collect_completed(m_session);
 }
 
-const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
-                                         const SessionElement::PlanTable* plans) {
+const size_t* InferenceManager::pop_data_nowait(const anira_tensor* outputs,
+                                                const SessionElement::PlanTable* plans) {
     load_counts(m_empty_inputs.data(), m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     request_output(m_output_counts.data());

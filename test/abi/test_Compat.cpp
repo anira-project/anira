@@ -1871,7 +1871,7 @@ TEST(AbiCompat, LatencyFiguresFollowTheClosedForm) {
         Shim shim(gain_custom_arguments(ratio));
         shim.prepare();
         const std::vector<unsigned> c = shim.m_handler.get_latency_vector();
-        // The closed form at 512 samples, 48 kHz and a 5 ms budget: one hop without a wait
+        // The closed form at 512 samples, 48 kHz and a 5 ms budget: one hop without a driver
         // ratio, ratio 1 waits for the inference in the block and needs none.
         EXPECT_EQ(c, (std::vector<unsigned>{ratio == 0.F ? 512U : 0U, 0U}));
         ASSERT_EQ(c.size(), 2U);
@@ -1948,6 +1948,41 @@ TEST(AbiCompat, PopDataWithDeadlineReturnsByTheDeadline) {
         EXPECT_LE(c, anira_test::k_block);
         if (ratio > 0.F) { EXPECT_EQ(c, 0U) << "ratio 1 has no latency: nothing is primed to pop"; }
     }
+}
+
+// Case 12b: the blocking process is the C handler's ordinary entry (#264), which waits by the
+// contract's driver_ratio (the blocking_ratio), no longer the _wait twin the alpha called with
+// ANIRA_WAIT_CONTRACT. The seam: on a context without inference threads the twin refused with
+// ANIRA_ERROR_INVALID_STATE, which rt_error() recorded; the ordinary entry waits only while an
+// inference thread is in its loop, so it misses the block (nothing runs the inference: the ratio
+// 0.5 leaves no latency) and records nothing.
+TEST(AbiCompat, TheBlockingProcessIsTheOrdinaryEntry) {
+    const Arguments args = gain_custom_arguments(0.5F);
+    v2::InferenceConfig config = make_shim(args);
+    v2::PrePostProcessor pp(config);
+    v2::InferenceHandler handler(pp, config, shim_context_config(0));
+    handler.prepare(v2::HostConfig(static_cast<float>(anira_test::k_block),
+                                   static_cast<float>(anira_test::k_rate)));
+    EXPECT_EQ(handler.get_latency(0), 0U) << "the ratio covers the inference";
+    // Two blocks: the session's two structs, which nothing frees here (a third block would be
+    // a dropped hop, ANIRA_ERROR_CAPACITY).
+    for (size_t k = 1; k <= 2; ++k) {
+        const std::vector<float> in = anira_test::ramp(k);
+        std::vector<float> out(anira_test::k_block, -1.F);
+        const float gain = 1.F;
+        float static_out = -1.F;
+        const std::array<const float*, 1> in_ch{in.data()};
+        const std::array<float*, 1> out_ch{out.data()};
+        const std::array<const float*, 1> gain_ch{&gain};
+        const std::array<float*, 1> static_ch{&static_out};
+        const std::array<const float* const*, 2> ins{in_ch.data(), gain_ch.data()};
+        const std::array<float* const*, 2> outs{out_ch.data(), static_ch.data()};
+        std::array<size_t, 2> num_in{anira_test::k_block, 1};
+        std::array<size_t, 2> num_out{anira_test::k_block, 1};
+        handler.process(ins.data(), num_in.data(), outs.data(), num_out.data());
+        EXPECT_EQ(num_out[0], 0U) << "block " << k << ": no thread ran the inference";
+    }
+    EXPECT_EQ(handler.rt_error(), ANIRA_OK) << "the ordinary entry, not the twin's refusal";
 }
 
 // Case 13: a push-only analyser updates its Static output: the processor's atomics hold the
