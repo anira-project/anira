@@ -5831,7 +5831,7 @@ export class AniraBindings {
    * tensor, or one that differs from its spec's dtype while the processor does not fill
    * the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor
    * with a filled pre_process, post_process or reset whose bit is missing from its
-   * realtime_phases, since under a Hard contract those three phases run on the driving
+   * realtime_phases, since under a Hard contract those three phases run on the driver
    * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
    *
    * @param handler The handler.
@@ -7143,7 +7143,7 @@ export class AniraBindings {
    * slot always (it frees the record behind user_data, after the hook's release when
    * ANIRA_EM_PROCESSOR_HOOK_RELEASE is set), and realtime_phases as given. The promise is
    * stated, never derived from the hook bits: under a Hard contract a processor with a
-   * pre_process, post_process or reset hook runs it on the driving thread (the audio
+   * pre_process, post_process or reset hook runs it on the driver thread (the audio
    * worklet), and anira_handler_prepare refuses it with ANIRA_ERROR_CONFIG, naming the
    * phase, unless realtime_phases carries that phase's bit. The descriptor is for
    * anira_pipeline_add_processor; one that is never added keeps its record, so

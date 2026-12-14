@@ -19,12 +19,12 @@ _Avoid_: worker thread, pool thread, background thread
 
 **Worker execution**:
 A handler's inferences run on the inference threads: the driver thread hands each one off and collects
-its result in a later call.
+its result once it is done, in that call or a later one.
 _Avoid_: worker mode, asynchronous execution
 
 **Inline execution**:
-A handler's inferences run on the driver thread, inside the call that completes their input, which also
-returns their result.
+A handler's inferences run on the driver thread, inside the call that completes their input, so their
+results are ready when it returns.
 _Avoid_: inline mode, synchronous execution, caller-runs
 
 **Hybrid execution**:

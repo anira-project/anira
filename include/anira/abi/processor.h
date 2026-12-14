@@ -97,15 +97,15 @@
  * (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of pre_process, post_process, before_inference,
  * after_inference or reset) says that phase allocates nothing, locks nothing and blocks on
  * nothing. anira_handler_prepare checks the promise against the placement: every filled phase
- * the contract runs on the driving thread must carry its bit, else ANIRA_ERROR_CONFIG naming
- * the phase. Under a Hard contract those are pre_process, post_process and reset; under an
- * Async contract none. A promised phase that is not filled is no error. anira's own side is
- * real-time whatever the bits say: the ring accessors, the eight context accessors and the two
- * default bodies are ANIRA_NONBLOCKING, so a real-time processor body is composed of
- * nonblocking calls, and an author who wants the compiler's check declares the callback
- * [[clang::nonblocking]] (ANIRA_NONBLOCKING) themselves. In this pre-release the contract is
- * Hard, so ticket is ANIRA_TICKET_INVALID. variant is the variant of the chunk's plan: its
- * index in the inference stage's list.
+ * the contract runs on the driver thread must carry its bit, else ANIRA_ERROR_CONFIG naming the
+ * phase. Under a Hard contract those are pre_process, post_process and reset; under an Async
+ * contract none. A promised phase that is not filled is no error. anira's own side is real-time
+ * whatever the bits say: the ring accessors, the eight context accessors and the two default
+ * bodies are ANIRA_NONBLOCKING, so a real-time processor body is composed of nonblocking calls,
+ * and an author who wants the compiler's check declares the callback [[clang::nonblocking]]
+ * (ANIRA_NONBLOCKING) themselves. In this pre-release the contract is Hard, so ticket is
+ * ANIRA_TICKET_INVALID. variant is the variant of the chunk's plan: its index in the inference
+ * stage's list.
  */
 
 #include <stddef.h>
@@ -664,7 +664,7 @@ typedef anira_status (ANIRA_CALL* anira_processor_fn)(const anira_processor_ctx*
 /**
  * @brief The reset function of a processor: called for the first chunk of a new stream (after
  * prepare, after anira_handler_reset), before that chunk's pre_process, on the thread
- * that runs pre_process (the driving thread under a Hard contract, where a filled reset
+ * that runs pre_process (the driver thread under a Hard contract, where a filled reset
  * needs its own promise, ANIRA_PHASE_BIT(ANIRA_PHASE_RESET) in
  * anira_processor_desc.realtime_phases; an inference thread under an Async one), and
  * never mid-stream. ctx.phase is ANIRA_PHASE_RESET and the accessors answer the role
@@ -751,7 +751,7 @@ typedef struct anira_processor_desc {
      * (ANIRA_PHASE_PRE_PROCESS, ANIRA_PHASE_POST_PROCESS, ANIRA_PHASE_BEFORE_INFERENCE,
      * ANIRA_PHASE_AFTER_INFERENCE, ANIRA_PHASE_RESET); 0 promises nothing.
      * anira_handler_prepare checks the promise against the placement: every filled phase that
-     * the contract runs on the driving thread must carry its bit, else prepare fails with
+     * the contract runs on the driver thread must carry its bit, else prepare fails with
      * ANIRA_ERROR_CONFIG naming the phase and realtime_phases. Under a Hard contract those are
      * pre_process, post_process and reset; under an Async contract none. A promised phase that
      * is not filled is no error, and a NULL slot needs no bit (the default bodies are real-time
@@ -760,7 +760,7 @@ typedef struct anira_processor_desc {
      */
     uint32_t realtime_phases;
     /**
-     * ANIRA_PHASE_PRE_PROCESS, on the thread where the host end is produced (the driving thread
+     * ANIRA_PHASE_PRE_PROCESS, on the thread where the host end is produced (the driver thread
      * under a Hard contract): takes the host end of every slot to its model tensor, the
      * chunking and the conversion. A filled slot owns the phase and calls
      * anira_processor_default_pre_process itself for the slots it wants the default fill on.
