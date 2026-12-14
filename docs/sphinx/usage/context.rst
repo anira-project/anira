@@ -268,10 +268,9 @@ What the numbers say beyond the choice:
   operating system's own wait on Linux, Android and Apple platforms, a futex or a Mach semaphore:
   it ends at its deadline as late as the kernel's timer allows (about 50 µs on Linux outside the
   real-time class) and at once for a completion. The table's blocking rows of Linux and macOS
-  were measured on ``std::binary_semaphore``, whose timed wait ended 0.6 ms past a 1 ms deadline
-  and 7 ms past a 10 ms one on Linux arm64 (p99), and 2.9 ms past a 1 ms deadline on macOS
-  (p50), for a completion as for a missed deadline (#281; ``src/utils/NativeSemaphore.h`` says
-  why).
+  were measured on ``std::binary_semaphore``, whose timed wait there does neither (#281;
+  ``src/utils/NativeSemaphore.h`` says why): :ref:`the table below <usage-semaphore-wait>`
+  compares the two.
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
   core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it
@@ -280,6 +279,91 @@ What the numbers say beyond the choice:
 On WebAssembly an idle Worker parks on the core's wake word instead of sleeping (a notify ends the
 park at once), and the schedule serves only the spin locks there; its sleeps keep the earlier
 values (4 immediate looks, 32 paused, then 100 µs) until a browser measures others.
+
+.. _usage-semaphore-wait:
+
+The driver thread's timed wait on a semaphore, before and after #281: ``std::binary_semaphore``
+(before) against ``anira::Semaphore`` (after, a futex on Linux), measured by the probe in one run
+on each image (build_benchmark run 49408422787, shapes ``std`` and ``blocking``). The overshoot
+is p99 in µs past a completion 1 or 10 ms after the wait began, and past a deadline 1 or 10 ms
+away (each time drawn from 0.5 to 1.5 times the nominal); the waiting thread's CPU is the mean
+of the waits for a completion 0.1 ms away, in % of one core. On Linux arm64 the standard
+library's timed wait sleeps by its backoff: its 16 spin rounds took 6.0 µs there (p50; 5.2 µs
+in the real-time class), past the 4 µs below which it reaches its futex, against 0.9 µs on
+x86_64.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Machine
+     - Semaphore
+     - Completion, 1 ms
+     - 10 ms
+     - Deadline, 1 ms
+     - 10 ms
+     - CPU
+   * - Linux arm64 (CI)
+     - before
+     - 649
+     - 7,409
+     - 639
+     - 6,791
+     - 53
+   * - Linux arm64 (CI)
+     - after
+     - 11
+     - 21
+     - 59
+     - 161
+     - 2.4
+   * - Linux arm64 (CI, RT)
+     - before
+     - 601
+     - 6,952
+     - 594
+     - 6,978
+     - 61
+   * - Linux arm64 (CI, RT)
+     - after
+     - 12
+     - 100
+     - 8.9
+     - 87
+     - 2.3
+   * - Linux x86_64 (CI)
+     - before
+     - 274
+     - 250
+     - 95
+     - 186
+     - 5.3
+   * - Linux x86_64 (CI)
+     - after
+     - 223
+     - 269
+     - 125
+     - 176
+     - 4.1
+   * - Linux x86_64 (CI, RT)
+     - before
+     - 9.1
+     - 11
+     - 11
+     - 16
+     - 3.5
+   * - Linux x86_64 (CI, RT)
+     - after
+     - 7.0
+     - 11
+     - 16
+     - 94
+     - 1.9
+
+On x86_64 the standard library's rounds fit and its wait mostly reached the futex, so the two
+are alike at p99; its maxima were the sleeps all the same (5.4 ms past a 10 ms completion,
+2.9 ms past a 10 ms deadline, against 0.37 and 0.22 ms after). On Windows both are the MSVC
+STL's semaphore: a release wakes the wait within 0.1 ms (p99), and a deadline ends on the timer
+tick (#282).
 
 One core, many contexts
 -----------------------
