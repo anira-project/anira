@@ -150,11 +150,13 @@ void Loaded::release(uint32_t instance) noexcept {
 
 anira_status Prepared::run_own(const anira_engine_ctx& ctx, bool reset_first) noexcept {
     if (!m_loaded->m_loaded) { return ANIRA_ERROR_INVALID_STATE; }
+    // A caller that chose the own executor of a session without one is anira's own bug: no
+    // engine call and no reset. The one check: the flag reaches a subclass only from here.
+    if (!m_own_executor) { return ANIRA_ERROR_INTERNAL; }
     anira_engine_ctx call = ctx;
     call.loaded = m_loaded->engine_loaded();
     // The session's own executor: no claim; one call on it at a time is the caller's (a
-    // stateful session's dispatch gate). The subclass refuses the call when the session has
-    // no own executor, and resets nothing then.
+    // stateful session's dispatch gate).
     call.instance = 0;
     call.flags |= ANIRA_ENGINE_CALL_OWN_EXECUTOR;
     if (reset_first) { reset(call); }
@@ -224,20 +226,17 @@ std::unique_ptr<Prepared> ExecutorLoaded::do_prepare(const PrepareRequest& reque
 }
 
 anira_status ExecutorPrepared::process(const anira_engine_ctx& call) noexcept {
-    if (on_own_executor(call)) {
-        // A call on the session's own executor; one the prepare did not build is anira's own
-        // bug (a caller that chose run_own for a session without one).
-        if (m_own == nullptr) { return ANIRA_ERROR_INTERNAL; }
-        return m_own->process(call);
-    }
+    // The flag comes from run_own alone, which refuses a session without an own executor, so
+    // the prepare built it (do_prepare: one per request that asks for one).
+    if (on_own_executor(call)) { return m_own->process(call); }
     if (call.instance >= m_loaded->num_instances()) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     return m_loaded->executor(call.instance).process(call);
 }
 
 void ExecutorPrepared::reset(const anira_engine_ctx& call) noexcept {
-    // Only the session's own executor keeps something per stream; a shared slot's is never
-    // reset, and a session without one has nothing to reset.
-    if (on_own_executor(call) && m_own != nullptr) { m_own->reset(call); }
+    // Only the session's own executor keeps something per stream (run_own resets it, and only
+    // for a session that has one); a shared slot's is never reset.
+    if (on_own_executor(call)) { m_own->reset(call); }
 }
 
 void* host_packed(const anira_tensor& tensor, anira_dtype dtype, size_t expected) noexcept {

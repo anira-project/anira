@@ -171,9 +171,9 @@ private:
         std::vector<anira_tensor> m_outputs;
     };
     /// The view of the call: the last one for a call on the handle's own executor
-    /// (ANIRA_ENGINE_CALL_OWN_EXECUTOR), the claimed shared slot's for every other; NULL for a
-    /// call the handle has no view for (a flagged call on a handle without an own executor, a
-    /// slot at or above the loaded model's count), which process refuses and reset skips.
+    /// (ANIRA_ENGINE_CALL_OWN_EXECUTOR, which Prepared::run_own sets for a handle that has one
+    /// alone), the claimed shared slot's for every other; NULL for a slot at or above the loaded
+    /// model's count, which process refuses and reset skips.
     View* view_of(const anira_engine_ctx& call) noexcept;
     /// Fills `view` with the call and returns its context; a side whose count is not the
     /// record's keeps the caller's descriptors.

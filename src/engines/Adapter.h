@@ -604,10 +604,10 @@ protected:
 
     /// One inference of this session: under ANIRA_ENGINE_CALL_OWN_EXECUTOR on the session's own
     /// executor, else on the shared slot the call names (call.instance, claimed by the loaded
-    /// model or by the caller). A call it cannot place runs nothing: ANIRA_ERROR_INTERNAL for a
-    /// flagged call on a session without an own executor, ANIRA_ERROR_INVALID_ARGUMENT for a
-    /// slot at or above the loaded model's count. Any status but ANIRA_OK fails the chunk in
-    /// the scheduler; nothing is cleared or recorded here.
+    /// model or by the caller). The flag arrives from run_own alone, which checks that the
+    /// session has an own executor; a slot at or above the loaded model's count runs nothing
+    /// (ANIRA_ERROR_INVALID_ARGUMENT). Any status but ANIRA_OK fails the chunk in the
+    /// scheduler; nothing is cleared or recorded here.
     virtual anira_status process(const anira_engine_ctx& call) noexcept = 0;
     /// Re-initialises what this session keeps per stream on its own executor (the call carries
     /// ANIRA_ENGINE_CALL_OWN_EXECUTOR), right before the process of the first inference of a new
