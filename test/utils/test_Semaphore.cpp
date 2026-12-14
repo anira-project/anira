@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "utils/Semaphore.h"
@@ -9,7 +10,7 @@
 using namespace anira;
 
 // These tests exercise whichever backend anira::Semaphore selected at compile time:
-// detail::NativeSemaphore on Linux, Android and Apple platforms, std::binary_semaphore
+// detail::NativeSemaphore on Linux, Android and Apple platforms, std::counting_semaphore
 // elsewhere. The observable behavior is expected to be identical for all of them.
 // test_NativeSemaphore.cpp looks inside the native backend.
 
@@ -37,6 +38,18 @@ TEST(SemaphoreTest, TryAcquireOnEmptyFails) {
 TEST(SemaphoreTest, ReleaseThenTryAcquireSucceedsOnce) {
     Semaphore sem{0};
     sem.release();
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_FALSE(sem.try_acquire());
+}
+
+// The semaphore counts on every backend: two releases nobody took make two
+// acquires succeed (a waiter that gave up may leave a count that the next
+// release adds to).
+TEST(SemaphoreTest, TwoReleasesMakeTwoAcquires) {
+    Semaphore sem{0};
+    sem.release();
+    sem.release();
+    EXPECT_TRUE(sem.try_acquire());
     EXPECT_TRUE(sem.try_acquire());
     EXPECT_FALSE(sem.try_acquire());
 }
@@ -172,4 +185,43 @@ TEST(SemaphoreTest, TimedWaitsLoseNoRelease) {
     }
     partner.join();
     EXPECT_FALSE(missed.load());
+}
+
+// No unit is lost or counted twice: releasers and waiters whose deadlines are
+// about 10 us away race, so waits time out while releases land. Every release
+// is taken once, by a wait or by the drain at the end.
+TEST(SemaphoreTest, EveryReleaseIsTakenOnce) {
+    constexpr int k_releasers = 4;
+    constexpr int k_releases_each = 2000;
+    constexpr int k_waiters = 4;
+    constexpr auto k_short = std::chrono::microseconds(10);
+    // The releases come about 5 us apart, so that waits time out between them.
+    constexpr auto k_apart = std::chrono::microseconds(5);
+    Semaphore sem{0};
+    std::atomic<bool> releasing{true};
+    std::atomic<int> acquired{0};
+    std::vector<std::thread> waiters;
+    for (int w = 0; w < k_waiters; ++w) {
+        waiters.emplace_back([&] {
+            while (releasing.load()) {
+                if (sem.try_acquire_until(Clock::now() + k_short)) { acquired.fetch_add(1); }
+            }
+        });
+    }
+    std::vector<std::thread> releasers;
+    for (int r = 0; r < k_releasers; ++r) {
+        releasers.emplace_back([&] {
+            for (int i = 0; i < k_releases_each; ++i) {
+                sem.release();
+                const auto next = Clock::now() + k_apart;
+                while (Clock::now() < next) {}
+            }
+        });
+    }
+    for (std::thread& releaser : releasers) { releaser.join(); }
+    releasing.store(false);
+    for (std::thread& waiter : waiters) { waiter.join(); }
+    int drained = 0;
+    while (sem.try_acquire()) { ++drained; }
+    EXPECT_EQ(acquired.load() + drained, k_releasers * k_releases_each);
 }

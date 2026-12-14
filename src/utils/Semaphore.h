@@ -3,51 +3,53 @@
 
 #include <chrono>
 
-/**
- * Decide which semaphore implementation backs anira::Semaphore. What matters is the timed wait:
- * it must end at its deadline, not a share of the wait after it, and a release must wake it at
- * once (#281).
- *
- * - Linux, Android and Apple platforms: detail::NativeSemaphore (src/utils/NativeSemaphore.h),
- *   an atomic count over the operating system's wait (a futex with an absolute CLOCK_MONOTONIC
- *   deadline, a Mach semaphore). The standard libraries' timed waits there sleep half the time
- *   waited so far per round, unclamped to the deadline and deaf to a release: libstdc++'s once
- *   its first 16 spin rounds outlast 4 us, libc++'s always (the file comment there has the code
- *   and the measurements). It needs no OS release either, where libc++'s std::counting_semaphore
- *   needs macOS 11.0 / iOS 14.0.
- * - Elsewhere (Windows, WebAssembly): std::binary_semaphore. The MSVC STL's timed wait is
- *   WaitOnAddress with a timeout, which a release wakes at once (its deadline ends on the
- *   system's timer tick, #282). On WebAssembly it is libc++'s polling wait: the driver thread
- *   there is the audio worklet or the page's main thread, neither of which may block, and its
- *   waits spin (driver_wait resolves to ANIRA_WAIT_SPIN_BACKOFF there).
- *
- * Define ANIRA_NATIVE_SEMAPHORE=0 to use std::binary_semaphore everywhere.
- */
-#if !defined(ANIRA_NATIVE_SEMAPHORE)
-#if defined(__APPLE__) || (defined(__linux__) && !defined(__EMSCRIPTEN__))
-#define ANIRA_NATIVE_SEMAPHORE 1
-#else
-#define ANIRA_NATIVE_SEMAPHORE 0
-#endif
+#if defined(ANIRA_USE_LIGHTWEIGHT_SEMAPHORE) && ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
+#error \
+    "ANIRA_USE_LIGHTWEIGHT_SEMAPHORE is gone (#281): anira::Semaphore waits on a Mach semaphore on every Apple release"
 #endif
 
-#if ANIRA_NATIVE_SEMAPHORE
+/*
+ * The backend of anira::Semaphore. What matters is the timed wait: it must end at its deadline,
+ * not a share of the wait after it, and a release must wake it at once (#281).
+ * - Linux, Android and Apple platforms: detail::NativeSemaphore, an atomic count over the
+ *   operating system's wait (a futex, a Mach semaphore). src/utils/NativeSemaphore.h says why
+ *   not the standard library's semaphore there.
+ * - Windows: std::counting_semaphore. The MSVC STL's timed wait is WaitOnAddress with a timeout,
+ *   which a release wakes at once (its deadline ends on the system's timer tick, #282).
+ * - WebAssembly: std::counting_semaphore (libc++'s polling wait). Every wait for a chunk spins
+ *   there (the audio worklet and the page's main thread may not block), so no wait reaches
+ *   try_acquire_until.
+ *
+ * A counting semaphore on every platform: a waiter that gives up at its deadline may leave a
+ * release's count behind, and the next release makes it 2.
+ */
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__EMSCRIPTEN__))
 #include "NativeSemaphore.h"
+
+namespace anira::detail {
+using SemaphoreBackend = NativeSemaphore;
+}  // namespace anira::detail
 #else
 #include <semaphore>
+
+namespace anira::detail {
+using SemaphoreBackend = std::counting_semaphore<>;
+}  // namespace anira::detail
 #endif
 
 namespace anira {
 
 /**
- * @brief Thin semaphore wrapper that mirrors the std::semaphore interface.
+ * @brief Thin semaphore wrapper that mirrors the std::counting_semaphore interface.
  *
  * Backed by detail::NativeSemaphore on Linux, Android and Apple platforms and by
- * std::binary_semaphore elsewhere, selected at compile time (see above). Call sites use a single
- * uniform API regardless of backend.
+ * std::counting_semaphore elsewhere, selected at compile time (see above). Call sites use a
+ * single uniform API regardless of backend.
  */
 class Semaphore {
 public:
+    /** A count of initial_count. @throws std::bad_alloc on Apple platforms when the kernel
+     * refuses the Mach semaphore (no kernel resources left). */
     explicit Semaphore(int initial_count = 0) : m_semaphore(initial_count) {}
 
     /** Increment the counter and unblock a waiter (std::semaphore::release). Does not throw:
@@ -55,7 +57,8 @@ public:
      * implementations behind this wrapper has one to report (the native semaphore's is an
      * atomic add and, for a registered waiter, a wake whose result it does not need; the MSVC
      * STL declares its own noexcept, libc++'s is an atomic add and a notify). A chunk's done
-     * signal relies on it (SessionElement::complete_with_zeros). */
+     * signal relies on it (SessionElement::complete_with_zeros). The caller keeps the semaphore
+     * alive until release() returns: it reads the semaphore after it published the count. */
     void release() noexcept { m_semaphore.release(); }
 
     /** Block until the counter is positive, then decrement (std::semaphore::acquire). */
@@ -72,11 +75,7 @@ public:
     }
 
 private:
-#if ANIRA_NATIVE_SEMAPHORE
-    detail::NativeSemaphore m_semaphore;
-#else
-    std::binary_semaphore m_semaphore;
-#endif
+    detail::SemaphoreBackend m_semaphore;
 };
 
 }  // namespace anira
