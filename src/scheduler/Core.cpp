@@ -1519,34 +1519,25 @@ bool Core::collect_completed(const std::shared_ptr<SessionElement>& session) {
     // flight; wait-free (a fence, a bounded CAS and one token enqueue per parked task at
     // most, the normal dispatch path).
     try_dispatch_stateful(session);
-    while (true) {
-        switch (collect_next(session, k_no_wait)) {
-            case Collect::Collected: continue;
-            case Collect::NoRoom: return false;
-            case Collect::Deadline:  // the oldest is not done
-            case Collect::Empty:
-            case Collect::NoThread: return true;
-        }
-    }
+    // Every step but the one that ends the loop collected; that one found the oldest chunk not
+    // done, nothing in flight, or a ring without room (false).
+    return collect_while(session, [] { return k_no_wait; }) != Collect::NoRoom;
 }
 
 // The every-chunk rule, the rule of the waits without a deadline: every chunk in flight, in
-// order, each waited for until the deadline.
-Core::WaitOutcome Core::new_data_request(const std::shared_ptr<SessionElement>& session,
-                                         std::chrono::steady_clock::time_point wait_until) {
+// order, each waited for without limit.
+Core::WaitOutcome Core::wait_for_every_chunk(const std::shared_ptr<SessionElement>& session) {
     // See the stalled-chain kick rationale in collect_completed().
     try_dispatch_stateful(session);
-    while (true) {
-        switch (collect_next(session, wait_until)) {
-            case Collect::Collected: continue;
-            case Collect::Deadline: return WaitOutcome::Deadline;
-            case Collect::NoThread: return WaitOutcome::NoThread;
-            // Nothing left in flight (or stale), or nothing more fits: unread output is never
-            // overwritten.
-            case Collect::Empty:
-            case Collect::NoRoom: return WaitOutcome::Done;
-        }
-    }
+    return outcome_of(collect_while(session, [] { return k_forever; }));
+}
+
+Core::WaitOutcome Core::outcome_of(Collect last_step) noexcept {
+    if (last_step == Collect::Deadline) { return WaitOutcome::Deadline; }
+    if (last_step == Collect::NoThread) { return WaitOutcome::NoThread; }
+    // Nothing left in flight (or stale), or nothing more fits: unread output is never
+    // overwritten.
+    return WaitOutcome::Done;
 }
 
 Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,

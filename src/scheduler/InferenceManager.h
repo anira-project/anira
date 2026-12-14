@@ -232,7 +232,7 @@ public:
      * @brief The wait-free process call: push, submit, collect what completed, pop
      *
      * Pushes the input, registers the output demand, submits the block and collects the
-     * results that have completed (Core::new_data_request() without a deadline) before
+     * results that have completed (Core::new_data_request(), which never waits) before
      * popping; a block that has not completed is delivered through the miss policy
      * (set_miss_policy()) and counted as missing. The 3.x path's process form; process() is
      * this when the contract's wait ratio is 0.
@@ -256,8 +256,8 @@ public:
      * (wait_for_block()): until the call's block is deliverable, at most to the deadline, and
      * not for later chunks in flight; a call that requests no Streamed output waits until the
      * chunks it formed are collected. A budget of std::chrono::steady_clock::duration::max()
-     * waits without limit by the every-chunk rule (Core::new_data_request() with
-     * Core::k_forever): every chunk in flight is collected, this call's included. Either way a
+     * waits without limit by the every-chunk rule (Core::wait_for_every_chunk()): every chunk
+     * in flight is collected, this call's included. Either way a
      * chunk is waited for by Core::wait_for_chunk(), which re-checks that an inference thread
      * runs (Core::WaitOutcome::NoThread otherwise).
      *
@@ -734,30 +734,55 @@ private:
      * @brief The block rule: the wait of every call with a deadline
      *
      * While the call's block is not deliverable (block_deliverable()), collects the next chunk
-     * in flight, waiting for it until the deadline (Core::collect_next()); once it is,
-     * collects only what is done, without waiting. Samples come out in order, so the oldest
-     * chunk in flight is always one the block needs; a later chunk is not waited for and is
-     * collected by a later call when done, its Static output with it. Under the
-     * non-real-time mode every step waits without limit (the every-chunk rule).
+     * in flight, waiting for it until the deadline; once it is, collects only what is done,
+     * without waiting (Core::collect_while()). Samples come out in order, so the oldest chunk in
+     * flight is always one the block needs; a later chunk is not waited for: a later call
+     * collects it, its Static output with it, unless it is done by the time this call's block
+     * is (then this call collects it). Under the non-real-time mode every step waits without
+     * limit (the every-chunk rule).
      *
+     * @param outputs The call's output tensors (their dtypes: an output the copy path refuses
+     * is not waited for)
      * @param deadline The call's start plus its budget
      * @param formed The chunks this call formed (what a call without a Streamed output waits for)
      * @return Done (the block is deliverable, or nothing more can arrive), Deadline (a chunk the
      * block needs was not done by the deadline: a miss), NoThread
      */
-    Core::WaitOutcome wait_for_block(Core::Deadline deadline, size_t formed);
+    Core::WaitOutcome wait_for_block(const anira_tensor* outputs,
+                                     Core::Deadline deadline,
+                                     size_t formed);
 
     /**
      * @brief Whether the running call's block is deliverable now
      *
-     * process_output()'s test with the catch-up counted: every requested Streamed output's
-     * ring holds the samples the catch-up discards first (m_missing_samples) and the request.
-     * A call that requests no Streamed output has no block: true once the chunks it formed are
-     * collected (nothing is in flight any more), and at once when it formed none.
+     * rings_hold_block() over the call's requests, the test process_output() delivers by. A call
+     * that requests no Streamed output (requests_stream()) has no block: true once the chunks it
+     * formed are collected (nothing is in flight any more), and at once when it formed none.
      *
+     * @param outputs The call's output tensors
      * @param formed The chunks this call formed
      */
-    bool block_deliverable(size_t formed) const;
+    bool block_deliverable(const anira_tensor* outputs, size_t formed) const;
+
+    /// Whether output `slot` is a block the call delivers: a Streamed slot, requested, in its
+    /// ring dtype (process_output() zero-fills one in another dtype and delivers nothing of it).
+    bool delivers(const anira_tensor* outputs,
+                  const size_t* num_samples,
+                  size_t slot) const noexcept;
+    /// Whether the call delivers any Streamed output (delivers()).
+    bool requests_stream(const anira_tensor* outputs, const size_t* num_samples) const noexcept;
+    /**
+     * @brief Whether every output the call delivers has its block in its ring: the one test of
+     * the delivery (process_output()) and of the block rule's wait (block_deliverable())
+     *
+     * Per output that delivers(), the ring holds the late samples the catch-up discards first
+     * (m_missing_samples) and the request. In process_output(), after the catch-up, the late
+     * samples are gone or the ring holds nothing more, so that is the request alone.
+     *
+     * @param outputs The call's output tensors
+     * @param num_samples The requests per output slot
+     */
+    bool rings_hold_block(const anira_tensor* outputs, const size_t* num_samples) const;
 
     /// DroppedHops: consumes the hop every Streamed send ring holds at its read
     /// position and keeps its fill under the miss policy (ZEROS keeps none).
