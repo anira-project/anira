@@ -7,8 +7,10 @@
  * engine room's wait for a free instance of a loaded model (engine::Loaded::claim_and_run, for
  * a caller that runs a shared call directly) and the spin locks of the scheduler's wait lists
  * (InstanceWaitList) and of the JavaScript engines' list of loaded models (em_hooks.cpp) poll
- * with it. Inference and control threads only: the last phase sleeps, so the audio thread
- * never waits here.
+ * with it, and so does a wait for a chunk that polls its completion word (Core::wait_for_chunk:
+ * a _wait twin, the non-real-time mode, a warm-up pass), every sleep clamped to the time its
+ * deadline leaves (pause(limit)). The last phase sleeps, so no nonblocking path of the driver
+ * thread ever waits here; a _wait twin is the host's choice to wait.
  *
  * On WebAssembly the last phase of a Wasm Worker (every inference thread there is one) is a
  * wait on a word nobody notifies, with the sleep's time as its timeout, instead of the yield
@@ -124,8 +126,20 @@ public:
     /// The sleep the next pause() of the last phase takes.
     [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return m_sleep; }
 
+    /// The sleep the next pause(limit) of the last phase takes: next_sleep(), or the limit when
+    /// that is shorter (none at a limit of 0 or less).
+    [[nodiscard]] std::chrono::nanoseconds sleep_within(
+        std::chrono::nanoseconds limit) const noexcept {
+        return std::max(std::chrono::nanoseconds(0), std::min(m_sleep, limit));
+    }
+
     /// Waits before the next retry, by the phase the retries so far have reached.
-    void pause() noexcept {
+    void pause() noexcept { pause(std::chrono::nanoseconds::max()); }
+
+    /// pause() with the sleep of the last phase no longer than `limit`: a polling loop with a
+    /// deadline passes the time it has left, so it never sleeps past the deadline
+    /// (sleep_within). The schedule moves on as after an unclamped sleep.
+    void pause(std::chrono::nanoseconds limit) noexcept {
         if (m_step < m_schedule.m_immediate) {
             ++m_step;
             return;
@@ -135,7 +149,7 @@ public:
             cpu_pause();
             return;
         }
-        const std::chrono::nanoseconds sleep = m_sleep;
+        const std::chrono::nanoseconds sleep = sleep_within(limit);
         m_sleep = std::min(m_sleep * m_schedule.m_factor, m_schedule.m_cap);
         // The sleep is what matters: without it the thread consumes a whole core, the pause
         // hints (ISB, WFE) included, and on Linux a thread spinning like that was seen to be

@@ -254,14 +254,14 @@ TEST(AbiHandlerStatic, AvailableSamplesOnAStaticSlotCollectsFirst) {
     ASSERT_EQ(anira_handler_set_static_input(handler, 1, &tensor), ANIRA_OK);
     ASSERT_TRUE(ANIRA_SUCCEEDED(rig.stream_block()));
     // Let the inference finish without any call that collects: the gate opens, and the test
-    // waits on the session's own flags until every submitted struct is done.
+    // waits on the session's own completion words until every submitted struct is done.
     const anira::SessionElement& session = rig.session();
     ASSERT_FALSE(session.m_time_stamps.empty()) << "the block submitted an inference";
     rig.gate().m_open.store(true);
     const auto start = std::chrono::steady_clock::now();
     const auto done = [&session] {
         return std::ranges::all_of(session.m_struct_pool, [](const auto& entry) {
-            return entry->m_free.load() || entry->m_done_atomic.load();
+            return entry->m_free.load() || entry->m_completion.done();
         });
     };
     while (!done()) {

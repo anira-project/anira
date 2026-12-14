@@ -154,6 +154,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_ConcurrentLifecycle.cpp
 	scheduler/test_ContextConfigMismatch.cpp
 	scheduler/test_CopyPathOracle.cpp
+	scheduler/test_CompletionWord.cpp
 	scheduler/test_CoreLifecycle.cpp
 	scheduler/test_CreateSessionFailure.cpp
 	scheduler/test_FallbackPaths.cpp
@@ -167,6 +168,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_SessionElement.cpp
 	scheduler/test_StatefulOrdering.cpp
 	scheduler/test_TensorStems.cpp
+	scheduler/test_Wait.cpp
 	scheduler/test_Warmup.cpp
 )
 # The C handler's body (src/capi/handler.h: the session a handler prepared, its ports) and the

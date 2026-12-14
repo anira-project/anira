@@ -42,16 +42,18 @@ TEST(SemaphoreTest, ReleaseThenTryAcquireSucceedsOnce) {
     EXPECT_FALSE(sem.try_acquire());
 }
 
-// The semaphore counts on every backend: two releases nobody took make two
-// acquires succeed (a waiter that gave up may leave a count that the next
-// release adds to).
-TEST(SemaphoreTest, TwoReleasesMakeTwoAcquires) {
+// The semaphore counts on every backend: two releases make two acquires succeed (a completion
+// word's leftover count and the next chunk's release can both be on it, CompletionWord), the
+// third fails; the seam counts every call.
+TEST(SemaphoreTest, TwoReleasesAllowTwoAcquires) {
     Semaphore sem{0};
     sem.release();
     sem.release();
     EXPECT_TRUE(sem.try_acquire());
-    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire_until(Clock::now() + k_far));
     EXPECT_FALSE(sem.try_acquire());
+    EXPECT_EQ(sem.releases(), 2U);
+    EXPECT_EQ(sem.waits(), 3U);
 }
 
 // A semaphore constructed with an initial count is immediately acquirable.

@@ -232,7 +232,7 @@ public:
      * @brief The wait-free process call: push, submit, collect what completed, pop
      *
      * Pushes the input, registers the output demand, submits the block and collects the
-     * results that have completed (Core::new_data_request() without a deadline) before
+     * results that have completed (Core::new_data_request(), which never waits) before
      * popping; a block that has not completed is delivered through the miss policy
      * (set_miss_policy()) and counted as missing. The 3.x path's process form; process() is
      * this when the contract's wait ratio is 0.
@@ -251,13 +251,15 @@ public:
     /**
      * @brief The process call that waits up to a budget for the block's result
      *
-     * Like process_nowait(), but waits for the submitted block's result on the session's
-     * completion primitive (Core::new_data_request() with a deadline): the semaphore when
-     * the contract's wait ratio is above 0, else the atomic flag polled every
-     * millisecond. The deadline is read from the clock after the submit, exactly where the
-     * 2.x process() read it. A budget of std::chrono::steady_clock::duration::max() waits
-     * without limit, re-checking that an inference thread runs (Core::WaitOutcome::NoThread
-     * otherwise).
+     * Like process_nowait(), but waits for what the call needs. A finite budget counts from the
+     * call's start (the clock is read before anything moves) and waits by the block rule
+     * (wait_for_block()): until the call's block is deliverable, at most to the deadline, and
+     * not for later chunks in flight; a call that requests no Streamed output waits until the
+     * chunks it formed are collected. A budget of std::chrono::steady_clock::duration::max()
+     * waits without limit by the every-chunk rule (Core::wait_for_every_chunk()): every chunk
+     * in flight is collected, this call's included. Either way a
+     * chunk is waited for by Core::wait_for_chunk(), which re-checks that an inference thread
+     * runs (Core::WaitOutcome::NoThread otherwise).
      *
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
@@ -350,12 +352,13 @@ public:
      * @brief The 2.x deadline pop over host tensors
      *
      * Registers the output demand (a generator is submitted here), then waits until
-     * `wait_until` for the next result on the session's semaphore and pops. A session without
-     * a wait ratio has no semaphore to wait on: nothing is waited for and nothing is
-     * collected, the call pops what the receive rings hold, and the site
+     * `wait_until` for the block on the session's semaphore by the block rule
+     * (wait_for_block(); time_point::max() is no deadline: every chunk in flight) and pops.
+     * A session without a wait ratio has no semaphore to wait on: nothing is waited for and
+     * nothing is collected, the call pops what the receive rings hold, and the site
      * RtSite::WaitWithoutSemaphore records it once. The 2.x
-     * face's deadline pop; pop_data_wait() is the 3.x form, which waits on either completion
-     * primitive and reports how the wait ended.
+     * face's deadline pop; pop_data_wait() is the 3.x form, which waits by either primitive
+     * and reports how the wait ended.
      *
      * @param outputs One tensor per output slot (see "The tensor stems")
      * @param wait_until Time point until which the call waits for the result
@@ -572,7 +575,7 @@ public:
     /**
      * @brief Configures the session for non-real-time (offline) operation
      *
-     * When enabled, Core::new_data_request() blocks the calling thread until
+     * When enabled, every collection (Core::collect_next()) blocks the calling thread until
      * every pending inference for this session completes, instead of returning
      * early (a wait ratio of 0) or giving up at a deadline (a wait ratio above 0).
      * This means process()/pop_data() always yield complete output -- never a
@@ -727,6 +730,60 @@ private:
     /// The arithmetic of contract_wait_budget() for a reference block of `reference_samples`.
     std::chrono::steady_clock::duration wait_budget_of(size_t reference_samples) const noexcept;
 
+    /**
+     * @brief The block rule: the wait of every call with a deadline
+     *
+     * While the call's block is not deliverable (block_deliverable()), collects the next chunk
+     * in flight, waiting for it until the deadline; once it is, collects only what is done,
+     * without waiting (Core::collect_while()). Samples come out in order, so the oldest chunk in
+     * flight is always one the block needs; a later chunk is not waited for: a later call
+     * collects it, its Static output with it, unless it is done by the time this call's block
+     * is (then this call collects it). Under the non-real-time mode every step waits without
+     * limit (the every-chunk rule).
+     *
+     * @param outputs The call's output tensors (their dtypes: an output the copy path refuses
+     * is not waited for)
+     * @param deadline The call's start plus its budget
+     * @param formed The chunks this call formed (what a call without a Streamed output waits for)
+     * @return Done (the block is deliverable, or nothing more can arrive), Deadline (a chunk the
+     * block needs was not done by the deadline: a miss), NoThread
+     */
+    Core::WaitOutcome wait_for_block(const anira_tensor* outputs,
+                                     Core::Deadline deadline,
+                                     size_t formed);
+
+    /**
+     * @brief Whether the running call's block is deliverable now
+     *
+     * rings_hold_block() over the call's requests, the test process_output() delivers by. A call
+     * that requests no Streamed output (requests_stream()) has no block: true once the chunks it
+     * formed are collected (nothing is in flight any more), and at once when it formed none.
+     *
+     * @param outputs The call's output tensors
+     * @param formed The chunks this call formed
+     */
+    bool block_deliverable(const anira_tensor* outputs, size_t formed) const;
+
+    /// Whether output `slot` is a block the call delivers: a Streamed slot, requested, in its
+    /// ring dtype (process_output() zero-fills one in another dtype and delivers nothing of it).
+    bool delivers(const anira_tensor* outputs,
+                  const size_t* num_samples,
+                  size_t slot) const noexcept;
+    /// Whether the call delivers any Streamed output (delivers()).
+    bool requests_stream(const anira_tensor* outputs, const size_t* num_samples) const noexcept;
+    /**
+     * @brief Whether every output the call delivers has its block in its ring: the one test of
+     * the delivery (process_output()) and of the block rule's wait (block_deliverable())
+     *
+     * Per output that delivers(), the ring holds the late samples the catch-up discards first
+     * (m_missing_samples) and the request. In process_output(), after the catch-up, the late
+     * samples are gone or the ring holds nothing more, so that is the request alone.
+     *
+     * @param outputs The call's output tensors
+     * @param num_samples The requests per output slot
+     */
+    bool rings_hold_block(const anira_tensor* outputs, const size_t* num_samples) const;
+
     /// DroppedHops: consumes the hop every Streamed send ring holds at its read
     /// position and keeps its fill under the miss policy (ZEROS keeps none).
     void drop() ANIRA_NONBLOCKING override;
@@ -752,8 +809,7 @@ private:
     /**
      * @brief Collects finished inferences without waiting
      *
-     * Uses the completion signal the session actually runs on: the semaphore
-     * (try_acquire) under a wait ratio above 0, the atomic flag otherwise.
+     * Core::collect_completed(): the chunks' completion words alone, never a semaphore.
      */
     void collect_nonblocking();
 

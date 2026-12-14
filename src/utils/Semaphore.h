@@ -1,7 +1,9 @@
 #ifndef ANIRA_SEMAPHORE_H
 #define ANIRA_SEMAPHORE_H
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 
 #if defined(ANIRA_USE_LIGHTWEIGHT_SEMAPHORE) && ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
 #error \
@@ -45,6 +47,14 @@ namespace anira {
  * Backed by detail::NativeSemaphore on Linux, Android and Apple platforms and by
  * std::counting_semaphore elsewhere, selected at compile time (see above). Call sites use a
  * single uniform API regardless of backend.
+ *
+ * A counting semaphore, not a binary one: the one user, a chunk's completion word
+ * (CompletionWord), may leave a count behind for a waiter that gave up at its deadline, and a
+ * second release on top of it must not exceed the maximum (a binary semaphore's is 1). The word
+ * decides whether a chunk is done; a count is a wake and nothing more.
+ *
+ * Every call is counted (releases(), waits()): the white-box seam of the tests that prove which
+ * paths touch a semaphore at all. A relaxed increment beside a call that may enter the kernel.
  */
 class Semaphore {
 public:
@@ -57,25 +67,47 @@ public:
      * implementations behind this wrapper has one to report (the native semaphore's is an
      * atomic add and, for a registered waiter, a wake whose result it does not need; the MSVC
      * STL declares its own noexcept, libc++'s is an atomic add and a notify). A chunk's done
-     * signal relies on it (SessionElement::complete_with_zeros). The caller keeps the semaphore
-     * alive until release() returns: it reads the semaphore after it published the count. */
-    void release() noexcept { m_semaphore.release(); }
+     * signal relies on it (CompletionWord::complete). The caller keeps the semaphore alive
+     * until release() returns: it reads the semaphore after it published the count. */
+    void release() noexcept {
+        m_releases.fetch_add(1, std::memory_order::relaxed);
+        m_semaphore.release();
+    }
 
     /** Block until the counter is positive, then decrement (std::semaphore::acquire). */
-    void acquire() { m_semaphore.acquire(); }
+    void acquire() {
+        m_waits.fetch_add(1, std::memory_order::relaxed);
+        m_semaphore.acquire();
+    }
 
     /** Try to decrement without blocking (std::semaphore::try_acquire). */
-    bool try_acquire() { return m_semaphore.try_acquire(); }
+    bool try_acquire() {
+        m_waits.fetch_add(1, std::memory_order::relaxed);
+        return m_semaphore.try_acquire();
+    }
 
     /** Try to decrement, blocking until at most wait_until (std::semaphore::try_acquire_until).
      * Returns false no earlier than wait_until, and on Linux, Android and Apple platforms as
      * soon after it as the kernel's timer allows; a release wakes the wait at once. */
     bool try_acquire_until(std::chrono::steady_clock::time_point wait_until) {
+        m_waits.fetch_add(1, std::memory_order::relaxed);
         return m_semaphore.try_acquire_until(wait_until);
+    }
+
+    /// How many times release() was called on this semaphore (a test seam).
+    [[nodiscard]] uint32_t releases() const noexcept {
+        return m_releases.load(std::memory_order::relaxed);
+    }
+    /// How many times acquire(), try_acquire() or try_acquire_until() was called on this
+    /// semaphore, whatever each returned (a test seam).
+    [[nodiscard]] uint32_t waits() const noexcept {
+        return m_waits.load(std::memory_order::relaxed);
     }
 
 private:
     detail::SemaphoreBackend m_semaphore;
+    std::atomic<uint32_t> m_releases{0};
+    std::atomic<uint32_t> m_waits{0};
 };
 
 }  // namespace anira

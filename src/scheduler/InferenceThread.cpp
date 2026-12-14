@@ -90,7 +90,7 @@ bool InferenceThread::start() {
     // is_running() is set by the start itself, before the thread's body runs. Wait until the
     // thread is inside run_loop() (or already left it): a session prepared after this returns
     // finds a thread able to take its jobs, the warm-up pass's (Core::warm_up_plan) and the
-    // bounded waits' of new_data_request() included.
+    // waits for a chunk (Core::wait_for_chunk) included.
     while (!is_in_loop() && is_running()) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -591,11 +591,9 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
             if (!stale) {
                 Core::run_inference(session, *thread_safe_struct, guard.m_slot, instance, stop);
             }
-            if (session->uses_semaphore()) {
-                thread_safe_struct->m_done_semaphore.release();
-            } else {
-                thread_safe_struct->m_done_atomic.store(true, std::memory_order::release);
-            }
+            // The done signal: DONE in the chunk's completion word, and the semaphore's release
+            // only when the driver thread registered as its waiter.
+            thread_safe_struct->m_completion.complete();
             signalled = true;
             // A gated session: this task is fully done (its state write has
             // completed, or it was skipped), so release the dispatch slot and hand the next
