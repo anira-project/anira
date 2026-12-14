@@ -36,6 +36,7 @@
 #include "../support/log_record_collector.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
@@ -664,13 +665,14 @@ TEST(AbiHandlerBlockRule, ANonWaitingCollectionCallsNoSemaphore) {
 namespace {
 
 /// The pass-through behind a gate per chunk: it holds every inference whose Static input (input
-/// 1, element 0) is m_hold_from or more until m_hold_from rises above it; infinity holds none.
+/// 1, element 0) lies in [m_hold_from, m_hold_below) until the range moves off it; a
+/// m_hold_from of infinity holds none.
 class ParamGateEngine : public GateEngine {
 public:
     anira_status process(const anira_engine_ctx& ctx) noexcept override {
         const float* param = ctx.num_inputs > 1 ? anira_tensor_data_f32(&ctx.inputs[1]) : nullptr;
         const float value = param != nullptr ? param[0] : 0.0F;
-        while (value >= m_hold_from.load()) {
+        while (value >= m_hold_from.load() && value < m_hold_below.load()) {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
         const anira_status status = anira_test::passthrough(ctx);
@@ -679,6 +681,7 @@ public:
     }
 
     std::atomic<float> m_hold_from{std::numeric_limits<float>::infinity()};
+    std::atomic<float> m_hold_below{std::numeric_limits<float>::infinity()};
 };
 
 /// The mono stream beside a Static parameter in and a Static level out, of four elements each:
@@ -804,6 +807,80 @@ TEST(AbiHandlerBlockRule, AFiniteTwinWaitsForItsBlockAndNoFurther) {
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
+// A later chunk that is done by the time the block is ready is collected by the same call, its
+// Static output with it. With the latency at one block and two inference threads: the call's
+// block is chunk 1, held, and its own chunk 2 is held too. Once the call waits, chunk 2 is let
+// through first and completes on the other thread while chunk 1 is still held; then chunk 1 is
+// let through. The call waits for chunk 1 alone, and when its block is ready chunk 2 is done:
+// the call collects it as well, and returns chunk 2's Static output with nothing left in flight.
+TEST(AbiHandlerBlockRule, ALaterChunkDoneByTheBlocksReadinessIsCollectedByTheSameCall) {
+    ParamRig rig;
+    ASSERT_NE(rig.m_session, nullptr);
+    ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), k_block) << "the case needs one block";
+    ASSERT_GE(anira_num_inference_threads(), 2U) << "chunk 2 runs while chunk 1 is held";
+    const anira::SessionElement& session = *rig.m_session;
+
+    ASSERT_EQ(rig.call(ramp(1), 1.0F, k_long_ms).m_status, ANIRA_OK) << "the priming block";
+    ASSERT_TRUE(settle(session));
+    rig.m_gate.m_hold_from.store(2.0F);  // chunk 1 on
+    const ParamRig::Call first = rig.call(ramp(2), 2.0F, k_long_ms);
+    ASSERT_EQ(first.m_status, ANIRA_OK);
+    EXPECT_EQ(first.m_level, 1.0F);
+    ASSERT_EQ(session.m_time_stamps.size(), 1U) << "chunk 1, held";
+
+    const int calls = rig.m_gate.m_calls.load();
+    std::atomic<bool> in_order{false};
+    OpenOnWaiter opener(session, [&rig, calls, &in_order] {
+        rig.m_gate.m_hold_below.store(3.0F);  // chunk 2 (3) through, chunk 1 (2) still held
+        const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (rig.m_gate.m_calls.load() < calls + 1 && Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        in_order.store(rig.m_gate.m_calls.load() == calls + 1);
+        rig.m_gate.m_hold_from.store(std::numeric_limits<float>::infinity());  // chunk 1 through
+    });
+    const ParamRig::Call second = rig.call(ramp(3), 3.0F, k_long_ms);
+    EXPECT_TRUE(opener.saw_waiter()) << "the call waited for chunk 1";
+    EXPECT_TRUE(in_order.load()) << "chunk 2 completed while chunk 1 was held";
+    EXPECT_EQ(second.m_status, ANIRA_OK);
+    EXPECT_EQ(second.m_out, ramp(2)) << "the block: chunk 1";
+    EXPECT_EQ(second.m_level, 3.0F) << "chunk 2's Static output, collected by this call";
+    EXPECT_TRUE(session.m_time_stamps.empty()) << "chunk 2 collected too";
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+}
+
+// A call whose every requested Streamed output is in another dtype than its slot's delivers
+// none of them (process_output zero-fills it), so it waits as a call that requests no Streamed
+// output: a finite wait until the chunk it formed is collected. Through the manager's stem, as
+// the C entries refuse such a tensor before anything moves.
+TEST(AbiHandlerBlockRule, ACallWhoseStreamsAreAllInAnotherDtypeWaitsForItsOwnChunks) {
+    BlockRig rig(anira_test::mono_stream_model());
+    ASSERT_NE(rig.m_session, nullptr);
+    const anira::SessionElement& session = *rig.m_session;
+    anira::InferenceManager& manager = *rig.h()->m_manager;
+    const std::vector<float> in = ramp(1);
+    const std::array<const float*, 1> in_planes{in.data()};
+    const anira_tensor in_tensor = anira_test::planar_f32(in_planes.data(), 1, k_block);
+    std::vector<double> out(k_block, -1.0);
+    const std::array<int64_t, 2> shape{1, static_cast<int64_t>(k_block)};
+    anira_tensor out_tensor{};
+    anira_tensor_init_host(&out_tensor, out.data(), ANIRA_DTYPE_F64, 2, shape.data());
+
+    rig.m_gate.m_open.store(false);
+    anira::Core::WaitOutcome outcome = anira::Core::WaitOutcome::Deadline;
+    OpenOnWaiter opener(rig.m_gate, session);
+    const size_t* counts = manager.process_wait(&in_tensor,
+                                                &out_tensor,
+                                                std::chrono::seconds(anira_test::k_wait_s),
+                                                outcome);
+    EXPECT_TRUE(opener.saw_waiter()) << "it waited for the chunk it formed";
+    EXPECT_EQ(outcome, anira::Core::WaitOutcome::Done);
+    EXPECT_EQ(counts[0], 0U) << "an output in another dtype delivers nothing";
+    EXPECT_TRUE(std::ranges::all_of(out, [](double sample) { return sample == 0.0; }))
+        << "and is zero-filled";
+    EXPECT_TRUE(session.m_time_stamps.empty()) << "its chunk collected";
+}
+
 namespace {
 
 /// A processor whose pre_process takes k_slow_submit_ms on the driver thread while m_slow is
@@ -876,13 +953,15 @@ TEST(AbiHandlerBlockRule, AFiniteTimeoutCountsFromTheStartOfTheCall) {
     gate.m_open.store(true);
 }
 
-// The 2.x deadline pop (InferenceManager::pop_data with a time point) under a wait ratio: a
-// deadline is the block rule, time_point::max() the every-chunk rule. A pop whose block an
+// The manager's deadline pop (InferenceManager::pop_data with a time point, the stem the
+// copy-path oracle drives; the 2.x shim's deadline pop goes through
+// anira_handler_pop_data_multi_wait) under a wait ratio: a deadline is the block rule,
+// time_point::max() the every-chunk rule. A pop whose block an
 // earlier chunk completed returns without waiting for the chunk pushed since, which the gate
 // holds; the next pop, whose block that chunk is, waits for it and misses at its deadline; a pop
 // until time_point::max() collects every chunk in flight and delivers its block behind the late
 // samples.
-TEST(AbiHandlerBlockRule, TheDeadlinePopOfTheTwoXFaceFollowsTheBlock) {
+TEST(AbiHandlerBlockRule, TheManagersDeadlinePopFollowsTheBlock) {
     BlockRig rig(anira_test::mono_stream_model());
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), k_block) << "the case needs one block";
