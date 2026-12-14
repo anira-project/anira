@@ -306,7 +306,9 @@ private:
      * request, then the model's waiting requests one after the other (take_waiting()), and
      * gives the instance back when none waits; a waiting request taken after should_exit()
      * turned true is given up (its chunk fails as zeros) instead of run. Every other request
-     * runs at once (process_job()).
+     * runs at once (process_job()), on the executor this thread names: a gated session's own
+     * (Core::k_own), any other's through the claim loop on the shared slots
+     * (Core::k_unclaimed), never an own executor beside them.
      */
     void process_dequeued_inference();
 

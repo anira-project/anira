@@ -566,14 +566,23 @@ public:
     /// dispatch chain again (warm_up_inference()).
     static constexpr std::chrono::milliseconds k_warm_up_kick{1};
 
-    /// The instance argument of run_inference() for a call without a claimed shared instance:
-    /// a stateful session's, a 2.x backend's, or a call that claims nothing for another reason
-    /// (the prepared handle's run decides).
+    /// The instance argument of run_inference() for a call that claimed no shared instance ahead
+    /// of the engine call and is no own executor's: it runs through the claim loop on the shared
+    /// slots (Prepared::run_shared), never on an own executor the prepared handle has beside
+    /// them. An inference thread passes it for a job of a session without the dispatch gate
+    /// whose plan slot gave it no wait list to claim through.
     static constexpr uint32_t k_unclaimed = UINT32_MAX;
     /// The instance argument of run_inference() for a waiting job taken by an inference thread
     /// told to stop: the job is given up (ANIRA_ERROR_INVALID_STATE from the engine call, the
     /// chunk fails as zeros) instead of run.
     static constexpr uint32_t k_given_up = UINT32_MAX - 1;
+    /// The instance argument of run_inference() for a call on the session's own executor
+    /// (Prepared::run_own), the plan's reset boundary first: the caller names the executor, and
+    /// only the one it belongs to passes this. An inference thread passes it for a gated
+    /// session's job (the dispatch gate makes it the executor's one caller); the driver thread
+    /// of a session that runs its inferences there will pass it for its own calls. A session
+    /// without an own executor refuses it (ANIRA_ERROR_INTERNAL, no engine call).
+    static constexpr uint32_t k_own = UINT32_MAX - 2;
 
     /**
      * @brief One inference of a chunk, on the thread that calls it: the one body every
@@ -594,15 +603,17 @@ public:
      * the adapter claims one, the chunk's entry, the two descriptor arrays of the struct in slot
      * order, ANIRA_TICKET_INVALID under the Hard contract, no flags) and runs exactly one plan's
      * prepared handle on it, the one of @p slot, the slot the chunk was stamped with in
-     * pre_process(); neither the session's selection nor its plan table is read. A call on a
-     * claimed shared instance runs through Prepared::run_claimed; a waiting job given up at a
-     * stop (@p instance k_given_up) fails with ANIRA_ERROR_INVALID_STATE without an engine call;
-     * every other call (a stateful session's, a 2.x backend's) runs through Prepared::run,
-     * which claims nothing for it. On a stateful session the chunk's dispatch stamp and state
-     * epoch are compared with the ones the plan's engine last ran under: a difference is the
-     * plan's first inference of a new stream (after prepare, after a reset, behind a switch to
-     * another variant under ANIRA_VARIANT_STATE_FRESH), so the adapter resets its engine's own
-     * state right before this call's process and the stamps are adopted, per plan.
+     * pre_process(); neither the session's selection nor its plan table is read. The caller
+     * names where the call runs, never the prepared handle: a claimed shared instance through
+     * Prepared::run_claimed; k_own on the session's own executor through Prepared::run_own;
+     * k_unclaimed through the claim loop of Prepared::run_shared, never on an own executor the
+     * handle has beside the shared slots; k_given_up (a waiting job given up at a stop) fails
+     * with ANIRA_ERROR_INVALID_STATE without an engine call. On a stateful session's k_own call
+     * the chunk's dispatch stamp and state epoch are compared with the ones the plan's engine
+     * last ran under: a difference is the plan's first inference of a new stream (after
+     * prepare, after a reset, behind a switch to another variant under
+     * ANIRA_VARIANT_STATE_FRESH), so the adapter resets its engine's own state right before this
+     * call's process and the stamps are adopted, per plan.
      *
      * Only a timed chunk (ThreadSafeStruct::m_timed: a warm-up pass's) reads the clock: its time
      * from before_inference to the end of after_inference goes into m_inference_ns, and the
@@ -617,10 +628,11 @@ public:
      * @param slot The slot of the plan the chunk was stamped with, which the caller holds
      * (ThreadSafeStruct::take_slot); nullptr fails the chunk as anira's own bug
      * (ANIRA_ERROR_INTERNAL)
-     * @param instance The shared instance claimed for the chunk; k_unclaimed for a call that
-     * claims none; k_given_up for a waiting job given up at a stop
-     * @param stop Whether the calling thread was told to stop: what the claim loop of a shared
-     * call without a wait list gives up on, and what the record of a given-up job says
+     * @param instance The shared instance claimed for the chunk; k_own for a call on the
+     * session's own executor; k_unclaimed for a call through the claim loop on the shared slots;
+     * k_given_up for a waiting job given up at a stop
+     * @param stop Whether the calling thread was told to stop: what the claim loop of a
+     * k_unclaimed call gives up on, and what the record of a given-up job says
      */
     static void run_inference(const std::shared_ptr<SessionElement>& session,
                               SessionElement::ThreadSafeStruct& chunk,
@@ -1081,7 +1093,7 @@ private:
 
     /**
      * @brief The engine call of run_inference(): the chunk's plan's prepared handle run on the
-     * chunk, its reset boundary first (see there)
+     * chunk where @p instance names (see there), the reset boundary first on the own executor
      *
      * @return What the adapter returned: ANIRA_OK, or the status that fails the chunk
      */
@@ -1089,7 +1101,7 @@ private:
                                     SessionElement::PlanSlot* plan_slot,
                                     SessionElement::ThreadSafeStruct& chunk,
                                     uint32_t instance,
-                                    engine::StopSignal stop);
+                                    engine::StopSignal stop) noexcept;
 
     /**
      * @brief Whether every streamable input ring holds a full hop for the next inference

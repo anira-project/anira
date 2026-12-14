@@ -240,10 +240,12 @@ struct GainLoaded {
 };
 
 /// What the gain engine's prepare kept of one handler: the loaded model it runs on, whether
-/// the handler is exclusive (ANIRA_PREPARE_EXCLUSIVE), the handler and its entry count.
+/// the handler is exclusive (ANIRA_PREPARE_EXCLUSIVE), whether it runs on an executor of its
+/// own (own_executors 1), the handler and its entry count.
 struct GainPrepared {
     GainLoaded* m_loaded = nullptr;
     bool m_exclusive = false;
+    bool m_own_executor = false;
     const anira_handler* m_handler = nullptr;
     uint32_t m_num_entries = 0;
 };
@@ -260,6 +262,9 @@ struct GainEngine {
     anira_status m_refuse_init = ANIRA_OK;
     anira_status m_refuse_load = ANIRA_OK;
     anira_status m_refuse_prepare = ANIRA_OK;
+    /// Whether prepare refuses an executor of the handler's own (own_executors 1) with
+    /// ANIRA_ERROR_NOT_SUPPORTED, as an engine that builds none does.
+    bool m_refuse_own_executor = false;
 
     std::atomic<int> m_processed{0};
     std::atomic<int> m_resets{0};
@@ -285,9 +290,10 @@ struct GainEngine {
     std::vector<uint32_t> m_instances_seen;  ///< info.instances of every load
     /// info.provider and info.provider_id of every load, in load order.
     std::vector<std::pair<uint32_t, std::string>> m_providers_seen;
-    std::vector<uint32_t> m_flags_seen;  ///< info.flags of every prepare
-    int m_bad_prepare_record = 0;        ///< a prepare record or loaded pointer that is off
-    int m_unload_before_unprepare = 0;   ///< an unload with a prepared handle still out
+    std::vector<uint32_t> m_flags_seen;          ///< info.flags of every prepare
+    std::vector<uint32_t> m_own_executors_seen;  ///< info.own_executors of every prepare
+    int m_bad_prepare_record = 0;                ///< a prepare record or loaded pointer that is off
+    int m_unload_before_unprepare = 0;           ///< an unload with a prepared handle still out
     // What init saw.
     uint32_t m_init_struct_size = 0;
     uint32_t m_init_log_level = 0;
@@ -301,8 +307,13 @@ struct GainEngine {
                                               ///< off
     std::atomic<uint32_t> m_bad_prepared{0};  ///< a prepared pointer that is no GainPrepared
     std::atomic<uint32_t> m_bad_loaded{0};    ///< ctx->loaded unlike the handle's loaded model
-    std::atomic<uint32_t> m_shared_calls{0};  ///< calls without ANIRA_ENGINE_CALL_EXCLUSIVE
+    std::atomic<uint32_t> m_shared_calls{0};  ///< calls without ANIRA_ENGINE_CALL_OWN_EXECUTOR
     std::atomic<uint32_t> m_exclusive_calls{0};  ///< calls with it
+    /// The context the last call with ANIRA_ENGINE_CALL_OWN_EXECUTOR saw, and the one the last call
+    /// on each of the first shared slots saw: anira's view of the call, one per slot and one for
+    /// the handle's own executor.
+    std::atomic<const anira_engine_ctx*> m_own_call_ctx{nullptr};
+    std::array<std::atomic<const anira_engine_ctx*>, 4> m_shared_call_ctx{};
     std::atomic<uint32_t> m_max_instance{0};
     std::atomic<uint32_t> m_max_entry{0};
     // The reset boundary: the context reset saw, and whether the process that followed saw
@@ -486,9 +497,15 @@ anira_status ANIRA_CALL gain_prepare(const anira_prepare_info* info,
         ++engine->m_bad_prepare_record;
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
+    engine->m_own_executors_seen.push_back(info->own_executors);
+    // 0 or 1 in 3.x; this engine builds what it is asked for, unless told to refuse one.
+    if (info->own_executors > 1U || (engine->m_refuse_own_executor && info->own_executors != 0U)) {
+        return ANIRA_ERROR_NOT_SUPPORTED;
+    }
     auto prepared = std::make_unique<GainPrepared>();
     prepared->m_loaded = kept;
     prepared->m_exclusive = (info->flags & ANIRA_PREPARE_EXCLUSIVE) != 0U;
+    prepared->m_own_executor = info->own_executors == 1U;
     prepared->m_handler = info->handler;
     prepared->m_num_entries = info->num_entries;
     ++kept->m_live_prepared;
@@ -529,21 +546,29 @@ anira_status ANIRA_CALL gain_process(const anira_engine_ctx* ctx, void* prepared
             engine->m_bad_tensors.fetch_add(1);
         }
     }
-    // The scalars: no ticket, nothing reserved; an exclusive handle's call carries the flag
-    // and instance 0 (it claimed no shared slot), a shared handle's carries no flag and a slot
-    // below the loaded model's count.
-    const bool exclusive_call = (ctx->flags & ANIRA_ENGINE_CALL_EXCLUSIVE) != 0U;
+    // The scalars: no ticket, nothing reserved; a call on the handle's own executor carries the
+    // flag and instance 0 (it claimed no shared slot), only on a handle that has one; every
+    // other call carries no flag and a slot below the loaded model's count.
+    const bool exclusive_call = (ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U;
     if (exclusive_call) {
         engine->m_exclusive_calls.fetch_add(1);
     } else {
         engine->m_shared_calls.fetch_add(1);
     }
-    const bool instance_ok = exclusive_call
-                                 ? ctx->flags == ANIRA_ENGINE_CALL_EXCLUSIVE && ctx->instance == 0
-                                 : ctx->flags == 0 && ctx->instance < kept->m_instances;
+    const bool instance_ok =
+        exclusive_call ? ctx->flags == ANIRA_ENGINE_CALL_OWN_EXECUTOR && ctx->instance == 0
+                       : ctx->flags == 0 && ctx->instance < kept->m_instances;
     if (ctx->ticket != ANIRA_TICKET_INVALID || ctx->reserved0 != 0 || ctx->reserved1 != 0 ||
-        ctx->reserved_ptr1 != nullptr || exclusive_call != handle->m_exclusive || !instance_ok) {
+        ctx->reserved_ptr1 != nullptr || (exclusive_call && !handle->m_own_executor) ||
+        !instance_ok) {
         engine->m_bad_scalars.fetch_add(1);
+    }
+    // The view of the call (anira's copy of the descriptors per shared slot, and one more for
+    // the handle's own executor), kept for the tests that tell the two kinds apart.
+    if (exclusive_call) {
+        engine->m_own_call_ctx.store(ctx);
+    } else if (ctx->instance < engine->m_shared_call_ctx.size()) {
+        engine->m_shared_call_ctx.at(ctx->instance).store(ctx);
     }
     uint32_t seen = engine->m_max_instance.load();
     while (ctx->instance > seen &&
@@ -1164,6 +1189,8 @@ TEST(AbiEngine, PassthroughOnEveryLeg) {
     EXPECT_EQ(handle.m_num_entries, anira_handler_num_entries(handler));
     EXPECT_EQ(gain.m_bad_prepare_record, 0);
     EXPECT_EQ(gain.m_flags_seen, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(gain.m_own_executors_seen, (std::vector<uint32_t>{0}))
+        << "a stateless handler runs on the shared slots alone";
     EXPECT_EQ(kept.m_row, 0U);
     EXPECT_EQ(kept.m_path, k_never_opened) << "the engine reads the row; anira never opens it";
     EXPECT_EQ(kept.m_engine_id, k_gain_id);
@@ -3280,7 +3307,7 @@ TEST(AbiEngine, AMissingFileOnARealEngineIsModelLoadOrNoSuchFile) {
 // processor's record and that loaded pointer, and both handlers run on it (shared calls, a slot
 // each). A stateful model is loaded once too: exclusivity is the handler's, not the model's,
 // so the load says 0 shared slots, each handler's prepare carries ANIRA_PREPARE_EXCLUSIVE and
-// builds what it runs on, and every call of theirs carries ANIRA_ENGINE_CALL_EXCLUSIVE with
+// builds what it runs on, and every call of theirs carries ANIRA_ENGINE_CALL_OWN_EXECUTOR with
 // instance 0. Either way unprepare runs per handler, unload once with the last of them, and
 // never before the handles are back.
 TEST(AbiEngine, EqualConfigsShareOneLoadedModelStatefulOrNot) {
@@ -3305,6 +3332,8 @@ TEST(AbiEngine, EqualConfigsShareOneLoadedModelStatefulOrNot) {
         EXPECT_EQ(gain.m_prepared, 2) << "a prepare per handler";
         EXPECT_EQ(gain.m_instances_seen, (std::vector<uint32_t>{2}));
         EXPECT_EQ(gain.m_flags_seen, (std::vector<uint32_t>{0, 0}));
+        EXPECT_EQ(gain.m_own_executors_seen, (std::vector<uint32_t>{0, 0}))
+            << "the shared slots alone";
         EXPECT_EQ(gain.m_bad_prepare_record, 0);
         EXPECT_EQ(anira_test::session_of(first)->m_plans.at(0)->m_loaded,
                   anira_test::session_of(second)->m_plans.at(0)->m_loaded)
@@ -3353,6 +3382,8 @@ TEST(AbiEngine, EqualConfigsShareOneLoadedModelStatefulOrNot) {
             << "no shared slot: the handlers run on what their prepare built";
         EXPECT_EQ(gain.m_flags_seen,
                   (std::vector<uint32_t>{ANIRA_PREPARE_EXCLUSIVE, ANIRA_PREPARE_EXCLUSIVE}));
+        EXPECT_EQ(gain.m_own_executors_seen, (std::vector<uint32_t>{1, 1}))
+            << "each exclusive handler asks for an executor of its own";
         EXPECT_EQ(anira_test::session_of(first)->m_plans.at(0)->m_loaded,
                   anira_test::session_of(second)->m_plans.at(0)->m_loaded)
             << "pooled: exclusivity is not in the key";
@@ -3363,6 +3394,7 @@ TEST(AbiEngine, EqualConfigsShareOneLoadedModelStatefulOrNot) {
                 << "the record agrees with the load record";
             ASSERT_NE(plan.m_prepared, nullptr);
             EXPECT_TRUE(plan.m_prepared->exclusive());
+            EXPECT_TRUE(plan.m_prepared->own_executor());
         }
         ASSERT_EQ(gain.m_handed_out.size(), 2U);
         EXPECT_NE(gain.m_handed_out[0], gain.m_handed_out[1]);
@@ -3387,6 +3419,212 @@ TEST(AbiEngine, EqualConfigsShareOneLoadedModelStatefulOrNot) {
         pipe.destroy();
         EXPECT_EQ(gain.m_released, 1);
     }
+}
+
+// own_executors is the engine's to honour or refuse: an engine that builds no executor of its
+// own refuses a prepare that asks for one with ANIRA_ERROR_NOT_SUPPORTED, which fails a
+// stateful handler's prepare with that status, naming the engine, and owes no unprepare; a
+// stateless handler of the same engine asks for none and streams.
+TEST(AbiEngine, AnEngineMayRefuseAnExecutorOfItsOwn) {
+    const Context context(2);
+    const anira::ContractHandle contract = explicit_contract();
+    {
+        GainEngine gain;
+        gain.m_refuse_own_executor = true;
+        Pipe pipe;
+        ASSERT_EQ(pipe.add_new_engine(k_gain_id, gain_desc(gain)), ANIRA_OK) << pipe.m_err.message;
+        ModelConfig model = gain_model();
+        model.state(ANIRA_MODEL_STATEFUL);
+        pipe.add_inference(model);
+        anira_handler* handler = nullptr;
+        ASSERT_EQ(pipe.create_handler(context, &handler), ANIRA_OK) << pipe.m_err.message;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_handler_prepare(handler, contract.native(), &err),
+                  ANIRA_ERROR_NOT_SUPPORTED);
+        EXPECT_NE(std::strstr(err.message, k_gain_id), nullptr) << err.message;
+        EXPECT_NE(std::strstr(err.message, "refused prepare"), nullptr) << err.message;
+        EXPECT_EQ(gain.m_own_executors_seen, (std::vector<uint32_t>{1}));
+        EXPECT_EQ(gain.m_flags_seen, (std::vector<uint32_t>{})) << "nothing kept";
+        anira_handler_destroy(handler);
+        EXPECT_EQ(gain.m_unprepared, 0) << "a refused prepare owes no unprepare";
+        EXPECT_EQ(gain.m_unloaded, 1);
+        pipe.destroy();
+    }
+    {
+        GainEngine gain;
+        gain.m_refuse_own_executor = true;
+        Pipe pipe;
+        ASSERT_EQ(pipe.add_new_engine(k_gain_id, gain_desc(gain)), ANIRA_OK) << pipe.m_err.message;
+        pipe.add_inference(gain_model());
+        anira_handler* handler = nullptr;
+        ASSERT_EQ(pipe.create_handler(context, &handler), ANIRA_OK) << pipe.m_err.message;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_handler_prepare(handler, contract.native(), &err), ANIRA_OK) << err.message;
+        EXPECT_EQ(gain.m_own_executors_seen, (std::vector<uint32_t>{0}));
+        ASSERT_NO_FATAL_FAILURE(run_ramp(handler, 3));
+        EXPECT_EQ(gain.m_shared_calls.load(), 3U);
+        EXPECT_EQ(gain.m_bad_scalars.load(), 0U);
+        anira_handler_destroy(handler);
+        pipe.destroy();
+    }
+}
+
+// A registered engine's prepared handle with an executor of its own beside the loaded model's
+// shared slots (what own_executors 1 asks for of a stateless handler's engine), made here on a
+// prepared handler's pooled model with a record of its own: the engine's prepare sees
+// own_executors 1, the calls with ANIRA_ENGINE_CALL_OWN_EXECUTOR reach the engine through a view
+// of their own, never a shared slot's, and one thread's own calls beside two threads' calls on
+// claimed slots compute the gain and never meet on one view (a data race under TSan if they
+// did).
+TEST(AbiEngine, ARegisteredEnginesOwnExecutorCallsTakeAViewOfTheirOwn) {
+    const Context context(2);
+    const anira::ContractHandle contract = explicit_contract();
+    GainEngine gain;
+    gain.m_gain = 3.0F;
+    Pipe pipe;
+    ASSERT_EQ(pipe.add_new_engine(k_gain_id, gain_desc(gain)), ANIRA_OK) << pipe.m_err.message;
+    ModelConfig model = gain_model();
+    model.max_instances(2);
+    pipe.add_inference(model);
+    anira_handler* handler = nullptr;
+    ASSERT_EQ(pipe.create_handler(context, &handler), ANIRA_OK) << pipe.m_err.message;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_prepare(handler, contract.native(), &err), ANIRA_OK) << err.message;
+    anira::engine::Loaded& loaded = *anira_test::session_of(handler)->m_plans.at(0)->m_loaded;
+    ASSERT_EQ(loaded.num_instances(), 2U);
+    const GainLoaded& kept = kept_of(gain);
+
+    {
+        anira_prepare_info info = ANIRA_PREPARE_INFO_INIT;
+        info.num_entries = anira_handler_num_entries(handler);
+        info.handler = handler;
+        info.report = anira_handler_plan_report(handler);
+        info.num_inputs = static_cast<uint32_t>(kept.m_inputs.size());
+        info.num_outputs = static_cast<uint32_t>(kept.m_outputs.size());
+        info.own_executors = 1;
+        const std::unique_ptr<anira::engine::Prepared> prepared =
+            loaded.prepare(anira::engine::PrepareRequest{.m_exclusive = false,
+                                                         .m_own_executor = true,
+                                                         .m_info = &info});
+        EXPECT_EQ(gain.m_own_executors_seen, (std::vector<uint32_t>{0, 1}))
+            << "the handler's own prepare, then this one";
+        EXPECT_TRUE(prepared->own_executor());
+        EXPECT_TRUE(prepared->claims_instance());
+
+        // One call's buffers in the load record's shapes (the engine side), the input a ramp.
+        struct Call {
+            std::vector<float> m_in;
+            std::vector<float> m_out;
+            std::array<anira_tensor, 1> m_inputs{};
+            std::array<anira_tensor, 1> m_outputs{};
+            anira_engine_ctx m_ctx{};
+        };
+        const auto make_call = [&kept](Call& call) {
+            const anira_tensor& in = kept.m_inputs.at(0);
+            const anira_tensor& out = kept.m_outputs.at(0);
+            const std::vector<int64_t> in_dims(in.shape, in.shape + in.ndim);
+            const std::vector<int64_t> out_dims(out.shape, out.shape + out.ndim);
+            size_t in_count = 1;
+            for (const int64_t extent : in_dims) { in_count *= static_cast<size_t>(extent); }
+            size_t out_count = 1;
+            for (const int64_t extent : out_dims) { out_count *= static_cast<size_t>(extent); }
+            call.m_in.resize(in_count);
+            for (size_t n = 0; n < in_count; ++n) { call.m_in[n] = static_cast<float>(n); }
+            call.m_out.assign(out_count, -1.0F);
+            anira_tensor_init_host(&call.m_inputs[0],
+                                   call.m_in.data(),
+                                   ANIRA_DTYPE_F32,
+                                   in.ndim,
+                                   in_dims.data());
+            anira_tensor_init_host(&call.m_outputs[0],
+                                   call.m_out.data(),
+                                   ANIRA_DTYPE_F32,
+                                   out.ndim,
+                                   out_dims.data());
+            call.m_ctx.num_inputs = 1;
+            call.m_ctx.num_outputs = 1;
+            call.m_ctx.ticket = ANIRA_TICKET_INVALID;
+            call.m_ctx.inputs = call.m_inputs.data();
+            call.m_ctx.outputs = call.m_outputs.data();
+        };
+        const auto tripled = [](const Call& call) {
+            for (size_t n = 0; n < call.m_out.size(); ++n) {
+                if (call.m_out[n] != 3.0F * call.m_in[n]) { return false; }
+            }
+            return true;
+        };
+
+        // A call the handle has no view for reaches the engine neither in process nor in
+        // reset: run_own on the handler's own handle, which has no own executor, is anira's
+        // own bug; a claimed slot at or above the count is the caller's.
+        anira::engine::Prepared& handle =
+            *anira_test::session_of(handler)->m_plans.at(0)->m_prepared;
+        ASSERT_FALSE(handle.own_executor());
+        Call refused;
+        make_call(refused);
+        const int processed = gain.m_processed.load();
+        const int resets = gain.m_resets.load();
+        EXPECT_EQ(handle.run_own(refused.m_ctx, true), ANIRA_ERROR_INTERNAL);
+        EXPECT_EQ(prepared->run_claimed(refused.m_ctx, 2), ANIRA_ERROR_INVALID_ARGUMENT)
+            << "slot 2 of two, beside the own executor's view";
+        EXPECT_EQ(gain.m_processed.load(), processed) << "an engine call";
+        EXPECT_EQ(gain.m_resets.load(), resets) << "a reset";
+
+        Call own;
+        make_call(own);
+        ASSERT_EQ(prepared->run_own(own.m_ctx, false), ANIRA_OK);
+        EXPECT_TRUE(tripled(own));
+        Call shared;
+        make_call(shared);
+        uint32_t instance = 0;
+        ASSERT_TRUE(loaded.try_claim(instance));
+        ASSERT_EQ(prepared->run_claimed(shared.m_ctx, instance), ANIRA_OK);
+        loaded.release(instance);
+        EXPECT_TRUE(tripled(shared));
+        const anira_engine_ctx* own_view = gain.m_own_call_ctx.load();
+        ASSERT_NE(own_view, nullptr);
+        EXPECT_NE(own_view, &own.m_ctx) << "the engine sees anira's view, not the caller's context";
+        EXPECT_NE(own_view, gain.m_shared_call_ctx.at(instance).load())
+            << "the own executor's calls took a shared slot's view";
+
+        constexpr int k_calls = 200;
+        std::atomic<int> wrong{0};
+        std::thread driver([&]() {
+            Call call;
+            make_call(call);
+            for (int k = 0; k < k_calls; ++k) {
+                if (prepared->run_own(call.m_ctx, false) != ANIRA_OK || !tripled(call)) {
+                    wrong.fetch_add(1);
+                }
+            }
+        });
+        std::vector<std::thread> helpers;
+        helpers.reserve(2);
+        for (int helper = 0; helper < 2; ++helper) {
+            helpers.emplace_back([&]() {
+                Call call;
+                make_call(call);
+                for (int k = 0; k < k_calls; ++k) {
+                    uint32_t slot = 0;
+                    while (!loaded.try_claim(slot)) { std::this_thread::yield(); }
+                    if (prepared->run_claimed(call.m_ctx, slot) != ANIRA_OK || !tripled(call)) {
+                        wrong.fetch_add(1);
+                    }
+                    loaded.release(slot);
+                }
+            });
+        }
+        driver.join();
+        for (std::thread& helper : helpers) { helper.join(); }
+        EXPECT_EQ(wrong.load(), 0);
+        EXPECT_EQ(gain.m_bad_scalars.load(), 0U);
+        EXPECT_EQ(gain.m_bad_tensors.load(), 0U);
+        EXPECT_EQ(gain.m_reset_on_shared.load(), 0U);
+    }
+    EXPECT_EQ(gain.m_unprepared, 1) << "this handle went back";
+    anira_handler_destroy(handler);
+    EXPECT_EQ(gain.m_unload_before_unprepare, 0);
+    pipe.destroy();
 }
 
 // A pooled loaded model is every equal handler's, and a handler's prepare runs the engine's

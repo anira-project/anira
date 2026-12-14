@@ -137,7 +137,8 @@ private:
 /// process is the descriptor's process over the call as (ctx, prepared, user_data), reset its
 /// reset when the slot is filled, both over the engine's view of the call (engine_view: the
 /// chunk's descriptors with the engine-side extents of the load record's templates, over the
-/// same memory), and the destructor calls unprepare once for a successful prepare.
+/// same memory); a call the handle has no view for reaches neither (process refuses it as the
+/// built-in engines do), and the destructor calls unprepare once for a successful prepare.
 class DescriptorPrepared final : public Prepared {
 public:
     DescriptorPrepared(DescriptorLoaded& loaded, const PrepareRequest& request);
@@ -161,16 +162,22 @@ private:
     /// The engine's view of one call: the context with its descriptors copied and given the
     /// engine-side extents of the record (the load record's templates: the entry's layout
     /// applied to the spec's), over the chunk's memory as it is. One per shared slot, since a
-    /// shared handle's calls run on distinct slots at once (an exclusive handle's one at a
-    /// time, on index 0); sized at prepare, so nothing is allocated per call.
+    /// handle's shared calls run on distinct slots at once, and one more, the last, for the
+    /// calls on the handle's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR), which may run beside
+    /// them; sized at prepare, so nothing is allocated per call.
     struct View {
         anira_engine_ctx m_ctx{};
         std::vector<anira_tensor> m_inputs;
         std::vector<anira_tensor> m_outputs;
     };
-    /// Fills the view of the call's slot and returns it; a side whose count is not the
+    /// The view of the call: the last one for a call on the handle's own executor
+    /// (ANIRA_ENGINE_CALL_OWN_EXECUTOR, which Prepared::run_own sets for a handle that has one
+    /// alone), the claimed shared slot's for every other; NULL for a slot at or above the loaded
+    /// model's count, which process refuses and reset skips.
+    View* view_of(const anira_engine_ctx& call) noexcept;
+    /// Fills `view` with the call and returns its context; a side whose count is not the
     /// record's keeps the caller's descriptors.
-    const anira_engine_ctx& engine_view(const anira_engine_ctx& call) noexcept;
+    const anira_engine_ctx& engine_view(View& view, const anira_engine_ctx& call) noexcept;
 
     const anira::capi::EngineCarrier* m_carrier;
     void* m_prepared = nullptr;
