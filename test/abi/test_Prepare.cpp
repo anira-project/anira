@@ -1241,7 +1241,7 @@ TEST(AbiPrepare, ThePlanReportIsLoggedAtInfo) {
     // The custom row is the selected plan of gain_with_custom(), under the contract's budget.
     const std::string custom = "plan " + std::to_string(anira_handler_get_plan(h)) +
                                ": variant 0, engine " + k_custom +
-                               ", provider cpu, budget 5.000 ms";
+                               ", provider cpu, execution worker, budget 5.000 ms";
     EXPECT_EQ(count_records(collector, custom.c_str(), "native"), 1U);
 #endif
 
@@ -1998,7 +1998,7 @@ void expect_no_hook_times(const anira_plan_info& row, const char* what) {
     EXPECT_EQ(row.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_NONE)) << what;
     EXPECT_DOUBLE_EQ(row.before_inference_ms, 0.0) << what;
     EXPECT_DOUBLE_EQ(row.after_inference_ms, 0.0) << what;
-    EXPECT_EQ(row.reserved4, 0U) << what;
+    EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER)) << what;
 }
 
 }  // namespace
@@ -2035,7 +2035,7 @@ TEST(AbiWarmup, ThePassTimesTheProcessorsInferenceHooksOnTheirOwn) {
     EXPECT_GE(row.measured_ms, row.before_inference_ms);
     EXPECT_GE(row.measured_ms, row.after_inference_ms);
     EXPECT_DOUBLE_EQ(row.budget_ms, row.measured_ms) << "a measured budget is the whole figure";
-    EXPECT_EQ(row.reserved4, 0U);
+    EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER));
     expect_rows_follow_the_thresholds(handler);
 #ifdef ENABLE_LOGGING
     const char* at_prepare = " on the inference threads; real-time factor ";

@@ -269,8 +269,11 @@ The driver ratio's wait
 The contract's ``driver_ratio`` (:ref:`usage-contract-options`) is the share of each host block's
 period the driver thread may spend waiting for inference. At 0, what ``ANIRA_DRIVER_RATIO_AUTO``
 resolves to under worker execution, the block entries never wait and read no clock: a block whose
-inference is not done is a miss. Above 0, ``process`` and ``pop_data`` (both forms) wait for the
-call's block when the call requests a Streamed output:
+inference is not done is a miss. An inline handler (``ANIRA_EXECUTION_INLINE``,
+:ref:`usage-execution`) never waits whatever its ratio: its call runs the inferences it completes
+itself, before it collects, so its block is never late, and its ``_wait`` twins wait for nothing
+either. Above 0, a worker handler's ``process`` and ``pop_data`` (both forms) wait for the call's
+block when the call requests a Streamed output:
 
 - the deadline counts from the call's start: the ratio times the period of the call's own block, the
   ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot

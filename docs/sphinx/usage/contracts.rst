@@ -236,7 +236,13 @@ What inline needs and changes:
   (``anira_prepare_info.own_executors`` 1) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never
   reset; a stateful one's is reset at every stream start, as under worker.
-- **The driver ratio** left to the execution resolves to 0.5 under inline (below).
+- **The driver ratio** left to the execution resolves to 0.5 under inline (below), and the plan's
+  verdict reads the **inline load** against it: the largest share of a host block's period the
+  inferences that block completes take, over every block the contract allows. A range from 1
+  sample makes that the inference time over one sample's period: at 48 kHz an inline plan is
+  comfortable below 10.4 µs at the default ratio and not real-time from 20.8 µs, whatever the hop
+  (:ref:`usage-plan-report`). ``get_execution()`` (``anira_handler_get_execution``), every plan
+  row's ``execution`` and the plan line of the prepare's log say the mode.
 
 When inline is the wrong choice: the inference does not fit the host's callback (an overrun hits
 the host's whole graph, and no miss policy fills it); the block is shorter than the hop (worker
@@ -341,7 +347,7 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   (:ref:`usage-execution`), where nothing waits and the ratio is the share of a block's period the
   inferences may take. ``get_driver_ratio()``
   (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
-  was set. Above 0 the ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
+  was set. Above 0 a worker handler's ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of the call's own block's period, and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
   never waits. The ratio is each handler's own: handlers that share a driver thread add up. A wait is for the call's own block alone, from the start of the call; it sleeps on

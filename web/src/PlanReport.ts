@@ -176,7 +176,7 @@ export type PlanExtension = {
 // double of anira_plan_info at 24, its memory_kind in the tail at 44, the warm-up and
 // real-time fields behind it (the doubles at 56, 64 and 80), the state at 96 (behind
 // reserved2 at 92, with reserved3 at 100) and the hook fields behind that (the two doubles at
-// 104 and 112, their source at 120; reserved4 at 124 ends the record), the two int64_t of
+// 104 and 112, their source at 120; the execution at 124 ends the record), the two int64_t of
 // anira_plan_slot's tail at 64 and 72. The rows are enumerated at these strides (the entries take
 // the caller's element size and write the fields the stride covers).
 const PLAN_INFO = {

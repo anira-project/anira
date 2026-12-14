@@ -77,6 +77,7 @@ _anira_handler_create
 _anira_handler_destroy
 _anira_handler_get_available_samples
 _anira_handler_get_driver_ratio
+_anira_handler_get_execution
 _anira_handler_get_latencies
 _anira_handler_get_latency
 _anira_handler_get_plan

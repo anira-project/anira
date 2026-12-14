@@ -4047,14 +4047,14 @@ private:
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
- * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_latency and get_latencies,
- * which are [thread-safe] (the three setters, get_plan and get_driver_ratio nonblocking); the
- * _wait twins ([any-thread, blocking]). prepare, add_variant, remove_variant and the destructor
- * are the handler's control entries: each blocks its caller, they take turns on one handler, and
- * none is called from the driver thread or from inside a callback of another (an engine's load
- * or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). prepare and the destructor need
- * the driver thread to have stopped calling; add_variant and remove_variant are made to run
- * beside it.
+ * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_execution, get_latency and
+ * get_latencies, which are [thread-safe] (the three setters, get_plan, get_driver_ratio and
+ * get_execution nonblocking); the _wait twins ([any-thread, blocking]). prepare, add_variant,
+ * remove_variant and the destructor are the handler's control entries: each blocks its caller, they
+ * take turns on one handler, and none is called from the driver thread or from inside a callback of
+ * another (an engine's load or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). prepare
+ * and the destructor need the driver thread to have stopped calling; add_variant and remove_variant
+ * are made to run beside it.
  */
 class InferenceHandler {
 public:
@@ -4243,6 +4243,12 @@ public:
     /// contract (Hard::driver_ratio); ANIRA_DRIVER_RATIO_AUTO while unprepared.
     double get_driver_ratio() const noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_driver_ratio(m_handler);
+    }
+    /// anira_handler_get_execution: where the last prepare runs the handler's inferences
+    /// (Hard::execution), what every row of the plan report says; ANIRA_EXECUTION_WORKER while
+    /// unprepared.
+    anira_execution get_execution() const noexcept ANIRA_NONBLOCKING {
+        return anira_handler_get_execution(m_handler);
     }
     /// anira_handler_set_variant: the variant the next chunk runs, on the backend that runs now:
     /// the plan of `variant` (its position in the list Pipeline::add_inference took) on the

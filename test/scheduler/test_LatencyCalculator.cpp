@@ -733,3 +733,57 @@ TEST(LatencyCalculatorClosedForm, ThePassSizingLiesAboveTheInstantTolerance) {
     EXPECT_NE(below_tolerance.get_num_structs(), at_microsecond.get_num_structs())
         << "the edge the pass sizing steps over is gone";
 }
+
+// The inline load factor over a block range (the inline execution's lambda over its real-time
+// factor) equals the brute-force maximum over every whole block of the range of
+// P * ceil(b / P) / b, for hops 1 to 64 and a few audio hops, over every range up to four hops: the
+// two evaluations of the closed form are the maximum.
+TEST(LatencyCalculatorInline, TheLoadFactorIsTheMaximumOverEveryBlockOfTheRange) {
+    std::vector<int64_t> hops;
+    for (int64_t hop = 1; hop <= 64; ++hop) { hops.push_back(hop); }
+    for (const int64_t hop : {128, 441, 512}) { hops.push_back(hop); }
+    for (const int64_t hop : hops) {
+        const int64_t limit = 4 * hop;
+        // Every range for a small hop; for the audio hops every smallest block with a few largest.
+        const int64_t step = hop <= 64 ? 1 : 7;
+        for (int64_t block_min = 1; block_min <= limit; block_min += step) {
+            for (int64_t block_max = block_min; block_max <= limit;
+                 block_max += hop <= 64 ? 1 : hop / 2 + 1) {
+                double brute = 0.0;
+                for (int64_t block = block_min; block <= block_max; ++block) {
+                    const int64_t completed = (block + hop - 1) / hop;
+                    brute =
+                        std::max(brute,
+                                 static_cast<double>(hop * completed) / static_cast<double>(block));
+                }
+                ASSERT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(hop, block_min, block_max),
+                                 brute)
+                    << "hop " << hop << ", blocks " << block_min << " to " << block_max;
+            }
+        }
+    }
+}
+
+// The contract's forms: a fixed block of rho hops gives ceil(rho) / rho, a fractional one
+// included; a range counts every whole block from floor(host_block_min) (at least 1) to
+// ceil(host_block_max), and a range from one sample gives the hop itself (lambda = the inference
+// time over one sample's period).
+TEST(LatencyCalculatorInline, TheContractsBlocksGiveTheFactor) {
+    const capi::Derived derived = streams({512}, {512});
+    const auto factor = [&derived](double block_min, double block_max) {
+        capi::HardContract hard = hard_contract(block_max, 48000.0, 5.0, 0.5);
+        hard.m_host_block_min = block_min;
+        return LatencyCalculator::inline_load_factor(derived, hard);
+    };
+    EXPECT_DOUBLE_EQ(factor(512.0, 512.0), 1.0);
+    EXPECT_DOUBLE_EQ(factor(2048.0, 2048.0), 1.0);
+    EXPECT_DOUBLE_EQ(factor(128.0, 128.0), 4.0) << "a quarter hop: one inference in its period";
+    EXPECT_DOUBLE_EQ(factor(768.0, 768.0), 4.0 / 3.0) << "3/2 hops: two inferences at most";
+    EXPECT_DOUBLE_EQ(factor(256.0, 512.0), 2.0);
+    EXPECT_DOUBLE_EQ(factor(400.0, 1024.0), 1024.0 / 513.0);
+    EXPECT_DOUBLE_EQ(factor(1.0, 512.0), 512.0) << "a range from one sample";
+    const capi::Derived control = streams({1}, {1});
+    const capi::HardContract quarter = hard_contract(0.25, 48000.0 / 2048.0, 5.0, 0.5);
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(control, quarter), 4.0)
+        << "a block of a quarter sample completes its one hop every fourth call";
+}

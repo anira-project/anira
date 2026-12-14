@@ -461,12 +461,17 @@ typedef enum anira_hook_source {
 
 /**
  * @brief Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict),
- * from its real-time factor over the inferences that run at once: the load, rt_factor /
- * rt_parallel, the share of the session's parallel capacity one hop's inference takes.
- * An estimate at prepare, measured under that moment's load: below the limit a
- * likelihood, above it a certainty. anira owns the thresholds, so every host applies the
- * same rule; an offline render, which does not run against the clock, is never gated by
- * it.
+ * from its real-time factor over the inferences that run at once: under worker execution
+ * the load, rt_factor / rt_parallel, the share of the session's parallel capacity one
+ * hop's inference takes; under inline execution the inline load, the largest share of a
+ * host block's period the inferences that block completes take on the driver thread,
+ * over every block of the contract's range (rt_factor * max over the blocks b of P *
+ * ceil(b / P) / b, P the anchor's hop: rt_factor * ceil(rho) / rho for a fixed block of
+ * rho hops, and for a range from 1 sample the inference time over one sample's period),
+ * against the resolved driver_ratio. An estimate at prepare, measured under that
+ * moment's load: below the limit a likelihood, above it a certainty. anira owns the
+ * thresholds, so every host applies the same rule; an offline render, which does not run
+ * against the clock, is never gated by it.
  */
 typedef enum anira_rt_verdict {
     /**
@@ -475,19 +480,22 @@ typedef enum anira_rt_verdict {
      */
     ANIRA_RT_UNMEASURED = 0,
     /**
-     * Load below 0.75: misses are unlikely while the machine stays as it was at the prepare.
+     * Load below 0.75 (inline: below the driver_ratio): misses are unlikely while the machine
+     * stays as it was at the prepare.
      */
     ANIRA_RT_COMFORTABLE = 1,
     /**
-     * Load from 0.75 to below 1: the stream keeps up on average, but load the measurement could
-     * not see (other handlers, other applications, the clock speed) can push it over: misses
-     * are likely under load.
+     * Load from 0.75 (inline: from the driver_ratio) to below 1: the stream keeps up on
+     * average, but load the measurement could not see (other handlers, other applications, the
+     * clock speed) can push it over: misses are likely under load; inline, the host's callback
+     * may overrun.
      */
     ANIRA_RT_MARGINAL = 2,
     /**
      * Load 1 or more: the pool cannot finish the inferences the stream submits, so misses are
      * certain; the miss policy fills them. The session is sized for one host block's burst; the
-     * prepare does not fail.
+     * prepare does not fail. Inline: a block's inferences take longer than its period, so the
+     * host's callback will overrun (an xrun of its whole graph, which no miss policy fills).
      */
     ANIRA_RT_NOT_REALTIME = 3,
     ANIRA_RT_VERDICT_FORCE32 = 0x7fffffff

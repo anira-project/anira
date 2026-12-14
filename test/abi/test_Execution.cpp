@@ -727,3 +727,95 @@ TEST(AbiExecution, AnInlineStreamReadsNoClockAndWaitsForNothing) {
         EXPECT_TRUE(chunk->m_free.load()) << "every chunk collected in its own call";
     }
 }
+
+// ---- the report --------------------------------------------------------------------------------
+
+// What the last prepare resolved: anira_handler_get_execution, every row's execution and the
+// plan line of the report's log say the mode; WORKER while unprepared and for a NULL handler. A
+// row's engine_flags are the plan's engine's as its loaded model answers them.
+TEST(AbiExecution, TheReportSaysTheExecution) {
+    EXPECT_EQ(anira_handler_get_execution(nullptr), ANIRA_EXECUTION_WORKER);
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordingEngine engine;
+    Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+    EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_WORKER)
+        << "unprepared";
+    {
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_INLINE);
+        for (const anira_plan_info& row : rows_of(handler.m_handler)) {
+            EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+            EXPECT_EQ(row.engine_flags, static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE));
+            EXPECT_EQ(row.rt_parallel, 1U);
+        }
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "plan 0: variant 0, engine anira.v2.custom, provider "
+                                            "cpu, execution inline, budget 5.000 ms",
+                                            "native"),
+                  1U);
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "anira_handler_prepare: execution inline, driver "
+                                            "ratio 0.50, inline load ",
+                                            "native"),
+                  1U);
+#endif
+    }
+    {
+        const Context pool(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+        anira_test::RecordCollector collector;
+        RecordingEngine other;
+        Handler worker(pool, mono_stream_model(), {}, {}, other.engine());
+        ASSERT_EQ(worker.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+            << worker.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(worker.m_handler), ANIRA_EXECUTION_WORKER);
+        for (const anira_plan_info& row : rows_of(worker.m_handler)) {
+            EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER));
+        }
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(
+            anira_test::count_records(collector, ", provider cpu, execution worker, ", "native"),
+            1U);
+#endif
+    }
+}
+
+// The inline verdict reads the inline load against the resolved driver ratio: a measured plan
+// whose block period is ages long is comfortable at the default ratio (0.5) and only marginal at
+// a ratio of 0; at a host rate of 1e12 one block's period is below a nanosecond, so every figure
+// is not real-time. The record names the pass's place and the load against the ratio.
+TEST(AbiExecution, TheInlineVerdictReadsTheLoadAgainstTheRatio) {
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    const auto verdict_of = [&context](double host_rate, double driver_ratio) {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        anira::Hard hard{.host_block_min = k_block,
+                         .host_block_max = k_block,
+                         .host_rate = host_rate};
+        hard.execution = ANIRA_EXECUTION_INLINE;
+        hard.driver_ratio = driver_ratio;
+        hard.warmup = ANIRA_WARMUP_FIXED;
+        hard.warmup_iterations = 4;
+        EXPECT_EQ(handler.prepare(anira::ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        return rows.empty() ? ANIRA_RT_VERDICT_FORCE32
+                            : static_cast<anira_rt_verdict>(rows[0].rt_verdict);
+    };
+    anira_test::RecordCollector collector;
+    EXPECT_EQ(verdict_of(1e-3, ANIRA_DRIVER_RATIO_AUTO), ANIRA_RT_COMFORTABLE);
+    EXPECT_EQ(verdict_of(1e-3, 0.0), ANIRA_RT_MARGINAL) << "at a ratio of 0 at best marginal";
+    EXPECT_EQ(verdict_of(1e12, ANIRA_DRIVER_RATIO_AUTO), ANIRA_RT_NOT_REALTIME);
+#ifdef ENABLE_LOGGING
+    EXPECT_GE(anira_test::count_records(collector,
+                                        " on the preparing thread; real-time factor ",
+                                        "native"),
+              3U);
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "against the driver ratio 0.50): NOT real-time on this "
+                                        "machine; the host's callback will overrun",
+                                        "native"),
+              1U);
+#endif
+}
