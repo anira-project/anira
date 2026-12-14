@@ -25,6 +25,8 @@ LINUX = "ubuntu-24.04"
 MACOS = "macos-26"
 # The Linux packages of the JUCE examples (build_examples.yml, build_benchmark.yml).
 JUCE_DEPS = "bash .github/scripts/install_juce_deps.sh"
+# web/package.json's TypeScript as the global tsc that emcc's --emit-tsd runs (build_web.yml).
+PIN_TSC = "bash .github/scripts/pin_global_tsc.sh"
 
 
 def load(name: str) -> list[dict]:
@@ -109,8 +111,8 @@ def rows() -> list[tuple[str, dict]]:
     # clang_tidy.yml: the preset alone (a pull request builds it when it changes a .cpp).
     out.append(("pr", row("Linux-x86_64-clang-tidy", LINUX, "clang-tidy")))
 
-    # build_web.yml: cmake-build-wasm with its default Emscripten.
-    out.append(("pr", row("wasm-abi", LINUX, "wasm-abi", wasm=True)))
+    # build_web.yml: cmake-build-wasm with its default Emscripten, after its tsc pin.
+    out.append(("pr", row("wasm-abi", LINUX, "wasm-abi", wasm=True, setup=PIN_TSC)))
     return out
 
 

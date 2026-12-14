@@ -238,11 +238,9 @@ jobs:
           python3 -m pip install --user pyyaml
           python3 tools/abi/gen.py --repo . --check
       # emcc emits the .d.ts during the build (--emit-tsd), so the pin must
-      # precede it.
+      # precede it. The version is web/package.json's.
       - name: pin global typescript for emscripten --emit-tsd
-        run: |
-          sudo npm i -g typescript@5.9
-          tsc --version
+        run: bash .github/scripts/pin_global_tsc.sh
       - name: build wasm
         uses: tanh-lab/ci-actions/cmake-build-wasm@v0.4.4
         with:

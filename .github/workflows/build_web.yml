@@ -37,12 +37,9 @@ jobs:
           python3 tools/abi/gen.py --repo . --check
 
       # emcc emits the .d.ts during the build (--emit-tsd), so the pin must
-      # precede it.
+      # precede it. The version is web/package.json's.
       - name: pin global typescript for emscripten --emit-tsd
-        run: |
-          sudo npm i -g typescript@5.9
-          which tsc
-          tsc --version
+        run: bash .github/scripts/pin_global_tsc.sh
 
       # wasm-abi is wasm-release (the module the package ships) plus ANIRA_WITH_ABI_TESTS:
       # the ABI gates that run under node, in the same build.
