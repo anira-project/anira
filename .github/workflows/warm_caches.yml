@@ -18,7 +18,7 @@ concurrency:
 jobs:
   warm:
     name: seed ccache + model fixtures
-    uses: tanh-lab/ci-actions/.github/workflows/warm-caches.yml@v0.4.3
+    uses: tanh-lab/ci-actions/.github/workflows/warm-caches.yml@v0.4.4
     # cmake-build deletes the previous generation of each ccache entry, which needs
     # actions: write; without it the old entries stay until the cache service evicts them.
     permissions:

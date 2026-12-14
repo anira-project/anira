@@ -61,31 +61,31 @@ jobs:
           enableCrossOsArchive: true
 
       - name: setup build tools
-        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.3
+        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.4
         with:
           PLATFORM: iOS
 
       # Device (arm64) — library only: wiring check, nothing runs.
       - name: build device library (onnx-litert)
-        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: ios-device-build
           CMAKE_BUILD_ARGS: ${{ env.ONNX_LITERT }}
 
       - name: build simulator tests (onnx-litert)
-        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: ios-simulator-tests
           CMAKE_BUILD_ARGS: ${{ env.ONNX_LITERT }}
 
       - name: build simulator tests (tflite)
-        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: ios-simulator-tests-tflite
           CMAKE_BUILD_ARGS: ${{ env.TFLITE }}
 
       - name: build simulator library (no-backend)
-        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: ios-simulator-build
           CMAKE_BUILD_ARGS: ${{ env.NO_BACKEND }}
@@ -161,7 +161,7 @@ jobs:
           enableCrossOsArchive: true
 
       - name: setup build tools
-        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.3
+        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.4
 
       # The NDK is pinned (.github/android_ndk_version, read by on_tag.yml and the warm
       # rows too): the runner's own NDK of that major, a download when the image has
@@ -170,7 +170,7 @@ jobs:
         id: ndk
         run: echo "version=$(cat .github/android_ndk_version)" >> "$GITHUB_OUTPUT"
       - name: Android NDK
-        uses: tanh-lab/ci-actions/android-ndk@v0.4.3
+        uses: tanh-lab/ci-actions/android-ndk@v0.4.4
         with:
           VERSION: ${{ steps.ndk.outputs.version }}
 
@@ -178,7 +178,7 @@ jobs:
       # for the ABI we ship most. Not run here (no accelerated arm emulator on an
       # x86 host); the x86_64 emulator below provides the execution coverage.
       - name: build arm64-v8a
-        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: android-arm64-build
           CMAKE_BUILD_ARGS: "-DBUILD_SHARED_LIBS=${{ matrix.shared }} ${{ matrix.backends }}"
@@ -186,7 +186,7 @@ jobs:
       # x86_64: the preset bakes the model paths to the on-device staging dir so
       # the binaries + JSON configs reference where the model tree is pushed.
       - name: build x86_64
-        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: android-emulator-tests
           CMAKE_BUILD_ARGS: "-DBUILD_SHARED_LIBS=${{ matrix.shared }} ${{ matrix.backends }}"
@@ -226,7 +226,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: run x86_64 suite on the emulator
-        uses: tanh-lab/ci-actions/cmake-test-android@v0.4.3
+        uses: tanh-lab/ci-actions/cmake-test-android@v0.4.4
         with:
           PRESET: android-emulator-tests
           TEST_BINARIES: "test_utils test_scheduler test_engines test_handler test_abi"
