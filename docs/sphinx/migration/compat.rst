@@ -102,6 +102,8 @@ nothing loads before ``prepare``, and a ``prepare`` with other settings loads ag
 single forms carry one slot per side; a block above the ``HostConfig`` buffer size is refused;
 ``push_data`` never waits;
 ``pop_data`` with a deadline polls on a handler without a blocking ratio;
+``process`` under a blocking ratio and ``pop_data`` with a deadline wait for their own
+block alone, timed from the start of the call;
 ``set_non_realtime`` is never refused (a waiting call without an inference loop fails instead);
 ``set_inference_backend`` of a backend without a plan logs and keeps the selection;
 ``get_num_inference_threads`` is the pool size, 0 until the first ``prepare``;
@@ -284,6 +286,11 @@ What differs from 2.x:
   ``m_allow_smaller_buffers`` for the smaller ones.
 - **Waits:** ``push_data`` never waits (2.x waited under ``set_non_realtime``); ``pop_data`` with
   a deadline polls on a handler without a blocking ratio (2.x neither waited nor collected);
+  ``process`` under a blocking ratio and ``pop_data`` with a deadline wait for their own block
+  alone, at most to the deadline, which counts from the start of the call: 2.x waited for
+  every inference in flight, timed from after the call's submit. An inference the block does
+  not need is collected by a later call, and a Static output it captures arrives there,
+  unless it is done by the time the block is (the call collects it then);
   ``set_non_realtime(true)`` is never refused, and without an inference loop each waiting call
   returns what the nonblocking stem delivered and leaves ``ANIRA_ERROR_INVALID_STATE`` in
   ``rt_error()``.
