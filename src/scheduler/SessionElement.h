@@ -350,6 +350,11 @@ public:
     /// (it lets one job be queued or running), else the struct pool (a queued job holds a struct
     /// that is not free until its chunk is collected). Valid after prepare.
     size_t queue_capacity() const noexcept;
+    /// Whether the session runs on an executor of its own beside the shared slots of its plans'
+    /// loaded models (engine::PrepareRequest::m_own_executor, anira_prepare_info.own_executors
+    /// 1 at the engines' prepare): a stateful session, whose calls claim no shared slot; the
+    /// sessions on the driver thread join it with their execution.
+    bool own_executor() const noexcept;
     /** @} */
 
     /// One plan of the table (defined below): a chunk points at the slot of its plan.

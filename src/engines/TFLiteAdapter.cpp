@@ -657,7 +657,7 @@ public:
 /// once), the names of a probe interpreter over them bind the slots, the check against the
 /// dims runs in bind, after the resize and the allocation, on every executor; the probe is
 /// the executor of shared slot 0 or, for a record without a shared slot, the spare of the
-/// first exclusive session.
+/// first session with an executor of its own.
 class TFLiteLoaded final : public ExecutorLoaded {
 public:
     explicit TFLiteLoaded(std::shared_ptr<TFLiteEngine> engine)

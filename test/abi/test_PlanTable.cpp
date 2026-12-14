@@ -65,12 +65,15 @@ constexpr float k_factor_b = 2.0F;  // and engine B
 constexpr uint32_t k_first_marker = 100;
 
 /// An engine whose output is its input times a factor of its own: the stream names the engine
-/// that ran a chunk.
+/// that ran a chunk. It counts the calls that ran on a handle's own executor.
 class FactorEngine : public anira_test::GateEngine {
 public:
     explicit FactorEngine(float factor) : m_factor(factor) {}
 
     anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        if ((ctx.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U) {
+            m_own_executor_calls.fetch_add(1);
+        }
         const float* in = anira_tensor_data_f32(&ctx.inputs[0]);
         float* out = anira_tensor_data_f32(&ctx.outputs[0]);
         if (in == nullptr || out == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
@@ -79,6 +82,8 @@ public:
         }
         return ANIRA_OK;
     }
+
+    std::atomic<int> m_own_executor_calls{0};
 
 private:
     float m_factor;
@@ -209,8 +214,11 @@ public:
 
     /// A plan slot built by hand: on the loaded model of plan `donor`, with a prepared handle
     /// of its own over it (the test's engines have no prepare slot, so no record is needed),
-    /// reporting the variant `marker`.
-    std::shared_ptr<PlanSlot> make_slot(uint32_t donor, uint32_t marker) const {
+    /// reporting the variant `marker`; the handle has an executor of its own where the session
+    /// has one or `own_executor` asks for one.
+    std::shared_ptr<PlanSlot> make_slot(uint32_t donor,
+                                        uint32_t marker,
+                                        bool own_executor = false) const {
         const PlanSlot& from = *m_session->m_plans.at(donor);
         auto slot = std::make_shared<PlanSlot>();
         slot->m_loaded = from.m_loaded;
@@ -222,8 +230,10 @@ public:
         slot->m_engine_id = from.m_engine_id;  // interned in this session
         slot->m_provider_id = from.m_provider_id;
         slot->m_state_alias = from.m_state_alias;
-        slot->m_prepared = slot->m_loaded->prepare(
-            anira::engine::PrepareRequest{.m_exclusive = m_session->stateful(), .m_info = nullptr});
+        slot->m_prepared = slot->m_loaded->prepare(anira::engine::PrepareRequest{
+            .m_exclusive = m_session->stateful(),
+            .m_own_executor = m_session->own_executor() || own_executor,
+            .m_info = nullptr});
         return slot;
     }
 
@@ -1013,4 +1023,70 @@ TEST(PlanTable, AStoppedDrivingThreadDoesNotPinAPlanOfAnExclusiveSession) {
     }
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK);
     EXPECT_EQ(rig.m_a.m_calls.load(), 0);
+}
+
+// An inference thread places a chunk by its session, never by the prepared handle: a stateless
+// session's chunk that takes the thread's fallback (a plan slot without a wait list, which
+// claims no instance before the job) runs through the claim loop on a shared slot, also when
+// the handle has an executor of its own beside the slots, as an inline session's will (whose
+// own executor is the driver thread's, which may be running on it at that moment). The engine
+// counts every call that carried ANIRA_ENGINE_CALL_OWN_EXECUTOR: none.
+TEST(PlanTable, AStatelessChunkNeverRunsOnTheOwnExecutorOfItsHandle) {
+    TableRig rig;
+    anira_handler* const h = rig.handler();
+    const std::shared_ptr<SessionElement>& session = rig.session();
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->stateful());
+    const std::shared_ptr<PlanSlot> slot = rig.make_slot(0, k_first_marker, /*own_executor=*/true);
+    slot->m_waiting = nullptr;  // the fallback: no wait list to claim an instance through
+    ASSERT_TRUE(slot->m_prepared->own_executor());
+    ASSERT_TRUE(slot->m_prepared->claims_instance()) << "the shared slots beside it";
+    const uint32_t index = rig.append(slot);
+    ASSERT_TRUE(session->select_plan(index)) << "the handler's rows know two plans";
+
+    constexpr int k_blocks = 8;
+    BackgroundDriver driver(h, k_hop);
+    driver.step(k_blocks);
+    ASSERT_TRUE(driver.wait());
+    ASSERT_TRUE(wait_for([&] { return rig.m_a.m_calls.load() == k_blocks; }));
+    EXPECT_EQ(rig.recorder().m_marker_chunks[0].load(), static_cast<uint32_t>(k_blocks))
+        << "every chunk was stamped with the slot built by hand";
+    EXPECT_EQ(rig.m_a.m_own_executor_calls.load(), 0)
+        << "an inference thread ran a stateless chunk on the handle's own executor";
+    EXPECT_EQ(anira_handler_rt_error(h), ANIRA_OK);
+}
+
+// The inference body runs a call where its caller names, never where the prepared handle has
+// an executor: Core::k_unclaimed goes through the claim loop on the shared slots, never on the
+// own executor a stateless session's handle has beside them (as an inline session's will),
+// and Core::k_own runs on that own executor. A handle without one refuses k_own: no engine
+// call, and the chunk delivers zeros. White-box, straight through the body on a struct of the
+// session's pool, no stream running.
+TEST(PlanTable, TheBodyRunsACallWhereItsCallerNames) {
+    const TableRig rig;
+    const std::shared_ptr<SessionElement>& session = rig.session();
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->stateful());
+    const std::shared_ptr<PlanSlot> own = rig.make_slot(0, k_first_marker, /*own_executor=*/true);
+    ASSERT_TRUE(own->m_prepared->own_executor());
+    ASSERT_TRUE(own->m_prepared->claims_instance()) << "the shared slots beside it";
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.at(0);
+    const anira::engine::StopSignal never{};
+
+    Core::run_inference(session, chunk, own.get(), Core::k_unclaimed, never);
+    EXPECT_EQ(rig.m_a.m_calls.load(), 1);
+    EXPECT_EQ(rig.m_a.m_own_executor_calls.load(), 0) << "k_unclaimed ran on the own executor";
+    EXPECT_FALSE(chunk.m_completed_as_zeros);
+
+    Core::run_inference(session, chunk, own.get(), Core::k_own, never);
+    EXPECT_EQ(rig.m_a.m_calls.load(), 2);
+    EXPECT_EQ(rig.m_a.m_own_executor_calls.load(), 1) << "k_own ran on a shared slot";
+    EXPECT_FALSE(chunk.m_completed_as_zeros);
+
+    const std::shared_ptr<PlanSlot> plain = rig.make_slot(0, k_first_marker + 1);
+    ASSERT_FALSE(plain->m_prepared->own_executor());
+    Core::run_inference(session, chunk, plain.get(), Core::k_own, never);
+    EXPECT_EQ(rig.m_a.m_calls.load(), 2) << "an engine call on an own executor nobody built";
+    EXPECT_TRUE(chunk.m_completed_as_zeros);
+    EXPECT_EQ(anira_handler_rt_error(rig.handler()), ANIRA_ERROR_ENGINE);
 }

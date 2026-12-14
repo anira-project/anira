@@ -349,7 +349,7 @@ _Static_assert(sizeof(anira_prepare_info) ==
                    sizeof(((const anira_prepare_info*)0)->num_inputs) +
                    sizeof(((const anira_prepare_info*)0)->num_outputs) +
                    sizeof(((const anira_prepare_info*)0)->flags) +
-                   sizeof(((const anira_prepare_info*)0)->reserved),
+                   sizeof(((const anira_prepare_info*)0)->own_executors),
                "anira_prepare_info has no implicit padding");
 
 _Static_assert(sizeof(anira_processor_ctx) == 64, "anira_processor_ctx size");

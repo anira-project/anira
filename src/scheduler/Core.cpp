@@ -1014,7 +1014,9 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
             SessionElement::PlanSlot& placed = *session->m_plans.back();
             if (!placed.m_registered) {
                 placed.m_prepared = placed.m_loaded->prepare(
-                    engine::PrepareRequest{.m_exclusive = session->stateful(), .m_info = nullptr});
+                    engine::PrepareRequest{.m_exclusive = session->stateful(),
+                                           .m_own_executor = session->own_executor(),
+                                           .m_info = nullptr});
             }
         }
         // The table the driver thread stamps from: the list as built, published before the
@@ -1895,7 +1897,7 @@ anira_status Core::call_engine(const SessionElement& session,
                                SessionElement::PlanSlot* plan_slot,
                                SessionElement::ThreadSafeStruct& chunk,
                                uint32_t instance,
-                               engine::StopSignal stop) {
+                               engine::StopSignal stop) noexcept {
     // One stamp, one plan: exactly one plan's prepared handle runs per call, the one of the
     // slot the chunk was stamped with. Neither the session's atomic nor its table is read here
     // (the atomic used to be re-read per engine block, so a switch landing between two reads
@@ -1907,7 +1909,7 @@ anira_status Core::call_engine(const SessionElement& session,
     // The engine context of the chunk, on this stack for the duration of the call: the
     // struct's descriptor arrays in slot order (State tensors included), the chunk's entry,
     // no ticket under the Hard contract, no per-call flags; the prepared handle writes the
-    // loaded pointer, the claimed slot and the exclusive bit into its own copy.
+    // loaded pointer, the claimed slot and the own-executor bit into its own copy.
     anira_engine_ctx ctx{};
     ctx.instance = 0;
     ctx.entry = chunk.m_entry;
@@ -1918,37 +1920,46 @@ anira_status Core::call_engine(const SessionElement& session,
     ctx.inputs = chunk.m_input_tensors.data();
     ctx.outputs = chunk.m_output_tensors.data();
 
-    // The plan's reset boundary, for a stateful session alone (its inferences run
-    // one at a time and in order, so the stamp is this thread's between the gate's acquire
-    // and release): the chunk's dispatch stamp against the one this plan's engine last ran
-    // under; a difference is the plan's first inference of a new stream, and the stamp is
-    // adopted. Per plan: after a reset every plan is reset at its own first inference, so a
-    // plan switched to later starts its stream clean too. The chunk's stamp, never the
-    // session's atomic: a reset that lands between the stale check and this read belongs to
-    // the next chunk. The chunk's state epoch is compared beside it: a new one is the plan's
-    // first inference behind a switch to another variant under ANIRA_VARIANT_STATE_FRESH, and
-    // its engine starts over as the declared state does (capi::ProcessorRunner::bind_state).
-    bool reset_first = false;
-    if (session.stateful() && (chunk.m_dispatch_generation != slot.m_engine_generation ||
-                               chunk.m_state_epoch != slot.m_engine_state_epoch)) {
-        slot.m_engine_generation = chunk.m_dispatch_generation;
-        slot.m_engine_state_epoch = chunk.m_state_epoch;
-        reset_first = true;
-    }
-
     // A plan without a prepared handle (a registered engine's whose handler never prepared it)
     // is anira's own bug: the chunk fails.
     if (slot.m_prepared == nullptr) { return ANIRA_ERROR_INTERNAL; }
     // A waiting job an inference thread, told to stop, gave up: no engine call.
     if (instance == k_given_up) { return ANIRA_ERROR_INVALID_STATE; }
+    // The caller names the executor, never the prepared handle. k_own: the session's own
+    // executor, which belongs to the caller that passes k_own (a gated session's inference
+    // thread, which the dispatch gate makes the one; the driver thread of a session that runs
+    // its inferences there). A session without an own executor refuses it in run_own
+    // (ANIRA_ERROR_INTERNAL, no engine call).
+    if (instance == k_own) {
+        // The plan's reset boundary, for a stateful session alone (its inferences run one at a
+        // time and in order, so the stamp is this caller's): the chunk's dispatch stamp against
+        // the one this plan's engine last ran under; a difference is the plan's first inference
+        // of a new stream, and the stamp is adopted. Per plan: after a reset every plan is reset
+        // at its own first inference, so a plan switched to later starts its stream clean too.
+        // The chunk's stamp, never the session's atomic: a reset that lands between the stale
+        // check and this read belongs to the next chunk. The chunk's state epoch is compared
+        // beside it: a new one is the plan's first inference behind a switch to another variant
+        // under ANIRA_VARIANT_STATE_FRESH, and its engine starts over as the declared state does
+        // (capi::ProcessorRunner::bind_state). Only a call that goes to run_own adopts it, behind
+        // the refusals above; run_own's own refusal of a session without an own executor comes
+        // after it, a bug that fails every chunk of the session, and the body leaves that one
+        // check to run_own.
+        bool reset_first = false;
+        if (session.stateful() && (chunk.m_dispatch_generation != slot.m_engine_generation ||
+                                   chunk.m_state_epoch != slot.m_engine_state_epoch)) {
+            slot.m_engine_generation = chunk.m_dispatch_generation;
+            slot.m_engine_state_epoch = chunk.m_state_epoch;
+            reset_first = true;
+        }
+        return slot.m_prepared->run_own(ctx, reset_first);
+    }
+    // k_unclaimed: the claim loop on the shared slots, never an own executor the handle has
+    // beside them. The stop signal is for that loop: a thread told to stop gives up waiting for
+    // a free instance instead of holding up the join of its pool.
+    if (instance == k_unclaimed) { return slot.m_prepared->run_shared(ctx, stop); }
     // A shared call on the instance the inference thread claimed for the job
     // (InferenceThread::process_dequeued_inference).
-    if (instance != k_unclaimed) { return slot.m_prepared->run_claimed(ctx, instance); }
-    // Everything else (a stateful session's call) through run, which claims nothing for it. A
-    // shared call reaches its claim loop only without a wait list, which a pooled model always has;
-    // the stop signal is for that loop: a thread told to stop gives up waiting for a free instance
-    // instead of holding up the join of its pool.
-    return slot.m_prepared->run(ctx, reset_first, stop);
+    return slot.m_prepared->run_claimed(ctx, instance);
 }
 
 WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, uint32_t plan) {

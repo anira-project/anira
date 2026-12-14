@@ -2224,6 +2224,7 @@ struct EnginePreparedCounts {
     anira_handler* m_handler = nullptr;
     uint32_t m_num_entries = 0;
     bool m_exclusive = false;
+    uint32_t m_own_executors = 0;  ///< PrepareInfo::own_executors
     std::size_t m_num_inputs = 0;
     std::size_t m_num_outputs = 0;
     // What the inference threads saw.
@@ -2250,8 +2251,9 @@ bool same_shape(const anira_tensor& tensor, const anira_tensor& expected) {
 
 /// The Prepared of one handler: process multiplies the first input into the first output by
 /// `gain`, checking every call against the records its load and its prepare kept (the loaded
-/// pointer of the context is the Loaded, an exclusive handle's calls carry the flag and
-/// instance 0, a shared handle's an instance below the count); reset counts itself and notes
+/// pointer of the context is the Loaded, a call on the handle's own executor carries the flag
+/// and instance 0 and only where own_executors asked for one, any other call an instance below
+/// the count); reset counts itself and notes
 /// its context, so that the process behind it can say whether it ran on the same one.
 class GainPrepared final : public anira::Engine::Prepared {
 public:
@@ -2277,12 +2279,13 @@ public:
         }
         const std::span<const Tensor> inputs = ctx.inputs();
         const std::span<Tensor> outputs = ctx.outputs();
-        const bool exclusive = ctx.exclusive();
+        // A call on the handle's own executor only where its prepare asked for one.
+        const bool own = ctx.own_executor();
         const bool instance_as_promised =
-            exclusive ? ctx.instance() == 0 && ctx.flags() == ANIRA_ENGINE_CALL_EXCLUSIVE
-                      : ctx.instance() < m_load->m_instances && ctx.flags() == 0;
+            own ? ctx.instance() == 0 && ctx.flags() == ANIRA_ENGINE_CALL_OWN_EXECUTOR
+                : ctx.instance() < m_load->m_instances && ctx.flags() == 0;
         bool as_promised = ctx.native() != nullptr && ctx.loaded() == m_loaded &&
-                           exclusive == m_counts->m_exclusive && instance_as_promised &&
+                           (!own || m_counts->m_own_executors == 1) && instance_as_promised &&
                            ctx.ticket() == ANIRA_TICKET_INVALID &&
                            inputs.size() == m_load->m_inputs.size() &&
                            outputs.size() == m_load->m_outputs.size();
@@ -2312,7 +2315,7 @@ public:
     void reset(anira::EngineContext& ctx) noexcept override {
         m_counts->m_resets.fetch_add(1);
         if (ctx.inputs().size() != m_load->m_inputs.size() || !m_counts->m_exclusive ||
-            !ctx.exclusive()) {
+            !ctx.own_executor()) {
             m_counts->m_broken.fetch_add(1);
         }
         m_counts->m_pending_reset.store(ctx.native());
@@ -2471,6 +2474,7 @@ std::unique_ptr<anira::Engine::Prepared> CountingLoaded::prepare(const anira::Pr
     counts->m_handler = info.handler();
     counts->m_num_entries = info.num_entries();
     counts->m_exclusive = info.exclusive();
+    counts->m_own_executors = info.own_executors();
     counts->m_num_inputs = info.inputs().size();
     counts->m_num_outputs = info.outputs().size();
     m_engine->m_counts.push_back(counts);
@@ -2625,6 +2629,7 @@ TEST(AbiCxx, AnEngineSubclassRunsThroughACHandler) {
     EXPECT_EQ(counts->m_handler, handler.m_handler);
     EXPECT_EQ(counts->m_num_entries, anira_handler_num_entries(handler.m_handler));
     EXPECT_FALSE(counts->m_exclusive) << "a stateless model's handler";
+    EXPECT_EQ(counts->m_own_executors, 0U) << "its calls run on the shared instances";
     EXPECT_EQ(counts->m_num_inputs, 1U);
     EXPECT_EQ(counts->m_num_outputs, 1U);
     for (const Tensor* tensor : {&loaded->m_inputs[0], &loaded->m_outputs[0]}) {
@@ -3124,6 +3129,8 @@ TEST(AbiCxx, APreparedPerHandlerDiesWithItsUnprepareAndResetSeesEveryNewStream) 
         EXPECT_EQ(loaded->m_instances, 0U) << "no shared instance: each handler builds its own";
         EXPECT_TRUE(of_first->m_exclusive);
         EXPECT_TRUE(of_second->m_exclusive);
+        EXPECT_EQ(of_first->m_own_executors, 1U) << "PrepareInfo::own_executors";
+        EXPECT_EQ(of_second->m_own_executors, 1U);
 
         std::vector<float> in_first;
         std::vector<float> out_first;
@@ -3199,6 +3206,8 @@ TEST(AbiCxx, APreparedPerHandlerDiesWithItsUnprepareAndResetSeesEveryNewStream) 
         EXPECT_EQ(shared->m_instances, 2U) << "max_instances left to the pool: its two threads";
         EXPECT_FALSE(engine->m_counts[0]->m_exclusive);
         EXPECT_FALSE(engine->m_counts[1]->m_exclusive);
+        EXPECT_EQ(engine->m_counts[0]->m_own_executors, 0U);
+        EXPECT_EQ(engine->m_counts[1]->m_own_executors, 0U);
         std::vector<float> in;
         std::vector<float> out;
         drive(first.m_handler, 2, in, out);

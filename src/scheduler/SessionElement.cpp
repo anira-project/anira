@@ -384,6 +384,10 @@ size_t SessionElement::queue_capacity() const noexcept {
     return has_dispatch_gate() ? 1 : m_num_structs;
 }
 
+bool SessionElement::own_executor() const noexcept {
+    return stateful();
+}
+
 size_t SessionElement::output_model_latency(size_t slot) const noexcept {
     return slot < m_internal_latency.size() ? m_internal_latency[slot] : 0;
 }
