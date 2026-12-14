@@ -54,6 +54,10 @@ jobs:
     permissions:
       contents: read
       id-token: write # Codecov's tokenless OIDC upload
+      # The push to main saves each leg's ccache entry (cmake-build saves on a push to
+      # the default branch), so the merge queue's coverage legs restore a warm one; with
+      # actions: write the save deletes the entry's previous generation.
+      actions: write
     with:
       preset: ci-tests-coverage
       build_args: ${{ matrix.args }}

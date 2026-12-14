@@ -1,8 +1,8 @@
 [
- {"name": "Linux-x86_64-shared", "os": "ubuntu-24.04", "preset": "ci-tests-shared", "pr": false},
- {"name": "Linux-x86_64-static", "os": "ubuntu-24.04", "preset": "ci-tests-static", "pr": false},
- {"name": "macOS-arm64-shared", "os": "macos-26", "preset": "ci-tests-shared", "pr": false},
- {"name": "macOS-arm64-static", "os": "macos-26", "preset": "ci-tests-static", "pr": false},
- {"name": "Windows-x86_64-shared", "os": "windows-2025-vs2026", "preset": "windows-msvc-tests-shared", "vcvars": "x64", "pr": false},
- {"name": "Windows-x86_64-static", "os": "windows-2025-vs2026", "preset": "windows-msvc-tests-static", "vcvars": "x64", "pr": false}
+ {"name": "Linux-x86_64-shared", "os": "ubuntu-24.04", "preset": "ci-tests-shared", "args": "-DANIRA_WITH_EXAMPLES=ON -DANIRA_WITH_TESTS=OFF", "pr": false},
+ {"name": "Linux-x86_64-static", "os": "ubuntu-24.04", "preset": "ci-tests-static", "args": "-DANIRA_WITH_EXAMPLES=ON -DANIRA_WITH_TESTS=OFF", "pr": false},
+ {"name": "macOS-arm64-shared", "os": "macos-26", "preset": "ci-tests-shared", "args": "-DANIRA_WITH_EXAMPLES=ON -DANIRA_WITH_TESTS=OFF", "pr": false},
+ {"name": "macOS-arm64-static", "os": "macos-26", "preset": "ci-tests-static", "args": "-DANIRA_WITH_EXAMPLES=ON -DANIRA_WITH_TESTS=OFF", "pr": false},
+ {"name": "Windows-x86_64-shared", "os": "windows-2025-vs2026", "preset": "windows-msvc-tests-shared", "vcvars": "x64", "args": "-DANIRA_WITH_EXAMPLES=ON -DANIRA_WITH_TESTS=OFF", "pr": false},
+ {"name": "Windows-x86_64-static", "os": "windows-2025-vs2026", "preset": "windows-msvc-tests-static", "vcvars": "x64", "args": "-DANIRA_WITH_EXAMPLES=ON -DANIRA_WITH_TESTS=OFF", "pr": false}
 ]

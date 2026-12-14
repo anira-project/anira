@@ -12,6 +12,10 @@ name: build_test_mobile
 # 5-concurrent macOS cap is the scarce resource (docs/ci-overhaul.md §3.6).
 # Android covers the sets as separate Linux jobs; pull requests run only the
 # ONNX+LiteRT shared leg.
+#
+# Every build goes through ci-actions' cmake-build, so each configuration
+# (preset + exact args) restores its own ccache entry, which warm_caches.yml
+# saves on main.
 
 on:
   merge_group:
@@ -20,11 +24,6 @@ on:
   pull_request:
     branches:
       - main
-
-env:
-  SCCACHE_GHA_ENABLED: "true"
-  # Without this, sccache speaks the retired v1 cache API and every write fails.
-  ACTIONS_CACHE_SERVICE_V2: "on"
 
 # Hardcoded name (not github.workflow): on_tag's reusable call would otherwise
 # share a group with build_test; the event keeps dispatched and push runs apart.
@@ -38,11 +37,8 @@ jobs:
     runs-on: macos-26 # Apple Silicon -> arm64 device + arm64 simulator slices
     env:
       GITHUB_TOKEN: ${{ github.token }} # authenticated backend integrity check
-      IOS_FLAGS: >-
-        -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache
-        -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DBUILD_SHARED_LIBS=OFF
-        -DANIRA_WITH_LIBTORCH=OFF
+      # The presets (ios-*) carry the platform: sysroot, arch, deployment target 13.0,
+      # Release, static, no LibTorch. These pick the backend set.
       ONNX_LITERT: "-DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=ON -DANIRA_WITH_TFLITE=OFF -DANIRA_WITH_EXECUTORCH=OFF"
       TFLITE: "-DANIRA_WITH_ONNXRUNTIME=OFF -DANIRA_WITH_LITERT=OFF -DANIRA_WITH_TFLITE=ON -DANIRA_WITH_EXECUTORCH=OFF"
       NO_BACKEND: "-DANIRA_WITH_ONNXRUNTIME=OFF -DANIRA_WITH_LITERT=OFF -DANIRA_WITH_TFLITE=OFF -DANIRA_WITH_EXECUTORCH=OFF"
@@ -64,32 +60,35 @@ jobs:
           key: anira-models-v1-${{ hashFiles('extras/fetch-models.cmake') }}
           enableCrossOsArchive: true
 
-      - name: install deps
-        run: brew install ninja
-
-      - name: cache the build
-        uses: mozilla-actions/sccache-action@v0.0.8
+      - name: setup build tools
+        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.3
+        with:
+          PLATFORM: iOS
 
       # Device (arm64) — library only: wiring check, nothing runs.
       - name: build device library (onnx-litert)
-        run: |
-          cmake -B build-ios-device ${IOS_FLAGS} -DCMAKE_OSX_SYSROOT=iphoneos ${ONNX_LITERT}
-          cmake --build build-ios-device --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        with:
+          PRESET: ios-device-build
+          CMAKE_BUILD_ARGS: ${{ env.ONNX_LITERT }}
 
       - name: build simulator tests (onnx-litert)
-        run: |
-          cmake -B build-ios-sim ${IOS_FLAGS} -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 ${ONNX_LITERT} -DANIRA_WITH_TESTS=ON
-          cmake --build build-ios-sim --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        with:
+          PRESET: ios-simulator-tests
+          CMAKE_BUILD_ARGS: ${{ env.ONNX_LITERT }}
 
       - name: build simulator tests (tflite)
-        run: |
-          cmake -B build-ios-sim-tflite ${IOS_FLAGS} -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 ${TFLITE} -DANIRA_WITH_TESTS=ON
-          cmake --build build-ios-sim-tflite --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        with:
+          PRESET: ios-simulator-tests-tflite
+          CMAKE_BUILD_ARGS: ${{ env.TFLITE }}
 
       - name: build simulator library (no-backend)
-        run: |
-          cmake -B build-ios-sim-nobackend ${IOS_FLAGS} -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 ${NO_BACKEND}
-          cmake --build build-ios-sim-nobackend --parallel "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.3
+        with:
+          PRESET: ios-simulator-build
+          CMAKE_BUILD_ARGS: ${{ env.NO_BACKEND }}
 
       - name: run tests on the simulator
         run: |
@@ -101,7 +100,7 @@ jobs:
           # The simulator shares the host filesystem, so the baked model paths
           # resolve as-is; failures are collected so one run reports every suite.
           rc=0
-          for build in build-ios-sim build-ios-sim-tflite; do
+          for build in build/ci/ios-simulator build/ci/ios-simulator-tflite; do
             for t in test_utils test_scheduler test_platform test_engines test_handler test_abi; do
               xcrun simctl spawn "$UDID" "$PWD/$build/test/$t.app/$t" --gtest_brief=1 || rc=1
             done
@@ -164,6 +163,17 @@ jobs:
       - name: setup build tools
         uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.3
 
+      # The NDK is pinned (.github/android_ndk_version, read by on_tag.yml and the warm
+      # rows too): the runner's own NDK of that major, a download when the image has
+      # none, exported as ANDROID_NDK_HOME, which the android presets read.
+      - name: read the NDK pin
+        id: ndk
+        run: echo "version=$(cat .github/android_ndk_version)" >> "$GITHUB_OUTPUT"
+      - name: Android NDK
+        uses: tanh-lab/ci-actions/android-ndk@v0.4.3
+        with:
+          VERSION: ${{ steps.ndk.outputs.version }}
+
       # arm64-v8a: build the full test executables to verify they compile + link
       # for the ABI we ship most. Not run here (no accelerated arm emulator on an
       # x86 host); the x86_64 emulator below provides the execution coverage.
@@ -210,7 +220,7 @@ jobs:
             echo "paths<<ANIRA_EOF"
             find build/ci/android-emulator -name '*.so'
             if [ -d modules ]; then find modules -path '*x86_64/*.so'; fi
-            echo "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so"
+            echo "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so"
             echo "extras/models"
             echo "ANIRA_EOF"
           } >> "$GITHUB_OUTPUT"
