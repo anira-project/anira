@@ -28,8 +28,10 @@
 #include <utility>
 #include <vector>
 
+#include "../utils/Backoff.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "CompletionWord.h"
 #include "FigureKey.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
@@ -1501,9 +1503,9 @@ void Core::new_data_request(const std::shared_ptr<SessionElement>& session) {
 // finished inferences in submission order with one guard -- a completed result is only
 // placed while every streamable receive ring can take it. Otherwise the result stays in
 // its struct (the host is not popping the output stream) and false is returned so the
-// push side can warn. Non-blocking for both completion signals (atomic exchange /
-// semaphore try_acquire); in non-real-time mode it waits for the oldest in-flight
-// inference like every other collection point.
+// push side can warn. One collection step after another under k_no_wait: the completion
+// words alone are read, never a semaphore or the clock; in non-real-time mode each step waits
+// for the oldest in-flight inference like every other collection point.
 bool Core::collect_completed(const std::shared_ptr<SessionElement>& session) {
     // The guard of the stateful dispatch chain. No release of the gate leaves a task
     // parked behind it: a dispatch and a worker's task boundary cannot both bail (the
@@ -1511,135 +1513,127 @@ bool Core::collect_completed(const std::shared_ptr<SessionElement>& session) {
     // queue refused looks at the pending queue again. Should a release leave one all the
     // same, no further submission may be coming while the caller only polls for output,
     // so the chain is kicked here — the same rationale as the kick in
-    // wait_for_completion(). No-op for non-stateful sessions and while a task is in
+    // wait_for_chunk(). No-op for non-stateful sessions and while a task is in
     // flight; wait-free (a fence, a bounded CAS and one token enqueue per parked task at
     // most, the normal dispatch path).
     try_dispatch_stateful(session);
-    const uint64_t generation = session->m_generation.load(std::memory_order::relaxed);
     while (true) {
-        // The silence of dropped hops owed ahead of the next chunk goes first.
-        if (!session->place_pending_fills()) { return false; }
-        if (session->m_time_stamps.empty()) { break; }
-        bool collected = false;
-        for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
-            if (session->m_struct_pool[i]->m_time_stamp != session->m_time_stamps.back() ||
-                session->m_struct_pool[i]->m_dispatch_generation != generation) {
-                continue;
-            }
-            if (!session->receive_rings_have_room()) { return false; }
-            if (session->m_is_non_real_time.load(std::memory_order::acquire)) {
-                wait_for_completion(session, i);
-            } else if (session->uses_semaphore()) {
-                if (!session->m_struct_pool[i]->m_done_semaphore.try_acquire()) { return true; }
-            } else {
-                if (!session->m_struct_pool[i]->m_done_atomic.exchange(
-                        false,
-                        std::memory_order::acquire)) {
-                    return true;
-                }
-            }
-            session->m_time_stamps.pop_back();
-            post_process(session, session->m_struct_pool[i]);
-            collected = true;
-            break;
+        switch (collect_next(session, k_no_wait)) {
+            case Collect::Collected: continue;
+            case Collect::NoRoom: return false;
+            case Collect::Deadline:  // the oldest is not done
+            case Collect::Empty:
+            case Collect::NoThread: return true;
         }
-        if (!collected) { return true; }  // No struct carries the oldest timestamp (stale)
     }
-    return true;
 }
 
-// The bounded collect: waits for each pending result on the primitive the session runs on
-// (the semaphore under a wait ratio above 0, the atomic flag polled otherwise), up to the
-// deadline. Not real-time safe for as long as it waits; the InferenceManager callers pass
-// the budget the host chose.
+// The every-chunk rule, the rule of the waits without a deadline: every chunk in flight, in
+// order, each waited for until the deadline.
 Core::WaitOutcome Core::new_data_request(const std::shared_ptr<SessionElement>& session,
                                          std::chrono::steady_clock::time_point wait_until) {
     // See the stalled-chain kick rationale in collect_completed().
     try_dispatch_stateful(session);
-    const uint64_t generation = session->m_generation.load(std::memory_order::relaxed);
-    // An inference thread (InferenceThread::process_job) releases the semaphore under a wait
-    // ratio above 0 and stores the atomic otherwise, for the whole life of the session.
-    const bool use_semaphore = session->uses_semaphore();
-    const bool forever = wait_until == std::chrono::steady_clock::time_point::max();
-    const bool try_once = wait_until.time_since_epoch().count() == 0;
-    // The unbounded semaphore wait is cut into slices so the thread count is re-checked.
-    constexpr auto k_forever_slice = std::chrono::milliseconds(10);
-    // The atomic path's cadence, as in wait_for_completion().
-    constexpr auto k_poll = std::chrono::milliseconds(1);
     while (true) {
-        // The silence of dropped hops owed ahead of the next chunk goes first.
-        if (!session->place_pending_fills()) { return WaitOutcome::Done; }
-        if (session->m_time_stamps.empty()) { break; }
-        bool collected = false;
-        for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
-            SessionElement::ThreadSafeStruct& next = *session->m_struct_pool[i];
-            // See the generation-guard rationale in collect_completed().
-            if (next.m_time_stamp != session->m_time_stamps.back() ||
-                next.m_dispatch_generation != generation) {
-                continue;
-            }
-            // Same gate as collect_completed(): a result is only placed while the
-            // receive rings can take it; unread output is never overwritten.
-            if (!session->receive_rings_have_room()) { return WaitOutcome::Done; }
-            bool done = false;
-            if (session->m_is_non_real_time.load(std::memory_order::acquire)) {
-                wait_for_completion(session, i);  // unbounded, as set_non_realtime() promises
-                done = true;
-            } else if (use_semaphore) {
-                if (try_once) {
-                    done = next.m_done_semaphore.try_acquire();
-                } else if (forever) {
-                    while (!done) {
-                        done = next.m_done_semaphore.try_acquire_until(
-                            std::chrono::steady_clock::now() + k_forever_slice);
-                        if (!done && !scheduler::InferenceThread::any_loop_active()) {
-                            return WaitOutcome::NoThread;
-                        }
-                    }
-                } else {
-                    // The 2.x wait: one try_acquire_until, no thread check.
-                    done = next.m_done_semaphore.try_acquire_until(wait_until);
-                }
-            } else {
-                done = next.m_done_atomic.exchange(false, std::memory_order::acquire);
-                while (!done && !try_once) {
-                    if (!scheduler::InferenceThread::any_loop_active()) {
-                        return WaitOutcome::NoThread;
-                    }
-                    if (!forever && std::chrono::steady_clock::now() >= wait_until) { break; }
-                    std::this_thread::sleep_for(k_poll);
-                    done = next.m_done_atomic.exchange(false, std::memory_order::acquire);
-                }
-            }
-            if (!done) { return WaitOutcome::Deadline; }
-            session->m_time_stamps.pop_back();
-            post_process(session, session->m_struct_pool[i]);
-            collected = true;
-            break;
+        switch (collect_next(session, wait_until)) {
+            case Collect::Collected: continue;
+            case Collect::Deadline: return WaitOutcome::Deadline;
+            case Collect::NoThread: return WaitOutcome::NoThread;
+            // Nothing left in flight (or stale), or nothing more fits: unread output is never
+            // overwritten.
+            case Collect::Empty:
+            case Collect::NoRoom: return WaitOutcome::Done;
         }
-        // No struct carries the oldest timestamp (stale), as in collect_completed().
-        if (!collected) { return WaitOutcome::Done; }
     }
-    return WaitOutcome::Done;
 }
 
-// Mirrors the completion signal an inference thread (InferenceThread::process_job) uses
-// for this session (the semaphore under a wait ratio above 0, the atomic otherwise) so
-// both new_data_request() overloads above wait correctly in non-real-time mode
-// regardless of which one is called.
-void Core::wait_for_completion(const std::shared_ptr<SessionElement>& session, size_t index) {
+Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
+                                 Deadline deadline) {
+    // The silence of dropped hops owed ahead of the next chunk goes first.
+    if (!session->place_pending_fills()) { return Collect::NoRoom; }
+    if (session->m_time_stamps.empty()) { return Collect::Empty; }
+    // The driver thread is the one that bumps the generation (reset_session): a struct of an
+    // earlier generation is stale, its result discarded and its struct reclaimed
+    // (reclaim_stale_structs).
+    const uint64_t generation = session->m_generation.load(std::memory_order::relaxed);
+    for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& chunk : session->m_struct_pool) {
+        if (chunk->m_time_stamp != session->m_time_stamps.back() ||
+            chunk->m_dispatch_generation != generation) {
+            continue;
+        }
+        // A result is only placed while the receive rings can take it; unread output is never
+        // overwritten.
+        if (!session->receive_rings_have_room()) { return Collect::NoRoom; }
+        // The non-real-time mode waits for every chunk without limit, as set_non_realtime()
+        // promises, whatever the caller's deadline.
+        const Deadline until =
+            session->m_is_non_real_time.load(std::memory_order::acquire) ? k_forever : deadline;
+        switch (wait_for_chunk(session, *chunk, until)) {
+            case WaitOutcome::Done: break;
+            case WaitOutcome::Deadline: return Collect::Deadline;
+            case WaitOutcome::NoThread: return Collect::NoThread;
+        }
+        session->m_time_stamps.pop_back();
+        post_process(session, chunk);
+        return Collect::Collected;
+    }
+    // No struct carries the oldest time stamp: stale.
+    return Collect::Empty;
+}
+
+Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& session,
+                                       SessionElement::ThreadSafeStruct& chunk,
+                                       Deadline deadline) {
+    CompletionWord& word = chunk.m_completion;
+    // The word alone: a step that does not wait, and a chunk already done, end here.
+    if (word.done()) { return WaitOutcome::Done; }
+    if (deadline == k_no_wait) { return WaitOutcome::Deadline; }
     // The guard of the stateful dispatch chain, as in collect_completed(): no further
     // submission may be coming to restart a chain whose next task a release left parked
-    // with none in flight, so kick it before blocking.
+    // with none in flight, so kick it before waiting.
     try_dispatch_stateful(session);
+    const bool forever = deadline == k_forever;
+#ifdef __EMSCRIPTEN__
+    // WebAssembly: the driver thread is the audio worklet or the page's main thread, and
+    // neither may block or sleep (detail::Backoff's file comment): the wait spins on the pause
+    // hint until the chunk is done or the deadline passes, whatever the session's primitive.
+    while (!word.done()) {
+        if (!scheduler::InferenceThread::any_loop_active()) { return WaitOutcome::NoThread; }
+        if (!forever && std::chrono::steady_clock::now() >= deadline) {
+            return WaitOutcome::Deadline;
+        }
+        detail::cpu_pause();
+    }
+    return WaitOutcome::Done;
+#else
     if (session->uses_semaphore()) {
-        session->m_struct_pool[index]->m_done_semaphore.acquire();
-    } else {
-        while (!session->m_struct_pool[index]->m_done_atomic.exchange(false,
-                                                                      std::memory_order::acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // On the chunk's semaphore, in slices, so that a pool that stopped is noticed. The word
+        // decides at every wake (CompletionWord::wait_until).
+        while (true) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!forever && now >= deadline) { return WaitOutcome::Deadline; }
+            const Deadline slice = now + k_wait_slice;
+            if (word.wait_until(forever ? slice : std::min(deadline, slice))) {
+                return WaitOutcome::Done;
+            }
+            if (!scheduler::InferenceThread::any_loop_active()) { return WaitOutcome::NoThread; }
         }
     }
+    // Polling the word with the backoff: nothing for a few retries, then the pause hint, then
+    // a sleep per retry, every sleep no longer than the time the deadline leaves.
+    detail::Backoff backoff;
+    while (!word.done()) {
+        if (!scheduler::InferenceThread::any_loop_active()) { return WaitOutcome::NoThread; }
+        if (forever) {
+            backoff.pause();
+            continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) { return WaitOutcome::Deadline; }
+        backoff.pause(deadline - now);
+    }
+    return WaitOutcome::Done;
+#endif
 }
 
 std::vector<std::shared_ptr<SessionElement>> Core::get_sessions() {
@@ -1678,7 +1672,7 @@ bool Core::pre_process(const std::shared_ptr<SessionElement>& session,
             session->m_struct_pool[i]->m_timed = false;
             // Stamp the generation this dispatch belongs to, so a wait-free reset that
             // bumps the generation afterwards can identify and discard it (see
-            // reset_session / new_data_request generation guard). Stamped ahead of the
+            // reset_session / collect_next generation guard). Stamped ahead of the
             // chunk's pre_process, on this thread: the processor runner reads it there to tell
             // the first chunk of a new stream, its reset boundary (capi/processor.h).
             session->m_struct_pool[i]->m_dispatch_generation =
@@ -1793,6 +1787,10 @@ void Core::post_process(
     static_cast<void>(session->m_processor.post_process(*thread_safe_struct));
     session->m_pending_fills += thread_safe_struct->m_fills_after;
     thread_safe_struct->m_fills_after = 0;
+    // The DONE is taken with the chunk: a free struct's word reads neither bit, the next chunk
+    // formed in it starts from there, and a collection never mistakes a free struct for a done
+    // one. Its completer is past its last access of the word.
+    thread_safe_struct->m_completion.reset();
     thread_safe_struct->m_free.store(true, std::memory_order::release);
 }
 
@@ -2017,32 +2015,27 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
         enqueue_inference_or_drop(session, chunk);
     }
     // Its done signal, which every path of the job publishes exactly once (a drop at the enqueue
-    // completes it as zeros on this thread).
+    // completes it as zeros on this thread), waited for in slices of k_warm_up_kick: a gated
+    // session's job that found the dispatch gate still held (an inference thread signals a job
+    // done before it frees the gate) is dispatched by that thread's look at the pending queue
+    // behind its release: this thread's enqueue and that release cannot pass each other
+    // (SessionElement::try_acquire_next_dispatch). The kick every wait_for_chunk() makes before
+    // it waits is the guard against a release that left without the look: the pass has no next
+    // submission that would restart the chain (nothing while the gate is held).
     const auto deadline = std::chrono::steady_clock::now() + k_warm_up_timeout;
-    bool done = false;
-    while (!done) {
-        // A gated session's job that found the dispatch gate still held (an inference
-        // thread signals a job done before it frees the gate) is dispatched by that thread's
-        // look at the pending queue behind its release: this thread's enqueue and that release
-        // cannot pass each other (SessionElement::try_acquire_next_dispatch). The kick is the
-        // guard against a release that left without the look: the pass has no next submission
-        // that would restart the chain (nothing while the gate is held).
-        if (session->has_dispatch_gate()) { try_dispatch_stateful(session); }
-        if (session->uses_semaphore()) {
-#ifdef __EMSCRIPTEN__
-            done = chunk->m_done_semaphore.try_acquire();
-#else
-            done = chunk->m_done_semaphore.try_acquire_until(
-                std::min(deadline, std::chrono::steady_clock::now() + k_warm_up_kick));
-#endif
-        } else {
-            done = chunk->m_done_atomic.exchange(false, std::memory_order::acquire);
-#ifndef __EMSCRIPTEN__
-            if (!done) { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
-#endif
+    while (true) {
+        const WaitOutcome outcome = wait_for_chunk(
+            session,
+            *chunk,
+            std::min<Deadline>(deadline, std::chrono::steady_clock::now() + k_warm_up_kick));
+        if (outcome == WaitOutcome::Done) { break; }
+        // The job stays the session's: its release drains it.
+        if (outcome == WaitOutcome::NoThread) {
+            throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                              "the warm-up inference of plan " + std::to_string(plan) +
+                                  " lost its inference threads: none is inside its loop");
         }
-        if (!done && std::chrono::steady_clock::now() >= deadline) {
-            // The job stays the session's: its release drains it.
+        if (std::chrono::steady_clock::now() >= deadline) {
             throw StatusError(ANIRA_ERROR_INVALID_STATE,
                               "the warm-up inference of plan " + std::to_string(plan) +
                                   " did not complete within " +
@@ -2054,6 +2047,7 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
                                .m_before_inference_ns = chunk->m_before_inference_ns,
                                .m_after_inference_ns = chunk->m_after_inference_ns};
     chunk->m_completed_as_zeros = false;
+    chunk->m_completion.reset();
     chunk->m_free.store(true, std::memory_order::release);
     if (failed) {
         throw StatusError(ANIRA_ERROR_ENGINE,
@@ -2184,7 +2178,7 @@ void Core::start_thread_pool_locked(State& state) {
                 "inference thread of the pool");
         }
         // Natively start() returns once the thread is inside run_loop() (the _wait twins, the
-        // bounded waits of new_data_request() and a prepare's warm-up pass read the loop count,
+        // waits for a chunk (wait_for_chunk) and a prepare's warm-up pass read the loop count,
         // and a session that prepare hands back must find its pool able to signal a completion
         // from the first call on). On WebAssembly the Worker enters its loop asynchronously,
         // after the main instance returns.
@@ -2317,7 +2311,7 @@ void Core::reset_session(const std::shared_ptr<SessionElement>& session) {
     // seq_cst: pairs with the worker's seq_cst generation load in
     // InferenceThread::process_dequeued_inference(), the same discipline as m_initialized.
     // After this bump, every inference dispatched under the previous generation is
-    // stale: new_data_request() ignores its result and reclaim_stale_structs() frees
+    // stale: collect_next() ignores its result and reclaim_stale_structs() frees
     // its struct once the worker is done. We do NOT touch m_initialized — workers keep
     // running; staleness alone guards correctness — and we never wait.
     session->m_generation.fetch_add(1, std::memory_order::seq_cst);
@@ -2349,18 +2343,11 @@ void Core::reclaim_stale_structs(const std::shared_ptr<SessionElement>& session)
         // gated tasks flow through here too). A stale pending entry that
         // was direct-freed by the gate-holder never had a done signal and is already
         // free, so this loop skips it. Until the signal arrives a struct is genuinely
-        // in flight — leave it for a later call.
-        bool done;
-        if (session->uses_semaphore()) {
-            done = s->m_done_semaphore.try_acquire();
-            if (done) {
-                while (s->m_done_semaphore.try_acquire()) {}  // drain any extra signals
-            }
-        } else {
-            done = s->m_done_atomic.exchange(false, std::memory_order::acquire);
-        }
-        if (done) {
+        // in flight — leave it for a later call. The completion word alone is read: a count a
+        // withdrawn waiter left on the semaphore stays there (CompletionWord).
+        if (s->m_completion.done()) {
             s->m_time_stamp = 0;
+            s->m_completion.reset();
             s->m_free.store(true, std::memory_order::release);
         }
     }

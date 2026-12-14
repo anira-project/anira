@@ -486,8 +486,8 @@ void InferenceManager::request_output(const size_t* num_output_samples) {
 }
 
 void InferenceManager::collect_nonblocking() {
-    // Collects with the completion signal this session actually uses (atomic flag or
-    // semaphore try_acquire), never waiting.
+    // Collects what the completion words say is done, never waiting and never touching a
+    // semaphore.
     Core::collect_completed(m_session);
 }
 
@@ -771,8 +771,7 @@ std::vector<unsigned int> InferenceManager::get_latency() const {
 }
 
 size_t InferenceManager::get_available_samples(size_t tensor_index, size_t channel) const {
-    // Collect with the completion signal this session actually uses: before, the realtime
-    // overload polled m_done_atomic, which a session with a wait ratio never sets.
+    // Collects what the completion words say is done, never waiting.
     Core::collect_completed(m_session);
     if (m_session->output_hop(tensor_index) > 0) {
         return m_session->receive_ring(tensor_index).available(channel);
@@ -790,7 +789,7 @@ size_t InferenceManager::drain_log() const {
 }
 
 void InferenceManager::set_non_realtime(bool is_non_realtime) const {
-    // The unbounded wait this flag triggers in Core::new_data_request() is
+    // The unbounded wait this flag triggers in every collection (Core::collect_next) is
     // only ever satisfied by an inference thread completing the task. Without
     // any thread that could do so — no auto-managed pool (always the case on
     // WebAssembly, where threads are JS Workers spun up externally) and no

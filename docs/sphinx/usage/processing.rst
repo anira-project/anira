@@ -269,8 +269,10 @@ The ``_wait`` twins
 block duration (the call's block on the process forms, ``host_block_max`` on the pop forms), or
 ``ANIRA_WAIT_FOREVER``. In C++ the timeout comes before the optional ``delivered``; the C twins
 (``anira_handler_process_wait``, ``_process_multi_wait``, ``_pop_data_wait``,
-``_pop_data_multi_wait``) append it as the last parameter. They wait on the completion semaphore
-when ``wait_ratio`` is above 0, else by polling every millisecond.
+``_pop_data_multi_wait``) append it as the last parameter. They wait for each inference on its
+completion word: asleep on the inference's semaphore when ``wait_ratio`` is above 0, else polling
+the word with a short backoff whose every sleep ends at the deadline at the latest. The
+nonblocking entries read the words alone and never touch a semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is
 the host's decision, trading

@@ -396,7 +396,7 @@ void SessionElement::clear() {
     //   - the internals of structs that are currently FREE.
     // In-flight structs (m_free == false) are left entirely untouched. The generation
     // bump in Core::reset_session() makes their eventual result be ignored
-    // (Core::new_data_request generation guard) and Core::reclaim_stale_structs()
+    // (the generation guard of Core::collect_next) and Core::reclaim_stale_structs()
     // (run from new_data_submitted) reclaims them once the worker publishes completion.
     for (size_t i = 0; i < num_inputs(); ++i) {
         if (input_hop(i) > 0) { send_ring(i).clear_with_positions(); }
@@ -413,11 +413,9 @@ void SessionElement::clear() {
         // Only a free struct is exclusively ours to reset; skip anything a worker may
         // still be reading/writing.
         if (!inference->m_free.load(std::memory_order_acquire)) { continue; }
-        if (uses_semaphore()) {
-            while (inference->m_done_semaphore.try_acquire()) {}
-        } else {
-            inference->m_done_atomic.store(false, std::memory_order_relaxed);
-        }
+        // The word alone, never its semaphore: a count left there by a waiter that gave up
+        // costs the next waiter one spurious wake (CompletionWord).
+        inference->m_completion.reset();
         inference->m_time_stamp = 0;
         inference->zero_inputs();
         inference->zero_outputs();
@@ -490,7 +488,7 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> SessionElement::try_acquire_ne
                 // reuse; the generation guard rejects any lookup in between). A
                 // filter racing a second bump may treat an about-to-be-stale entry
                 // as fresh and dispatch it — benign: the worker's dequeue-time stale
-                // check and the new_data_request generation guard catch it, at the
+                // check and the collection's generation guard catch it, at the
                 // cost of one wasted dispatch. Do not "fix" this into a stronger
                 // invariant.
                 // No inference thread gets the entry: its count on its plan slot goes back
@@ -645,20 +643,16 @@ void SessionElement::complete_with_zeros(
     // dropped. Completing it with zeroed output keeps the stream time-aligned:
     // the output side consumes the task at its correct position like any other
     // and frees the struct, it just yields silence for this chunk.
-    // noexcept: a memset, plain stores, and the done signal (an atomic store, or the
-    // semaphore's release, see anira::Semaphore). The release of the dispatch gate that
-    // follows a drop therefore always runs.
+    // noexcept: a memset, plain stores, and the done signal (the completion word's fetch_or,
+    // and the semaphore's release for a registered waiter, see anira::Semaphore). The release
+    // of the dispatch gate that follows a drop therefore always runs.
     thread_safe_struct->zero_outputs();
     thread_safe_struct->m_completed_as_zeros = true;  // before the done signal
     // No inference thread gets a chunk dropped here: its count on its plan slot goes back
     // while the chunk is still the caller's. Nothing for a chunk an inference thread's job
     // completes this way: the job took the slot and gives the count back at its end.
     thread_safe_struct->leave_slot();
-    if (uses_semaphore()) {
-        thread_safe_struct->m_done_semaphore.release();
-    } else {
-        thread_safe_struct->m_done_atomic.store(true, std::memory_order::release);
-    }
+    thread_safe_struct->m_completion.complete();
 }
 
 void SessionElement::prepare(const CustomLatencies& custom_latencies,

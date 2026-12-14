@@ -1,0 +1,126 @@
+#ifndef ANIRA_SCHEDULER_COMPLETIONWORD_H
+#define ANIRA_SCHEDULER_COMPLETIONWORD_H
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+
+#include "../utils/Semaphore.h"
+
+namespace anira {
+
+/**
+ * @brief A chunk's completion word: whether its inference is done, and whether a waiter
+ * sleeps for it
+ *
+ * One atomic word per chunk (SessionElement::ThreadSafeStruct::m_completion) and the semaphore
+ * a blocked waiter sleeps on. The word holds two bits:
+ * - DONE (k_done): the chunk's inference is over (run, failed, or completed as zeros) and its
+ *   outputs are written. Set once per chunk, by whoever completes it.
+ * - WAITER (k_waiter): a waiter registered for the chunk and may be asleep on the semaphore.
+ * Neither bit: a chunk formed and in flight, or a free struct.
+ *
+ * Who writes what, and with which order:
+ * - The driver thread clears the word (reset(), relaxed) when it frees the struct after
+ *   collecting the chunk or reclaiming it as stale, and a reset of the session clears every
+ *   free struct's. A formed chunk therefore starts with neither bit; the dispatch's hand-off
+ *   (the inference queue, the dispatch gate) publishes that to the completer.
+ * - The completer (an inference thread at the end of its job, a drain, the driver thread for a
+ *   chunk it drops) sets DONE with one fetch_or (acq_rel: the chunk's outputs are published by
+ *   it) and calls the semaphore's release only when WAITER was set before it. The fetch_or is
+ *   its last access of the word; the release that may follow touches the semaphore alone.
+ * - A waiter (wait_until(): the driver thread inside a bounded or unbounded wait, prepare's
+ *   thread in a warm-up pass) sets WAITER with a fetch_or (acq_rel) and sleeps only when DONE
+ *   was not set before it. It gives up at its deadline by clearing WAITER with a fetch_and
+ *   (acq_rel), whose old value says whether DONE came first after all.
+ * - Every path that does not wait reads the word alone (done(), an acquire load): the
+ *   nonblocking collection, the reclaim of stale structs, the reset. None of them calls the
+ *   semaphore, and the completer calls it only for a registered waiter, so a stream nobody
+ *   waits for never touches it.
+ *
+ * Why no wake is lost: the two fetch_ors are read-modify-writes of one atomic, so one of them
+ * is first in the word's modification order and the second reads the first's bit. Either the
+ * waiter sees DONE and does not sleep, or the completer sees WAITER and releases.
+ *
+ * Why a wake is only a hint: a waiter that wakes re-reads the word, and sleeps again without
+ * DONE until its deadline. A wake from this chunk's completer always finds DONE: the
+ * completer's fetch_or is sequenced before its release, and the release happens before the
+ * acquire it ends. A wake without DONE is a count left behind for an earlier chunk of the same
+ * struct, by a waiter that gave up at its deadline after the completer had seen its WAITER bit
+ * (or that saw DONE before the completer's release arrived): it costs the next waiter of this
+ * struct one spurious wake and nothing else, and the semaphore counts, so a second release on
+ * top of it never overflows.
+ */
+class CompletionWord {
+public:
+    /// The chunk's inference is over and its outputs are written.
+    static constexpr uint32_t k_done = 1U << 0U;
+    /// A waiter registered for the chunk.
+    static constexpr uint32_t k_waiter = 1U << 1U;
+
+    CompletionWord() = default;
+    ~CompletionWord() = default;
+    CompletionWord(const CompletionWord&) = delete;
+    CompletionWord& operator=(const CompletionWord&) = delete;
+    CompletionWord(CompletionWord&&) = delete;
+    CompletionWord& operator=(CompletionWord&&) = delete;
+
+    /// No chunk done, nobody waits: what a free struct reads. The driver thread, while the
+    /// struct is not in flight (no completer and no waiter can touch the word).
+    void reset() noexcept { m_word.store(0, std::memory_order::relaxed); }
+
+    /// The chunk is done: DONE, and the semaphore's release for a registered waiter. Exactly
+    /// once per chunk, by whoever completes it, after its outputs are written. Wait-free unless
+    /// a waiter registered (the release may then enter the kernel to wake it).
+    void complete() noexcept {
+        const uint32_t before = m_word.fetch_or(k_done, std::memory_order::acq_rel);
+        if ((before & k_waiter) != 0) { m_semaphore.release(); }
+    }
+
+    /// Whether the chunk is done; when it is, its outputs are visible to the caller. One
+    /// acquire load: no semaphore, no clock.
+    [[nodiscard]] bool done() const noexcept {
+        return (m_word.load(std::memory_order::acquire) & k_done) != 0;
+    }
+
+    /**
+     * @brief Sleeps on the semaphore until the chunk is done or `until` passes
+     *
+     * Registers as the chunk's waiter, sleeps only when the chunk was not done at the
+     * registration, and re-reads the word at every wake; at `until` it withdraws. One waiter at
+     * a time (the thread that drives the session, or prepare's in a warm-up pass).
+     *
+     * @param until The end of this wait (a time in the past still registers and reads once)
+     * @return Whether the chunk is done; when it is, its outputs are visible to the caller
+     */
+    bool wait_until(std::chrono::steady_clock::time_point until) {
+        if ((m_word.fetch_or(k_waiter, std::memory_order::acq_rel) & k_done) != 0) { return true; }
+        while (true) {
+            // A wake is a hint: the word decides.
+            const bool woken = m_semaphore.try_acquire_until(until);
+            if (done()) { return true; }
+            if (!woken) { break; }
+        }
+        // The deadline: withdraw. A DONE stored between the last read and the withdrawal is the
+        // chunk's completion after all; its completer saw the WAITER bit, and its release stays
+        // on the semaphore as a leftover count.
+        return (m_word.fetch_and(~k_waiter, std::memory_order::acq_rel) & k_done) != 0;
+    }
+
+    /// Whether a waiter is registered (a test seam).
+    [[nodiscard]] bool has_waiter() const noexcept {
+        return (m_word.load(std::memory_order::acquire) & k_waiter) != 0;
+    }
+    /// The semaphore a waiter sleeps on, for its call counts (a test seam; Semaphore::releases,
+    /// Semaphore::waits).
+    [[nodiscard]] Semaphore& semaphore() noexcept { return m_semaphore; }
+    [[nodiscard]] const Semaphore& semaphore() const noexcept { return m_semaphore; }
+
+private:
+    std::atomic<uint32_t> m_word{0};
+    Semaphore m_semaphore{0};
+};
+
+}  // namespace anira
+
+#endif  // ANIRA_SCHEDULER_COMPLETIONWORD_H

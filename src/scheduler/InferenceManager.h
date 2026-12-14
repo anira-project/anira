@@ -251,10 +251,10 @@ public:
     /**
      * @brief The process call that waits up to a budget for the block's result
      *
-     * Like process_nowait(), but waits for the submitted block's result on the session's
-     * completion primitive (Core::new_data_request() with a deadline): the semaphore when
-     * the contract's wait ratio is above 0, else the atomic flag polled every
-     * millisecond. The deadline is read from the clock after the submit, exactly where the
+     * Like process_nowait(), but waits for the submitted block's result (Core::new_data_request()
+     * with a deadline): each chunk by Core::wait_for_chunk(), asleep on its semaphore when the
+     * contract's wait ratio is above 0, else polling its completion word with the backoff.
+     * The deadline is read from the clock after the submit, exactly where the
      * 2.x process() read it. A budget of std::chrono::steady_clock::duration::max() waits
      * without limit, re-checking that an inference thread runs (Core::WaitOutcome::NoThread
      * otherwise).
@@ -572,7 +572,7 @@ public:
     /**
      * @brief Configures the session for non-real-time (offline) operation
      *
-     * When enabled, Core::new_data_request() blocks the calling thread until
+     * When enabled, every collection (Core::collect_next()) blocks the calling thread until
      * every pending inference for this session completes, instead of returning
      * early (a wait ratio of 0) or giving up at a deadline (a wait ratio above 0).
      * This means process()/pop_data() always yield complete output -- never a
@@ -752,8 +752,7 @@ private:
     /**
      * @brief Collects finished inferences without waiting
      *
-     * Uses the completion signal the session actually runs on: the semaphore
-     * (try_acquire) under a wait ratio above 0, the atomic flag otherwise.
+     * Core::collect_completed(): the chunks' completion words alone, never a semaphore.
      */
     void collect_nonblocking();
 

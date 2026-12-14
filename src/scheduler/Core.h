@@ -562,9 +562,13 @@ public:
     /// (a Worker that never runs, a dead engine), far above any inference a stream could run.
     static constexpr std::chrono::seconds k_warm_up_timeout{10};
 
-    /// How long the warm-up pass waits on a semaphore before it kicks a gated session's
+    /// How long the warm-up pass waits for its chunk before it kicks a gated session's
     /// dispatch chain again (warm_up_inference()).
     static constexpr std::chrono::milliseconds k_warm_up_kick{1};
+
+    /// The longest a wait for a chunk sleeps on its semaphore before it checks again that an
+    /// inference thread runs its loop (wait_for_chunk()).
+    static constexpr std::chrono::milliseconds k_wait_slice{10};
 
     /// The instance argument of run_inference() for a call without a claimed shared instance:
     /// a stateful session's, a 2.x backend's, or a call that claims nothing for another reason
@@ -687,6 +691,85 @@ public:
     static void new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                    const SessionElement::PlanTable& plans);
 
+    /// A deadline of a wait for a chunk: a point of steady_clock, or one of the two below.
+    using Deadline = std::chrono::steady_clock::time_point;
+    /// The deadline of a step that does not wait: the chunk's completion word is read once, and
+    /// no clock and no semaphore are.
+    static constexpr Deadline k_no_wait = Deadline::min();
+    /// The deadline of a wait without limit (ANIRA_WAIT_FOREVER, the non-real-time mode).
+    static constexpr Deadline k_forever = Deadline::max();
+
+    /**
+     * @brief How a wait ended (wait_for_chunk(), and the loops over collect_next())
+     */
+    enum class WaitOutcome {
+        Done,      ///< the chunk is done; for a loop, what it waits for was collected
+        Deadline,  ///< the deadline passed with a chunk it needs not done
+        NoThread   ///< no inference thread runs its loop, so no chunk could ever complete
+    };
+
+    /**
+     * @brief Waits for one chunk until it is done or the deadline passes: every wait of the
+     * driver thread and of prepare's thread for a chunk an inference thread runs
+     *
+     * Reads the chunk's completion word first: a chunk already done, and every chunk under
+     * k_no_wait, costs one load and nothing else. Otherwise it kicks a gated session's
+     * dispatch chain (no submission comes while this thread waits) and waits by the session's
+     * primitive: on the chunk's semaphore when the contract's wait ratio is above 0
+     * (SessionElement::uses_semaphore; CompletionWord::wait_until, which touches the semaphore
+     * only as the chunk's registered waiter), in slices of at most k_wait_slice; else polling
+     * the word with the backoff, every sleep no longer than the time the deadline leaves
+     * (detail::Backoff::pause(limit)). On WebAssembly the wait spins on the pause hint and
+     * never sleeps or blocks (the audio worklet and the main thread may not), whatever the
+     * primitive. Between two slices or polls it checks InferenceThread::any_loop_active().
+     *
+     * @param session The session the chunk belongs to
+     * @param chunk The chunk, formed and in flight
+     * @param deadline Until when: k_no_wait reads the word once, k_forever waits without limit,
+     * any other point waits until it passes (one in the past reads the word once more)
+     * @return Done, Deadline (not done at the deadline), or NoThread
+     *
+     * @note Not real-time safe for as long as it waits; under k_no_wait one acquire load.
+     */
+    static WaitOutcome wait_for_chunk(const std::shared_ptr<SessionElement>& session,
+                                      SessionElement::ThreadSafeStruct& chunk,
+                                      Deadline deadline);
+
+    /**
+     * @brief How one collection step ended (collect_next())
+     */
+    enum class Collect {
+        Collected,  ///< the oldest chunk in flight was done and is post-processed, its struct free
+        Deadline,   ///< the oldest chunk in flight was not done by the deadline
+        Empty,      ///< nothing is in flight, or the oldest time stamp is no struct's (stale)
+        NoRoom,     ///< a receive ring has no room for the fills owed or for the next chunk
+        NoThread    ///< no inference thread runs its loop (see wait_for_chunk())
+    };
+
+    /**
+     * @brief One collection step: the fills owed, then the oldest chunk in flight, waited for
+     * until the deadline, then its post_process
+     *
+     * Places the fills of dropped hops owed ahead of the next chunk (SessionElement::
+     * place_pending_fills), finds the struct of the oldest time stamp of the current
+     * generation, checks that every receive ring has room for it, waits for it
+     * (wait_for_chunk(), without limit in the non-real-time mode whatever the deadline), and
+     * post-processes it, which frees its struct and clears its completion word. Samples come
+     * out in order, so the oldest chunk in flight is always the one a block needs next. The
+     * one step under every collection: the nonblocking one (collect_completed()), the
+     * every-chunk rule (new_data_request() with a deadline) and the block rule
+     * (InferenceManager::wait_for_block). The driver thread (or the thread inside a _wait
+     * twin).
+     *
+     * @param session The session to collect for
+     * @param deadline As in wait_for_chunk(): k_no_wait collects only a chunk already done
+     * @return How the step ended
+     *
+     * @note Real-time safe under k_no_wait outside the non-real-time mode: no clock, no
+     *       semaphore, no allocation.
+     */
+    static Collect collect_next(const std::shared_ptr<SessionElement>& session, Deadline deadline);
+
     /**
      * @brief Collects completed inferences on the push side, as far as they fit
      *
@@ -697,8 +780,9 @@ public:
      * its struct and false is returned -- the host is producing streamed output it
      * never pops. Called from InferenceManager::push_data() so that push-only hosts
      * (an analyser reading its non-streamable outputs) never exhaust the struct
-     * pool. Non-blocking for both completion signals; in non-real-time mode it waits
-     * for the oldest in-flight inference like every other collection point.
+     * pool. collect_next() under k_no_wait until a step collects nothing: the completion
+     * words alone are read, never a semaphore or the clock; in non-real-time mode it waits
+     * for every in-flight inference like every other collection point.
      *
      * @param session Shared pointer to the session to collect for
      * @return False if a completed result could not be placed because a receive ring is
@@ -724,37 +808,19 @@ public:
     static void new_data_request(const std::shared_ptr<SessionElement>& session);
 
     /**
-     * @brief How a bounded collect ended (new_data_request() with a deadline)
-     */
-    enum class WaitOutcome {
-        Done,      ///< every pending result was collected, or nothing was pending
-        Deadline,  ///< the deadline passed with a result still outstanding
-        NoThread   ///< no inference thread runs its loop, so no result could ever arrive
-    };
-
-    /**
-     * @brief Requests new data processing for a session, waiting up to a deadline
+     * @brief The every-chunk rule: collects every chunk in flight, waiting for each until the
+     * deadline
      *
-     * Collects the session's pending results in submission order, waiting for each on the
-     * completion primitive the session runs on: the semaphore when
-     * the contract's wait ratio is above 0 (SessionElement::uses_semaphore();
-     * InferenceThread::process_job() signals it
-     * then), else the atomic flag polled every millisecond. Completed results are placed
-     * only while the streamable receive rings have room for them (see
-     * collect_completed()).
-     *
-     * The deadline forms: a time point with a zero epoch count tries each result once
-     * without waiting; std::chrono::steady_clock::time_point::max() waits without limit,
-     * re-checking InferenceThread::any_loop_active() every 10 ms on the semaphore path and
-     * every poll on the atomic path, and returns WaitOutcome::NoThread when no thread
-     * could signal the result; any other deadline waits until it passes — on the
-     * semaphore path in one try_acquire_until (the 2.x wait, unchanged: a thread leaving
-     * mid-wait is bounded by the deadline, not detected), on the atomic path with the
-     * thread check per poll.
+     * collect_next() with the deadline until a step collects nothing: the session's pending
+     * results in submission order, each waited for by wait_for_chunk(). The rule of the waits
+     * without a deadline (ANIRA_WAIT_FOREVER, k_forever), which promise every inference
+     * collected, its own included; a bounded wait follows its block instead
+     * (InferenceManager::wait_for_block). Completed results are placed only while the
+     * streamable receive rings have room for them (see collect_completed()).
      *
      * @param session Shared pointer to the session requesting data processing
-     * @param wait_until The deadline (see above)
-     * @return How the collect ended
+     * @param wait_until The deadline (wait_for_chunk())
+     * @return Done when nothing is left in flight (or nothing more fits), Deadline, NoThread
      *
      * @note If the session is in non-real-time mode (see
      *       InferenceManager::set_non_realtime()), this blocks until the pending
@@ -791,7 +857,7 @@ public:
      * NEVER blocks the caller on in-flight inferences: it bumps the session
      * generation (invalidating every already-dispatched inference) and then calls
      * SessionElement::clear(). Stale inferences complete on their worker threads,
-     * have their results discarded (new_data_request() generation guard), and
+     * have their results discarded (the generation guard of collect_next()), and
      * their structs reclaimed lazily by reclaim_stale_structs() from
      * new_data_submitted(). The observable output is identical to the former
      * blocking reset, which also discarded the in-flight result — it merely
@@ -1132,30 +1198,6 @@ private:
      * @param session Shared pointer to the session whose task to dispatch
      */
     static void try_dispatch_stateful(const std::shared_ptr<SessionElement>& session);
-
-    /**
-     * @brief Blocks until a session's queued inference completes (non-real-time mode)
-     *
-     * Waits on whichever synchronization primitive the session actually signals
-     * on completion: InferenceThread::process_job() releases m_done_semaphore
-     * when the session uses semaphores (SessionElement::uses_semaphore()), and stores to
-     * m_done_atomic
-     * otherwise, for the whole lifetime of the session. Mirroring that same
-     * condition here -- instead of each new_data_request() overload re-deriving it
-     * independently -- means both overloads wait correctly regardless of which
-     * one a caller uses.
-     *
-     * Also kicks a pending stateful dispatch first, the guard of
-     * collect_completed(): should a gated session's next task
-     * still be waiting to be dispatched with none in flight, no further
-     * submission may be coming to restart the chain.
-     *
-     * @param session Shared pointer to the session awaiting completion
-     * @param index Index into the session's inference queue to wait on
-     *
-     * @note Not real-time safe: blocks for as long as the inference takes.
-     */
-    static void wait_for_completion(const std::shared_ptr<SessionElement>& session, size_t index);
 
     /**
      * @brief Enqueues a prepared task into the global inference queue, dropping it on failure
