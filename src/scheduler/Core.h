@@ -723,6 +723,29 @@ public:
     };
 
     /**
+     * @brief Whose wait wait_for_chunk() runs (collect_next() and collect_while() pass it on)
+     *
+     * Two facts follow from it: whether the wait ends when no inference thread is inside its
+     * loop, and whether it runs outside RealtimeSanitizer's scope.
+     */
+    enum class Waiter {
+        /// A wait a host asks for by name (a _wait twin, the 2.x deadline pop), the warm-up pass,
+        /// an add's measurement and the non-real-time mode: it ends with WaitOutcome::NoThread
+        /// once no inference thread is inside its loop, and RealtimeSanitizer checks it as any
+        /// call (the non-real-time mode inside an ANIRA_NONBLOCKING entry included: the host set
+        /// that mode).
+        Explicit,
+        /// The wait of an ordinary Hard entry under a driver ratio above 0
+        /// (InferenceManager::process(), pop_data()): bounded by its deadline, it waits on
+        /// without an inference thread in a loop (a host thread that pumps
+        /// anira_inference_thread_execute may complete the chunk), and the wait itself runs
+        /// outside RealtimeSanitizer's scope (detail::RtsanExempt), inside the entry's
+        /// ANIRA_NONBLOCKING call. Never with k_forever: the non-real-time mode, which turns
+        /// every deadline into k_forever, makes it an Explicit wait (collect_next()).
+        DriverRatio
+    };
+
+    /**
      * @brief Waits for one chunk until it is done or the deadline passes: every wait of the
      * driver thread and of prepare's thread for a chunk an inference thread runs
      *
@@ -735,21 +758,26 @@ public:
      * the word with the backoff, every sleep no longer than the time the deadline leaves
      * (detail::Backoff::pause(limit)). On WebAssembly the wait spins on the pause hint and
      * never sleeps or blocks (the audio worklet and the main thread may not), whatever the
-     * primitive. Between two slices or polls it checks InferenceThread::any_loop_active().
+     * primitive. Between two slices or polls an Explicit wait checks
+     * InferenceThread::any_loop_active(); a DriverRatio wait waits on to its deadline.
      *
      * @param session The session the chunk belongs to
      * @param chunk The chunk, formed and in flight
      * @param deadline Until when: k_no_wait reads the word once, k_forever waits without limit,
      * any other point waits until it passes (one in the past reads the word once more)
-     * @return Done, Deadline (not done at the deadline), or NoThread
+     * @param waiter Whose wait (Waiter): what no inference thread in a loop means, and whether
+     * the wait is outside RealtimeSanitizer's scope
+     * @return Done, Deadline (not done at the deadline), or NoThread (an Explicit wait only)
      *
-     * @note Not real-time safe for as long as it waits, and the wait runs outside
-     * RealtimeSanitizer's scope (detail::RtsanExempt): an ordinary Hard entry, ANIRA_NONBLOCKING,
-     * waits here under a driver ratio above 0. Under k_no_wait one acquire load.
+     * @note Not real-time safe for as long as it waits. A DriverRatio wait runs outside
+     * RealtimeSanitizer's scope (detail::RtsanExempt) from its first slice or poll to its end,
+     * nothing before it: an ordinary Hard entry, ANIRA_NONBLOCKING, waits here under a driver
+     * ratio above 0. Under k_no_wait one acquire load.
      */
     static WaitOutcome wait_for_chunk(const std::shared_ptr<SessionElement>& session,
                                       SessionElement::ThreadSafeStruct& chunk,
-                                      Deadline deadline);
+                                      Deadline deadline,
+                                      Waiter waiter = Waiter::Explicit);
 
     /**
      * @brief How one collection step ended (collect_next())
@@ -779,12 +807,16 @@ public:
      *
      * @param session The session to collect for
      * @param deadline As in wait_for_chunk(): k_no_wait collects only a chunk already done
+     * @param waiter Whose wait, as in wait_for_chunk(); in the non-real-time mode an Explicit
+     * one, whatever the caller says
      * @return How the step ended
      *
      * @note Real-time safe under k_no_wait outside the non-real-time mode: no clock, no
      *       semaphore, no allocation.
      */
-    static Collect collect_next(const std::shared_ptr<SessionElement>& session, Deadline deadline);
+    static Collect collect_next(const std::shared_ptr<SessionElement>& session,
+                                Deadline deadline,
+                                Waiter waiter = Waiter::Explicit);
 
     /**
      * @brief collect_next() step after step while a step collects: the loop under every
@@ -793,13 +825,15 @@ public:
      * @param session The session to collect for
      * @param deadline_of Called before every step, its deadline: a collection that waits for
      * some chunks and not for others decides it per step (the block rule)
+     * @param waiter Whose wait, as in wait_for_chunk()
      * @return The step that collected nothing and ended the loop (never Collect::Collected)
      */
     template <typename DeadlineOf>
     static Collect collect_while(const std::shared_ptr<SessionElement>& session,
-                                 DeadlineOf&& deadline_of) {
+                                 DeadlineOf&& deadline_of,
+                                 Waiter waiter = Waiter::Explicit) {
         while (true) {
-            const Collect step = collect_next(session, deadline_of());
+            const Collect step = collect_next(session, deadline_of(), waiter);
             if (step != Collect::Collected) { return step; }
         }
     }

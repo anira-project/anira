@@ -708,13 +708,13 @@ anira_status block_status(const anira_handler& handler) noexcept ANIRA_NONBLOCKI
 // negative value and NaN are refused as an argument. The alpha's ANIRA_WAIT_CONTRACT (-2.0),
 // which a binary built against it may still pass, is one of them: it would otherwise wait
 // without limit on the caller's thread.
-bool is_timeout(double timeout_ms) noexcept ANIRA_NONBLOCKING {
+bool accepted_timeout(double timeout_ms) noexcept ANIRA_NONBLOCKING {
     return timeout_ms >= 0.0 || timeout_ms == ANIRA_WAIT_FOREVER;
 }
 
 // timeout_ms -> the budget a _wait twin hands the manager: 0 or more milliseconds below
 // k_max_wait_ms is that budget; ANIRA_WAIT_FOREVER and anything at or above k_max_wait_ms wait
-// without limit. Only a timeout is_timeout() accepted reaches it.
+// without limit. Only a timeout accepted_timeout() accepted reaches it.
 std::chrono::steady_clock::duration twin_budget(double timeout_ms) noexcept {
     if (timeout_ms >= 0.0 && timeout_ms < k_max_wait_ms) {
         return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -3208,6 +3208,20 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                  prepared_contract,
                  anira::capi::pipeline_consumers(&processors, &engines),
                  host_domains);
+    // Under a driver ratio above 0 the ordinary entries wait for their block, whatever runs the
+    // inferences; on a context without pool threads only a host thread can (one that runs
+    // anira_inference_thread_run_loop or pumps anira_inference_thread_execute concurrently).
+    if (prepared_hard.m_driver_ratio > 0.0 &&
+        anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
+        ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                          "anira_handler_prepare: driver_ratio %g on a context without inference "
+                          "threads: the ordinary Hard entries wait up to that share of each block "
+                          "for inferences that only a host thread running "
+                          "anira_inference_thread_run_loop or anira_inference_thread_execute "
+                          "concurrently can run; without one every such block is a miss after "
+                          "the wait",
+                          prepared_hard.m_driver_ratio);
+    }
     // The getters answer from here on: the report and the resolved driver ratio first, then the
     // flag they check first (the entries and the latencies were stored by the sizing above, the
     // selection by build_plans).
@@ -5326,7 +5340,7 @@ anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* handler)
 // ==== the _wait twins over host tensors =======================================================
 // A twin is its bare form with `double timeout_ms` appended as the last parameter. The same
 // checks as the nonblocking stems (the prepared check before the thread count), the timeout
-// among the arguments (is_timeout), then the wait; not ANIRA_NONBLOCKING.
+// among the arguments (accepted_timeout), then the wait; not ANIRA_NONBLOCKING.
 
 anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
                                                    const anira_tensor* in,
@@ -5338,9 +5352,10 @@ anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
     set_delivered(delivered, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
-    if (!has_arguments(*handler,
-                       both_slots(*handler, in, in_slot, out, out_slot) && is_timeout(timeout_ms),
-                       __func__)) {
+    if (!has_arguments(
+            *handler,
+            both_slots(*handler, in, in_slot, out, out_slot) && accepted_timeout(timeout_ms),
+            __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     anira_status status = slot_tensor_status(*handler, *in, true, in_slot, __func__);
@@ -5377,7 +5392,7 @@ anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler* handler,
     if (!has_arguments(*handler,
                        slot_array(inputs, num_inputs, handler->m_num_inputs) &&
                            slot_array(outputs, num_outputs, handler->m_num_outputs) &&
-                           is_timeout(timeout_ms),
+                           accepted_timeout(timeout_ms),
                        __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -5409,7 +5424,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_wait(anira_handler* handler,
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
     if (!has_arguments(*handler,
-                       output_slot(*handler, out, slot) && is_timeout(timeout_ms),
+                       output_slot(*handler, out, slot) && accepted_timeout(timeout_ms),
                        __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -5437,10 +5452,10 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi_wait(anira_handler* handler
     zero_delivered(delivered, num_outputs);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
-    if (!has_arguments(
-            *handler,
-            slot_array(outputs, num_outputs, handler->m_num_outputs) && is_timeout(timeout_ms),
-            __func__)) {
+    if (!has_arguments(*handler,
+                       slot_array(outputs, num_outputs, handler->m_num_outputs) &&
+                           accepted_timeout(timeout_ms),
+                       __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     anira_status status = side_tensors_status(*handler, outputs, false, __func__);

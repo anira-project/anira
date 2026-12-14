@@ -21,7 +21,6 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "Core.h"
-#include "InferenceThread.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
@@ -74,6 +73,8 @@ WarmupFigure InferenceManager::warm_up_plan(uint32_t plan) {
 void InferenceManager::prepare(const CustomLatencies& custom_latencies,
                                const RingDtypes& ring_dtypes) {
     m_last_missed = false;  // no block of the new stream has been processed
+    m_reference_block = 0;  // no call of the new stream has carried the reference tensor
+    m_ratio_waits = 0;
 
     Core::prepare_session(m_session, custom_latencies, ring_dtypes);
 
@@ -372,7 +373,8 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
                                              const anira_tensor* outputs,
                                              std::chrono::steady_clock::duration budget,
                                              Core::WaitOutcome& outcome,
-                                             const SessionElement::PlanTable* plans) {
+                                             const SessionElement::PlanTable* plans,
+                                             Core::Waiter waiter) {
     // A finite budget counts from the call's start: the clock is read before anything moves.
     const bool forever = budget == std::chrono::steady_clock::duration::max();
     const Core::Deadline start = forever ? Core::Deadline{} : std::chrono::steady_clock::now();
@@ -384,14 +386,15 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
     submit(plans);
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
     outcome = forever ? Core::wait_for_every_chunk(m_session)
-                      : wait_for_block(outputs, start + budget, formed);
+                      : wait_for_block(outputs, start + budget, formed, waiter);
     return process_output(outputs, m_output_counts.data(), inputs, m_input_counts.data());
 }
 
 const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
                                               std::chrono::steady_clock::duration budget,
                                               Core::WaitOutcome& outcome,
-                                              const SessionElement::PlanTable* plans) {
+                                              const SessionElement::PlanTable* plans,
+                                              Core::Waiter waiter) {
     const bool forever = budget == std::chrono::steady_clock::duration::max();
     const Core::Deadline start = forever ? Core::Deadline{} : std::chrono::steady_clock::now();
     load_counts(m_empty_inputs.data(), m_input_slots, m_input_counts);
@@ -401,7 +404,7 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
     if (!m_session->m_input_driven) { submit(plans); }
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
     outcome = forever ? Core::wait_for_every_chunk(m_session)
-                      : wait_for_block(outputs, start + budget, formed);
+                      : wait_for_block(outputs, start + budget, formed, waiter);
     return process_output(outputs,
                           m_output_counts.data(),
                           m_empty_inputs.data(),
@@ -415,17 +418,28 @@ const size_t* InferenceManager::process(const anira_tensor* inputs,
     // ratio's share of the block's period, the wait the latency was sized for. Every other
     // call is the wait-free stem, which reads no clock.
     if (!waits_by_ratio(outputs)) { return process_nowait(inputs, outputs, plans); }
+    ++m_ratio_waits;
     Core::WaitOutcome ignored = Core::WaitOutcome::Done;
-    return process_wait(inputs, outputs, ratio_budget(inputs, outputs), ignored, plans);
+    return process_wait(inputs,
+                        outputs,
+                        ratio_budget(inputs, outputs),
+                        ignored,
+                        plans,
+                        Core::Waiter::DriverRatio);
 }
 
 const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                                          const SessionElement::PlanTable* plans) {
-    // The ordinary pop, as process(): its block is host_block_max, a pop has no input to
-    // measure one by.
+    // The ordinary pop, as process(): of an input-driven session it carries no reference
+    // block, and the wait is the ratio's share of the block the last push or process carried.
     if (!waits_by_ratio(outputs)) { return pop_data_nowait(outputs, plans); }
+    ++m_ratio_waits;
     Core::WaitOutcome ignored = Core::WaitOutcome::Done;
-    return pop_data_wait(outputs, pop_ratio_budget(), ignored, plans);
+    return pop_data_wait(outputs,
+                         ratio_budget(nullptr, outputs),
+                         ignored,
+                         plans,
+                         Core::Waiter::DriverRatio);
 }
 
 const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
@@ -456,27 +470,22 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                           m_input_counts.data());
 }
 
-bool InferenceManager::waits_by_ratio(const anira_tensor* outputs) const noexcept {
+bool InferenceManager::waits_by_ratio(const anira_tensor* outputs) noexcept {
     // The ratio first: at 0, the default under worker, nothing else is read.
     if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
-    if (!scheduler::InferenceThread::any_loop_active()) { return false; }
-    for (size_t slot = 0; slot < m_output_slots.size(); ++slot) {
-        if (m_output_slots[slot].m_streamed && outputs[slot].shape[1] > 0) { return true; }
-    }
-    return false;
+    load_counts(outputs, m_output_slots, m_output_counts);
+    return requests_stream(outputs, m_output_counts.data());
 }
 
 std::chrono::steady_clock::duration InferenceManager::ratio_budget(
     const anira_tensor* inputs,
     const anira_tensor* outputs) const noexcept {
-    const anira_tensor& reference = m_session->reference_is_input()
-                                        ? inputs[m_session->reference_slot()]
-                                        : outputs[m_session->reference_slot()];
-    return ratio_budget_of(reference.shape[1] > 0 ? static_cast<double>(reference.shape[1]) : 0.0);
-}
-
-std::chrono::steady_clock::duration InferenceManager::pop_ratio_budget() const noexcept {
-    return ratio_budget_of(m_session->m_hard.m_host_block_max);
+    // The call's own block where it carries the reference tensor, else the last one carried.
+    const anira_tensor* side = m_session->reference_is_input() ? inputs : outputs;
+    const int64_t carried = side != nullptr ? side[m_session->reference_slot()].shape[1] : 0;
+    const double block =
+        carried > 0 ? static_cast<double>(carried) : static_cast<double>(m_reference_block);
+    return ratio_budget_of(std::min(block, m_session->m_hard.m_host_block_max));
 }
 
 std::chrono::steady_clock::duration InferenceManager::ratio_budget_of(double block) const noexcept {
@@ -489,14 +498,17 @@ std::chrono::steady_clock::duration InferenceManager::ratio_budget_of(double blo
 
 Core::WaitOutcome InferenceManager::wait_for_block(const anira_tensor* outputs,
                                                    Core::Deadline deadline,
-                                                   size_t formed) {
+                                                   size_t formed,
+                                                   Core::Waiter waiter) {
     // One collection step after another: each waits until the deadline while the call's block
     // is not deliverable, and only collects what is done once it is. The step that collects
     // nothing ends the loop: the block is deliverable then, or it is a miss (a chunk it needs
-    // not done at the deadline, no inference thread, nothing left in flight, a full ring).
-    const Core::Collect last = Core::collect_while(m_session, [&] {
-        return block_deliverable(outputs, formed) ? Core::k_no_wait : deadline;
-    });
+    // not done at the deadline, no inference thread for an Explicit wait, nothing left in
+    // flight, a full ring).
+    const Core::Collect last = Core::collect_while(
+        m_session,
+        [&] { return block_deliverable(outputs, formed) ? Core::k_no_wait : deadline; },
+        waiter);
     return block_deliverable(outputs, formed) ? Core::WaitOutcome::Done : Core::outcome_of(last);
 }
 
@@ -564,6 +576,11 @@ void InferenceManager::request_output(const size_t* num_output_samples) {
     if (!m_session->m_input_driven) {
         m_session->m_pending_pull_samples += num_output_samples[m_session->reference_slot()];
     }
+    // The reference block of an output-anchored session, for a later call that does not carry
+    // it (ratio_budget()).
+    if (!m_session->reference_is_input() && num_output_samples[m_session->reference_slot()] > 0) {
+        m_reference_block = num_output_samples[m_session->reference_slot()];
+    }
 }
 
 void InferenceManager::collect_nonblocking() {
@@ -629,6 +646,11 @@ void InferenceManager::process_input(const anira_tensor* inputs, size_t* num_sam
                             num_samples[tensor_index],
                             static_cast<size_t>(run.m_step));
         }
+    }
+    // The reference block of an input-anchored session, for a later call that does not carry
+    // it (ratio_budget(): a pop, a multi form that leaves the anchored slot out).
+    if (m_session->reference_is_input() && num_samples[m_session->reference_slot()] > 0) {
+        m_reference_block = num_samples[m_session->reference_slot()];
     }
 }
 
