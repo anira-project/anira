@@ -15,9 +15,9 @@
  * and the sleep: see pause().
  *
  * On Windows a sleep ends on the system's timer tick (15.6 ms) unless the thread sleeps on a
- * high-resolution timer: an inference thread makes its own at its start
- * (src/utils/HighResolutionTimer.h), and every sleep of the last phase is detail::sleep_for(),
- * which sleeps on it.
+ * high-resolution timer: an inference thread's object makes one with it, which its run_loop() and
+ * execute() install for the calling thread (src/utils/HighResolutionTimer.h), and every sleep of
+ * the last phase is detail::sleep_for(), which sleeps on it.
  *
  * The probe anira_backoff_probe (test/scheduler/backoff_probe.cpp) measures a schedule's
  * pickup, overshoot and CPU; contributing/testing.rst says how to run it.
@@ -49,13 +49,14 @@ namespace anira::detail {
 /// that sleeps the time left to its deadline. std::this_thread::sleep_for, except on Windows,
 /// where a thread with a high-resolution timer of its own (an inference thread,
 /// HighResolutionTimer::ThreadScope) sleeps on it and ends close to `duration` instead of on the
-/// next tick of the system's timer; a thread without one sleeps as before.
+/// next tick of the system's timer; a thread without one, or whose timer could not be armed,
+/// sleeps as before.
 inline void sleep_for(std::chrono::nanoseconds duration) noexcept {
 #if defined(_WIN32)
-    HighResolutionTimer::sleep_on_this_thread(duration);
-#else
-    std::this_thread::sleep_for(duration);
+    HighResolutionTimer* const timer = HighResolutionTimer::of_this_thread();
+    if (timer != nullptr && timer->sleep_for(duration)) { return; }
 #endif
+    std::this_thread::sleep_for(duration);
 }
 
 /// A short busy-wait hint to the CPU: a few pause instructions where the architecture has one.

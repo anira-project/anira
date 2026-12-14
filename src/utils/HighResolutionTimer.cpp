@@ -13,7 +13,6 @@
 #include <windows.h>
 
 #include <chrono>
-#include <thread>
 
 // Windows SDKs before 10.0.17134 (Windows 10 1803) do not name the flag; the value is the
 // documented one, which an older Windows refuses at run time.
@@ -67,13 +66,10 @@ bool HighResolutionTimer::arm(std::chrono::nanoseconds after) noexcept {
     return SetWaitableTimer(m_handle, &due, 0, nullptr, nullptr, FALSE) != FALSE;
 }
 
-void HighResolutionTimer::sleep_for(std::chrono::nanoseconds duration) noexcept {
-    if (duration <= std::chrono::nanoseconds::zero()) { return; }
-    if (!arm(duration)) {
-        std::this_thread::sleep_for(duration);
-        return;
-    }
-    WaitForSingleObject(m_handle, INFINITE);
+bool HighResolutionTimer::sleep_for(std::chrono::nanoseconds duration) noexcept {
+    if (duration <= std::chrono::nanoseconds::zero()) { return true; }
+    // A wait that failed (a broken handle, never seen) did not sleep: the caller's fallback does.
+    return arm(duration) && WaitForSingleObject(m_handle, INFINITE) == WAIT_OBJECT_0;
 }
 
 HighResolutionTimer::ThreadScope::ThreadScope(HighResolutionTimer& timer) noexcept
@@ -85,12 +81,8 @@ HighResolutionTimer::ThreadScope::~ThreadScope() {
     t_thread_timer = m_previous;
 }
 
-void HighResolutionTimer::sleep_on_this_thread(std::chrono::nanoseconds duration) noexcept {
-    if (HighResolutionTimer* const timer = t_thread_timer; timer != nullptr) {
-        timer->sleep_for(duration);
-        return;
-    }
-    std::this_thread::sleep_for(duration);
+HighResolutionTimer* HighResolutionTimer::of_this_thread() noexcept {
+    return t_thread_timer;
 }
 
 }  // namespace anira::detail

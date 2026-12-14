@@ -11,9 +11,10 @@
  * (timeBeginPeriod, whose faster tick costs power for as long as it is held).
  *
  * A timer is a kernel object, so every owner makes its own where no wait runs: an inference
- * thread at its start (InferenceThread::run_loop, which installs it as the thread's timer for
- * the backoff's sleeps, detail::sleep_for in Backoff.h), a semaphore at its construction
- * (WindowsSemaphore, its timed wait). A thread without one sleeps by std::this_thread::sleep_for.
+ * thread's object at its construction (scheduler::InferenceThread, whose run_loop() and execute()
+ * make it the calling thread's timer for the backoff's sleeps, detail::sleep_for in Backoff.h),
+ * a semaphore at its construction (WindowsSemaphore, its timed wait). A thread without one
+ * sleeps by std::this_thread::sleep_for.
  *
  * Windows alone: nothing here exists on another platform, whose sleeps and timed waits end close
  * to their target already.
@@ -54,12 +55,13 @@ public:
     /// makes it unsignaled until then. False when the timer is not valid or Windows refused.
     bool arm(std::chrono::nanoseconds after) noexcept;
 
-    /// The calling thread sleeps for `duration` on the timer, or by std::this_thread::sleep_for
-    /// when it is not valid. Nothing for a duration of zero or less.
-    void sleep_for(std::chrono::nanoseconds duration) noexcept;
+    /// The calling thread sleeps for `duration` on the timer: true once it slept (at once for a
+    /// duration of zero or less), false without sleeping when the timer could not be armed, for
+    /// the caller's fallback (detail::sleep_for has the one).
+    [[nodiscard]] bool sleep_for(std::chrono::nanoseconds duration) noexcept;
 
     /// Makes a timer the calling thread's for the scope's lifetime (the one before it comes back
-    /// at its end): sleep_on_this_thread(), so every backoff of the thread, sleeps on it. The
+    /// at its end): of_this_thread() names it, so every backoff of the thread sleeps on it. The
     /// timer outlives the scope, and the scope ends on the thread that made it.
     class ThreadScope {
     public:
@@ -74,9 +76,8 @@ public:
         HighResolutionTimer* m_previous;
     };
 
-    /// The calling thread sleeps for `duration` on its timer (ThreadScope), or by
-    /// std::this_thread::sleep_for on a thread without one. Never makes a timer.
-    static void sleep_on_this_thread(std::chrono::nanoseconds duration) noexcept;
+    /// The calling thread's timer (the innermost ThreadScope's), or null. Never makes one.
+    [[nodiscard]] static HighResolutionTimer* of_this_thread() noexcept;
 
 private:
     void* m_handle = nullptr;
