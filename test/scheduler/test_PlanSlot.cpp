@@ -586,7 +586,7 @@ TEST(PlanSlot, PendingChunksFilteredAsStaleGiveTheirCountsBack) {
     SlotRig rig({.m_instances = 1, .m_stateful = true});
     const std::shared_ptr<SessionElement> session = rig.session();
     ASSERT_NE(session, nullptr);
-    ASSERT_TRUE(session->exclusive());
+    ASSERT_TRUE(session->has_dispatch_gate());
     ASSERT_GE(session->m_struct_pool.size(), 3U);
     const std::shared_ptr<Slot> slot = rig.slot(0);
 

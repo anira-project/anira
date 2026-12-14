@@ -1224,7 +1224,7 @@ TEST(AbiState, StatePairForcesStateful) {
     model.max_instances(4);
     Rig rig(model, k_accumulator, {}, ANIRA_MISS_ZEROS, 4 * k_hop);
     ASSERT_TRUE(rig.ready());
-    EXPECT_TRUE(rig.get()->m_derived.m_exclusive);
+    EXPECT_TRUE(rig.get()->m_derived.m_stateful);
     rig.gate().m_sleep_us = 300;
 
     // Host blocks of four hops: four inferences per call, on a pool of four threads.
@@ -3000,7 +3000,7 @@ void run_variant_schedule(anira_engine engine, anira_variant_state mode) {
         EXPECT_EQ(rows[variant].variant, variant);
         EXPECT_EQ(rows[variant].engine, static_cast<uint32_t>(engine));
     }
-    EXPECT_TRUE(rig.session().exclusive()) << "a declared State pair";
+    EXPECT_TRUE(rig.session().stateful()) << "a declared State pair";
     const uint64_t generation = rig.session().m_generation.load();
     const size_t latency = anira_handler_get_latency(h, EngineRig::processed_slot());
 

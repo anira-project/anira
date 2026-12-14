@@ -1066,7 +1066,7 @@ TEST(VariantSet, AnAddToAnExclusiveHandlerIgnoresMaxInstances) {
         }
         const std::shared_ptr<SessionElement> session = anira_test::session_of(rig.h());
         ASSERT_NE(session, nullptr);
-        EXPECT_TRUE(session->exclusive());
+        EXPECT_TRUE(session->stateful());
         EXPECT_EQ(session->m_num_instances, 1U);
     }
 }
@@ -2534,7 +2534,7 @@ TEST(VariantSet, ABundledModelJoinsAPlayingStreamAndTheFirstLeavesItOnEveryEngin
                       anira_test::file_contract(k_variant_gain_contract_json, anira_test::k_block)),
                   ANIRA_OK)
             << rig.m_message;
-        EXPECT_FALSE(anira_test::session_of(rig.h())->exclusive());
+        EXPECT_FALSE(anira_test::session_of(rig.h())->stateful());
         const uint32_t latency = anira_handler_get_latency(rig.h(), 0);
         const uint32_t entries = anira_handler_num_entries(rig.h());
         const size_t loaded = anira::Core::get_num_loaded_models();

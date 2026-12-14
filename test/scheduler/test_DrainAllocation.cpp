@@ -174,7 +174,7 @@ TEST(DrainAllocation, AnExclusiveSessionsChainGoesOnBehindItsDroppedJob) {
     Rig rig(/*stateful=*/true, 3 * k_hop);
     ASSERT_NE(rig.m_other, nullptr);
     ASSERT_NE(rig.m_session, nullptr);
-    ASSERT_TRUE(rig.m_other->exclusive());
+    ASSERT_TRUE(rig.m_other->has_dispatch_gate());
     process_block(rig.m_busy.m_handler, 3 * k_hop);
     ASSERT_EQ(rig.other_jobs(), 1) << "one chunk in the queue, two parked behind the gate";
 
