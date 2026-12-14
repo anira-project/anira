@@ -536,11 +536,11 @@ namespace {
 /// 64 to 1024 samples at 48 kHz, an explicit budget and driver_ratio 0.5: the host's small
 /// callbacks under a large host_block_max.
 struct RangeRig {
-    explicit RangeRig(const anira::ModelConfig& model)
+    explicit RangeRig(const anira::ModelConfig& model, double host_rate = k_rate)
         : m_handler(m_context, model, m_none, {}, m_gate.engine()) {
         anira::Hard hard{.host_block_min = 64.0,
                          .host_block_max = 1024.0,
-                         .host_rate = k_rate,
+                         .host_rate = host_rate,
                          .budget = std::chrono::milliseconds(5)};
         hard.warmup = ANIRA_WARMUP_NONE;
         hard.on_miss = ANIRA_MISS_ZEROS;  // a generator has no anchored input to bypass
@@ -550,6 +550,8 @@ struct RangeRig {
     }
 
     anira::InferenceManager& manager() const { return *m_handler.m_handler->m_manager; }
+    /// The calls the ordinary entries sent to the driver ratio's wait (the manager's seam).
+    uint64_t ratio_waits() const { return manager().ratio_waits(); }
     anira_handler* h() const { return m_handler.m_handler; }
 
     std::vector<anira_backend_id> m_none = custom_only();
@@ -626,6 +628,46 @@ TEST(AbiDriverRatio, ACallWithoutTheAnchorTakesTheLastAnchoredBlock) {
     EXPECT_EQ(manager.ratio_budget(without_anchor.data(), outputs.data()), half_of(128))
         << "the block the last anchored call moved";
     EXPECT_EQ(manager.ratio_budget(both.data(), outputs.data()), half_of(128));
+}
+
+// End to end: the ordinary pop of an input-driven model carries no block of the anchored input, and
+// its wait is the ratio's share of the block the last push carried, not of host_block_max. At a
+// host rate of 640 Hz a 64-sample push lasts 100 ms and host_block_max (1024) 1.6 s: at ratio 0.5
+// the pop that needs a held chunk misses after 50 ms, long before the 800 ms a share of
+// host_block_max would take. Every pop that requests the stream took the ratio's wait (counted).
+TEST(AbiDriverRatio, AnInputDrivenPopWaitsTheShareOfTheLastPushedBlock) {
+    constexpr double k_rate_640 = 640.0;
+    RangeRig rig(mono_stream_model(), k_rate_640);
+    std::vector<float> samples(64, 1.0F);
+    const std::array<float*, 1> planes{samples.data()};
+    const anira_tensor block_64 = anira_test::planar_f32(planes.data(), 1, 64);
+    std::vector<float> out(64, -1.0F);
+    const std::array<float*, 1> out_planes{out.data()};
+    const anira_tensor pop_64 = anira_test::planar_f32(out_planes.data(), 1, 64);
+    // One hop of pushes, its chunk held: the pops before it deliver the priming, the first pop
+    // whose block needs the chunk waits for it.
+    rig.m_gate.m_open.store(false);
+    for (size_t push = 0; push < k_block / 64; ++push) {
+        ASSERT_EQ(anira_handler_push_data(rig.h(), &block_64, 0), ANIRA_OK);
+    }
+    ASSERT_EQ(rig.ratio_waits(), 0U) << "a push never waits";
+    EXPECT_EQ(rig.manager().ratio_budget(nullptr, &pop_64), std::chrono::microseconds(50000));
+    uint64_t pops = 0;
+    anira_status status = ANIRA_OK;
+    std::chrono::steady_clock::duration missed_after{};
+    while (status == ANIRA_OK && pops < 64) {
+        size_t delivered = 0;
+        const auto start = Clock::now();
+        status = anira_handler_pop_data(rig.h(), &pop_64, 0, &delivered);
+        missed_after = Clock::now() - start;
+        ++pops;
+    }
+    rig.m_gate.m_open.store(true);
+    ASSERT_EQ(status, ANIRA_MISSED) << "a pop's block needs the held chunk";
+    EXPECT_GE(missed_after, std::chrono::milliseconds(45)) << "it waited the pushed block's share";
+    EXPECT_LT(missed_after, std::chrono::milliseconds(400)) << "not a share of host_block_max";
+    EXPECT_EQ(rig.ratio_waits(), pops) << "every pop took the ratio's wait";
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
 // Under a ratio above 0 the ordinary entry waits whether or not an inference thread is inside its
