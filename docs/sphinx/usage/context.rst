@@ -30,7 +30,8 @@ The configuration
 - **Threads:** ``threads(n, wait)``. ``ANIRA_THREADS_AUTO`` (the default) is half the hardware
   threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy
   (``ANIRA_WAIT_SPIN_BACKOFF``, the default, or ``ANIRA_WAIT_BLOCKING``) is what an idle inference
-  thread does: :doc:`../architecture` compares the two.
+  thread does: :doc:`../architecture` compares the two, and :ref:`usage-backoff` says how the
+  first one backs off.
 - **Logging:** ``log_level``, ``log_drain``, ``log_queue_capacity``, ``log_flags``,
   ``log_sink(callback, user_data)``, or all at once with ``log(desc)``; :doc:`../logging` says what
   each does.
@@ -42,6 +43,235 @@ The configuration
   first (``anira_em_context_config_set_worker_module``), and they start when the context is created
   (:doc:`../web-api/architecture`). There is no drain thread, so the page drains the log;
   ``webgpu`` is ``ANIRA_ERROR_NOT_SUPPORTED`` there (the browser's WebGPU is a JavaScript API).
+
+.. _usage-backoff:
+
+How an idle inference thread backs off
+--------------------------------------
+
+Under ``ANIRA_WAIT_SPIN_BACKOFF`` an idle inference thread looks for a job, and between two empty
+looks it backs off by one schedule (``src/utils/Backoff.h``), which the engine room's wait for a
+free instance of a model and anira's short spin locks share:
+
+1. 16 looks at once, then 128 with a CPU pause hint before each: a few microseconds of spinning,
+   which takes a job that comes right behind the last one;
+2. then a sleep before every look, without a yield: 10, 20, 40 and 80 µs, and 100 µs from there
+   on until a job comes.
+
+The thread starts the schedule over after every job. The schedule was chosen by measurement
+(``anira_backoff_probe``, :ref:`contributing-backoff-probe`, on the build server and on five CI
+images): of the shapes measured, it keeps the idle CPU at or below that of the schedule before it
+(4 looks, 32 paused, then a yield and a fixed 100 µs sleep) and has the shortest pickup on the
+worst machine, then the shortest overshoot of a driver-thread spin wait. The yield went: it cost
+CPU on an idle machine, and on a loaded one it gave the thread's CPU away, so that its pickup took
+milliseconds.
+
+p99 in µs (the idle CPU as the mean, in % of one core, of one idle thread); before = the earlier
+schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING`` and a wait on a semaphore. The
+pickup is from an enqueue to the dequeue after an idle gap; the overshoot is a driver-thread
+wait's, past a completion 0.01 ms after the wait began. CI's runners are shared virtual
+machines, so their numbers rank schedules and promise no latency; "RT" is the probe under
+``sudo``, where its threads run ``SCHED_FIFO``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Machine
+     - Schedule
+     - Pickup, 0.1 ms idle
+     - 1 ms idle
+     - 1 s idle
+     - Overshoot
+     - Idle CPU
+   * - Build server, Linux x86_64
+     - before
+     - 102
+     - 151
+     - 1,000
+     - 148
+     - 0.76
+   * - Build server, Linux x86_64
+     - after
+     - 90
+     - 149
+     - 149
+     - 61
+     - 0.62
+   * - Build server, Linux x86_64
+     - blocking
+     - 3.1
+     - 6.1
+     - 14,112
+     - 5.6
+     - 0.25
+   * - Linux x86_64 (CI)
+     - before
+     - 115
+     - 163
+     - 165
+     - 164
+     - 3.19
+   * - Linux x86_64 (CI)
+     - after
+     - 96
+     - 161
+     - 165
+     - 77
+     - 2.99
+   * - Linux x86_64 (CI)
+     - blocking
+     - 30
+     - 199
+     - 270
+     - 19
+     - 0.43
+   * - Linux x86_64 (CI, RT)
+     - before
+     - 108
+     - 108
+     - 110
+     - 109
+     - 4.74
+   * - Linux x86_64 (CI, RT)
+     - after
+     - 87
+     - 107
+     - 105
+     - 19
+     - 4.17
+   * - Linux x86_64 (CI, RT)
+     - blocking
+     - 10
+     - 14
+     - 68
+     - 11
+     - 0.33
+   * - Linux arm64 (CI)
+     - before
+     - 107
+     - 153
+     - 154
+     - 154
+     - 1.32
+   * - Linux arm64 (CI)
+     - after
+     - 93
+     - 154
+     - 157
+     - 65
+     - 1.03
+   * - Linux arm64 (CI)
+     - blocking
+     - 11
+     - 12
+     - 104
+     - 0.9
+     - 0.13
+   * - Linux arm64 (CI, RT)
+     - before
+     - 104
+     - 103
+     - 106
+     - 104
+     - 1.67
+   * - Linux arm64 (CI, RT)
+     - after
+     - 84
+     - 104
+     - 102
+     - 14
+     - 1.33
+   * - Linux arm64 (CI, RT)
+     - blocking
+     - 8.6
+     - 10
+     - 16
+     - 0.9
+     - 0.12
+   * - macOS arm64 (CI)
+     - before
+     - 1,346
+     - 1,358
+     - 1,596
+     - 1,408
+     - 1.62
+   * - macOS arm64 (CI)
+     - after
+     - 200
+     - 1,092
+     - 1,399
+     - 9.9
+     - 1.51
+   * - macOS arm64 (CI)
+     - blocking
+     - 75
+     - 54
+     - 411
+     - 39
+     - 0.09
+   * - Windows x86_64 (CI)
+     - before
+     - 16,111
+     - 15,401
+     - 16,351
+     - 16,175
+     - 0.00
+   * - Windows x86_64 (CI)
+     - after
+     - 16,069
+     - 15,575
+     - 16,368
+     - 16,220
+     - 0.14
+   * - Windows x86_64 (CI)
+     - blocking
+     - 44
+     - 46
+     - 45
+     - 48
+     - 0.14
+   * - Windows arm64 (CI)
+     - before
+     - 16,802
+     - 15,922
+     - 16,084
+     - 16,940
+     - 0.00
+   * - Windows arm64 (CI)
+     - after
+     - 16,506
+     - 15,737
+     - 16,642
+     - 16,570
+     - 0.00
+   * - Windows arm64 (CI)
+     - blocking
+     - 9.2
+     - 10
+     - 97
+     - 7.8
+     - 0.00
+
+What the numbers say beyond the choice:
+
+- **Linux** sleeps about 50 µs longer than asked outside the real-time class (the kernel's timer
+  slack): the cap's 100 µs are about 150 µs there, and a pickup after a long idle gap is up to
+  that. Real-time threads sleep to the microsecond.
+- **macOS** (the CI's arm64 image) ended a sleep of 100 µs or less after about 1.1 to 1.4 ms;
+  the short first sleeps take a job that comes soon after the last one sooner.
+- **Windows** ends every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
+  images: under ``ANIRA_WAIT_SPIN_BACKOFF`` a pickup after any idle gap longer than the spin, and
+  a driver-thread spin wait past its completion, take up to that, whatever the schedule. A
+  timed wait on a semaphore ends on the same tick past its deadline, while a release wakes its
+  waiter at once: ``ANIRA_WAIT_BLOCKING`` picks a job up in 0.11 ms or less (p99) there.
+- **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
+  idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
+  core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it
+  is level, and a thread idle for longer costs less than before.
+
+On WebAssembly an idle Worker parks on the core's wake word instead of sleeping (a notify ends the
+park at once), and the schedule serves only the spin locks there; its sleeps keep the earlier
+values (4 immediate looks, 32 paused, then 100 µs) until a browser measures others.
 
 One core, many contexts
 -----------------------

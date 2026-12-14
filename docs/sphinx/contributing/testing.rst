@@ -130,6 +130,8 @@ with ASan or LSan.
    (``-DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ -DCMAKE_OSX_SYSROOT=$(xcrun --show-sdk-path)``).
    LeakSanitizer does not exist on macOS.
 
+.. _contributing-backoff-probe:
+
 The backoff probe
 -----------------
 
@@ -162,8 +164,12 @@ the schedule, no sleep past the deadline). Build it optimised; the engines do no
           -DANIRA_WITH_LIBTORCH=OFF -DANIRA_WITH_ONNXRUNTIME=OFF -DANIRA_WITH_LITERT=OFF \
           -DANIRA_WITH_EXECUTORCH=OFF -DANIRA_WITH_TFLITE=OFF
     cmake --build build/probe --target anira_backoff_probe
-    # today's schedule and the reference, the full metric set (about four minutes a shape)
-    taskset -c 12-15 build/probe/test/anira_backoff_probe --shape library --shape blocking --out backoff.csv
+    # the shipped schedule and the reference, the full metric set (about four minutes a shape),
+    # on two cores nothing else uses
+    taskset -c 2,3 build/probe/test/anira_backoff_probe --shape library --shape blocking --out backoff.csv
+    # the CI's comparison (the shapes of BACKOFF_SHAPES), interleaved
+    taskset -c 2,3 build/probe/test/anira_backoff_probe --shape blocking --shape 4:32:1:100:1:100 \
+          --shape 16:128:0:10:2:100 --rounds 5 --out compare.csv
     # a quick look at one shape: fewer events, no condition longer than 3 s
     build/probe/test/anira_backoff_probe --shape 4:32:1:10:2:100 --events 200 --budget 3 --idle-seconds 2
 
@@ -180,10 +186,11 @@ pull request or in the queue: on ``ubuntu-24.04``, ``ubuntu-24.04-arm``, ``macOS
 ``windows-latest`` and ``windows-11-arm``, each leg measuring the shapes of the job's
 ``BACKOFF_SHAPES`` and uploading its CSV as the artifact ``backoff-probe-<leg>``. Each Linux image
 has a second leg, ``-rt``, which runs the probe under ``sudo``, where its threads get
-``SCHED_FIFO``. To measure other shapes, change
+``SCHED_FIFO``. Each leg interleaves the shapes in five rounds. To measure other shapes, change
 ``BACKOFF_SHAPES`` on a branch and dispatch the workflow on that branch's ref (the Actions tab's
 "Run workflow", or ``gh workflow run build_benchmark.yml --ref <branch>``); the benchmark legs run
 too. The runners are shared virtual machines: their numbers rank shapes and promise no latency.
+:ref:`usage-backoff` has the table of the measurement behind the shipped schedule.
 
 The web package
 ---------------

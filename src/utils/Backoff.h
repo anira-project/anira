@@ -75,8 +75,11 @@ struct BackoffSchedule {
     std::chrono::nanoseconds m_cap{0};          ///< and none is longer than this
 };
 
-/// The library's schedule, every polling loop's: 4 immediate retries, 32 paused ones (about
-/// 100 ns each), then a yield and a 100 us sleep per retry.
+#if defined(__EMSCRIPTEN__)
+/// The library's schedule on WebAssembly, every polling loop's: 4 immediate retries, 32 paused
+/// ones, then a 100 us wait per retry (the schedule before the measurement). An idle inference
+/// thread there parks on the wake word instead (InferenceThread), so the schedule serves the spin
+/// locks and the engine room's claim loop alone, and no browser has measured another one yet.
 inline constexpr BackoffSchedule k_backoff_schedule{
     .m_immediate = 4,
     .m_paused = 32,
@@ -85,6 +88,24 @@ inline constexpr BackoffSchedule k_backoff_schedule{
     .m_factor = 1,
     .m_cap = std::chrono::microseconds(100),
 };
+#else
+/// The library's schedule, every polling loop's, measured (anira_backoff_probe; the table is in
+/// docs/sphinx/usage/context.rst): 16 immediate retries, 128 paused ones (a few microseconds in
+/// all), then sleeps of 10, 20, 40 and 80 us and 100 us from there on, without a yield. Of the
+/// shapes measured it keeps the idle CPU at or below the schedule before it (a yield and a fixed
+/// 100 us sleep, whose yield gave the thread's CPU away on a loaded machine and cost more CPU on
+/// an idle one) and has the shortest pickup on the worst machine: the longer spin takes a job
+/// that comes right behind the last one, the short first sleeps one that comes soon after, and
+/// the 100 us cap holds the idle CPU where it was.
+inline constexpr BackoffSchedule k_backoff_schedule{
+    .m_immediate = 16,
+    .m_paused = 128,
+    .m_yield = false,
+    .m_first_sleep = std::chrono::microseconds(10),
+    .m_factor = 2,
+    .m_cap = std::chrono::microseconds(100),
+};
+#endif
 
 /// The wait between two retries of a polling loop, one pause() per failed retry, by a
 /// BackoffSchedule (the library's k_backoff_schedule unless one is given).
