@@ -430,7 +430,7 @@ public:
                                                  ///< checking
 
         unsigned long m_time_stamp;  ///< Timestamp for latency tracking and debugging. Written
-                                     ///< only on the session's driver (audio) thread — keep it
+                                     ///< only on the session's driver thread — keep it
                                      ///< that way; it is a plain field.
         // Session generation this struct was dispatched under (stamped in
         // Core::pre_process). A wait-free reset bumps SessionElement::m_generation;
@@ -953,8 +953,8 @@ public:
     std::atomic<bool> m_initialized{false};  ///< Atomic flag indicating if the session is fully
                                              ///< initialized
     /// The session's jobs outside the free pool, counted from before their enqueue into the
-    /// global queue (the audio thread's dispatch, a gated chain's continuation) until the
-    /// worker finished the job or a drain completed it as zeros: what
+    /// global queue (the driver thread's dispatch, a gated chain's continuation) until the
+    /// inference thread finished the job or a drain completed it as zeros: what
     /// Core::drain_inference_queue waits down to zero, so that no job is invisible to it,
     /// however late its worker is. On a heap object of its own, which a worker holds beside the
     /// session: its decrement is the last thing the worker does for the job, after it dropped

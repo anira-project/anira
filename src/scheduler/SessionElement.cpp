@@ -150,10 +150,10 @@ void SessionElement::stamp_slot(ThreadSafeStruct& chunk,
         chunk.m_state_alias = false;
         return;
     }
-    // Counted before anything else can see the chunk: the slot is needed from here until the
-    // chunk's worker side is finished, whatever path the chunk takes. On the driver thread
-    // this is inside the entry's read lease, so whoever takes the slot out of the table and
-    // waits for the leases (synchronize_plans) reads a count that has this chunk in it.
+    // Counted before anything else can see the chunk: the slot is needed from here until
+    // whoever runs the chunk's inference is done with it, whatever path the chunk takes. On the
+    // driver thread this is inside the entry's read lease, so whoever takes the slot out of the
+    // table and waits for the leases (synchronize_plans) reads a count that has this chunk in it.
     slot->retain_chunk();
     chunk.m_slot = slot;
     chunk.m_variant = slot->m_variant;

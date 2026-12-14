@@ -573,7 +573,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
         // A wait-free reset (Core::reset_session) bumps the session generation. A
         // dispatch whose stamp is now stale would have its output discarded anyway, so
         // skip the model — but still publish the completion signal a run would have set,
-        // so the audio thread's Core::reclaim_stale_structs() can return this struct to
+        // so the driver thread's Core::reclaim_stale_structs() can return this struct to
         // the free pool. For a gated task the skipped dispatch still ends its
         // turn on the chain (release + dispatch-next), exactly like a completed one — a
         // skip path that missed the continuation would leave the gate wedged forever.

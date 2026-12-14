@@ -787,7 +787,7 @@ public:
     static size_t get_num_loaded_models();
 
     /**
-     * @brief Wait-free reset of a session, safe on the session's driver (audio) thread.
+     * @brief Wait-free reset of a session, safe on the session's driver thread.
      *
      * NEVER blocks the caller on in-flight inferences: it bumps the session
      * generation (invalidating every already-dispatched inference) and then calls
@@ -1105,10 +1105,10 @@ private:
      * A wait-free reset (reset_session) leaves in-flight structs of the previous
      * generation untouched. Once their worker publishes completion — after running
      * the model for a dispatch that raced the reset, or straight away for one it
-     * skipped as stale (gated dispatches included) — the audio thread
+     * skipped as stale (gated dispatches included) — the driver thread
      * can safely reclaim them: this scans the session's structs and, for any that
      * is stale (dispatch generation != current) and already done, drops its
-     * (discarded) result and marks it free. Called on the audio thread from
+     * (discarded) result and marks it free. Called on the driver thread from
      * new_data_submitted(). No-op when no reset is pending.
      *
      * @param session Shared pointer to the session whose stale structs to reclaim

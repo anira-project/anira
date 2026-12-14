@@ -170,7 +170,7 @@ struct Core::State {
      * Built with no blocks: what it holds belongs to the sessions that exist. A session's
      * prepare gives its producer token (SessionElement::m_producer_token) the blocks for every
      * job the session can have queued at once (reserve_inference_capacity: its struct pool, one
-     * job for a gated session), so the audio thread's try_enqueue neither allocates nor
+     * job for a gated session), so the driver thread's try_enqueue neither allocates nor
      * runs out of room; a released session's producer, its blocks with it, goes to the next
      * session's token. The drain's requeue allocates its own (drain_inference_queue). Nothing
      * of it goes back to the system before the core is freed. See InferenceQueue for the type

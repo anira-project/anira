@@ -2921,7 +2921,7 @@ std::vector<const char*> canonical_names(const std::vector<anira_tensor_spec>& s
 // The shared prepare record (anira/abi/lifecycle.h) with what its pointers name: the handler,
 // a plan report, the entry count the handler's getter answers, a template of the model end of
 // every slot (the form's extents, the model's dtypes, the declared host domains), the
-// canonical names and the flags: ANIRA_PREPARE_EXCLUSIVE for an exclusive form, and what the
+// canonical names and the flags: ANIRA_PREPARE_EXCLUSIVE for a stateful form, and what the
 // caller adds (ANIRA_PREPARE_LIVE). The same for every registered engine of a plan table and
 // for the processor, valid while this object lives. `model` is a variant of the handler's
 // pipeline copy, whose names the record points at; every variant has the same.
