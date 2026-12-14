@@ -125,9 +125,12 @@ jobs:
     env:
       # The schedules measured, as anira_backoff_probe --shape spells them
       # (immediate:paused:yield:first_sleep_us:factor:cap_us, "library" for
-      # the one the build ships, "blocking" for the reference).
+      # the one the build ships, "blocking" for the reference, "std" for the
+      # driver-thread wait on std::binary_semaphore, anira::Semaphore's backend
+      # on Linux and Apple platforms before #281).
       BACKOFF_SHAPES: >-
         blocking
+        std
         4:32:1:100:1:100
         4:32:0:100:1:100
         4:32:0:10:2:100

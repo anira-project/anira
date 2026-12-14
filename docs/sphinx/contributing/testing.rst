@@ -140,7 +140,12 @@ The backoff probe
 time, so it is no test and has no ctest entry; it is built with every desktop test tree. A shape
 is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
-driver-thread wait on the completion's semaphore). Per shape it writes CSV rows of p50, p99 and max:
+driver-thread wait on the completion's semaphore, ``anira::Semaphore``). ``std`` is the
+driver-thread wait on ``std::binary_semaphore`` instead, the backend ``anira::Semaphore`` had on
+Linux and Apple platforms before #281, whose timed wait the standard libraries implement with
+sleeps of half the time waited so far (``src/utils/NativeSemaphore.h``): it runs the
+``completion``, ``driver_cpu`` and ``deadline`` metrics alone, and with libstdc++ ``std_spin``. Per
+shape it writes CSV rows of p50, p99 and max:
 
 - ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
   gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
@@ -149,7 +154,10 @@ driver-thread wait on the completion's semaphore). Per shape it writes CSV rows 
 - ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.01 to
   10 ms after its start, and the waiting thread's CPU;
 - ``deadline``: the overshoot past the deadline of a wait whose completion never comes;
-- ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread.
+- ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread;
+- ``std_spin`` (``std``, libstdc++ only): how long libstdc++'s timed semaphore wait spins before it
+  first reads the clock (16 rounds of a load and a CPU pause hint or a ``sched_yield``). Above
+  4 µs that wait never reaches its futex and sleeps by its backoff instead.
 
 Each event's gap, delay or deadline is its condition's value times a factor drawn from
 [0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
