@@ -3209,17 +3209,18 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                  anira::capi::pipeline_consumers(&processors, &engines),
                  host_domains);
     // Under a driver ratio above 0 the ordinary entries wait for their block, whatever runs the
-    // inferences; on a context without pool threads only a host thread can (one that runs
-    // anira_inference_thread_run_loop or pumps anira_inference_thread_execute concurrently).
+    // inferences. What is checked: the context starts no inference threads of its own, so only a
+    // host thread that lends itself (anira_inference_thread_run_loop, or
+    // anira_inference_thread_execute concurrently) can run them.
     if (prepared_hard.m_driver_ratio > 0.0 &&
         anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                          "anira_handler_prepare: driver_ratio %g on a context without inference "
-                          "threads: the ordinary Hard entries wait up to that share of each block "
-                          "for inferences that only a host thread running "
-                          "anira_inference_thread_run_loop or anira_inference_thread_execute "
-                          "concurrently can run; without one every such block is a miss after "
-                          "the wait",
+                          "anira_handler_prepare: driver_ratio %g, and the context starts no "
+                          "inference threads of its own: the ordinary Hard entries wait up to "
+                          "that share of each block for inferences that only a host thread "
+                          "lending itself through anira_inference_thread_run_loop or "
+                          "anira_inference_thread_execute can run; without one every such block "
+                          "is a miss after the wait",
                           prepared_hard.m_driver_ratio);
     }
     // The getters answer from here on: the report and the resolved driver ratio first, then the

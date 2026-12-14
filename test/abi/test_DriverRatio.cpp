@@ -628,12 +628,12 @@ TEST(AbiDriverRatio, ACallWithoutTheAnchorTakesTheLastAnchoredBlock) {
     EXPECT_EQ(manager.ratio_budget(both.data(), outputs.data()), half_of(128));
 }
 
-// Under a ratio above 0 the ordinary entry waits whether or not a pool thread is inside its loop,
-// bounded by its deadline (the review of #286): on a context without pool threads, a host
-// thread that pumps anira_inference_thread_execute runs the chunk during the wait, and every
-// block is delivered at the latency the ratio sized (none). The wait is the ratio's (counted),
-// and nothing is recorded.
-TEST(AbiDriverRatio, WithoutPoolThreadsTheOrdinaryEntryWaitsForAPumpingHost) {
+// Under a ratio above 0 the ordinary entry waits whether or not an inference thread is inside its
+// loop, bounded by its deadline (the review of #286): on a context that starts no inference
+// threads of its own, a host thread that lends itself through anira_inference_thread_execute runs
+// the chunk during the wait, and every block is delivered at the latency the ratio sized (none).
+// The wait is the ratio's (counted), and nothing is recorded.
+TEST(AbiDriverRatio, TheOrdinaryEntryWaitsForAHostThreadLentThroughExecute) {
     const RatioRig rig(k_slow_rate, 5.0, 1.0, /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_num_inference_threads(), 0U);
@@ -662,10 +662,11 @@ TEST(AbiDriverRatio, WithoutPoolThreadsTheOrdinaryEntryWaitsForAPumpingHost) {
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
-// Without any executor the ordinary entry's wait runs to its deadline and the block misses, a
-// miss and no refusal (a _wait twin refuses with ANIRA_ERROR_INVALID_STATE instead). The deadline
-// is 0.5 of a 512-sample block at 48 kHz, about 5.3 ms.
-TEST(AbiDriverRatio, WithoutAnyExecutorTheOrdinaryEntryMissesAtItsDeadline) {
+// Without any inference thread, the context's own or a lent one, the ordinary entry's wait runs to
+// its deadline and the block misses, a miss and no refusal (a _wait twin refuses with
+// ANIRA_ERROR_INVALID_STATE instead). The deadline is 0.5 of a 512-sample block at 48 kHz, about
+// 5.3 ms.
+TEST(AbiDriverRatio, WithoutAnyInferenceThreadTheOrdinaryEntryMissesAtItsDeadline) {
     const RatioRig rig(k_rate, 5.0, 0.5, /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_num_inference_threads(), 0U);
@@ -678,10 +679,10 @@ TEST(AbiDriverRatio, WithoutAnyExecutorTheOrdinaryEntryMissesAtItsDeadline) {
 }
 
 #ifdef ENABLE_LOGGING
-// A prepare whose resolved ratio is above 0 on a context without pool threads logs one Warning:
-// the ordinary entries' wait then relies on a host thread that runs the inferences. A ratio of 0
-// logs none.
-TEST(AbiDriverRatio, PrepareWarnsOfARatioWithoutPoolThreads) {
+// A prepare whose resolved ratio is above 0 on a context that starts no inference threads of its
+// own logs one Warning: the ordinary entries' wait then relies on a host thread that lends itself.
+// A ratio of 0 logs none.
+TEST(AbiDriverRatio, PrepareWarnsOfARatioOnAContextWithoutItsOwnInferenceThreads) {
     const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
     GateEngine gate;
     const std::vector<anira_backend_id> none = custom_only();
@@ -697,7 +698,7 @@ TEST(AbiDriverRatio, PrepareWarnsOfARatioWithoutPoolThreads) {
             << handler.m_err.message;
         anira_drain_log();
         EXPECT_EQ(anira_test::count_records(collector,
-                                            "on a context without inference threads",
+                                            "the context starts no inference threads of its own",
                                             "native"),
                   ratio > 0.0 ? 1U : 0U);
     }
