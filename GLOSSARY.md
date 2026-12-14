@@ -1,0 +1,33 @@
+# anira
+
+anira runs neural network inference inside real-time audio hosts. These are the words for the threads
+that take part in a handler's stream and for where its inferences run.
+
+## Threads
+
+**Driver thread**:
+The thread that drives a handler's stream: it calls the handler's real-time entries, block after block,
+and is usually the host's audio thread.
+_Avoid_: driving thread, process thread, audio thread (the host's word for the thread that usually is it)
+
+**Inference thread**:
+A thread of anira's pool, or a host thread lent to it, that takes inferences off the driver threads
+and runs them.
+_Avoid_: worker thread, pool thread, background thread
+
+## Execution
+
+**Worker execution**:
+A handler's inferences run on the inference threads: the driver thread hands each one off and collects
+its result in a later call.
+_Avoid_: worker mode, asynchronous execution
+
+**Inline execution**:
+A handler's inferences run on the driver thread, inside the call that completes their input, which also
+returns their result.
+_Avoid_: inline mode, synchronous execution, caller-runs
+
+**Hybrid execution**:
+Inline execution in which a call that completes several inferences shares them between the driver
+thread and the inference threads, its results arriving in that call or in a later one.
+_Avoid_: hybrid mode, parallel inline
