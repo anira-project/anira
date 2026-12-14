@@ -96,7 +96,7 @@ public:
 
 /// A handler over the mono stream on a gate engine, prepared with a wait ratio (its waits sleep
 /// on the chunks' semaphores) or without one (its waits poll the words), `hops` hops per block,
-/// on a context of `threads` pool threads (0: none, a HostLoop may serve it).
+/// on a context of `threads` inference threads (0: none, a HostLoop may serve it).
 struct WaitRig {
     explicit WaitRig(double wait_ratio, uint32_t threads = 2, size_t hops = 1)
         : m_context(threads), m_block(hops * anira_test::k_block) {

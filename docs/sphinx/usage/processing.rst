@@ -276,8 +276,9 @@ What a twin waits for depends on its timeout:
 - **A finite timeout** (an explicit one, ``ANIRA_WAIT_CONTRACT``) counts from the start of the call
   and waits only until the call's block is deliverable: until every requested Streamed output's ring
   holds the block, and the late samples a missed block before it left to discard. It does not wait
-  for later inferences in flight; they are collected by a later call when they are done, and a
-  Static output they capture arrives with that call.
+  for later inferences in flight: one done by the time the block is ready is collected by this
+  call, one not done yet by a later call, and a Static output it captures arrives with the call
+  that collects it.
 - **A call that requests no Streamed output** (a sink's ``process``, a ``_multi`` form that pops
   nothing) has no block: with a finite timeout its twin waits until the inferences the call itself
   submitted are collected, so their Static outputs arrive with it. The nonblocking entries never wait
