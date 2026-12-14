@@ -622,9 +622,11 @@ public:
 
     /// One wait until the completion or the deadline: whether the chunk completed.
     bool wait(Clock::time_point deadline) {
+        // An Explicit wait, a _wait twin's: it ends at once without an inference thread in a loop.
         return Core::wait_for_chunk(m_session.session(),
                                     m_completer.chunk(),
                                     deadline,
+                                    Core::Waiter::Explicit,
                                     m_shape.m_schedule) == Core::WaitOutcome::Done;
     }
 

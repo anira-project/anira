@@ -106,6 +106,10 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
 ``desktop-tests-rtsan``
    RealtimeSanitizer over the full engine set (clang 20 or later), no suppressions: an allocation,
    lock, sleep, semaphore or stream syscall reached from an ``ANIRA_NONBLOCKING`` entry fails. The
+   library exempts one thing on purpose, the wait of an ordinary Hard entry under a driver ratio
+   above 0 (``detail::RtsanExempt`` in ``src/utils/RealtimeSanitizer.h``, opened in
+   ``Core::wait_for_chunk`` around the wait alone); everything before and after it stays checked,
+   and so does the non-real-time mode's wait. The
    compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
    ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
    function converted to a nonblocking callback type (``anira_miss_fn``) is declared

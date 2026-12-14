@@ -970,8 +970,9 @@ struct Hard {
     /// ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is prepared (0 under
     /// worker execution; InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1.
     /// Above 0 the process and pop entries wait for a requested Streamed block up to that share
-    /// of its period (a pop: of host_block_max's), and the latency is sized for that wait. The
-    /// 2.x blocking_ratio.
+    /// of the call's own block's period (a call that does not carry the anchored slot: of the
+    /// block the last one that did moved), and the latency is sized for that wait. The 2.x
+    /// blocking_ratio.
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the
     /// contract file's "driver_wait"): under a driver_ratio above 0, in the _wait entries, the

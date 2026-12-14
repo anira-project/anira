@@ -54,8 +54,8 @@ is an :cpp:class:`anira::Tensor`, the ``anira_tensor`` of :doc:`../usage/tensors
        ``set_non_realtime`` did (:ref:`usage-wait`).
    * - the wait inside ``process`` under ``blocking_ratio``
      - The ordinary ``process`` and ``pop_data`` under the contract's ``driver_ratio`` (the
-       ``blocking_ratio``): they wait for a requested block up to that share of its period
-       (:ref:`usage-ratio-wait`).
+       ``blocking_ratio``): they wait for a requested block up to that share of its period, for
+       the call's own block alone, from the start of the call (:ref:`usage-ratio-wait`).
    * - the returned sample count
      - ``delivered``, a nullable pure out parameter written on every return; the returned
        ``anira_status`` says what happened: ``ANIRA_OK``, ``ANIRA_MISSED`` for a block the miss

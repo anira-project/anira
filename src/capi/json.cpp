@@ -19,6 +19,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>  // IWYU pragma: keep - declares the nlohmann::json type name
@@ -801,13 +802,18 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
         } else if (key == "variant_state") {
             hard.m_variant_state = vocabulary(value, key_path, k_variant_states);
         } else if (key == "driver_ratio") {
-            // "auto" is ANIRA_DRIVER_RATIO_AUTO, as an absent key is; a number is the share.
+            // "auto" is ANIRA_DRIVER_RATIO_AUTO, as an absent key is; a number is a share, under
+            // the setter's rule (valid_driver_ratio). The file spells AUTO as "auto" alone, not as
+            // the sentinel's number.
             const bool is_auto = value.is_string() && value.get<std::string>() == "auto";
-            if (!is_auto &&
-                !(value.is_number() && value.get<double>() >= 0.0 && value.get<double>() <= 1.0)) {
+            const double ratio = is_auto             ? ANIRA_DRIVER_RATIO_AUTO
+                                 : value.is_number() ? value.get<double>()
+                                                     : std::numeric_limits<double>::quiet_NaN();
+            if (!anira::capi::valid_driver_ratio(ratio) ||
+                (!is_auto && ratio == ANIRA_DRIVER_RATIO_AUTO)) {
                 fail_json(key_path, R"(driver_ratio is "auto" or a number from 0 to 1)");
             }
-            hard.m_driver_ratio = is_auto ? ANIRA_DRIVER_RATIO_AUTO : value.get<double>();
+            hard.m_driver_ratio = ratio;
         } else if (key == "driver_wait") {
             // The context's "wait_strategy" vocabulary; absent keeps the platform's default.
             hard.m_driver_wait = vocabulary(value, key_path, k_waits);

@@ -669,12 +669,14 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * @brief The share of each host block's period the driver thread may spend on inference,
  * waiting for it: under worker execution the ordinary Hard entries that request a
  * Streamed output (anira_handler_process, anira_handler_pop_data and their multi forms)
- * wait for their block up to that share of the call's block (a pop: of host_block_max),
- * and the latency is sized for that wait; a call that requests no Streamed output never
- * waits in an ordinary entry. ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the
- * handler is prepared: 0, no wait, under worker execution; an explicit value from 0 to 1
- * applies as it is; anira_handler_get_driver_ratio answers the resolved value. Replaces
- * 3.0.0-alpha's wait_ratio; the 2.x blocking_ratio.
+ * wait for their block up to that share of the call's own block (one that does not carry
+ * the anchored slot, a pop of an input-driven model among them: the block the last call
+ * that carried it moved, at most host_block_max), and the latency is sized for that
+ * wait; a call that requests no Streamed output never waits in an ordinary entry.
+ * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
+ * wait, under worker execution; an explicit value from 0 to 1 applies as it is;
+ * anira_handler_get_driver_ratio answers the resolved value. Replaces 3.0.0-alpha's
+ * wait_ratio; the 2.x blocking_ratio.
  * @param contract A Hard contract.
  * @param ratio ANIRA_DRIVER_RATIO_AUTO (the default), or a share from 0 to 1; the 2.x
  *        blocking_ratio one-to-one.
@@ -1856,9 +1858,9 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_to_json(const anira_model_c
                                                              size_t* out_len) ANIRA_NOEXCEPT;
 
 /**
- * @brief Hands out the Hard contract a version 2 upgrade held back (budget, warmup and wait
- * ratio; no host blocks). Non-NULL only once after an upgrade: a second call, or a v3
- * document, yields NULL.
+ * @brief Hands out the Hard contract a version 2 upgrade held back (budget, warmup and driver
+ * ratio, from blocking_ratio; no host blocks). Non-NULL only once after an upgrade: a
+ * second call, or a v3 document, yields NULL.
  * @param config The config.
  * @param out Receives the contract (caller destroys it), or NULL when there is none.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out.

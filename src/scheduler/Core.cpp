@@ -1534,7 +1534,8 @@ Core::WaitOutcome Core::outcome_of(Collect last_step) noexcept {
 }
 
 Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
-                                 Deadline deadline) {
+                                 Deadline deadline,
+                                 Waiter waiter) {
     // The silence of dropped hops owed ahead of the next chunk goes first.
     if (!session->place_pending_fills()) { return Collect::NoRoom; }
     if (session->m_time_stamps.empty()) { return Collect::Empty; }
@@ -1551,10 +1552,13 @@ Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
         // overwritten.
         if (!session->receive_rings_have_room()) { return Collect::NoRoom; }
         // The non-real-time mode waits for every chunk without limit, as set_non_realtime()
-        // promises, whatever the caller's deadline.
-        const Deadline until =
-            session->m_is_non_real_time.load(std::memory_order::acquire) ? k_forever : deadline;
-        switch (wait_for_chunk(session, *chunk, until)) {
+        // promises, whatever the caller's deadline: an Explicit wait, which ends when no
+        // inference thread is left and which RealtimeSanitizer checks (the host chose the mode).
+        const bool non_real_time = session->m_is_non_real_time.load(std::memory_order::acquire);
+        switch (wait_for_chunk(session,
+                               *chunk,
+                               non_real_time ? k_forever : deadline,
+                               non_real_time ? Waiter::Explicit : waiter)) {
             case WaitOutcome::Done: break;
             case WaitOutcome::Deadline: return Collect::Deadline;
             case WaitOutcome::NoThread: return Collect::NoThread;
@@ -1570,18 +1574,25 @@ Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
 Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& session,
                                        SessionElement::ThreadSafeStruct& chunk,
                                        Deadline deadline,
+                                       Waiter waiter,
                                        const detail::BackoffSchedule& schedule) {
     CompletionWord& word = chunk.m_completion;
     // The word alone: a step that does not wait, and a chunk already done, end here.
     if (word.done()) { return WaitOutcome::Done; }
     if (deadline == k_no_wait) { return WaitOutcome::Deadline; }
-    // From here on the thread waits, outside RealtimeSanitizer's scope: an ordinary Hard entry
-    // waits here, inside its ANIRA_NONBLOCKING call, under a driver ratio above 0.
-    [[maybe_unused]] const detail::RtsanExempt exempt;
     // The guard of the stateful dispatch chain, as in collect_completed(): no further
     // submission may be coming to restart a chain whose next task a release left parked
     // with none in flight, so kick it before waiting.
     try_dispatch_stateful(session);
+    // An Explicit wait ends once no inference thread is inside its loop; a DriverRatio wait,
+    // bounded by its deadline, waits on (a host thread pumping execute may run the chunk).
+    const auto no_thread = [waiter] {
+        return waiter == Waiter::Explicit && !scheduler::InferenceThread::any_loop_active();
+    };
+    // From here on the thread waits. A DriverRatio wait, inside its ordinary Hard entry's
+    // ANIRA_NONBLOCKING call, runs outside RealtimeSanitizer's scope: the wait and nothing else.
+    std::optional<detail::RtsanExempt> exempt;
+    if (waiter == Waiter::DriverRatio) { exempt.emplace(); }
     const bool forever = deadline == k_forever;
 #ifdef __EMSCRIPTEN__
     // WebAssembly: the driver thread is the audio worklet or the page's main thread, and
@@ -1590,7 +1601,7 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     // chunk is done or the deadline passes.
     static_cast<void>(schedule);
     while (!word.done()) {
-        if (!scheduler::InferenceThread::any_loop_active()) { return WaitOutcome::NoThread; }
+        if (no_thread()) { return WaitOutcome::NoThread; }
         if (!forever && std::chrono::steady_clock::now() >= deadline) {
             return WaitOutcome::Deadline;
         }
@@ -1610,14 +1621,14 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
             if (word.wait_until(forever ? slice : std::min(deadline, slice))) {
                 return WaitOutcome::Done;
             }
-            if (!scheduler::InferenceThread::any_loop_active()) { return WaitOutcome::NoThread; }
+            if (no_thread()) { return WaitOutcome::NoThread; }
         }
     }
     // SPIN_BACKOFF: polling the word with the backoff, nothing for a few retries, then the pause
     // hint, then a sleep per retry, every sleep no longer than the time the deadline leaves.
     detail::Backoff backoff(schedule);
     while (!word.done()) {
-        if (!scheduler::InferenceThread::any_loop_active()) { return WaitOutcome::NoThread; }
+        if (no_thread()) { return WaitOutcome::NoThread; }
         if (forever) {
             backoff.pause();
             continue;

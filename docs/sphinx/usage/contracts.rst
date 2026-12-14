@@ -287,16 +287,20 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   by the prepare: to 0 under worker execution. ``get_driver_ratio()``
   (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
   was set. Above 0 the ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
-  to that share of its period (a pop: of ``host_block_max``'s), and the latency counts on that wait
+  to that share of the call's own block's period, and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
-  never waits. It replaces the alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
+  never waits. The ratio is each handler's own: handlers that share a driver thread add up. A
+  wait is for the call's own block alone, from the start of the call, by the contract's
+  ``driver_wait`` (below). It replaces the alpha's ``wait_ratio`` and is the 2.x
+  ``blocking_ratio``.
 - **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:
   ``"blocking"`` or ``"spin_backoff"``): how the driver thread waits for a result, under a driver
   ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
   ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore;
-  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, polls with the backoff. ``Hard{}`` leaves
-  it unset (``std::nullopt``), which keeps the platform's default; ``hard()`` reads the stored one
-  back. How the inference threads wait for work is the context's (:doc:`context`).
+  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, polls the inference's completion word
+  with the backoff and never sleeps past the deadline. ``Hard{}`` leaves it unset
+  (``std::nullopt``), which keeps the platform's default; ``hard()`` reads the stored one back.
+  How the inference threads wait for work is the context's (:doc:`context`).
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per
   Streamed tensor, by canonical name, where it differs from the model's. Nothing converts: it needs
   a processor that converts (:ref:`usage-dtypes`).

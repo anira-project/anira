@@ -9,6 +9,7 @@
 #include <anira/abi/context.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/log.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/thread.h>
@@ -27,7 +28,6 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <utility>
 #include <vector>
 
 #include "../support/log_record_collector.h"
@@ -148,6 +148,7 @@ TEST(AbiDriverRatio, AContractFileSaysAutoOrAShare) {
 
     for (const char* entry : {R"("driver_ratio": 1.5)",
                               R"("driver_ratio": -0.5)",
+                              R"("driver_ratio": -1)",
                               R"("driver_ratio": "fast")",
                               R"("driver_ratio": true)"}) {
         const Parsed parsed(hard_file(entry));
@@ -392,6 +393,8 @@ struct RatioRig {
     }
 
     anira_handler* h() const { return m_handler.m_handler; }
+    /// The calls the ordinary entries sent to the driver ratio's wait (the manager's seam).
+    uint64_t ratio_waits() const { return m_handler.m_handler->m_manager->ratio_waits(); }
 
     std::vector<anira_backend_id> m_none = custom_only();
     Context m_context;
@@ -419,6 +422,7 @@ TEST(AbiDriverRatio, AtARatioTheOrdinaryEntryDeliversTheBlockItsLatencyCountsOn)
         ASSERT_EQ(result.m_status, ANIRA_OK) << "block " << block << ": no miss";
         ASSERT_EQ(result.m_out, ramp(block + 1)) << "block " << block << ": its own inference";
     }
+    EXPECT_EQ(rig.ratio_waits(), 64U) << "every call took the ratio's wait";
     // A held chunk is the wait's: the call registers as its waiter and delivers once it is done.
     rig.m_gate.m_open.store(false);
     OpenOnWaiter opener(rig.m_gate, *rig.m_session);
@@ -433,7 +437,9 @@ TEST(AbiDriverRatio, AtARatioTheOrdinaryEntryDeliversTheBlockItsLatencyCountsOn)
 }
 
 // At ratio 0, and with the ratio left to AUTO (0 under worker), the ordinary entry never waits:
-// a held chunk its block needs is a miss at once, and no semaphore is called.
+// a held chunk its block needs is a miss at once, no semaphore is called, and no call takes the
+// ratio's wait (the counted seam: a gate that let a ratio of 0 through would count here, even
+// where its wait ended at once).
 TEST(AbiDriverRatio, AtZeroTheOrdinaryEntryNeverWaits) {
     for (const double ratio : {0.0, ANIRA_DRIVER_RATIO_AUTO}) {
         SCOPED_TRACE(ratio);
@@ -449,6 +455,7 @@ TEST(AbiDriverRatio, AtZeroTheOrdinaryEntryNeverWaits) {
         EXPECT_EQ(process(rig.h(), ramp(3)).m_status, ANIRA_MISSED) << "chunk 1, held";
         EXPECT_LT(Clock::now() - start, std::chrono::seconds(5)) << "no wait for the held chunk";
         EXPECT_EQ(semaphore_waits(*rig.m_session), 0U);
+        EXPECT_EQ(rig.ratio_waits(), 0U) << "no call took the ratio's wait";
         rig.m_gate.m_open.store(true);
     }
 }
@@ -509,6 +516,7 @@ TEST(AbiDriverRatio, ACallThatRequestsNoStreamedOutputNeverWaits) {
     EXPECT_EQ(anira_handler_pop_data_multi(rig.h(), &nothing, 1, delivered.data()), ANIRA_OK);
     EXPECT_LT(Clock::now() - start, std::chrono::seconds(5)) << "none of them waited";
     EXPECT_EQ(semaphore_waits(session), 0U);
+    EXPECT_EQ(rig.ratio_waits(), 0U) << "none took the ratio's wait";
     EXPECT_EQ(session.m_time_stamps.size(), 2U) << "both chunks still in flight";
     rig.m_gate.m_open.store(true);
     ASSERT_TRUE(settle(session));
@@ -522,49 +530,180 @@ TEST(AbiDriverRatio, ACallThatRequestsNoStreamedOutputNeverWaits) {
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
-// The deadlines, white-box: a process call's is the ratio times its block on the reference
-// stream, a pop's the ratio times host_block_max, both at host_rate and truncated to whole
-// microseconds.
-TEST(AbiDriverRatio, APopsDeadlineIsTheRatioOfHostBlockMax) {
-    const Context context;
+namespace {
+
+/// A handler of `model` on a gate engine of the custom row, prepared under a block range of
+/// 64 to 1024 samples at 48 kHz, an explicit budget and driver_ratio 0.5: the host's small
+/// callbacks under a large host_block_max.
+struct RangeRig {
+    explicit RangeRig(const anira::ModelConfig& model)
+        : m_handler(m_context, model, m_none, {}, m_gate.engine()) {
+        anira::Hard hard{.host_block_min = 64.0,
+                         .host_block_max = 1024.0,
+                         .host_rate = k_rate,
+                         .budget = std::chrono::milliseconds(5)};
+        hard.warmup = ANIRA_WARMUP_NONE;
+        hard.on_miss = ANIRA_MISS_ZEROS;  // a generator has no anchored input to bypass
+        hard.driver_ratio = 0.5;
+        EXPECT_EQ(m_handler.prepare(anira::ContractHandle(hard)), ANIRA_OK)
+            << m_handler.m_err.message;
+    }
+
+    anira::InferenceManager& manager() const { return *m_handler.m_handler->m_manager; }
+    anira_handler* h() const { return m_handler.m_handler; }
+
+    std::vector<anira_backend_id> m_none = custom_only();
+    Context m_context;
+    GateEngine m_gate;
+    Handler m_handler;
+    anira_test::DestroyFirst m_destroy_first{m_handler, &m_gate};
+};
+
+/// The ratio's share of `block` samples at 48 kHz, as the manager truncates it.
+std::chrono::microseconds half_of(size_t block) {
+    return std::chrono::microseconds(
+        static_cast<long>(static_cast<double>(block) / k_rate * 1e6 * 0.5));
+}
+
+/// Two Streamed inputs ("a", the anchor, and "b") and two outputs of one hop each.
+anira::ModelConfig two_stream_model() {
+    anira::ModelConfig model = anira_test::custom_model(2);
+    model.input(anira_test::stream_tensor("a", 1, k_block, k_block));
+    model.input(anira_test::stream_tensor("b", 1, k_block, k_block));
+    model.output(anira_test::stream_tensor("x", 1, k_block, k_block));
+    model.output(anira_test::stream_tensor("y", 1, k_block, k_block));
+    return model;
+}
+
+}  // namespace
+
+// The deadline is the ratio's share of the call's own block (white-box): a host of 64-sample
+// callbacks under a range up to 1024 waits a share of 64 samples, as the latency calculation's
+// beta counts it, never of host_block_max. A process call measures the block it carries; a pop of
+// an input-driven model carries none and takes the block the last push or process moved (none
+// before the first: no wait).
+TEST(AbiDriverRatio, TheDeadlineIsTheRatioOfTheCallsOwnBlock) {
+    const RangeRig rig(mono_stream_model());
+    const anira::InferenceManager& manager = rig.manager();
+    std::vector<float> samples(1024, 1.0F);
+    const std::array<float*, 1> planes{samples.data()};
+    const anira_tensor block_64 = anira_test::planar_f32(planes.data(), 1, 64);
+    const anira_tensor block_256 = anira_test::planar_f32(planes.data(), 1, 256);
+    EXPECT_EQ(manager.ratio_budget(nullptr, &block_64), std::chrono::microseconds(0))
+        << "no block carried yet";
+    for (const size_t block : {64U, 256U, 1024U}) {
+        const anira_tensor carried = anira_test::planar_f32(planes.data(), 1, block);
+        EXPECT_EQ(manager.ratio_budget(&carried, &carried), half_of(block)) << block;
+    }
+    EXPECT_EQ(half_of(64), std::chrono::microseconds(666));
+    ASSERT_EQ(anira_handler_push_data(rig.h(), &block_64, 0), ANIRA_OK);
+    EXPECT_EQ(manager.ratio_budget(nullptr, &block_64), half_of(64)) << "the pushed block's share";
+    ASSERT_EQ(anira_handler_push_data(rig.h(), &block_256, 0), ANIRA_OK);
+    EXPECT_EQ(manager.ratio_budget(nullptr, &block_64), half_of(256)) << "the last one pushed";
+
+    // A generator's anchor is its Streamed output: a pop carries its own block.
+    const RangeRig generator(anira_test::generator_model());
+    EXPECT_EQ(generator.manager().ratio_budget(nullptr, &block_64), half_of(64));
+    EXPECT_EQ(generator.manager().ratio_budget(nullptr, &block_256), half_of(256));
+}
+
+// A multi form that leaves the anchored slot out measures its wait by the block the last call that
+// carried the anchor moved (the empty element's shape[1] 0 is no block).
+TEST(AbiDriverRatio, ACallWithoutTheAnchorTakesTheLastAnchoredBlock) {
+    const RangeRig rig(two_stream_model());
+    const anira::InferenceManager& manager = rig.manager();
+    std::vector<float> samples(1024, 1.0F);
+    const std::array<float*, 1> planes{samples.data()};
+    const anira_tensor block_128 = anira_test::planar_f32(planes.data(), 1, 128);
+    const anira_tensor empty = anira_test::empty_planar_f32(1);
+    const std::array<anira_tensor, 2> without_anchor{empty, block_128};
+    const std::array<anira_tensor, 2> outputs{block_128, block_128};
+    EXPECT_EQ(manager.ratio_budget(without_anchor.data(), outputs.data()),
+              std::chrono::microseconds(0))
+        << "no anchored block yet";
+    const std::array<anira_tensor, 2> both{block_128, block_128};
+    ASSERT_EQ(anira_handler_push_data_multi(rig.h(), both.data(), 2), ANIRA_OK);
+    EXPECT_EQ(manager.ratio_budget(without_anchor.data(), outputs.data()), half_of(128))
+        << "the block the last anchored call moved";
+    EXPECT_EQ(manager.ratio_budget(both.data(), outputs.data()), half_of(128));
+}
+
+// Under a ratio above 0 the ordinary entry waits whether or not a pool thread is inside its loop,
+// bounded by its deadline (the review of #286): on a context without pool threads, a host
+// thread that pumps anira_inference_thread_execute runs the chunk during the wait, and every
+// block is delivered at the latency the ratio sized (none). The wait is the ratio's (counted),
+// and nothing is recorded.
+TEST(AbiDriverRatio, WithoutPoolThreadsTheOrdinaryEntryWaitsForAPumpingHost) {
+    const RatioRig rig(k_slow_rate, 5.0, 1.0, /*threads=*/0);
+    ASSERT_NE(rig.m_session, nullptr);
+    ASSERT_EQ(anira_num_inference_threads(), 0U);
+    ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U);
+    anira_inference_thread* thread = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(rig.m_context.m_context, &thread, &err), ANIRA_OK)
+        << err.message;
+    std::atomic<bool> pumping{true};
+    std::thread pump([&] {
+        while (pumping.load()) {
+            if (anira_inference_thread_execute(thread) == 0U) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+    });
+    for (size_t block = 0; block < 8; ++block) {
+        const Block result = process(rig.h(), ramp(block + 1));
+        EXPECT_EQ(result.m_status, ANIRA_OK) << "block " << block;
+        EXPECT_EQ(result.m_out, ramp(block + 1)) << "block " << block;
+    }
+    pumping.store(false);
+    pump.join();
+    anira_inference_thread_destroy(thread);
+    EXPECT_EQ(rig.ratio_waits(), 8U);
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+}
+
+// Without any executor the ordinary entry's wait runs to its deadline and the block misses, a
+// miss and no refusal (a _wait twin refuses with ANIRA_ERROR_INVALID_STATE instead). The deadline
+// is 0.5 of a 512-sample block at 48 kHz, about 5.3 ms.
+TEST(AbiDriverRatio, WithoutAnyExecutorTheOrdinaryEntryMissesAtItsDeadline) {
+    const RatioRig rig(k_rate, 5.0, 0.5, /*threads=*/0);
+    ASSERT_NE(rig.m_session, nullptr);
+    ASSERT_EQ(anira_num_inference_threads(), 0U);
+    ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U) << "the ratio covers the budget";
+    const auto start = Clock::now();
+    EXPECT_EQ(process(rig.h(), ramp(1)).m_status, ANIRA_MISSED) << "nothing runs the chunk";
+    EXPECT_GE(Clock::now() - start, std::chrono::milliseconds(5)) << "it waited to its deadline";
+    EXPECT_EQ(rig.ratio_waits(), 1U);
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+}
+
+#ifdef ENABLE_LOGGING
+// A prepare whose resolved ratio is above 0 on a context without pool threads logs one Warning:
+// the ordinary entries' wait then relies on a host thread that runs the inferences. A ratio of 0
+// logs none.
+TEST(AbiDriverRatio, PrepareWarnsOfARatioWithoutPoolThreads) {
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
     GateEngine gate;
     const std::vector<anira_backend_id> none = custom_only();
     Handler handler(context, mono_stream_model(), none, {}, gate.engine());
     const anira_test::DestroyFirst destroy_first(handler, &gate);
-    anira::Hard hard{.host_block_min = 256.0,
-                     .host_block_max = 1024.0,
-                     .host_rate = k_rate,
-                     .budget = std::chrono::milliseconds(5)};
-    hard.warmup = ANIRA_WARMUP_NONE;
-    hard.driver_ratio = 0.5;
-    ASSERT_EQ(handler.prepare(anira::ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
-    const anira::InferenceManager& manager = *handler.m_handler->m_manager;
-    // 0.5 x 1024 / 48000 s = 10666.67 us.
-    EXPECT_EQ(manager.pop_ratio_budget(), std::chrono::microseconds(10666));
-    std::vector<float> samples(1024);
-    const std::array<float*, 1> planes{samples.data()};
-    // 0.5 x the call's block / 48000 s.
-    for (const auto& [block, expected_us] :
-         {std::pair<size_t, long>{256, 2666}, {512, 5333}, {1024, 10666}}) {
-        const anira_tensor tensor = anira_test::planar_f32(planes.data(), 1, block);
-        EXPECT_EQ(manager.ratio_budget(&tensor, &tensor), std::chrono::microseconds(expected_us))
-            << block;
+    const anira_log_level previous = anira::get_log_level();
+    anira::set_log_level(ANIRA_LOG_WARNING);
+    for (const double ratio : {0.0, 0.5}) {
+        SCOPED_TRACE(ratio);
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, ratio)),
+                  ANIRA_OK)
+            << handler.m_err.message;
+        anira_drain_log();
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "on a context without inference threads",
+                                            "native"),
+                  ratio > 0.0 ? 1U : 0U);
     }
+    anira::set_log_level(previous);
 }
-
-// The ordinary entry waits only while an inference thread is inside its loop: with none (a
-// context of no threads) a call under a ratio does what the ratio 0 call does, at once, and
-// records nothing (a _wait twin refuses with ANIRA_ERROR_INVALID_STATE instead).
-TEST(AbiDriverRatio, WithoutAnInferenceThreadTheOrdinaryEntryDoesNotWait) {
-    const RatioRig rig(k_slow_rate, 5.0, 1.0, /*threads=*/0);
-    ASSERT_NE(rig.m_session, nullptr);
-    ASSERT_EQ(anira_num_inference_threads(), 0U);
-    const auto start = Clock::now();
-    EXPECT_EQ(process(rig.h(), ramp(1)).m_status, ANIRA_MISSED) << "nothing runs the chunk";
-    EXPECT_LT(Clock::now() - start, std::chrono::seconds(5)) << "no wait";
-    EXPECT_EQ(semaphore_waits(*rig.m_session), 0U);
-    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
-}
+#endif
 
 // ---- the _wait twins' timeout
 // --------------------------------------------------------------------

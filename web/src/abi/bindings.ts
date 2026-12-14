@@ -1479,12 +1479,14 @@ export class AniraBindings {
    * The share of each host block's period the driver thread may spend on inference,
    * waiting for it: under worker execution the ordinary Hard entries that request a
    * Streamed output (anira_handler_process, anira_handler_pop_data and their multi forms)
-   * wait for their block up to that share of the call's block (a pop: of host_block_max),
-   * and the latency is sized for that wait; a call that requests no Streamed output never
-   * waits in an ordinary entry. ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the
-   * handler is prepared: 0, no wait, under worker execution; an explicit value from 0 to
-   * 1 applies as it is; anira_handler_get_driver_ratio answers the resolved value.
-   * Replaces 3.0.0-alpha's wait_ratio; the 2.x blocking_ratio.
+   * wait for their block up to that share of the call's own block (one that does not
+   * carry the anchored slot, a pop of an input-driven model among them: the block the
+   * last call that carried it moved, at most host_block_max), and the latency is sized
+   * for that wait; a call that requests no Streamed output never waits in an ordinary
+   * entry. ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared:
+   * 0, no wait, under worker execution; an explicit value from 0 to 1 applies as it is;
+   * anira_handler_get_driver_ratio answers the resolved value. Replaces 3.0.0-alpha's
+   * wait_ratio; the 2.x blocking_ratio.
    *
    * @param contract A Hard contract.
    * @param ratio ANIRA_DRIVER_RATIO_AUTO (the default), or a share from 0 to 1; the 2.x
@@ -3322,9 +3324,9 @@ export class AniraBindings {
   }
 
   /**
-   * Hands out the Hard contract a version 2 upgrade held back (budget, warmup and wait
-   * ratio; no host blocks). Non-NULL only once after an upgrade: a second call, or a v3
-   * document, yields NULL.
+   * Hands out the Hard contract a version 2 upgrade held back (budget, warmup and driver
+   * ratio, from blocking_ratio; no host blocks). Non-NULL only once after an upgrade: a
+   * second call, or a v3 document, yields NULL.
    *
    * @param config The config.
    * @returns What the entry writes to out. A failed status throws an AniraError.
@@ -6454,22 +6456,26 @@ export class AniraBindings {
    * returns. A model with several Streamed inputs is driven by one call per host block
    * over all of them (anira_handler_process_multi); separate single-slot calls per stream
    * keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the
-   * anchored slot fills zeros on a miss) and the driver ratio's wait for that call (its
-   * block on the anchor measures 0). The wait: at a resolved driver_ratio of 0
-   * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
-   * worker execution) the call never waits and reads no clock. Above 0, a call that
+   * anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other
+   * call by the block the last anchored call moved. The wait: at a resolved driver_ratio
+   * of 0 (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0
+   * under worker execution) the call never waits and reads no clock. Above 0, a call that
    * requests a Streamed output (shape[1] of out above 0) waits for its block from the
-   * call's start, at most the ratio's share of the block's period (shape[1] of the
-   * anchored tensor at the contract's host_rate), and only until the block is
-   * deliverable, as a _wait twin with a finite timeout waits
+   * call's start, at most the ratio's share of the call's block's period (shape[1] of the
+   * anchored tensor at the contract's host_rate; a call that does not carry the anchored
+   * slot takes the block the last call that carried it moved, at most host_block_max),
+   * and only until the block is deliverable, as a _wait twin with a finite timeout waits
    * (anira_handler_process_wait); the latency (anira_handler_get_latency) is sized for
    * that wait, so a block the inference completes within it is delivered and not missed.
    * The wait follows the chunks' completion words by the contract's driver_wait
-   * (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope, and is
-   * made only while an inference thread is inside its loop (a host that pumps
-   * anira_inference_thread_execute itself is not counted: the call does not wait). The
-   * entry stays ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of
-   * that share of each block on its thread.
+   * (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the
+   * wait alone; the non-real-time mode's wait is not exempt), and is bounded by its
+   * deadline whether or not an inference thread is inside its loop: a host thread that
+   * pumps anira_inference_thread_execute may complete the block meanwhile (on a context
+   * without pool threads anira_handler_prepare logs a Warning for a ratio above 0). Each
+   * handler's ratio is its own: several handlers on one driver thread may each spend
+   * their share of every block. The entry stays ANIRA_NONBLOCKING: a host that sets a
+   * ratio above 0 accepts a wait of that share of each block on its thread.
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot: a host tensor of the logical shape [channels,
@@ -6651,10 +6657,11 @@ export class AniraBindings {
    * slot; on a generator the request also pulls the next inference. At a resolved
    * driver_ratio of 0 it never waits and reads no clock; above 0 a request (shape[1]
    * above 0) waits for its block as anira_handler_process does, at most the ratio's share
-   * of the period of host_block_max at host_rate from the call's start (a pop carries no
-   * input block to measure). Accepts a planar tensor. A missed block follows the miss
-   * policy and returns ANIRA_MISSED, where ANIRA_MISS_BYPASS delivers zeros (a pop has no
-   * input block to pass through).
+   * of the call's block's period from the call's start: the pop's own request on the
+   * anchored output of a generator, else the block the last push or process carried on
+   * the anchored input (at most host_block_max). Accepts a planar tensor. A missed block
+   * follows the miss policy and returns ANIRA_MISSED, where ANIRA_MISS_BYPASS delivers
+   * zeros (a pop has no input block to pass through).
    *
    * @param handler The handler.
    * @param out The output block of the slot, as in anira_handler_process; shape[1] is the
