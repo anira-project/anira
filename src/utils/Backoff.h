@@ -7,10 +7,12 @@
  * engine room's wait for a free instance of a loaded model (engine::Loaded::claim_and_run, for
  * a caller that runs a shared call directly) and the spin locks of the scheduler's wait lists
  * (InstanceWaitList) and of the JavaScript engines' list of loaded models (em_hooks.cpp) poll
- * with it, and so does a wait for a chunk that polls its completion word (Core::wait_for_chunk:
- * a _wait twin, the non-real-time mode, a warm-up pass), every sleep clamped to the time its
+ * with it, and so does the driver thread's wait for a chunk under the handler's driver_wait
+ * ANIRA_WAIT_SPIN_BACKOFF (Core::wait_for_chunk: the ordinary entries under a driver ratio above
+ * 0, a _wait twin, the non-real-time mode, a warm-up pass), every sleep clamped to the time its
  * deadline leaves (pause(limit)). The last phase sleeps, so no nonblocking path of the driver
- * thread ever waits here; a _wait twin is the host's choice to wait.
+ * thread ever waits here; a ratio and a _wait twin are the host's choice to wait. Every sleep
+ * of the last phase is detail::sleep_for().
  *
  * On WebAssembly the last phase of a Wasm Worker (every inference thread there is one) is a
  * wait on a word nobody notifies, with the sleep's time as its timeout, instead of the yield
@@ -37,6 +39,14 @@
 #endif
 
 namespace anira::detail {
+
+/// The calling thread sleeps for `duration`: the sleep of a backoff's last phase, and so of a
+/// wait that sleeps the time left to its deadline (pause(limit)). std::this_thread::sleep_for
+/// for now; the one place a platform's sleep can be swapped (Windows' ends on the system's timer
+/// tick, 15.6 ms, #282).
+inline void sleep_for(std::chrono::nanoseconds duration) noexcept {
+    std::this_thread::sleep_for(duration);
+}
 
 /// A short busy-wait hint to the CPU: a few pause instructions where the architecture has one.
 inline void cpu_pause() noexcept {
@@ -172,7 +182,7 @@ public:
         }
 #endif
         if (m_schedule.m_yield) { std::this_thread::yield(); }
-        std::this_thread::sleep_for(sleep);
+        detail::sleep_for(sleep);
     }
 
 private:
