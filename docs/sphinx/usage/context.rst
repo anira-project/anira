@@ -265,8 +265,10 @@ What the numbers say beyond the choice:
   whatever the schedule, and its CPU clock, which counts at the same tick, said nothing. A timed
   wait on a semaphore ended on the same tick past its deadline, while a release woke its waiter
   at once: ``ANIRA_WAIT_BLOCKING`` picked a job up in 0.11 ms or less (p99) there. Since then
-  (#282) each inference thread sleeps on a high-resolution waitable timer of its own, made at its
-  start, and the semaphore a driver thread waits on for a chunk carries one too, made with the
+  (#282) each inference thread sleeps on a high-resolution waitable timer of its own, made with
+  the thread (a host thread lent to the pool sleeps on it in the loop or within each
+  ``anira_inference_thread_execute`` call), and the semaphore a driver thread waits on for a
+  chunk carries one too, made with the
   chunk at the prepare: both end within about half a millisecond of their time, and a release
   still wakes the waiter at once (Windows 10 1803 and later; before it the timers are ordinary
   ones and end on the tick). No timer is made by a wait, and the system's timer resolution is

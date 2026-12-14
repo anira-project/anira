@@ -136,8 +136,12 @@ The backoff probe
 -----------------
 
 ``anira_backoff_probe`` (``test/scheduler/backoff_probe.cpp``) measures what a backoff schedule
-(``src/utils/Backoff.h``) gives and costs on the machine it runs on. The suites never measure a
-time, so it is no test and has no ctest entry; it is built with every desktop test tree. A shape
+(``src/utils/Backoff.h``) gives and costs on the machine it runs on. The suites hold no
+measurement: two cases bound a time, loosely, where Windows would otherwise end it on its 15.6 ms
+timer tick (``Backoff.AOneMillisecondSleepEndsCloseToIt`` and
+``SemaphoreTest.TryAcquireUntilEndsCloseToItsDeadline``, the median of 11 sleeps or waits of 1 ms
+under 8 ms on Windows), and nothing ranks one schedule against another. So the probe is no test
+and has no ctest entry; it is built with every desktop test tree. A shape
 is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
 driver-thread wait on the completion's semaphore). Per shape it writes CSV rows of p50, p99 and max:

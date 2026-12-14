@@ -1,6 +1,7 @@
 /*
  * anira_backoff_probe: what a backoff schedule (src/utils/Backoff.h) gives and costs on the
- * machine it runs on. Not a test (the suites never measure a time) and not registered with
+ * machine it runs on. Not a test (the suites measure nothing; their two bounds on a time, a sleep's
+ * and a timed wait's on Windows, are loose) and not registered with
  * ctest: a measurement, run by hand (contributing/testing.rst) and by the dispatch of
  * build_benchmark.yml on the CI's images. It writes one CSV row per shape, metric and condition.
  *
