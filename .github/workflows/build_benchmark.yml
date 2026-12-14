@@ -127,9 +127,13 @@ jobs:
       # (immediate:paused:yield:first_sleep_us:factor:cap_us, "library" for
       # the one the build ships, "blocking" for the reference).
       BACKOFF_SHAPES: >-
-        library
         blocking
         4:32:1:100:1:100
+        4:32:0:100:1:100
+        4:32:0:10:2:100
+        4:32:0:1:4:100
+        16:128:0:10:2:100
+        4:32:0:10:2:1000
     steps:
       - name: get repo
         uses: actions/checkout@v4
