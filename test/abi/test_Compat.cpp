@@ -50,6 +50,7 @@
 #include "fixtures.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/SessionElement.h"
 #include "utils/Logger.h"
 
 namespace {
@@ -1838,6 +1839,75 @@ TEST(AbiCompat, AMissedBlockZeroesTheStaticRequest) {
         }
     }
     EXPECT_TRUE(missed) << "a closed gate starves a block within twelve";
+    open.store(true);
+}
+
+// The 2.x blocking ratio is the block rule through the ordinary entry (the contract's
+// driver_ratio, #264): with the latency at one block, a process whose block an earlier inference
+// completed returns it without waiting for its own inference, which the gate holds (no semaphore
+// wait); the next process, whose block that inference is, waits for it up to the ratio's share of
+// its block and misses.
+TEST(AbiCompat, ABlockingRatioWaitsForTheBlockAlone) {
+    std::atomic<bool> open{true};
+    Arguments args = gain_custom_arguments(0.5F);
+    args.m_max_inference_time = 8.F;  // 0.75 of the 512-sample block: one block of latency
+    KernelShim<GateKernel> shim(args, GateKernel{.m_open = &open});
+    struct OpenAtExit {
+        std::atomic<bool>& m_open;
+        ~OpenAtExit() { m_open.store(true); }
+    };
+    const OpenAtExit open_at_exit{open};
+    shim.prepare();
+    anira_handler* const h = shim.m_handler.native();
+    ASSERT_EQ(anira_handler_get_latency(h, 0), anira_test::k_block) << "the case needs one block";
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(h);
+    ASSERT_NE(session, nullptr);
+    const auto semaphore_waits = [&session] {
+        uint32_t waits = 0;
+        for (const auto& chunk : session->m_struct_pool) {
+            waits += chunk->m_completion.semaphore().waits();
+        }
+        return waits;
+    };
+    const auto block = [&](size_t k, std::vector<float>& out) {
+        const std::vector<float> in = anira_test::ramp(k);
+        out.assign(anira_test::k_block, -1.F);
+        const float gain = 2.F;
+        float static_out = -1.F;
+        const std::array<const float*, 1> in_ch{in.data()};
+        const std::array<float*, 1> out_ch{out.data()};
+        const std::array<const float*, 1> gain_ch{&gain};
+        const std::array<float*, 1> static_ch{&static_out};
+        const std::array<const float* const*, 2> ins{in_ch.data(), gain_ch.data()};
+        const std::array<float* const*, 2> outs{out_ch.data(), static_ch.data()};
+        std::array<size_t, 2> num_in{anira_test::k_block, 1};
+        std::array<size_t, 2> num_out{anira_test::k_block, 1};
+        return shim.m_handler.process(ins.data(), num_in.data(), outs.data(), num_out.data())[0];
+    };
+
+    std::vector<float> out;
+    ASSERT_EQ(block(1, out), anira_test::k_block) << "the priming block";
+    const auto settled = [&session] {
+        return std::ranges::all_of(session->m_struct_pool, [](const auto& chunk) {
+            return chunk->m_free.load() || chunk->m_completion.done();
+        });
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!settled()) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the inference never completed";
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    open.store(false);
+    const uint32_t waits = semaphore_waits();
+    EXPECT_EQ(block(2, out), anira_test::k_block);
+    std::vector<float> expected = anira_test::ramp(1);
+    for (float& sample : expected) { sample *= 2.F; }
+    EXPECT_EQ(out, expected) << "the first block's inference, done before the call";
+    EXPECT_EQ(semaphore_waits(), waits) << "the call slept on no inference";
+
+    EXPECT_EQ(block(3, out), 0U) << "its block is the held inference: a miss";
+    EXPECT_GT(semaphore_waits(), waits) << "it waited for the held inference";
     open.store(true);
 }
 

@@ -383,8 +383,8 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
     const size_t in_flight = m_session->m_time_stamps.size();
     submit(plans);
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
-    outcome = forever ? Core::new_data_request(m_session, Core::k_forever)
-                      : wait_for_block(start + budget, formed);
+    outcome = forever ? Core::wait_for_every_chunk(m_session)
+                      : wait_for_block(outputs, start + budget, formed);
     return process_output(outputs, m_output_counts.data(), inputs, m_input_counts.data());
 }
 
@@ -400,8 +400,8 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
     const size_t in_flight = m_session->m_time_stamps.size();
     if (!m_session->m_input_driven) { submit(plans); }
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
-    outcome = forever ? Core::new_data_request(m_session, Core::k_forever)
-                      : wait_for_block(start + budget, formed);
+    outcome = forever ? Core::wait_for_every_chunk(m_session)
+                      : wait_for_block(outputs, start + budget, formed);
     return process_output(outputs,
                           m_output_counts.data(),
                           m_empty_inputs.data(),
@@ -440,9 +440,9 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
     if (m_session->uses_semaphore()) {
         // A deadline is a bounded wait, the block rule; time_point::max() is none, every chunk.
         if (wait_until == Core::k_forever) {
-            static_cast<void>(Core::new_data_request(m_session, Core::k_forever));
+            static_cast<void>(Core::wait_for_every_chunk(m_session));
         } else {
-            static_cast<void>(wait_for_block(wait_until, formed));
+            static_cast<void>(wait_for_block(outputs, wait_until, formed));
         }
     } else {
         ANIRA_LOG_RT_ERROR_ONCE(RtSite::WaitWithoutSemaphore,
@@ -487,42 +487,53 @@ std::chrono::steady_clock::duration InferenceManager::ratio_budget_of(double blo
         static_cast<long>(block_seconds * 1e6 * m_session->m_hard.m_driver_ratio));
 }
 
-Core::WaitOutcome InferenceManager::wait_for_block(Core::Deadline deadline, size_t formed) {
+Core::WaitOutcome InferenceManager::wait_for_block(const anira_tensor* outputs,
+                                                   Core::Deadline deadline,
+                                                   size_t formed) {
     // One collection step after another: each waits until the deadline while the call's block
-    // is not deliverable, and only collects what is done once it is. A step that collects
-    // nothing ends the loop: the block is either deliverable then, or it is a miss (a chunk it
-    // needs not done at the deadline, no inference thread, nothing left in flight, a full ring).
-    while (true) {
-        const bool deliverable = block_deliverable(formed);
-        const Core::Collect step =
-            Core::collect_next(m_session, deliverable ? Core::k_no_wait : deadline);
-        if (step == Core::Collect::Collected) { continue; }
-        if (deliverable) { return Core::WaitOutcome::Done; }
-        switch (step) {
-            case Core::Collect::Deadline: return Core::WaitOutcome::Deadline;
-            case Core::Collect::NoThread: return Core::WaitOutcome::NoThread;
-            case Core::Collect::Collected:
-            case Core::Collect::Empty:
-            case Core::Collect::NoRoom: return Core::WaitOutcome::Done;
-        }
-    }
+    // is not deliverable, and only collects what is done once it is. The step that collects
+    // nothing ends the loop: the block is deliverable then, or it is a miss (a chunk it needs
+    // not done at the deadline, no inference thread, nothing left in flight, a full ring).
+    const Core::Collect last = Core::collect_while(m_session, [&] {
+        return block_deliverable(outputs, formed) ? Core::k_no_wait : deadline;
+    });
+    return block_deliverable(outputs, formed) ? Core::WaitOutcome::Done : Core::outcome_of(last);
 }
 
-bool InferenceManager::block_deliverable(size_t formed) const {
-    // process_output()'s own test, with the samples its catch-up discards first added to each
-    // requested Streamed output's need: the wait and the delivery agree on every sample.
-    bool requests_stream = false;
-    for (size_t i = 0; i < m_output_counts.size(); ++i) {
-        if (m_session->output_hop(i) == 0 || m_output_counts[i] == 0) { continue; }
-        requests_stream = true;
-        if (m_session->receive_ring(i).available(0) < m_missing_samples[i] + m_output_counts[i]) {
-            return false;
-        }
-    }
+bool InferenceManager::block_deliverable(const anira_tensor* outputs, size_t formed) const {
     // A call that requests no Streamed output (a sink, a push, a multi form that pops nothing)
     // has no block: its wait ends once the chunks it formed are collected. Samples come out in
     // order and nothing is formed while it waits, so that is when nothing is in flight any more.
-    return requests_stream || formed == 0 || m_session->m_time_stamps.empty();
+    if (!requests_stream(outputs, m_output_counts.data())) {
+        return formed == 0 || m_session->m_time_stamps.empty();
+    }
+    return rings_hold_block(outputs, m_output_counts.data());
+}
+
+bool InferenceManager::delivers(const anira_tensor* outputs,
+                                const size_t* num_samples,
+                                size_t slot) const noexcept {
+    return m_session->output_hop(slot) > 0 && num_samples[slot] > 0 &&
+           outputs[slot].dtype == m_output_slots[slot].m_dtype;
+}
+
+bool InferenceManager::requests_stream(const anira_tensor* outputs,
+                                       const size_t* num_samples) const noexcept {
+    for (size_t i = 0; i < m_output_slots.size(); ++i) {
+        if (delivers(outputs, num_samples, i)) { return true; }
+    }
+    return false;
+}
+
+bool InferenceManager::rings_hold_block(const anira_tensor* outputs,
+                                        const size_t* num_samples) const {
+    for (size_t i = 0; i < m_output_slots.size(); ++i) {
+        if (!delivers(outputs, num_samples, i)) { continue; }
+        if (m_session->receive_ring(i).available(0) < m_missing_samples[i] + num_samples[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void InferenceManager::push_data(const anira_tensor* inputs,
@@ -670,16 +681,10 @@ size_t* InferenceManager::process_output(const anira_tensor* outputs,
         if (discarded == 0) { break; }
         static_cast<void>(Core::collect_completed(m_session));
     }
-    bool enough_samples = true;
-    for (size_t i = 0; i < num_outputs; ++i) {
-        if (m_session->output_hop(i) > 0) {
-            if (m_session->receive_ring(i).available(0) < num_samples[i]) {
-                enough_samples = false;
-                break;
-            }
-        }
-    }
-    if (enough_samples) {
+    // The test the block rule waits for (block_deliverable): after the catch-up the late samples
+    // are gone or no ring holds anything more, so it is each requested ring's count against the
+    // request.
+    if (rings_hold_block(outputs, num_samples)) {
         for (size_t tensor_index = 0; tensor_index < num_outputs; ++tensor_index) {
             // An output the call did not request: none of its pointers is touched (the
             // single-tensor forms hand the other slots over without memory).

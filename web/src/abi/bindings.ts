@@ -6881,24 +6881,25 @@ export class AniraBindings {
    * waits only until the call's block is deliverable, at most to the timeout: every
    * requested Streamed output's ring holds the block, and the late samples of a missed
    * block before it, which the call discards first. Later inferences in flight are not
-   * waited for; a later call collects them when they are done, and a Static output they
-   * capture arrives with that call. A call that requests no Streamed output (a _multi
-   * form that pops nothing, a model without a Streamed output) waits until the inferences
-   * it submitted itself are collected. ANIRA_WAIT_FOREVER waits for every inference in
-   * flight, this call's included. Each inference is waited for on its completion word:
-   * asleep on its semaphore when the resolved driver_ratio is above 0, else polling the
-   * word with a backoff whose every sleep ends at the deadline at the latest. A block not
-   * completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry,
-   * ANIRA_MISSED. Without an inference thread inside its loop
-   * (anira_inference_thread_run_loop, or the core's pool) the call does what the
-   * ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
-   * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
-   * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not
-   * counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from
-   * the driver thread only if the host accepts a wait there; on WebAssembly every wait
-   * spins. Whatever thread calls it is the handler's driver thread for the length of the
-   * call, the wait included: a _wait twin never overlaps another driver-thread entry or
-   * _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
+   * waited for: one done by the time the block is ready is collected by this call, one
+   * not done yet by a later call, and a Static output it captures arrives with the call
+   * that collects it. A call that requests no Streamed output (a _multi form that pops
+   * nothing, a model without a Streamed output) waits until the inferences it submitted
+   * itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this
+   * call's included. Each inference is waited for on its completion word: asleep on its
+   * semaphore when the resolved driver_ratio is above 0, else polling the word with a
+   * backoff whose every sleep ends at the deadline at the latest. A block not completed
+   * at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED.
+   * Without an inference thread inside its loop (anira_inference_thread_run_loop, or the
+   * core's pool) the call does what the ANIRA_NONBLOCKING entry does, records
+   * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
+   * leaving during a wait is noticed within 10 ms. A host that pumps
+   * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
+   * entries. Accepts a planar tensor. Legal from the driver thread only if the host
+   * accepts a wait there; on WebAssembly every wait spins. Whatever thread calls it is
+   * the handler's driver thread for the length of the call, the wait included: a _wait
+   * twin never overlaps another driver-thread entry or _wait twin of the same handler
+   * (ANIRA_ERROR_CONCURRENT_CALL).
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot, as in anira_handler_process.
@@ -7540,8 +7541,9 @@ export class AniraBindings {
    * @param num_tensor_slots Their count.
    * @param flags ANIRA_EM_AUDIO_NODE_FLAG_*; 0 for none.
    * @param wait_ms 0: every quantum calls anira_handler_process_multi (a live context);
-   *   above 0: anira_handler_process_multi_wait with this bound (an offline render that
-   *   waits for every inference).
+   *   above 0: anira_handler_process_multi_wait with this bound, which waits for each
+   *   quantum's own block (an offline render that never misses a block the bound allows;
+   *   only ANIRA_WAIT_FOREVER waits for every inference in flight).
    * @param out_status Written later: ANIRA_INCOMPLETE now, the creation's status once it
    *   completed (written last, with release ordering); the caller keeps the word alive
    *   until then.
