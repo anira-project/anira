@@ -12,6 +12,7 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <chrono>
 
 // Windows SDKs before 10.0.17134 (Windows 10 1803) do not name the flag; the value is the
@@ -60,13 +61,18 @@ bool HighResolutionTimer::arm(std::chrono::nanoseconds after) noexcept {
     if (m_handle == nullptr) { return false; }
     // A negative due time is relative to now (the system's interrupt time, which no clock change
     // moves). Rounded up: the timer never ends before `after`.
-    const std::chrono::nanoseconds::rep units = (after.count() + k_ns_per_unit - 1) / k_ns_per_unit;
+    // (Divided first, so that the latest time a wait can name does not overflow.)
+    const std::chrono::nanoseconds::rep units =
+        (after.count() / k_ns_per_unit) + (after.count() % k_ns_per_unit > 0 ? 1 : 0);
     LARGE_INTEGER due{};
     due.QuadPart = -(units > 0 ? units : 1);
     return SetWaitableTimer(m_handle, &due, 0, nullptr, nullptr, FALSE) != FALSE;
 }
 
 bool HighResolutionTimer::sleep_for(std::chrono::nanoseconds duration) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    m_sleeps.fetch_add(1, std::memory_order::relaxed);
+#endif
     if (duration <= std::chrono::nanoseconds::zero()) { return true; }
     // A wait that failed (a broken handle, never seen) did not sleep: the caller's fallback does.
     return arm(duration) && WaitForSingleObject(m_handle, INFINITE) == WAIT_OBJECT_0;

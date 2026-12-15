@@ -13,13 +13,10 @@
 /*
  * The backend of anira::Semaphore. What matters is the timed wait: it must end at its deadline,
  * not a share of the wait after it, and a release must wake it at once (#281).
- * - Linux, Android and Apple platforms: detail::NativeSemaphore, an atomic count over the
- *   operating system's wait (a futex, a Mach semaphore). src/utils/NativeSemaphore.h says why
- *   not the standard library's semaphore there.
- * - Windows: detail::WindowsSemaphore, an atomic count over a kernel semaphore and a
- *   high-resolution waitable timer of its own (#282). The MSVC STL's timed wait is WaitOnAddress
- *   with a timeout, which a release wakes at once but whose deadline ends on the system's timer
- *   tick (15.6 ms); src/utils/WindowsSemaphore.h says why a wait needs the timer beside it.
+ * - Linux, Android, Apple platforms and Windows: detail::NativeSemaphore, an atomic count over
+ *   the operating system's wait (a futex, a Mach semaphore, a kernel semaphore beside a
+ *   high-resolution waitable timer). src/utils/NativeSemaphore.h says why not the standard
+ *   library's semaphore there; on Windows its timed wait ends on the system timer's tick (#282).
  * - WebAssembly: std::counting_semaphore (libc++'s polling wait). Every wait for a chunk spins
  *   there (the audio worklet and the page's main thread may not block), so no wait reaches
  *   try_acquire_until.
@@ -27,17 +24,11 @@
  * A counting semaphore on every platform: a waiter that gives up at its deadline may leave a
  * release's count behind, and the next release makes it 2.
  */
-#if defined(__APPLE__) || (defined(__linux__) && !defined(__EMSCRIPTEN__))
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__EMSCRIPTEN__)) || defined(_WIN32)
 #include "NativeSemaphore.h"
 
 namespace anira::detail {
 using SemaphoreBackend = NativeSemaphore;
-}  // namespace anira::detail
-#elif defined(_WIN32)
-#include "WindowsSemaphore.h"
-
-namespace anira::detail {
-using SemaphoreBackend = WindowsSemaphore;
 }  // namespace anira::detail
 #else
 #include <semaphore>
@@ -52,9 +43,9 @@ namespace anira {
 /**
  * @brief Thin semaphore wrapper that mirrors the std::counting_semaphore interface.
  *
- * Backed by detail::NativeSemaphore on Linux, Android and Apple platforms, by
- * detail::WindowsSemaphore on Windows and by std::counting_semaphore on WebAssembly, selected at
- * compile time (see above). Call sites use a single uniform API regardless of backend.
+ * Backed by detail::NativeSemaphore on Linux, Android, Apple platforms and Windows and by
+ * std::counting_semaphore on WebAssembly, selected at compile time (see above). Call sites use a
+ * single uniform API regardless of backend.
  *
  * A counting semaphore, not a binary one: the one user, a chunk's completion word
  * (CompletionWord), may leave a count behind for a waiter that gave up at its deadline, and a
@@ -78,9 +69,8 @@ public:
     /** Increment the counter and unblock a waiter (std::semaphore::release). Does not throw:
      * the standard lets release report an error with std::system_error, and none of the
      * implementations behind this wrapper has one to report (the native semaphore's is an
-     * atomic add and, for a registered waiter, a wake whose result it does not need; the Windows
-     * backend's an atomic add and, for a parked waiter, a ReleaseSemaphore whose result it does
-     * not need; libc++'s is an atomic add and a notify). A chunk's done
+     * atomic add and, for a registered waiter, a wake whose result it does not need; libc++'s is
+     * an atomic add and a notify). A chunk's done
      * signal relies on it (CompletionWord::complete). The caller keeps the semaphore alive
      * until release() returns: it reads the semaphore after it published the count. */
     void release() noexcept {
@@ -103,8 +93,8 @@ public:
     /** Try to decrement, blocking until at most wait_until (std::semaphore::try_acquire_until).
      * Returns false no earlier than wait_until, and on Linux, Android and Apple platforms as
      * soon after it as the kernel's timer allows, on Windows within the resolution of the
-     * backend's high-resolution timer (about half a millisecond); a release wakes the wait at
-     * once. */
+     * kernel wait's high-resolution timer (about half a millisecond); a release wakes the wait
+     * at once. */
     bool try_acquire_until(std::chrono::steady_clock::time_point wait_until) {
         count(m_waits);
         return m_semaphore.try_acquire_until(wait_until);

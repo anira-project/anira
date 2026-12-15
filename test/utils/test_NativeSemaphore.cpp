@@ -8,9 +8,11 @@
 #include "gtest/gtest.h"
 #include "utils/NativeSemaphore.h"
 
-// detail::NativeSemaphore, anira::Semaphore's backend on Linux, Android and Apple platforms (built
-// there alone): what test_Semaphore.cpp cannot see from outside. The kernel wait is the real one
-// (a futex, a Mach semaphore) behind a kernel that counts its calls, or one that refuses them.
+// detail::NativeSemaphore, anira::Semaphore's backend on Linux, Android, Apple platforms and
+// Windows (built there alone): what test_Semaphore.cpp cannot see from outside. The kernel wait
+// is the real one (a futex, a Mach semaphore, a Windows kernel semaphore with its timer) behind a
+// kernel that counts its calls, or one that refuses them, or a stepped one whose wait and wake a
+// case releases one at a time.
 
 namespace {
 
@@ -74,6 +76,31 @@ public:
     }
 };
 
+// A kernel a case steps through: its wait returns only once the case lets it (a timer that
+// fires), and its wake holds the releasing thread until the case lets it go (a releaser
+// preempted between its add to the count and its signal). The flags are mutable: the semaphore
+// hands out its kernel as const (kernel()).
+class SteppedKernel {
+public:
+    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept {
+        m_wake_entered.store(true);
+        while (!m_wake_may_go.load()) { std::this_thread::yield(); }
+        m_wakes.fetch_add(1);
+    }
+    KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/,
+                       const Clock::time_point* /*until*/) noexcept {
+        m_waits.fetch_add(1);
+        while (!m_timer_fired.load()) { std::this_thread::yield(); }
+        return KernelWaitEnd::Returned;
+    }
+
+    mutable std::atomic<bool> m_wake_entered{false};
+    mutable std::atomic<bool> m_wake_may_go{false};
+    mutable std::atomic<bool> m_timer_fired{false};
+    mutable std::atomic<uint32_t> m_wakes{0};
+    mutable std::atomic<uint32_t> m_waits{0};
+};
+
 using CountingSemaphore = BasicNativeSemaphore<CountingKernel>;
 
 // Spins until `count` waiters are registered on `sem`, then gives them the time to fall asleep
@@ -131,6 +158,41 @@ TEST(NativeSemaphoreTest, AMissedDeadlineLeavesNoWaiter) {
     sem.release();
     EXPECT_EQ(sem.kernel().wakes(), 0U);
     EXPECT_TRUE(sem.try_acquire());
+}
+
+// The release's count is published before its wake: a waiter whose sleep ends for another reason
+// (its timer) while the releaser is held between the two (preempted before its signal) takes
+// the count at once and returns, without waiting for the wake. The wake that comes later finds
+// no waiter's unit to deliver: it is a stray signal for the kernel (a Windows or Mach semaphore
+// keeps it for a later sleep's early return) and leaves the count at 0. Deterministic: the
+// stepped kernel holds both sides where the case says (#282's review: a Windows wait that
+// waited for that wake overran its deadline by the releaser's preemption).
+TEST(NativeSemaphoreTest, AWaitTakesAPublishedCountWhoseWakeIsLate) {
+    BasicNativeSemaphore<SteppedKernel> sem{0};
+    std::atomic<bool> acquired{false};
+    std::atomic<bool> returned{false};
+    std::thread waiter([&] {
+        acquired.store(sem.try_acquire_until(Clock::now() + k_far));
+        returned.store(true);
+    });
+    // The waiter registered, found no count and sleeps in the kernel.
+    while (sem.kernel().m_waits.load() == 0) { std::this_thread::yield(); }
+    // The releaser adds to the count and is held before its signal.
+    std::thread releaser([&sem] { sem.release(); });
+    while (!sem.kernel().m_wake_entered.load()) { std::this_thread::yield(); }
+    // The waiter's timer fires: it takes the published count and returns, the wake still held.
+    sem.kernel().m_timer_fired.store(true);
+    while (!returned.load()) { std::this_thread::yield(); }
+    EXPECT_TRUE(acquired.load());
+    EXPECT_EQ(sem.waiters(), 0U);
+    EXPECT_EQ(sem.kernel().m_wakes.load(), 0U) << "the wait waited for the wake";
+    EXPECT_EQ(sem.kernel().m_waits.load(), 1U);
+    // The late wake goes to the kernel alone; the count stays taken.
+    sem.kernel().m_wake_may_go.store(true);
+    releaser.join();
+    waiter.join();
+    EXPECT_EQ(sem.kernel().m_wakes.load(), 1U);
+    EXPECT_FALSE(sem.try_acquire());
 }
 
 // A deadline that passed already registers nobody and never sleeps.

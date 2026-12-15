@@ -1,8 +1,9 @@
 /*
- * anira::Semaphore's backend on Linux, Android and Apple platforms (src/utils/Semaphore.h),
- * private to the library: a counting semaphore whose waiter sleeps in the operating system's
- * own wait, a futex on Linux and Android, a Mach semaphore on Apple platforms, until a release
- * wakes it or its deadline passes.
+ * anira::Semaphore's backend on Linux, Android, Apple platforms and Windows
+ * (src/utils/Semaphore.h), private to the library: a counting semaphore whose waiter sleeps in
+ * the operating system's own wait, a futex on Linux and Android, a Mach semaphore on Apple
+ * platforms, a kernel semaphore beside a high-resolution waitable timer on Windows, until a
+ * release wakes it or its deadline passes.
  *
  * Why not std::counting_semaphore there (#281; the docs, the CHANGELOG and the backoff probe
  * point here): neither standard library's timed wait keeps its deadline, and neither wakes for a
@@ -27,35 +28,48 @@
  *   (8 ms per round past 128 ms), and looks at the deadline before each sleep. On the CI's macOS
  *   image a 1 ms wait ended 2.9 ms past its deadline (p50) and a release 1 ms into a wait was
  *   seen 2.7 ms later.
+ * - The MSVC STL (Windows) waits with WaitOnAddress, which a release wakes at once but whose
+ *   timeout, like every timed wait on an object there, ends on the system timer's tick: 15.6 ms
+ *   unless a process raised the resolution, so a wait of 1 ms returned 15 to 16 ms past its
+ *   deadline on the CI's images (#282). Only a waitable timer made with
+ *   CREATE_WAITABLE_TIMER_HIGH_RESOLUTION ends close to its due time, and a wait reaches it only
+ *   by waiting on it beside the object it waits for.
  *
  * This semaphore never spins and never sleeps by a schedule. A waiter registers in m_waiters,
  * looks at the count, and sleeps in the kernel (KernelWait): on Linux in FUTEX_WAIT_BITSET on the
  * count's own word with the deadline as an absolute CLOCK_MONOTONIC time
  * (std::chrono::steady_clock's clock on Linux, in libstdc++ and libc++ alike), on Apple platforms
  * in semaphore_timedwait, in a chain of sleeps each a share of the time left (chained_sleep says
- * why). After every return from the kernel the waiter looks at the count and then at its clock. The
- * kernel ends the sleep at the deadline, as late as its timer allows (on Linux about 50 us for a
- * thread in the normal scheduling class, none in a real-time class). A release adds one to the
- * count and wakes one sleeper (FUTEX_WAKE, semaphore_signal) only when a waiter is registered:
- * without one it is an atomic add and a load, no lock and no system call. Nothing spins on another
- * thread's progress: a waiter that gives up at its deadline leaves without waiting for a release in
- * flight.
+ * why), on Windows in WaitForMultipleObjects on a kernel semaphore and a high-resolution
+ * waitable timer armed for the time left (HighResolutionTimer.h; within about half a millisecond
+ * of the deadline). After every return from the kernel the waiter looks at the count and then at
+ * its clock. The kernel ends the sleep at the deadline, as late as its timer allows (on Linux about
+ * 50 us for a thread in the normal scheduling class, none in a real-time class). A release adds one
+ * to the count and wakes one sleeper (FUTEX_WAKE, semaphore_signal) only when a waiter is
+ * registered: without one it is an atomic add and a load, no lock and no system call. Nothing spins
+ * on another thread's progress: a waiter that gives up at its deadline leaves without waiting for a
+ * release in flight.
  *
  * Why no wake is lost: the release's add to the count and its load of m_waiters, and the
  * waiter's add to m_waiters and its load of the count, are sequentially consistent, so of the
  * two loads at least one sees the other side's add. Either the waiter sees the count and takes
  * it, or the release sees the waiter and wakes it. A wake that comes before the waiter sleeps is
  * kept by the kernel: the futex compares the count with the waiter's expected 0 under its own
- * lock and returns at once when it moved, and a Mach semaphore counts a signal nobody waited for,
- * so the waiter's next sleep returns at once.
+ * lock and returns at once when it moved, and a Mach semaphore and a Windows kernel semaphore
+ * count a signal nobody waited for, so the waiter's next sleep returns at once.
  *
  * Why a wake is only a hint: every return from the kernel makes the waiter look at the count
- * again and sleep again while it is 0 and the deadline has not passed. On Apple platforms a
- * signal for a waiter that took the count before it slept, or gave up at its deadline, stays on
- * the Mach semaphore and costs a later sleep one early return, nothing else.
+ * again and sleep again while it is 0 and the deadline has not passed. The count is published
+ * before the wake, so a waiter whose sleep ends for another reason (its timer, a stray signal)
+ * takes a unit whose wake is still on its way (its releaser preempted between the add and the
+ * signal) without waiting for that wake, and one whose deadline passed leaves without it. On
+ * Apple platforms and Windows a signal for a waiter that took the count before it slept, or gave
+ * up at its deadline, stays on the kernel's semaphore and costs a later sleep one early return,
+ * nothing else.
  *
- * A broken kernel wait: the Mach semaphore is made with the semaphore, and a kernel that refuses
- * it fails the construction with std::bad_alloc, as a struct without memory does: the prepare
+ * A broken kernel wait: the Mach semaphore (Apple) or the kernel semaphore and the timer
+ * (Windows) are made with the semaphore, and a kernel that refuses one fails the construction
+ * with std::bad_alloc, as a struct without memory does: the prepare
  * that builds a session's chunk structs fails, and the C entry returns
  * ANIRA_ERROR_OUT_OF_MEMORY. A wait the kernel refuses (an unexpected error, such as a futex a
  * seccomp filter forbids) sleeps k_refused_wait_sleep, never past the deadline, before the
@@ -79,8 +93,11 @@
 #include <unistd.h>       // syscall
 
 #include <cerrno>
+#elif defined(_WIN32)
+#include "HighResolutionTimer.h"
 #else
-#error "detail::NativeSemaphore waits on a futex (Linux, Android) or a Mach semaphore (Apple) only"
+#error \
+    "detail::NativeSemaphore waits on a futex (Linux, Android), a Mach semaphore (Apple) or a kernel semaphore (Windows) only"
 #endif
 
 #include <algorithm>
@@ -189,6 +206,40 @@ public:
 private:
     semaphore_t m_semaphore = MACH_PORT_NULL;
 };
+#elif defined(_WIN32)
+/// The kernel wait of Windows: a kernel semaphore a release signals, which counts a signal nobody
+/// waited for (as a Mach semaphore), and a high-resolution waitable timer (HighResolutionTimer.h)
+/// that ends a timed sleep close to its deadline, where a wait's own timeout ends on the system
+/// timer's tick (#282). Both are made with the semaphore, never by a wait; their calls are in
+/// WindowsKernelWait.cpp, so that this header needs no <windows.h>.
+class KernelWait {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    /// @throws std::bad_alloc when Windows refuses the kernel semaphore or the timer (no kernel
+    /// resources left)
+    KernelWait();
+    ~KernelWait();
+    KernelWait(const KernelWait&) = delete;
+    KernelWait& operator=(const KernelWait&) = delete;
+    KernelWait(KernelWait&&) = delete;
+    KernelWait& operator=(KernelWait&&) = delete;
+
+    /// Wakes one waiter, or lets the next wait return at once (ReleaseSemaphore).
+    void wake_one(std::atomic<uint32_t>& word) noexcept;
+
+    /// One sleep until a signal, or until `until` at most (none: no deadline): on the kernel
+    /// semaphore and the timer armed for the time left at once, so that the deadline ends the
+    /// sleep within the timer's resolution.
+    KernelWaitEnd wait(std::atomic<uint32_t>& word, const Clock::time_point* until) noexcept;
+
+private:
+    void* m_semaphore = nullptr;  ///< the kernel semaphore (a HANDLE)
+    /// The timer of the timed sleeps. One per semaphore: the semaphore of a chunk has one waiter,
+    /// its session's driver thread; several waiters stay correct, each sleeping again after a
+    /// return its own deadline did not cause.
+    HighResolutionTimer m_timer;
+};
 #else
 /// The kernel wait of Linux and Android: a futex on the semaphore's count, which holds no state
 /// of its own.
@@ -271,7 +322,7 @@ public:
     static constexpr std::chrono::milliseconds k_refused_wait_sleep{1};
 
     /// A count of `initial_count`, which must not be negative.
-    /// @throws std::bad_alloc when the kernel refuses the wait's object (Apple platforms)
+    /// @throws std::bad_alloc when the kernel refuses the wait's object (Apple platforms, Windows)
     explicit BasicNativeSemaphore(int initial_count) noexcept(
         std::is_nothrow_default_constructible_v<Kernel>)
         : m_count(static_cast<uint32_t>(initial_count)) {}
@@ -356,7 +407,7 @@ private:
     std::atomic<uint32_t> m_waiters{0};
 };
 
-/// anira::Semaphore's backend on Linux, Android and Apple platforms.
+/// anira::Semaphore's backend on Linux, Android, Apple platforms and Windows.
 using NativeSemaphore = BasicNativeSemaphore<KernelWait>;
 
 }  // namespace anira::detail

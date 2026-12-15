@@ -14,9 +14,9 @@
 using namespace anira;
 
 // These tests exercise whichever backend anira::Semaphore selected at compile time:
-// detail::NativeSemaphore on Linux, Android and Apple platforms, detail::WindowsSemaphore on
-// Windows, std::counting_semaphore on WebAssembly. The observable behavior is expected to be
-// identical for all of them. test_NativeSemaphore.cpp looks inside the native backend.
+// detail::NativeSemaphore on Linux, Android, Apple platforms and Windows, std::counting_semaphore
+// on WebAssembly. The observable behavior is expected to be identical for all of them.
+// test_NativeSemaphore.cpp looks inside the native backend.
 
 namespace {
 

@@ -14,8 +14,9 @@
  * thread's object at its construction (scheduler::InferenceThread, whose run_loop() and execute()
  * make it the calling thread's timer for the backoff's sleeps, detail::sleep_for in Backoff.h),
  * a session at its construction (SessionElement::m_driver_timer, which Core::wait_for_chunk makes
- * the driver thread's for a SPIN_BACKOFF wait), a semaphore at its construction
- * (WindowsSemaphore, its timed wait). A thread without one sleeps by std::this_thread::sleep_for.
+ * the driver thread's for a SPIN_BACKOFF wait), a semaphore at its construction (the kernel wait
+ * of NativeSemaphore.h, its timed sleeps). A thread without one sleeps by
+ * std::this_thread::sleep_for.
  *
  * Windows alone: nothing here exists on another platform, whose sleeps and timed waits end close
  * to their target already.
@@ -25,7 +26,9 @@
 
 #if defined(_WIN32)
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 
 namespace anira::detail {
 
@@ -80,9 +83,17 @@ public:
     /// The calling thread's timer (the innermost ThreadScope's), or null. Never makes one.
     [[nodiscard]] static HighResolutionTimer* of_this_thread() noexcept;
 
+    /// How many times sleep_for() was called on this timer: a test seam, counted in a build with
+    /// tests alone (ANIRA_TEST_SEAMS, as anira::Semaphore's counters), 0 in any other. The
+    /// counter is a member in every build, so that the layout does not depend on the macro.
+    [[nodiscard]] uint32_t sleeps() const noexcept {
+        return m_sleeps.load(std::memory_order::relaxed);
+    }
+
 private:
     void* m_handle = nullptr;
     bool m_high_resolution = false;
+    std::atomic<uint32_t> m_sleeps{0};
 };
 
 }  // namespace anira::detail
