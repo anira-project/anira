@@ -264,6 +264,7 @@ add_subdirectory(abi)
 if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND NOT ANIRA_WITH_LSAN)
     anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
+        abi/test_HardEntryAllocation.cpp
         scheduler/test_DrainAllocation.cpp
         support/allocation_probe.cpp
     )
