@@ -463,13 +463,14 @@ typedef enum anira_hook_source {
  * @brief Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict),
  * from its real-time factor over the inferences that run at once: under worker execution
  * the load, rt_factor / rt_parallel, the share of the session's parallel capacity one
- * hop's inference takes; under inline execution the inline load, the largest share of a
- * host block's period the inferences that block completes take on the driver thread,
- * over every block of the contract's range (rt_factor * max over the blocks b of P *
- * ceil(b / P) / b, P the anchor's hop: rt_factor * ceil(rho) / rho for a fixed block of
- * rho hops, and for a range from 1 sample the inference time over one sample's period),
- * against the resolved driver_ratio. An estimate at prepare, measured under that
- * moment's load: below the limit a likelihood, above it a certainty. anira owns the
+ * hop's inference takes, and so under hybrid execution with rt_parallel k, the driver
+ * thread beside the shared slots; under inline execution the inline load, the largest
+ * share of a host block's period the inferences that block completes take on the driver
+ * thread, over every block of the contract's range (rt_factor * max over the blocks b of
+ * P * ceil(b / P) / b, P the anchor's hop: rt_factor * ceil(rho) / rho for a fixed block
+ * of rho hops, and for a range from 1 sample the inference time over one sample's
+ * period), against the resolved driver_ratio. An estimate at prepare, measured under
+ * that moment's load: below the limit a likelihood, above it a certainty. anira owns the
  * thresholds, so every host applies the same rule; an offline render, which does not run
  * against the clock, is never gated by it.
  */
@@ -682,7 +683,7 @@ typedef enum anira_delivery {
  * @brief driver_ratio sentinel and default (anira_contract_hard_set_driver_ratio): the share
  * left to the handler's execution, resolved when the handler is prepared: 0, no wait,
  * under worker execution; 0.5 under inline execution, the share ANIRA_EXECUTION_AUTO
- * judges inline by.
+ * judges inline by, and under hybrid execution, its wait.
  */
 #define ANIRA_DRIVER_RATIO_AUTO (-1.0)
 

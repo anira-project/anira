@@ -264,6 +264,21 @@ ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``), and so does an
 entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
+**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`usage-hybrid`) a plan's record reads
+the load of its ``k`` parallel inferences, as a worker plan's does, and beside it the largest
+delay of a call's batch in calls and the inline load, what the driver thread takes when no
+inference thread is free; its pass ran on the preparing thread. The session's record is a
+worker's with the execution, the ratio, ``k`` and that delay in front. A forced hybrid that can
+gain nothing writes one Info record of why it resolved to inline, and an
+``anira_handler_add_variant`` whose plan needs more calls than the stream is sized for writes a
+Warning. Over hop 512 at 48 kHz, a block of 2048, a pool of 3 and a 30 ms budget:
+
+.. code-block:: text
+
+    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; a call's batch collected up to 1 calls later; inline load 2.81, the driver thread alone, against the driver ratio 0.50) from the explicit budget 30.000 ms: unmeasured
+    anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later, budget 30.000 ms, explicit: unmeasured; latency 2048 samples, 16 entries
+    anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range completes two hops (host_block_max 512 samples of the anchor: 1 at most)
+
 **What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the
 execution it resolved and why, ahead of the records above: inline, where every promise is there
 and every plan's inline load is below the ratio, or worker, naming the first promise or plan that

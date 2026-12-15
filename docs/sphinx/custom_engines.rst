@@ -225,13 +225,15 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
    * - ``process(ctx, prepared, user_data)``
      - One inference, in ``ANIRA_PHASE_INFERENCE`` (between the processor's ``before_inference``
        and ``after_inference``), on an inference thread, or on the **driver thread** of an inline
-       handler (``ANIRA_EXECUTION_INLINE``: inside the host's Hard entry, and in its prepare's
-       warm-up pass on the preparing thread). A **shared call** claims one of the loaded model's
-       shared slots and runs on it; an **own call** (``ANIRA_ENGINE_CALL_OWN_EXECUTOR``) claims
-       nothing and runs on the executor of the handler's own that its ``prepare`` built
-       (``own_executors``; every call of an inline handler); the two kinds of one handler may run
-       at once. It may block, never allocate per call; on the driver thread its time is the host's
-       callback's.
+       or hybrid handler (``ANIRA_EXECUTION_INLINE``, ``ANIRA_EXECUTION_HYBRID``: inside the host's
+       Hard entry, and in its prepare's warm-up pass on the preparing thread). A **shared call**
+       claims one of the loaded model's shared slots and runs on it; an **own call**
+       (``ANIRA_ENGINE_CALL_OWN_EXECUTOR``) claims nothing and runs on the executor of the
+       handler's own that its ``prepare`` built (``own_executors``; every call of an inline
+       handler, and every call a hybrid handler's driver thread runs); the two kinds of one handler
+       run at once under hybrid execution, the driver thread's own call beside the inference
+       threads' shared ones of the same call. It may block, never allocate per call; on the driver
+       thread its time is the host's callback's.
    * - ``reset(ctx, prepared, user_data)``
      - Re-initialises what an **exclusive** handler keeps per stream (a hidden state the model does
        not declare, a variable tensor, a filter's history): at the first inference of a new stream
@@ -330,10 +332,14 @@ slot's host domain, no memory), the canonical names, ``flags`` and ``own_executo
   has no shared slot), and for an inline handler (``ANIRA_EXECUTION_INLINE``), whose driver thread
   runs every call there: its load has no shared slot either, so a worker and an inline handler of
   one stateless model are two loaded models, and its prepare carries ``ANIRA_PREPARE_EXCLUSIVE``
-  only for a stateful model. 0 for a stateless worker handler, whose calls run on the shared
-  slots, so an engine that keeps nothing per handler hands back nothing. An engine that built its
-  own executor on ``ANIRA_PREPARE_EXCLUSIVE`` alone reads ``own_executors`` instead: a stateless
-  inline handler asks for one without the bit.
+  only for a stateful model. 1 for a hybrid handler (``ANIRA_EXECUTION_HYBRID``) too, over the
+  model's ordinary load with its shared slots: its driver thread runs its calls on the own
+  executor while the inference threads run the same call's other chunks on the shared slots, so
+  a worker and a hybrid handler of one stateless model share one loaded model. 0 for a stateless
+  worker handler, whose calls run on the shared slots, so an engine that keeps nothing per
+  handler hands back nothing. An engine that built its own executor on
+  ``ANIRA_PREPARE_EXCLUSIVE`` alone reads ``own_executors`` instead: a stateless inline or hybrid
+  handler asks for one without the bit.
 - ``ANIRA_PREPARE_LIVE`` in ``flags`` says the prepare runs while the handler's stream plays
   (below).
 
@@ -413,8 +419,9 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
 - ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``: every call of ``process`` (and of ``reset``, for a stateful
   handler) that returns ``ANIRA_OK`` after prepare allocates nothing, takes no lock and makes no
   system call; a failing call is outside the promise, and it says nothing about how long a call
-  takes. An inline handler (``ANIRA_EXECUTION_INLINE``) runs the engine's calls on the driver
-  thread: an engine without the flag runs there all the same when the contract forces inline,
+  takes. An inline or hybrid handler (``ANIRA_EXECUTION_INLINE``, ``ANIRA_EXECUTION_HYBRID``)
+  runs the engine's calls on the driver thread: an engine without the flag runs there all the
+  same when the contract forces the execution,
   with a Warning at prepare and at an ``anira_handler_add_variant`` that adds such plans, and its
   ``reset`` and ``process`` run outside RealtimeSanitizer's scope; an engine with it runs inside
   the scope, as every call of anira around it does. The flag is what ``ANIRA_EXECUTION_AUTO``

@@ -121,8 +121,8 @@ decoder files add ``"on_miss": "zeros"``):
      - ``"fresh"`` or ``"keep"``: the model's state behind a switch to another variant of the
        inference stage (:ref:`usage-variant-state`)
    * - ``execution``
-     - ``"worker"``, ``"inline"`` or ``"auto"`` (the default, also without the key): where the
-       handler's inferences run (:ref:`usage-execution`)
+     - ``"worker"``, ``"inline"``, ``"hybrid"`` or ``"auto"`` (the default, also without the
+       key): where the handler's inferences run (:ref:`usage-execution`, :ref:`usage-hybrid`)
    * - ``driver_ratio``
      - A number from 0 to 1, or ``"auto"`` (the default, also without the key): the share of a
        host block the driver thread may spend on inference (:ref:`usage-contract-options`); the

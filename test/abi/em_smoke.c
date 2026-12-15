@@ -4,8 +4,9 @@
  * processor (pre_process, post_process, reset, init, prepare, unprepare, release) and a JavaScript
  * engine (process, query, and the crossing behind a model's unload) on one Hard handler, driving
  * the inference queue itself with anira_inference_thread_execute, catches a throwing hook in the
- * trampoline, and receives a log record through the JavaScript log hook. Exit code 0 on success;
- * every failed check prints one line.
+ * trampoline, and receives a log record through the JavaScript log hook; a forced hybrid
+ * execution is refused at prepare (#260). Exit code 0 on success; every failed check prints one
+ * line.
  */
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
@@ -445,6 +446,18 @@ static void check_pipeline(void) {
     check_status(anira_contract_hard_set_warmup(contract, ANIRA_WARMUP_FIXED, 0),
                  NULL,
                  "anira_contract_hard_set_warmup");
+    /* No hybrid execution on WebAssembly (#260): the prepare refuses a forced hybrid first, before
+       it loads or calls anything, and the handler prepares as before once the contract is back to
+       its default. */
+    check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_HYBRID),
+                 NULL,
+                 "anira_contract_hard_set_execution");
+    check(anira_handler_prepare(handler, contract, &err) == ANIRA_ERROR_NOT_SUPPORTED,
+          "a forced hybrid is refused on WebAssembly");
+    check(strstr(err.message, "hybrid") != NULL, "the refusal names hybrid");
+    check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_AUTO),
+                 NULL,
+                 "anira_contract_hard_set_execution");
     check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
     /* The contract leaves the execution to its default, ANIRA_EXECUTION_AUTO, and the engine
        declares ANIRA_ENGINE_FLAG_REALTIME_SAFE: a JavaScript engine never counts for auto, so the

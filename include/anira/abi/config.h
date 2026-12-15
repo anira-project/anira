@@ -676,11 +676,14 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * entry. Under inline execution (anira_contract_hard_set_execution) nothing waits: a
  * plan's verdict is ANIRA_RT_COMFORTABLE while the share of a block's period its
  * inferences take stays below the ratio (anira_rt_verdict), and ANIRA_EXECUTION_AUTO
- * chooses inline only while every plan's share does. ANIRA_DRIVER_RATIO_AUTO (the
- * default) resolves when the handler is prepared: 0, no wait, under worker execution,
- * 0.5 under inline execution; an explicit value from 0 to 1 applies to either as it is;
- * anira_handler_get_driver_ratio answers the resolved value. Replaces 3.0.0-alpha's
- * wait_ratio; the 2.x blocking_ratio.
+ * chooses inline only while every plan's share does. Under hybrid execution a call whose
+ * block is not deliverable after its own share waits for the chunks the inference
+ * threads took up to that share of its own block, and the latency is sized with it as a
+ * worker's wait (at 0 it never waits, and a batch is collected a call later or more).
+ * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
+ * wait, under worker execution, 0.5 under inline and hybrid execution; an explicit value
+ * from 0 to 1 applies to either as it is; anira_handler_get_driver_ratio answers the
+ * resolved value. Replaces 3.0.0-alpha's wait_ratio; the 2.x blocking_ratio.
  * @param contract A Hard contract.
  * @param ratio ANIRA_DRIVER_RATIO_AUTO (the default), or a share from 0 to 1; the 2.x
  *        blocking_ratio one-to-one.

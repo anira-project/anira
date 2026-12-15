@@ -272,8 +272,12 @@ resolves to under worker execution, the block entries never wait and read no clo
 inference is not done is a miss. An inline handler (``ANIRA_EXECUTION_INLINE``,
 :ref:`usage-execution`) never waits whatever its ratio: its call runs the inferences it completes
 itself, before it collects, so its block is never late, and its ``_wait`` twins wait for nothing
-either. Above 0, a worker handler's ``process`` and ``pop_data`` (both forms) wait for the call's
-block when the call requests a Streamed output:
+either. A hybrid handler (``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) waits by the same rule
+for the chunks the inference threads took, and only when a wait can come (a chunk of an earlier
+call is in flight, or the call shared its chunks): a call that runs everything itself reads no
+clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a worker handler's
+``process`` and ``pop_data`` (both forms) wait for the call's block when the call requests a
+Streamed output:
 
 - the deadline counts from the call's start: the ratio times the period of the call's own block, the
   ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot

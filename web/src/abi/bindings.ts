@@ -1489,11 +1489,15 @@ export class AniraBindings {
    * ordinary entry. Under inline execution (anira_contract_hard_set_execution) nothing
    * waits: a plan's verdict is ANIRA_RT_COMFORTABLE while the share of a block's period
    * its inferences take stays below the ratio (anira_rt_verdict), and
-   * ANIRA_EXECUTION_AUTO chooses inline only while every plan's share does.
-   * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
-   * wait, under worker execution, 0.5 under inline execution; an explicit value from 0 to
-   * 1 applies to either as it is; anira_handler_get_driver_ratio answers the resolved
-   * value. Replaces 3.0.0-alpha's wait_ratio; the 2.x blocking_ratio.
+   * ANIRA_EXECUTION_AUTO chooses inline only while every plan's share does. Under hybrid
+   * execution a call whose block is not deliverable after its own share waits for the
+   * chunks the inference threads took up to that share of its own block, and the latency
+   * is sized with it as a worker's wait (at 0 it never waits, and a batch is collected a
+   * call later or more). ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler
+   * is prepared: 0, no wait, under worker execution, 0.5 under inline and hybrid
+   * execution; an explicit value from 0 to 1 applies to either as it is;
+   * anira_handler_get_driver_ratio answers the resolved value. Replaces 3.0.0-alpha's
+   * wait_ratio; the 2.x blocking_ratio.
    *
    * @param contract A Hard contract.
    * @param ratio ANIRA_DRIVER_RATIO_AUTO (the default), or a share from 0 to 1; the 2.x
@@ -6276,8 +6280,9 @@ export class AniraBindings {
   /**
    * Where the last prepare runs the handler's inferences
    * (anira_contract_hard_set_execution): ANIRA_EXECUTION_WORKER on the inference threads,
-   * ANIRA_EXECUTION_INLINE on the driver thread, never ANIRA_EXECUTION_AUTO, which the
-   * prepare resolved to one of the two; what every row of the plan report says
+   * ANIRA_EXECUTION_INLINE on the driver thread, ANIRA_EXECUTION_HYBRID on the driver
+   * thread and the inference threads, never ANIRA_EXECUTION_AUTO, which the prepare
+   * resolved to worker or inline; what every row of the plan report says
    * (anira_plan_info.execution) until the next prepare. One relaxed load. Not while
    * anira_handler_prepare runs.
    *
@@ -6573,7 +6578,14 @@ export class AniraBindings {
    * call runs the inferences it completes on the handler's own executor, after every
    * pre_process of the call and before it collects, so the block it pops is its own
    * inferences' and nothing it does reads a clock on success; it takes their time on the
-   * host's thread instead (the plan's verdict, anira_rt_verdict).
+   * host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler
+   * (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks
+   * to the inference threads; at a driver_ratio above 0 a call whose block is not
+   * deliverable then waits for the chunks it needs, from its start, at most the ratio's
+   * share of its block's period, by the block rule and the contract's driver_wait,
+   * outside RealtimeSanitizer's scope, and only where a wait can come (a chunk of an
+   * earlier call in flight, or chunks this call shared): a call that runs everything
+   * itself reads no clock.
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot: a host tensor of the logical shape [channels,
@@ -7053,22 +7065,26 @@ export class AniraBindings {
    * anira_handler_process that waits for the block's inference, by the host's timeout
    * instead of the driver_ratio; an inline handler's (ANIRA_EXECUTION_INLINE) runs the
    * call's inferences itself and waits for nothing, with or without an inference thread,
-   * as its ANIRA_NONBLOCKING entry does. A finite timeout counts from the start of the
-   * call and waits only until the call's block is deliverable, at most to the timeout:
-   * every requested Streamed output's ring holds the block, and the late samples of a
-   * missed block before it, which the call discards first. Later inferences in flight are
-   * not waited for: one done by the time the block is ready is collected by this call,
-   * one not done yet by a later call, and a Static output it captures arrives with the
-   * call that collects it. A call that requests no Streamed output (a _multi form that
-   * pops nothing, a model without a Streamed output) waits until the inferences it
-   * submitted itself are collected. ANIRA_WAIT_FOREVER waits for every inference in
-   * flight, this call's included. Each inference is waited for on its completion word by
-   * the contract's driver_wait (anira_contract_hard_set_driver_wait): asleep on its
-   * semaphore under ANIRA_WAIT_BLOCKING, the native default, or polling the word with a
-   * backoff whose every sleep ends at the deadline at the latest under
-   * ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the timeout is an on_miss event as
-   * in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an inference thread inside its
-   * loop (anira_inference_thread_run_loop, or the core's pool) the call does what the
+   * as its ANIRA_NONBLOCKING entry does. A hybrid handler's (ANIRA_EXECUTION_HYBRID) runs
+   * its share itself and waits by the timeout, by the rules below, for the chunks the
+   * inference threads took; it is not refused for want of an inference thread (its call
+   * is inline's work then), only when a chunk an inference thread holds finds none inside
+   * its loop. A finite timeout counts from the start of the call and waits only until the
+   * call's block is deliverable, at most to the timeout: every requested Streamed
+   * output's ring holds the block, and the late samples of a missed block before it,
+   * which the call discards first. Later inferences in flight are not waited for: one
+   * done by the time the block is ready is collected by this call, one not done yet by a
+   * later call, and a Static output it captures arrives with the call that collects it. A
+   * call that requests no Streamed output (a _multi form that pops nothing, a model
+   * without a Streamed output) waits until the inferences it submitted itself are
+   * collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this call's
+   * included. Each inference is waited for on its completion word by the contract's
+   * driver_wait (anira_contract_hard_set_driver_wait): asleep on its semaphore under
+   * ANIRA_WAIT_BLOCKING, the native default, or polling the word with a backoff whose
+   * every sleep ends at the deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block
+   * not completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry,
+   * ANIRA_MISSED. Without an inference thread inside its loop
+   * (anira_inference_thread_run_loop, or the core's pool) the call does what the
    * ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
    * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
    * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not

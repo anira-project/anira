@@ -969,6 +969,8 @@ struct Hard {
     /// file's "execution"): ANIRA_EXECUTION_WORKER on the inference threads;
     /// ANIRA_EXECUTION_INLINE on the driver thread, inside the process or pop call that completes
     /// the hop, on an executor of the handler's own, without the latency's queue term;
+    /// ANIRA_EXECUTION_HYBRID as inline, a call of several hops sharing its inferences with the
+    /// inference threads, its latency sized as a worker's (natively only; never chosen by auto);
     /// ANIRA_EXECUTION_AUTO, the default, inline where every plan's engine and every filled
     /// inference hook promise real-time safety and every plan's inline load is below the driver
     /// ratio, worker otherwise. The handler's for every plan, read at prepare
@@ -2698,8 +2700,10 @@ public:
     /// EngineContext::own_executor() runs on it, every other call on the shared instance
     /// EngineContext::instance() names, and the two kinds of one handler may run at once. 1 for
     /// a stateful handler (beside exclusive()) and for an inline one (Hard::execution
-    /// ANIRA_EXECUTION_INLINE: its driver thread runs every call there); 0 for a stateless
-    /// worker handler, whose calls run on the shared instances. Informational for a Processor.
+    /// ANIRA_EXECUTION_INLINE: its driver thread runs every call there), and for a hybrid one
+    /// (ANIRA_EXECUTION_HYBRID: its driver thread's calls run there while the inference threads
+    /// run the same calls' other chunks on the shared instances); 0 for a stateless worker
+    /// handler, whose calls run on the shared instances. Informational for a Processor.
     uint32_t own_executors() const noexcept { return m_info->own_executors; }
 
     const anira_prepare_info* native() const noexcept { return m_info; }
@@ -2757,8 +2761,9 @@ private:
  * contract runs on the driver thread must carry its bit, else prepare fails with
  * ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are pre_process, post_process
  * and reset, so a processor of inference hooks alone needs no promise, unless the contract runs
- * the handler inline (Hard::execution ANIRA_EXECUTION_INLINE), which puts before_inference and
- * after_inference on the driver thread too (under ANIRA_EXECUTION_AUTO a filled hook without its
+ * the handler inline or hybrid (Hard::execution ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID),
+ * which puts before_inference and after_inference on the driver thread too (under hybrid on the
+ * inference threads at the same time; under ANIRA_EXECUTION_AUTO a filled hook without its
  * bit keeps the handler on worker instead); a promised phase that is not filled is no error. A
  * processor whose bodies are all real-time says so in one line: realtime_phases() returns phases().
  * The phase functions and reset are noexcept (an override that throws does not compile without it,
@@ -2825,7 +2830,7 @@ public:
             return anira_processor_default_post_process(ctx.native());
         }
         /// ANIRA_PHASE_BEFORE_INFERENCE, on the thread that runs the inference (an inference
-        /// thread, or the driver thread of an inline handler, which needs its bit in
+        /// thread, or the driver thread of an inline or hybrid handler, which needs its bit in
         /// realtime_phases) behind the State feed and ahead of the edge into the backend's
         /// domain. The base class does nothing.
         virtual anira_status before_inference(ProcessorContext& /*ctx*/) noexcept {
@@ -3134,7 +3139,8 @@ public:
     /// State pair, whose handlers are exclusive (PrepareInfo::exclusive at their prepare) and
     /// run on the executor their Prepared builds (PrepareInfo::own_executors 1), never on a
     /// shared slot, and for the model of an inline handler, which runs every call on its own
-    /// executor too.
+    /// executor too. A hybrid handler loads the stateless model's ordinary record with its
+    /// shared slots, beside the executor its Prepared builds.
     uint32_t instances() const noexcept { return m_info->instances; }
     /// The provider this load is for, as the pair: a provider of the enum, or
     /// ANIRA_PROVIDER_CUSTOM with the custom provider's name in the engine's own vocabulary (an
@@ -3278,7 +3284,8 @@ struct EngineTrampolines;
  * (EngineLoadInfo::model_path(row()), model_bytes(row()), the config getters on the variant),
  * and binds the slots by the names the record carries where its side has names, so every slot
  * of the plan reports ANIRA_BINDING_ENGINE. process runs on an inference thread, or on the
- * driver thread of an inline handler (Hard::execution ANIRA_EXECUTION_INLINE: inside the host's
+ * driver thread of an inline or hybrid handler (Hard::execution ANIRA_EXECUTION_INLINE or
+ * ANIRA_EXECUTION_HYBRID, whose inference threads run its other chunks at once: inside the host's
  * Hard entry, and in its prepare's warm-up pass on the preparing thread), in
  * ANIRA_PHASE_INFERENCE, over an EngineContext, on the shared instance the context names or,
  * for a call with EngineContext::own_executor(), on the executor the Prepared built as its own (the

@@ -158,7 +158,9 @@ typedef struct anira_engine_load_info {
      * on the executor their prepare builds (ANIRA_PREPARE_EXCLUSIVE and
      * anira_prepare_info.own_executors 1), never on a shared slot, and for the model of an
      * inline handler (ANIRA_EXECUTION_INLINE), which runs every call on the executor its
-     * prepare builds and gets no shared slot it would never use.
+     * prepare builds and gets no shared slot it would never use. A hybrid handler
+     * (ANIRA_EXECUTION_HYBRID) loads the stateless model's ordinary record, the worker's, with
+     * its shared slots.
      */
     uint32_t instances;
     /**
