@@ -950,6 +950,16 @@ struct Hard {
     /// file's keys of the same names. What the host must provide carries the host_ prefix.
     double host_block_min = 0;
     double host_block_max = 0;
+    /// The step between two blocks of the range, in elements of the anchor tensor
+    /// (anira_contract_hard_set_host_block_step, the contract file's "host_block_step"): the
+    /// range's blocks are its two ends and every block host_block_min + k * host_block_step
+    /// between them, and the worker latency, the inline load and verdict, hybrid's figures and
+    /// auto's time rule count exactly those. For a range of fractional blocks: audio blocks of 1
+    /// to 512 samples over a control-rate anchor at 1/2048 of the audio rate are
+    /// `.host_block_min = 1 / 2048.0, .host_block_max = 512 / 2048.0, .host_block_step =
+    /// 1 / 2048.0`. 0, the default, declares none: whole samples of the finest stream, as before
+    /// the step existed. At most the range's width; a fixed block ignores it.
+    double host_block_step = 0;
     /// The anchor's elements per second the host runs at: the sample rate for an audio anchor,
     /// sample_rate / 2048.0 for a control-rate one. The contract file's "host_rate".
     double host_rate = 0;
@@ -1066,6 +1076,8 @@ inline anira_contract* mint(const Hard& hard) {
                                      &err),
           err);
     try {
+        check(anira_contract_hard_set_host_block_step(contract, hard.host_block_step),
+              "anira_contract_hard_set_host_block_step");
         check(anira_contract_hard_set_budget(contract,
                                              hard.budget.kind(),
                                              milliseconds_of(hard.budget.value())),
@@ -1208,6 +1220,28 @@ public:
                                                           host_block_max,
                                                           host_rate),
                       "anira_contract_hard_set_host_blocks");
+        return *this;
+    }
+    /// hard_host_blocks() with the step between two blocks of the range (Hard::host_block_step):
+    /// the blocks, then the step, checked against them. For the fractional blocks of a
+    /// control-rate anchor, `hard_host_blocks(1 / 2048.0, block / 2048.0, rate / 2048.0,
+    /// 1 / 2048.0)`. @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for host blocks the rules refuse
+    /// or a step that is not finite and above 0 (0 declares none) or is wider than the range,
+    /// Error{ANIRA_ERROR_WRONG_CONTRACT} on an Async handle.
+    ContractHandle& hard_host_blocks(double host_block_min,
+                                     double host_block_max,
+                                     double host_rate,
+                                     double host_block_step) {
+        hard_host_blocks(host_block_min, host_block_max, host_rate);
+        return hard_host_block_step(host_block_step);
+    }
+    /// The step between two blocks of the range (anira_contract_hard_set_host_block_step; see
+    /// Hard::host_block_step), checked against the host blocks stored now; 0 declares none.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a step that is not finite and above 0 or
+    /// is wider than the stored range, Error{ANIRA_ERROR_WRONG_CONTRACT} on an Async handle.
+    ContractHandle& hard_host_block_step(double host_block_step) {
+        detail::check(anira_contract_hard_set_host_block_step(m_contract, host_block_step),
+                      "anira_contract_hard_set_host_block_step");
         return *this;
     }
     /// The ring dtype of one tensor under this Hard contract, by canonical name: the element
@@ -1378,6 +1412,8 @@ public:
                                                       &out.host_block_max,
                                                       &out.host_rate),
                       "anira_contract_hard_host_blocks");
+        detail::check(anira_contract_hard_host_block_step(m_contract, &out.host_block_step),
+                      "anira_contract_hard_host_block_step");
         detail::check(anira_contract_hard_warmup(m_contract, &out.warmup, &out.warmup_iterations),
                       "anira_contract_hard_warmup");
         detail::check(anira_contract_hard_on_miss(m_contract, &out.on_miss),
