@@ -756,8 +756,11 @@ TEST(LatencyCalculatorInline, TheLoadFactorIsTheMaximumOverEveryBlockOfTheRange)
                         std::max(brute,
                                  static_cast<double>(hop * completed) / static_cast<double>(block));
                 }
-                ASSERT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(hop, block_min, block_max),
-                                 brute)
+                ASSERT_DOUBLE_EQ(
+                    LatencyCalculator::inline_load_factor(static_cast<double>(hop),
+                                                          static_cast<double>(block_min),
+                                                          static_cast<double>(block_max)),
+                    brute)
                     << "hop " << hop << ", blocks " << block_min << " to " << block_max;
             }
         }
@@ -765,9 +768,9 @@ TEST(LatencyCalculatorInline, TheLoadFactorIsTheMaximumOverEveryBlockOfTheRange)
 }
 
 // The contract's forms: a fixed block of rho hops gives ceil(rho) / rho, a fractional one
-// included; a range counts every whole block from floor(host_block_min) (at least 1) to
-// ceil(host_block_max), and a range from one sample gives the hop itself (lambda = the inference
-// time over one sample's period).
+// included; a range counts its every block, a fractional smallest or largest one as the block it
+// is, so a range from a fractional block is never below that block fixed; a range from one sample
+// gives the hop itself (lambda = the inference time over one sample's period).
 TEST(LatencyCalculatorInline, TheContractsBlocksGiveTheFactor) {
     const capi::Derived derived = streams({512}, {512});
     const auto factor = [&derived](double block_min, double block_max) {
@@ -786,4 +789,15 @@ TEST(LatencyCalculatorInline, TheContractsBlocksGiveTheFactor) {
     const capi::HardContract quarter = hard_contract(0.25, 48000.0 / 2048.0, 5.0, 0.5);
     EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(control, quarter), 4.0)
         << "a block of a quarter sample completes its one hop every fourth call";
+    capi::HardContract quarter_to_half = quarter;
+    quarter_to_half.m_host_block_max = 0.5;
+    quarter_to_half.m_host_block_min = 0.25;
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(control, quarter_to_half), 4.0)
+        << "a range from a quarter sample: its smallest block, as the quarter fixed";
+    capi::HardContract quarter_to_three_halves = quarter_to_half;
+    quarter_to_three_halves.m_host_block_max = 1.5;
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(control, quarter_to_three_halves), 4.0);
+    EXPECT_DOUBLE_EQ(factor(256.0, 512.5), 2.0) << "the smallest block is the worst";
+    EXPECT_DOUBLE_EQ(factor(400.0, 512.5), 1024.0 / 512.5)
+        << "a fractional largest block of one hop and a half sample completes two hops";
 }

@@ -264,15 +264,15 @@ public:
      * block's period the inferences that block completes take, @f$\lambda / \kappa@f$
      *
      * Under inline execution the call that completes a hop runs its inference in its own
-     * callback. A block of @f$b@f$ whole samples of the reference stream (hop @f$R@f$)
-     * completes at most @f$\lceil b/R \rceil@f$ hops (a leftover holds at most @f$R - 1@f$
-     * samples), inside its own period @f$b / f_s@f$; every inference the block completes is
-     * counted, over every block the contract allows. So the inline load of a plan is its real-time
-     * factor times
-     * @f$\max_b R \lceil b/R \rceil / b@f$: for a fixed block (host_block_min equal to
-     * host_block_max, a fractional one included) @f$\lceil \rho \rceil / \rho@f$ with
-     * @f$\rho@f$ as get_block_hops() recovers it; for a range the integer form below over every
-     * whole block from @f$\max(1, \lfloor B_{min} \rfloor)@f$ to @f$\lceil B_{max} \rceil@f$.
+     * callback. A call of a block of @f$b@f$ samples of the reference stream (hop @f$R@f$)
+     * carries at most @f$\lceil b \rceil@f$ of them and completes at most
+     * @f$\lceil b/R \rceil@f$ hops (a leftover holds at most @f$R - 1@f$ samples), inside its
+     * own period @f$b / f_s@f$; every inference the block completes is counted, over every block
+     * the contract allows. So the inline load of a plan is its real-time factor times
+     * @f$\max_b R \lceil b/R \rceil / b@f$, the block of a fixed contract (host_block_min equal to
+     * host_block_max) or every block of a range from host_block_min to host_block_max, a
+     * fractional one counted as the block it is (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$
+     * the block in hops as rationalize() recovers it).
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks)
@@ -281,20 +281,22 @@ public:
     static double inline_load_factor(const capi::Derived& derived, const capi::HardContract& hard);
 
     /**
-     * @brief inline_load_factor() over the whole blocks from @p block_min to @p block_max of a
-     * stream of hop @p hop: @f$\max_b R \lceil b/R \rceil / b@f$
+     * @brief inline_load_factor() over the blocks from @p block_min to @p block_max of a stream
+     * of hop @p hop: @f$\max_b R \lceil b/R \rceil / b@f$
      *
      * On each stretch of blocks that complete the same number of hops the share falls as the
      * block grows, and from one stretch to the next the first block's share falls too, so the
-     * maximum lies at the smallest block or at the first block that completes one hop more than it
-     * (@f$b = \lceil b_{min}/R \rceil R + 1@f$, when the range has it): two evaluations.
+     * maximum lies at the smallest block or at the first block that completes one hop more than it:
+     * the whole block @f$\lceil b_{min}/R \rceil R + 1@f$, or @f$b_{max}@f$ when that is
+     * smaller (a fractional largest block a call of one sample more than those hops carries).
+     * Two evaluations; a fixed block (@p block_min equal to @p block_max) is the first alone.
      *
-     * @param hop The reference stream's hop @f$R@f$, at least 1
-     * @param block_min The smallest whole block, at least 1
-     * @param block_max The largest whole block, at least block_min
+     * @param hop The reference stream's hop @f$R@f$, a whole number of samples, at least 1
+     * @param block_min The smallest block in samples, above 0, fractional or whole
+     * @param block_max The largest block in samples, at least block_min
      * @return The factor, at least 1
      */
-    static double inline_load_factor(int64_t hop, int64_t block_min, int64_t block_max) noexcept;
+    static double inline_load_factor(double hop, double block_min, double block_max);
 
     /**
      * @brief The host block in hops, @f$\rho = B/R@f$ as a reduced fraction

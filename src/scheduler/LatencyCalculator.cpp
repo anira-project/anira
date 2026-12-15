@@ -451,37 +451,35 @@ double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
                                              const capi::HardContract& hard) {
     const double hop = anchor_hop(derived);
     if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
-    if (!(hard.m_host_block_min < hard.m_host_block_max)) {
-        // A fixed block of rho hops, a fractional one included: the call that completes a hop
-        // completes ceil(rho) of them inside the period of rho hops.
-        const Rational rho = rationalize(hard.m_host_block_max / hop);
+    // A range from host_block_min; a fixed block (or an unset minimum) is its largest block alone.
+    const double block_min =
+        hard.m_host_block_min > 0.0 && hard.m_host_block_min < hard.m_host_block_max
+            ? hard.m_host_block_min
+            : hard.m_host_block_max;
+    return inline_load_factor(hop, block_min, hard.m_host_block_max);
+}
+
+double LatencyCalculator::inline_load_factor(double hop, double block_min, double block_max) {
+    if (!(hop >= 1.0) || !(block_min > 0.0)) { return 1.0; }
+    block_max = std::max(block_max, block_min);
+    // The share of one block: the hops it completes over the block in hops, ceil(rho) / rho, in
+    // exact integers over the rational the block in hops is (a fractional block included).
+    const auto share = [hop](double block) {
+        const Rational rho = rationalize(block / hop);
         if (rho.m_numerator <= 0) { return 1.0; }
         return static_cast<double>(ceil_div(rho.m_numerator, rho.m_denominator) *
                                    rho.m_denominator) /
                static_cast<double>(rho.m_numerator);
-    }
-    const auto block_min =
-        std::max<int64_t>(static_cast<int64_t>(std::floor(hard.m_host_block_min + k_ceil_epsilon)),
-                          1);
-    const auto block_max =
-        std::max<int64_t>(static_cast<int64_t>(std::ceil(hard.m_host_block_max - k_ceil_epsilon)),
-                          block_min);
-    return inline_load_factor(std::llround(hop), block_min, block_max);
-}
-
-double LatencyCalculator::inline_load_factor(int64_t hop,
-                                             int64_t block_min,
-                                             int64_t block_max) noexcept {
-    hop = std::max<int64_t>(hop, 1);
-    block_min = std::max<int64_t>(block_min, 1);
-    block_max = std::max(block_max, block_min);
-    const auto share = [hop](int64_t block) {
-        return static_cast<double>(hop * ceil_div(block, hop)) / static_cast<double>(block);
     };
     double factor = share(block_min);
-    // The first block that completes one hop more than the smallest one.
-    const int64_t next = ceil_div(block_min, hop) * hop + 1;
-    if (next <= block_max) { factor = std::max(factor, share(next)); }
+    // The last block that completes as many hops as the smallest one, and the first after it: a
+    // call of one whole sample more, or the largest block when that lies before.
+    const Rational rho_min = rationalize(block_min / hop);
+    const double edge =
+        static_cast<double>(ceil_div(rho_min.m_numerator, rho_min.m_denominator)) * hop;
+    if (block_max > edge + k_ceil_epsilon) {
+        factor = std::max(factor, share(std::min(edge + 1.0, block_max)));
+    }
     return factor;
 }
 
