@@ -183,7 +183,9 @@ const run = async () => {
   audioNode.destroy()
 
   // A variant on a JavaScript engine joins no inline handler (#259): addVariant refuses it,
-  // naming the engine, and the handler keeps what it had.
+  // naming the engine and, the inline being forced here, worker or auto as the remedy, and the
+  // handler keeps what it had.
+  const FORCED_REMEDY = 'use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO'
   const gainJson = await (
     await fetch(new URL(`${MODELS}gain.model.json`, import.meta.url))
   ).json()
@@ -195,9 +197,11 @@ const run = async () => {
   jsVariant.destroy()
   check(
     added?.status === anira_status.ANIRA_ERROR_NOT_SUPPORTED &&
-      added.message.includes(JS_ENGINE_ID),
-    `an inline handler's addVariant of a JavaScript engine's model is ANIRA_ERROR_NOT_SUPPORTED, ` +
-      `naming the engine (${added?.message})`
+      added.message.includes(JS_ENGINE_ID) &&
+      added.message.includes(FORCED_REMEDY),
+    `a forced-inline handler's addVariant of a JavaScript engine's model is ` +
+      `ANIRA_ERROR_NOT_SUPPORTED, naming the engine and worker or auto as the remedy ` +
+      `(${added?.message})`
   )
   check(
     handler.planReport().numPlans() === plans.length &&
@@ -268,9 +272,10 @@ const run = async () => {
   check(
     forced?.status === anira_status.ANIRA_ERROR_NOT_SUPPORTED &&
       forced.message.includes(JS_ENGINE_ID) &&
-      forced.message.includes('inline'),
+      forced.message.includes('execution inline (ANIRA_EXECUTION_INLINE)') &&
+      forced.message.includes(FORCED_REMEDY),
     `a forced inline over a JavaScript engine is ANIRA_ERROR_NOT_SUPPORTED, naming the engine ` +
-      `(${forced?.message})`
+      `and worker or auto as the remedy (${forced?.message})`
   )
   jsHandler.prepare(jsContract.hardExecution(anira_execution.ANIRA_EXECUTION_AUTO))
   check(
