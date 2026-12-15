@@ -434,7 +434,7 @@
                 "ANIRA_WITH_LIBTORCH": "OFF",
                 "ANIRA_EXTRAS_MODELS_DIR": "/data/local/tmp/anira/models"
             },
-            "toolchainFile": "$env{ANDROID_NDK_LATEST_HOME}/build/cmake/android.toolchain.cmake"
+            "toolchainFile": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
         },
         {
             "name": "android-arm64-build",
@@ -447,7 +447,7 @@
                 "BUILD_SHARED_LIBS": "OFF",
                 "ANIRA_WITH_LIBTORCH": "OFF"
             },
-            "toolchainFile": "$env{ANDROID_NDK_LATEST_HOME}/build/cmake/android.toolchain.cmake"
+            "toolchainFile": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
         },
         {
             "name": "ios-simulator-tests",
@@ -461,6 +461,21 @@
                 "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0",
                 "BUILD_SHARED_LIBS": "OFF",
                 "ANIRA_WITH_LIBTORCH": "OFF"
+            }
+        },
+        {
+            "name": "ios-simulator-tests-tflite",
+            "inherits": "ios-simulator-tests",
+            "description": "iOS simulator test build of a second backend set beside ios-simulator-tests, in its own tree, so both run on one simulator boot. Backends via configure args.",
+            "binaryDir": "${sourceDir}/build/ci/ios-simulator-tflite"
+        },
+        {
+            "name": "ios-simulator-build",
+            "inherits": "ios-simulator-tests",
+            "description": "iOS simulator (arm64) library build coverage without the tests. Backends via configure args.",
+            "binaryDir": "${sourceDir}/build/ci/ios-simulator-lib",
+            "cacheVariables": {
+                "ANIRA_WITH_TESTS": "OFF"
             }
         },
         {
@@ -661,6 +676,14 @@
         {
             "name": "ios-simulator-tests",
             "configurePreset": "ios-simulator-tests"
+        },
+        {
+            "name": "ios-simulator-tests-tflite",
+            "configurePreset": "ios-simulator-tests-tflite"
+        },
+        {
+            "name": "ios-simulator-build",
+            "configurePreset": "ios-simulator-build"
         },
         {
             "name": "ios-device-build",

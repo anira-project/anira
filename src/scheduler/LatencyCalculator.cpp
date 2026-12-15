@@ -26,6 +26,20 @@ double anchor_hop(const capi::Derived& derived) noexcept {
                : 0.0;
 }
 
+/// The largest hop of the streams, the stream whose samples are the finest grid of time (every
+/// stream covers one inference's time per hop): the grid a range's smaller blocks lie on, as the
+/// worker's latency counts them (smaller_buffers_worst_case); 0 without a stream.
+double finest_hop(const capi::Derived& derived) noexcept {
+    double hop = 0.0;
+    for (const capi::DerivedSpec& spec : derived.m_inputs) {
+        hop = std::max(hop, static_cast<double>(spec.m_hop));
+    }
+    for (const capi::DerivedSpec& spec : derived.m_outputs) {
+        hop = std::max(hop, static_cast<double>(spec.m_hop));
+    }
+    return hop;
+}
+
 // Absolute tolerance for the ceilings of times measured in host blocks or hops. The
 // inputs are float milliseconds and sample rates, so anything closer to an integer than
 // this is that integer; it also keeps a value that is exactly one host block from being
@@ -456,29 +470,48 @@ double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
         hard.m_host_block_min > 0.0 && hard.m_host_block_min < hard.m_host_block_max
             ? hard.m_host_block_min
             : hard.m_host_block_max;
-    return inline_load_factor(hop, block_min, hard.m_host_block_max);
+    // The blocks of a range are whole samples of the finest stream, as the worker's latency
+    // counts them; the reference stream's own where every stream has the anchor's hop.
+    return inline_load_factor(hop,
+                              block_min,
+                              hard.m_host_block_max,
+                              std::max(finest_hop(derived), hop));
 }
 
-double LatencyCalculator::inline_load_factor(double hop, double block_min, double block_max) {
+double LatencyCalculator::inline_load_factor(double hop,
+                                             double block_min,
+                                             double block_max,
+                                             double finest_hop) {
     if (!(hop >= 1.0) || !(block_min > 0.0)) { return 1.0; }
     block_max = std::max(block_max, block_min);
     // The share of one block: the hops it completes over the block in hops, ceil(rho) / rho, in
     // exact integers over the rational the block in hops is (a fractional block included).
-    const auto share = [hop](double block) {
-        const Rational rho = rationalize(block / hop);
+    const auto share_of = [](const Rational& rho) {
         if (rho.m_numerator <= 0) { return 1.0; }
         return static_cast<double>(ceil_div(rho.m_numerator, rho.m_denominator) *
                                    rho.m_denominator) /
                static_cast<double>(rho.m_numerator);
     };
-    double factor = share(block_min);
-    // The last block that completes as many hops as the smallest one, and the first after it: a
-    // call of one whole sample more, or the largest block when that lies before.
+    // The two ends count as the blocks they are, a fractional one included.
     const Rational rho_min = rationalize(block_min / hop);
-    const double edge =
-        static_cast<double>(ceil_div(rho_min.m_numerator, rho_min.m_denominator)) * hop;
-    if (block_max > edge + k_ceil_epsilon) {
-        factor = std::max(factor, share(std::min(edge + 1.0, block_max)));
+    const Rational rho_max = rationalize(block_max / hop);
+    double factor = share_of(rho_min);
+    // The hops the smallest block completes: every block of the range up to c hops completes as
+    // many, and its share falls as it grows.
+    const int64_t hops_min = ceil_div(rho_min.m_numerator, rho_min.m_denominator);
+    if (rho_max.m_numerator <= hops_min * rho_max.m_denominator) { return factor; }
+    // Past that edge: the largest block, and the first block of the grid, c hops and one sample of
+    // the finest stream (hop H), c + 1/H hops, whose share (c + 1) H / (c H + 1) is computed in
+    // integers (a rationalised double would lose the 1/H step once c H nears 1e6). It lies in the
+    // range when c + 1/H is at most the largest block; every later block of the grid has a smaller
+    // share, from one stretch of blocks that complete as many hops to the next.
+    factor = std::max(factor, share_of(rho_max));
+    const auto finest = std::max<int64_t>(std::llround(finest_hop), 1);
+    const int64_t first_numerator = (hops_min * finest) + 1;  // over the denominator `finest`
+    if (first_numerator * rho_max.m_denominator <= rho_max.m_numerator * finest) {
+        factor = std::max(
+            factor,
+            static_cast<double>((hops_min + 1) * finest) / static_cast<double>(first_numerator));
     }
     return factor;
 }
