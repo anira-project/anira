@@ -114,6 +114,9 @@ constexpr double k_rate = 6400.0;  // a hop lasts 10 ms, the explicit budget bel
 constexpr double k_budget_ms = 1.0;
 constexpr uint32_t k_warmup = 2;  // the inferences of a plan's pass (ANIRA_WARMUP_FIXED)
 constexpr const char* k_engine = "org.example.variant_set_allocation";
+/// The same engine under a second id whose descriptor never sets
+/// ANIRA_ENGINE_FLAG_REALTIME_SAFE: a plan on it is one auto would not run inline.
+constexpr const char* k_unpromised_engine = "org.example.variant_set_allocation_unpromised";
 
 /// The gains a model of the suite can be: the factor is the index, which an entry's path spells.
 constexpr std::array<float, 8> k_factors{0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F};
@@ -191,11 +194,11 @@ anira_processor_desc hooked_processor() {
 }
 
 /// A mono stream of k_hop samples per inference on either side ("in", "out") over one entry of
-/// the engine whose path spells the model's factor.
-anira::ModelConfig gain_model(const char* factor) {
+/// `engine` whose path spells the model's factor.
+anira::ModelConfig gain_model(const char* factor, const char* engine = k_engine) {
     const auto hop = static_cast<int64_t>(k_hop);
     anira::ModelConfig model;
-    model.add_model_path(k_engine, factor);
+    model.add_model_path(engine, factor);
     model.input(anira_test::stream_tensor("in", 1, hop, hop));
     model.output(anira_test::stream_tensor("out", 1, hop, hop));
     model.max_instances(2);
@@ -204,32 +207,46 @@ anira::ModelConfig gain_model(const char* factor) {
 
 // ---- the rig ---------------------------------------------------------------------------------
 
-/// A context, a pipeline with the engine and an inference stage over `variants` under the
-/// default candidate set, with `processor` when one is given, and the handler over it, prepared
-/// in `execution` under an explicit budget with a warm-up pass of k_warmup inferences per plan
-/// (an add then runs a pass of its own, on the inference threads under worker execution and on
-/// the calling thread under inline) and with the probe of this file on its last parts.
+/// What a rig's contract and engines are beyond the defaults: the contract's execution and
+/// driver ratio, and the descriptor flags of the engine under k_engine (the one under
+/// k_unpromised_engine has none).
+struct RigOptions {
+    anira_execution m_execution = ANIRA_EXECUTION_WORKER;
+    double m_driver_ratio = 0.0;
+    uint32_t m_engine_flags = 0;
+};
+
+/// A context, a pipeline with the engine (under k_engine and k_unpromised_engine) and an
+/// inference stage over `variants` under the default candidate set, with `processor` when one is
+/// given, and the handler over it, prepared as `options` say under an explicit budget with a
+/// warm-up pass of k_warmup inferences per plan (an add then runs a pass of its own, on the
+/// inference threads under worker execution and on the calling thread under inline) and with the
+/// probe of this file on its last parts.
 class Rig {
 public:
     Rig(std::initializer_list<const anira::ModelConfig*> variants,
         anira_log_level level = ANIRA_LOG_ERROR,
         const anira_processor_desc* processor = nullptr,
-        anira_execution execution = ANIRA_EXECUTION_WORKER)
+        const RigOptions& options = {})
         : m_context(2, ANIRA_WAIT_SPIN_BACKOFF, level) {
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
-        anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
-        desc.user_data = &m_engine;
-        desc.load = gain_load;
-        desc.unload = gain_unload;
-        desc.prepare = gain_prepare;
-        desc.unprepare = gain_unprepare;
-        desc.process = gain_process;
-        anira_custom_engine* object = nullptr;
-        EXPECT_EQ(anira_custom_engine_create(k_engine, &desc, &object, &err), ANIRA_OK)
-            << err.message;
-        anira_test::add_engine(m_pipeline, object);
-        anira_custom_engine_destroy(object);
+        for (const auto& [id, flags] : {std::pair{k_engine, options.m_engine_flags},
+                                        std::pair{k_unpromised_engine, uint32_t{0}}}) {
+            anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+            desc.user_data = &m_engine;
+            desc.flags = flags;
+            desc.load = gain_load;
+            desc.unload = gain_unload;
+            desc.prepare = gain_prepare;
+            desc.unprepare = gain_unprepare;
+            desc.process = gain_process;
+            anira_custom_engine* object = nullptr;
+            EXPECT_EQ(anira_custom_engine_create(id, &desc, &object, &err), ANIRA_OK)
+                << err.message;
+            anira_test::add_engine(m_pipeline, object);
+            anira_custom_engine_destroy(object);
+        }
         std::vector<const anira_model_config*> natives;
         natives.reserve(variants.size());
         for (const anira::ModelConfig* variant : variants) { natives.push_back(variant->native()); }
@@ -250,10 +267,10 @@ public:
         anira::ContractHandle contract = anira_test::explicit_contract(static_cast<uint32_t>(k_hop),
                                                                        k_rate,
                                                                        ANIRA_MISS_ZEROS,
-                                                                       0.0,
+                                                                       options.m_driver_ratio,
                                                                        k_budget_ms,
                                                                        k_warmup);
-        contract.hard_execution(execution);
+        contract.hard_execution(options.m_execution);
         EXPECT_EQ(anira_handler_prepare(m_handler, contract.native(), &err), ANIRA_OK)
             << err.message;
         if (m_handler != nullptr) { m_handler->m_allocation_probe = probe; }
@@ -641,7 +658,7 @@ TEST(VariantSetAllocation, AnInlineDriverThreadAllocatesNothingBesideTheVariantS
     const anira::ModelConfig one = gain_model("1");
     const anira::ModelConfig two = gain_model("2");
     const anira::ModelConfig three = gain_model("3");
-    Rig rig({&one}, ANIRA_LOG_ERROR, nullptr, ANIRA_EXECUTION_INLINE);
+    Rig rig({&one}, ANIRA_LOG_ERROR, nullptr, {.m_execution = ANIRA_EXECUTION_INLINE});
     ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
 
     std::atomic<bool> stop{false};
@@ -727,14 +744,17 @@ private:
     uint64_t m_exempted = t_probe.m_exempted;
 };
 
-// One add on a rig of its own (over `processor`, or none), with the calling thread's
-// `fail_in`-th request of the call failing (0: none). A call that reports the failure must have
-// changed nothing, and the same call then goes through; a call that went through must have
-// added the variant.
-Run add_with_failing_request(uint64_t fail_in, const anira_processor_desc* processor) {
+// One add on a rig of its own (over `processor`, or none, prepared as `options` say), with the
+// calling thread's `fail_in`-th request of the call failing (0: none); the added model runs on
+// `engine`. A call that reports the failure must have changed nothing, and the same call then
+// goes through; a call that went through must have added the variant.
+Run add_with_failing_request(uint64_t fail_in,
+                             const anira_processor_desc* processor,
+                             const RigOptions& options = {},
+                             const char* engine = k_engine) {
     const anira::ModelConfig two = gain_model("2");
-    const anira::ModelConfig three = gain_model("3");
-    Rig rig({&two}, ANIRA_LOG_ERROR, processor);
+    const anira::ModelConfig three = gain_model("3", engine);
+    Rig rig({&two}, ANIRA_LOG_ERROR, processor, options);
     Stream stream(rig.h());
     stream.run(stream.round_trip(), 2.0F);
     const Snapshot before(rig);
@@ -762,7 +782,7 @@ Run add_with_failing_request(uint64_t fail_in, const anira_processor_desc* proce
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}));
     expect_hook_sources_of_added_plans(anira_handler_plan_report(rig.h()), processor != nullptr);
-    EXPECT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_plan(rig.h(), 1), ANIRA_OK);
     stream.run(stream.round_trip(), 3.0F);
     EXPECT_EQ(stream.last_factor(), 3.0F);
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
@@ -882,6 +902,33 @@ TEST(VariantSetAllocation, AnAddThatEstimatesTheHooksAndCannotAllocateChangesNot
     const anira_processor_desc processor = hooked_processor();
     const Sweep sweep = fail_each_request(
         [&processor](uint64_t nth) { return add_with_failing_request(nth, &processor); });
+    ASSERT_FALSE(HasFailure());
+    EXPECT_GE(sweep.m_failed, 32U) << "the operators of this file do not see the call";
+    EXPECT_EQ(sweep.m_failed + sweep.m_last.m_exempted, sweep.m_last.m_requests);
+    RecordProperty("requests", std::to_string(sweep.m_last.m_requests));
+    RecordProperty("requests_failed", std::to_string(sweep.m_failed));
+}
+
+// The same sweep beside an inline stream that ANIRA_EXECUTION_AUTO chose (an engine with
+// ANIRA_ENGINE_FLAG_REALTIME_SAFE, figures far below the driver ratio), adding a plan on the
+// engine without the flag: the add's pass runs on this thread, and the call also makes the two
+// Warnings of such a plan (the engine without the promise, and the plan auto would not have
+// chosen inline for), whose texts it builds whatever the log level lets through. A request that
+// fails there, as anywhere else, leaves the handler as it was.
+TEST(VariantSetAllocation, AnInlineAddThatCannotAllocateChangesNothing) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const RigOptions options{.m_execution = ANIRA_EXECUTION_AUTO,
+                             .m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO,
+                             .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE};
+    {
+        const anira::ModelConfig two = gain_model("2");
+        const Rig rig({&two}, ANIRA_LOG_ERROR, nullptr, options);
+        ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE)
+            << "auto chose worker: the sweep would not run beside an inline stream";
+    }
+    const Sweep sweep = fail_each_request([&options](uint64_t nth) {
+        return add_with_failing_request(nth, nullptr, options, k_unpromised_engine);
+    });
     ASSERT_FALSE(HasFailure());
     EXPECT_GE(sweep.m_failed, 32U) << "the operators of this file do not see the call";
     EXPECT_EQ(sweep.m_failed + sweep.m_last.m_exempted, sweep.m_last.m_requests);
