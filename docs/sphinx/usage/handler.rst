@@ -110,8 +110,9 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
   ``budget_ms``, the device's ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured and
   what the processor's inference hooks took of it (below), ``state`` (``ANIRA_PLAN_READY``, or
   ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant) and ``execution`` (``anira_execution``:
-  where the handler's inferences run, the same in every row, :ref:`usage-execution`), which
-  ``get_execution()`` (``anira_handler_get_execution``) answers too.
+  where the handler's inferences run, the same in every row, :ref:`usage-execution`; worker or
+  inline, never auto, which the prepare resolved), which ``get_execution()``
+  (``anira_handler_get_execution``) answers too.
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
   ``dtype`` and ``ring_dtype`` (0 without a ring), ``window``, ``hop`` and ``window_derived`` (0 on a
@@ -172,7 +173,10 @@ stage), and the **load** ``rt_factor / rt_parallel`` the share of that capacity 
 the call that completes a hop runs its inference in its own callback, so what counts is the share
 of a block's period the inferences that block completes take, over every block the contract
 allows: the **inline load** :math:`\lambda = \kappa \cdot \max_b P \lceil b/P \rceil / b`
-(:math:`\kappa` the real-time factor, :math:`P` the anchor's hop). A fixed block of whole hops
+(:math:`\kappa` the real-time factor, :math:`P` the anchor's hop, :math:`b` in samples of the
+anchor). The blocks :math:`b` of a range are its two ends, as they are, and every whole sample of
+the finest stream between them (the stream of the largest hop :math:`H`, a step of :math:`P/H`
+anchor samples), as the worker's latency counts a range's blocks. A fixed block of whole hops
 gives :math:`\lambda` = ``rt_factor``; a block range from 256 to 512 over a hop of 512 twice that;
 a range from 1 sample
 :math:`\lambda = T \cdot f_s`, the inference time over one sample's period (20.8 µs at 48 kHz),

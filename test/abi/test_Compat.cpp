@@ -2056,6 +2056,21 @@ TEST(AbiCompat, TheBlockingProcessIsTheOrdinaryEntry) {
     EXPECT_EQ(handler.rt_error(), ANIRA_OK) << "the ordinary entry, not the twin's refusal";
 }
 
+// The 2.x class runs on worker, as 2.x did, whatever its engines promise (#268): it sets worker
+// on the contract it builds, where the 3.x default, ANIRA_EXECUTION_AUTO, decides by the promises
+// (its PassthroughEngine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE; its processor's inference hooks
+// promise nothing, which alone would keep auto on worker today).
+TEST(AbiCompat, TheClassRunsOnWorker) {
+    const Arguments args = gain_custom_arguments(0.F);
+    v2::InferenceConfig config = make_shim(args);
+    v2::PrePostProcessor pp(config);
+    v2::InferenceHandler handler(pp, config, shim_context_config());
+    handler.prepare(v2::HostConfig(static_cast<float>(anira_test::k_block),
+                                   static_cast<float>(anira_test::k_rate)));
+    EXPECT_EQ(anira_handler_get_execution(handler.native()), ANIRA_EXECUTION_WORKER);
+    EXPECT_EQ(anira_handler_get_driver_ratio(handler.native()), 0.0);
+}
+
 // Case 13: a push-only analyser updates its Static output: the processor's atomics hold the
 // latest collected value, polled through push_data(nullptr, 0), which collects.
 TEST(AbiCompat, PushOnlyAnalyserUpdatesGetOutput) {

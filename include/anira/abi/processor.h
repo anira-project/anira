@@ -758,9 +758,11 @@ typedef struct anira_processor_desc {
      * the contract runs on the driver thread must carry its bit, else prepare fails with
      * ANIRA_ERROR_CONFIG naming the phase and realtime_phases. Under a Hard contract those are
      * pre_process, post_process and reset, and under inline execution (ANIRA_EXECUTION_INLINE)
-     * before_inference and after_inference too; under an Async contract none. A promised phase
-     * that is not filled is no error, and a NULL slot needs no bit (the default bodies are
-     * real-time by construction). The bit of any other phase is ANIRA_ERROR_INVALID_ARGUMENT at
+     * before_inference and after_inference too; under an Async contract none. Under
+     * ANIRA_EXECUTION_AUTO a filled inference hook without its bit is no error: the handler
+     * runs worker, where the hook runs on an inference thread. A promised phase that is not
+     * filled is no error, and a NULL slot needs no bit (the default bodies are real-time by
+     * construction). The bit of any other phase is ANIRA_ERROR_INVALID_ARGUMENT at
      * anira_pipeline_add_processor.
      */
     uint32_t realtime_phases;
