@@ -32,8 +32,9 @@ export type HardContractOptions = {
   /**
    * The warm-up pass at prepare (`anira_warmup_mode`, `anira::Hard::warmup`): `ANIRA_WARMUP_UNTIL_STABLE`
    * (the default) until the last four inference times agree, `ANIRA_WARMUP_FIXED` with
-   * `warmupIterations`, `ANIRA_WARMUP_NONE` (an explicit budget only). A prepare that warms up needs
-   * the pool's Workers running: `await context.ready()` first.
+   * `warmupIterations`, `ANIRA_WARMUP_NONE` (an explicit budget only). A prepare that warms up a
+   * worker handler needs the pool's Workers running: `await context.ready()` first. An inline
+   * handler's pass runs on the main thread inside `prepare` and needs no Worker (`execution`).
    */
   warmup?: number
   /** `ANIRA_WARMUP_FIXED`'s count (`anira::Hard::warmup_iterations`); default 0. */

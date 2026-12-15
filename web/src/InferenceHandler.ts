@@ -252,7 +252,10 @@ export class InferenceHandler {
    * JavaScript engine's `load` and `process` run there for the new model between the calls for
    * the playing one). The call blocks the main thread for all of it, as long as a prepare does
    * for those plans; a pass needs the Workers in their loops (`await context.ready()` first, as
-   * before a prepare). It then appends the plans behind the existing ones and publishes a new
+   * before a prepare). An add keeps the handler's execution: beside an inline stream
+   * (`getExecution()`) the new plans run inline too, their pass runs on the main thread itself and
+   * needs no Worker, and a variant with a plan on a JavaScript engine is refused (such an engine
+   * runs on the Workers alone). It then appends the plans behind the existing ones and publishes a new
    * report: read `planReport()` again (a `PlanReport` taken earlier keeps the rows it had). A
    * plan keeps its index between two prepares; a prepare numbers the plans anew and keeps the
    * variants' indices. The selection, the latency (`getLatency`) and `numEntries()` do not
@@ -277,7 +280,9 @@ export class InferenceHandler {
    * handler) or a variant without a plan; on a prepared handler also what a load failed with
    * (`ANIRA_ERROR_NO_SUCH_FILE`, `ANIRA_ERROR_MODEL_LOAD`, `ANIRA_ERROR_ENGINE`),
    * `ANIRA_ERROR_EDGE_UNREACHABLE` when no plan of the variant is within the contract's edge
-   * cost, and `ANIRA_ERROR_INVALID_STATE` when the warm-up finds no Worker inside its loop.
+   * cost, `ANIRA_ERROR_INVALID_STATE` when the warm-up finds no Worker inside its loop, and
+   * `ANIRA_ERROR_NOT_SUPPORTED` for a variant with a plan on a JavaScript engine beside an inline
+   * stream (the message names the plan, the engine and the remedy).
    * `ANIRA_ERROR_INVALID_STATE` too when called from inside a callback of a control entry of
    * this handler (a JavaScript processor's `prepare`).
    */

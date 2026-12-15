@@ -965,11 +965,13 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  *         ANIRA_ERROR_CONFIG for a rule the configuration breaks, with the offending field
  *         named in the message; ANIRA_ERROR_NOT_SUPPORTED for what this pre-release cannot do,
  *         a Buffer spec under a Hard contract included (Buffer tensors arrive with the Async
- *         contract; the message names the tensor); ANIRA_ERROR_EXTENSION_UNKNOWN or
- *         ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension on the contract, the model or a
- *         spec that this build does not know or nothing consumes; ANIRA_ERROR_NO_SUCH_FILE,
- *         ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model does not load;
- *         ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
+ *         contract; the message names the tensor), and on WebAssembly a forced
+ *         ANIRA_EXECUTION_HYBRID and a forced ANIRA_EXECUTION_INLINE over a plan on a
+ *         JavaScript engine (the message names the plan and the engine);
+ *         ANIRA_ERROR_EXTENSION_UNKNOWN or ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension on
+ *         the contract, the model or a spec that this build does not know or nothing consumes;
+ *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
+ *         does not load; ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
  *         ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop or
  *         an inference of it does not complete within 10 s; ANIRA_ERROR_EDGE_UNREACHABLE when
  *         no plan is within the contract's edge cost, every dropped plan's slots named in the
@@ -1380,9 +1382,13 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  *         plan whose buffer alignment the chunks of the playing stream do not have;
  *         ANIRA_ERROR_NOT_SUPPORTED, ANIRA_ERROR_EXTENSION_UNKNOWN and
  *         ANIRA_ERROR_EXTENSION_UNCONSUMED as anira_handler_create. On a prepared handler also
- *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
- *         does not load, the status a registered engine's prepare returned (an engine that
- *         builds no executor of its own refuses own_executors 1 beside an inline stream),
+ *         ANIRA_ERROR_NOT_SUPPORTED on WebAssembly for a variant with a plan on a JavaScript
+ *         engine beside an inline stream, which would run it on the driver thread (the message
+ *         names the plan, the engine and the remedy: under the inline ANIRA_EXECUTION_AUTO
+ *         chose, a variant without that plan or a prepare under worker), the handler left as it
+ *         was; ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a
+ *         model does not load, the status a registered engine's prepare returned (an engine
+ *         that builds no executor of its own refuses own_executors 1 beside an inline stream),
  *         ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's
  *         edge cost, ANIRA_ERROR_ENGINE when an inference of the warm-up fails, and
  *         ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its loop
