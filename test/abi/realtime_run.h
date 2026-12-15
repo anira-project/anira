@@ -9,7 +9,9 @@
 //                  output and a declared State pair, so the session is stateful and its engine
 //                  is reset at each stream's first inference and behind each variant switch), on
 //                  an engine the caller adds to the pipeline, and realtime_processor(), which
-//                  fills all five per-chunk phases and promises each.
+//                  fills all five per-chunk phases and promises each. A hybrid handler (#260)
+//                  runs the model without the State pair, which would make it inline, and drives
+//                  no twins (their wait is inside the scope of a nonblocking caller).
 //   the drive      k_run_blocks blocks of one BlockShape (1/4, 1, 3/2 and 4 hops, and #228's
 //                  sequence over a range from 1 sample to a hop) through the six Hard entries in
 //                  turn (process, process_multi, push_data with pop_data, push_data_multi with
@@ -171,34 +173,48 @@ inline anira_processor_desc realtime_processor(PhaseCounts& counts) {
 /// gain, state_in], outputs [out, peak, state_out]. "in" and "out" are a mono Streamed tensor of
 /// one hop (k_block), "gain" and "peak" Static tensors of one element, "state_in" and
 /// "state_out" a declared State pair of two elements. Equal element counts slot by slot, so the
-/// pass-through engines carry every slot.
-inline anira::ModelConfig run_model(const char* engine_id) {
+/// pass-through engines carry every slot. Without `with_state` the State pair is left out (inputs
+/// [in, gain], outputs [out, peak]): a stateless model, which hybrid execution needs (a stateful
+/// one resolves to inline), its three shared slots the pool's.
+inline anira::ModelConfig run_model(const char* engine_id, bool with_state = true) {
     anira::ModelConfig model;
     model.add_model(engine_id);
+    model.input(stream_tensor("in", 1, k_block, k_block));
+    model.input(static_tensor("gain", {1}));
+    model.output(stream_tensor("out", 1, k_block, k_block));
+    model.output(static_tensor("peak", {1}));
+    if (!with_state) {
+        model.max_instances(3);
+        return model;
+    }
     anira::TensorSpec state_in("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
     state_in.axis(0, ANIRA_AXIS_ANY, 2);
     EXPECT_EQ(anira_tensor_spec_set_state_source(state_in.native(), "state_out"), ANIRA_OK);
     anira::TensorSpec state_out("state_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
     state_out.axis(0, ANIRA_AXIS_ANY, 2);
-    model.input(stream_tensor("in", 1, k_block, k_block));
-    model.input(static_tensor("gain", {1}));
     model.input(state_in);
-    model.output(stream_tensor("out", 1, k_block, k_block));
-    model.output(static_tensor("peak", {1}));
     model.output(state_out);
     return model;
 }
 
+/// The slots of either side of run_model(): three with the State pair, two without.
+inline uint32_t run_slots(bool with_state) noexcept {
+    return with_state ? 3U : 2U;
+}
+
 /// A handler over the run's pipeline: the engine `engine_id` names, which the caller added to
-/// `pipeline` before, two variants of run_model() on it, and realtime_processor(counts). The
-/// handler copies the pipeline at create; `counts` outlives the handler.
+/// `pipeline` before, two variants of run_model(engine_id, with_state) on it, and
+/// realtime_processor(counts). The handler copies the pipeline at create; `counts` outlives the
+/// handler.
 class RunHandler {
 public:
     RunHandler(const Context& context,
                anira::Pipeline& pipeline,
                const char* engine_id,
-               PhaseCounts& counts) {
-        const anira::ModelConfig model = run_model(engine_id);
+               PhaseCounts& counts,
+               bool with_state = true)
+        : m_slots(run_slots(with_state)) {
+        const anira::ModelConfig model = run_model(engine_id, with_state);
         const anira::BackendId candidate{.struct_size = sizeof(anira_backend_id),
                                          .engine = ANIRA_ENGINE_CUSTOM,
                                          .provider = ANIRA_PROVIDER_CPU,
@@ -222,6 +238,7 @@ public:
         return anira_handler_prepare(m_handler, contract.native(), &m_err);
     }
 
+    uint32_t m_slots;  ///< the slots of either side (run_slots)
     anira_handler* m_handler = nullptr;
     anira_error m_err = ANIRA_ERROR_INIT;
 };
@@ -253,12 +270,14 @@ inline std::vector<BlockShape> block_shapes() {
 
 /// How a run's handler executes: the contract's execution, driver_ratio and driver_wait (unset:
 /// the platform's default), and whether its prepare measures (the default warm-up) or takes an
-/// explicit 5 ms budget without a pass.
+/// explicit budget of `m_budget_ms` without a pass (5 ms: under hybrid every call's batch fits half
+/// a call; 30 ms: the batch of a call of four hops is collected one call later).
 struct RunExecution {
     anira_execution m_execution = ANIRA_EXECUTION_INLINE;
     double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     std::optional<anira_wait_strategy> m_driver_wait;
     bool m_measured = false;
+    double m_budget_ms = 5.0;
 };
 
 /// The run's Hard contract over `shape` at k_rate, blocks a miss fills with zeros.
@@ -267,7 +286,7 @@ inline anira::ContractHandle run_contract(const BlockShape& shape, const RunExec
                      .host_block_max = static_cast<double>(shape.m_max),
                      .host_rate = k_rate};
     if (!run.m_measured) {
-        hard.budget = std::chrono::milliseconds(5);
+        hard.budget = std::chrono::duration<double, std::milli>(run.m_budget_ms);
         hard.warmup = ANIRA_WARMUP_NONE;
     }
     hard.on_miss = ANIRA_MISS_ZEROS;
@@ -415,12 +434,15 @@ struct DriveTally {
 /// input out (the bystanders store it), read the Static output and carry the empty tensor at
 /// the State positions. anira_handler_reset every k_reset_every blocks. Halfway it waits for
 /// the bystanders' progress, when there are bystanders. `meter` is told around every entry.
+/// `slots` is the handler's slots of either side (RunHandler::m_slots): the multi forms carry
+/// that many tensors, the State positions last.
 template <class Meter>
 DriveTally drive(anira_handler* handler,
                  const BlockShape& shape,
                  bool twins,
                  const Bystanders* bystanders,
-                 Meter& meter) {
+                 Meter& meter,
+                 uint32_t slots = 3) {
     constexpr uint32_t k_slots = 3;
     constexpr double k_timeout_ms = 5.0;
     std::vector<float> input(shape.m_max);
@@ -467,9 +489,9 @@ DriveTally drive(anira_handler* handler,
                 metered([&] {
                     return anira_handler_process_multi(handler,
                                                        inputs.data(),
-                                                       k_slots,
+                                                       slots,
                                                        outputs.data(),
-                                                       k_slots,
+                                                       slots,
                                                        counts.data());
                 });
                 break;
@@ -479,11 +501,11 @@ DriveTally drive(anira_handler* handler,
                 break;
             case 3:
                 metered(
-                    [&] { return anira_handler_push_data_multi(handler, inputs.data(), k_slots); });
+                    [&] { return anira_handler_push_data_multi(handler, inputs.data(), slots); });
                 metered([&] {
                     return anira_handler_pop_data_multi(handler,
                                                         outputs.data(),
-                                                        k_slots,
+                                                        slots,
                                                         counts.data());
                 });
                 break;
@@ -497,7 +519,7 @@ DriveTally drive(anira_handler* handler,
                     return process_multi_wait_nonblocking(handler,
                                                           inputs.data(),
                                                           outputs.data(),
-                                                          k_slots,
+                                                          slots,
                                                           counts.data(),
                                                           ANIRA_WAIT_FOREVER);
                 });
@@ -510,11 +532,11 @@ DriveTally drive(anira_handler* handler,
                 break;
             default:
                 metered(
-                    [&] { return anira_handler_push_data_multi(handler, inputs.data(), k_slots); });
+                    [&] { return anira_handler_push_data_multi(handler, inputs.data(), slots); });
                 metered([&] {
                     return pop_data_multi_wait_nonblocking(handler,
                                                            outputs.data(),
-                                                           k_slots,
+                                                           slots,
                                                            counts.data(),
                                                            ANIRA_WAIT_FOREVER);
                 });

@@ -6,7 +6,9 @@
 // handler's driver_wait whatever the context's strategy, and the four combinations of the two
 // strategies under worker execution: the driver thread's waits (the ordinary entry under a
 // ratio, the twins, the non-real-time mode, the warm-up passes of a prepare and of an add) and
-// the inference threads' waits for work, each counted (the semaphores' calls,
+// the inference threads' waits for work; and under hybrid execution (#260): the driver thread's
+// waits for the chunks the inference threads took from its calls and their pickup of the
+// tickets. Each counted (the semaphores' calls,
 // CompletionWord::polls, InferenceThread::num_blocking_waits / num_spin_waits). The ratio's wait
 // runs outside RealtimeSanitizer's scope, so these cases run under RTSan as well.
 #include <anira/abi/config.h>
@@ -663,6 +665,269 @@ TEST_P(DriverWaitCombination, TheNonRealTimeModeCollectsEveryInference) {
 INSTANTIATE_TEST_SUITE_P(
     ContextTimesDriver,
     DriverWaitCombination,
+    ::testing::Values(Combination{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_SPIN_BACKOFF},
+                      Combination{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING},
+                      Combination{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF},
+                      Combination{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_BLOCKING}),
+    [](const ::testing::TestParamInfo<Combination>& info) {
+        return "Context" + name_of(info.param.m_context) + "Driver" + name_of(info.param.m_driver);
+    });
+
+// ---- the four combinations under hybrid --------------------------------------------------------
+// The same four combinations under hybrid execution (#260): a call of four hops on a pool of
+// three, its chunks shared with the inference threads as tickets, which those threads pick up by
+// the context's strategy; the driver thread waits for the helpers' chunks its block needs by the
+// contract's driver_wait, the ordinary entry by the ratio (0.5 of a 40.96 s block at 50 Hz), a twin
+// by its timeout. A gate holds one helper's chunk (the driver thread's first chunk waits until a
+// helper has entered, so that one does), and opens it once the driver thread waits for it.
+
+namespace {
+
+/// A call of four hops.
+constexpr uint32_t k_hybrid_call = 4 * k_block;
+
+/// The gate engine for a hybrid stream: the driver thread's own calls (on the handler's own
+/// executor) are never held, but the first of an armed call waits until a helper's call has
+/// entered; the next helper's call (on a shared slot) after arming is held while the gate is
+/// closed. Every hold is bounded by k_wait_s. No real-time flag: the driver thread's calls run
+/// outside RealtimeSanitizer's scope, so its bounded hold may sleep.
+class HelperGate : public EnteringGate {
+public:
+    /// The next own call waits for one more helper's call, and the next helper's call is held.
+    void arm() noexcept {
+        m_target.store(m_entered.load() + 1);
+        m_own_waits.store(true);
+        m_hold_next.store(true);
+        m_open.store(false);
+    }
+
+    anira_status process(const anira_engine_ctx& ctx) noexcept override {
+        const auto bounded = [](const auto& condition) {
+            const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+            while (!condition() && Clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        };
+        if ((ctx.flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U) {
+            if (m_own_waits.exchange(false)) {
+                bounded([this] { return m_entered.load() >= m_target.load(); });
+            }
+        } else {
+            m_entered.fetch_add(1);
+            if (m_hold_next.exchange(false)) {
+                bounded([this] { return m_open.load(); });
+            }
+        }
+        const anira_status status = run(ctx);
+        m_calls.fetch_add(1);
+        return status;
+    }
+
+private:
+    std::atomic<bool> m_own_waits{false};
+    std::atomic<bool> m_hold_next{false};
+    std::atomic<int> m_target{0};
+};
+
+/// The mono stream of three shared slots on a helper gate, on a fresh core whose one context of
+/// three inference threads asks them for `combination.m_context`, prepared hybrid with
+/// `combination.m_driver` and the driver ratio `ratio` over calls of four hops at 50 Hz (an
+/// explicit 5 ms budget: every call's batch fits, the latency is 0).
+struct HybridRig {
+    explicit HybridRig(Combination combination, double ratio = 0.5)
+        : m_fresh(anira_test::fresh_core())
+        , m_context(3, combination.m_context)
+        , m_handler(m_context, mono_stream_model(k_block, 3), m_none, {}, m_gate.engine()) {
+        anira::ContractHandle contract =
+            explicit_contract(k_hybrid_call, k_slow_rate, ANIRA_MISS_ZEROS, ratio, 5.0, 0);
+        contract.hard_driver_wait(combination.m_driver);
+        contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+        EXPECT_EQ(m_handler.prepare(contract), ANIRA_OK) << m_handler.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(m_handler.m_handler), ANIRA_EXECUTION_HYBRID);
+        m_session = anira_test::session_of(m_handler.m_handler);
+    }
+
+    anira_handler* h() const { return m_handler.m_handler; }
+
+    uint32_t waits() const {
+        uint32_t waits = 0;
+        for (const auto& chunk : m_session->m_struct_pool) {
+            waits += chunk->m_completion.semaphore().waits();
+        }
+        return waits;
+    }
+    uint32_t releases() const {
+        uint32_t releases = 0;
+        for (const auto& chunk : m_session->m_struct_pool) {
+            releases += chunk->m_completion.semaphore().releases();
+        }
+        return releases;
+    }
+
+    ::testing::AssertionResult m_fresh;  ///< first: the core goes before the context is made
+    std::vector<anira_backend_id> m_none = custom_only();
+    Context m_context;
+    HelperGate m_gate;
+    Handler m_handler;
+    anira_test::DestroyFirst m_destroy_first{m_handler, &m_gate};
+    std::shared_ptr<anira::SessionElement> m_session;
+};
+
+/// A hybrid call's block: k_hybrid_call samples of a ramp that starts at block `index`.
+std::vector<float> hybrid_block(size_t index) {
+    return anira_test::ramp(index, k_hybrid_call);
+}
+
+class HybridDriverWaitCombination : public ::testing::TestWithParam<Combination> {};
+
+}  // namespace
+
+// A wait for a helper's chunk ends at its completion, for the ordinary entry under the ratio and
+// for a twin with a finite timeout alike: the call delivers its block. A BLOCKING driver slept on
+// a chunk's semaphore, woken by a release; a SPIN_BACKOFF driver polled and touched no semaphore.
+TEST_P(HybridDriverWaitCombination, AWaitEndsAtTheHelpersCompletion) {
+    const Combination combination = GetParam();
+    HybridRig rig(combination);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U) << "the batch fits half a call";
+    const bool blocking = combination.m_driver == ANIRA_WAIT_BLOCKING;
+    size_t index = 0;
+    for (const std::optional<double> timeout :
+         {std::optional<double>(), std::optional(k_long_ms)}) {
+        SCOPED_TRACE(timeout ? "the finite twin" : "the ordinary entry");
+        const uint32_t waits = rig.waits();
+        const uint32_t releases = rig.releases();
+        const uint32_t polls = anira::CompletionWord::polls();
+        rig.m_gate.arm();
+        Opener opener(rig.m_gate,
+                      *rig.m_session,
+                      combination.m_driver,
+                      rig.m_gate.m_entered.load() + 1);
+        const Block block = process(rig.h(), hybrid_block(++index), timeout);
+        EXPECT_TRUE(opener.in_time()) << "the driver thread waited for the held helper chunk";
+        EXPECT_EQ(block.m_status, ANIRA_OK);
+        EXPECT_EQ(block.m_out, hybrid_block(index)) << "its own inferences";
+        if (blocking) {
+            EXPECT_GT(rig.waits(), waits) << "asleep on the semaphore";
+            EXPECT_GT(rig.releases(), releases) << "released for the registered waiter";
+            EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polls nothing";
+        } else {
+            EXPECT_EQ(rig.waits(), waits) << "a spin touches no semaphore";
+            EXPECT_EQ(rig.releases(), releases);
+            EXPECT_NE(anira::CompletionWord::polls(), polls) << "the spin polled the word";
+        }
+    }
+    EXPECT_GE(rig.m_gate.m_entered.load(), 2) << "helpers ran chunks of both calls";
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+}
+
+// A twin's deadline that passes with a helper's chunk held is a miss, not a failure:
+// ANIRA_MISSED, nothing recorded, under either driver strategy. Once the chunk is done, the next
+// call discards the late samples and delivers its block exactly.
+TEST_P(HybridDriverWaitCombination, AMissedDeadlineIsAMissAndTheStreamCatchesUp) {
+    const Combination combination = GetParam();
+    HybridRig rig(combination);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    rig.m_gate.arm();
+    const Block missed = process(rig.h(), hybrid_block(1), 20.0);
+    EXPECT_EQ(missed.m_status, ANIRA_MISSED);
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK) << "a miss is not recorded";
+    if (combination.m_driver == ANIRA_WAIT_BLOCKING) {
+        EXPECT_GT(rig.waits(), 0U) << "asleep on the semaphore until the deadline";
+    } else {
+        EXPECT_EQ(rig.waits(), 0U) << "a spin touches no semaphore";
+    }
+    rig.m_gate.m_open.store(true);
+    const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+    while (rig.m_gate.m_calls.load() < 4 && Clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    const Block caught_up = process(rig.h(), hybrid_block(2), k_long_ms);
+    EXPECT_EQ(caught_up.m_status, ANIRA_OK);
+    EXPECT_EQ(caught_up.m_out, hybrid_block(2)) << "the late block discarded, this one exact";
+}
+
+// ANIRA_WAIT_FOREVER waits for every chunk in flight, the held helper's chunk included, and
+// returns with nothing left in flight.
+TEST_P(HybridDriverWaitCombination, ForeverCollectsEveryChunk) {
+    const Combination combination = GetParam();
+    HybridRig rig(combination);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    rig.m_gate.arm();
+    Opener opener(rig.m_gate, *rig.m_session, combination.m_driver, 1);
+    const Block block = process(rig.h(), hybrid_block(1), ANIRA_WAIT_FOREVER);
+    EXPECT_TRUE(opener.in_time());
+    EXPECT_EQ(block.m_status, ANIRA_OK);
+    EXPECT_EQ(block.m_out, hybrid_block(1));
+    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_EQ(rig.m_gate.m_calls.load(), 4);
+    if (combination.m_driver == ANIRA_WAIT_SPIN_BACKOFF) {
+        EXPECT_EQ(rig.waits() + rig.releases(), 0U);
+    }
+}
+
+// What does not wait calls no semaphore, in any combination: at a driver ratio of 0 a hybrid call
+// never waits (the latency holds one call more), and the chunks its helpers took are collected by
+// a later call through the completion words alone.
+TEST_P(HybridDriverWaitCombination, TheNonWaitingPathCallsNoSemaphore) {
+    const Combination combination = GetParam();
+    HybridRig rig(combination, /*ratio=*/0.0);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), k_hybrid_call) << "one call at ratio 0";
+    for (size_t index = 1; index <= 16; ++index) {
+        const Block result = process(rig.h(), hybrid_block(index), std::nullopt);
+        EXPECT_EQ(result.m_status, ANIRA_OK) << index;
+        if (index > 1) { EXPECT_EQ(result.m_out, hybrid_block(index - 1)) << index; }
+        // Each call's chunks are done before the next call (nothing races the next block).
+        const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (rig.m_gate.m_calls.load() < static_cast<int>(4 * index) && Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    EXPECT_EQ(rig.waits(), 0U);
+    EXPECT_EQ(rig.releases(), 0U);
+}
+
+// The inference threads pick a hybrid call's tickets up by the context's strategy: under the
+// context's BLOCKING every wait of an idle inference thread is on the job queue's semaphore,
+// under SPIN_BACKOFF a backoff, and tickets are served either way.
+TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeTicketsByTheContextsStrategy) {
+    const Combination combination = GetParam();
+    HybridRig rig(combination);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    using anira::scheduler::InferenceThread;
+    const uint64_t blocking = InferenceThread::num_blocking_waits();
+    const uint64_t spinning = InferenceThread::num_spin_waits();
+    const uint64_t served = InferenceThread::num_tickets_served();
+    for (size_t index = 1; index <= 16; ++index) {
+        if (index == 1) {
+            rig.m_gate.arm();
+            rig.m_gate.m_open.store(true);  // the helper is not held: its call only enters
+        }
+        const Block result = process(rig.h(), hybrid_block(index), k_long_ms);
+        ASSERT_EQ(result.m_status, ANIRA_OK) << index;
+        ASSERT_EQ(result.m_out, hybrid_block(index)) << index;
+    }
+    EXPECT_EQ(rig.m_gate.m_calls.load(), 64) << "every chunk ran once";
+    EXPECT_GT(InferenceThread::num_tickets_served(), served) << "a helper took a chunk";
+    if (combination.m_context == ANIRA_WAIT_BLOCKING) {
+        EXPECT_GT(InferenceThread::num_blocking_waits(), blocking);
+        EXPECT_EQ(InferenceThread::num_spin_waits(), spinning) << "no backoff in a BLOCKING pool";
+    } else {
+        EXPECT_GT(InferenceThread::num_spin_waits(), spinning);
+        EXPECT_EQ(InferenceThread::num_blocking_waits(), blocking)
+            << "no semaphore wait in a SPIN_BACKOFF pool";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ContextTimesDriver,
+    HybridDriverWaitCombination,
     ::testing::Values(Combination{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_SPIN_BACKOFF},
                       Combination{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING},
                       Combination{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF},

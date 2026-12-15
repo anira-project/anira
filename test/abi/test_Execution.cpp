@@ -503,14 +503,24 @@ void take_the_run(anira_test::RunHandler& handler, const anira_test::RunExecutio
         SCOPED_TRACE(shape.m_name);
         ASSERT_EQ(handler.prepare(anira_test::run_contract(shape, run)), ANIRA_OK)
             << handler.m_err.message;
+        // A hybrid run's shapes of at most one hop a call resolve to inline (#260).
+        const anira_execution resolved =
+            run.m_execution == ANIRA_EXECUTION_HYBRID && shape.m_max <= anira_test::k_block
+                ? ANIRA_EXECUTION_INLINE
+                : run.m_execution;
+        EXPECT_EQ(anira_handler_get_execution(handler.m_handler), resolved);
         for (const anira_plan_info& row : rows_of(handler.m_handler)) {
-            EXPECT_EQ(row.execution, static_cast<uint32_t>(run.m_execution));
+            EXPECT_EQ(row.execution, static_cast<uint32_t>(resolved));
             EXPECT_NE(row.engine_flags & ANIRA_ENGINE_FLAG_REALTIME_SAFE, 0U);
         }
         const anira_test::Bystanders bystanders(handler.m_handler);
         anira_test::NoMeter meter;
-        const anira_test::DriveTally tally =
-            anira_test::drive(handler.m_handler, shape, inline_execution, &bystanders, meter);
+        const anira_test::DriveTally tally = anira_test::drive(handler.m_handler,
+                                                               shape,
+                                                               inline_execution,
+                                                               &bystanders,
+                                                               meter,
+                                                               handler.m_slots);
         EXPECT_EQ(tally.m_failed, 0U) << "the first failure: " << tally.m_first_failure;
         if (inline_execution) { EXPECT_EQ(tally.m_missed, 0U); }
         EXPECT_GT(bystanders.switches(), 0);
@@ -1214,6 +1224,41 @@ TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
             {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5, .m_driver_wait = wait});
     }
     EXPECT_GT(engine.m_calls.load(), 0);
+}
+
+// Hybrid execution (#260) is inside the scope up to its wait: the run without the State pair (a
+// stateful model resolves to inline) on a context of three inference threads, whose calls of four
+// hops hand their chunks to the inference threads as tickets and run the rest on the driver
+// thread's own executor, the promising engine's calls inside the scope; the wait for the helpers'
+// chunks is outside it, under either driver_wait. With every batch inside half a call (5 ms, d = 0)
+// and with one call later (30 ms, d = 1). Without the twins, whose wait a nonblocking caller would
+// bring into the scope.
+TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
+    const Context context(3);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context,
+                                   pipeline,
+                                   anira_test::k_realtime_engine_id,
+                                   counts,
+                                   /*with_state=*/false);
+    const uint64_t served = anira::scheduler::InferenceThread::num_tickets_served();
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
+        for (const double budget_ms : {5.0, 30.0}) {
+            SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
+            SCOPED_TRACE(budget_ms);
+            take_the_run(handler,
+                         {.m_execution = ANIRA_EXECUTION_HYBRID,
+                          .m_driver_wait = wait,
+                          .m_budget_ms = budget_ms});
+        }
+    }
+    EXPECT_GT(engine.m_calls.load(), 0);
+    EXPECT_GT(counts.m_before_inference.load(), 0);
+    EXPECT_GT(anira::scheduler::InferenceThread::num_tickets_served(), served)
+        << "the inference threads took chunks of the driver thread's calls";
 }
 
 // ---- failures --------------------------------------------------------------------------------
