@@ -16,7 +16,9 @@
  * worklet's lie at the low end of the stack region each was started on (__wasm_init_tls in
  * _emscripten_wasm_worker_initialize, which the worklet's boot runs too, libwebaudio.js). So it is
  * distinct per running thread, never 0, set up when the thread starts (nothing is allocated at the
- * first read), and read without a system call, a lock or a JavaScript import.
+ * first read), and read without a system call, a lock or a JavaScript import. Natively the read
+ * stays the thread id: a first access to thread-local storage may allocate there (on macOS, and
+ * for a dlopen'ed library), which no ANIRA_NONBLOCKING path may.
  */
 
 #include <anira/abi/export.h>
