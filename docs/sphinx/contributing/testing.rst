@@ -107,6 +107,11 @@ the ruleset in the repository settings):
 - **What the queue requires:** the ``<name> result`` contexts of the branch's ruleset, each made by
   the ``result`` job at the bottom of its workflow. The ruleset is authoritative, and the branches'
   rulesets need not be identical.
+- **A macOS runner that never comes:** on a pull request, ``build_test result`` and
+  ``mobile result`` pass when the only job that did not succeed is a macOS leg (or the iOS job)
+  that GitHub cancelled before it started because no hosted runner picked it up (ci-actions'
+  ``aggregate-result``, ``TOLERATE_UNSTARTED_LABELS``). In the merge queue, a dispatched run and
+  ``on_tag``, every job must succeed.
 
 Sanitizers
 ----------
