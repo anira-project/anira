@@ -279,9 +279,9 @@ void check_contract(const anira_contract& contract,
             "it; set the warmup to ANIRA_WARMUP_UNTIL_STABLE (the default) or ANIRA_WARMUP_FIXED "
             "with iterations > 0, or set an explicit budget (ANIRA_BUDGET_EXPLICIT)");
     }
-    if (hard->m_wait_ratio < 0.0) {
-        config_error("contract: wait_ratio must not be negative (got " +
-                     std::to_string(hard->m_wait_ratio) + ")");
+    if (!valid_driver_ratio(hard->m_driver_ratio)) {
+        config_error("contract: driver_ratio must be ANIRA_DRIVER_RATIO_AUTO or from 0 to 1 (got " +
+                     std::to_string(hard->m_driver_ratio) + ")");
     }
     // The ring dtype rules: a ring exists on a Streamed tensor only, and it holds the
     // spec's dtype as is (nothing in anira converts), unless a processor of the pipeline fills the

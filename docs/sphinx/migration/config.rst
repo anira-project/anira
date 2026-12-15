@@ -81,8 +81,9 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
        :ref:`usage-budget-warmup`; the default is ``ANIRA_WARMUP_UNTIL_STABLE``). Every executor
        still runs one inference when it is made.
    * - ``anira::InferenceConfig::blocking_ratio``
-     - ``hard.wait_ratio`` (``anira_contract_hard_set_wait_ratio``); consumed by the ``_wait``
-       twins with ``ANIRA_WAIT_CONTRACT``.
+     - ``hard.driver_ratio`` (``anira_contract_hard_set_driver_ratio``), one-to-one from 0 to 1; a
+       ratio above 1 is clamped to 1 with a Warning. The ordinary ``process`` and ``pop_data``
+       wait by it (:ref:`usage-ratio-wait`).
    * - ``anira::InferenceConfig::session_exclusive_processor``
      - ``cfg.state(ANIRA_MODEL_STATEFUL)`` (``anira_model_config_set_state``).
    * - ``anira::InferenceConfig::num_parallel_processors``
@@ -200,7 +201,7 @@ key path in ``anira_error::message``.
    * - ``session_exclusive_processor``
      - ``"state": "stateful"``.
    * - ``max_inference_time``, ``warm_up``, ``blocking_ratio``
-     - Held back as a Hard contract (``budget {"ms"}``, ``warmup {"fixed"}``, ``wait_ratio``)
+     - Held back as a Hard contract (``budget {"ms"}``, ``warmup {"fixed"}``, ``driver_ratio``)
        that ``anira_model_config_take_legacy_contract`` hands out once;
        ``anira_contract_from_json`` on the same document yields it directly. A ``warm_up``
        the file leaves out is ``warmup {"fixed": 0}``, the 2.x default, so the contract

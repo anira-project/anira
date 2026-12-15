@@ -451,7 +451,7 @@ TEST(AbiCompatConfig, TheConstructorUpgradesLikeTheDocument) {
     EXPECT_EQ(actual.warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(actual.warmup_iterations, 1U);
     EXPECT_EQ(actual.on_miss, ANIRA_MISS_ZEROS);
-    EXPECT_DOUBLE_EQ(actual.wait_ratio, expected.wait_ratio);
+    EXPECT_DOUBLE_EQ(actual.driver_ratio, expected.driver_ratio);
     EXPECT_EQ(actual.host_block_max, 0U) << "no host blocks: the handler's prepare sets them";
     EXPECT_TRUE(actual.ring_dtypes.empty());
     EXPECT_TRUE(actual.latencies.empty());
@@ -471,6 +471,25 @@ TEST(AbiCompatConfig, TheGettersFollowTheArguments) {
          }) {
         SCOPED_TRACE(name);
         expect_getters_of(args, make_shim(args));
+    }
+}
+
+// blocking_ratio is the contract's driver_ratio one-to-one up to 1 (#264): the class's legacy
+// contract carries it, and the class reads it back; a ratio above 1 waited past the block's
+// period, and is clamped to 1 (the upgrade's Warning, test_DriverRatio).
+TEST(AbiCompatConfig, TheBlockingRatioIsTheDriverRatioUpToOne) {
+    Arguments args;
+    args.m_rows = {{v2::CUSTOM, "placeholder"}};
+    args.m_shapes = {{{{1, 1, 512}}, {{1, 1, 512}}}};
+    args.m_in_sizes = {512};
+    args.m_out_sizes = {512};
+    for (const auto& [given, expected] :
+         {std::pair{0.F, 0.0}, std::pair{0.25F, 0.25}, std::pair{1.F, 1.0}, std::pair{1.5F, 1.0}}) {
+        SCOPED_TRACE(given);
+        args.m_blocking_ratio = given;
+        const v2::InferenceConfig shim = make_shim(args);
+        EXPECT_DOUBLE_EQ(shim.hard().driver_ratio, expected);
+        EXPECT_FLOAT_EQ(shim.m_blocking_ratio, static_cast<float>(expected));
     }
 }
 
@@ -1823,7 +1842,8 @@ TEST(AbiCompat, AMissedBlockZeroesTheStaticRequest) {
     open.store(true);
 }
 
-// The 2.x blocking ratio is the block rule through the shim's twins (ANIRA_WAIT_CONTRACT): with
+// The 2.x blocking ratio is the block rule through the C handler's ordinary entry under the
+// contract's driver_ratio (#264; the alpha's shim took the twin with ANIRA_WAIT_CONTRACT): with
 // the latency at one block, a process whose block an earlier inference completed returns it
 // without waiting for its own inference, which the gate holds (no semaphore wait); the next
 // process, whose block that inference is, waits for it up to the ratio's share of its block and
@@ -1922,7 +1942,7 @@ TEST(AbiCompat, LatencyFiguresFollowTheClosedForm) {
         Shim shim(gain_custom_arguments(ratio));
         shim.prepare();
         const std::vector<unsigned> c = shim.m_handler.get_latency_vector();
-        // The closed form at 512 samples, 48 kHz and a 5 ms budget: one hop without a wait
+        // The closed form at 512 samples, 48 kHz and a 5 ms budget: one hop without a driver
         // ratio, ratio 1 waits for the inference in the block and needs none.
         EXPECT_EQ(c, (std::vector<unsigned>{ratio == 0.F ? 512U : 0U, 0U}));
         ASSERT_EQ(c.size(), 2U);
@@ -1999,6 +2019,41 @@ TEST(AbiCompat, PopDataWithDeadlineReturnsByTheDeadline) {
         EXPECT_LE(c, anira_test::k_block);
         if (ratio > 0.F) { EXPECT_EQ(c, 0U) << "ratio 1 has no latency: nothing is primed to pop"; }
     }
+}
+
+// Case 12b: the blocking process is the C handler's ordinary entry (#264), which waits by the
+// contract's driver_ratio (the blocking_ratio), no longer the _wait twin the alpha called with
+// ANIRA_WAIT_CONTRACT. The seam: on a context without inference threads the twin refused with
+// ANIRA_ERROR_INVALID_STATE, which rt_error() recorded; the ordinary entry waits to its deadline
+// (half a block, about 5 ms), misses the block (nothing runs the inference: the ratio 0.5 leaves
+// no latency) and records nothing.
+TEST(AbiCompat, TheBlockingProcessIsTheOrdinaryEntry) {
+    const Arguments args = gain_custom_arguments(0.5F);
+    v2::InferenceConfig config = make_shim(args);
+    v2::PrePostProcessor pp(config);
+    v2::InferenceHandler handler(pp, config, shim_context_config(0));
+    handler.prepare(v2::HostConfig(static_cast<float>(anira_test::k_block),
+                                   static_cast<float>(anira_test::k_rate)));
+    EXPECT_EQ(handler.get_latency(0), 0U) << "the ratio covers the inference";
+    // Two blocks: the session's two structs, which nothing frees here (a third block would be
+    // a dropped hop, ANIRA_ERROR_CAPACITY).
+    for (size_t k = 1; k <= 2; ++k) {
+        const std::vector<float> in = anira_test::ramp(k);
+        std::vector<float> out(anira_test::k_block, -1.F);
+        const float gain = 1.F;
+        float static_out = -1.F;
+        const std::array<const float*, 1> in_ch{in.data()};
+        const std::array<float*, 1> out_ch{out.data()};
+        const std::array<const float*, 1> gain_ch{&gain};
+        const std::array<float*, 1> static_ch{&static_out};
+        const std::array<const float* const*, 2> ins{in_ch.data(), gain_ch.data()};
+        const std::array<float* const*, 2> outs{out_ch.data(), static_ch.data()};
+        std::array<size_t, 2> num_in{anira_test::k_block, 1};
+        std::array<size_t, 2> num_out{anira_test::k_block, 1};
+        handler.process(ins.data(), num_in.data(), outs.data(), num_out.data());
+        EXPECT_EQ(num_out[0], 0U) << "block " << k << ": no thread ran the inference";
+    }
+    EXPECT_EQ(handler.rt_error(), ANIRA_OK) << "the ordinary entry, not the twin's refusal";
 }
 
 // Case 13: a push-only analyser updates its Static output: the processor's atomics hold the

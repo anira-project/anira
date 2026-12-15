@@ -109,7 +109,7 @@ public:
     /**
      * @brief Prepares the session for the Hard contract it reads
      *
-     * Sizes the session for the contract's host blocks, budget and wait ratio (Core::
+     * Sizes the session for the contract's host blocks, budget and driver ratio (Core::
      * prepare_session()), with the caller's latencies and the element type of every send and
      * receive ring named per slot, and readies the copy path. This method must be called
      * before processing begins, and again whenever the contract changes.
@@ -201,9 +201,12 @@ public:
      * miss. The delivered path is safe for any description: the input is read completely
      * before an output is written.
      *
-     * None of them allocates. process_nowait(), push_data() and pop_data() never wait and
-     * are real-time safe; process_wait(), pop_data_wait() and the deadline form of pop_data()
-     * wait, and process() waits when the contract has a wait ratio.
+     * None of them allocates. process_nowait(), pop_data_nowait() and push_data() never wait
+     * and are real-time safe. process() and pop_data(), the ordinary Hard entries' stems, are
+     * the two nowait stems unless the resolved driver ratio is above 0 and the call requests a
+     * Streamed output (waits_by_ratio()): then they wait for the call's block, up to the
+     * ratio's share of its period. process_wait(), pop_data_wait() and the deadline form of
+     * pop_data() wait.
      *
      * The plan table. Every stem that submits a chunk stamps it from a published version of
      * the session's plan table, read through a lease (SessionElement::claim_plans). `plans` is
@@ -217,7 +220,7 @@ public:
     ///@{
 
     /**
-     * @brief A read lease on the session's plan table for one call of the driving thread
+     * @brief A read lease on the session's plan table for one call of the driver thread
      *
      * SessionElement::claim_plans(): what a C entry claims before its stem, holds until it
      * returns, and passes the stem as `plans` (`&lease->data()`).
@@ -234,8 +237,8 @@ public:
      * Pushes the input, registers the output demand, submits the block and collects the
      * results that have completed (Core::new_data_request(), which never waits) before
      * popping; a block that has not completed is delivered through the miss policy
-     * (set_miss_policy()) and counted as missing. The 3.x path's process form; process() is
-     * this when the contract's wait ratio is 0.
+     * (set_miss_policy()) and counted as missing. What process() runs when the call does not
+     * wait (waits_by_ratio()), and what a _wait twin runs without an inference thread.
      *
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
@@ -259,13 +262,15 @@ public:
      * waits without limit by the every-chunk rule (Core::wait_for_every_chunk()): every chunk
      * in flight is collected, this call's included. Either way a
      * chunk is waited for by Core::wait_for_chunk(), which re-checks that an inference thread
-     * runs (Core::WaitOutcome::NoThread otherwise).
+     * runs (Core::WaitOutcome::NoThread otherwise), unless `waiter` is the driver ratio's.
      *
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
      * @param budget How long to wait at most (duration::max() = without limit)
      * @param outcome How the wait ended
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
+     * @param waiter Whose wait (Core::Waiter): Explicit for a _wait twin, DriverRatio for the
+     * ordinary entry's wait (process()), finite budgets only
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Not real-time safe for as long as it waits.
@@ -274,7 +279,8 @@ public:
                                const anira_tensor* outputs,
                                std::chrono::steady_clock::duration budget,
                                Core::WaitOutcome& outcome,
-                               const SessionElement::PlanTable* plans = nullptr);
+                               const SessionElement::PlanTable* plans = nullptr,
+                               Core::Waiter waiter = Core::Waiter::Explicit);
 
     /**
      * @brief Pushes input to the inference pipeline for asynchronous processing
@@ -294,19 +300,39 @@ public:
     void push_data(const anira_tensor* inputs, const SessionElement::PlanTable* plans = nullptr);
 
     /**
-     * @brief Pops processed output from the inference pipeline (non-blocking)
+     * @brief Pops processed output from the inference pipeline without waiting
      *
      * The output side of the decoupled push/pop pattern: collects what has completed and
      * pops, without waiting. On a generator session (no streamable input) this is the pull
      * that drives inference: the requested number of samples on the reference output is added
      * to the demand and one inference is submitted per postprocess_output_size demanded
-     * samples, before results are collected.
+     * samples, before results are collected. What pop_data() runs when the call does not wait
+     * (waits_by_ratio()), and what a _wait twin runs without an inference thread.
      *
      * @param outputs One tensor per output slot (see "The tensor stems")
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Real-time safe: allocates nothing, never waits.
+     */
+    const size_t* pop_data_nowait(const anira_tensor* outputs,
+                                  const SessionElement::PlanTable* plans = nullptr);
+
+    /**
+     * @brief The ordinary pop: pop_data_nowait(), or under the driver ratio a wait for the block
+     *
+     * When the call waits (waits_by_ratio(): a resolved driver ratio above 0 and a Streamed
+     * output requested) this is pop_data_wait() with ratio_budget(), the deadline counted from
+     * the call's start, as the driver ratio's wait (Core::Waiter::DriverRatio), the outcome
+     * dropped; otherwise pop_data_nowait(), which reads no clock. The stem of
+     * anira_handler_pop_data and anira_handler_pop_data_multi.
+     *
+     * @param outputs One tensor per output slot (see "The tensor stems")
+     * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
+     * @return The delivered count per output slot (0 on a miss)
+     *
+     * @note Real-time safe when it does not wait; its wait runs outside RealtimeSanitizer's
+     * scope (Core::wait_for_chunk).
      */
     const size_t* pop_data(const anira_tensor* outputs,
                            const SessionElement::PlanTable* plans = nullptr);
@@ -329,24 +355,33 @@ public:
     const size_t* pop_data_wait(const anira_tensor* outputs,
                                 std::chrono::steady_clock::duration budget,
                                 Core::WaitOutcome& outcome,
-                                const SessionElement::PlanTable* plans = nullptr);
+                                const SessionElement::PlanTable* plans = nullptr,
+                                Core::Waiter waiter = Core::Waiter::Explicit);
 
     /**
-     * @brief The 2.x process call over host tensors: the dispatcher on the contract's wait
-     * ratio
+     * @brief The ordinary process call: process_nowait(), or under the driver ratio a wait for
+     * the block
      *
-     * With a wait ratio above 0 this is process_wait() with the budget of
-     * contract_wait_budget() (the block's own duration times the ratio, waited for on the
-     * semaphore) and the outcome dropped; without one it is process_nowait(). The tensors
-     * pass through as they are.
+     * When the call waits (waits_by_ratio(): a resolved driver ratio above 0 and a Streamed
+     * output requested) this is process_wait() with ratio_budget(), the ratio's share of the
+     * call's block on the reference stream, the deadline counted from the call's start, as the
+     * driver ratio's wait (Core::Waiter::DriverRatio: bounded by its deadline, whether an
+     * inference thread is in its loop or not), the outcome dropped: the wait the latency was
+     * sized for. Otherwise it is process_nowait(), which reads no clock. The stem of
+     * anira_handler_process and anira_handler_process_multi; the tensors pass through as they
+     * are.
      *
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
+     * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
      * @return The delivered count per output slot (0 on a miss)
      *
-     * @note Real-time safe without a wait ratio; with one it waits up to the budget.
+     * @note Real-time safe when it does not wait; its wait runs outside RealtimeSanitizer's
+     * scope (Core::wait_for_chunk).
      */
-    const size_t* process(const anira_tensor* inputs, const anira_tensor* outputs);
+    const size_t* process(const anira_tensor* inputs,
+                          const anira_tensor* outputs,
+                          const SessionElement::PlanTable* plans = nullptr);
 
     /**
      * @brief The 2.x deadline pop over host tensors
@@ -354,7 +389,7 @@ public:
      * Registers the output demand (a generator is submitted here), then waits until
      * `wait_until` for the block on the session's semaphore by the block rule
      * (wait_for_block(); time_point::max() is no deadline: every chunk in flight) and pops.
-     * A session without a wait ratio has no semaphore to wait on: nothing is waited for and
+     * A session without a driver ratio has no semaphore to wait on: nothing is waited for and
      * nothing is collected, the call pops what the receive rings hold, and the site
      * RtSite::WaitWithoutSemaphore records it once. The 2.x
      * face's deadline pop; pop_data_wait() is the 3.x form, which waits by either primitive
@@ -370,20 +405,48 @@ public:
                            std::chrono::steady_clock::time_point wait_until);
 
     /**
-     * @brief The wait of one process call under the contract's wait ratio
+     * @brief Whether an ordinary call waits for its block (process(), pop_data())
      *
-     * The contract's wait ratio times the reference block's duration: `shape[1]` of the
-     * anchored tensor over the contract's host_rate, truncated to whole microseconds. What a
-     * waiting entry computes before it calls process_wait(). The process forms only: a pop has no
-     * input block to measure.
+     * The session's resolved driver ratio is above 0 and the call requests a Streamed output
+     * (requests_stream(): a Streamed output slot with `shape[1]` above 0, in its ring dtype). A
+     * call that requests none (a push, a sink's process, a multi form that pops nothing) never
+     * waits in an ordinary entry; its chunks are collected by later calls. Whether an
+     * inference thread is inside its loop does not matter: the wait is bounded by its deadline,
+     * and a host thread that pumps anira_inference_thread_execute may complete the chunks
+     * meanwhile. Loads the output counts of the call.
      *
-     * @param inputs One tensor per input slot
+     * @param outputs One tensor per output slot
+     * @return Whether the call waits
+     */
+    bool waits_by_ratio(const anira_tensor* outputs) noexcept;
+
+    /**
+     * @brief The wait of one ordinary call under the driver ratio: the ratio's share of the
+     * call's block
+     *
+     * The resolved driver ratio times the duration of the call's block on the reference stream
+     * at the contract's host_rate, truncated to whole microseconds. The call's block is
+     * `shape[1]` of its reference tensor (the anchored input, or the anchored output of a
+     * generator) when the call carries it; a call that does not (a pop of an input-driven
+     * session, a multi form that leaves the anchored slot out) takes the reference block the
+     * last call that carried it moved (m_reference_block, 0 before the first). Either is capped at
+     * host_block_max. So a host that runs blocks of 64 samples under a range up to 1024 waits a
+     * share of 64 samples, as the latency calculation's beta counts it, never of 1024.
+     *
+     * @param inputs One tensor per input slot, or NULL for a pop
      * @param outputs One tensor per output slot
      * @return The wait budget
      */
-    std::chrono::steady_clock::duration contract_wait_budget(
-        const anira_tensor* inputs,
-        const anira_tensor* outputs) const noexcept;
+    std::chrono::steady_clock::duration ratio_budget(const anira_tensor* inputs,
+                                                     const anira_tensor* outputs) const noexcept;
+
+    /**
+     * @brief How many ordinary calls took the driver ratio's wait since the session's prepare
+     *
+     * A test seam: process() and pop_data() count each call that waits_by_ratio() sent to the
+     * waiting stem, before the wait. Driver thread only.
+     */
+    uint64_t ratio_waits() const noexcept { return m_ratio_waits; }
 
     ///@}
 
@@ -577,7 +640,7 @@ public:
      *
      * When enabled, every collection (Core::collect_next()) blocks the calling thread until
      * every pending inference for this session completes, instead of returning
-     * early (a wait ratio of 0) or giving up at a deadline (a wait ratio above 0).
+     * early (a driver ratio of 0) or giving up at a deadline (a driver ratio above 0).
      * This means process()/pop_data() always yield complete output -- never a
      * dropped/zero-filled chunk -- at the cost of an unbounded wait, so it is
      * intended for offline rendering (e.g. bounce-to-disk), not the live audio
@@ -727,8 +790,8 @@ private:
                             const std::vector<SlotCopy>& slots,
                             std::vector<size_t>& counts) noexcept;
 
-    /// The arithmetic of contract_wait_budget() for a reference block of `reference_samples`.
-    std::chrono::steady_clock::duration wait_budget_of(size_t reference_samples) const noexcept;
+    /// The arithmetic of ratio_budget() for a block of `block` elements of the reference stream.
+    std::chrono::steady_clock::duration ratio_budget_of(double block) const noexcept;
 
     /**
      * @brief The block rule: the wait of every call with a deadline
@@ -745,12 +808,15 @@ private:
      * is not waited for)
      * @param deadline The call's start plus its budget
      * @param formed The chunks this call formed (what a call without a Streamed output waits for)
+     * @param waiter Whose wait (Core::Waiter): a twin's or the 2.x deadline pop's (Explicit), or
+     * the ordinary entry's under the driver ratio
      * @return Done (the block is deliverable, or nothing more can arrive), Deadline (a chunk the
-     * block needs was not done by the deadline: a miss), NoThread
+     * block needs was not done by the deadline: a miss), NoThread (an Explicit wait only)
      */
     Core::WaitOutcome wait_for_block(const anira_tensor* outputs,
                                      Core::Deadline deadline,
-                                     size_t formed);
+                                     size_t formed,
+                                     Core::Waiter waiter = Core::Waiter::Explicit);
 
     /**
      * @brief Whether the running call's block is deliverable now
@@ -844,8 +910,15 @@ private:
 
     // The copy state of the tensor stems: sized and filled by prepare(), never resized on the
     // driver thread.
-    std::vector<SlotCopy> m_input_slots;       ///< Per input slot
-    std::vector<SlotCopy> m_output_slots;      ///< Per output slot
+    std::vector<SlotCopy> m_input_slots;   ///< Per input slot
+    std::vector<SlotCopy> m_output_slots;  ///< Per output slot
+    /// The reference block the last call that carried the reference tensor moved (process,
+    /// push or pop of the anchored slot, in elements of its stream), what ratio_budget() takes
+    /// for a call that does not carry it; 0 before the first such call of a prepare. Driver
+    /// thread only.
+    size_t m_reference_block = 0;
+    /// The calls process() and pop_data() sent to the driver ratio's wait (ratio_waits()).
+    uint64_t m_ratio_waits = 0;
     std::vector<size_t> m_input_counts;        ///< Per input slot: the request of the running call
     std::vector<size_t> m_output_counts;       ///< Per output slot: the request, then the delivered
                                                ///< count; what the tensor stems return

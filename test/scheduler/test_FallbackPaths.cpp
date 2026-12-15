@@ -41,12 +41,12 @@ anira_tensor planar_block(float* const* channels, size_t samples) {
 }
 
 // The mono pass-through of one block per inference, prepared with the 2.x configuration's
-// 10 ms budget and `wait_ratio`.
-anira::ContractHandle contract_of(double wait_ratio = 0.0) {
+// 10 ms budget and `driver_ratio`.
+anira::ContractHandle contract_of(double driver_ratio = 0.0) {
     return anira_test::explicit_contract(k_block,
                                          anira_test::k_rate,
                                          ANIRA_MISS_ZEROS,
-                                         wait_ratio,
+                                         driver_ratio,
                                          /*budget_ms=*/10.0);
 }
 
@@ -81,7 +81,8 @@ TEST(FallbackPaths, NonRealtimeIsRefusedWhenNoInferenceThreadCouldSatisfyIt) {
 TEST(FallbackPaths, DeadlinePopUsesTheBlockingPathWhenABlockingRatioIsSet) {
     const anira_test::Context context(2);
     anira_test::Handler handler(context, anira_test::mono_stream_model());
-    ASSERT_EQ(handler.prepare(contract_of(/*wait_ratio=*/0.5)), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(handler.prepare(contract_of(/*driver_ratio=*/0.5)), ANIRA_OK)
+        << handler.m_err.message;
 
     std::vector<float> input(k_block, 0.75F);
     std::vector<float> output(k_block, 0.F);

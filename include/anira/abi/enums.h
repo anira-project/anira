@@ -597,10 +597,11 @@ typedef enum anira_delivery {
 #define ANIRA_WAIT_FOREVER (-1.0)
 
 /**
- * @brief timeout_ms sentinel of the _wait twins: wait_ratio times the block duration (the v2
- * blocking_ratio).
+ * @brief driver_ratio sentinel and default (anira_contract_hard_set_driver_ratio): the share
+ * left to the handler's execution, resolved when the handler is prepared: 0, no wait,
+ * under worker execution.
  */
-#define ANIRA_WAIT_CONTRACT (-2.0)
+#define ANIRA_DRIVER_RATIO_AUTO (-1.0)
 
 /**
  * @brief Who owns the device a descriptor names.

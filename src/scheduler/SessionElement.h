@@ -86,7 +86,7 @@ struct HardContract;
  * model config of its variant, what the validator derived for it under the contract
  * (capi::Derived: every tensor's extents, hop and channel count, the anchor, the
  * statefulness) and the contract's Hard half (capi::HardContract: the host blocks, the budget, the
- * wait ratio). The handler installs the three before it builds the session and keeps them
+ * driver ratio). The handler installs the three before it builds the session and keeps them
  * until the session is released.
  *
  * @note Each session has a unique ID and maintains its own processing state
@@ -231,7 +231,7 @@ public:
      * @brief Prepares the session for the Hard contract it reads
      *
      * Calculates the latencies, sizes the ring of every Streamed slot in its stream port and
-     * builds the chunks, for the contract's host blocks, budget and wait ratio. This method must
+     * builds the chunks, for the contract's host blocks, budget and driver ratio. This method must
      * be called before the session can process audio data. The host block in hops is stored
      * in m_block_hops and whether an input streams in m_input_driven, for the real-time path.
      *
@@ -327,9 +327,9 @@ public:
     bool reference_is_input() const noexcept;
     size_t reference_slot() const noexcept;
     /// Whether a wait for a chunk sleeps on the chunk's semaphore (CompletionWord::wait_until):
-    /// the contract's wait ratio is above 0. Without one a wait polls the chunk's completion
-    /// word with the backoff (Core::wait_for_chunk). Every path that does not wait reads the
-    /// word alone, whatever this says.
+    /// the contract's resolved driver ratio is above 0. Without one a wait polls the chunk's
+    /// completion word with the backoff (Core::wait_for_chunk). Every path that does not wait reads
+    /// the word alone, whatever this says.
     bool uses_semaphore() const noexcept;
     /// Whether the model carries state from one inference to the next (capi::Derived::
     /// m_stateful: a stateful model or a declared State pair): the session runs one inference
@@ -1129,7 +1129,7 @@ public:
     // data race between those two threads, so this needs real synchronization.
     std::atomic<bool> m_is_non_real_time{false};  ///< True forces every collection to
                                                   ///< block until each pending inference
-                                                  ///< completes, ignoring the wait ratio
+                                                  ///< completes, ignoring the driver ratio
                                                   ///< and any deadline, trading real-time
                                                   ///< safety for complete, deterministic
                                                   ///< output (see Core::collect_next).

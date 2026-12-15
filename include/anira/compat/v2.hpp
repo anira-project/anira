@@ -810,7 +810,7 @@ public:
     float m_max_inference_time = 0;              ///< ms, the legacy contract's explicit budget
     unsigned m_warm_up = 0;                      ///< the legacy contract's fixed warm-up count
     bool m_session_exclusive_processor = false;  ///< the model's state is STATEFUL
-    float m_blocking_ratio = 0;                  ///< the legacy contract's wait ratio
+    float m_blocking_ratio = 0;                  ///< the legacy contract's driver ratio (at most 1)
     unsigned m_num_parallel_processors = 0;      ///< the model's max_instances (2.x's default for
                                                  ///< ANIRA_INSTANCES_AUTO); 1 when exclusive
 
@@ -861,8 +861,8 @@ public:
         return copy;
     }
     /// The legacy Hard contract read back: the explicit budget (max_inference_time), the fixed
-    /// warm-up, the wait ratio (blocking_ratio), ANIRA_MISS_ZEROS; no host blocks, which the
-    /// handler's prepare sets.
+    /// warm-up, the driver ratio (blocking_ratio, clamped to 1), ANIRA_MISS_ZEROS; no host
+    /// blocks, which the handler's prepare sets.
     /// @throws Error{ANIRA_ERROR_INVALID_STATE} on an empty configuration.
     anira::Hard hard() const {
         if (!m_legacy.has_value()) {
@@ -1266,7 +1266,11 @@ private:
                              "anira_contract_hard_budget");
         m_max_inference_time = static_cast<float>(budget_ms);
         m_warm_up = legacy.warmup_iterations;
-        m_blocking_ratio = static_cast<float>(legacy.wait_ratio);
+        // The contract's driver_ratio, which the upgrade set from blocking_ratio (clamped to 1);
+        // a document without the key leaves it ANIRA_DRIVER_RATIO_AUTO, 2.x's 0 under worker.
+        m_blocking_ratio = legacy.driver_ratio == ANIRA_DRIVER_RATIO_AUTO
+                               ? 0.F
+                               : static_cast<float>(legacy.driver_ratio);
         m_session_exclusive_processor = model.state() == ANIRA_MODEL_STATEFUL;
         // 2.x ran a session-exclusive configuration on one processor whatever the count said;
         // a count left to the pool (ANIRA_INSTANCES_AUTO, what a document without the key
@@ -1986,12 +1990,15 @@ struct Context {
  * left in the other slots); a block above the HostConfig buffer size (ceil of it, scaled to each
  * stream) is refused, nothing moves and rt_error() reports ANIRA_ERROR_INVALID_ARGUMENT (2.x kept
  * its tail); push_data never waits, pop_data with a deadline polls on a handler
- * without a blocking ratio; process under a blocking ratio and pop_data with a deadline wait for
- * their own block alone, from the start of the call (2.x waited for every inference in flight,
- * from after the submit): an inference the block does not need is collected by a later call,
- * its Static output with it, unless it is done by then; set_non_realtime still waits for every
- * inference, and is never refused (a wait without an inference
- * loop fails the call instead, which rt_error() reports); set_inference_backend of a backend
+ * without a blocking ratio; the blocking ratio is the contract's driver_ratio (at most 1, a
+ * larger one clamped with a Warning), under which process and pop_data wait for a requested
+ * stream's block in the C handler's ordinary entries, as every 3.x host's do; process under a
+ * blocking ratio and pop_data with a deadline wait for their own block alone, from the start of
+ * the call (2.x waited for every inference in flight, from after the submit): an inference the
+ * block does not need is collected by a later call, its Static output with it, unless it is done
+ * by then; set_non_realtime still waits for every inference, and is never refused (a wait without
+ * an inference loop fails the call instead, which rt_error() reports); set_inference_backend of a
+ * backend
  * without a plan keeps the selection and logs; get_num_inference_threads is the pool size, 0 until
  * the first prepare in the process; every failure is an anira::Error.
  *
@@ -2150,9 +2157,10 @@ public:
         take_inputs(input_data, num_input_samples);
         present_outputs(output_data, num_output_samples);
         anira_status status = ANIRA_OK;
-        bool waited = false;
-        if (m_non_realtime.load(std::memory_order_relaxed)) {
-            waited = true;
+        // A blocking_ratio is the contract's driver_ratio, under which the ordinary entry waits
+        // for the block itself: only set_non_realtime takes the twin.
+        const bool waited = m_non_realtime.load(std::memory_order_relaxed);
+        if (waited) {
             status = anira_handler_process_multi_wait(m_handler,
                                                       m_inputs.data(),
                                                       num_slots(m_inputs),
@@ -2160,15 +2168,6 @@ public:
                                                       num_slots(m_outputs),
                                                       m_delivered.data(),
                                                       ANIRA_WAIT_FOREVER);
-        } else if (m_blocking) {
-            waited = true;
-            status = anira_handler_process_multi_wait(m_handler,
-                                                      m_inputs.data(),
-                                                      num_slots(m_inputs),
-                                                      m_outputs.data(),
-                                                      num_slots(m_outputs),
-                                                      m_delivered.data(),
-                                                      ANIRA_WAIT_CONTRACT);
         } else {
             status = anira_handler_process_multi(m_handler,
                                                  m_inputs.data(),
@@ -2312,8 +2311,7 @@ private:
         , m_config(inference_config)
         , m_pp(pp_processor)
         , m_model(inference_config.model_config_copy())
-        , m_processor(std::make_shared<LegacyProcessor>(pp_processor))
-        , m_blocking(inference_config.m_blocking_ratio > 0.F) {
+        , m_processor(std::make_shared<LegacyProcessor>(pp_processor)) {
         bool has_custom_row = false;
         for (uint32_t e = 0; e < m_model.model_count(); ++e) {
             has_custom_row = has_custom_row || names(m_model.model_engine(e), CUSTOM);
@@ -2711,7 +2709,6 @@ private:
     /// A set_inference_backend met another one inside the C handler and stored nothing
     /// (select): the driver thread applies m_requested with its next block.
     std::atomic<bool> m_reselect{false};
-    bool m_blocking = false;       ///< the configuration's blocking_ratio is above 0
     bool m_caller_engine = false;  ///< the CUSTOM row runs the caller's engine
     InferenceBackend m_initial_backend = CUSTOM;
     std::vector<InferenceBackend> m_plan_backend;  ///< per plan of the last report

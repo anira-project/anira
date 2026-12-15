@@ -941,7 +941,7 @@ private:
     std::chrono::nanoseconds m_value;
 };
 
-/// The real-time stream: host blocks, budget, warmup, miss policy, wait ratio.
+/// The real-time stream: host blocks, budget, warmup, miss policy, driver ratio.
 struct Hard {
     /// The host blocks: the smallest and largest block the host passes per call, in elements of
     /// the model's anchor tensor (ModelConfig::anchor), both 0 (unset) or both finite and > 0,
@@ -965,7 +965,15 @@ struct Hard {
     /// must be declared ANIRA_NONBLOCKING.
     anira_miss_fn miss_fn = nullptr;
     void* miss_user_data = nullptr;
-    double wait_ratio = 0;  ///< v2 blocking_ratio
+    /// The share of each host block's period the driver thread may spend on inference, waiting
+    /// for it (anira_contract_hard_set_driver_ratio, the contract file's "driver_ratio"):
+    /// ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is prepared (0 under
+    /// worker execution; InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1.
+    /// Above 0 the process and pop entries wait for a requested Streamed block up to that share
+    /// of the call's own block's period (a call that does not carry the anchored slot: of the
+    /// block the last one that did moved), and the latency is sized for that wait. The 2.x
+    /// blocking_ratio.
+    double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// The ring dtype per Streamed tensor by canonical name (anira_contract_hard_set_ring_dtype;
     /// the spec's dtype for every tensor not named): the element type of the host's samples, set
     /// only where it differs from the model's and a converting processor goes with it.
@@ -1043,8 +1051,8 @@ inline anira_contract* mint(const Hard& hard) {
               "anira_contract_hard_set_on_miss");
         check(anira_contract_hard_set_miss_fn(contract, hard.miss_fn, hard.miss_user_data),
               "anira_contract_hard_set_miss_fn");
-        check(anira_contract_hard_set_wait_ratio(contract, hard.wait_ratio),
-              "anira_contract_hard_set_wait_ratio");
+        check(anira_contract_hard_set_driver_ratio(contract, hard.driver_ratio),
+              "anira_contract_hard_set_driver_ratio");
         for (const auto& [name, dtype] : hard.ring_dtypes) {
             check(anira_contract_hard_set_ring_dtype(contract, name.c_str(), dtype),
                   "anira_contract_hard_set_ring_dtype");
@@ -1222,9 +1230,11 @@ public:
                       "anira_contract_hard_set_miss_fn");
         return *this;
     }
-    ContractHandle& hard_wait_ratio(double ratio) {
-        detail::check(anira_contract_hard_set_wait_ratio(m_contract, ratio),
-                      "anira_contract_hard_set_wait_ratio");
+    /// The driver ratio (anira_contract_hard_set_driver_ratio): ANIRA_DRIVER_RATIO_AUTO or a
+    /// share from 0 to 1; see Hard::driver_ratio.
+    ContractHandle& hard_driver_ratio(double ratio) {
+        detail::check(anira_contract_hard_set_driver_ratio(m_contract, ratio),
+                      "anira_contract_hard_set_driver_ratio");
         return *this;
     }
     /// The state of a variant switch (anira_contract_hard_set_variant_state); see
@@ -1328,8 +1338,8 @@ public:
                       "anira_contract_hard_on_miss");
         detail::check(anira_contract_hard_miss_fn(m_contract, &out.miss_fn, &out.miss_user_data),
                       "anira_contract_hard_miss_fn");
-        detail::check(anira_contract_hard_wait_ratio(m_contract, &out.wait_ratio),
-                      "anira_contract_hard_wait_ratio");
+        detail::check(anira_contract_hard_driver_ratio(m_contract, &out.driver_ratio),
+                      "anira_contract_hard_driver_ratio");
         const uint32_t num_ring_dtypes = anira_contract_hard_num_ring_dtypes(m_contract);
         for (uint32_t i = 0; i < num_ring_dtypes; ++i) {
             const char* name = nullptr;
@@ -1824,7 +1834,7 @@ public:
     /// Whether from_json/from_file read a 2.x document.
     bool upgraded() const noexcept { return m_upgraded; }
     /// The Hard contract a 2.x upgrade held back (max_inference_time, warm_up,
-    /// blocking_ratio); once, and only after an upgrade.
+    /// blocking_ratio as its driver_ratio); once, and only after an upgrade.
     std::optional<ContractHandle> take_legacy_contract() {
         anira_contract* contract = nullptr;
         detail::check(anira_model_config_take_legacy_contract(m_config, &contract),
@@ -3993,21 +4003,26 @@ private:
  * empty element (a rank of 1 or more with an extent of 0; a value-initialised Tensor{} has
  * rank 0 and is not empty) that leaves its slot out. `delivered` receives the samples written
  * per output (one count for the single forms, one per output slot for the multi forms), or is
- * NULL. The _wait twins wait for the inference the call needs, up to timeout_ms or with
- * ANIRA_WAIT_CONTRACT / ANIRA_WAIT_FOREVER; they are not nonblocking. A finite timeout counts from
- * the start of the call and ends once the call's block is deliverable (a call without a Streamed
- * output: once the inferences it submitted are collected); ANIRA_WAIT_FOREVER collects every
- * inference in flight.
+ * NULL. The process and pop entries wait for their block under a driver ratio above 0
+ * (Hard::driver_ratio, get_driver_ratio()) when the call requests a Streamed output, up to that
+ * share of the block's period, outside RealtimeSanitizer's scope; at 0, the default under worker
+ * execution, and for a push or a call that requests no Streamed output they never wait and read
+ * no clock. The _wait twins wait for the inference the call needs, up to timeout_ms (0 or more,
+ * or ANIRA_WAIT_FOREVER; any other negative value or NaN is ANIRA_ERROR_INVALID_ARGUMENT); they
+ * are not nonblocking. A finite timeout counts from the start of the call and ends once the
+ * call's block is deliverable (a call without a Streamed output: once the inferences it
+ * submitted are collected); ANIRA_WAIT_FOREVER collects every inference in flight.
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
- * set_plan, set_variant, set_backend, get_plan, get_latency and get_latencies, which are
- * [thread-safe] (the three setters and get_plan nonblocking); the _wait twins ([any-thread,
- * blocking]). prepare, add_variant, remove_variant and the destructor are the handler's control
- * entries: each blocks its caller, they take turns on one handler, and none is called from the
- * driver thread or from inside a callback of another (an engine's load or prepare, a processor's
- * prepare: ANIRA_ERROR_INVALID_STATE). prepare and the destructor need the driver thread to
- * have stopped calling; add_variant and remove_variant are made to run beside it.
+ * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_latency and get_latencies,
+ * which are [thread-safe] (the three setters, get_plan and get_driver_ratio nonblocking); the
+ * _wait twins ([any-thread, blocking]). prepare, add_variant, remove_variant and the destructor
+ * are the handler's control entries: each blocks its caller, they take turns on one handler, and
+ * none is called from the driver thread or from inside a callback of another (an engine's load
+ * or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). prepare and the destructor need
+ * the driver thread to have stopped calling; add_variant and remove_variant are made to run
+ * beside it.
  */
 class InferenceHandler {
 public:
@@ -4053,7 +4068,8 @@ public:
     /// anira_handler_num_entries: the chunks that can be in flight at once.
     uint32_t num_entries() const noexcept { return anira_handler_num_entries(m_handler); }
 
-    // Hard entries: never wait.
+    // Hard entries: wait only under a driver ratio above 0, for a call that requests a Streamed
+    // output (see the class comment).
     anira_status process(const Tensor& in,
                          uint32_t in_slot,
                          const Tensor& out,
@@ -4190,6 +4206,11 @@ public:
     }
     uint32_t get_plan() const noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_plan(m_handler);
+    }
+    /// anira_handler_get_driver_ratio: the driver ratio the last prepare resolved from its
+    /// contract (Hard::driver_ratio); ANIRA_DRIVER_RATIO_AUTO while unprepared.
+    double get_driver_ratio() const noexcept ANIRA_NONBLOCKING {
+        return anira_handler_get_driver_ratio(m_handler);
     }
     /// anira_handler_set_variant: the variant the next chunk runs, on the backend that runs now:
     /// the plan of `variant` (its position in the list Pipeline::add_inference took) on the
