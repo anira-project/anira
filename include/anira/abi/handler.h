@@ -1454,16 +1454,16 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * The wait follows the chunks' completion words, runs outside RealtimeSanitizer's scope
  * (the wait alone; the non-real-time mode's wait is not exempt), and is bounded by its
  * deadline whether or not an inference thread is inside its loop: a host thread that
- * pumps anira_inference_thread_execute may complete the block meanwhile (on a context
- * without pool threads anira_handler_prepare logs a Warning for a ratio above 0). Each
- * handler's ratio is its own: several handlers on one driver thread may each spend their
- * share of every block. The entry stays ANIRA_NONBLOCKING: a host that sets a ratio
- * above 0 accepts a wait of that share of each block on its thread. An inline handler
- * (ANIRA_EXECUTION_INLINE) never waits: the call runs the inferences it completes on the
- * handler's own executor, after every pre_process of the call and before it collects, so
- * the block it pops is its own inferences' and nothing it does reads a clock on success;
- * it takes their time on the host's thread instead (the plan's verdict,
- * anira_rt_verdict).
+ * lends itself through anira_inference_thread_execute may complete the block meanwhile
+ * (on a context that starts no inference threads of its own anira_handler_prepare logs a
+ * Warning for a ratio above 0). Each handler's ratio is its own: several handlers on one
+ * driver thread may each spend their share of every block. The entry stays
+ * ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of that share of
+ * each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE) never waits: the
+ * call runs the inferences it completes on the handler's own executor, after every
+ * pre_process of the call and before it collects, so the block it pops is its own
+ * inferences' and nothing it does reads a clock on success; it takes their time on the
+ * host's thread instead (the plan's verdict, anira_rt_verdict).
  * @param handler The handler.
  * @param in The input block of in_slot: a host tensor of the logical shape [channels, samples]
  *        in the slot's dtype, planar, read by strides or packed; shape[1] is the number of

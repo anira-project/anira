@@ -390,9 +390,9 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
         EXPECT_GE(huge.m_elapsed, std::chrono::milliseconds(100)) << "it waited for the stall";
     }
     {
-        // The ordinary pop under driver_ratio 1 waits driver_ratio x host_block_max / host_rate
-        // (where the alpha's pop twin took ANIRA_WAIT_CONTRACT): about the block's duration on
-        // a stalled block.
+        // The ordinary pop of a generator under driver_ratio 1 waits driver_ratio x its own block
+        // (the request on the anchored output) / host_rate, where the alpha's pop twin took
+        // ANIRA_WAIT_CONTRACT: about the block's duration on a stalled block.
         SleepingParamFillEngine generator;
         generator.m_first_sleep_us = 1000000;
         generator.m_sleep_us = 1000000;

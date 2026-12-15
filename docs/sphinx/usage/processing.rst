@@ -287,10 +287,11 @@ block when the call requests a Streamed output:
   it is delivered, where at 0 the latency holds a block more;
 - a call that requests no Streamed output (a push, a sink's ``process``, a ``_multi`` form that pops
   nothing) never waits; later calls collect its inferences, and only a ``_wait`` twin waits for it;
-- the wait is made whether or not a pool thread is inside its loop, bounded by its deadline: a host
-  thread that runs ``anira_inference_thread_run_loop`` or pumps ``anira_inference_thread_execute``
-  meanwhile can complete the inference. On a context without pool threads ``prepare`` logs a Warning
-  for a ratio above 0; without any such host thread every block waits to its deadline and misses.
+- the wait is made whether or not an inference thread is inside its loop, bounded by its deadline:
+  a host thread that lends itself through ``anira_inference_thread_execute`` meanwhile can complete
+  the inference. On a context that starts no inference threads of its own ``prepare`` logs a Warning
+  for a ratio above 0; without a host thread that lends itself (``anira_inference_thread_run_loop``
+  or ``anira_inference_thread_execute``) every block waits to its deadline and misses.
 
 The entries keep ``ANIRA_NONBLOCKING``: setting a ratio above 0 is the host's decision to accept a
 wait of that share of every block on its thread. The wait sleeps on the inference's semaphore (on
