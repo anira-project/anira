@@ -1086,12 +1086,15 @@ void check_buffer_specs(const anira_model_config& model) {
 // checked against where its phases run. Every filled phase the contract runs on the driver
 // thread must carry its bit. Under a Hard contract (the only contract of this pre-release)
 // those are pre_process, post_process and reset (the reset right before the first pre_process
-// of a new stream); under inline execution (`inline_execution`) before_inference and
-// after_inference join them, since the driver thread runs a call's inferences, hooks included.
+// of a new stream); under inline execution (the resolved execution of `hard`) before_inference
+// and after_inference join them, since the driver thread runs a call's inferences, hooks
+// included.
 // Under worker execution the two hooks run on an inference thread and need no promise. The
 // default bodies are real-time by construction, so a NULL slot needs nothing, and a promised
 // phase that is not filled is no error. anira's own side stays real-time whatever the bits say.
-void check_realtime_phases(const anira::capi::ProcessorCarrier* processor, bool inline_execution) {
+void check_realtime_phases(const anira::capi::ProcessorCarrier* processor,
+                           const anira::capi::HardContract& hard) {
+    const bool inline_execution = anira::capi::runs_on_driver_thread(hard);
     if (processor == nullptr) { return; }
     const anira_processor_desc& desc = processor->desc();
     struct DriverPhase {
@@ -1808,22 +1811,27 @@ void build_plans(anira_handler& handler, const anira::capi::HardContract& hard) 
     }
 }
 
-// The Warning of an inline prepare whose plans run on engines without the real-time promise
+// The Warning of an inline handler whose plans run on engines without the real-time promise
 // (ANIRA_ENGINE_FLAG_REALTIME_SAFE in the loaded model's flags, SessionElement::PlanSlot::
 // m_realtime_safe): the contract forced inline, so they run, and one record names every such
 // plan, since their reset and process run on the driver thread with nothing promised, outside
-// RealtimeSanitizer's scope (Core::run_inference). Nothing when every engine promised.
-void warn_unpromised_engines([[maybe_unused]] const anira_handler& handler) {
+// RealtimeSanitizer's scope (Core::call_engine). `entry` names the entry that built the plans
+// (a prepare, or an add beside the playing stream), `session` is the session that holds their
+// slots in the order of `rows`, and `first` the dense index of the first row. Nothing when every
+// engine promised.
+void warn_unpromised_engines([[maybe_unused]] const char* entry,
+                             [[maybe_unused]] const anira::SessionElement& session,
+                             [[maybe_unused]] const std::vector<anira::capi::Plan>& rows,
+                             [[maybe_unused]] size_t first) {
 #ifdef ENABLE_LOGGING
-    const anira::SessionElement& session = handler.m_manager->session();
     std::string plans;
     size_t count = 0;
-    for (size_t plan = 0; plan < session.m_plans.size() && plan < handler.m_plans.size(); ++plan) {
+    for (size_t plan = 0; plan < session.m_plans.size() && plan < rows.size(); ++plan) {
         const std::shared_ptr<anira::SessionElement::PlanSlot>& slot = session.m_plans[plan];
         if (slot == nullptr || slot->m_realtime_safe) { continue; }
-        const anira_plan_info& info = handler.m_plans[plan].m_info;
+        const anira_plan_info& info = rows[plan].m_info;
         plans += count++ == 0 ? "" : ", ";
-        plans += std::to_string(plan) + " (" +
+        plans += std::to_string(first + plan) + " (" +
                  anira::capi::backend_label(static_cast<anira_engine>(info.engine),
                                             info.engine_id != nullptr ? info.engine_id : "",
                                             static_cast<anira_provider>(info.provider),
@@ -1832,10 +1840,10 @@ void warn_unpromised_engines([[maybe_unused]] const anira_handler& handler) {
     }
     if (count == 0) { return; }
     ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                      "anira_handler_prepare: execution inline on %s without "
-                      "ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan%s %s: the engine's reset and process "
-                      "run on the driver thread, where they may allocate, lock or block, outside "
-                      "RealtimeSanitizer's scope",
+                      "%s: execution inline on %s without ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan%s "
+                      "%s: the engine's reset and process run on the driver thread, where they "
+                      "may allocate, lock or block, outside RealtimeSanitizer's scope",
+                      entry,
                       count == 1 ? "an engine" : "engines",
                       count == 1 ? "" : "s",
                       plans.c_str());
@@ -2700,7 +2708,7 @@ void log_plan_measurement(const std::string& subject,
                           const char* pass_ran,
                           const anira::capi::Derived& form,
                           const anira::capi::HardContract& hard) {
-    const bool inline_execution = info.execution == static_cast<uint32_t>(ANIRA_EXECUTION_INLINE);
+    const bool inline_execution = anira::capi::runs_on_driver_thread(hard);
     const double load = inline_execution ? inline_load_of(info.rt_factor, form, hard)
                                          : info.rt_factor / static_cast<double>(info.rt_parallel);
     // The figure the verdict reads: the load of the plan's parallel inferences, or the inline load
@@ -3132,7 +3140,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                                            snapshot.hard()->m_execution);
     const anira::capi::HardContract& hard = *snapshot.hard();
     check_buffer_specs(model);
-    check_realtime_phases(processor, anira::capi::runs_on_driver_thread(hard));
+    check_realtime_phases(processor, hard);
     const anira::RingDtypes ring_dtypes = anira::capi::ring_dtypes_of(snapshot, model);
     check_host_blocks(hard);
     check_miss_policy(hard, model, derived, ring_dtypes);
@@ -3232,7 +3240,12 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     build_plans(handler, prepared_hard);
     // A forced inline execution runs on every engine, and warns about each one that does not
     // promise real-time safety.
-    if (anira::capi::runs_on_driver_thread(prepared_hard)) { warn_unpromised_engines(handler); }
+    if (anira::capi::runs_on_driver_thread(prepared_hard)) {
+        warn_unpromised_engines("anira_handler_prepare",
+                                handler.m_manager->session(),
+                                handler.m_plans,
+                                0);
+    }
 
     // The session sized for an inference time: the session's prepare (its structs, its rings in
     // their stream ports, the latency), the processor bound to it, and what the driver thread
@@ -4049,6 +4062,11 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
 
     warn_added_latency(handler, live, variant);
     log_added_plans(handler, live, plans, figures.m_measurements, first_index);
+    // The added plans run in the handler's execution: inline, an engine without the promise is
+    // named as at the prepare.
+    if (anira::capi::runs_on_driver_thread(hard)) {
+        warn_unpromised_engines("anira_handler_add_variant", built, plans, first_index);
+    }
 
     // The last thing that can fail: what the commit publishes and the room it writes into.
     StagedAddition staged = stage_added_plans(handler, built, plans);
