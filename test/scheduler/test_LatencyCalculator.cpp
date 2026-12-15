@@ -767,6 +767,48 @@ TEST(LatencyCalculatorInline, TheLoadFactorIsTheMaximumOverEveryBlockOfTheRange)
     }
 }
 
+// A range's blocks lie on the grid the worker's latency counts them on: whole samples of the
+// finest stream (the largest hop). Over a reference stream of hop 1 beside an output of hop H the
+// grid is 1/H of a reference sample, and the brute force over every block of that grid between
+// the range's ends equals the factor; on a reference stream that is the finest it is one sample.
+TEST(LatencyCalculatorInline, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
+    for (const int64_t finest : {1, 2, 3, 4, 8, 2048}) {
+        for (int64_t min_steps = 1; min_steps <= 3 * finest; ++min_steps) {
+            for (int64_t max_steps = min_steps; max_steps <= 3 * finest; ++max_steps) {
+                double brute = 0.0;
+                for (int64_t steps = min_steps; steps <= max_steps; ++steps) {
+                    const int64_t completed = (steps + finest - 1) / finest;
+                    brute = std::max(
+                        brute,
+                        static_cast<double>(finest * completed) / static_cast<double>(steps));
+                }
+                const double grid = 1.0 / static_cast<double>(finest);
+                ASSERT_DOUBLE_EQ(
+                    LatencyCalculator::inline_load_factor(1.0,
+                                                          static_cast<double>(min_steps) * grid,
+                                                          static_cast<double>(max_steps) * grid,
+                                                          grid),
+                    brute)
+                    << "finest hop " << finest << ", blocks " << min_steps << " to " << max_steps
+                    << " of its samples";
+            }
+            if (finest > 8) { break; }  // the audio hop: the smallest blocks alone
+        }
+    }
+    // Through the contract: a latent input of hop 1 beside an audio output of hop 2048, a range
+    // from 3/4 to 3/2 of a latent sample. The first block past one hop is one audio sample more
+    // (2049/2048 hops, two inferences), not a whole latent sample more.
+    const capi::Derived derived = streams({1}, {2048});
+    capi::HardContract hard = hard_contract(1.5, 48000.0 / 2048.0, 5.0, 0.5);
+    hard.m_host_block_min = 0.75;
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, hard), 4096.0 / 2049.0);
+    const capi::Derived reference_finest = streams({512}, {256});
+    capi::HardContract range = hard_contract(1024.0, 48000.0, 5.0, 0.5);
+    range.m_host_block_min = 400.0;
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(reference_finest, range), 1024.0 / 513.0)
+        << "the reference stream is the finest: one sample of it";
+}
+
 // The contract's forms: a fixed block of rho hops gives ceil(rho) / rho, a fractional one
 // included; a range counts its every block, a fractional smallest or largest one as the block it
 // is, so a range from a fractional block is never below that block fixed; a range from one sample
