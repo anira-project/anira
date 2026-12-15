@@ -5,8 +5,9 @@
  * engine (process, query, and the crossing behind a model's unload) on one Hard handler, driving
  * the inference queue itself with anira_inference_thread_execute, catches a throwing hook in the
  * trampoline, and receives a log record through the JavaScript log hook; a forced hybrid
- * execution is refused at prepare (#260). Exit code 0 on success; every failed check prints one
- * line.
+ * execution is refused at prepare (#260), and so is a forced inline over the JavaScript engine
+ * (#259), which auto runs on the inference threads. Exit code 0 on success; every failed check
+ * prints one line.
  */
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
@@ -455,6 +456,18 @@ static void check_pipeline(void) {
     check(anira_handler_prepare(handler, contract, &err) == ANIRA_ERROR_NOT_SUPPORTED,
           "a forced hybrid is refused on WebAssembly");
     check(strstr(err.message, "hybrid") != NULL, "the refusal names hybrid");
+    /* Nor a forced inline over a JavaScript engine (#259): its calls cross into the registry of
+       an inference thread's realm, which the driver thread does not have. */
+    check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE),
+                 NULL,
+                 "anira_contract_hard_set_execution");
+    err = ANIRA_ERROR_INIT;
+    check(anira_handler_prepare(handler, contract, &err) == ANIRA_ERROR_NOT_SUPPORTED,
+          "a forced inline over a JavaScript engine is refused on WebAssembly");
+    check(strstr(err.message, SMOKE_ENGINE_ID) != NULL && strstr(err.message, "inline") != NULL,
+          "the refusal names inline and the JavaScript engine");
+    check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_WORKER,
+          "a refused prepare leaves the handler unprepared");
     check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_AUTO),
                  NULL,
                  "anira_contract_hard_set_execution");

@@ -3251,8 +3251,9 @@ void log_auto_execution([[maybe_unused]] anira_execution execution,
                    why.c_str());
 }
 
-// A plan as auto's records name it: its entry, its variant in a pipeline of several, and its
-// backend (`key`, the plan of `variant`'s derivation), the words the plan report's row carries.
+// A plan as auto's records name it, and the web's refusal of a forced inline over a JavaScript
+// engine (refuse_javascript_engines_inline): its entry, its variant in a pipeline of several, and
+// its backend (`key`, the plan of `variant`'s derivation), the words the plan report's row carries.
 // Never a dense index: before the build the edge cost may still drop a plan (it is checked on
 // the loaded models), and an index would then name another row of the report.
 std::string auto_plan_label(const anira_handler& handler,
@@ -3382,6 +3383,36 @@ std::string missing_inline_promise(const anira_handler& handler,
     }
     return {};
 }
+
+#ifdef __EMSCRIPTEN__
+// No plan of an inline handler runs on a JavaScript engine on WebAssembly (#259): such an engine
+// is built in the realm of each inference thread's Worker, from the context's worker module, and
+// its calls cross into that realm's registry, which the driver thread (the audio worklet, the
+// page's main thread) does not have. A forced inline whose plans of `variant` (`derived`, its
+// derivation) run on one is ANIRA_ERROR_NOT_SUPPORTED, naming the first such plan and its engine;
+// `subject` begins the message. Under ANIRA_EXECUTION_AUTO such an engine is a promise missing
+// instead, and the handler runs worker (missing_inline_promise).
+void refuse_javascript_engines_inline(const anira_handler& handler,
+                                      size_t variant,
+                                      const anira::capi::Derived& derived,
+                                      const char* subject) {
+    const anira_model_config& model = handler.m_pipeline.m_variants[variant];
+    for (const anira::capi::PlanKey& key : derived.m_plans) {
+        const std::shared_ptr<const anira::capi::EngineCarrier> engine =
+            registered_engine(handler.m_pipeline, model.m_models[key.m_row]);
+        if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
+            throw StatusError(
+                ANIRA_ERROR_NOT_SUPPORTED,
+                std::string(subject) + ": execution inline (ANIRA_EXECUTION_INLINE) would run " +
+                    auto_plan_label(handler, variant, key) +
+                    " on the driver thread, and the JavaScript engine " + engine->id() +
+                    " runs on the inference threads alone on WebAssembly (#259); "
+                    "use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO, which "
+                    "runs such a handler on the inference threads");
+        }
+    }
+}
+#endif
 
 // A forced ANIRA_EXECUTION_HYBRID where it can gain nothing over inline resolves to inline, with
 // one Info record naming why (QH3, D22): a stateful model (a declared State pair included),
@@ -3555,6 +3586,13 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
         throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
                           "contract: execution hybrid (ANIRA_EXECUTION_HYBRID) is not supported "
                           "on WebAssembly; use ANIRA_EXECUTION_INLINE or ANIRA_EXECUTION_WORKER");
+    }
+    // Nor a forced inline over a JavaScript engine (#259), refused next, before anything loads.
+    if (snapshot.hard()->m_execution == ANIRA_EXECUTION_INLINE) {
+        for (size_t variant = 0; variant < variants.size(); ++variant) {
+            if (!handler.m_pipeline.has_variant(variant)) { continue; }
+            refuse_javascript_engines_inline(handler, variant, variants[variant], "contract");
+        }
     }
 #endif
     // The Hard half as the host set it: the execution (worker, inline, hybrid or auto; validate
@@ -4473,6 +4511,15 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                              handler.m_variant_derived[handler.m_pipeline.first_variant()],
                              processors,
                              engines));
+#ifdef __EMSCRIPTEN__
+    // An inline handler's added plans run on its driver thread too: none on a JavaScript engine.
+    if (hard.m_execution == ANIRA_EXECUTION_INLINE) {
+        refuse_javascript_engines_inline(handler,
+                                         variant,
+                                         handler.m_variant_derived[variant],
+                                         "handler");
+    }
+#endif
 
     // The report of the call, declared ahead of the build's session, which it outlives: an
     // engine whose prepare kept the record's report pointer may read it in its unprepare.
