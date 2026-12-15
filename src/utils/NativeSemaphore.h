@@ -32,8 +32,8 @@
  * looks at the count, and sleeps in the kernel (KernelWait): on Linux in FUTEX_WAIT_BITSET on the
  * count's own word with the deadline as an absolute CLOCK_MONOTONIC time
  * (std::chrono::steady_clock's clock on Linux, in libstdc++ and libc++ alike), on Apple platforms
- * in semaphore_timedwait, in a chain of sleeps each a share of the time left (chained_sleep says
- * why). After every return from the kernel the waiter looks at the count and then at its clock. The
+ * in semaphore_timedwait for the time left, 100 us at most per sleep (timed_sleep says why).
+ * After every return from the kernel the waiter looks at the count and then at its clock. The
  * kernel ends the sleep at the deadline, as late as its timer allows (on Linux about 50 us for a
  * thread in the normal scheduling class, none in a real-time class). A release adds one to the
  * count and wakes one sleeper (FUTEX_WAKE, semaphore_signal) only when a waiter is registered:
@@ -101,40 +101,34 @@ enum class KernelWaitEnd : uint8_t {
     Refused,
 };
 
-/// The shortest sleep of a chained timed wait (chained_sleep): a wait with less time left sleeps
-/// all of it.
-inline constexpr std::chrono::microseconds k_shortest_chained_sleep{100};
-/// How many times its length a sleep of a chained timed wait may last and still end by the
-/// deadline: each sleep is the time left divided by this (chained_sleep).
-inline constexpr int k_tolerated_sleep_stretch = 4;
+/// The longest one sleep of a timed wait lasts on Apple platforms (timed_sleep): a longer wait is
+/// a chain of such sleeps, each ended at once by a signal.
+inline constexpr std::chrono::microseconds k_longest_timed_sleep{100};
 
 /**
- * @brief The next sleep of a timed wait that sleeps in a chain up to its deadline, from the time
- * left: KernelWait's timed sleep on Apple platforms (a pure function here, so that the tests of
- * every platform check it)
+ * @brief The next sleep of a timed wait on Apple platforms, from the time left: all of it, and
+ * k_longest_timed_sleep at most (KernelWait's timed sleep; a pure function here, so that the
+ * tests of every platform check it)
  *
- * The kernel there stretches a Mach timeout by a share of its length (timer coalescing): on the
- * CI's macOS image one timed wait of 1 ms ended 4.8 ms past its deadline and one of 10 ms 21 ms
- * (p50, build_benchmark run 49408422787), so a single sleep up to the deadline overshoots it by
- * about twice the wait. A chain of the shortest sleeps keeps the deadline (100 us sleeps ended
- * about 1.1 to 1.4 ms late there, usage/context.rst) but wakes the thread every 100 us, 500 times
- * in a 50 ms wait, which iOS and macOS count against a process. So each sleep is the time left
- * divided by k_tolerated_sleep_stretch (4), and never shorter than k_shortest_chained_sleep:
- * - a sleep that the kernel stretches to up to four times its length still ends by the deadline
- *   (the 10 ms waits above lasted about three times their length), and the next one takes a
- *   quarter of what is then left, so the chain closes on the deadline;
- * - where a sleep lasts its length, a wait of 10 ms takes about 16 sleeps and one of 50 ms about
- *   21, where 100 us sleeps took 100 and 500;
- * - its last sleeps are the shortest, whose lateness sets the overshoot, as before.
+ * The kernel there stretches a Mach timeout far past its length (timer coalescing): on the CI's
+ * macOS image one timed wait of 1 ms ended 4.8 ms past its deadline and one of 10 ms 21 ms (p50,
+ * build_benchmark run 49408422787). A chain of sleeps each a quarter of the time left still ended
+ * 1.7 and 6.8 ms late (p50, run 49550067783): its first sleeps, 250 us and 2.5 ms, were stretched
+ * far more than four times. Sleeps of 100 us or less ended about 0.4 ms late (p50;
+ * 1.2 and 1.4 ms p99) whatever the wait's length (run 49460604701), so the deadline overshoots by
+ * one short sleep's lateness.
+ *
+ * The price is a wake-up per sleep while a timed wait lasts: one per 100 us where the timer is
+ * exact, about one per half millisecond on the CI's image. A driver's wait under a wait ratio
+ * lasts the ratio times its block at most; a long timed wait (an Explicit `_wait` twin's timeout)
+ * is where the wake-ups add up. Measured on the CI's macOS image alone (a virtual machine), not
+ * on Apple hardware.
  *
  * @param left The time to the deadline, above 0
  * @return The sleep, no longer than `left`
  */
-constexpr std::chrono::nanoseconds chained_sleep(std::chrono::nanoseconds left) noexcept {
-    const std::chrono::nanoseconds share = left / k_tolerated_sleep_stretch;
-    return std::min<std::chrono::nanoseconds>(
-        left,
-        std::max<std::chrono::nanoseconds>(share, k_shortest_chained_sleep));
+constexpr std::chrono::nanoseconds timed_sleep(std::chrono::nanoseconds left) noexcept {
+    return std::min<std::chrono::nanoseconds>(left, k_longest_timed_sleep);
 }
 
 #if defined(__APPLE__)
@@ -160,7 +154,7 @@ public:
     void wake_one(std::atomic<uint32_t>& /*word*/) noexcept { semaphore_signal(m_semaphore); }
 
     /// One sleep until a signal, or until `until` at most (none: no deadline): of a timed wait,
-    /// the chained_sleep of the time left, so that the waiter, which looks at its clock after
+    /// the timed_sleep of the time left, so that the waiter, which looks at its clock after
     /// every return, chains such sleeps up to the deadline.
     KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/, const Clock::time_point* until) noexcept {
         kern_return_t result = KERN_SUCCESS;
@@ -169,14 +163,12 @@ public:
         } else {
             const std::chrono::nanoseconds left = *until - Clock::now();
             if (left.count() <= 0) { return KernelWaitEnd::Returned; }
-            const std::chrono::nanoseconds sleep = chained_sleep(left);
-            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(sleep);
-            const unsigned int max_seconds = std::numeric_limits<unsigned int>::max();
+            const std::chrono::nanoseconds sleep = timed_sleep(left);
+            static_assert(k_longest_timed_sleep < std::chrono::seconds(1),
+                          "a timed sleep fills the timeout's nanoseconds alone");
             mach_timespec_t timeout{};
-            timeout.tv_sec = seconds.count() >= max_seconds
-                                 ? max_seconds
-                                 : static_cast<unsigned int>(seconds.count());
-            timeout.tv_nsec = static_cast<clock_res_t>((sleep - seconds).count());
+            timeout.tv_sec = 0;
+            timeout.tv_nsec = static_cast<clock_res_t>(sleep.count());
             result = semaphore_timedwait(m_semaphore, timeout);
         }
         if (result == KERN_SUCCESS || result == KERN_OPERATION_TIMED_OUT ||

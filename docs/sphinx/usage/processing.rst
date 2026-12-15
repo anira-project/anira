@@ -385,8 +385,9 @@ What the waits cost where, as the backoff probe measured them (:ref:`usage-backo
 - **Linux, Android and Apple platforms:** a ``BLOCKING`` wait sleeps in the operating system's
   own wait (a futex, a Mach semaphore), which a completion ends at once; it ends at its deadline
   as late as the kernel's timer allows: about 50 µs on Linux outside the real-time class, and on
-  Apple platforms about one short sleep late (it sleeps in a chain, each sleep a quarter of the
-  time left and 100 µs at least, since the kernel stretches a long Mach timeout). On Linux arm64 the C++ library's timed semaphore wait,
+  Apple platforms one short sleep late, about 0.4 ms on the CI's macOS image (it sleeps 100 µs
+  at a time, since the kernel stretches a longer Mach timeout far past its length, and wakes
+  once per sleep while the wait lasts). On Linux arm64 the C++ library's timed semaphore wait,
   which anira used before #281, ended up to about half the wait late (0.6 ms on a 1 ms wait,
   7 ms on a 10 ms one, p99), and libc++'s, on Apple platforms, slept through a release
   (:ref:`the measurement <usage-semaphore-wait>`, ``src/utils/NativeSemaphore.h``).

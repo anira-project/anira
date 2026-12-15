@@ -291,11 +291,9 @@ values (4 immediate looks, 32 paused, then 100 µs) until a browser measures oth
 .. _usage-semaphore-wait:
 
 The driver thread's timed wait on a semaphore, before and after #281: ``std::binary_semaphore``
-(before) against ``anira::Semaphore`` (after: a futex on Linux, a Mach semaphore in a chain of
-sleeps on macOS), measured by the probe in one run on each image, shapes ``std`` and
-``blocking`` (build_benchmark run 49408422787 for Linux, run 49460604701 for macOS, whose sleeps
-were then 100 µs each; the chain of sleeps of a quarter of the time left that replaced them is
-not measured on macOS yet). The overshoot
+(before) against ``anira::Semaphore`` (after: a futex on Linux, a Mach semaphore in sleeps of
+100 µs at most on macOS), measured by the probe in one run on each image, shapes ``std`` and
+``blocking`` (build_benchmark run 49408422787 for Linux, run 49460604701 for macOS). The overshoot
 is p99 in µs past a completion 1 or 10 ms after the wait began, and past a deadline 1 or 10 ms
 away (each time drawn from 0.5 to 1.5 times the nominal); the waiting thread's CPU is the mean
 of the waits for a completion 0.1 ms away, in % of one core. On Linux arm64 the standard
@@ -387,12 +385,19 @@ x86_64.
 On macOS a release ends the wait after 25 µs (p50) where the standard library's polling wait
 took 2.7 and 11 ms (1 and 10 ms in); the p99 of 1.4 and 2.5 ms is that image's floor for a
 sleeping thread, which the spin shapes' sleeps of 100 µs or less show alike there (1.1 to 2.0 ms
-p99 past a completion, about 1.2 ms past a deadline). The wait sleeps in a chain because the
-kernel stretches a long Mach timeout: one timed wait of 1 ms ended 4.8 ms past its deadline and
-one of 10 ms 21 ms (p50, run 49408422787). Each sleep of the chain is a quarter of the time left
-and 100 µs at least, so that a sleep stretched to four times its length still ends by the
-deadline, and a long wait wakes the thread far less often than 100 µs sleeps did
-(``src/utils/NativeSemaphore.h``, ``chained_sleep``).
+p99 past a completion, about 1.2 ms past a deadline). A deadline ends 0.4 to 0.5 ms late (p50),
+whatever the wait's length, because the wait sleeps 100 µs at most at a time and looks at its
+clock after each sleep (``src/utils/NativeSemaphore.h``, ``timed_sleep``): the kernel stretches
+a longer Mach timeout far past its length. One timed wait up to the deadline ended 4.8 ms past
+a 1 ms deadline and 21 ms past a 10 ms one (p50, run 49408422787), and a chain of sleeps each a
+quarter of the time left ended 1.7 and 6.8 ms late (p50; 3.6 and 21 ms p99; run 49550067783):
+its first sleeps, 250 µs and 2.5 ms, were stretched far more than four times.
+
+The price is a wake-up of the waiting thread per sleep while a timed wait lasts: one per 100 µs
+where the timer is exact, about one per half millisecond on the CI's image. A driver's wait under
+a wait ratio lasts the ratio times its block at most, so its wake-ups are few; a long timed wait,
+such as an Explicit ``_wait`` twin's timeout, is where they add up (a 50 ms wait sleeps up to 500
+times). Only the CI's macOS image (a virtual machine) measured this, no Apple hardware.
 
 On x86_64 the standard library's rounds fit and its wait mostly reached the futex, so the two
 are alike at p99; its maxima were the sleeps all the same (5.4 ms past a 10 ms completion,
