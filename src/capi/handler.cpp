@@ -802,10 +802,11 @@ anira_status process_tensors_wait_body(anira_handler& handler,
                                        const anira::SessionElement::PlanTable& plans,
                                        const size_t*& counts) noexcept {
     // An inline handler's call runs its inferences itself and collects them: the nonblocking
-    // stem delivers its block, with or without an inference thread, and nothing waits.
+    // stem delivers its block, with or without an inference thread, and nothing waits. Neither it
+    // nor a worker handler's call shares chunks (share false): only a hybrid one does.
     const anira::SessionElement& session = handler.m_manager->session();
     if (session.runs_inline()) {
-        counts = handler.m_manager->process_nowait(inputs, outputs, &plans);
+        counts = handler.m_manager->process_nowait(inputs, outputs, &plans, /*share=*/false);
         return block_status(handler);
     }
     // A hybrid handler's call runs its own share itself and waits by the host's timeout for the
@@ -814,7 +815,7 @@ anira_status process_tensors_wait_body(anira_handler& handler,
     // is in flight); a wait for a chunk an inference thread holds ends as a worker's does once
     // none is inside its loop (NoThread, below).
     if (!session.hybrid() && !anira::scheduler::InferenceThread::any_loop_active()) {
-        counts = handler.m_manager->process_nowait(inputs, outputs, &plans);
+        counts = handler.m_manager->process_nowait(inputs, outputs, &plans, /*share=*/false);
         rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
         return ANIRA_ERROR_INVALID_STATE;
     }
@@ -843,11 +844,11 @@ anira_status pop_tensors_wait_body(anira_handler& handler,
     // waits by the host's timeout for the chunks the inference threads took.
     const anira::SessionElement& session = handler.m_manager->session();
     if (session.runs_inline()) {
-        counts = handler.m_manager->pop_data_nowait(outputs, &plans);
+        counts = handler.m_manager->pop_data_nowait(outputs, &plans, /*share=*/false);
         return block_status(handler);
     }
     if (!session.hybrid() && !anira::scheduler::InferenceThread::any_loop_active()) {
-        counts = handler.m_manager->pop_data_nowait(outputs, &plans);
+        counts = handler.m_manager->pop_data_nowait(outputs, &plans, /*share=*/false);
         rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
         return ANIRA_ERROR_INVALID_STATE;
     }
@@ -2568,25 +2569,31 @@ int verdict_rank(uint32_t verdict) {
 // The driver thread's share of a block under hybrid execution for a plan of real-time factor
 // `rt_factor`: the largest share of a host block's period its ceil(c / k) inferences of a call
 // take on the driver thread when every inference thread takes its chunk, over every block of the
-// contract's range (LatencyCalculator::hybrid_load_factor).
+// contract's range (LatencyCalculator::hybrid_load_factor), each inference counted with the
+// pickup margin `pickup_ms` as the session's sizing counts it (SessionElement::sizing_ms): an
+// inference thread that is slow to wake leaves the driver thread more chunks meanwhile.
 double hybrid_share_of(double rt_factor,
                        const anira::capi::Derived& form,
                        const anira::capi::HardContract& hard,
-                       uint32_t parallel) {
-    return rt_factor * anira::LatencyCalculator::hybrid_load_factor(form, hard, parallel);
+                       uint32_t parallel,
+                       double pickup_ms) {
+    const double sized = rt_factor + anira::LatencyCalculator::hop_periods(form, hard, pickup_ms);
+    return sized * anira::LatencyCalculator::hybrid_load_factor(form, hard, parallel);
 }
 
 // The verdict of a measured hybrid plan: the worse of a worker's verdict of its k parallel
 // inferences (rt_verdict_of: the stream keeps up) and the inline verdict of the driver thread's
-// share against the resolved driver ratio (inline_verdict_of over hybrid_share_of: the host's
-// callback keeps up).
+// share against the resolved driver ratio (inline_verdict_of over hybrid_share_of, the pickup
+// margin `pickup_ms` in it: the host's callback keeps up).
 anira_rt_verdict hybrid_verdict_of(double rt_factor,
                                    const anira::capi::Derived& form,
                                    const anira::capi::HardContract& hard,
-                                   uint32_t parallel) {
+                                   uint32_t parallel,
+                                   double pickup_ms) {
     const anira_rt_verdict worker = rt_verdict_of(rt_factor, parallel);
     const anira_rt_verdict driver =
-        inline_verdict_of(hybrid_share_of(rt_factor, form, hard, parallel), hard.m_driver_ratio);
+        inline_verdict_of(hybrid_share_of(rt_factor, form, hard, parallel, pickup_ms),
+                          hard.m_driver_ratio);
     return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
 }
 
@@ -2599,14 +2606,15 @@ anira_rt_verdict hybrid_verdict_of(double rt_factor,
 // the anchor's hop period (LatencyCalculator::hop_periods, the latency model's kappa), the
 // session's parallel inferences and the verdict (UNMEASURED without a measurement; under inline
 // execution the inline load against the resolved driver ratio, inline_verdict_of; under hybrid
-// execution hybrid_verdict_of).
+// execution hybrid_verdict_of, with the session's pickup margin `pickup_ms`).
 void set_real_time(anira_plan_info& info,
                    const anira::WarmupFigure* figure,
                    bool reused,
                    anira_hook_source hook_source,
                    const anira::capi::Derived& derived,
                    const anira::capi::HardContract& hard,
-                   uint32_t parallel) noexcept {
+                   uint32_t parallel,
+                   double pickup_ms) noexcept {
     info.rt_parallel = std::max<uint32_t>(parallel, 1);
     if (figure == nullptr) {
         info.warmup_iterations = 0;
@@ -2639,7 +2647,7 @@ void set_real_time(anira_plan_info& info,
             inline_verdict_of(inline_load_of(info.rt_factor, derived, hard), hard.m_driver_ratio));
     } else if (anira::capi::runs_hybrid(hard)) {
         info.rt_verdict = static_cast<uint32_t>(
-            hybrid_verdict_of(info.rt_factor, derived, hard, info.rt_parallel));
+            hybrid_verdict_of(info.rt_factor, derived, hard, info.rt_parallel, pickup_ms));
     } else {
         info.rt_verdict = static_cast<uint32_t>(rt_verdict_of(info.rt_factor, info.rt_parallel));
     }
@@ -2928,14 +2936,17 @@ PlanMeasurement measure_plan(anira::InferenceManager& manager,
 // real-time factor of the declared budget and no verdict; with one the figure, its hook times
 // and their source, its real-time factor and its verdict, and under a MEASURED budget the
 // figure as the plan's budget.
-// `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of).
+// `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of),
+// `pickup_ms` the session's pickup margin (SessionElement::m_pickup_margin_ms; 0 but under hybrid
+// execution).
 void set_measurement(anira_plan_info& row,
                      const PlanMeasurement& measurement,
                      const anira::capi::Derived& form,
                      const anira::capi::HardContract& hard,
-                     uint32_t parallel) noexcept {
+                     uint32_t parallel,
+                     double pickup_ms) noexcept {
     if (measurement.m_source == PlanMeasurement::Source::None) {
-        set_real_time(row, nullptr, false, ANIRA_HOOK_SOURCE_NONE, form, hard, parallel);
+        set_real_time(row, nullptr, false, ANIRA_HOOK_SOURCE_NONE, form, hard, parallel, pickup_ms);
         return;
     }
     const anira::WarmupFigure& figure = measurement.m_figure.m_figure;
@@ -2946,7 +2957,8 @@ void set_measurement(anira_plan_info& row,
                   measurement.m_hook_source,
                   form,
                   hard,
-                  parallel);
+                  parallel,
+                  pickup_ms);
 }
 
 #ifdef ENABLE_LOGGING
@@ -2988,7 +3000,7 @@ void log_plan_measurement(const std::string& subject,
     const bool hybrid = anira::capi::runs_hybrid(hard);
     const double worker_load = info.rt_factor / static_cast<double>(info.rt_parallel);
     const double driver_share =
-        hybrid ? hybrid_share_of(info.rt_factor, form, hard, info.rt_parallel) : 0.0;
+        hybrid ? hybrid_share_of(info.rt_factor, form, hard, info.rt_parallel, pickup_ms) : 0.0;
     // The load the headroom is of: the inline load, the larger of hybrid's two, or the load of
     // the plan's parallel inferences. Whether the driver thread's share decides a hybrid verdict
     // (the host's callback, not the stream, is what overruns).
@@ -4104,7 +4116,8 @@ BuildOutcome build_handler(anira_handler& handler,
                         figures.m_measurements[plan],
                         prepared,
                         prepared_hard,
-                        parallel_of(session, loaded_of(session, plan)));
+                        parallel_of(session, loaded_of(session, plan)),
+                        session.m_pickup_margin_ms);
     }
     // The report of this prepare: the handler's first report object, which unprepare emptied
     // (a handler's first prepare makes it).
@@ -4204,7 +4217,8 @@ BuildOutcome build_handler(anira_handler& handler,
                             measurement,
                             prepared,
                             prepared_hard,
-                            parallel_of(session, loaded_of(session, plan)));
+                            parallel_of(session, loaded_of(session, plan)),
+                            session.m_pickup_margin_ms);
             report.m_plans[plan] = row;
         }
         // The session again, sized for what the pass measured (an explicit budget sizes it as
@@ -4828,7 +4842,8 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                         figures.m_measurements[plan],
                         handler.m_derived,
                         hard,
-                        parallel_of(built, loaded_of(built, plan)));
+                        parallel_of(built, loaded_of(built, plan)),
+                        built.m_pickup_margin_ms);
     };
     for (uint32_t plan = 0; plan < num_plans; ++plan) { set_row(plan); }
 

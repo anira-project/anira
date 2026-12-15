@@ -599,10 +599,12 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
     }
     // The chunk is this thread's from the claim. A struct whose sequence wrapped onto a later
     // formation of another plan (serve_ticket's doc) is not run on the slot of the ticket's
-    // model: it completes as zeros, which gives its count on its own plan slot back, and the
-    // driver thread collects it as the miss it is.
+    // model: it is a dropped hop, as a job the queue refused is (ANIRA_ERROR_CAPACITY in the
+    // handler's rt_error), and completes as zeros, which gives its count on its own plan slot
+    // back; the driver thread collects its silence at its stream position.
     if (chunk.m_slot != named.m_slot) {
         static_cast<void>(drop());
+        static_cast<void>(session->m_rt->record_drop());
         session->complete_with_zeros(session->m_struct_pool[named.m_entry]);
         return give_back();
     }
