@@ -4,6 +4,7 @@
 #include <anira/abi/enums.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -250,6 +251,38 @@ public:
     static uint64_t num_tickets_dropped() noexcept;
 
     /**
+     * @brief A test seam of serve_ticket(): `seam(context)` is called on the serving thread once
+     * it claimed a shared slot for a ticket, before it looks at the model's wait list and claims
+     * the chunk; nullptr removes it
+     *
+     * The white-box tests of a ticket's #197 paths make a job wait for the model there, or let
+     * the driver thread claim the chunk first. Only a build with tests (ANIRA_TEST_SEAMS) calls
+     * it; any other build stores it and never looks. Set and removed while no thread serves a
+     * ticket.
+     */
+    static void set_ticket_claimed_seam(void (*seam)(void* context), void* context) noexcept;
+
+    /**
+     * @brief The longest an idle inference thread takes to pick up a job enqueued for it, by the
+     * wait strategy it runs: hybrid execution's pickup margin
+     *
+     * ANIRA_WAIT_SPIN_BACKOFF: the backoff schedule's longest sleep (detail::k_backoff_schedule's
+     * cap, 100 us natively), the most a job that arrives during a sleep of the last phase waits
+     * for the thread's next look. ANIRA_WAIT_BLOCKING: one wake of a thread asleep on the job
+     * queue's semaphore, 0.2 ms (k_semaphore_wake in InferenceThread.cpp, above every p99 pickup
+     * anira_backoff_probe measured for a thread blocked 1 ms: at most 199 us, on CI's Linux
+     * x86_64; the table in docs/sphinx/usage/context.rst). Neither
+     * covers what a platform adds to a sleep: Linux's timer slack outside the real-time class
+     * (about 50 us), macOS's (a sleep of 100 us ends after 1.1 to 1.4 ms) or Windows' timer tick
+     * (15.6 ms, #282). A hybrid session's sizing adds it to the inference time
+     * (SessionElement::m_pickup_margin_ms).
+     *
+     * @param wait The pool's wait strategy (the core's, the first context's)
+     * @return The margin
+     */
+    static std::chrono::nanoseconds worst_pickup(anira_wait_strategy wait) noexcept;
+
+    /**
      * @brief Number of inferences in flight in the process right now.
      *
      * A thread holds one from the moment it dequeued a job until it is done with it and with
@@ -398,20 +431,29 @@ private:
      * call the driver thread shares (Core::run_batch)
      *
      * Serves it only if it can start at once (D20): the session is initialised, the chunk the
-     * ticket names still holds the ticket's formation and is UNCLAIMED, and the plan's pooled
-     * model has a shared slot free (engine::Loaded::try_claim) with no job waiting for one
-     * (InstanceWaitList::has_waiting). Then it claims the chunk (CompletionWord::claim_for_pool:
-     * UNCLAIMED to POOL, one compare-and-swap; the driver thread may have claimed it first), runs
-     * its inference on the claimed slot (Core::run_inference; not for a chunk a reset made stale
-     * meanwhile), completes its word (DONE, the semaphore released for a registered driver-thread
-     * waiter), and ends as a worker job's holder ends: it takes the model's next waiting job
-     * into @p hold before it gives the slot back (take_waiting(), #197's release-then-look). A
-     * slot it claimed for a ticket it then drops (jobs waiting, or the chunk claimed by the
-     * driver thread) goes back the same way. Otherwise the ticket is dropped and its chunk is the
-     * driver thread's. A ticket never goes on a wait list. The ticket's counts go back on every
-     * path (Core::release_ticket), behind the chunk's own.
+     * ticket names still holds the ticket's formation and is UNCLAIMED
+     * (SessionElement::ticket_chunk), and the plan's pooled model has a shared slot free
+     * (engine::Loaded::try_claim) with no job waiting for one (InstanceWaitList::has_waiting).
+     * Then it claims the chunk (CompletionWord::claim_for_pool: UNCLAIMED to POOL, one
+     * compare-and-swap; the driver thread may have claimed it first), runs its inference on the
+     * claimed slot (Core::run_inference; not for a chunk a reset made stale meanwhile), completes
+     * its word (DONE, the semaphore released for a registered driver-thread waiter), and ends as
+     * a worker job's holder ends: it takes the model's next waiting job into @p hold before it
+     * gives the slot back (take_waiting(), #197's release-then-look). A slot it claimed for a
+     * ticket it then drops (jobs waiting, or the chunk claimed by the driver thread) goes back
+     * the same way. Otherwise the ticket is dropped and its chunk is the driver thread's. A
+     * ticket never goes on a wait list. The ticket's counts go back on every path
+     * (Core::release_ticket), behind the chunk's own.
      *
-     * @param ticket The ticket (InferenceData::is_ticket); empty on return
+     * The claim names a formation by its 24-bit claim sequence alone, which wraps: a ticket
+     * that waited in the queue across 2^24 formations of its session may claim a later
+     * formation of its struct whose sequence matches. A chunk claimed that way that runs another
+     * plan than the ticket's (a variant switch between the two) is not run on the slot of the
+     * ticket's model: it completes as zeros (SessionElement::complete_with_zeros), a miss at its
+     * stream position, and the ticket counts as dropped. One of the ticket's own plan runs as
+     * its ticket would have run it.
+     *
+     * @param ticket The ticket (InferenceData::Kind::Ticket); empty on return
      * @param hold Receives the held instance and the waiting job taken (InstanceHold::m_taken)
      * @return Whether a waiting job was taken into @p hold, for run_held()
      */

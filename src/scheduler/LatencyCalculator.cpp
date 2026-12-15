@@ -58,6 +58,31 @@ int64_t ceil_with_epsilon(double value) {
     return static_cast<int64_t>(std::ceil(value - k_ceil_epsilon));
 }
 
+/// Calls `visit` with every block a call of a hybrid contract can carry, in samples of the
+/// reference stream: the two ends of the range as the blocks they are and every whole block
+/// between them; a fixed contract's one block. What hybrid execution's two figures take the
+/// worst of (LatencyCalculator::hybrid_delay, LatencyCalculator::hybrid_load_factor).
+template <typename Visit>
+void for_each_hybrid_block(const capi::HardContract& hard, Visit visit) {
+    const double block_max = hard.m_host_block_max;
+    const double block_min = hard.m_host_block_min > 0.0 && hard.m_host_block_min < block_max
+                                 ? hard.m_host_block_min
+                                 : block_max;
+    visit(block_min);
+    visit(block_max);
+    const auto first = static_cast<int64_t>(std::ceil(block_min));
+    const auto last = static_cast<int64_t>(std::floor(block_max));
+    for (int64_t block = std::max<int64_t>(first, 1); block <= last; ++block) {
+        visit(static_cast<double>(block));
+    }
+}
+
+/// The hops a call of `block` samples completes at most (hop `hop`): its samples on top of a
+/// leftover of at most hop - 1, ceil(block / hop).
+int64_t hops_of_call(double block, double hop) {
+    return static_cast<int64_t>(std::ceil(block / hop - k_ceil_epsilon));
+}
+
 }  // namespace
 
 int64_t LatencyCalculator::greatest_common_divisor(int64_t a, int64_t b) {
@@ -525,24 +550,31 @@ int64_t LatencyCalculator::hybrid_delay(const capi::Derived& derived,
     const auto k = static_cast<int64_t>(std::max<uint32_t>(parallel, 1));
     // The delay of a call of `block` samples: its last batch, ceil(c / k) inference times after
     // the call, in blocks of its own size.
-    const auto delay_of = [hop, kappa, beta, k](double block) -> int64_t {
-        const auto chunks = static_cast<int64_t>(std::ceil(block / hop - k_ceil_epsilon));
-        if (chunks <= 0) { return 0; }
+    int64_t delay = 0;
+    for_each_hybrid_block(hard, [&](double block) {
+        const int64_t chunks = hops_of_call(block, hop);
+        if (chunks <= 0) { return; }
         const auto batches = static_cast<double>(ceil_div(chunks, k));
-        return batch_delay(batches * kappa * hop / block, beta);
-    };
-    const double block_max = hard.m_host_block_max;
-    const double block_min = hard.m_host_block_min > 0.0 && hard.m_host_block_min < block_max
-                                 ? hard.m_host_block_min
-                                 : block_max;
-    int64_t delay = std::max(delay_of(block_min), delay_of(block_max));
-    // The whole blocks between the two ends: the blocks a call of a range carries.
-    const auto first = static_cast<int64_t>(std::ceil(block_min));
-    const auto last = static_cast<int64_t>(std::floor(block_max));
-    for (int64_t block = std::max<int64_t>(first, 1); block <= last; ++block) {
-        delay = std::max(delay, delay_of(static_cast<double>(block)));
-    }
+        delay = std::max(delay, batch_delay(batches * kappa * hop / block, beta));
+    });
     return delay;
+}
+
+double LatencyCalculator::hybrid_load_factor(const capi::Derived& derived,
+                                             const capi::HardContract& hard,
+                                             uint32_t parallel) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
+    const auto k = static_cast<int64_t>(std::max<uint32_t>(parallel, 1));
+    // The driver thread's share of a call of `block` samples: its ceil(c / k) inferences over
+    // the block in hops.
+    double factor = 0.0;
+    for_each_hybrid_block(hard, [&](double block) {
+        const int64_t chunks = hops_of_call(block, hop);
+        if (chunks <= 0) { return; }
+        factor = std::max(factor, static_cast<double>(ceil_div(chunks, k)) * hop / block);
+    });
+    return factor > 0.0 ? factor : 1.0;
 }
 
 bool LatencyCalculator::is_feasible() const {

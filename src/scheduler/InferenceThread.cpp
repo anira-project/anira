@@ -50,6 +50,15 @@ std::atomic<uint64_t> s_num_spin_waits{0};
 // InferenceThread::num_tickets_served / num_tickets_dropped).
 std::atomic<uint64_t> s_num_tickets_served{0};
 std::atomic<uint64_t> s_num_tickets_dropped{0};
+// The seam InferenceThread::set_ticket_claimed_seam sets, and its context (called in a build with
+// tests alone, ANIRA_TEST_SEAMS).
+std::atomic<void (*)(void*)> s_ticket_claimed_seam{nullptr};
+std::atomic<void*> s_ticket_claimed_context{nullptr};
+// One wake of a thread asleep on a semaphore, from the release to its return: 0.2 ms, above every
+// p99 pickup anira_backoff_probe measured for a thread that blocked 1 ms on the job queue's
+// semaphore (ANIRA_WAIT_BLOCKING: at most 199 us, on CI's Linux x86_64; the table in
+// docs/sphinx/usage/context.rst). What InferenceThread::worst_pickup gives under BLOCKING.
+constexpr std::chrono::microseconds k_semaphore_wake{200};
 #ifdef __EMSCRIPTEN__
 // The active count on WebAssembly: threads between start() and stop(), maintained on the
 // main instance, since the Worker enters run_loop() asynchronously (see
@@ -231,6 +240,16 @@ uint64_t InferenceThread::num_tickets_served() noexcept {
 
 uint64_t InferenceThread::num_tickets_dropped() noexcept {
     return s_num_tickets_dropped.load(std::memory_order::relaxed);
+}
+
+void InferenceThread::set_ticket_claimed_seam(void (*seam)(void* context), void* context) noexcept {
+    s_ticket_claimed_context.store(context, std::memory_order::release);
+    s_ticket_claimed_seam.store(seam, std::memory_order::release);
+}
+
+std::chrono::nanoseconds InferenceThread::worst_pickup(anira_wait_strategy wait) noexcept {
+    if (wait == ANIRA_WAIT_BLOCKING) { return k_semaphore_wake; }
+    return detail::k_backoff_schedule.m_cap;
 }
 
 bool InferenceThread::any_loop_active() noexcept {
@@ -417,7 +436,7 @@ void InferenceThread::process_dequeued_inference() {
     // A hybrid session's ticket (Core::run_batch): served at once on a free shared slot, or
     // dropped for the driver thread to run its chunk; never put on a wait list. A slot it held
     // serves the model's waiting jobs before it goes back.
-    if (job.is_ticket()) {
+    if (job.m_kind == InferenceData::Kind::Ticket) {
         InstanceHold hold{};
         if (!serve_ticket(job, hold)) { return; }
         InferenceData waiting = std::move(hold.m_next);
@@ -430,7 +449,7 @@ void InferenceThread::process_dequeued_inference() {
     // Core::reserve_inference_capacity): nothing to run. Its count goes back once the job's
     // references are dropped, as process_job's guard does it, so the session never dies here;
     // the dequeue flagged its slot empty before it returned.
-    if (job.m_thread_safe_struct == nullptr) {
+    if (job.m_kind == InferenceData::Kind::Placeholder) {
         const std::shared_ptr<std::atomic<int>> active = job.m_session->m_active_inferences;
         job = InferenceData{};
         active->fetch_sub(1, std::memory_order::release);
@@ -537,19 +556,15 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
         s_num_tickets_dropped.fetch_add(1, std::memory_order::relaxed);
         return false;
     };
-    // The session runs: its struct pool stays as it is while this ticket counts on it (a
-    // prepare rebuilds the pool only behind a drain, which waits for the count). A ticket of a
-    // session a prepare or a release is draining has nothing to share any more.
-    if (!session->m_initialized.load(std::memory_order::seq_cst) ||
-        named.m_entry >= session->m_struct_pool.size()) {
-        return drop();
-    }
-    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool[named.m_entry];
-    // A look at the word alone before anything is claimed: a chunk the driver thread claimed
-    // already (it runs every chunk of its call no inference thread took), or a struct that holds
-    // another formation now (the ticket outlived its chunk), has nothing for this thread.
-    // Nothing of the chunk is read before the claim below: it may be the driver thread's.
-    if (!chunk.m_completion.unclaimed(named.m_sequence)) { return drop(); }
+    // A look at the struct's word alone before anything is claimed: a session that does not run
+    // any more, a chunk the driver thread claimed already (it runs every chunk of its call no
+    // inference thread took), or a struct that holds another formation now (the ticket outlived
+    // its chunk) has nothing for this thread. Nothing of the chunk is read before the claim
+    // below: it may be the driver thread's.
+    SessionElement::ThreadSafeStruct* const named_chunk =
+        session->ticket_chunk(named.m_entry, named.m_sequence);
+    if (named_chunk == nullptr) { return drop(); }
+    SessionElement::ThreadSafeStruct& chunk = *named_chunk;
     // The plan's pooled model, through the ticket's slot (which its count keeps): a hybrid
     // plan's handle claims a shared slot of it, as a worker job does.
     SessionElement::PlanSlot& slot = *named.m_slot;
@@ -564,18 +579,36 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
     hold.m_waiting = slot.m_waiting.get();
     hold.m_loaded = &loaded;
     hold.m_instance = instance;
-    // Jobs of the model that wait for a slot go first (no precedence for a ticket), and a chunk
-    // the driver thread claimed meanwhile is its own: either way the slot this thread holds now
-    // goes back as a holder's does, the waiting jobs taken first (#197's release-then-look), so
-    // a job pushed while it was held is never stranded.
-    if (slot.m_waiting->has_waiting() || !chunk.m_completion.claim_for_pool(named.m_sequence)) {
-        static_cast<void>(drop());
+    // The slot this thread holds now goes back as a holder's does, the waiting jobs taken first
+    // (#197's release-then-look), so a job pushed while it was held is never stranded.
+    const auto give_back = [this, &hold] {
         hold.m_taken = take_waiting(*hold.m_waiting, *hold.m_loaded, hold.m_instance, hold.m_next);
         return hold.m_taken;
+    };
+#ifdef ANIRA_TEST_SEAMS
+    if (void (*const seam)(void*) = s_ticket_claimed_seam.load(std::memory_order::acquire);
+        seam != nullptr) {
+        seam(s_ticket_claimed_context.load(std::memory_order::acquire));
+    }
+#endif
+    // Jobs of the model that wait for a slot go first (no precedence for a ticket), and a chunk
+    // the driver thread claimed meanwhile is its own.
+    if (slot.m_waiting->has_waiting() || !chunk.m_completion.claim_for_pool(named.m_sequence)) {
+        static_cast<void>(drop());
+        return give_back();
+    }
+    // The chunk is this thread's from the claim. A struct whose sequence wrapped onto a later
+    // formation of another plan (serve_ticket's doc) is not run on the slot of the ticket's
+    // model: it completes as zeros, which gives its count on its own plan slot back, and the
+    // driver thread collects it as the miss it is.
+    if (chunk.m_slot != named.m_slot) {
+        static_cast<void>(drop());
+        session->complete_with_zeros(session->m_struct_pool[named.m_entry]);
+        return give_back();
     }
     s_num_tickets_served.fetch_add(1, std::memory_order::relaxed);
-    // The chunk is this thread's from the claim, and with it its plan slot (the chunk counts on
-    // it from its formation): the inference on the claimed slot, unless a reset made the chunk
+    // With the chunk its plan slot is this thread's (the chunk counts on it from its
+    // formation): the inference on the claimed slot, unless a reset made the chunk
     // stale meanwhile (its result would be discarded), then DONE, which releases the
     // semaphore for a driver thread asleep on it. Behind it the chunk is the driver thread's
     // again, to collect and form anew: nothing of it is touched any more.
@@ -594,9 +627,9 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
     chunk.m_completion.complete();
     // As a worker job's holder ends: the model's next waiting job taken before the slot goes
     // back, then the chunk's count on its plan slot, then (the guard) the ticket's counts.
-    hold.m_taken = take_waiting(*hold.m_waiting, *hold.m_loaded, hold.m_instance, hold.m_next);
+    const bool taken = give_back();
     if (chunk_slot != nullptr) { chunk_slot->release_chunk(); }
-    return hold.m_taken;
+    return taken;
 }
 
 InstanceWaitList* InferenceThread::wait_list_of(const InferenceData& job, engine::Loaded*& loaded) {
@@ -799,9 +832,10 @@ void InferenceThread::dispatch_next_pending(const std::shared_ptr<SessionElement
         // and its acquire/release ordering publishes the token's state. Counted
         // before it is in the queue (the drain's rule); a drop gives the count back.
         session->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
-        if (m_next_inference.try_enqueue(
-                session->m_producer_token,
-                InferenceData{.m_session = session, .m_thread_safe_struct = next})) {
+        if (m_next_inference.try_enqueue(session->m_producer_token,
+                                         InferenceData{.m_session = session,
+                                                       .m_thread_safe_struct = next,
+                                                       .m_kind = InferenceData::Kind::Job})) {
             notify_work();
             return;
         }

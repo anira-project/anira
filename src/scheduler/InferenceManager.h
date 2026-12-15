@@ -243,13 +243,17 @@ public:
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
+     * @param share Whether the call shares its chunks with the inference threads, decided
+     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
+     * itself (and a session that is not hybrid never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Real-time safe: allocates nothing, never waits.
      */
     const size_t* process_nowait(const anira_tensor* inputs,
                                  const anira_tensor* outputs,
-                                 const SessionElement::PlanTable* plans = nullptr);
+                                 const SessionElement::PlanTable* plans = nullptr,
+                                 bool share = false);
 
     /**
      * @brief The process call that waits up to a budget for the block's result
@@ -271,6 +275,9 @@ public:
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
      * @param waiter Whose wait (Core::Waiter): Explicit for a _wait twin, DriverRatio for the
      * ordinary entry's wait (process()), finite budgets only
+     * @param share Whether the call shares its chunks with the inference threads, decided
+     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
+     * itself (and a session that is not hybrid never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Not real-time safe for as long as it waits.
@@ -280,7 +287,8 @@ public:
                                std::chrono::steady_clock::duration budget,
                                Core::WaitOutcome& outcome,
                                const SessionElement::PlanTable* plans = nullptr,
-                               Core::Waiter waiter = Core::Waiter::Explicit);
+                               Core::Waiter waiter = Core::Waiter::Explicit,
+                               bool share = false);
 
     /**
      * @brief Pushes input to the inference pipeline for asynchronous processing
@@ -311,12 +319,16 @@ public:
      *
      * @param outputs One tensor per output slot (see "The tensor stems")
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
+     * @param share Whether the call shares its chunks with the inference threads, decided
+     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
+     * itself (and a session that is not hybrid never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Real-time safe: allocates nothing, never waits.
      */
     const size_t* pop_data_nowait(const anira_tensor* outputs,
-                                  const SessionElement::PlanTable* plans = nullptr);
+                                  const SessionElement::PlanTable* plans = nullptr,
+                                  bool share = false);
 
     /**
      * @brief The ordinary pop: pop_data_nowait(), or under the driver ratio a wait for the block
@@ -348,6 +360,10 @@ public:
      * @param budget How long to wait at most (duration::max() = without limit)
      * @param outcome How the wait ended
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
+     * @param waiter Whose wait (Core::Waiter), as process_wait()'s
+     * @param share Whether the call shares its chunks with the inference threads, decided
+     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
+     * itself (and a session that is not hybrid never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Not real-time safe for as long as it waits.
@@ -356,7 +372,8 @@ public:
                                 std::chrono::steady_clock::duration budget,
                                 Core::WaitOutcome& outcome,
                                 const SessionElement::PlanTable* plans = nullptr,
-                                Core::Waiter waiter = Core::Waiter::Explicit);
+                                Core::Waiter waiter = Core::Waiter::Explicit,
+                                bool share = false);
 
     /**
      * @brief The ordinary process call: process_nowait(), or under the driver ratio a wait for
@@ -418,31 +435,44 @@ public:
      *   complete the chunks meanwhile.
      * - Hybrid: only when a wait can come, so that a call that runs everything itself reads no
      *   clock: a chunk of an earlier call is still in flight (the inference threads hold it, or
-     *   it is done and not collected yet), or this call shares its chunks (an inference thread is
-     *   inside its loop and the call completes two hops or more, hops_formed()).
+     *   it is done and not collected yet), or this call shares its chunks (`share`, and the call
+     *   can complete two hops or more, hops_formable()).
      *
      * Loads the output counts of the call, and for a hybrid session the input counts.
      *
      * @param inputs One tensor per input slot, or NULL for a pop
      * @param outputs One tensor per output slot
+     * @param share The call's sharing decision (shares_call(), read once by its entry)
      * @return Whether the call waits
      */
-    bool waits_by_ratio(const anira_tensor* inputs, const anira_tensor* outputs);
+    bool waits_by_ratio(const anira_tensor* inputs, const anira_tensor* outputs, bool share);
 
     /**
-     * @brief How many hops the call can form, at most: what decides whether a hybrid call
-     * shares its chunks
+     * @brief Whether a call of this session shares its chunks with the inference threads: a
+     * hybrid session's while an inference thread is inside its loop
+     * (InferenceThread::any_loop_active)
+     *
+     * Read once per call, by its entry (process(), pop_data(), push_data(), the deadline pop and
+     * a C entry that runs a stem directly, a _wait twin's), and passed down: the wait decision
+     * (waits_by_ratio()) and the batch runner (Core::run_batch, whose tickets it decides) see one
+     * answer for the call. Wait-free, one relaxed load.
+     */
+    bool shares_call() const noexcept;
+
+    /**
+     * @brief How many hops the call could form before it forms any, an upper bound: what decides
+     * whether a hybrid call shares its chunks
      *
      * An input-driven session: per Streamed input the samples its send ring holds and the call
      * pushes, in whole hops, the smallest count over the inputs (a pop pushes nothing and forms
      * nothing). A generator: the demand and the call's request on the reference output, in whole
-     * hops. An upper bound (a call forms fewer when the struct pool runs out). Reads the counts
+     * hops. The call forms fewer when the struct pool runs out. Reads the counts
      * waits_by_ratio() loaded; no clock.
      *
      * @param inputs One tensor per input slot, or NULL for a pop
      * @return The hops
      */
-    size_t hops_formed(const anira_tensor* inputs) const;
+    size_t hops_formable(const anira_tensor* inputs) const;
 
     /**
      * @brief The wait of one ordinary call under the driver ratio: the ratio's share of the
@@ -911,8 +941,9 @@ private:
      * submitted: the hops stay in the send rings, and the next call submits them.
      *
      * @param plans The plan table of the caller's lease, or NULL
+     * @param share Whether the call shares its chunks (shares_call(), its entry's decision)
      */
-    void submit(const SessionElement::PlanTable* plans);
+    void submit(const SessionElement::PlanTable* plans, bool share);
 
 private:
     std::shared_ptr<SessionElement> m_session;  ///< Shared pointer to the current inference session
