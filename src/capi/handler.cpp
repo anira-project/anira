@@ -3392,11 +3392,11 @@ std::vector<const char*> canonical_names(const std::vector<anira_tensor_spec>& s
 // The shared prepare record (anira/abi/lifecycle.h) with what its pointers name: the handler,
 // a plan report, the entry count the handler's getter answers, a template of the model end of
 // every slot (the form's extents, the model's dtypes, the declared host domains), the
-// canonical names, the flags (ANIRA_PREPARE_EXCLUSIVE for a stateful form, and what the
-// caller adds: ANIRA_PREPARE_LIVE) and own_executors, 1 where `session` runs on an executor of
-// its own. The same for every registered engine of a plan table and for the processor, valid
-// while this object lives. `model` is a variant of the handler's pipeline copy, whose names the
-// record points at; every variant has the same.
+// canonical names and the flags (ANIRA_PREPARE_EXCLUSIVE for a stateful form,
+// ANIRA_PREPARE_OWN_EXECUTOR where `session` runs on an executor of its own, and what the
+// caller adds: ANIRA_PREPARE_LIVE). The same for every registered engine of a plan table and
+// for the processor, valid while this object lives. `model` is a variant of the handler's
+// pipeline copy, whose names the record points at; every variant has the same.
 struct PrepareRecord {
     PrepareRecord(anira_handler& handler,
                   const anira_model_config& model,
@@ -3420,8 +3420,8 @@ struct PrepareRecord {
         m_info.output_names = m_output_names.data();
         m_info.num_inputs = static_cast<uint32_t>(m_input_templates.size());
         m_info.num_outputs = static_cast<uint32_t>(m_output_templates.size());
-        m_info.flags = (form.m_stateful ? ANIRA_PREPARE_EXCLUSIVE : 0U) | flags;
-        m_info.own_executors = session.own_executor() ? 1U : 0U;
+        m_info.flags = (form.m_stateful ? ANIRA_PREPARE_EXCLUSIVE : 0U) |
+                       (session.own_executor() ? ANIRA_PREPARE_OWN_EXECUTOR : 0U) | flags;
     }
     ~PrepareRecord() = default;
     // The record names the arrays beside it.
@@ -3439,17 +3439,17 @@ struct PrepareRecord {
 
 // Every registered engine's plan of a session gets the session's prepared handle (the core
 // made the other plans' at the session's create): the engine's prepare, on this thread, with
-// the record, whose own_executors the handle's views follow (what the engine builds is what the
-// record told it). A plan that has its handle keeps it. Throws StatusError naming the engine
-// for a refused prepare; the handles made so far stay in their slots, which give them back with
-// the session.
+// the record, whose ANIRA_PREPARE_OWN_EXECUTOR the handle's views follow (what the engine
+// builds is what the record told it). A plan that has its handle keeps it. Throws StatusError
+// naming the engine for a refused prepare; the handles made so far stay in their slots, which
+// give them back with the session.
 void prepare_registered_plans(anira::SessionElement& session, const anira_prepare_info& info) {
     for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : session.m_plans) {
         if (slot == nullptr || !slot->m_registered || slot->m_prepared != nullptr) { continue; }
-        slot->m_prepared = slot->m_loaded->prepare(
-            anira::engine::PrepareRequest{.m_exclusive = session.stateful(),
-                                          .m_own_executor = info.own_executors != 0U,
-                                          .m_info = &info});
+        slot->m_prepared = slot->m_loaded->prepare(anira::engine::PrepareRequest{
+            .m_exclusive = session.stateful(),
+            .m_own_executor = (info.flags & ANIRA_PREPARE_OWN_EXECUTOR) != 0U,
+            .m_info = &info});
     }
 }
 

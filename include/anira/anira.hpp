@@ -2740,23 +2740,26 @@ public:
     /// at a time and in order (a model declared stateful or with a declared State pair), with a
     /// reset at every stream start; ANIRA_PREPARE_LIVE when the prepare runs beside the
     /// handler's playing stream (InferenceHandler::add_variant; an Engine::Loaded's prepare
-    /// alone, never a Processor's).
+    /// alone, never a Processor's); ANIRA_PREPARE_OWN_EXECUTOR when an Engine::Loaded builds an
+    /// executor of its own in the handler's Prepared (own_executor()).
     uint32_t flags() const noexcept { return m_info->flags; }
     /// Whether ANIRA_PREPARE_EXCLUSIVE is set: the handler's inferences run one at a time and
     /// in order, with a reset at every stream start (Engine::Prepared::reset). Where they run
-    /// is own_executors()' to say.
+    /// is own_executor()'s to say.
     bool exclusive() const noexcept { return (m_info->flags & ANIRA_PREPARE_EXCLUSIVE) != 0U; }
-    /// How many executors of its own an Engine::Loaded builds in the handler's Prepared, beside
-    /// the Loaded's shared instances (EngineLoadInfo::instances): 0 or 1 in 3.x; a prepare may
-    /// refuse another count with an anira::Error of ANIRA_ERROR_NOT_SUPPORTED. A call with
-    /// EngineContext::own_executor() runs on it, every other call on the shared instance
-    /// EngineContext::instance() names, and the two kinds of one handler may run at once. 1 for
-    /// a stateful handler (beside exclusive()) and for an inline one (Hard::execution
+    /// Whether ANIRA_PREPARE_OWN_EXECUTOR is set: an Engine::Loaded builds one executor of its
+    /// own in the handler's Prepared, beside the Loaded's shared instances
+    /// (EngineLoadInfo::instances). A call with EngineContext::own_executor(), the call side of
+    /// the same word, runs on it, every other call on the shared instance
+    /// EngineContext::instance() names, and the two kinds of one handler may run at once. Set
+    /// for a stateful handler (beside exclusive()) and for an inline one (Hard::execution
     /// ANIRA_EXECUTION_INLINE: its driver thread runs every call there), and for a hybrid one
     /// (ANIRA_EXECUTION_HYBRID: its driver thread's calls run there while the inference threads
-    /// run the same calls' other chunks on the shared instances); 0 for a stateless worker
+    /// run the same calls' other chunks on the shared instances); clear for a stateless worker
     /// handler, whose calls run on the shared instances. Informational for a Processor.
-    uint32_t own_executors() const noexcept { return m_info->own_executors; }
+    bool own_executor() const noexcept {
+        return (m_info->flags & ANIRA_PREPARE_OWN_EXECUTOR) != 0U;
+    }
 
     const anira_prepare_info* native() const noexcept { return m_info; }
 
@@ -3191,7 +3194,7 @@ public:
     /// them, each on its own instance below this count (EngineContext::instance), the model's
     /// max_instances for a stateless model; 0 for a model declared stateful or with a declared
     /// State pair, whose handlers are exclusive (PrepareInfo::exclusive at their prepare) and
-    /// run on the executor their Prepared builds (PrepareInfo::own_executors 1), never on a
+    /// run on the executor their Prepared builds (PrepareInfo::own_executor), never on a
     /// shared slot, and for the model of an inline handler, which runs every call on its own
     /// executor too. A hybrid handler loads the stateless model's ordinary record with its
     /// shared slots, beside the executor its Prepared builds.
@@ -3265,8 +3268,8 @@ public:
     /// Per-call flags: ANIRA_ENGINE_CALL_OWN_EXECUTOR for a call on the Prepared's own executor.
     uint32_t flags() const noexcept { return m_ctx->flags; }
     /// Whether ANIRA_ENGINE_CALL_OWN_EXECUTOR is set: the call runs on the executor the Prepared
-    /// built as its own (PrepareInfo::own_executors 1) and claimed no shared slot. (exclusive()
-    /// in 3.0.0-alpha.3.)
+    /// built as its own (PrepareInfo::own_executor at its prepare) and claimed no shared slot.
+    /// (exclusive() in 3.0.0-alpha.3.)
     bool own_executor() const noexcept {
         return (m_ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U;
     }
@@ -3318,7 +3321,7 @@ struct EngineTrampolines;
  * pointer as a class: the weights live there, with the shared executors of its instances;
  * Loaded::prepare() is called once per handler that runs the model and returns that handler's
  * Engine::Prepared, the C prepared pointer as a class: process and reset run on it, so what a
- * handler keeps for itself (the executor of its own PrepareInfo::own_executors asks for,
+ * handler keeps for itself (the executor of its own PrepareInfo::own_executor asks for,
  * whose calls claim no shared instance, and an exclusive handler's state per stream) is a
  * member of the Prepared, and what every handler shares a member of the Loaded;
  * nothing an inference needs is a member of the Engine. Two handlers share one Loaded and its
@@ -3377,7 +3380,7 @@ public:
      * @brief One handler's prepared handle over a loaded model: what Engine::Loaded::prepare
      * returns, the C prepared pointer as a class. process and reset run on it: a shared call on
      * the instance the context names (the Loaded's), a call with EngineContext::own_executor() on
-     * the executor this object built at prepare as its own (PrepareInfo::own_executors 1),
+     * the executor this object built at prepare as its own (PrepareInfo::own_executor),
      * the two kinds of one handler possibly at once. Created by prepare on the main thread (it may
      * allocate there), deleted by anira at the C unprepare (the handler's next prepare or its
      * destroy, or the InferenceHandler::remove_variant that takes its variant out), after the
@@ -3430,9 +3433,8 @@ public:
         /// Called by anira_handler_prepare on its caller's thread, once per handler that runs
         /// this model ([main-thread]; it may allocate), after the plan report is built, with
         /// the record the processor's prepare receives: returns the Prepared that runs the
-        /// handler's inferences, which anira owns from then on. The Prepared builds
-        /// PrepareInfo::own_executors executors of its own (0 or 1; another count it may refuse
-        /// with an anira::Error of ANIRA_ERROR_NOT_SUPPORTED): the calls with
+        /// handler's inferences, which anira owns from then on. Under
+        /// PrepareInfo::own_executor the Prepared builds one executor of its own: the calls with
         /// EngineContext::own_executor() run on it and claim no shared instance, every other call
         /// runs on the shared instance it names. Under PrepareInfo::exclusive (one executor of
         /// its own there) it also builds what the handler keeps per stream, which reset starts
@@ -4413,8 +4415,8 @@ public:
      *
      * The new plans run in the handler's execution (get_execution), which only a prepare
      * resolves. Beside an inline stream (ANIRA_EXECUTION_INLINE) each model loads without a
-     * shared slot, each plan's engine builds an executor of its own (PrepareInfo::own_executors
-     * 1), and the warm-up pass runs on the calling thread on that executor: no inference thread
+     * shared slot, each plan's engine builds an executor of its own (PrepareInfo::own_executor),
+     * and the warm-up pass runs on the calling thread on that executor: no inference thread
      * is needed, and the stream's inferences go on running on the driver thread. The rows say
      * the execution and carry the inline verdict of the figure, the hooks' estimate included; a
      * plan whose engine does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE gets the Warning an inline

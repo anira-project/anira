@@ -595,10 +595,10 @@ typedef enum anira_execution {
     /**
      * On the driver thread, inside the Hard entry that completes the hop: the call forms its
      * chunks (every pre_process first), runs each chunk's inference in order on an executor of
-     * the handler's own (anira_prepare_info.own_executors 1), then collects them, so the block
-     * it pops is the one its own inferences produced. No inference thread runs, nothing waits
-     * and the call's success path reads no clock; the latency drops the queue term. The call
-     * takes its inferences' time on the host's thread, which the plan's verdict measures
+     * the handler's own (ANIRA_PREPARE_OWN_EXECUTOR at its prepare), then collects them, so the
+     * block it pops is the one its own inferences produced. No inference thread runs, nothing
+     * waits and the call's success path reads no clock; the latency drops the queue term. The
+     * call takes its inferences' time on the host's thread, which the plan's verdict measures
      * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
      * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
      * anira_handler_add_variant that adds such plans.
@@ -637,8 +637,8 @@ typedef enum anira_execution {
      * As inline, a call's inferences shared with the inference threads: a call that completes
      * several hops offers every chunk but its first to the inference threads, and the driver
      * thread claims and runs the chunks no inference thread has taken, on the handler's own
-     * executor (anira_prepare_info.own_executors 1, beside the shared slots of the model's
-     * ordinary pooled load, which the inference threads claim as a worker's jobs do; an
+     * executor (ANIRA_PREPARE_OWN_EXECUTOR at its prepare, beside the shared slots of the
+     * model's ordinary pooled load, which the inference threads claim as a worker's jobs do; an
      * inference thread that finds no free slot, or jobs waiting for one, leaves the chunk to
      * the driver thread). A call that completes one hop, or finds every inference thread busy,
      * runs exactly inline's work, without a look at the clock: with every inference thread busy
@@ -1203,9 +1203,9 @@ typedef enum anira_phase {
  * at a time and in order, under the dispatch gate of a model declared
  * ANIRA_MODEL_STATEFUL or with a declared State pair, with a reset at every stream start
  * (anira_engine_reset_fn). An engine builds what it keeps per stream at this prepare.
- * Where the calls run is anira_prepare_info.own_executors' to say, not this bit's: such
- * a handler's load has no shared slot, and its prepare carries own_executors 1. For a
- * processor the bit is informational.
+ * Where the calls run is ANIRA_PREPARE_OWN_EXECUTOR's to say, not this bit's: such a
+ * handler's load has no shared slot, and its prepare carries ANIRA_PREPARE_OWN_EXECUTOR
+ * beside this bit. For a processor the bit is informational.
  */
 #define ANIRA_PREPARE_EXCLUSIVE 1u
 
@@ -1227,12 +1227,29 @@ typedef enum anira_phase {
 #define ANIRA_PREPARE_LIVE 2u
 
 /**
+ * @brief anira_prepare_info.flags bit (anira/abi/lifecycle.h): the engine builds one executor
+ * of its own for the handler at this prepare, beside the shared slots of its load
+ * (anira_engine_load_info.instances). A process or reset call carrying
+ * ANIRA_ENGINE_CALL_OWN_EXECUTOR, the call bit of the same name, runs on it; every other
+ * call on the shared slot its instance names, and the calls on the own executor and on
+ * the shared slots of one handler may run at once. Set for a stateful handler (beside
+ * ANIRA_PREPARE_EXCLUSIVE, over a load without shared slots), for an inline one
+ * (ANIRA_EXECUTION_INLINE: its driver thread runs every call there, over a load without
+ * shared slots too) and for a hybrid one (ANIRA_EXECUTION_HYBRID: its driver thread runs
+ * its calls there while the inference threads run the same calls' other chunks on the
+ * shared slots of the model's ordinary load), at an anira_handler_add_variant beside
+ * such a stream too; clear for a stateless worker handler, whose calls run on the shared
+ * slots. For a processor the bit is informational.
+ */
+#define ANIRA_PREPARE_OWN_EXECUTOR 4u
+
+/**
  * @brief anira_engine_ctx.flags bit: the call runs on the executor of the handler's own that
- * its prepare built (anira_prepare_info.own_executors 1): no shared slot of the loaded
- * model was claimed, and instance is 0. An engine that keeps per-slot state indexed by
- * instance checks this bit first. Every call without it runs on the shared slot its
- * instance names. Named ANIRA_ENGINE_CALL_EXCLUSIVE in 3.0.0-alpha.3, when only an
- * exclusive handler's calls carried it.
+ * its prepare built (ANIRA_PREPARE_OWN_EXECUTOR at that prepare): no shared slot of the
+ * loaded model was claimed, and instance is 0. An engine that keeps per-slot state
+ * indexed by instance checks this bit first. Every call without it runs on the shared
+ * slot its instance names. Named ANIRA_ENGINE_CALL_EXCLUSIVE in 3.0.0-alpha.3, when only
+ * an exclusive handler's calls carried it.
  */
 #define ANIRA_ENGINE_CALL_OWN_EXECUTOR 1u
 

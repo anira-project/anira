@@ -1329,11 +1329,11 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * (anira_handler_get_execution), which the call never resolves again; only a prepare
  * does. Beside an inline stream (ANIRA_EXECUTION_INLINE) each model loads without a
  * shared slot (anira_engine_load_info.instances 0), each plan's engine builds an
- * executor of its own (anira_prepare_info.own_executors 1), and the warm-up pass runs on
- * the calling thread, on that executor, one inference at a time: it needs no inference
- * thread and shares nothing with the stream, whose inferences go on running on the
- * driver thread inside its calls. The new rows say execution ANIRA_EXECUTION_INLINE and
- * rt_parallel 1, and their verdict reads the inline load of the figure, the hooks'
+ * executor of its own (ANIRA_PREPARE_OWN_EXECUTOR at its prepare), and the warm-up pass
+ * runs on the calling thread, on that executor, one inference at a time: it needs no
+ * inference thread and shares nothing with the stream, whose inferences go on running on
+ * the driver thread inside its calls. The new rows say execution ANIRA_EXECUTION_INLINE
+ * and rt_parallel 1, and their verdict reads the inline load of the figure, the hooks'
  * estimate included, against the resolved driver ratio. Differences that only warn (one
  * Warning record each, group anira.capi): an internal latency other than the one the
  * handler reports (the added variant plays that many samples early or late against the
@@ -1391,8 +1391,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  *         names the plan, the engine and the remedy: under the inline ANIRA_EXECUTION_AUTO
  *         chose, a variant without that plan or a prepare under worker), the handler left as it
  *         was; ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a
- *         model does not load, the status a registered engine's prepare returned (an engine
- *         that builds no executor of its own refuses own_executors 1 beside an inline stream),
+ *         model does not load, the status a registered engine's prepare returned,
  *         ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's
  *         edge cost, ANIRA_ERROR_ENGINE when an inference of the warm-up fails, and
  *         ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its loop

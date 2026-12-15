@@ -22,12 +22,12 @@
  *   Prepared  one session's handle over a loaded model (the C prepared pointer): what
  *             Loaded::prepare hands back per session, held in the session's plan table beside
  *             the loaded model, and what the inference thread runs. For a session with an
- *             executor of its own (anira_prepare_info.own_executors 1: an exclusive session's,
- *             a model declared stateful or with a declared State pair, whose inferences run one
- *             at a time under the dispatch gate) it owns that executor. The caller chooses
- *             where a call runs, never the handle: run_own puts it on the own executor
- *             (ANIRA_ENGINE_CALL_OWN_EXECUTOR, no claim), run_shared and run_claimed on a
- *             claimed shared slot of the loaded model.
+ *             executor of its own (ANIRA_PREPARE_OWN_EXECUTOR at its prepare: an exclusive
+ *             session's, a model declared stateful or with a declared State pair, whose
+ *             inferences run one at a time under the dispatch gate) it owns that executor. The
+ *             caller chooses where a call runs, never the handle: run_own puts it on the own
+ *             executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR, no claim), run_shared and run_claimed
+ *             on a claimed shared slot of the loaded model.
  *   Executor  one call slot of a loaded model: the engine's executor (a session, an
  *             interpreter, a method), what one process call runs on, never two at once. The
  *             built-in engines make them (ExecutorLoaded); a registered engine sizes its own.
@@ -187,11 +187,11 @@ struct Bindings {
 /// What a session asks of a loaded model at its prepare (Loaded::prepare): whether the session
 /// is exclusive (ANIRA_PREPARE_EXCLUSIVE: its inferences run one at a time and in order under
 /// the dispatch gate, with a reset at every stream start), whether it runs on an executor of
-/// its own beside the loaded model's shared slots (anira_prepare_info.own_executors 1: the
-/// calls that carry ANIRA_ENGINE_CALL_OWN_EXECUTOR run on it and claim no shared slot; an
-/// exclusive session always has one), and the C record of the prepare for a registered engine
-/// (NULL for a built-in engine, which reads none; a registered engine reads own_executors in
-/// it, the same fact as m_own_executor).
+/// its own beside the loaded model's shared slots (ANIRA_PREPARE_OWN_EXECUTOR: the calls that
+/// carry ANIRA_ENGINE_CALL_OWN_EXECUTOR run on it and claim no shared slot; an exclusive
+/// session always has one), and the C record of the prepare for a registered engine (NULL for
+/// a built-in engine, which reads none; a registered engine reads ANIRA_PREPARE_OWN_EXECUTOR
+/// in its flags, the same fact as m_own_executor).
 struct PrepareRequest {
     bool m_exclusive = false;
     bool m_own_executor = false;
@@ -590,7 +590,7 @@ public:
     bool exclusive() const noexcept { return m_exclusive; }
 
     /// Whether this session has an executor of its own beside the loaded model's shared slots
-    /// (anira_prepare_info.own_executors 1 at its prepare), which run_own runs on.
+    /// (ANIRA_PREPARE_OWN_EXECUTOR at its prepare), which run_own runs on.
     bool own_executor() const noexcept { return m_own_executor; }
 
     /// The loaded model this handle is over.

@@ -256,7 +256,7 @@ std::unique_ptr<Prepared> shared_session(Loaded& loaded) {
 }
 
 /// The handle over `loaded` of a session with an executor of its own that is not exclusive:
-/// what a stateless handler whose prepare carries own_executors 1 asks for.
+/// what a stateless handler whose prepare carries ANIRA_PREPARE_OWN_EXECUTOR asks for.
 std::unique_ptr<Prepared> own_executor_session(Loaded& loaded) {
     return loaded.prepare(
         PrepareRequest{.m_exclusive = false, .m_own_executor = true, .m_info = nullptr});
@@ -430,8 +430,8 @@ TEST(Adapter, AnExclusiveSessionRunsOnItsOwnExecutorAndResetsWhenAsked) {
 }
 
 // A session with an executor of its own beside the loaded model's shared slots (a stateless
-// handler whose prepare carries own_executors 1): the prepare makes one more executor, none of
-// the slots'. The caller chooses where a call runs. run_own carries
+// handler whose prepare carries ANIRA_PREPARE_OWN_EXECUTOR): the prepare makes one more
+// executor, none of the slots'. The caller chooses where a call runs. run_own carries
 // ANIRA_ENGINE_CALL_OWN_EXECUTOR with instance 0 onto that executor and claims nothing, with
 // every slot held, and resets it only when the caller asks. run_shared with every slot held
 // and its thread told to stop gives up, never falling back on the own executor. A call on a

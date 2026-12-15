@@ -454,7 +454,7 @@ int anira_header_c_probe(void) {
                       : 0;
         checks += prepare_info.struct_size == sizeof(anira_prepare_info) &&
                           prepare_info.handler == NULL && prepare_info.num_entries == 0u &&
-                          prepare_info.flags == 0u && prepare_info.own_executors == 0u
+                          prepare_info.flags == 0u && prepare_info.reserved == 0u
                       ? 1
                       : 0;
         checks += init_info.struct_size == sizeof(anira_init_info) && init_info.context == NULL &&

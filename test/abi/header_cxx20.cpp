@@ -106,8 +106,8 @@ static_assert(std::is_same_v<decltype(std::declval<anira::Processor&>().init(
                              void>);
 // The two shared records (anira/abi/lifecycle.h) are views over the C records: trivially
 // copyable, no default. The init record: the level, the pool, the context, all noexcept. The
-// prepare record: the templates as a span of Tensor, the report as a PlanReport, the flags and
-// whether the handler is exclusive.
+// prepare record: the templates as a span of Tensor, the report as a PlanReport, the flags,
+// whether the handler is exclusive and whether its engine builds an executor of its own.
 static_assert(std::is_trivially_copyable_v<anira::InitInfo> &&
               !std::is_default_constructible_v<anira::InitInfo>);
 static_assert(
@@ -126,12 +126,15 @@ static_assert(
     std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().report()),
                    anira::PlanReport> &&
     std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().exclusive()), bool> &&
-    std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().own_executors()), uint32_t> &&
     noexcept(std::declval<const anira::PrepareInfo&>().num_entries()) &&
     noexcept(std::declval<const anira::PrepareInfo&>().input_names()) &&
     noexcept(std::declval<const anira::PrepareInfo&>().flags()) &&
     noexcept(std::declval<const anira::PrepareInfo&>().exclusive()) &&
-    noexcept(std::declval<const anira::PrepareInfo&>().own_executors()));
+    noexcept(std::declval<const anira::PrepareInfo&>().own_executor()));
+// Whether the engine builds an executor of its own is a bool too: an assertion of its own (joined
+// with exclusive()'s, the two would read as the same expression).
+static_assert(
+    std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().own_executor()), bool>);
 static_assert(anira::Processor::k_pre_process == 1U && anira::Processor::k_post_process == 2U &&
               anira::Processor::k_before_inference == 4U &&
               anira::Processor::k_after_inference == 16U &&
@@ -454,7 +457,7 @@ public:
     std::unique_ptr<anira::Processor::Prepared> prepare(const anira::PrepareInfo& info) override {
         if (info.handler() == nullptr || info.report().num_plans() == 0 ||
             info.inputs().size() != info.input_names().size() || info.exclusive() ||
-            info.flags() != 0 || info.own_executors() != 0) {
+            info.flags() != 0 || info.own_executor()) {
             throw anira::Error(ANIRA_ERROR_CONFIG, "nothing to prepare");
         }
         return std::make_unique<ProbePrepared>(info.num_entries());

@@ -6510,8 +6510,8 @@ export class AniraBindings {
    * (anira_handler_get_execution), which the call never resolves again; only a prepare
    * does. Beside an inline stream (ANIRA_EXECUTION_INLINE) each model loads without a
    * shared slot (anira_engine_load_info.instances 0), each plan's engine builds an
-   * executor of its own (anira_prepare_info.own_executors 1), and the warm-up pass runs
-   * on the calling thread, on that executor, one inference at a time: it needs no
+   * executor of its own (ANIRA_PREPARE_OWN_EXECUTOR at its prepare), and the warm-up pass
+   * runs on the calling thread, on that executor, one inference at a time: it needs no
    * inference thread and shares nothing with the stream, whose inferences go on running
    * on the driver thread inside its calls. The new rows say execution
    * ANIRA_EXECUTION_INLINE and rt_parallel 1, and their verdict reads the inline load of

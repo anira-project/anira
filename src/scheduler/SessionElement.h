@@ -362,8 +362,8 @@ public:
     /// that is not free until its chunk is collected). Valid after prepare.
     size_t queue_capacity() const noexcept;
     /// Whether the session runs on an executor of its own beside the shared slots of its plans'
-    /// loaded models (engine::PrepareRequest::m_own_executor, anira_prepare_info.own_executors
-    /// 1 at the engines' prepare): stateful() || on_driver_thread(). A stateful session's
+    /// loaded models (engine::PrepareRequest::m_own_executor, ANIRA_PREPARE_OWN_EXECUTOR at the
+    /// engines' prepare): stateful() || on_driver_thread(). A stateful session's
     /// calls claim no shared slot, and the driver thread of an inline or hybrid session runs every
     /// call it claims there; the inference threads call the shared slots alone (a gated
     /// session's job excepted, the own executor's one caller then), a hybrid session's helpers

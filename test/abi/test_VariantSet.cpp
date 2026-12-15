@@ -161,10 +161,9 @@ struct SetEngine {
     std::array<std::atomic<int>, k_max_factor> m_busy_us{};
     /// Per factor: every inference of that model fails (ANIRA_ERROR_ENGINE).
     std::array<std::atomic<bool>, k_max_factor> m_failing{};
-    /// The record of the prepare that ran last: its flags, its own_executors, its entry count,
-    /// the rows of its report.
+    /// The record of the prepare that ran last: its flags (ANIRA_PREPARE_OWN_EXECUTOR among
+    /// them), its entry count, the rows of its report.
     std::atomic<uint32_t> m_prepare_flags{0};
-    std::atomic<uint32_t> m_prepare_own_executors{0};
     std::atomic<uint32_t> m_prepare_entries{0};
     std::atomic<uint32_t> m_prepare_rows{0};
     std::atomic<float> m_static_seen{0.0F};
@@ -214,7 +213,6 @@ anira_status ANIRA_CALL set_prepare(const anira_prepare_info* info,
     auto* engine = static_cast<SetEngine*>(user_data);
     if (loaded == nullptr) { return ANIRA_ERROR_INTERNAL; }
     engine->m_prepare_flags.store(info->flags);
-    engine->m_prepare_own_executors.store(info->own_executors);
     engine->m_prepare_entries.store(info->num_entries);
     engine->m_prepare_rows.store(anira_plan_report_num_plans(info->report));
     if (engine->m_on_prepare) { engine->m_on_prepare(*info); }
@@ -746,7 +744,8 @@ TEST(VariantSet, AVariantAddedBesideAPlayingStreamJoinsThePlanTable) {
     EXPECT_EQ(rig.m_engine.m_unloads.load(), 0);
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 0);
     EXPECT_NE(rig.m_engine.m_prepare_flags.load() & ANIRA_PREPARE_LIVE, 0U);
-    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 0U) << "a stateless handler's";
+    EXPECT_EQ(rig.m_engine.m_prepare_flags.load() & ANIRA_PREPARE_OWN_EXECUTOR, 0U)
+        << "a stateless worker handler's";
     EXPECT_EQ(rig.m_engine.m_prepare_entries.load(), before.m_entries);
     EXPECT_EQ(rig.m_engine.m_prepare_rows.load(), 2U);
 
@@ -1265,8 +1264,8 @@ TEST(VariantSet, AnAddBesideAPlayingExclusiveHandlerLeavesItsStateAlone) {
     uint32_t variant = 0;
     ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
     EXPECT_EQ(variant, 1U);
-    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_LIVE);
-    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 1U);
+    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(),
+              ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_OWN_EXECUTOR | ANIRA_PREPARE_LIVE);
     ASSERT_TRUE(driver.wait());
     ASSERT_TRUE(twin_driver.wait());
 
@@ -2704,10 +2703,10 @@ anira_status ANIRA_CALL reentering_before_inference(const anira_processor_ctx* /
 // A variant joins a stream that runs its inferences on the driver thread, and the first one
 // leaves it, while the stream plays, on a context without an inference thread: the add's pass
 // runs inside the call on the calling thread, on an executor of the plan's own (a live prepare
-// with own_executors 1) over a load without shared slots, and the new row says the handler's
-// execution, one inference at a time, and the inline verdict of its figure. The stream never
-// misses through the add, the switch and the removal; every inference of the stream ran on the
-// driver thread, the passes on this one; the latency and the entry count do not move.
+// with ANIRA_PREPARE_OWN_EXECUTOR) over a load without shared slots, and the new row says the
+// handler's execution, one inference at a time, and the inline verdict of its figure. The stream
+// never misses through the add, the switch and the removal; every inference of the stream ran on
+// the driver thread, the passes on this one; the latency and the entry count do not move.
 TEST(VariantSet, AVariantJoinsAnInlineStreamAndTheFirstLeavesIt) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira::ModelConfig one = gain_model("1");
@@ -2732,9 +2731,8 @@ TEST(VariantSet, AVariantJoinsAnInlineStreamAndTheFirstLeavesIt) {
     EXPECT_EQ(anira::scheduler::InferenceThread::get_num_loop_active(), 0U)
         << "an inference thread was started for the add";
     EXPECT_EQ(rig.m_engine.m_load_instances.load(), 0U) << "a shared slot nobody would use";
-    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), static_cast<uint32_t>(ANIRA_PREPARE_LIVE))
-        << "a stateless handler's live prepare";
-    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 1U);
+    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), ANIRA_PREPARE_OWN_EXECUTOR | ANIRA_PREPARE_LIVE)
+        << "a stateless handler's live prepare, on an executor of its own";
     EXPECT_EQ(rig.m_engine.m_prepare_entries.load(), before.m_entries);
 
     const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
@@ -2952,8 +2950,8 @@ TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
     EXPECT_EQ(rig.m_engine.held_of(1.0F), 1) << "the stream's call ended during the add";
     EXPECT_TRUE(driver.inside_call());
     EXPECT_EQ(driver.done(), held_at) << "a call of the stream ran during the add";
-    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_LIVE);
-    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 1U);
+    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(),
+              ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_OWN_EXECUTOR | ANIRA_PREPARE_LIVE);
     EXPECT_EQ(rig.m_engine.resets_of(3.0F), 1) << "the first inference of the build's pass";
     rig.m_engine.open(1.0F);
     ASSERT_TRUE(driver.wait());

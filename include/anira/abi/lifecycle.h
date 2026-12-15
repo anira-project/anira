@@ -19,12 +19,12 @@
  * prepare calls init again; release fires whether or not init ever ran. anira_prepare_info is
  * what the prepare slot receives, once per handler (and, for an engine, per loaded model the
  * handler runs on, beside the loaded pointer): the handler, its plan report, its entry count, a
- * template of the model end of every slot, the canonical names, the flags of the prepare,
- * ANIRA_PREPARE_EXCLUSIVE among them, and how many executors of its own the engine builds for
- * the handler (own_executors). Both records are Tier 2, struct_size first, no implicit padding,
- * filled by anira and valid for the duration of the call: the callee copies what it keeps and
- * never keeps the pointers (the handler and the report of a prepare record stay valid while the
- * handler stays prepared).
+ * template of the model end of every slot, the canonical names and the flags of the prepare,
+ * ANIRA_PREPARE_EXCLUSIVE and ANIRA_PREPARE_OWN_EXECUTOR among them (whether the engine builds
+ * an executor of its own for the handler). Both records are Tier 2, struct_size first, no
+ * implicit padding, filled by anira and valid for the duration of the call: the callee copies
+ * what it keeps and never keeps the pointers (the handler and the report of a prepare record
+ * stay valid while the handler stays prepared).
  */
 
 #include <stddef.h>
@@ -119,24 +119,12 @@ typedef struct anira_prepare_info {
      * at a time and in order (a model declared ANIRA_MODEL_STATEFUL or with a declared State
      * pair), with a reset at every stream start; ANIRA_PREPARE_LIVE when the prepare runs
      * beside the handler's playing stream (anira_handler_add_variant; an engine's prepare
-     * alone). No other bit is defined in this pre-release.
+     * alone); ANIRA_PREPARE_OWN_EXECUTOR when the engine builds an executor of its own for the
+     * handler (a stateful, an inline or a hybrid handler; informational for a processor). No
+     * other bit is defined in this pre-release.
      */
     uint32_t flags;
-    /**
-     * How many executors of its own the engine builds for this handler at this prepare, beside
-     * the shared slots of its load (anira_engine_load_info.instances): 0 or 1 in 3.x; an engine
-     * may refuse another count with ANIRA_ERROR_NOT_SUPPORTED. A process or reset call carrying
-     * ANIRA_ENGINE_CALL_OWN_EXECUTOR runs on it; every other call on the shared slot its
-     * instance names, and the calls on the own executor and on the shared slots of one handler
-     * may run at once. 1 for a stateful handler (beside ANIRA_PREPARE_EXCLUSIVE, over a load
-     * without shared slots) and for an inline one (ANIRA_EXECUTION_INLINE: its driver thread
-     * runs every call there, over a load without shared slots too), and for a hybrid one
-     * (ANIRA_EXECUTION_HYBRID: its driver thread runs its calls there while the inference
-     * threads run the same calls' other chunks on the shared slots of the model's ordinary
-     * load); 0 for a stateless worker handler, whose calls run on the shared slots. For a
-     * processor the count is informational.
-     */
-    uint32_t own_executors;
+    uint32_t reserved;  /**< 0. */
 } anira_prepare_info;
 /**
  * @brief No handler: what a test fills by hand.

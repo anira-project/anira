@@ -137,7 +137,7 @@ inline std::vector<char> read_model_file(const std::string& path) {
 
 /// A session with an executor of its own beside the shared slots of a built-in engine's loaded
 /// model (engine::PrepareRequest::m_own_executor without m_exclusive: what
-/// anira_prepare_info.own_executors 1 asks of a stateless handler's engine). `model` is the
+/// ANIRA_PREPARE_OWN_EXECUTOR asks of a stateless handler's engine). `model` is the
 /// engine's record of the bundled gain model (the stream and the gain in, the stream first
 /// out); it is loaded with two shared slots on a fresh loaded model of `engine`, and one
 /// session is prepared on it with an executor of its own. The checks:

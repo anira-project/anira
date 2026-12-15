@@ -4,7 +4,7 @@
 // latency's queue term; ANIRA_EXECUTION_AUTO, the default, takes inline where every promise and
 // every plan's inline load allow it, worker otherwise. Its surface (the C setter and getter, the
 // contract file's key,
-// anira::Hard), what an inline prepare builds (own_executors, a load without shared slots, the
+// anira::Hard), what an inline prepare builds (an own executor, a load without shared slots, the
 // pass on the preparing thread, the resolved driver_ratio, the hooks' bits, the Warning for an
 // engine without the real-time promise), and the stream: every inference inside its call, in
 // order, every pre_process of a call before its inferences, the same samples as worker's at a
@@ -65,12 +65,13 @@ using anira_test::k_rate;
 using anira_test::mono_stream_model;
 
 /// A C engine, under anira.v2.custom unless an id is given: the pass-through (output i a copy of
-/// input i) that records what anira tells it. The load's shared slots and the prepares'
-/// own_executors and flags, and how many prepared handles and loaded models were given back
-/// (control thread); per call whether it ran on the thread the test names as its driver thread, on
-/// the handler's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR, instance 0), and the resets. Its
-/// descriptor's flags are the constructor's (ANIRA_ENGINE_FLAG_REALTIME_SAFE by default: the
-/// body allocates, locks and blocks on nothing). Declared before the Handler that runs it.
+/// input i) that records what anira tells it. The load's shared slots and the prepares' flags
+/// (ANIRA_PREPARE_OWN_EXECUTOR among them), and how many prepared handles and loaded models were
+/// given back (control thread); per call whether it ran on the thread the test names as its
+/// driver thread, on the handler's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR, instance 0), and
+/// the resets. Its descriptor's flags are the constructor's (ANIRA_ENGINE_FLAG_REALTIME_SAFE by
+/// default: the body allocates, locks and blocks on nothing). Declared before the Handler that
+/// runs it.
 class RecordingEngine {
 public:
     explicit RecordingEngine(uint32_t flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE,
@@ -107,15 +108,14 @@ public:
     /// The id the engine object is created under.
     const char* id() const noexcept { return m_id; }
 
-    bool m_refuse_own_executor = false;  ///< prepare refuses own_executors 1 (NOT_SUPPORTED)
-    int m_spin_ms = 0;                   ///< every call spins this long before it copies
+    int m_spin_ms = 0;  ///< every call spins this long before it copies
 
-    std::mutex m_book;                           ///< the control thread's records below
-    std::vector<uint32_t> m_instances_seen;      ///< anira_engine_load_info.instances per load
-    std::vector<uint32_t> m_own_executors_seen;  ///< anira_prepare_info.own_executors per prepare
-    std::vector<uint32_t> m_flags_seen;          ///< anira_prepare_info.flags per prepare
-    std::atomic<int> m_unloads{0};               ///< loaded models given back
-    std::atomic<int> m_unprepares{0};            ///< prepared handles given back
+    std::mutex m_book;                       ///< the control thread's records below
+    std::vector<uint32_t> m_instances_seen;  ///< anira_engine_load_info.instances per load
+    std::vector<bool> m_own_executor_seen;   ///< ANIRA_PREPARE_OWN_EXECUTOR per prepare
+    std::vector<uint32_t> m_flags_seen;      ///< anira_prepare_info.flags per prepare
+    std::atomic<int> m_unloads{0};           ///< loaded models given back
+    std::atomic<int> m_unprepares{0};        ///< prepared handles given back
 
     std::atomic<int> m_calls{0};             ///< process calls
     std::atomic<int> m_own_calls{0};         ///< with ANIRA_ENGINE_CALL_OWN_EXECUTOR, instance 0
@@ -171,11 +171,8 @@ private:
                                                 void** /*out_prepared*/) noexcept {
         auto* self = static_cast<RecordingEngine*>(user_data);
         const std::scoped_lock lock(self->m_book);
-        self->m_own_executors_seen.push_back(info->own_executors);
+        self->m_own_executor_seen.push_back((info->flags & ANIRA_PREPARE_OWN_EXECUTOR) != 0U);
         self->m_flags_seen.push_back(info->flags);
-        if (self->m_refuse_own_executor && info->own_executors != 0U) {
-            return ANIRA_ERROR_NOT_SUPPORTED;
-        }
         return ANIRA_OK;
     }
 
@@ -642,10 +639,10 @@ TEST(AbiExecution, TheDriverRatioResolvesWithTheExecution) {
 }
 
 // The engine of a stateless inline handler builds one executor of its own over a load without a
-// shared slot (anira_prepare_info.own_executors 1, no ANIRA_PREPARE_EXCLUSIVE, instances 0), and
-// is never reset; a stateful one's prepare carries ANIRA_PREPARE_EXCLUSIVE beside it, and its
+// shared slot (ANIRA_PREPARE_OWN_EXECUTOR, no ANIRA_PREPARE_EXCLUSIVE, instances 0), and is
+// never reset; a stateful one's prepare carries ANIRA_PREPARE_EXCLUSIVE beside it, and its
 // engine is reset once per stream, at the stream's first inference. A worker handler of a
-// stateless model runs on the shared slots (own_executors 0).
+// stateless model runs on the shared slots (no ANIRA_PREPARE_OWN_EXECUTOR).
 TEST(AbiExecution, AnInlineHandlerBuildsOneExecutorOfItsOwn) {
     const Context context(0);
     {
@@ -655,8 +652,9 @@ TEST(AbiExecution, AnInlineHandlerBuildsOneExecutorOfItsOwn) {
             << handler.m_err.message;
         EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0}))
             << "no shared slot an inline handler would never use";
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
-        EXPECT_EQ(engine.m_flags_seen, (std::vector<uint32_t>{0})) << "stateless: no EXCLUSIVE";
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{true}));
+        EXPECT_EQ(engine.m_flags_seen, (std::vector<uint32_t>{ANIRA_PREPARE_OWN_EXECUTOR}))
+            << "stateless: no EXCLUSIVE";
         const std::array<size_t, 8>
             blocks{k_block, k_block, k_block, k_block, k_block, k_block, k_block, k_block};
         stream_inline(handler.m_handler, engine, blocks);
@@ -674,8 +672,9 @@ TEST(AbiExecution, AnInlineHandlerBuildsOneExecutorOfItsOwn) {
         ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
             << handler.m_err.message;
         EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0}));
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
-        EXPECT_EQ(engine.m_flags_seen, (std::vector<uint32_t>{ANIRA_PREPARE_EXCLUSIVE}));
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{true}));
+        EXPECT_EQ(engine.m_flags_seen,
+                  (std::vector<uint32_t>{ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_OWN_EXECUTOR}));
         const std::array<size_t, 4> blocks{k_block, k_block, k_block, k_block};
         stream_inline(handler.m_handler, engine, blocks);
         EXPECT_EQ(engine.m_resets.load(), 1) << "the stream's first inference";
@@ -690,22 +689,9 @@ TEST(AbiExecution, AnInlineHandlerBuildsOneExecutorOfItsOwn) {
         Handler handler(pool, mono_stream_model(), {}, {}, engine.engine());
         ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
             << handler.m_err.message;
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0}));
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{false}));
         EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{2})) << "the model's two slots";
     }
-}
-
-// An engine that builds no executor of its own refuses own_executors 1, and the inline prepare
-// fails with its status; a worker handler of the same stateless model prepares.
-TEST(AbiExecution, AnEngineThatBuildsNoOwnExecutorFailsTheInlinePrepare) {
-    const Context context(2);
-    RecordingEngine engine;
-    engine.m_refuse_own_executor = true;
-    Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
-    EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_ERROR_NOT_SUPPORTED)
-        << handler.m_err.message;
-    EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
-        << handler.m_err.message;
 }
 
 // A filled inference hook runs on the driver thread under inline, so it needs its bit in
@@ -1781,7 +1767,7 @@ TEST(AbiExecution, AnUnsetContractIsAuto) {
         ASSERT_EQ(handler.prepare(unset), ANIRA_OK) << handler.m_err.message;
         EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_INLINE);
         EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.5);
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{true}));
     }
     {
         RecordingEngine engine(/*flags=*/0);
@@ -1790,7 +1776,7 @@ TEST(AbiExecution, AnUnsetContractIsAuto) {
         EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
         EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
         EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{2})) << "no inline build";
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0}));
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{false}));
     }
     const std::vector<anira_engine> engines = anira_test::built_in_engines();
     const anira::ModelConfig half = anira::ModelConfig::from_file(k_variant_gain_half_model_json);
@@ -1820,7 +1806,7 @@ TEST(AbiExecution, AutoTakesInlineWhereEveryPromiseAndFigureFits) {
     EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_INLINE);
     EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.5);
     EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0})) << "one build, inline";
-    EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
+    EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{true}));
     EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U) << "no queue term";
     const std::array<size_t, 4> blocks{k_block, k_block, k_block, k_block};
     stream_inline(handler.m_handler, engine, blocks);
@@ -1856,7 +1842,7 @@ TEST(AbiExecution, AutoTakesWorkerWithoutEveryPromise) {
         EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
         EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
         EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{2})) << "no inline build";
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0}));
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{false}));
 #ifdef ENABLE_LOGGING
         EXPECT_EQ(anira_test::count_records(collector,
                                             "execution auto resolves to worker: models[0] on "
@@ -1880,7 +1866,7 @@ TEST(AbiExecution, AutoTakesWorkerWithoutEveryPromise) {
         ASSERT_EQ(handler.prepare(auto_contract(k_block, k_block, k_rate)), ANIRA_OK)
             << handler.m_err.message;
         EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0})) << "no inline build";
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{false})) << "no inline build";
 #ifdef ENABLE_LOGGING
         EXPECT_EQ(anira_test::count_records(collector,
                                             "execution auto resolves to worker: the processor "
@@ -2026,7 +2012,7 @@ TEST(AbiExecution, AutoBuildsWorkerAgainWhenTheInlinePassDoesNotFit) {
         EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
         EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
         EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0, 2})) << "inline, then worker";
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1, 0}));
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{true, false}));
         EXPECT_EQ(engine.m_unprepares.load(), 1) << "the inline build's handle, given back once";
         EXPECT_EQ(engine.m_unloads.load(), 1) << "the inline load, held by nobody else";
         EXPECT_EQ(processor.m_prepares.load(), 2) << "the inline build's, then the worker's";
@@ -2059,7 +2045,7 @@ TEST(AbiExecution, AutoBuildsWorkerAgainWhenTheInlinePassDoesNotFit) {
         Handler again(context, mono_stream_model(), {}, processors, engine.engine());
         ASSERT_EQ(again.prepare(contract), ANIRA_OK) << again.m_err.message;
         EXPECT_EQ(resolved_execution(again), ANIRA_EXECUTION_WORKER);
-        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1, 0, 0}))
+        EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{true, false, false}))
             << "decided from the index, under the hooks' key: no inline build";
         EXPECT_EQ(processor.m_prepares.load(), 3) << "the worker build's alone";
     }
@@ -2129,8 +2115,8 @@ struct TwoVariantHandler {
 
 /// Whether an engine saw no prepare with an executor of its own since its `from`-th prepare.
 bool built_nothing_inline(const RecordingEngine& engine, size_t from = 0) {
-    for (size_t prepare = from; prepare < engine.m_own_executors_seen.size(); ++prepare) {
-        if (engine.m_own_executors_seen[prepare] != 0U) { return false; }
+    for (size_t prepare = from; prepare < engine.m_own_executor_seen.size(); ++prepare) {
+        if (engine.m_own_executor_seen[prepare]) { return false; }
     }
     return true;
 }
@@ -2209,9 +2195,9 @@ TEST(AbiExecution, AutoTimesEveryPlanOfEveryVariant) {
         EXPECT_EQ(anira_test::count_records(collector, "; built again as worker", "native"), 1U);
 #endif
     }
-    const std::array<size_t, 3> prepared{shared.m_own_executors_seen.size(),
-                                         first.m_own_executors_seen.size(),
-                                         last.m_own_executors_seen.size()};
+    const std::array<size_t, 3> prepared{shared.m_own_executor_seen.size(),
+                                         first.m_own_executor_seen.size(),
+                                         last.m_own_executor_seen.size()};
     {
         TwoVariantHandler again(context, shared, first, last);
         ASSERT_EQ(again.prepare(contract), ANIRA_OK) << again.m_err.message;
@@ -2253,7 +2239,7 @@ TEST(AbiExecution, AutoKeepsTheInlineBuildWhenThePassFits) {
         EXPECT_EQ(rows[0].warmup_outcome == static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED),
                   reused);
     }
-    EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1, 1})) << "inline builds alone";
+    EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{true, true})) << "inline builds alone";
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(anira_test::count_records(collector, "execution auto resolves to inline", "native"),
               2U);

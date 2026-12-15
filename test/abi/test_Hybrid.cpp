@@ -107,9 +107,9 @@ bool wait_until(Condition condition) {
 
 /// A C engine under anira.v2.custom: the pass-through that tells the driver thread's calls (on
 /// the handler's own executor, ANIRA_ENGINE_CALL_OWN_EXECUTOR) from the helpers' (on a shared
-/// slot), records the load's shared slots and the prepares' own_executors, and holds calls on
-/// request: the next own call until a shared call has entered (arm_own_wait) or while the own gate
-/// is closed (m_hold_next_own), the next shared call until an own call has entered
+/// slot), records the load's shared slots and the prepares' ANIRA_PREPARE_OWN_EXECUTOR, and holds
+/// calls on request: the next own call until a shared call has entered (arm_own_wait) or while
+/// the own gate is closed (m_hold_next_own), the next shared call until an own call has entered
 /// (arm_shared_wait), and the next shared call, or every one, while the shared gate is closed.
 /// Every hold is bounded by k_wait_s (m_timeouts counts the ones that ran out). An own call sleeps
 /// m_own_sleep_us first (a slow model on the driver thread). A second output (a Static one) gets
@@ -173,9 +173,9 @@ public:
     std::atomic<bool> m_hold_next_own{false};     ///< the next own call is held
     std::atomic<int> m_own_sleep_us{0};           ///< every own call sleeps this long first
 
-    std::mutex m_book;                           ///< the control thread's records below
-    std::vector<uint32_t> m_instances_seen;      ///< anira_engine_load_info.instances per load
-    std::vector<uint32_t> m_own_executors_seen;  ///< anira_prepare_info.own_executors per prepare
+    std::mutex m_book;                       ///< the control thread's records below
+    std::vector<uint32_t> m_instances_seen;  ///< anira_engine_load_info.instances per load
+    std::vector<bool> m_own_executor_seen;   ///< ANIRA_PREPARE_OWN_EXECUTOR per prepare
 
     std::atomic<int> m_calls{0};
     std::atomic<int> m_own_calls{0};
@@ -277,7 +277,7 @@ private:
                                                 void** /*out_prepared*/) noexcept {
         auto* self = static_cast<HybridEngine*>(user_data);
         const std::scoped_lock lock(self->m_book);
-        self->m_own_executors_seen.push_back(info->own_executors);
+        self->m_own_executor_seen.push_back((info->flags & ANIRA_PREPARE_OWN_EXECUTOR) != 0U);
         return ANIRA_OK;
     }
 
@@ -693,8 +693,8 @@ TEST(AbiHybrid, AHybridThatCanGainNothingResolvesToInline) {
 
 // A hybrid handler runs on the model's ordinary pooled load, the worker's record with its shared
 // slots: a worker and a hybrid handler of one stateless model load it once, and the hybrid
-// handler's prepare builds one executor of its own beside the slots (own_executors 1), the
-// worker's none.
+// handler's prepare builds one executor of its own beside the slots (ANIRA_PREPARE_OWN_EXECUTOR),
+// the worker's none.
 TEST(AbiHybrid, AHybridHandlerSharesTheWorkersPooledModel) {
     const Context context(k_pool);
     HybridEngine engine;
@@ -706,7 +706,7 @@ TEST(AbiHybrid, AHybridHandlerSharesTheWorkersPooledModel) {
         << hybrid.m_err.message;
     const std::scoped_lock lock(engine.m_book);
     EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{k_slots})) << "one load, pooled";
-    EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0, 1}));
+    EXPECT_EQ(engine.m_own_executor_seen, (std::vector<bool>{false, true}));
 }
 
 // ---- the stream --------------------------------------------------------------------------------
@@ -1154,8 +1154,8 @@ TEST(AbiHybrid, TheRecordsSayHybrid) {
 }
 
 // An added variant keeps the handler's execution: its build is a hybrid session's (its pass on
-// the calling thread, own_executors 1), its row says HYBRID with k parallel inferences, and the
-// stream runs on across the add, every block exact.
+// the calling thread, ANIRA_PREPARE_OWN_EXECUTOR), its row says HYBRID with k parallel
+// inferences, and the stream runs on across the add, every block exact.
 TEST(AbiHybrid, AnAddedVariantRunsHybridBesideTheStream) {
     const Context context(k_pool);
     HybridEngine engine;
@@ -1181,7 +1181,7 @@ TEST(AbiHybrid, AnAddedVariantRunsHybridBesideTheStream) {
     EXPECT_EQ(rows[1].rt_parallel, k_parallel);
     {
         const std::scoped_lock lock(engine.m_book);
-        EXPECT_EQ(engine.m_own_executors_seen.back(), 1U);
+        EXPECT_TRUE(engine.m_own_executor_seen.back());
     }
     ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
     anira_test::DelayLine line(anira_handler_get_latency(handler.m_handler, 0));
