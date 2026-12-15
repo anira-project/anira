@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "capi/handler.h"
+#include "capi/handles.h"
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/CompletionWord.h"
@@ -596,16 +597,18 @@ inline uint32_t semaphore_waits(const anira::SessionElement& session) {
 /// over every shape. Per shape: every plan row has the run's execution and an engine that
 /// promises real-time safety; no call fails; under inline execution none misses; both
 /// bystanders landed calls; and under worker execution at a driver ratio above 0 calls took the
-/// ratio's wait and waited the way driver_wait says: asleep on a chunk's semaphore and polling
-/// no word under BLOCKING (the native default), polling a chunk's word and asleep on none under
-/// SPIN_BACKOFF. Under hybrid execution (#260) a shape of at most one hop a call resolves to
-/// inline; whether a hybrid call waits depends on the inference threads, so nothing is said of
-/// its waits. The multi forms carry the handler's slots (RunHandler::m_slots).
+/// ratio's wait and waited the way the resolved driver_wait says (unset: the platform's default;
+/// where the driver thread may not block, BLOCKING resolves to SPIN_BACKOFF): asleep on a
+/// chunk's semaphore and polling no word under BLOCKING, polling a chunk's word and asleep on
+/// none under SPIN_BACKOFF. Under hybrid execution (#260) a shape of at most one hop a call
+/// resolves to inline; whether a hybrid call waits depends on the inference threads, so nothing
+/// is said of its waits. The multi forms carry the handler's slots (RunHandler::m_slots).
 template <class Meter>
 void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& meter) {
     const bool inline_execution = run.m_execution == ANIRA_EXECUTION_INLINE;
     const bool waits = run.m_execution == ANIRA_EXECUTION_WORKER && run.m_driver_ratio > 0.0;
-    const bool spins = run.m_driver_wait == ANIRA_WAIT_SPIN_BACKOFF;
+    const bool spins = anira::capi::resolved_driver_wait(run.m_driver_wait.value_or(
+                           anira::capi::k_default_driver_wait)) == ANIRA_WAIT_SPIN_BACKOFF;
     for (const BlockShape& shape : block_shapes()) {
         SCOPED_TRACE(shape.m_name);
         ASSERT_EQ(handler.prepare(run_contract(shape, run)), ANIRA_OK) << handler.m_err.message;
