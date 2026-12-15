@@ -69,7 +69,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -89,6 +88,7 @@
 #include "../scheduler/Warmup.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "../utils/ThreadIdentity.h"
 #include "capi_internal.h"
 #include "context.h"
 #include "engine.h"
@@ -252,18 +252,73 @@ bool has_arguments(anira_handler& handler, bool ok, const char* entry) noexcept 
 
 // Whether the calling thread is inside a control entry of the handler: the holder of its
 // control lock, which the calling thread is when it runs a callback of that entry (an engine's
-// or a processor's prepare, a load). One load and a compare of two thread ids: no lock.
+// or a processor's prepare, a load). One load and a compare of two thread identities
+// (anira::detail::ThreadIdentity, which tells a Wasm Worker from nobody too): no lock.
 bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
-    return handler.m_control_holder.load(std::memory_order_acquire) == std::this_thread::get_id();
+    return handler.m_control_holder.load(std::memory_order_acquire) ==
+           anira::detail::this_thread_identity();
 }
+
+// Whether the calling thread is inside a driver-thread entry of the handler (DriverEntry), which
+// it is when it runs a processor's phase or hook, or the miss callback, of such an entry. One
+// relaxed load and a compare: only the thread that made the mark can find its own identity in
+// it, in its own program order; any other thread reads the value-initialised identity or another
+// thread's, never its own, whatever store it sees.
+bool inside_driver_entry(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
+    return handler.m_driver_entry_thread.load(std::memory_order_relaxed) ==
+           anira::detail::this_thread_identity();
+}
+
+// A driver-thread entry's hold on its handler for the length of its call: the read lease on the
+// session's plan table (every chunk of the call is stamped from the version it holds; the
+// control thread waits for it) and, while the lease is held, the mark of the calling thread on
+// the handler (anira_handler::m_driver_entry_thread), which refuses a control entry the entry's
+// callbacks call (refuse_inside_control). The mark is made behind the claim and cleared before
+// the lease goes back (the destructor's body runs before the members' destructors), so one
+// entry at a time writes it. Without the lease (another driver-thread entry holds the slot)
+// nothing is marked: claimed() answers false, and the entry returns ANIRA_ERROR_CONCURRENT_CALL.
+// One compare-and-swap and two relaxed stores: legal on the driver thread.
+class DriverEntry {
+public:
+    explicit DriverEntry(anira_handler& handler) noexcept ANIRA_NONBLOCKING
+        : m_handler(handler),
+          m_lease(handler.m_manager->claim_plans()) {
+        if (m_lease.has_value()) {
+            handler.m_driver_entry_thread.store(anira::detail::this_thread_identity(),
+                                                std::memory_order_relaxed);
+        }
+    }
+    ~DriverEntry() {
+        if (m_lease.has_value()) {
+            m_handler.m_driver_entry_thread.store(anira::detail::ThreadIdentity{},
+                                                  std::memory_order_relaxed);
+        }
+    }
+    DriverEntry(const DriverEntry&) = delete;
+    DriverEntry& operator=(const DriverEntry&) = delete;
+    DriverEntry(DriverEntry&&) = delete;
+    DriverEntry& operator=(DriverEntry&&) = delete;
+
+    /// Whether the entry holds the lease (and the mark).
+    bool claimed() const noexcept ANIRA_NONBLOCKING { return m_lease.has_value(); }
+    /// The plan table the lease holds; NULL without the lease (an entry asks claimed() first).
+    const anira::SessionElement::PlanTable* plans() const noexcept ANIRA_NONBLOCKING {
+        return m_lease.has_value() ? &m_lease->data() : nullptr;
+    }
+
+private:
+    anira_handler& m_handler;
+    std::optional<anira::SessionElement::PlanLease> m_lease;
+};
 
 // ==== the read leases =========================================================================
 //
 // What a control thread replaces while the stream runs is read through a lease
 // (RcuReaderSlot.h), claimed by the entry behind its checks and before anything moves, and held
 // until the entry returns: the session's plan table by every entry of the driver thread (the
-// Hard entries, their _wait twins, the ring state, reset: handler->m_manager->claim_plans();
-// every chunk of the call is stamped from the one version the lease holds), the handler's plan
+// Hard entries, their _wait twins, the ring state: DriverEntry, which marks the calling thread
+// too; reset: handler->m_manager->claim_plans() alone; every chunk of the call is stamped from
+// the one version the lease holds), the handler's plan
 // rows by a selection entry (handler->m_plan_row_reader.claim()). The control thread waits for
 // the lease that is out, never the other way round.
 //
@@ -1837,45 +1892,6 @@ void build_plans(anira_handler& handler, const anira::capi::HardContract& hard) 
     }
 }
 
-// The Warning of an inline handler whose plans run on engines without the real-time promise
-// (ANIRA_ENGINE_FLAG_REALTIME_SAFE in the loaded model's flags, SessionElement::PlanSlot::
-// m_realtime_safe): the contract forced inline, so they run, and one record names every such
-// plan, since their reset and process run on the driver thread with nothing promised, outside
-// RealtimeSanitizer's scope (Core::call_engine). `entry` names the entry that built the plans
-// (a prepare, or an add beside the playing stream), `session` is the session that holds their
-// slots in the order of `rows`, and `first` the dense index of the first row. Nothing when every
-// engine promised.
-void warn_unpromised_engines([[maybe_unused]] const char* entry,
-                             [[maybe_unused]] const anira::SessionElement& session,
-                             [[maybe_unused]] const std::vector<anira::capi::Plan>& rows,
-                             [[maybe_unused]] size_t first) {
-#ifdef ENABLE_LOGGING
-    std::string plans;
-    size_t count = 0;
-    for (size_t plan = 0; plan < session.m_plans.size() && plan < rows.size(); ++plan) {
-        const std::shared_ptr<anira::SessionElement::PlanSlot>& slot = session.m_plans[plan];
-        if (slot == nullptr || slot->m_realtime_safe) { continue; }
-        const anira_plan_info& info = rows[plan].m_info;
-        plans += count++ == 0 ? "" : ", ";
-        plans += std::to_string(first + plan) + " (" +
-                 anira::capi::backend_label(static_cast<anira_engine>(info.engine),
-                                            info.engine_id != nullptr ? info.engine_id : "",
-                                            static_cast<anira_provider>(info.provider),
-                                            info.provider_id != nullptr ? info.provider_id : "") +
-                 ")";
-    }
-    if (count == 0) { return; }
-    ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                      "%s: execution inline on %s without ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan%s "
-                      "%s: the engine's reset and process run on the driver thread, where they "
-                      "may allocate, lock or block, outside RealtimeSanitizer's scope",
-                      entry,
-                      count == 1 ? "an engine" : "engines",
-                      count == 1 ? "" : "s",
-                      plans.c_str());
-#endif
-}
-
 // A slot row of the report: the declared host-end domain of the tensor (the contract's,
 // anira_contract_set_host_domain) on the host's side of the row and the engine's domain on
 // the other, an input read from its host end into the engine and an output written from the
@@ -2370,6 +2386,130 @@ anira_rt_verdict inline_verdict_of(double inline_load, double driver_ratio) noex
     if (inline_load >= 1.0) { return ANIRA_RT_NOT_REALTIME; }
     if (inline_load_fits(inline_load, driver_ratio)) { return ANIRA_RT_COMFORTABLE; }
     return ANIRA_RT_MARGINAL;
+}
+
+// What a plan lacks of the engine's promise ANIRA_EXECUTION_AUTO needs to run it inline (D5),
+// as the words that follow "runs on", or NULL when the engine gives it: the plan's engine sets
+// ANIRA_ENGINE_FLAG_REALTIME_SAFE, a registered engine by its descriptor, a built-in one by its
+// adapter on the plan's provider (engine::builtin_flags), never by the model; what the plan's
+// loaded model answers (engine::Loaded::flags). On the web a JavaScript engine promises nothing
+// here, whatever flags it declared: its calls cross into a registry only an inference thread's
+// Worker has (#259). `row` is the plan's model entry, `provider` its provider. Known before
+// anything loads; the one rule of auto's choice at prepare (missing_inline_promise) and of the
+// record an add writes for the plans auto would not have chosen (warn_inline_plans).
+const char* missing_engine_promise(const anira_handler& handler,
+                                   const anira::capi::ModelEntry& row,
+                                   anira_provider provider) {
+    const std::shared_ptr<const anira::capi::EngineCarrier> engine =
+        registered_engine(handler.m_pipeline, row);
+#ifdef __EMSCRIPTEN__
+    if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
+        return "a JavaScript engine, which runs on the inference threads alone";
+    }
+#endif
+    const uint32_t flags = engine != nullptr ? engine->desc().flags
+                                             : anira::engine::builtin_flags(row.m_engine, provider);
+    if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
+        return "an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE";
+    }
+    return nullptr;
+}
+
+// The Warnings about the plans of an inline handler that one entry built (`entry`: a prepare, or
+// an add beside the playing stream), from one walk over their slots in `session`, in the order of
+// `rows`; `first` is the dense index of the first row, and a plan is named by its index and its
+// backend in both records:
+// - one record names every plan whose engine does not promise real-time safety
+//   (ANIRA_ENGINE_FLAG_REALTIME_SAFE in the loaded model's flags, SessionElement::PlanSlot::
+//   m_realtime_safe): the execution is inline, so it runs, and its reset and process run on the
+//   driver thread with nothing promised, outside RealtimeSanitizer's scope (Core::call_engine);
+// - with `auto_chose_inline` (the plans of one variant an add brings beside a stream whose
+//   inline execution ANIRA_EXECUTION_AUTO chose, HardContract::m_requested_execution), one
+//   record names every plan that auto would not have chosen inline for, with what it lacks of
+//   auto's two conditions: the engine's promise (missing_engine_promise, auto's own rule, which
+//   counts a JavaScript engine out whatever its flags; where such a plan's calls run is the
+//   record above), and an inline load below the resolved driver ratio (inline_load_fits, from
+//   the row's real-time factor, the hooks' estimate included). An add
+//   never resolves the execution again (D9): those plans run inline all the same, until the next
+//   prepare resolves it over every variant. Under a forced inline nothing would resolve
+//   otherwise, and there is no such record.
+// No record without a plan to name.
+void warn_inline_plans([[maybe_unused]] const char* entry,
+                       [[maybe_unused]] const anira_handler& handler,
+                       [[maybe_unused]] const anira::SessionElement& session,
+                       [[maybe_unused]] const std::vector<anira::capi::Plan>& rows,
+                       [[maybe_unused]] size_t first,
+                       [[maybe_unused]] bool auto_chose_inline) {
+#ifdef ENABLE_LOGGING
+    const anira::capi::HardContract& hard = *handler.m_contract.hard();
+    std::string unpromised;
+    size_t num_unpromised = 0;
+    std::string unchosen;
+    size_t num_unchosen = 0;
+    for (size_t plan = 0; plan < session.m_plans.size() && plan < rows.size(); ++plan) {
+        const std::shared_ptr<anira::SessionElement::PlanSlot>& slot = session.m_plans[plan];
+        if (slot == nullptr) { continue; }
+        const anira::capi::Plan& row = rows[plan];
+        const anira_plan_info& info = row.m_info;
+        const bool promised = slot->m_realtime_safe;
+        const char* missing = nullptr;
+        double load = 0.0;
+        bool fits = true;
+        if (auto_chose_inline) {
+            missing = missing_engine_promise(
+                handler,
+                handler.m_pipeline.m_variants[row.m_variant].m_models[row.m_row],
+                static_cast<anira_provider>(info.provider));
+            load = inline_load_of(info.rt_factor, handler.m_derived, hard);
+            fits = inline_load_fits(load, hard.m_driver_ratio);
+        }
+        const bool unchosen_plan = missing != nullptr || !fits;
+        if (promised && !unchosen_plan) { continue; }
+        const std::string label =
+            std::to_string(first + plan) + " (" +
+            anira::capi::backend_label(static_cast<anira_engine>(info.engine),
+                                       info.engine_id != nullptr ? info.engine_id : "",
+                                       static_cast<anira_provider>(info.provider),
+                                       info.provider_id != nullptr ? info.provider_id : "") +
+            ")";
+        if (!promised) { unpromised += (num_unpromised++ == 0 ? "" : ", ") + label; }
+        if (!unchosen_plan) { continue; }
+        unchosen += (num_unchosen++ == 0 ? "plan " : "; plan ") + label + ": ";
+        if (missing != nullptr) { unchosen += std::string("runs on ") + missing; }
+        if (!fits) {
+            std::array<char, 96> rule{};
+            static_cast<void>(std::snprintf(rule.data(),
+                                            rule.size(),
+                                            "%san inline load of %.2f, not below the driver ratio "
+                                            "%.2f",
+                                            missing == nullptr ? "" : ", and ",
+                                            load,
+                                            hard.m_driver_ratio));
+            unchosen += rule.data();
+        }
+    }
+    if (num_unpromised > 0) {
+        ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                          "%s: execution inline on %s without ANIRA_ENGINE_FLAG_REALTIME_SAFE, "
+                          "plan%s %s: the engine's reset and process run on the driver thread, "
+                          "where they may allocate, lock or block, outside RealtimeSanitizer's "
+                          "scope",
+                          entry,
+                          num_unpromised == 1 ? "an engine" : "engines",
+                          num_unpromised == 1 ? "" : "s",
+                          unpromised.c_str());
+    }
+    if (num_unchosen > 0) {
+        ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                          "%s: variants[%u] runs inline, the execution ANIRA_EXECUTION_AUTO "
+                          "chose at the last prepare, which it would not choose for its plan%s: "
+                          "%s; the next prepare resolves the execution again",
+                          entry,
+                          rows.front().m_info.variant,
+                          num_unchosen == 1 ? "" : "s",
+                          unchosen.c_str());
+    }
+#endif
 }
 
 // The warm-up, hook and real-time fields of one plan row: what the pass measured, or the model's
@@ -3161,9 +3301,11 @@ void prepare_registered_plans(anira::SessionElement& session, const anira_prepar
 
 // A contract snapshot's Hard half resolved for a build in `execution` (WORKER or INLINE): the
 // execution, and the driver ratio as it resolves under it (resolved_driver_ratio: the host's
-// share as it is, ANIRA_DRIVER_RATIO_AUTO 0 under worker and 0.5 under inline).
+// share as it is, ANIRA_DRIVER_RATIO_AUTO 0 under worker and 0.5 under inline). The execution the
+// host asked for stays beside it (HardContract::m_requested_execution). Once per snapshot.
 void resolve_execution(anira_contract& snapshot, anira_execution execution) noexcept {
     anira::capi::HardContract& hard = *snapshot.hard();
+    hard.m_requested_execution = hard.m_execution;
     hard.m_execution = execution;
     hard.m_driver_ratio = anira::capi::resolved_driver_ratio(hard.m_driver_ratio, execution);
 }
@@ -3273,12 +3415,8 @@ std::string auto_fit_words(double largest_load, double driver_ratio) {
 // processor: a filled inference hook (before_inference, after_inference) needs its bit in
 // realtime_phases, since inline runs it on the driver thread (the phases every Hard execution
 // runs there were checked already, check_realtime_phases). The engines: every plan of the table,
-// the plans of every variant included (`variants`, this prepare's derivations), runs on an engine
-// that sets ANIRA_ENGINE_FLAG_REALTIME_SAFE: a registered engine by its descriptor, a built-in
-// one by its adapter on the plan's provider (engine::builtin_flags), never by the model; what the
-// plan's loaded model will answer (engine::Loaded::flags). On the web a JavaScript engine
-// promises nothing here, whatever flags it declared: its calls cross into a registry only an
-// inference thread's Worker has (#259).
+// the plans of every variant included (`variants`, this prepare's derivations), has its
+// engine's promise (missing_engine_promise, the rule an add's record reads too).
 std::string missing_inline_promise(const anira_handler& handler,
                                    const std::vector<anira::capi::Derived>& variants) {
     if (const anira::capi::ProcessorCarrier* processor = handler.m_pipeline.m_processor.get()) {
@@ -3298,21 +3436,8 @@ std::string missing_inline_promise(const anira_handler& handler,
         const anira_model_config& model = handler.m_pipeline.m_variants[variant];
         for (const anira::capi::PlanKey& key : variants[variant].m_plans) {
             const anira::capi::ModelEntry& row = model.m_models[key.m_row];
-            const std::shared_ptr<const anira::capi::EngineCarrier> engine =
-                registered_engine(handler.m_pipeline, row);
-#ifdef __EMSCRIPTEN__
-            if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
-                return auto_plan_label(handler, variant, key) +
-                       " runs on a JavaScript engine, which runs on the inference threads "
-                       "alone";
-            }
-#endif
-            const uint32_t flags = engine != nullptr
-                                       ? engine->desc().flags
-                                       : anira::engine::builtin_flags(row.m_engine, key.m_provider);
-            if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
-                return auto_plan_label(handler, variant, key) +
-                       " runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE";
+            if (const char* missing = missing_engine_promise(handler, row, key.m_provider)) {
+                return auto_plan_label(handler, variant, key) + " runs on " + missing;
             }
         }
     }
@@ -3618,10 +3743,12 @@ BuildOutcome build_handler(anira_handler& handler,
     // A forced inline execution runs on every engine, and warns about each one that does not
     // promise real-time safety.
     if (anira::capi::runs_on_driver_thread(prepared_hard)) {
-        warn_unpromised_engines("anira_handler_prepare",
-                                handler.m_manager->session(),
-                                handler.m_plans,
-                                0);
+        warn_inline_plans("anira_handler_prepare",
+                          handler,
+                          handler.m_manager->session(),
+                          handler.m_plans,
+                          0,
+                          /*auto_chose_inline=*/false);
     }
 
     // The session sized for an inference time: the session's prepare (its structs, its rings in
@@ -3935,10 +4062,12 @@ class ControlScope {
 public:
     explicit ControlScope(anira_handler& handler) : m_handler(handler) {
         handler.m_control.lock();
-        handler.m_control_holder.store(std::this_thread::get_id(), std::memory_order_release);
+        handler.m_control_holder.store(anira::detail::this_thread_identity(),
+                                       std::memory_order_release);
     }
     ~ControlScope() {
-        m_handler.m_control_holder.store(std::thread::id(), std::memory_order_release);
+        m_handler.m_control_holder.store(anira::detail::ThreadIdentity{},
+                                         std::memory_order_release);
         m_handler.m_control.unlock();
     }
     ControlScope(const ControlScope&) = delete;
@@ -3953,8 +4082,20 @@ private:
 // The refusal of a control entry called from inside a callback of a control entry of the same
 // handler (an engine's or a processor's init, load, prepare, unprepare or unload, which runs on
 // the thread that holds the control lock): it would wait for itself, and it must not run
-// inside the entry that called it.
+// inside the entry that called it. So is one called from inside a driver-thread entry of the
+// same handler (a processor's phase or hook, or the miss callback, which that entry runs on the
+// driver thread, inside its call under inline execution): a removal would wait for the slot of
+// the plan table this very thread holds, and a prepare or a destroy would tear down what the
+// entry runs on.
 void refuse_inside_control(const anira_handler& handler, const char* entry) {
+    if (inside_driver_entry(handler)) {
+        throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                          std::string(entry) +
+                              ": called from inside a driver-thread entry of the same handler (a "
+                              "processor's phase or hook, or the miss callback, which run on the "
+                              "driver thread inside its call); a control entry runs on a control "
+                              "thread, beside the stream");
+    }
     if (!holds_control(handler)) { return; }
     throw StatusError(ANIRA_ERROR_INVALID_STATE,
                       std::string(entry) +
@@ -4467,10 +4608,16 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
 
     warn_added_latency(handler, live, variant);
     log_added_plans(handler, live, plans, figures.m_measurements, first_index);
-    // The added plans run in the handler's execution: inline, an engine without the promise is
-    // named as at the prepare.
+    // The added plans run in the handler's execution, which an add never resolves again: inline,
+    // an engine without the promise is named as at the prepare, and where ANIRA_EXECUTION_AUTO
+    // chose inline, a plan it would not have chosen inline for is named with what it lacks.
     if (anira::capi::runs_on_driver_thread(hard)) {
-        warn_unpromised_engines("anira_handler_add_variant", built, plans, first_index);
+        warn_inline_plans("anira_handler_add_variant",
+                          handler,
+                          built,
+                          plans,
+                          first_index,
+                          /*auto_chose_inline=*/hard.m_requested_execution == ANIRA_EXECUTION_AUTO);
     }
 
     // The last thing that can fail: what the commit publishes and the room it writes into.
@@ -5317,12 +5464,20 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
     // the contract snapshot and the derivation go with the handler. Under the control lock,
     // which a control entry on another thread holds until it is done; given back before the
     // handler, and the lock with it, is deleted. A destroy from inside a callback of a control
-    // entry of this handler would free the handler under that entry: it does nothing, and says
-    // so (the entry has no status to return).
+    // entry of this handler, or from inside one of its driver-thread entries (a processor's
+    // phase or hook, the miss callback), would free the handler under that entry: it does
+    // nothing, and says so (the entry has no status to return).
     if (holds_control(*handler)) {
         ANIRA_LOG_ERROR(anira::log_group::k_capi,
                         "anira_handler_destroy: called from inside a callback of a control entry "
                         "of the same handler, which runs on this thread; nothing is destroyed");
+        return;
+    }
+    if (inside_driver_entry(*handler)) {
+        ANIRA_LOG_ERROR(anira::log_group::k_capi,
+                        "anira_handler_destroy: called from inside a driver-thread entry of the "
+                        "same handler (a processor's phase or hook, or the miss callback); "
+                        "nothing is destroyed");
         return;
     }
     {
@@ -5666,12 +5821,12 @@ anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
         status = slot_tensor_status(*handler, *out, false, out_slot, __func__);
     }
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     const StagedSlotArray inputs(*handler, true, *in, in_slot);
     const StagedSlotArray outputs(*handler, false, *out, out_slot);
     const size_t* counts =
-        handler->m_manager->process(inputs.array(), outputs.array(), &plans->data());
+        handler->m_manager->process(inputs.array(), outputs.array(), entry.plans());
     set_delivered(delivered, counts[out_slot]);
     return block_status(*handler);
 }
@@ -5695,12 +5850,12 @@ anira_status ANIRA_CALL anira_handler_process_multi(anira_handler* handler,
     anira_status status = side_tensors_status(*handler, inputs, true, __func__);
     if (status == ANIRA_OK) { status = side_tensors_status(*handler, outputs, false, __func__); }
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     // The sequence: the Static inputs, the streamed call, the Static outputs.
     set_static_inputs(*handler, inputs);
     handler->m_miss_fn_ran = false;
-    const size_t* counts = handler->m_manager->process(inputs, outputs, &plans->data());
+    const size_t* counts = handler->m_manager->process(inputs, outputs, entry.plans());
     finish_multi(*handler, outputs, counts, delivered);
     return block_status(*handler);
 }
@@ -5715,10 +5870,10 @@ anira_status ANIRA_CALL anira_handler_push_data(anira_handler* handler,
     }
     const anira_status status = slot_tensor_status(*handler, *in, true, slot, __func__);
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     const StagedSlotArray inputs(*handler, true, *in, slot);
-    handler->m_manager->push_data(inputs.array(), &plans->data());
+    handler->m_manager->push_data(inputs.array(), entry.plans());
     return ANIRA_OK;
 }
 
@@ -5733,10 +5888,10 @@ anira_status ANIRA_CALL anira_handler_push_data_multi(anira_handler* handler,
     }
     const anira_status status = side_tensors_status(*handler, inputs, true, __func__);
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     set_static_inputs(*handler, inputs);
-    handler->m_manager->push_data(inputs, &plans->data());
+    handler->m_manager->push_data(inputs, entry.plans());
     return ANIRA_OK;
 }
 
@@ -5752,10 +5907,10 @@ anira_status ANIRA_CALL anira_handler_pop_data(anira_handler* handler,
     }
     const anira_status status = slot_tensor_status(*handler, *out, false, slot, __func__);
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     const StagedSlotArray outputs(*handler, false, *out, slot);
-    const size_t* counts = handler->m_manager->pop_data(outputs.array(), &plans->data());
+    const size_t* counts = handler->m_manager->pop_data(outputs.array(), entry.plans());
     set_delivered(delivered, counts[slot]);
     return block_status(*handler);
 }
@@ -5775,10 +5930,10 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi(anira_handler* handler,
     }
     const anira_status status = side_tensors_status(*handler, outputs, false, __func__);
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     handler->m_miss_fn_ran = false;
-    const size_t* counts = handler->m_manager->pop_data(outputs, &plans->data());
+    const size_t* counts = handler->m_manager->pop_data(outputs, entry.plans());
     finish_multi(*handler, outputs, counts, delivered);
     return block_status(*handler);
 }
@@ -5879,8 +6034,8 @@ anira_status ANIRA_CALL anira_handler_get_available_samples(anira_handler* handl
     }
     // The call collects the completed inferences, on the driver thread: under the read lease
     // of that thread's entries.
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     // An output without a ring (Static, State): 0, nothing recorded, and the completed
     // inferences collected all the same (the manager's call collects before it answers 0), so a
     // Static output's stored value is the latest collected one after this call too.
@@ -5944,8 +6099,8 @@ anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
         status = slot_tensor_status(*handler, *out, false, out_slot, __func__);
     }
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     const StagedSlotArray inputs(*handler, true, *in, in_slot);
     const StagedSlotArray outputs(*handler, false, *out, out_slot);
     const size_t* counts = nullptr;
@@ -5954,7 +6109,7 @@ anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
                                        outputs.array(),
                                        timeout_ms,
                                        __func__,
-                                       plans->data(),
+                                       *entry.plans(),
                                        counts);
     set_delivered(delivered, counts[out_slot]);
     return status;
@@ -5980,8 +6135,8 @@ anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler* handler,
     anira_status status = side_tensors_status(*handler, inputs, true, __func__);
     if (status == ANIRA_OK) { status = side_tensors_status(*handler, outputs, false, __func__); }
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     set_static_inputs(*handler, inputs);
     handler->m_miss_fn_ran = false;
     const size_t* counts = nullptr;
@@ -5990,7 +6145,7 @@ anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler* handler,
                                        outputs,
                                        timeout_ms,
                                        __func__,
-                                       plans->data(),
+                                       *entry.plans(),
                                        counts);
     finish_multi(*handler, outputs, counts, delivered);
     return status;
@@ -6011,15 +6166,15 @@ anira_status ANIRA_CALL anira_handler_pop_data_wait(anira_handler* handler,
     }
     anira_status status = slot_tensor_status(*handler, *out, false, slot, __func__);
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     const StagedSlotArray outputs(*handler, false, *out, slot);
     const size_t* counts = nullptr;
     status = pop_tensors_wait_body(*handler,
                                    outputs.array(),
                                    timeout_ms,
                                    __func__,
-                                   plans->data(),
+                                   *entry.plans(),
                                    counts);
     set_delivered(delivered, counts[slot]);
     return status;
@@ -6041,11 +6196,11 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi_wait(anira_handler* handler
     }
     anira_status status = side_tensors_status(*handler, outputs, false, __func__);
     if (status != ANIRA_OK) { return status; }
-    const auto plans = handler->m_manager->claim_plans();
-    if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntry entry(*handler);
+    if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     handler->m_miss_fn_ran = false;
     const size_t* counts = nullptr;
-    status = pop_tensors_wait_body(*handler, outputs, timeout_ms, __func__, plans->data(), counts);
+    status = pop_tensors_wait_body(*handler, outputs, timeout_ms, __func__, *entry.plans(), counts);
     finish_multi(*handler, outputs, counts, delivered);
     return status;
 }

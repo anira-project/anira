@@ -35,17 +35,26 @@
 //                       and unload run once, and a model another handler or another variant
 //                       still runs stays loaded; a chunk in flight on the variant is delivered,
 //                       and the call waits for it and for a _wait twin inside its wait; a
-//                       driving thread that never calls again holds nothing back; a selection
+//                       driver thread that never calls again holds nothing back; a selection
 //                       that races a removal ends on a ready plan; a prepare behind removals
 //                       keeps the variant indices and numbers the plans anew, and an add
 //                       behind one gets a new index;
 //   the loop            add, select, remove, fifty times beside a free-running stream;
+//   beside inline       the same beside a stream that runs its inferences on the driver thread
+//                       (ANIRA_EXECUTION_INLINE): an add needs no inference thread (its pass runs
+//                       on the calling thread, on an executor of the plan's own, over a load
+//                       without shared slots), keeps the handler's execution in its rows with
+//                       the hooks' estimate, and, where auto chose inline, names in one record
+//                       every plan auto would not have chosen (none under a forced inline);
+//                       selections apply from the next block; a removal waits for the one call
+//                       that runs; a stateful stream's state is left alone through a live call;
+//                       a control entry from inside a call is refused; the stream never misses;
 //   real models         the bundled variant gain models on every built-in engine of the build:
 //                       one joins a playing handler, is switched to, and the first one leaves.
 //
 // Engine-free but for the last case: every plan runs on one registered engine whose loaded model
 // is a gain, the factor the number its entry's path spells, so a block of the stream says which
-// variant ran it. The driving thread is anira_test::BackgroundDriver, which feeds a ramp and
+// variant ran it. The driver thread is anira_test::BackgroundDriver, which feeds a ramp and
 // checks every block against the delayed input times one factor.
 
 #include <anira/abi/config.h>
@@ -81,10 +90,12 @@
 
 #include "../../extras/models/model_files.h"
 #include "../support/log_record_collector.h"
+#include "../support/rtsan_disabled.h"
 #include "engines/Adapter.h"  // IWYU pragma: keep (the complete engine::Loaded)
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -133,7 +144,12 @@ struct SetEngine {
     std::atomic<int> m_unloads{0};
     std::atomic<int> m_prepares{0};
     std::atomic<int> m_unprepares{0};
+    /// The shared call slots the last load's record carried (anira_engine_load_info.instances).
+    std::atomic<uint32_t> m_load_instances{0};
     std::array<std::atomic<int>, k_max_factor> m_calls{};
+    /// The thread that made the engine (the test's own), and per factor the calls made on it.
+    std::thread::id m_home = std::this_thread::get_id();
+    std::array<std::atomic<int>, k_max_factor> m_home_calls{};
     /// The resets of an exclusive handler's engine, under the factor of the plan that was reset.
     std::array<std::atomic<int>, k_max_factor> m_resets{};
     std::array<std::atomic<bool>, k_max_factor> m_closed{};
@@ -157,6 +173,7 @@ struct SetEngine {
         return std::min(static_cast<size_t>(factor), k_max_factor - 1);
     }
     int calls_of(float factor) const { return m_calls.at(index_of(factor)).load(); }
+    int home_calls_of(float factor) const { return m_home_calls.at(index_of(factor)).load(); }
     int resets_of(float factor) const { return m_resets.at(index_of(factor)).load(); }
     int held_of(float factor) const { return m_held.at(index_of(factor)).load(); }
     void close(float factor) { m_closed.at(index_of(factor)).store(true); }
@@ -175,6 +192,7 @@ anira_status ANIRA_CALL set_load(const anira_engine_load_info* info,
     if (std::string_view(path) == k_fail_path) { return ANIRA_ERROR_MODEL_LOAD; }
     auto loaded = std::make_unique<SetEngine::Loaded>();
     loaded->m_factor = static_cast<float>(std::atof(path));
+    engine->m_load_instances.store(info->instances);
     engine->m_loads.fetch_add(1);
     *out_loaded = loaded.release();
     return ANIRA_OK;
@@ -248,6 +266,9 @@ anira_status ANIRA_CALL set_process(const anira_engine_ctx* ctx, void* prepared,
     }
     for (size_t i = 0; i < anira_test::elements_of(ctx->outputs[0]); ++i) { out[i] = in[i] * gain; }
     engine->m_calls.at(index).fetch_add(1);
+    if (std::this_thread::get_id() == engine->m_home) {
+        engine->m_home_calls.at(index).fetch_add(1);
+    }
     return ANIRA_OK;
 }
 
@@ -304,6 +325,16 @@ anira::ContractHandle set_contract(uint32_t warmup = k_warmup) {
                                          warmup);
 }
 
+/// set_contract() under inline execution (ANIRA_EXECUTION_INLINE), the driver ratio left to the
+/// execution (0.5): the handler's inferences run on the driver thread, and the pass of a prepare
+/// or an add on the thread that calls it.
+anira::ContractHandle inline_contract(uint32_t warmup = k_warmup) {
+    anira::ContractHandle contract = set_contract(warmup);
+    contract.hard_execution(ANIRA_EXECUTION_INLINE);
+    contract.hard_driver_ratio(ANIRA_DRIVER_RATIO_AUTO);
+    return contract;
+}
+
 /// Waits until `done` answers true; false after anira_test::k_wait_s.
 template <typename Predicate>
 bool wait_for(Predicate done) {
@@ -318,6 +349,14 @@ bool wait_for(Predicate done) {
 
 // ---- the rig ---------------------------------------------------------------------------------
 
+/// What a rig is made of beyond the defaults: the inference threads of its context (0: none,
+/// which an inline handler streams, warms up and adds variants without), and the descriptor
+/// flags of the engine under k_engine (the one under k_second_engine has none).
+struct RigOptions {
+    uint32_t m_threads = 2;
+    uint32_t m_engine_flags = 0;
+};
+
 /// A context, a pipeline with the engine and an inference stage over `variants` under the
 /// default candidate set (or `candidates`), an optional processor, and the handler over it.
 class SetRig {
@@ -325,12 +364,13 @@ public:
     explicit SetRig(const std::vector<const anira::ModelConfig*>& variants,
                     const anira_processor_desc* processor = nullptr,
                     anira_log_level level = ANIRA_LOG_ERROR,
-                    const std::vector<anira_backend_id>& candidates = {})
-        : m_context(2, ANIRA_WAIT_SPIN_BACKOFF, level) {
+                    const std::vector<anira_backend_id>& candidates = {},
+                    const RigOptions& options = {})
+        : m_context(options.m_threads, ANIRA_WAIT_SPIN_BACKOFF, level) {
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
-        add_engine(m_engine, k_engine);
-        add_engine(m_second, k_second_engine);
+        add_engine(m_engine, k_engine, options.m_engine_flags);
+        add_engine(m_second, k_second_engine, 0);
         std::vector<const anira_model_config*> natives;
         natives.reserve(variants.size());
         for (const anira::ModelConfig* variant : variants) { natives.push_back(variant->native()); }
@@ -405,10 +445,12 @@ public:
     std::string m_message;
 
 private:
-    /// An engine object over `engine` under `id`, added to the pipeline, which holds it.
-    void add_engine(SetEngine& engine, const char* id) const {
+    /// An engine object over `engine` under `id` with the descriptor `flags`, added to the
+    /// pipeline, which holds it.
+    void add_engine(SetEngine& engine, const char* id, uint32_t flags) const {
         anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
         desc.user_data = &engine;
+        desc.flags = flags;
         desc.load = set_load;
         desc.unload = set_unload;
         desc.prepare = set_prepare;
@@ -542,7 +584,7 @@ anira_status ANIRA_CALL count_before(const anira_processor_ctx* /*ctx*/,
 /// What pre_process was told of every chunk of a stream, in the order the chunks were formed:
 /// the variant, and whether the engine the context names is the custom one under k_engine or
 /// under k_second_engine (0: neither). The phase runs inside the real-time process call, so the
-/// room is fixed; the driving thread's own data, read while it is parked.
+/// room is fixed; the driver thread's own data, read while it is parked.
 struct StampRecorder {
     static constexpr size_t k_capacity = size_t{1} << 16;
     std::vector<uint32_t> m_variant = std::vector<uint32_t>(k_capacity, 0);
@@ -602,7 +644,7 @@ constexpr auto k_hooks_estimated = static_cast<uint32_t>(ANIRA_HOOK_SOURCE_ESTIM
 
 // ==== the add =================================================================================
 
-// A variant added while a free-running driving thread plays joins the plan table behind the
+// A variant added while a free-running driver thread plays joins the plan table behind the
 // plans the handler has: the stream stays ordered and complete through the call, the new row
 // carries the figure of its own pass, and a switch to the variant runs its model from the next
 // chunk on. A report pointer a host took before the add still reads the rows it had; the
@@ -1180,7 +1222,7 @@ TEST(VariantSet, AnAddBesideAPlayingExclusiveHandlerLeavesItsStateAlone) {
     twin_driver.step(k_blocks);
     driver.step(k_blocks);
     ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
-    // The add, while the handler's driving thread runs the rest of its blocks. The engine's
+    // The add, while the handler's driver thread runs the rest of its blocks. The engine's
     // prepare of the build is a live one of an exclusive handler, with an executor of its own.
     uint32_t variant = 0;
     ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
@@ -1974,7 +2016,7 @@ TEST(VariantSet, AChunkInFlightOnARemovedVariantIsDeliveredAndWaitedFor) {
 
 // A _wait twin that is inside its wait holds its read lease on the plan table, and a removal
 // waits for the lease, whatever the twin waits for: an entry inside its call may still stamp a
-// chunk from the table it read. With the driving thread parked inside
+// chunk from the table it read. With the driver thread parked inside
 // anira_handler_process_wait on a block of the OTHER variant (no chunk of the removed one is
 // in flight), the removal stays inside until the twin returns.
 TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
@@ -2002,7 +2044,7 @@ TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
     }));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT_FALSE(returned.load(std::memory_order_acquire))
-        << "the removal did not wait for an entry of the driving thread inside its call";
+        << "the removal did not wait for an entry of the driver thread inside its call";
     EXPECT_TRUE(driver.inside_call());
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 0);
     EXPECT_EQ(rig.m_engine.calls_of(2.0F), 0) << "no chunk of the removed variant was in flight";
@@ -2018,12 +2060,12 @@ TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
     expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
 }
 
-// A driving thread that never calls again holds no removal back. An exclusive handler runs its
+// A driver thread that never calls again holds no removal back. An exclusive handler runs its
 // chunks one at a time, each dispatched when the one before it is done, and a chunk whose turn
-// has come is otherwise sent off by the driving thread's next call: the removal keeps that
-// chain moving itself. Three chunks of the variant are pushed and the driving thread stops;
+// has come is otherwise sent off by the driver thread's next call: the removal keeps that
+// chain moving itself. Three chunks of the variant are pushed and the driver thread stops;
 // the removal returns once the three ran, and they are delivered when the stream is read.
-TEST(VariantSet, ADrivingThreadThatNeverRunsDoesNotPinARemoval) {
+TEST(VariantSet, ADriverThreadThatNeverRunsDoesNotPinARemoval) {
     const anira::ModelConfig one = state_model("1");
     const anira::ModelConfig three = state_model("3");
     SetRig rig({&one, &three});
@@ -2050,7 +2092,7 @@ TEST(VariantSet, ADrivingThreadThatNeverRunsDoesNotPinARemoval) {
     // No entry of the handler is called from here until the removal has returned.
     rig.m_engine.open(3.0F);
     ASSERT_TRUE(wait_for([&returned] { return returned.load(std::memory_order_acquire); }))
-        << "the removal waits for a call of the driving thread";
+        << "the removal waits for a call of the driver thread";
     remover.join();
     EXPECT_EQ(status, ANIRA_OK);
     EXPECT_EQ(rig.m_engine.calls_of(3.0F), 3) << "a chunk in flight was not run";
@@ -2364,7 +2406,7 @@ TEST(VariantSet, AnAddUnderAFigureMeasuredWithTheHooksReusesItUnestimated) {
 }
 
 // Nothing is estimated where no ready row of the handler has hook times: without a processor,
-// under a processor that fills a phase of the driving thread alone, and under a contract
+// under a processor that fills a phase of the driver thread alone, and under a contract
 // without a warm-up, whose rows are unmeasured whatever the processor fills.
 TEST(VariantSet, AnAddWithoutHookTimesToTakeEstimatesNothing) {
     const anira::ModelConfig one = gain_model("1");
@@ -2508,10 +2550,636 @@ TEST(VariantSet, VariantsAddedSelectedAndRemovedBesideAFreeRunningStream) {
     EXPECT_EQ(rig.h()->m_reports.size(), (2U * k_rounds) + 1) << "a report per control call";
 }
 
+// ==== beside an inline stream =================================================================
+
+namespace {
+
+/// The verdict of an inline plan whose host block is one hop (its inline load is its real-time
+/// factor) at the driver ratio inline resolves an unset one to, 0.5.
+uint32_t inline_verdict_of(double rt_factor) {
+    if (rt_factor >= 1.0) { return static_cast<uint32_t>(ANIRA_RT_NOT_REALTIME); }
+    if (rt_factor < 0.5) { return static_cast<uint32_t>(ANIRA_RT_COMFORTABLE); }
+    return static_cast<uint32_t>(ANIRA_RT_MARGINAL);
+}
+
+/// gain_model(factor) with a second entry, `second_factor` on k_second_engine: two backends of
+/// one variant.
+anira::ModelConfig two_backend_model(const char* factor, const char* second_factor) {
+    anira::ModelConfig model = gain_model(factor);
+    model.add_model_path(k_second_engine, second_factor);
+    return model;
+}
+
+/// What the add of a handler whose inline execution auto chose warns about a plan auto would not
+/// have chosen inline for.
+constexpr const char* k_auto_would_not =
+    "runs inline, the execution ANIRA_EXECUTION_AUTO chose at the last prepare, which it would not "
+    "choose for its plan";
+
+/// set_contract() under ANIRA_EXECUTION_AUTO with the driver ratio `driver_ratio` (unset: 0.5
+/// once auto takes inline).
+anira::ContractHandle auto_contract(double driver_ratio = ANIRA_DRIVER_RATIO_AUTO) {
+    anira::ContractHandle contract = set_contract();
+    contract.hard_execution(ANIRA_EXECUTION_AUTO);
+    contract.hard_driver_ratio(driver_ratio);
+    return contract;
+}
+
+/// The Warning records of one add, read behind it: the add's record of the plans auto would not
+/// have chosen inline for (empty when there is none), and how many records about engines without
+/// ANIRA_ENGINE_FLAG_REALTIME_SAFE it wrote.
+struct AddRecords {
+    std::string m_auto;
+    size_t m_unpromised = 0;
+};
+
+AddRecords add_records(SetRig& rig, RecordCollector& collector, const anira::ModelConfig& model) {
+    const size_t auto_before = anira_test::count_records(collector, k_auto_would_not, "native");
+    const char* unpromised = "anira_handler_add_variant: execution inline on ";
+    const size_t unpromised_before = anira_test::count_records(collector, unpromised, "native");
+    uint32_t variant = 0;
+    EXPECT_EQ(rig.add(model, &variant), ANIRA_OK) << rig.m_message;
+    anira_drain_log();
+    AddRecords records;
+    records.m_unpromised =
+        anira_test::count_records(collector, unpromised, "native") - unpromised_before;
+    const size_t auto_now = anira_test::count_records(collector, k_auto_would_not, "native");
+    EXPECT_LE(auto_now - auto_before, 1U) << "one record per add";
+    if (auto_now > auto_before) {
+        const std::string head = "anira_handler_add_variant: variants[" + std::to_string(variant) +
+                                 "] " + k_auto_would_not;
+        records.m_auto = anira_test::find_record(collector, head.c_str(), "native").m_message;
+    }
+    return records;
+}
+
+/// What reentering_before_inference() calls on its handler from inside a driver-thread entry,
+/// once it is armed, and what it got back.
+struct ControlReentry {
+    anira_handler* m_handler = nullptr;
+    const anira::ModelConfig* m_model = nullptr;
+    const anira::ContractHandle* m_contract = nullptr;
+    std::atomic<bool> m_armed{false};
+    std::atomic<bool> m_done{false};
+    anira_status m_remove = ANIRA_OK;
+    anira_status m_add = ANIRA_OK;
+    anira_status m_prepare = ANIRA_OK;
+    std::string m_message;  ///< of the removal
+};
+
+/// A before_inference that, armed, calls the four control entries of its handler once:
+/// anira_handler_remove_variant (variants[1]), anira_handler_add_variant, anira_handler_prepare
+/// and anira_handler_destroy, on the thread that runs the inference.
+anira_status ANIRA_CALL reentering_before_inference(const anira_processor_ctx* /*ctx*/,
+                                                    void* /*prepared*/,
+                                                    void* user_data) noexcept {
+    auto& reentry = *static_cast<ControlReentry*>(user_data);
+    if (!reentry.m_armed.exchange(false)) { return ANIRA_OK; }
+    // Unsafe on purpose: the refusals make their messages on this thread.
+    const anira_test::RtsanDisabled unchecked;
+    anira_error err = ANIRA_ERROR_INIT;
+    reentry.m_remove = anira_handler_remove_variant(reentry.m_handler, 1, &err);
+    reentry.m_message = err.message;
+    uint32_t variant = 0;
+    reentry.m_add =
+        anira_handler_add_variant(reentry.m_handler, reentry.m_model->native(), &variant, nullptr);
+    reentry.m_prepare =
+        anira_handler_prepare(reentry.m_handler, reentry.m_contract->native(), nullptr);
+    anira_handler_destroy(reentry.m_handler);
+    reentry.m_done.store(true);
+    return ANIRA_OK;
+}
+
+}  // namespace
+
+// A variant joins a stream that runs its inferences on the driver thread, and the first one
+// leaves it, while the stream plays, on a context without an inference thread: the add's pass
+// runs inside the call on the calling thread, on an executor of the plan's own (a live prepare
+// with own_executors 1) over a load without shared slots, and the new row says the handler's
+// execution, one inference at a time, and the inline verdict of its figure. The stream never
+// misses through the add, the switch and the removal; every inference of the stream ran on the
+// driver thread, the passes on this one; the latency and the entry count do not move.
+TEST(VariantSet, AVariantJoinsAnInlineStreamAndTheFirstLeavesIt) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    SetRig rig({&one}, nullptr, ANIRA_LOG_ERROR, {}, {.m_threads = 0});
+    ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(rig.m_engine.home_calls_of(1.0F), static_cast<int>(k_warmup))
+        << "the prepare's pass on the preparing thread";
+    const HandlerState before(rig);
+
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.run_free(1U << 20);
+    ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
+
+    uint32_t variant = 99;
+    ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(variant, 1U);
+    EXPECT_EQ(rig.m_engine.calls_of(2.0F), static_cast<int>(k_warmup)) << "the add's own pass";
+    EXPECT_EQ(rig.m_engine.home_calls_of(2.0F), static_cast<int>(k_warmup))
+        << "a pass inference off the calling thread";
+    EXPECT_EQ(anira::scheduler::InferenceThread::get_num_loop_active(), 0U)
+        << "an inference thread was started for the add";
+    EXPECT_EQ(rig.m_engine.m_load_instances.load(), 0U) << "a shared slot nobody would use";
+    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), static_cast<uint32_t>(ANIRA_PREPARE_LIVE))
+        << "a stateless handler's live prepare";
+    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 1U);
+    EXPECT_EQ(rig.m_engine.m_prepare_entries.load(), before.m_entries);
+
+    const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+    ASSERT_EQ(rows.size(), 2U);
+    for (const anira_plan_info& row : rows) {
+        EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+        EXPECT_EQ(row.rt_parallel, 1U);
+        EXPECT_EQ(row.state, static_cast<uint32_t>(ANIRA_PLAN_READY));
+    }
+    EXPECT_EQ(rows[1].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_FIXED));
+    EXPECT_EQ(rows[1].warmup_iterations, k_warmup);
+    EXPECT_GT(rows[1].measured_ms, 0.0);
+    EXPECT_EQ(rows[1].rt_verdict, inline_verdict_of(rows[1].rt_factor));
+    EXPECT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(anira_handler_get_latency(rig.h(), 0), before.m_latency);
+    EXPECT_EQ(anira_handler_num_entries(rig.h()), before.m_entries);
+    EXPECT_EQ(anira_handler_get_plan(rig.h()), before.m_selected);
+    const size_t done_at_add = driver.done();
+    ASSERT_TRUE(wait_for([&] { return driver.done() >= done_at_add + 8; }))
+        << "the stream stopped behind the add";
+
+    // The switch between two calls: the chunk it lands on is known.
+    driver.stop();
+    ASSERT_TRUE(driver.wait());
+    const size_t switched_at = driver.done();
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
+    driver.run_free(1U << 20);
+    ASSERT_TRUE(wait_for([&] { return driver.done() >= switched_at + 8; }));
+
+    // The first variant leaves while the stream plays, and its model with it.
+    ASSERT_EQ(rig.remove(0), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
+    EXPECT_EQ(rig.m_engine.m_unloads.load(), 1);
+    EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
+              (std::vector<uint32_t>{k_removed, k_ready}));
+    const size_t done_at_removal = driver.done();
+    ASSERT_TRUE(wait_for([&] { return driver.done() >= done_at_removal + 8; }))
+        << "the stream stopped behind the removal";
+    driver.stop();
+    ASSERT_TRUE(driver.wait());
+
+    expect_stream(driver,
+                  [switched_at](size_t chunk) { return chunk < switched_at ? 1.0F : 2.0F; });
+    const auto chunks = static_cast<int>(driver.done());
+    const auto before_switch = static_cast<int>(switched_at);
+    EXPECT_EQ(rig.m_engine.calls_of(1.0F), static_cast<int>(k_warmup) + before_switch);
+    EXPECT_EQ(rig.m_engine.calls_of(2.0F), static_cast<int>(k_warmup) + chunks - before_switch);
+    EXPECT_EQ(rig.m_engine.home_calls_of(1.0F) + rig.m_engine.home_calls_of(2.0F),
+              2 * static_cast<int>(k_warmup))
+        << "an inference of the stream off the driver thread";
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+    EXPECT_EQ(anira_handler_get_latency(rig.h(), 0), before.m_latency);
+    EXPECT_EQ(anira_handler_num_entries(rig.h()), before.m_entries);
+    EXPECT_EQ(anira::scheduler::InferenceThread::get_num_loop_active(), 0U);
+}
+
+// The three selection entries beside an inline stream: between two calls each applies from the
+// next block (set_backend to the second engine, set_plan to another variant's plan, set_variant
+// back on the backend that runs); and a thread that selects without pause while the stream
+// plays free never makes a block miss or break, every block the factor of one plan.
+TEST(VariantSet, SelectionsBesideAnInlineStreamApplyFromTheNextBlock) {
+    const anira::ModelConfig dual = two_backend_model("1", "3");
+    const anira::ModelConfig two = gain_model("2");
+    SetRig rig({&dual, &two}, nullptr, ANIRA_LOG_ERROR, {}, {.m_threads = 0});
+    ASSERT_EQ(rig.prepare(inline_contract(0)), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_plan_report_num_plans(anira_handler_plan_report(rig.h())), 3U);
+    anira_backend_id second = ANIRA_BACKEND_ID_INIT;
+    second.engine = static_cast<uint32_t>(ANIRA_ENGINE_CUSTOM);
+    second.engine_id = k_second_engine;
+
+    constexpr size_t k_some = 4;
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.step(k_some);
+    ASSERT_TRUE(driver.wait());
+    ASSERT_EQ(anira_handler_set_backend(rig.h(), &second), ANIRA_OK);
+    EXPECT_EQ(anira_handler_get_plan(rig.h()), 1U);
+    driver.step(k_some);
+    ASSERT_TRUE(driver.wait());
+    ASSERT_EQ(anira_handler_set_plan(rig.h(), 2), ANIRA_OK);
+    driver.step(k_some);
+    ASSERT_TRUE(driver.wait());
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 0), ANIRA_OK);
+    EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U) << "the backend that runs: the first engine";
+    driver.step(k_some);
+    ASSERT_TRUE(driver.wait());
+    constexpr std::array<float, 4> k_order{1.0F, 3.0F, 2.0F, 1.0F};
+    expect_stream(driver, [&k_order](size_t chunk) { return k_order.at(chunk / k_some); });
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> selections{0};
+    // Plan 0, the second engine (plan 1), the other variant (plan 2), the first variant on the
+    // backend that runs (plan 0): every selection names a ready plan, so every one succeeds.
+    std::thread selector([&] {
+        for (uint32_t round = 0; !stop.load(std::memory_order_acquire); ++round) {
+            anira_status status = ANIRA_OK;
+            switch (round % 4) {
+                case 0: status = anira_handler_set_plan(rig.h(), 0); break;
+                case 1: status = anira_handler_set_backend(rig.h(), &second); break;
+                case 2: status = anira_handler_set_plan(rig.h(), 2); break;
+                default: status = anira_handler_set_variant(rig.h(), 0); break;
+            }
+            EXPECT_EQ(status, ANIRA_OK) << "round " << round;
+            selections.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    const size_t done = driver.done();
+    driver.run_free(1U << 20);
+    ASSERT_TRUE(wait_for([&] { return driver.done() >= done + 64 && selections.load() >= 64; }));
+    stop.store(true, std::memory_order_release);
+    selector.join();
+    driver.stop();
+    ASSERT_TRUE(driver.wait());
+    driver.expect_continuous();
+    for (const float factor : driver.factors()) {
+        ASSERT_TRUE(factor == 1.0F || factor == 2.0F || factor == 3.0F) << factor;
+    }
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+    EXPECT_EQ(rig.m_engine.home_calls_of(1.0F) + rig.m_engine.home_calls_of(2.0F) +
+                  rig.m_second.home_calls_of(3.0F),
+              0)
+        << "an inference of the stream off the driver thread";
+}
+
+// An add beside an inline stream takes the hooks' estimate as beside a worker stream: the
+// prepare's pass ran the processor's hooks on the preparing thread and timed them, the add's pass
+// does not call the processor and measures the engine alone on the calling thread, and the new
+// row reports that plus the two hook times of the prepare (ANIRA_HOOK_SOURCE_ESTIMATED), its
+// inline verdict following the sum. The record says where the pass ran.
+TEST(VariantSet, AnInlineAddTakesTheHookTimesOfTheLastPrepare) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    anira_processor_desc processor = anira_test::spinning_processor(k_spinning_hooks);
+    processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE) |
+                                ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE);
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one}, &processor, ANIRA_LOG_INFO, {}, {.m_threads = 0});
+    ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
+    const anira_plan_info prepared = rows_of(anira_handler_plan_report(rig.h())).at(0);
+    ASSERT_EQ(prepared.hook_source, k_hooks_measured);
+    ASSERT_GE(prepared.before_inference_ms, k_spin_before_ms);
+    ASSERT_GE(prepared.after_inference_ms, k_spin_after_ms);
+
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.run_free(1U << 20);
+    ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 4; }));
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.home_calls_of(2.0F), static_cast<int>(k_warmup));
+    const size_t done_at_add = driver.done();
+    ASSERT_TRUE(wait_for([&] { return driver.done() >= done_at_add + 4; }));
+    driver.stop();
+    ASSERT_TRUE(driver.wait());
+    expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
+
+    const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+    ASSERT_EQ(rows.size(), 2U);
+    const anira_plan_info& added = rows[1];
+    EXPECT_EQ(added.execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+    EXPECT_EQ(added.rt_parallel, 1U);
+    EXPECT_EQ(added.hook_source, k_hooks_estimated);
+    EXPECT_EQ(added.before_inference_ms, prepared.before_inference_ms);
+    EXPECT_EQ(added.after_inference_ms, prepared.after_inference_ms);
+    EXPECT_GE(added.measured_ms, k_spin_before_ms + k_spin_after_ms) << "the estimate is missing";
+    EXPECT_DOUBLE_EQ(added.rt_factor,
+                     added.measured_ms * k_rate / (1000.0 * static_cast<double>(k_hop)));
+    EXPECT_EQ(added.rt_verdict, inline_verdict_of(added.rt_factor));
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    const char* at_add =
+        ", estimated from the last prepare) on the calling thread, beside the playing stream; "
+        "real-time factor ";
+    ASSERT_EQ(anira_test::count_records(collector, at_add, "native"), 1U);
+    const std::string record = anira_test::find_record(collector, at_add, "native").m_message;
+    expect_contains(record, "anira_handler_add_variant: variants[1]: plan 1 (models[0] on ");
+    expect_contains(record, "execution inline (inline load ");
+#endif
+}
+
+// A stateful handler's add beside its inline stream, while a call of the stream is live: the
+// driver thread is held inside an inference of the playing variant (inside its call, holding the
+// plan table's slot) through the whole add, pass and commit included. The build's own buffers
+// carry the pass's state, so the playing variant's state grows by its factor per inference
+// through the call, as the closed form says; the build's prepare is a live one of a stateful
+// handler with an executor of its own. The new variant starts from its initial state, and its
+// engine is reset ahead of its first inference of the stream, on the driver thread.
+TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
+    // No figure of an earlier case: both passes run, which the reset counts below count.
+    ASSERT_TRUE(anira_test::fresh_core());
+    constexpr size_t k_blocks = 200;
+    const anira::ModelConfig one = state_model("1");
+    const anira::ModelConfig three = state_model("3");
+    SetRig rig({&one}, nullptr, ANIRA_LOG_ERROR, {}, {.m_threads = 0});
+    rig.m_engine.m_stateful = true;
+    ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
+
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.step(k_blocks);
+    ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
+    rig.m_engine.close(1.0F);
+    ASSERT_TRUE(wait_for([&] { return rig.m_engine.held_of(1.0F) == 1 && driver.inside_call(); }));
+    const size_t held_at = driver.done();
+    uint32_t variant = 0;
+    ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.held_of(1.0F), 1) << "the stream's call ended during the add";
+    EXPECT_TRUE(driver.inside_call());
+    EXPECT_EQ(driver.done(), held_at) << "a call of the stream ran during the add";
+    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_LIVE);
+    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 1U);
+    EXPECT_EQ(rig.m_engine.resets_of(3.0F), 1) << "the first inference of the build's pass";
+    rig.m_engine.open(1.0F);
+    ASSERT_TRUE(driver.wait());
+    expect_stream(driver, [](size_t chunk) { return static_cast<float>(chunk + 1); });
+
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), variant), ANIRA_OK);
+    driver.step(4);
+    ASSERT_TRUE(driver.wait());
+    expect_stream(driver, [](size_t chunk) {
+        return chunk < k_blocks ? static_cast<float>(chunk + 1)
+                                : 3.0F * static_cast<float>(chunk - k_blocks + 1);
+    });
+    EXPECT_EQ(rig.m_engine.resets_of(3.0F), 2) << "the stream's first inference of the variant";
+    EXPECT_EQ(rig.m_engine.resets_of(1.0F), 2) << "the prepare's pass and the stream's start";
+    EXPECT_EQ(rig.m_engine.home_calls_of(3.0F), static_cast<int>(k_warmup));
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+}
+
+// A removal beside an inline stream waits for the call of the driver thread that runs (the read
+// lease it holds on the plan table) and for nothing else: with that call held inside its engine
+// on the driver thread, the removal marks the rows and stays inside until the call returns. A
+// stream whose transport stopped holds nothing back: an inline call leaves no inference in
+// flight behind it, so a removal of the variant that ran last returns at once.
+TEST(VariantSet, ARemovalBesideAnInlineStreamWaitsForTheRunningCallAlone) {
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    const anira::ModelConfig four = gain_model("4");
+    SetRig rig({&one, &two, &four}, nullptr, ANIRA_LOG_ERROR, {}, {.m_threads = 0});
+    ASSERT_EQ(rig.prepare(inline_contract(0)), ANIRA_OK) << rig.m_message;
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.step(3);
+    ASSERT_TRUE(driver.wait());
+
+    rig.m_engine.close(1.0F);
+    driver.step(1);
+    ASSERT_TRUE(wait_for([&] { return rig.m_engine.held_of(1.0F) == 1 && driver.inside_call(); }));
+    std::atomic<bool> returned{false};
+    anira_status status = ANIRA_ERROR_INTERNAL;
+    std::thread remover([&] {
+        status = anira_handler_remove_variant(rig.h(), 2, nullptr);
+        returned.store(true, std::memory_order_release);
+    });
+    ASSERT_TRUE(wait_for([&rig] {
+        return states_of(anira_handler_plan_report(rig.h())) ==
+               std::vector<uint32_t>{k_ready, k_ready, k_removed};
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(returned.load(std::memory_order_acquire))
+        << "the removal did not wait for the call of the driver thread";
+    EXPECT_EQ(rig.m_engine.m_unprepares.load(), 0);
+    rig.m_engine.open(1.0F);
+    remover.join();
+    EXPECT_EQ(status, ANIRA_OK);
+    ASSERT_TRUE(driver.wait());
+    EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
+    EXPECT_EQ(rig.m_engine.m_unloads.load(), 1);
+
+    // The second variant plays, the transport stops, the selection moves back: the removal of the
+    // variant that ran last finds nothing of it in flight.
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
+    driver.step(3);
+    ASSERT_TRUE(driver.wait());
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 0), ANIRA_OK);
+    ASSERT_EQ(rig.remove(1), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.m_unprepares.load(), 2);
+    EXPECT_EQ(rig.m_engine.m_unloads.load(), 2);
+    driver.step(3);
+    ASSERT_TRUE(driver.wait());
+    expect_stream(driver, [](size_t chunk) { return chunk >= 4 && chunk < 7 ? 2.0F : 1.0F; });
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
+}
+
+// An add beside a stream whose inline execution ANIRA_EXECUTION_AUTO chose keeps the execution,
+// and names in one record per add every plan it brings that auto would not have chosen inline
+// for, with what it lacks: the real-time promise of its engine (the second engine sets no flag;
+// the add also writes #266's record of where such a plan's calls run), an inline load not below
+// the driver ratio (a model that sleeps 1.2 hop periods: above 1 whatever the machine), both at
+// once, and two plans of one variant in one record. A promised plan that fits is named nowhere.
+// The stream plays through every add.
+TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const auto hop = static_cast<int64_t>(k_hop);
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig fast = gain_model("2");
+    const anira::ModelConfig unpromised = gain_model("4", hop, k_second_engine);
+    const anira::ModelConfig slow = gain_model("8");
+    const anira::ModelConfig both = gain_model("16", hop, k_second_engine);
+    const anira::ModelConfig two_plans = two_backend_model("32", "64");
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one},
+               nullptr,
+               ANIRA_LOG_WARNING,
+               {},
+               {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
+    rig.m_engine.m_sleep_us.at(8).store(12'000);
+    rig.m_second.m_sleep_us.at(16).store(12'000);
+    rig.m_engine.m_sleep_us.at(32).store(12'000);
+    ASSERT_EQ(rig.prepare(auto_contract()), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
+    EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.5);
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.run_free(1U << 20);
+
+    const AddRecords fits = add_records(rig, collector, fast);
+    EXPECT_EQ(fits.m_auto, "") << "a promised plan that fits";
+    EXPECT_EQ(fits.m_unpromised, 0U);
+
+    const std::string second(k_second_engine);
+    const std::string first(k_engine);
+    const AddRecords promise = add_records(rig, collector, unpromised);
+    expect_contains(promise.m_auto,
+                    "for its plan: plan 2 (" + second +
+                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next "
+                        "prepare resolves the "
+                        "execution again");
+    EXPECT_EQ(promise.m_unpromised, 1U) << "where its calls run, #266's record";
+
+    const AddRecords load = add_records(rig, collector, slow);
+    expect_contains(load.m_auto, "for its plan: plan 3 (" + first + "): an inline load of ");
+    expect_contains(load.m_auto, ", not below the driver ratio 0.50; the next prepare resolves");
+    EXPECT_EQ(load.m_auto.find("ANIRA_ENGINE_FLAG_REALTIME_SAFE"), std::string::npos)
+        << load.m_auto;
+    EXPECT_EQ(load.m_unpromised, 0U);
+
+    const AddRecords combined = add_records(rig, collector, both);
+    expect_contains(combined.m_auto,
+                    "for its plan: plan 4 (" + second +
+                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an "
+                        "inline load of ");
+    EXPECT_EQ(combined.m_unpromised, 1U);
+
+    const AddRecords two = add_records(rig, collector, two_plans);
+    expect_contains(two.m_auto, "for its plans: plan 5 (" + first + "): an inline load of ");
+    expect_contains(two.m_auto,
+                    "; plan 6 (" + second +
+                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next "
+                        "prepare resolves");
+    EXPECT_EQ(two.m_unpromised, 1U);
+
+    driver.stop();
+    ASSERT_TRUE(driver.wait());
+    driver.expect_continuous();
+    EXPECT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
+    const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+    ASSERT_EQ(rows.size(), 7U);
+    for (const anira_plan_info& row : rows) {
+        EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+    }
+    EXPECT_EQ(rows[3].rt_verdict, static_cast<uint32_t>(ANIRA_RT_NOT_REALTIME));
+}
+
+// Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load lies
+// between it and 1 (a model that sleeps 0.3 hop periods against a ratio of 0.2) is named, and its
+// verdict is marginal, not real-time.
+TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig slower = gain_model("8");
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one},
+               nullptr,
+               ANIRA_LOG_WARNING,
+               {},
+               {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
+    rig.m_engine.m_sleep_us.at(8).store(3'000);
+    ASSERT_EQ(rig.prepare(auto_contract(0.2)), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
+    EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.2);
+    const AddRecords between = add_records(rig, collector, slower);
+    expect_contains(between.m_auto,
+                    "for its plan: plan 1 (" + std::string(k_engine) + "): an inline load of 0.");
+    expect_contains(between.m_auto, ", not below the driver ratio 0.20; the next prepare");
+    const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[1].rt_verdict, static_cast<uint32_t>(ANIRA_RT_MARGINAL));
+    EXPECT_EQ(rows[1].execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+}
+
+// Where nothing would resolve otherwise there is no such record: beside a forced inline stream the
+// same adds (an engine without the promise, a model slower than a hop) write #266's record for
+// the first and the measurement's not-real-time Warning for the second, and keep the execution;
+// beside a stream auto ran on the inference threads (an engine without the promise), an add
+// writes neither record.
+TEST(VariantSet, AnAddBesideAForcedInlineOrAWorkerStreamNamesNoPlanForAuto) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig unpromised =
+        gain_model("4", static_cast<int64_t>(k_hop), k_second_engine);
+    const anira::ModelConfig slow = gain_model("8");
+    anira_drain_log();
+    RecordCollector collector;
+    const char* not_realtime = "NOT real-time on this machine; the host's callback will overrun";
+    {
+        SetRig rig({&one},
+                   nullptr,
+                   ANIRA_LOG_WARNING,
+                   {},
+                   {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
+        rig.m_engine.m_sleep_us.at(8).store(12'000);
+        ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
+        const AddRecords promise = add_records(rig, collector, unpromised);
+        EXPECT_EQ(promise.m_auto, "") << "forced inline: nothing resolves otherwise";
+        EXPECT_EQ(promise.m_unpromised, 1U);
+        const size_t verdicts = anira_test::count_records(collector, not_realtime, "native");
+        const AddRecords load = add_records(rig, collector, slow);
+        EXPECT_EQ(load.m_auto, "");
+        EXPECT_EQ(anira_test::count_records(collector, not_realtime, "native"), verdicts + 1)
+            << "the measurement's own Warning names the slow plan";
+        EXPECT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
+    }
+    {
+        // The core's pool follows the first context of a generation: a rig of its own, after the
+        // one above is gone.
+        SetRig worker({&one}, nullptr, ANIRA_LOG_WARNING);
+        ASSERT_EQ(worker.prepare(auto_contract()), ANIRA_OK) << worker.m_message;
+        ASSERT_EQ(anira_handler_get_execution(worker.h()), ANIRA_EXECUTION_WORKER)
+            << "auto without the engine's promise";
+        const AddRecords none = add_records(worker, collector, unpromised);
+        EXPECT_EQ(none.m_auto, "");
+        EXPECT_EQ(none.m_unpromised, 0U);
+    }
+}
+
+// A control entry called from inside a driver-thread entry of the same handler is refused with
+// ANIRA_ERROR_INVALID_STATE, and a destroy from there does nothing: here a before_inference that
+// runs inside an inline process call (on the driver thread) calls anira_handler_remove_variant,
+// anira_handler_add_variant, anira_handler_prepare and anira_handler_destroy, once. The removal
+// would wait for the plan table's slot that call holds, and the others would tear down what it
+// runs on. The stream goes on, and the same removal from the test's thread goes through.
+TEST(VariantSet, AControlEntryFromInsideAnInlineCallIsRefused) {
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    const anira::ModelConfig four = gain_model("4");
+    ControlReentry reentry;
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &reentry;
+    processor.before_inference = reentering_before_inference;
+    processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE);
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one, &two}, &processor, ANIRA_LOG_ERROR, {}, {.m_threads = 0});
+    const anira::ContractHandle contract = inline_contract(0);
+    ASSERT_EQ(rig.prepare(contract), ANIRA_OK) << rig.m_message;
+    reentry.m_handler = rig.h();
+    reentry.m_model = &four;
+    reentry.m_contract = &contract;
+
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.step(2);
+    ASSERT_TRUE(driver.wait());
+    reentry.m_armed.store(true);
+    driver.step(4);
+    ASSERT_TRUE(driver.wait()) << "the driver thread hangs inside its call";
+    ASSERT_TRUE(reentry.m_done.load());
+    EXPECT_EQ(reentry.m_remove, ANIRA_ERROR_INVALID_STATE);
+    expect_contains(reentry.m_message,
+                    "called from inside a driver-thread entry of the same handler");
+    EXPECT_EQ(reentry.m_add, ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(reentry.m_prepare, ANIRA_ERROR_INVALID_STATE);
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "anira_handler_destroy: called from inside a driver-thread "
+                                        "entry of the same handler",
+                                        "native"),
+              1U);
+#endif
+    expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
+    EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
+              (std::vector<uint32_t>{k_ready, k_ready}))
+        << "a refused removal removed";
+    EXPECT_EQ(rig.m_engine.calls_of(4.0F), 0) << "a refused add ran its pass";
+    ASSERT_EQ(rig.remove(1), ANIRA_OK) << rig.m_message;
+    driver.step(2);
+    ASSERT_TRUE(driver.wait());
+    expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
+}
+
 // ==== real models =============================================================================
 
 // The bundled VariantGainNetwork files (y = 0.5 x, 2 x and -x) on every built-in engine of the
-// build. A handler prepared with half and double plays under a free-running driving thread while
+// build. A handler prepared with half and double plays under a free-running driver thread while
 // invert joins it: the model loads and its plan is prepared and measured beside the stream. The
 // stream moves to it, and the first variant leaves, its model unloaded, while the thread goes on
 // playing; the two that remain switch as before. Every block of the stream is the delayed input
