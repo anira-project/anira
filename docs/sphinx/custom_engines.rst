@@ -442,10 +442,12 @@ A built-in engine sets ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` per engine and on the
 model, when its adapter's own per-call code allocates and locks nothing and 10 000 calls of each
 bundled model it serves, at host blocks of a quarter, one and four hops and across a reset, run
 clean under RealtimeSanitizer, on a thread that never ran the engine before.
-``test/abi/test_EngineRealtime.cpp`` makes those calls the way an inference thread makes them (the
-declared State fed in and captured around the plan's prepared handle) inside a nonblocking function,
-in the ``desktop-tests-rtsan`` tree; it also checks that every built-in engine without the flag is
-reported in its first calls, so that a runtime of another version that runs them clean is noticed.
+``test/abi/test_EngineRealtime.cpp`` makes those calls through an inline handler (a contract that
+forces ``ANIRA_EXECUTION_INLINE``, the engine treated as promising so that its calls are inside
+RealtimeSanitizer's scope), whose driver thread runs ``anira_handler_process_multi`` block after
+block, in the ``desktop-tests-rtsan`` tree; it also checks that every built-in engine without the
+flag is reported in its first calls, so that a runtime of another version that runs them clean is
+noticed.
 As measured, no built-in engine qualifies: each one's call allocates inside the runtime it wraps.
 
 .. list-table::
