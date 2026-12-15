@@ -315,10 +315,10 @@ anira::ModelConfig static_model(const char* factor) {
 }
 
 /// An explicit budget of k_budget_ms and a pass of `warmup` inferences per plan (0: no pass, the
-/// rows stay unmeasured).
-anira::ContractHandle set_contract(uint32_t warmup = k_warmup) {
+/// rows stay unmeasured), at the sample rate `rate` (k_rate: a hop of 10 ms).
+anira::ContractHandle set_contract(uint32_t warmup = k_warmup, double rate = k_rate) {
     return anira_test::explicit_contract(static_cast<uint32_t>(k_hop),
-                                         k_rate,
+                                         rate,
                                          ANIRA_MISS_ZEROS,
                                          0.0,
                                          k_budget_ms,
@@ -2577,9 +2577,10 @@ constexpr const char* k_auto_would_not =
     "choose for its plan";
 
 /// set_contract() under ANIRA_EXECUTION_AUTO with the driver ratio `driver_ratio` (unset: 0.5
-/// once auto takes inline).
-anira::ContractHandle auto_contract(double driver_ratio = ANIRA_DRIVER_RATIO_AUTO) {
-    anira::ContractHandle contract = set_contract();
+/// once auto takes inline), at the sample rate `rate`.
+anira::ContractHandle auto_contract(double driver_ratio = ANIRA_DRIVER_RATIO_AUTO,
+                                    double rate = k_rate) {
+    anira::ContractHandle contract = set_contract(k_warmup, rate);
     contract.hard_execution(ANIRA_EXECUTION_AUTO);
     contract.hard_driver_ratio(driver_ratio);
     return contract;
@@ -3055,8 +3056,12 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
 
 // Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load lies
 // between it and 1 (a model that sleeps 0.3 hop periods against a ratio of 0.2) is named, and its
-// verdict is marginal, not real-time.
+// verdict is marginal, not real-time. The hop lasts 100 ms (k_hop at 640 Hz), so the rule holds
+// by wide margins where a sleep ends late (a loaded machine; Windows rounds a sleep up to its
+// timer period, 15.6 ms by default): the sleep of 30 ms may run 70 ms long before the load
+// reaches 1, and the gain model's calls take microseconds against the ratio's 20 ms.
 TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
+    constexpr double k_long_hop_rate = 640.0;
     ASSERT_TRUE(anira_test::fresh_core());
     const anira::ModelConfig one = gain_model("1");
     const anira::ModelConfig slower = gain_model("8");
@@ -3067,8 +3072,8 @@ TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
                ANIRA_LOG_WARNING,
                {},
                {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
-    rig.m_engine.m_sleep_us.at(8).store(3'000);
-    ASSERT_EQ(rig.prepare(auto_contract(0.2)), ANIRA_OK) << rig.m_message;
+    rig.m_engine.m_sleep_us.at(8).store(30'000);
+    ASSERT_EQ(rig.prepare(auto_contract(0.2, k_long_hop_rate)), ANIRA_OK) << rig.m_message;
     ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
     EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.2);
     const AddRecords between = add_records(rig, collector, slower);
