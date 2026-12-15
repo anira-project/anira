@@ -966,13 +966,14 @@ struct Hard {
     anira_miss_fn miss_fn = nullptr;
     void* miss_user_data = nullptr;
     /// Where the handler's inferences run (anira_contract_hard_set_execution, the contract
-    /// file's "execution"): ANIRA_EXECUTION_WORKER, the default, on the inference threads;
+    /// file's "execution"): ANIRA_EXECUTION_WORKER on the inference threads;
     /// ANIRA_EXECUTION_INLINE on the driver thread, inside the process or pop call that completes
     /// the hop, on an executor of the handler's own, without the latency's queue term;
-    /// ANIRA_EXECUTION_AUTO inline where every plan's engine and every filled inference hook
-    /// promise real-time safety and every plan's inline load is below the driver ratio, worker
-    /// otherwise. The handler's for every plan, read at prepare (InferenceHandler::get_execution).
-    anira_execution execution = ANIRA_EXECUTION_WORKER;
+    /// ANIRA_EXECUTION_AUTO, the default, inline where every plan's engine and every filled
+    /// inference hook promise real-time safety and every plan's inline load is below the driver
+    /// ratio, worker otherwise. The handler's for every plan, read at prepare
+    /// (InferenceHandler::get_execution).
+    anira_execution execution = ANIRA_EXECUTION_AUTO;
     /// The share of each host block's period the driver thread may spend on inference, running
     /// it or waiting for it (anira_contract_hard_set_driver_ratio, the contract file's
     /// "driver_ratio"): ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is

@@ -121,7 +121,7 @@ decoder files add ``"on_miss": "zeros"``):
      - ``"fresh"`` or ``"keep"``: the model's state behind a switch to another variant of the
        inference stage (:ref:`usage-variant-state`)
    * - ``execution``
-     - ``"worker"`` (the default, also without the key), ``"inline"`` or ``"auto"``: where the
+     - ``"worker"``, ``"inline"`` or ``"auto"`` (the default, also without the key): where the
        handler's inferences run (:ref:`usage-execution`)
    * - ``driver_ratio``
      - A number from 0 to 1, or ``"auto"`` (the default, also without the key): the share of a

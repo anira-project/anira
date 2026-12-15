@@ -1,7 +1,7 @@
-// The execution of a Hard contract (#266, #268): ANIRA_EXECUTION_WORKER, the default, runs a
-// handler's inferences on the inference threads; ANIRA_EXECUTION_INLINE runs them on the driver
-// thread, inside the Hard entry that completes the hop, on an executor of the handler's own,
-// without the latency's queue term; ANIRA_EXECUTION_AUTO takes inline where every promise and
+// The execution of a Hard contract (#266, #268): ANIRA_EXECUTION_WORKER runs a handler's
+// inferences on the inference threads; ANIRA_EXECUTION_INLINE runs them on the driver thread,
+// inside the Hard entry that completes the hop, on an executor of the handler's own, without the
+// latency's queue term; ANIRA_EXECUTION_AUTO, the default, takes inline where every promise and
 // every plan's inline load allow it, worker otherwise. Its surface (the C setter and getter, the
 // contract file's key,
 // anira::Hard), what an inline prepare builds (own_executors, a load without shared slots, the
@@ -417,16 +417,16 @@ anira_processor_desc resetting_processor(ResettingHook& hook) {
 
 // ---- the surface -------------------------------------------------------------------------------
 
-TEST(AbiExecution, TheContractSaysWorkerUntilSetInline) {
+TEST(AbiExecution, TheContractSaysAutoUntilSet) {
     anira_contract* contract = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
     ASSERT_EQ(anira_contract_create_hard(k_block, k_block, k_rate, &contract, &err), ANIRA_OK)
         << err.message;
     anira_execution execution = ANIRA_EXECUTION_FORCE32;
     ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
-    EXPECT_EQ(execution, ANIRA_EXECUTION_WORKER) << "never set: the default";
+    EXPECT_EQ(execution, ANIRA_EXECUTION_AUTO) << "never set: the default";
     for (const anira_execution value :
-         {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_AUTO, ANIRA_EXECUTION_WORKER}) {
+         {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_AUTO}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, value), ANIRA_OK);
         ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
         EXPECT_EQ(execution, value) << "the getter returns what was stored";
@@ -470,7 +470,7 @@ TEST(AbiExecution, AContractFileSpellsItAsAWord) {
         anira_contract_destroy(contract);
         return execution;
     };
-    EXPECT_EQ(execution_of(""), ANIRA_EXECUTION_WORKER) << "an absent key is the default";
+    EXPECT_EQ(execution_of(""), ANIRA_EXECUTION_AUTO) << "an absent key is the default";
     EXPECT_EQ(execution_of(R"("execution": "worker")"), ANIRA_EXECUTION_WORKER);
     EXPECT_EQ(execution_of(R"("execution": "inline")"), ANIRA_EXECUTION_INLINE);
     EXPECT_EQ(execution_of(R"("execution": "auto")"), ANIRA_EXECUTION_AUTO);
@@ -481,10 +481,10 @@ TEST(AbiExecution, AContractFileSpellsItAsAWord) {
 }
 
 TEST(AbiExecution, TheCppContractCarriesIt) {
-    EXPECT_EQ(anira::Hard{}.execution, ANIRA_EXECUTION_WORKER);
-    const anira::ContractHandle worker(
+    EXPECT_EQ(anira::Hard{}.execution, ANIRA_EXECUTION_AUTO);
+    const anira::ContractHandle unset(
         anira::Hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate});
-    EXPECT_EQ(worker.hard().execution, ANIRA_EXECUTION_WORKER);
+    EXPECT_EQ(unset.hard().execution, ANIRA_EXECUTION_AUTO);
     anira::Hard hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate};
     hard.execution = ANIRA_EXECUTION_INLINE;
     const anira::ContractHandle forced(hard);
@@ -1391,6 +1391,46 @@ anira_execution resolved_execution(const Handler& handler) {
 }
 
 }  // namespace
+
+// A contract that says nothing about the execution is auto's (#268's default): over an engine
+// that promises real-time safety and whose budget fits (1 ms of a 10.7 ms block) the handler runs
+// inline, built once; over an engine that does not, worker, with nothing built inline, as before
+// the default changed. A built-in engine promises nothing: such a handler runs worker.
+TEST(AbiExecution, AnUnsetContractIsAuto) {
+    const Context context(2);
+    anira::Hard hard{.host_block_min = k_block,
+                     .host_block_max = k_block,
+                     .host_rate = k_rate,
+                     .budget = std::chrono::milliseconds(1)};
+    hard.warmup = ANIRA_WARMUP_NONE;
+    const anira::ContractHandle unset(hard);
+    {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(unset), ANIRA_OK) << handler.m_err.message;
+        EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_INLINE);
+        EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.5);
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
+    }
+    {
+        RecordingEngine engine(/*flags=*/0);
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(unset), ANIRA_OK) << handler.m_err.message;
+        EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
+        EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
+        EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{2})) << "no inline build";
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0}));
+    }
+    const std::vector<anira_engine> engines = anira_test::built_in_engines();
+    const anira::ModelConfig half = anira::ModelConfig::from_file(k_variant_gain_half_model_json);
+    for (const anira_engine engine : engines) {
+        SCOPED_TRACE(anira_test::engine_word(engine));
+        const std::array<anira_backend_id, 1> candidates{anira_test::cpu_backend(engine)};
+        Handler handler(context, half, candidates);
+        ASSERT_EQ(handler.prepare(unset), ANIRA_OK) << handler.m_err.message;
+        EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
+    }
+}
 
 // The promises and the time rule hold: auto takes inline. The budget of 5 ms over a fixed block of
 // one hop (10.7 ms at 48 kHz) is an inline load of 0.47, below the default ratio 0.5. One build,

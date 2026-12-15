@@ -579,9 +579,9 @@ typedef enum anira_variant_state {
  */
 typedef enum anira_execution {
     /**
-     * On the inference threads (default): the driver thread forms a call's chunks and hands
-     * them to the inference threads, and the call that needs a chunk's samples collects it. The
-     * latency carries the queue term (docs/sphinx/latency.rst).
+     * On the inference threads: the driver thread forms a call's chunks and hands them to the
+     * inference threads, and the call that needs a chunk's samples collects it. The latency
+     * carries the queue term (docs/sphinx/latency.rst).
      */
     ANIRA_EXECUTION_WORKER = 0,
     /**
@@ -596,24 +596,25 @@ typedef enum anira_execution {
      */
     ANIRA_EXECUTION_INLINE = 1,
     /**
-     * anira chooses at anira_handler_prepare, for the handler as a whole: inline where every
-     * promise and every plan's figure allow it, worker otherwise; never refused. The promises,
-     * checked before anything loads: every plan's engine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE
-     * (no built-in engine does; on WebAssembly a JavaScript engine never counts, whatever flags
-     * it declared), and every filled inference hook (before_inference, after_inference) has its
-     * bit in the processor's realtime_phases; without one the handler runs worker, and nothing
-     * is built inline. The time rule: every plan's inline load (anira_rt_verdict: the largest
-     * share of a host block's period the inferences that block completes take, over every block
-     * from host_block_min to host_block_max) is below the driver_ratio as inline resolves it
-     * (ANIRA_DRIVER_RATIO_AUTO: 0.5). A range from 1 sample makes the inline load the inference
-     * time times the host rate: at 48 kHz inline takes a model below 10.4 microseconds at the
-     * default ratio. The figure is the plan's warm-up figure, the hooks included: the model's
-     * figure index answers before anything is built when it holds every plan's inline figure;
-     * else an inline build's pass measures it on the preparing thread, and where a plan does
-     * not fit prepare builds the handler once more as worker within the same call. Without a
-     * warm-up the explicit budget is the figure. An Info record names the resolution and, for
-     * worker, the first reason. anira_handler_get_execution and every plan row's execution say
-     * what it resolved, never AUTO.
+     * The default: anira chooses at anira_handler_prepare, for the handler as a whole: inline
+     * where every promise and every plan's figure allow it, worker otherwise; never refused.
+     * The promises, checked before anything loads: every plan's engine sets
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE (no built-in engine does; on WebAssembly a JavaScript
+     * engine never counts, whatever flags it declared), and every filled inference hook
+     * (before_inference, after_inference) has its bit in the processor's realtime_phases;
+     * without one the handler runs worker, and nothing is built inline. The time rule: every
+     * plan's inline load (anira_rt_verdict: the largest share of a host block's period the
+     * inferences that block completes take, over every block from host_block_min to
+     * host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO:
+     * 0.5). A range from 1 sample makes the inline load the inference time times the host rate:
+     * at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The figure
+     * is the plan's warm-up figure, the hooks included: the model's figure index answers before
+     * anything is built when it holds every plan's inline figure; else an inline build's pass
+     * measures it on the preparing thread, and where a plan does not fit prepare builds the
+     * handler once more as worker within the same call. Without a warm-up the explicit budget
+     * is the figure. An Info record names the resolution and, for worker, the first reason.
+     * anira_handler_get_execution and every plan row's execution say what it resolved, never
+     * AUTO.
      */
     ANIRA_EXECUTION_AUTO = 2,
     ANIRA_EXECUTION_FORCE32 = 0x7fffffff

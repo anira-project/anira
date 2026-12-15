@@ -99,6 +99,9 @@ way forward, and the header lets that happen one class at a time
 
 **Behaviour that differs** is listed per class in :ref:`migration-compat-config`; in short:
 nothing loads before ``prepare``, and a ``prepare`` with other settings loads again; the
+inferences run on the inference threads as in 2.x, whatever the engines promise (the class sets
+``ANIRA_EXECUTION_WORKER`` on the contract it prepares with, where the 3.x default is
+``ANIRA_EXECUTION_AUTO``, :ref:`usage-execution`); the
 single forms carry one slot per side; a block above the ``HostConfig`` buffer size is refused;
 ``push_data`` never waits;
 ``pop_data`` with a deadline polls on a handler without a blocking ratio;

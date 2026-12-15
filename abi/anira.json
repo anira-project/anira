@@ -1392,7 +1392,7 @@
             {
               "name": "ANIRA_EXECUTION_WORKER",
               "value": 0,
-              "doc": "On the inference threads (default): the driver thread forms a call's chunks and hands them to the inference threads, and the call that needs a chunk's samples collects it. The latency carries the queue term (docs/sphinx/latency.rst)."
+              "doc": "On the inference threads: the driver thread forms a call's chunks and hands them to the inference threads, and the call that needs a chunk's samples collects it. The latency carries the queue term (docs/sphinx/latency.rst)."
             },
             {
               "name": "ANIRA_EXECUTION_INLINE",
@@ -1402,7 +1402,7 @@
             {
               "name": "ANIRA_EXECUTION_AUTO",
               "value": 2,
-              "doc": "anira chooses at anira_handler_prepare, for the handler as a whole: inline where every promise and every plan's figure allow it, worker otherwise; never refused. The promises, checked before anything loads: every plan's engine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE (no built-in engine does; on WebAssembly a JavaScript engine never counts, whatever flags it declared), and every filled inference hook (before_inference, after_inference) has its bit in the processor's realtime_phases; without one the handler runs worker, and nothing is built inline. The time rule: every plan's inline load (anira_rt_verdict: the largest share of a host block's period the inferences that block completes take, over every block from host_block_min to host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO: 0.5). A range from 1 sample makes the inline load the inference time times the host rate: at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The figure is the plan's warm-up figure, the hooks included: the model's figure index answers before anything is built when it holds every plan's inline figure; else an inline build's pass measures it on the preparing thread, and where a plan does not fit prepare builds the handler once more as worker within the same call. Without a warm-up the explicit budget is the figure. An Info record names the resolution and, for worker, the first reason. anira_handler_get_execution and every plan row's execution say what it resolved, never AUTO."
+              "doc": "The default: anira chooses at anira_handler_prepare, for the handler as a whole: inline where every promise and every plan's figure allow it, worker otherwise; never refused. The promises, checked before anything loads: every plan's engine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE (no built-in engine does; on WebAssembly a JavaScript engine never counts, whatever flags it declared), and every filled inference hook (before_inference, after_inference) has its bit in the processor's realtime_phases; without one the handler runs worker, and nothing is built inline. The time rule: every plan's inline load (anira_rt_verdict: the largest share of a host block's period the inferences that block completes take, over every block from host_block_min to host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO: 0.5). A range from 1 sample makes the inline load the inference time times the host rate: at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The figure is the plan's warm-up figure, the hooks included: the model's figure index answers before anything is built when it holds every plan's inline figure; else an inline build's pass measures it on the preparing thread, and where a plan does not fit prepare builds the handler once more as worker within the same call. Without a warm-up the explicit budget is the figure. An Info record names the resolution and, for worker, the first reason. anira_handler_get_execution and every plan row's execution say what it resolved, never AUTO."
             },
             {
               "name": "ANIRA_EXECUTION_FORCE32",
@@ -4120,7 +4120,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, worker execution (ANIRA_EXECUTION_WORKER), no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here) or both finite and > 0 with host_block_min <= host_block_max; host_block_min < host_block_max allows every smaller block. A block need not be whole: a fractional block (for a model with no stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a stream only once a whole one has accumulated: after its k-th call it has pushed and popped floor(k * b) elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call).",
+          "doc": "Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, auto execution (ANIRA_EXECUTION_AUTO), no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here) or both finite and > 0 with host_block_min <= host_block_max; host_block_min < host_block_max allows every smaller block. A block need not be whole: a fractional block (for a model with no stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a stream only once a whole one has accumulated: after its k-th call it has pushed and popped floor(k * b) elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call).",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a block that is NaN, infinite or negative, one block 0 and the other not, host_block_min > host_block_max, a negative host_rate, or a NULL out; the message names the value."
         },
         {
@@ -4431,13 +4431,13 @@
             {
               "type": "anira_execution",
               "name": "execution",
-              "doc": "ANIRA_EXECUTION_WORKER (default), ANIRA_EXECUTION_INLINE or ANIRA_EXECUTION_AUTO."
+              "doc": "ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE or ANIRA_EXECUTION_AUTO (default)."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
           "since": "0.4",
-          "doc": "Where the handler's inferences run (anira_execution; the JSON key \"execution\": \"worker\", \"inline\" or \"auto\" of the hard object). WORKER, the default: on the inference threads. INLINE: on the driver thread, inside the Hard entry that completes the hop, on an executor of the handler's own, with the latency's queue term dropped (anira_handler_get_latency). An inline handler needs no inference thread: its prepare runs the warm-up pass on the calling thread, and a context without a pool streams it. A processor that fills before_inference or after_inference must promise them in realtime_phases, since they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare otherwise); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's scope. AUTO: the prepare chooses inline where every plan's engine and every filled inference hook promise real-time safety and every plan's inline load is below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO). Read at anira_handler_prepare with the rest of the contract; the handler's, for every plan of its table (anira_handler_get_execution, anira_plan_info.execution).",
+          "doc": "Where the handler's inferences run (anira_execution; the JSON key \"execution\": \"worker\", \"inline\" or \"auto\" of the hard object). WORKER: on the inference threads. INLINE: on the driver thread, inside the Hard entry that completes the hop, on an executor of the handler's own, with the latency's queue term dropped (anira_handler_get_latency). An inline handler needs no inference thread: its prepare runs the warm-up pass on the calling thread, and a context without a pool streams it. A processor that fills before_inference or after_inference must promise them in realtime_phases, since they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare otherwise); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's scope. AUTO, the default: the prepare chooses inline where every plan's engine and every filled inference hook promise real-time safety and every plan's inline load is below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO). Read at anira_handler_prepare with the rest of the contract; the handler's, for every plan of its table (anira_handler_get_execution, anira_plan_info.execution).",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a value anira_execution does not name."
         },
         {
@@ -6954,7 +6954,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.4",
-          "doc": "The execution as anira_contract_hard_set_execution or the JSON key \"execution\" stored it; ANIRA_EXECUTION_WORKER when never set. What a prepared handler runs is anira_handler_get_execution's to say.",
+          "doc": "The execution as anira_contract_hard_set_execution or the JSON key \"execution\" stored it; ANIRA_EXECUTION_AUTO when never set. What a prepared handler runs is anira_handler_get_execution's to say.",
           "return_doc": "As anira_contract_hard_host_blocks."
         },
         {

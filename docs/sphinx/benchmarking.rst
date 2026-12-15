@@ -41,6 +41,9 @@ prepares it with the contract for the buffer size, selects the plan to measure, 
         // The host blocks: the buffer size (the registered argument) at SAMPLE_RATE
         const auto block = static_cast<double>(get_buffer_size());
         my_contract.hard_host_blocks(block, block, SAMPLE_RATE);
+        // The inference threads' path, whatever the engines promise (the default, auto, may
+        // run an engine with ANIRA_ENGINE_FLAG_REALTIME_SAFE inline)
+        my_contract.hard_execution(ANIRA_EXECUTION_WORKER);
 
         // Only report errors, so the engines' log output does not pollute the results
         m_context = std::make_unique<anira::Context>(
@@ -86,6 +89,9 @@ prepares it with the contract for the buffer size, selects the plan to measure, 
   ``std::nullopt`` when the report has none; a pipeline with one candidate has one plan, plan 0.
 - ``process_buffer()`` returns ``process``'s status. The inference runs asynchronously, so the loop
   waits for ``buffer_processed()`` before it stops the clock: the time is the whole round trip.
+  The contract pins ``ANIRA_EXECUTION_WORKER``, as the bundled benchmarks do: the default,
+  ``ANIRA_EXECUTION_AUTO``, runs a handler inline where its engines promise real-time safety and
+  its figures fit (:ref:`usage-execution`), and the fixture measures the inference threads' path.
 
 .. _benchmarking-output:
 
@@ -257,6 +263,7 @@ of the build plus a custom engine as the baseline:
         const anira::BackendId backend = benchmark_backends()[state.range(2)];
         auto [model, contract] = model_and_contract(state.range(1), get_buffer_size());
         contract.hard_host_blocks(get_buffer_size(), get_buffer_size(), SAMPLE_RATE);
+        contract.hard_execution(ANIRA_EXECUTION_WORKER);  // the clear engine promises real-time
 
         // The one backend as the single candidate: plan 0
         m_context = std::make_unique<anira::Context>(anira::ContextConfig{});

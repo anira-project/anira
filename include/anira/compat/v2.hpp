@@ -2517,6 +2517,10 @@ private:
         hard.host_block_max = frames;
         hard.host_rate = host.m_sample_rate;
         hard.latencies = latencies;
+        // 2.x ran every inference on its pool: the class keeps that whatever its engines
+        // promise (the 3.x default, ANIRA_EXECUTION_AUTO, could take inline for its
+        // PassthroughEngine).
+        hard.execution = ANIRA_EXECUTION_WORKER;
         const anira::ContractHandle contract(hard);
         m_prepared.store(false, std::memory_order_release);
         m_last_host.reset();

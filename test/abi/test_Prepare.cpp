@@ -2050,12 +2050,16 @@ TEST(AbiWarmup, ThePassTimesTheProcessorsInferenceHooksOnTheirOwn) {
 // A row has hook times only where a filled inference hook was timed: none without a processor,
 // none under a processor that fills a phase of the driving thread alone (pre_process is no
 // part of the inference time), and none under a contract without a warm-up, whatever the
-// processor fills. The record of such a plan names no hook.
+// processor fills. The record of such a plan names no hook. Worker execution, set: the records
+// of the inference threads' pass (auto would name an unpromised hook as its reason for worker).
 TEST(AbiWarmup, ARowWithoutATimedInferenceHookHasNoHookTimes) {
     ASSERT_TRUE(anira_test::fresh_core());
     const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
     RecordCollector collector;
-    const ContractHandle warmed = explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, 5.0, 2);
+    ContractHandle warmed = explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, 5.0, 2);
+    warmed.hard_execution(ANIRA_EXECUTION_WORKER);
+    ContractHandle unwarmed = explicit_contract();
+    unwarmed.hard_execution(ANIRA_EXECUTION_WORKER);
     {
         Handler handler(context, anira_test::mono_stream_model());
         ASSERT_EQ(handler.prepare(warmed), ANIRA_OK) << handler.m_err.message;
@@ -2073,7 +2077,7 @@ TEST(AbiWarmup, ARowWithoutATimedInferenceHookHasNoHookTimes) {
         const std::array<anira_processor_desc, 1> processors{
             anira_test::spinning_processor(k_spinning_hooks)};
         Handler handler(context, anira_test::mono_stream_model(), {}, processors);
-        ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
+        ASSERT_EQ(handler.prepare(unwarmed), ANIRA_OK) << handler.m_err.message;
         EXPECT_EQ(plan_row(handler).rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
         expect_no_hook_times(plan_row(handler), "no warm-up");
     }

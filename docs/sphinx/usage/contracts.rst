@@ -201,12 +201,16 @@ Where inference runs
 
     anira::Hard hard{.host_block_min = 512, .host_block_max = 512, .host_rate = 48000};
     hard.execution = ANIRA_EXECUTION_INLINE;  // the inferences inside the process call
+    hard.execution = ANIRA_EXECUTION_WORKER;  // always on the inference threads (2.x, before 3.0)
 
 The **execution** (``execution``, ``hard_execution``; ``"execution"`` in the file,
 ``anira_contract_hard_set_execution``) says where a handler's inferences run. It is the handler's,
-for every plan of its table, read at ``prepare`` and fixed until the next one.
+for every plan of its table, read at ``prepare`` and fixed until the next one. The default is
+``ANIRA_EXECUTION_AUTO``, which takes inline only where the engines and hooks promised it and the
+figures fit, and worker everywhere else: with the built-in engines, none of which promises
+real-time safety, a handler that says nothing runs worker.
 
-- ``ANIRA_EXECUTION_WORKER`` (``"worker"``, the default): on the inference threads. A call forms its
+- ``ANIRA_EXECUTION_WORKER`` (``"worker"``): on the inference threads. A call forms its
   chunks and hands them over; the call whose block needs a chunk's samples collects it. The
   latency carries the queue term, one host block or more (:doc:`../latency`).
 - ``ANIRA_EXECUTION_INLINE`` (``"inline"``): on the **driver thread**, inside the Hard entry that
@@ -218,8 +222,10 @@ for every plan of its table, read at ``prepare`` and fixed until the next one.
   samples). A block is delivered by the call that asks for it, so a varying block sequence never
   misses. The success path never waits and reads no clock; an inference that takes too long is the
   host's overrun, which anira does not see.
-- ``ANIRA_EXECUTION_AUTO`` (``"auto"``): the prepare chooses inline where every engine and hook
-  promised real-time safety and every plan fits the host's callback, else worker (below).
+- ``ANIRA_EXECUTION_AUTO`` (``"auto"``, the default): the prepare chooses inline where every engine
+  and hook promised real-time safety and every plan fits the host's callback, else worker
+  (below). Set ``ANIRA_EXECUTION_WORKER`` to keep a handler on the inference threads whatever its
+  engines promise (the 2.x class and the bundled benchmarks do).
 
 What inline needs and changes:
 
