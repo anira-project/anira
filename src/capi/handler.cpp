@@ -2412,25 +2412,41 @@ anira_rt_verdict inline_verdict_of(double inline_load, double driver_ratio) noex
     return ANIRA_RT_MARGINAL;
 }
 
+// Whether a plan's model entry `row` runs on a JavaScript engine (anira_em_pipeline_add_js_engine's
+// descriptor), which can never run on the driver thread (#259): one is built in the realm of each
+// inference thread's Worker, from the context's worker module, and its calls cross into that
+// realm's registry, which the driver thread (the audio worklet, the page's main thread) does not
+// have. There is none but on the web. The one test of both the promise auto reads
+// (missing_engine_promise) and the refusal of such a plan under inline
+// (refuse_javascript_engines_inline).
+bool runs_on_javascript_engine([[maybe_unused]] const anira_handler& handler,
+                               [[maybe_unused]] const anira::capi::ModelEntry& row) {
+#ifdef __EMSCRIPTEN__
+    const std::shared_ptr<const anira::capi::EngineCarrier> engine =
+        registered_engine(handler.m_pipeline, row);
+    return engine != nullptr && anira::em::is_javascript_engine(engine->desc());
+#else
+    return false;
+#endif
+}
+
 // What a plan lacks of the engine's promise ANIRA_EXECUTION_AUTO needs to run it inline (D5),
 // as the words that follow "runs on", or NULL when the engine gives it: the plan's engine sets
 // ANIRA_ENGINE_FLAG_REALTIME_SAFE, a registered engine by its descriptor, a built-in one by its
 // adapter on the plan's provider (engine::builtin_flags), never by the model; what the plan's
 // loaded model answers (engine::Loaded::flags). On the web a JavaScript engine promises nothing
-// here, whatever flags it declared: its calls cross into a registry only an inference thread's
-// Worker has (#259). `row` is the plan's model entry, `provider` its provider. Known before
-// anything loads; the one rule of auto's choice at prepare (missing_inline_promise) and of the
-// record an add writes for the plans auto would not have chosen (warn_inline_plans).
+// here, whatever flags it declared (runs_on_javascript_engine). `row` is the plan's model entry,
+// `provider` its provider. Known before anything loads; the one rule of auto's choice at prepare
+// (missing_inline_promise) and of the record an add writes for the plans auto would not have
+// chosen (warn_inline_plans).
 const char* missing_engine_promise(const anira_handler& handler,
                                    const anira::capi::ModelEntry& row,
                                    anira_provider provider) {
-    const std::shared_ptr<const anira::capi::EngineCarrier> engine =
-        registered_engine(handler.m_pipeline, row);
-#ifdef __EMSCRIPTEN__
-    if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
+    if (runs_on_javascript_engine(handler, row)) {
         return "a JavaScript engine, which runs on the inference threads alone";
     }
-#endif
+    const std::shared_ptr<const anira::capi::EngineCarrier> engine =
+        registered_engine(handler.m_pipeline, row);
     const uint32_t flags = engine != nullptr ? engine->desc().flags
                                              : anira::engine::builtin_flags(row.m_engine, provider);
     if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
@@ -2451,9 +2467,10 @@ const char* missing_engine_promise(const anira_handler& handler,
 // - with `auto_chose_inline` (the plans of one variant an add brings beside a stream whose
 //   inline execution ANIRA_EXECUTION_AUTO chose, HardContract::m_requested_execution), one
 //   record names every plan that auto would not have chosen inline for, with what it lacks of
-//   auto's two conditions: the engine's promise (missing_engine_promise, auto's own rule, which
-//   counts a JavaScript engine out whatever its flags; where such a plan's calls run is the
-//   record above), and an inline load below the resolved driver ratio (inline_load_fits, from
+//   auto's two conditions: the engine's promise (missing_engine_promise, auto's own rule; a plan
+//   on a JavaScript engine never comes here, the add refused it before it built anything:
+//   refuse_javascript_engines_inline), and an inline load below the resolved driver ratio
+//   (inline_load_fits, from
 //   the row's real-time factor, the hooks' estimate included). An add
 //   never resolves the execution again (D9): those plans run inline all the same, until the next
 //   prepare resolves it over every variant. Under a forced inline nothing would resolve
@@ -3459,14 +3476,14 @@ void log_auto_execution([[maybe_unused]] anira_execution execution,
                    why.c_str());
 }
 
-// A plan as auto's records name it, and the web's refusal of a forced inline over a JavaScript
-// engine (refuse_javascript_engines_inline): its entry, its variant in a pipeline of several, and
-// its backend (`key`, the plan of `variant`'s derivation), the words the plan report's row carries.
-// Never a dense index: before the build the edge cost may still drop a plan (it is checked on
-// the loaded models), and an index would then name another row of the report.
-std::string auto_plan_label(const anira_handler& handler,
-                            size_t variant,
-                            const anira::capi::PlanKey& key) {
+// A plan named by its key before it is built, for a record or a refusal (auto's records, the
+// refusal of an inline plan on a JavaScript engine): its entry, its variant in a pipeline of
+// several, and its backend (`key`, the plan of `variant`'s derivation), the words the plan
+// report's row carries. Never a dense index: before the build the edge cost may still drop a plan
+// (it is checked on the loaded models), and an index would then name another row of the report.
+std::string plan_key_label(const anira_handler& handler,
+                           size_t variant,
+                           const anira::capi::PlanKey& key) {
     const anira::capi::ModelEntry& entry =
         handler.m_pipeline.m_variants[variant].m_models[key.m_row];
     std::string label = "models[" + std::to_string(key.m_row) + "]";
@@ -3568,42 +3585,51 @@ std::string missing_inline_promise(const anira_handler& handler,
         for (const anira::capi::PlanKey& key : variants[variant].m_plans) {
             const anira::capi::ModelEntry& row = model.m_models[key.m_row];
             if (const char* missing = missing_engine_promise(handler, row, key.m_provider)) {
-                return auto_plan_label(handler, variant, key) + " runs on " + missing;
+                return plan_key_label(handler, variant, key) + " runs on " + missing;
             }
         }
     }
     return {};
 }
 
-#ifdef __EMSCRIPTEN__
-// No plan of an inline handler runs on a JavaScript engine on WebAssembly (#259): such an engine
-// is built in the realm of each inference thread's Worker, from the context's worker module, and
-// its calls cross into that realm's registry, which the driver thread (the audio worklet, the
-// page's main thread) does not have. A forced inline whose plans of `variant` (`derived`, its
-// derivation) run on one is ANIRA_ERROR_NOT_SUPPORTED, naming the first such plan and its engine;
-// `subject` begins the message. Under ANIRA_EXECUTION_AUTO such an engine is a promise missing
-// instead, and the handler runs worker (missing_inline_promise).
+// No plan of an inline handler runs on a JavaScript engine (#259; runs_on_javascript_engine): an
+// inline handler runs every plan on the driver thread, which such an engine cannot reach. The first
+// plan of `variant` (`derived`, its derivation) on one is ANIRA_ERROR_NOT_SUPPORTED, naming the
+// plan and the engine, the message beginning with `subject`; the remedy follows the execution the
+// host asked for (`requested`, HardContract::m_requested_execution): under a forced inline, worker
+// or auto; under the inline ANIRA_EXECUTION_AUTO chose (an add, which keeps the execution), a
+// variant without that plan, or a prepare under worker. Under auto a prepare never comes here:
+// such a plan is a missing promise there (missing_engine_promise), and the handler runs worker.
+// Only on the web is there such an engine.
 void refuse_javascript_engines_inline(const anira_handler& handler,
                                       size_t variant,
                                       const anira::capi::Derived& derived,
-                                      const char* subject) {
+                                      const char* subject,
+                                      anira_execution requested) {
     const anira_model_config& model = handler.m_pipeline.m_variants[variant];
     for (const anira::capi::PlanKey& key : derived.m_plans) {
-        const std::shared_ptr<const anira::capi::EngineCarrier> engine =
-            registered_engine(handler.m_pipeline, model.m_models[key.m_row]);
-        if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
-            throw StatusError(
-                ANIRA_ERROR_NOT_SUPPORTED,
-                std::string(subject) + ": execution inline (ANIRA_EXECUTION_INLINE) would run " +
-                    auto_plan_label(handler, variant, key) +
-                    " on the driver thread, and the JavaScript engine " + engine->id() +
-                    " runs on the inference threads alone on WebAssembly (#259); "
-                    "use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO, which "
-                    "runs such a handler on the inference threads");
+        const anira::capi::ModelEntry& row = model.m_models[key.m_row];
+        if (!runs_on_javascript_engine(handler, row)) { continue; }
+        const std::string plan = plan_key_label(handler, variant, key);
+        const std::string engine = "the JavaScript engine " + row.m_engine_id +
+                                   " runs on the inference threads alone (#259)";
+        if (requested == ANIRA_EXECUTION_AUTO) {
+            throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                              std::string(subject) +
+                                  ": the handler runs inline, as ANIRA_EXECUTION_AUTO chose at "
+                                  "the last prepare, and an add keeps the execution, so " +
+                                  plan + " would run on the driver thread, and " + engine +
+                                  "; add the model without a plan on that engine, or prepare "
+                                  "the handler under ANIRA_EXECUTION_WORKER first");
         }
+        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                          std::string(subject) +
+                              ": execution inline (ANIRA_EXECUTION_INLINE) would run " + plan +
+                              " on the driver thread, and " + engine +
+                              "; use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO, which runs "
+                              "a handler with such a plan on the inference threads");
     }
 }
-#endif
 
 // A forced ANIRA_EXECUTION_HYBRID where it can gain nothing over inline resolves to inline, with
 // one Info record naming why (QH3, D22): a stateful model (a declared State pair included),
@@ -3704,7 +3730,7 @@ ExecutionChoice choose_execution(const anira_handler& handler,
                                          hard.m_warmup,
                                          hard.m_warmup_iterations);
             if (!figure.has_value()) { continue; }
-            const AutoLoad known = auto_load_of(auto_plan_label(handler, variant, key),
+            const AutoLoad known = auto_load_of(plan_key_label(handler, variant, key),
                                                 figure->m_figure.m_measured_ms,
                                                 figure_words(PlanMeasurement::Source::Reused),
                                                 form,
@@ -3778,14 +3804,19 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                           "contract: execution hybrid (ANIRA_EXECUTION_HYBRID) is not supported "
                           "on WebAssembly; use ANIRA_EXECUTION_INLINE or ANIRA_EXECUTION_WORKER");
     }
-    // Nor a forced inline over a JavaScript engine (#259), refused next, before anything loads.
+#endif
+    // Nor a forced inline over a JavaScript engine (#259; only the web has one), refused next,
+    // before anything loads.
     if (snapshot.hard()->m_execution == ANIRA_EXECUTION_INLINE) {
         for (size_t variant = 0; variant < variants.size(); ++variant) {
             if (!handler.m_pipeline.has_variant(variant)) { continue; }
-            refuse_javascript_engines_inline(handler, variant, variants[variant], "contract");
+            refuse_javascript_engines_inline(handler,
+                                             variant,
+                                             variants[variant],
+                                             "contract",
+                                             ANIRA_EXECUTION_INLINE);
         }
     }
-#endif
     // The Hard half as the host set it: the execution (worker, inline, hybrid or auto; validate
     // refused Async and any other value) and the driver ratio are resolved below, before the
     // build.
@@ -4209,7 +4240,7 @@ BuildOutcome build_handler(anira_handler& handler,
                 const PlanMeasurement& measurement = figures.m_measurements[plan];
                 const anira_plan_info& row = handler.m_plans[plan].m_info;
                 const AutoLoad found = auto_load_of(
-                    auto_plan_label(handler, variant, key),
+                    plan_key_label(handler, variant, key),
                     measurement.m_source == PlanMeasurement::Source::None ? row.budget_ms
                                                                           : row.measured_ms,
                     figure_words(measurement.m_source),
@@ -4720,15 +4751,15 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                              handler.m_variant_derived[handler.m_pipeline.first_variant()],
                              processors,
                              engines));
-#ifdef __EMSCRIPTEN__
-    // An inline handler's added plans run on its driver thread too: none on a JavaScript engine.
+    // An inline handler's added plans run on its driver thread too, whether the host forced
+    // inline or auto chose it: none on a JavaScript engine.
     if (hard.m_execution == ANIRA_EXECUTION_INLINE) {
         refuse_javascript_engines_inline(handler,
                                          variant,
                                          handler.m_variant_derived[variant],
-                                         "handler");
+                                         "handler",
+                                         hard.m_requested_execution);
     }
-#endif
 
     // The report of the call, declared ahead of the build's session, which it outlives: an
     // engine whose prepare kept the record's report pointer may read it in its unprepare.

@@ -633,6 +633,9 @@ static void check_auto_inline_refuses_a_javascript_variant(void) {
     anira_em_set_log_hook(0u);
     check(strstr(err.message, SMOKE_ENGINE_ID) != NULL && strstr(err.message, "inline") != NULL,
           "the refusal names inline and the JavaScript engine");
+    check(strstr(err.message, "as ANIRA_EXECUTION_AUTO chose") != NULL &&
+              strstr(err.message, "ANIRA_EXECUTION_WORKER") != NULL,
+          "the refusal says auto chose inline and names the worker prepare as a remedy");
     check(variant == 77u, "a refused add hands out no index");
     check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_INLINE,
           "the handler keeps its execution");
