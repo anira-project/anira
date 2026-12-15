@@ -33,17 +33,9 @@ namespace {
 
 using anira_test::BlockShape;
 using anira_test::clock_reads;
+using anira_test::CountingMeter;
 using anira_test::RunExecution;
 using anira_test::RunHandler;
-
-/// The clock reads the driver thread makes inside the entries of a drive.
-struct ClockMeter {
-    uint64_t m_entered = 0;
-    uint64_t m_reads = 0;
-
-    void enter() noexcept { m_entered = clock_reads(); }
-    void leave() noexcept { m_reads += clock_reads() - m_entered; }
-};
 
 /// The control: the clock reads of the calling thread across a measuring prepare of `handler`
 /// under `run` over the first block shape. The warm-up's deadlines and its timed pass read the
@@ -57,26 +49,17 @@ uint64_t reads_of_a_measuring_prepare(RunHandler& handler, RunExecution run) {
     return clock_reads() - before;
 }
 
-/// The run of realtime_run.h under `run`, every shape prepared with the explicit budget and
-/// driven with the bystanders beside it (the twins under inline alone): no call fails, and the
-/// entries read no clock on the driver thread.
+/// A meter of the driver thread's clock reads inside the entries.
+CountingMeter clock_meter() {
+    return CountingMeter{.m_read = clock_reads};
+}
+
+/// The run of realtime_run.h under `run` (drive_every_shape): the entries read no clock on the
+/// driver thread.
 void expect_a_run_without_a_clock(RunHandler& handler, const RunExecution& run) {
-    for (const BlockShape& shape : anira_test::block_shapes()) {
-        SCOPED_TRACE(shape.m_name);
-        ASSERT_EQ(handler.prepare(anira_test::run_contract(shape, run)), ANIRA_OK)
-            << handler.m_err.message;
-        const anira_test::Bystanders bystanders(handler.m_handler);
-        ClockMeter meter;
-        const anira_test::DriveTally tally =
-            anira_test::drive(handler.m_handler,
-                              shape,
-                              run.m_execution == ANIRA_EXECUTION_INLINE,
-                              &bystanders,
-                              meter);
-        EXPECT_EQ(tally.m_failed, 0U) << "the first failure: " << tally.m_first_failure;
-        EXPECT_GT(tally.m_calls, 0U);
-        EXPECT_EQ(meter.m_reads, 0U) << "clock reads inside " << tally.m_calls << " calls";
-    }
+    CountingMeter meter = clock_meter();
+    anira_test::drive_every_shape(handler, run, meter);
+    EXPECT_EQ(meter.m_count, 0U) << "clock reads inside the entries";
 }
 
 }  // namespace
@@ -149,8 +132,8 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
     const std::array<anira_tensor, 3> no_stream_out{empty, peak_out, empty};
     std::array<size_t, 3> counts_out{};
     size_t delivered = 0;
-    ClockMeter pushes;
-    ClockMeter pops;
+    CountingMeter pushes = clock_meter();
+    CountingMeter pops = clock_meter();
     size_t failed = 0;
     for (int round = 0; round < 16; ++round) {
         for (int form = 0; form < 3; ++form) {
@@ -174,8 +157,8 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
         }
     }
     EXPECT_EQ(failed, 0U);
-    EXPECT_EQ(pushes.m_reads, 0U) << "a call without a Streamed output read the clock";
-    EXPECT_GT(pops.m_reads, 0U) << "a pop under the ratio reads the clock for its wait";
+    EXPECT_EQ(pushes.m_count, 0U) << "a call without a Streamed output read the clock";
+    EXPECT_GT(pops.m_count, 0U) << "a pop under the ratio reads the clock for its wait";
 
     anira::ModelConfig sink;
     sink.add_model(anira_test::k_realtime_engine_id);
@@ -183,11 +166,8 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
     sink.output(anira_test::static_tensor("peak", {1}));
     anira::Pipeline sink_pipeline;
     anira_test::add_engine(sink_pipeline.native(), engine.engine());
-    const anira::BackendId candidate{.struct_size = sizeof(anira_backend_id),
-                                     .engine = ANIRA_ENGINE_CUSTOM,
-                                     .provider = ANIRA_PROVIDER_CPU,
-                                     .engine_id = anira_test::k_realtime_engine_id};
-    sink_pipeline.add_inference(sink, {candidate});
+    sink_pipeline.add_inference(sink,
+                                {anira_test::cpu_candidate(anira_test::k_realtime_engine_id)});
     anira_handler* sink_handler = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
     ASSERT_EQ(anira_handler_create(context.m_context, sink_pipeline.native(), &sink_handler, &err),
@@ -197,7 +177,7 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
         anira_handler_prepare(sink_handler, anira_test::run_contract(one_hop, run).native(), &err),
         ANIRA_OK)
         << err.message;
-    ClockMeter sinks;
+    CountingMeter sinks = clock_meter();
     for (int call = 0; call < 16; ++call) {
         size_t sunk = 0;
         sinks.enter();
@@ -206,6 +186,6 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
         sinks.leave();
         EXPECT_FALSE(ANIRA_FAILED(status)) << "call " << call;
     }
-    EXPECT_EQ(sinks.m_reads, 0U) << "a sink's process read the clock";
+    EXPECT_EQ(sinks.m_count, 0U) << "a sink's process read the clock";
     anira_handler_destroy(sink_handler);
 }

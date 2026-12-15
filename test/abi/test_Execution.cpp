@@ -495,29 +495,11 @@ anira_processor_desc allocating_hook_processor(std::atomic<int>& calls, uint32_t
     return processor;
 }
 
-/// The run of realtime_run.h, without a meter, through every block shape on a handler of the
-/// run's pipeline: each shape prepared under `run`, then driven with the bystanders beside it
-/// (the twins under inline alone). No call fails; under inline none misses either. The rows say
-/// the execution and that the plan's engine promised real-time safety.
+/// The run of realtime_run.h on `handler` under `run`, without a meter: under RealtimeSanitizer
+/// its check is the process surviving it.
 void take_the_run(anira_test::RunHandler& handler, const anira_test::RunExecution& run) {
-    const bool inline_execution = run.m_execution == ANIRA_EXECUTION_INLINE;
-    for (const anira_test::BlockShape& shape : anira_test::block_shapes()) {
-        SCOPED_TRACE(shape.m_name);
-        ASSERT_EQ(handler.prepare(anira_test::run_contract(shape, run)), ANIRA_OK)
-            << handler.m_err.message;
-        for (const anira_plan_info& row : rows_of(handler.m_handler)) {
-            EXPECT_EQ(row.execution, static_cast<uint32_t>(run.m_execution));
-            EXPECT_NE(row.engine_flags & ANIRA_ENGINE_FLAG_REALTIME_SAFE, 0U);
-        }
-        const anira_test::Bystanders bystanders(handler.m_handler);
-        anira_test::NoMeter meter;
-        const anira_test::DriveTally tally =
-            anira_test::drive(handler.m_handler, shape, inline_execution, &bystanders, meter);
-        EXPECT_EQ(tally.m_failed, 0U) << "the first failure: " << tally.m_first_failure;
-        if (inline_execution) { EXPECT_EQ(tally.m_missed, 0U); }
-        EXPECT_GT(bystanders.switches(), 0);
-        EXPECT_GT(bystanders.stores(), 0);
-    }
+    anira_test::NoMeter meter;
+    anira_test::drive_every_shape(handler, run, meter);
 }
 
 }  // namespace
@@ -1228,10 +1210,11 @@ TEST(AbiExecution, TheRegisteredEnginesThatPromiseTakeTheInlineRun) {
 }
 
 // Worker's ordinary entries under a driver ratio above 0 wait for their block outside the scope
-// and run the rest of the call inside it, under either driver_wait (the chunk's semaphore, or the
-// backoff's polls and sleeps): the run on worker at a ratio of 0.5 on a context with a pool (the
-// inference hooks run on its threads), without the twins, whose wait a nonblocking caller would
-// bring into the scope.
+// and run the rest of the call inside it, under either driver_wait: the run on worker at a ratio
+// of 0.5 on a context with a pool (the inference hooks run on its threads), without the twins,
+// whose wait a nonblocking caller would bring into the scope. The run proves the waits happened
+// (drive_every_shape): calls took the ratio's wait, asleep on a chunk's semaphore under BLOCKING
+// and polling a chunk's word under SPIN_BACKOFF.
 TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
     const Context context(2);
     const anira_test::RealtimeEngine engine;

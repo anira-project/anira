@@ -21,22 +21,22 @@
 
 namespace {
 
+using anira_test::CountingMeter;
 using anira_test::RunExecution;
 using anira_test::RunHandler;
-using anira_test::t_probe;
 
-/// The requests to operator new the driver thread makes inside the entries of a drive.
-struct AllocationMeter {
-    uint64_t m_entered = 0;
-    uint64_t m_requests = 0;
+/// The calling thread's requests to operator new so far.
+uint64_t allocation_requests() noexcept {
+    return anira_test::t_probe.m_requests;
+}
 
-    void enter() noexcept { m_entered = t_probe.m_requests; }
-    void leave() noexcept { m_requests += t_probe.m_requests - m_entered; }
-};
+/// A meter of the driver thread's requests to operator new inside the entries.
+CountingMeter allocation_meter() {
+    return CountingMeter{.m_read = allocation_requests};
+}
 
-/// The run of realtime_run.h under `run` on a handler of the run's pipeline, every shape driven
-/// with the bystanders beside it (the twins under inline alone): no call fails, and the entries
-/// ask the allocator for nothing on the driver thread.
+/// The run of realtime_run.h under `run` (drive_every_shape) on a handler of the run's pipeline:
+/// the entries ask the allocator for nothing on the driver thread.
 void expect_a_run_without_an_allocation(const anira_test::Context& context,
                                         const RunExecution& run) {
     const anira_test::RealtimeEngine engine;
@@ -44,22 +44,9 @@ void expect_a_run_without_an_allocation(const anira_test::Context& context,
     anira::Pipeline pipeline;
     anira_test::add_engine(pipeline.native(), engine.engine());
     RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
-    for (const anira_test::BlockShape& shape : anira_test::block_shapes()) {
-        SCOPED_TRACE(shape.m_name);
-        ASSERT_EQ(handler.prepare(anira_test::run_contract(shape, run)), ANIRA_OK)
-            << handler.m_err.message;
-        const anira_test::Bystanders bystanders(handler.m_handler);
-        AllocationMeter meter;
-        const anira_test::DriveTally tally =
-            anira_test::drive(handler.m_handler,
-                              shape,
-                              run.m_execution == ANIRA_EXECUTION_INLINE,
-                              &bystanders,
-                              meter);
-        EXPECT_EQ(tally.m_failed, 0U) << "the first failure: " << tally.m_first_failure;
-        EXPECT_GT(tally.m_calls, 0U);
-        EXPECT_EQ(meter.m_requests, 0U) << "requests inside " << tally.m_calls << " calls";
-    }
+    CountingMeter meter = allocation_meter();
+    anira_test::drive_every_shape(handler, run, meter);
+    EXPECT_EQ(meter.m_count, 0U) << "requests to operator new inside the entries";
     EXPECT_GT(engine.m_calls.load(), 0);
 }
 

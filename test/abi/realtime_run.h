@@ -19,8 +19,10 @@
 //   the bystanders meanwhile a second thread switches the variant back and forth (the contract's
 //                  default ANIRA_VARIANT_STATE_FRESH) and a third stores the Static input.
 //
-// A meter (an object with enter() and leave()) is told on the driver thread when each entry
-// starts and when it returns; it sees nothing of the test's own code between the calls.
+// A meter (an object with enter() and leave(): NoMeter, or a CountingMeter over a per-thread
+// counter) is told on the driver thread when each entry starts and when it returns; it sees
+// nothing of the test's own code between the calls. drive_every_shape() is the run the three
+// binaries take: every shape prepared, checked and driven, the meter summed over all of them.
 #ifndef ANIRA_TEST_ABI_REALTIME_RUN_H
 #define ANIRA_TEST_ABI_REALTIME_RUN_H
 
@@ -40,12 +42,17 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <vector>
 
+#include "capi/handler.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/CompletionWord.h"
+#include "scheduler/InferenceManager.h"
+#include "scheduler/SessionElement.h"
 
 namespace anira_test {
 
@@ -189,6 +196,14 @@ inline anira::ModelConfig run_model(const char* engine_id) {
     return model;
 }
 
+/// The registered engine `engine_id` on the CPU path, as the candidate of an inference stage.
+inline anira::BackendId cpu_candidate(const char* engine_id) {
+    return {.struct_size = sizeof(anira_backend_id),
+            .engine = ANIRA_ENGINE_CUSTOM,
+            .provider = ANIRA_PROVIDER_CPU,
+            .engine_id = engine_id};
+}
+
 /// A handler over the run's pipeline: the engine `engine_id` names, which the caller added to
 /// `pipeline` before, two variants of run_model() on it, and realtime_processor(counts). The
 /// handler copies the pipeline at create; `counts` outlives the handler.
@@ -199,11 +214,7 @@ public:
                const char* engine_id,
                PhaseCounts& counts) {
         const anira::ModelConfig model = run_model(engine_id);
-        const anira::BackendId candidate{.struct_size = sizeof(anira_backend_id),
-                                         .engine = ANIRA_ENGINE_CUSTOM,
-                                         .provider = ANIRA_PROVIDER_CPU,
-                                         .engine_id = engine_id};
-        pipeline.add_inference({model, model}, {candidate});
+        pipeline.add_inference({model, model}, {cpu_candidate(engine_id)});
         const anira_processor_desc processor = realtime_processor(counts);
         EXPECT_EQ(anira_pipeline_add_processor(pipeline.native(), &processor, &m_err), ANIRA_OK)
             << m_err.message;
@@ -397,6 +408,19 @@ struct NoMeter {
     void leave() noexcept {}
 };
 
+/// A meter that sums how far a per-thread counter moved while the driver thread was inside an
+/// entry: `m_read` reads the calling thread's counter (test_clock's clock reads,
+/// test_allocation's requests to operator new) and must itself read no clock and allocate
+/// nothing.
+struct CountingMeter {
+    uint64_t (*m_read)() noexcept = nullptr;
+    uint64_t m_entered = 0;
+    uint64_t m_count = 0;
+
+    void enter() noexcept { m_entered = m_read(); }
+    void leave() noexcept { m_count += m_read() - m_entered; }
+};
+
 /// What a drive's Hard calls returned: their number, the misses (a success), the failures
 /// (ANIRA_FAILED) and the first failure's status.
 struct DriveTally {
@@ -522,6 +546,71 @@ DriveTally drive(anira_handler* handler,
         }
     }
     return tally;
+}
+
+/// The semaphore waits counted on every chunk of a session so far: the driver thread's waits
+/// asleep on a chunk under driver_wait BLOCKING.
+inline uint32_t semaphore_waits(const anira::SessionElement& session) {
+    uint32_t waits = 0;
+    for (const auto& chunk : session.m_struct_pool) {
+        waits += chunk->m_completion.semaphore().waits();
+    }
+    return waits;
+}
+
+/// The run under `run` through every block shape, each prepared with the explicit budget and
+/// driven with the bystanders beside it (the twins under inline execution alone); `meter` sums
+/// over every shape. Per shape: every plan row has the run's execution and an engine that
+/// promises real-time safety; no call fails; under inline execution none misses; both
+/// bystanders landed calls; and under worker execution at a driver ratio above 0 calls took the
+/// ratio's wait and waited the way driver_wait says: asleep on a chunk's semaphore and polling
+/// no word under BLOCKING (the native default), polling a chunk's word and asleep on none under
+/// SPIN_BACKOFF.
+template <class Meter>
+void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& meter) {
+    const bool inline_execution = run.m_execution == ANIRA_EXECUTION_INLINE;
+    const bool waits = !inline_execution && run.m_driver_ratio > 0.0;
+    const bool spins = run.m_driver_wait == ANIRA_WAIT_SPIN_BACKOFF;
+    for (const BlockShape& shape : block_shapes()) {
+        SCOPED_TRACE(shape.m_name);
+        ASSERT_EQ(handler.prepare(run_contract(shape, run)), ANIRA_OK) << handler.m_err.message;
+        const anira_plan_report* report = anira_handler_plan_report(handler.m_handler);
+        ASSERT_NE(report, nullptr);
+        uint32_t count = anira_plan_report_num_plans(report);
+        std::vector<anira_plan_info> rows(count);
+        ASSERT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, rows.data()),
+                  ANIRA_OK);
+        for (const anira_plan_info& row : rows) {
+            EXPECT_EQ(row.execution, static_cast<uint32_t>(run.m_execution));
+            EXPECT_NE(row.engine_flags & ANIRA_ENGINE_FLAG_REALTIME_SAFE, 0U);
+        }
+        const std::shared_ptr<anira::SessionElement> session = session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        const uint64_t ratio_waits = handler.m_handler->m_manager->ratio_waits();
+        const uint32_t sleeps = semaphore_waits(*session);
+        const uint32_t polls = anira::CompletionWord::polls();
+        DriveTally tally;
+        {
+            const Bystanders bystanders(handler.m_handler);
+            tally = drive(handler.m_handler, shape, inline_execution, &bystanders, meter);
+            EXPECT_GT(bystanders.switches(), 0);
+            EXPECT_GT(bystanders.stores(), 0);
+        }
+        EXPECT_EQ(tally.m_failed, 0U) << "the first failure: " << tally.m_first_failure;
+        EXPECT_GT(tally.m_calls, 0U);
+        if (inline_execution) { EXPECT_EQ(tally.m_missed, 0U); }
+        if (waits) {
+            EXPECT_GT(handler.m_handler->m_manager->ratio_waits(), ratio_waits)
+                << "no call took the ratio's wait";
+            if (spins) {
+                EXPECT_NE(anira::CompletionWord::polls(), polls) << "no wait polled a word";
+                EXPECT_EQ(semaphore_waits(*session), sleeps) << "a spinning wait slept";
+            } else {
+                EXPECT_GT(semaphore_waits(*session), sleeps) << "no wait slept on a semaphore";
+                EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polled";
+            }
+        }
+    }
 }
 
 }  // namespace anira_test
