@@ -285,16 +285,18 @@ chose and why (:doc:`../logging`).
   figures. Where every known figure fits and the index lacks some, the handler is built inline,
   its pass measures the missing figures on the preparing thread, and a plan that does not fit
   makes the prepare give that build back and build the handler once more, as worker, within the
-  same call (pin worker, or give an explicit budget, to spare the second build).
+  same call (pin worker, or give an explicit budget with ``ANIRA_WARMUP_NONE``, to spare the
+  second build).
 - **The whole block range counts,** ``host_block_min`` included: the inline load is the largest
   share of a block's period the inferences that block completes take, over every block from
   ``host_block_min`` to ``host_block_max``. The blocks of a range are whole samples, of the stream
   with the largest hop where the streams differ, as the worker's latency counts them; the two ends
   count as the blocks they are, a fractional one included. A range from 1 sample makes it the
-  inference time over one sample's period, the inference time times the host rate, whatever the
-  hop: at 48 kHz auto takes inline for a model below 10.4 µs at the default ratio, and an inline
-  plan of 20.8 µs or more is not real-time. Over hop 512 at 48 kHz and a 5 ms budget a fixed block of 512 is an inline load
-  of 0.47 (inline), a range from 256 twice that (worker), a range from 1 sample 240 (worker).
+  inference time over one sample's period, the inference time times the host rate, whatever the hop:
+  at 48 kHz auto takes inline for a model below 10.4 µs at the default ratio, and an inline plan of
+  20.8 µs or more is not real-time. Over hop 512 at 48 kHz and a 5 ms budget a fixed block of 512 is
+  an inline load of 0.47 (inline), a range from 256 twice that (worker), a range from 1 sample 240
+  (worker).
 
 .. _usage-miss-policy:
 
