@@ -109,14 +109,20 @@ struct ModelEntry {
     }
 };
 
-/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING
-/// natively, SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's
-/// main thread) may not block.
+/// Whether the driver thread may block or sleep in a wait for a result: natively it may; on
+/// WebAssembly it is the audio worklet or the page's main thread, and neither may. The one place
+/// the platform decides it: driver_wait's default (k_default_driver_wait), the prepare's
+/// resolution (resolved_driver_wait) and the wait itself (Core::wait_for_chunk) read it.
 #ifdef __EMSCRIPTEN__
-inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_SPIN_BACKOFF;
+inline constexpr bool k_driver_may_block = false;
 #else
-inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_BLOCKING;
+inline constexpr bool k_driver_may_block = true;
 #endif
+
+/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING where
+/// the driver thread may block, SPIN_BACKOFF where it may not (WebAssembly).
+inline constexpr anira_wait_strategy k_default_driver_wait =
+    k_driver_may_block ? ANIRA_WAIT_BLOCKING : ANIRA_WAIT_SPIN_BACKOFF;
 
 /// The Hard (real-time) half of a contract: the host blocks, the budget, the warmup, the miss
 /// policy, the driver ratio and the driver's wait, which the session reads by reference.
@@ -196,13 +202,16 @@ bool valid_driver_ratio(double ratio) noexcept;
 /// execution there is), where the ordinary entries wait for nothing.
 double resolved_driver_ratio(double ratio) noexcept;
 
-/// The driver_wait rule of anira_contract_hard_set_driver_wait, shared by the C setter, the JSON
-/// loader and the validator: an anira_wait_strategy, SPIN_BACKOFF or BLOCKING.
-bool valid_driver_wait(anira_wait_strategy wait) noexcept;
+/// The rule of an anira_wait_strategy, shared by the two setters that take one (the context's,
+/// anira_context_config_set_threads, and anira_contract_hard_set_driver_wait) and the validator:
+/// SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two strategies by
+/// word (json.cpp's k_waits), so a file holds nothing else.
+bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
 
 /// What a prepare resolves a contract's driver_wait to, the value its snapshot holds: the
-/// contract's strategy as it is natively; SPIN_BACKOFF on WebAssembly, where the driver thread
-/// may not block (a BLOCKING there is always one the host set: the prepare logs it as Info).
+/// contract's strategy where the driver thread may block (k_driver_may_block); SPIN_BACKOFF where
+/// it may not (WebAssembly: a BLOCKING there is always one the host set, which the prepare logs
+/// as Info).
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
 /// The Async half of a contract.

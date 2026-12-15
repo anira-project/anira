@@ -70,9 +70,6 @@ bool valid_delivery(anira_delivery delivery) {
 bool valid_domain(anira_domain domain) {
     return domain >= ANIRA_DOMAIN_HOST && domain <= ANIRA_DOMAIN_FRAME;
 }
-bool valid_wait_strategy(anira_wait_strategy wait) {
-    return wait == ANIRA_WAIT_SPIN_BACKOFF || wait == ANIRA_WAIT_BLOCKING;
-}
 bool valid_log_level(anira_log_level level) {
     return level >= ANIRA_LOG_DEBUG && level <= ANIRA_LOG_ERROR;
 }
@@ -183,17 +180,12 @@ double resolved_driver_ratio(double ratio) noexcept {
     return ratio == ANIRA_DRIVER_RATIO_AUTO ? 0.0 : ratio;
 }
 
-bool valid_driver_wait(anira_wait_strategy wait) noexcept {
-    return valid_wait_strategy(wait);
+bool valid_wait_strategy(anira_wait_strategy wait) noexcept {
+    return wait == ANIRA_WAIT_SPIN_BACKOFF || wait == ANIRA_WAIT_BLOCKING;
 }
 
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept {
-#ifdef __EMSCRIPTEN__
-    static_cast<void>(wait);
-    return ANIRA_WAIT_SPIN_BACKOFF;
-#else
-    return wait;
-#endif
+    return k_driver_may_block ? wait : ANIRA_WAIT_SPIN_BACKOFF;
 }
 
 }  // namespace anira::capi
@@ -458,7 +450,7 @@ anira_status ANIRA_CALL anira_contract_hard_set_driver_wait(anira_contract* cont
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    if (!anira::capi::valid_driver_wait(wait)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    if (!anira::capi::valid_wait_strategy(wait)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     hard->m_driver_wait = wait;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
@@ -596,7 +588,9 @@ anira_status ANIRA_CALL anira_context_config_set_threads(anira_context_config* c
                                                          uint32_t num_threads,
                                                          anira_wait_strategy wait) ANIRA_NOEXCEPT
     try {
-    if (config == nullptr || !valid_wait_strategy(wait)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    if (config == nullptr || !anira::capi::valid_wait_strategy(wait)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     config->m_num_threads = num_threads;
     config->m_wait = wait;
     return ANIRA_OK;

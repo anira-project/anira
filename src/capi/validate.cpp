@@ -283,7 +283,7 @@ void check_contract(const anira_contract& contract,
         config_error("contract: driver_ratio must be ANIRA_DRIVER_RATIO_AUTO or from 0 to 1 (got " +
                      std::to_string(hard->m_driver_ratio) + ")");
     }
-    if (!valid_driver_wait(hard->m_driver_wait)) {
+    if (!valid_wait_strategy(hard->m_driver_wait)) {
         config_error(
             "contract: driver_wait must be ANIRA_WAIT_SPIN_BACKOFF or ANIRA_WAIT_BLOCKING "
             "(got " +

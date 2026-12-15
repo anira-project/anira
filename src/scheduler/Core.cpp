@@ -1594,21 +1594,20 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     std::optional<detail::RtsanExempt> exempt;
     if (waiter == Waiter::DriverRatio) { exempt.emplace(); }
     const bool forever = deadline == k_forever;
-#ifdef __EMSCRIPTEN__
-    // WebAssembly: the driver thread is the audio worklet or the page's main thread, and
-    // neither may block or sleep (detail::Backoff's file comment). The prepare resolved the
-    // handler's driver_wait to SPIN_BACKOFF, and the spin stays on the pause hint until the
-    // chunk is done or the deadline passes.
-    static_cast<void>(schedule);
-    while (!word.done()) {
-        if (no_thread()) { return WaitOutcome::NoThread; }
-        if (!forever && std::chrono::steady_clock::now() >= deadline) {
-            return WaitOutcome::Deadline;
+    if constexpr (!capi::k_driver_may_block) {
+        // WebAssembly: the driver thread is the audio worklet or the page's main thread, and
+        // neither may block or sleep (detail::Backoff's file comment). The prepare resolved the
+        // handler's driver_wait to SPIN_BACKOFF, and the spin stays on the pause hint until the
+        // chunk is done or the deadline passes.
+        while (!word.done()) {
+            if (no_thread()) { return WaitOutcome::NoThread; }
+            if (!forever && std::chrono::steady_clock::now() >= deadline) {
+                return WaitOutcome::Deadline;
+            }
+            detail::cpu_pause();
         }
-        detail::cpu_pause();
+        return WaitOutcome::Done;
     }
-    return WaitOutcome::Done;
-#else
     // The one place the driver thread's primitive is chosen: the handler's driver_wait, resolved
     // into the session's contract by the prepare.
     if (session->m_hard.m_driver_wait == ANIRA_WAIT_BLOCKING) {
@@ -1638,7 +1637,6 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
         backoff.pause(deadline - now);
     }
     return WaitOutcome::Done;
-#endif
 }
 
 std::vector<std::shared_ptr<SessionElement>> Core::get_sessions() {
