@@ -4914,9 +4914,10 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
 
     warn_added_latency(handler, live, variant);
     log_added_plans(handler, live, plans, figures.m_measurements, first_index);
-    // The added plans run in the handler's execution, which an add never resolves again: inline,
-    // an engine without the promise is named as at the prepare, and where ANIRA_EXECUTION_AUTO
-    // chose inline, a plan it would not have chosen inline for is named with what it lacks.
+    // The added plans run in the handler's execution, which an add never resolves again: inline or
+    // hybrid, an engine without the promise is named as at the prepare, and where
+    // ANIRA_EXECUTION_AUTO chose inline, a plan it would not have chosen inline for is named with
+    // what it lacks.
     if (anira::capi::runs_on_driver_thread(hard)) {
         warn_inline_plans("anira_handler_add_variant",
                           handler,
