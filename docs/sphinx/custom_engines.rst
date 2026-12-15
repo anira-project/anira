@@ -365,6 +365,11 @@ the same moment for another prepared handle of the same handler.
   calls, in a session of the add's own, before the handle joins the playing stream. In the stream
   the handle's first inference is the first of a new stream for its plan: an exclusive handler's
   engine gets its ``reset`` first.
+- Beside an inline stream (:ref:`usage-execution`) the build is the one an inline prepare makes:
+  the load's record has no shared slot (``instances`` 0), the prepare record carries
+  ``own_executors`` 1, and the pass's ``process`` calls run on the thread that called the add, on
+  that executor (``ANIRA_ENGINE_CALL_OWN_EXECUTOR``). Once the plan is selected, its calls run on
+  the driver thread.
 - ``anira_handler_remove_variant`` gives the handles back beside the playing stream too:
   ``unprepare`` for every plan of the variant, then ``unload`` for a loaded model no other plan of
   any handler runs, on the thread that called the removal, once no ``process`` of those handles is

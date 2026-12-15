@@ -265,6 +265,14 @@ What inline needs and changes:
   comfortable below 10.4 µs at the default ratio and not real-time from 20.8 µs, whatever the hop
   (:ref:`usage-plan-report`). ``get_execution()`` (``anira_handler_get_execution``), every plan
   row's ``execution`` and the plan line of the prepare's log say the mode.
+- **Variants** work beside an inline stream as beside a worker one (:ref:`usage-variants`).
+  ``set_plan``, ``set_variant`` and ``set_backend`` apply from the next chunk the driver thread
+  forms, which the same call runs. ``add_variant`` loads, prepares and measures the new plans on
+  the calling thread, needs no inference thread, and keeps the execution: its plans run inline
+  too, and where ``auto`` chose inline, one Warning names a plan it would not have chosen inline
+  for. ``remove_variant``
+  waits for the one call that runs, and finds nothing in flight behind it
+  (:ref:`usage-variant-set`).
 - **On the web** the driver thread is the audio worklet: an audio node's render callback runs an
   inline handler's inferences, the prepare's warm-up pass runs on the page's main thread without
   a Worker, and only an engine of the module runs there (the built-in ONNX Runtime engine, a C

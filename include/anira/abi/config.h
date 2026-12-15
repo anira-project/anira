@@ -594,31 +594,34 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_on_miss(anira_contract
 /**
  * @brief The backup function of ANIRA_MISS_CALLBACK: fills a whole missed block, every slot at
  * once and whatever the slots' dtypes. Called once per missed block on the thread that
- * called the Hard entry: the driver thread, or the thread inside a _wait twin. Under a
- * tensor entry the tensors are the caller's own (a single-tensor form on a side with
- * several slots passes the handler's array, the caller's descriptor in its slot and
- * empty tensors beside it, which name no memory: no pointer of an earlier call stays in
- * a slot). Return ANIRA_OK when the outputs are filled; any other status makes anira
- * zero-fill every requested Streamed output. Either way the block counts as missed: the
- * entry returns ANIRA_MISSED with a delivered count of 0 for every Streamed slot, and
- * the stream stays time-aligned. It also fills every hop the scheduler drops because no
- * inference slot was free (anira_handler_rt_error then reports ANIRA_ERROR_CAPACITY):
- * once per dropped hop, at the drop, on the driver thread inside the Hard entry whose
- * call dropped it. For a hop, inputs carry the dropped hop of every Streamed input slot
- * ([channels, hop] of the slot's ring dtype, packed, without ANIRA_TENSOR_PLANAR, the
- * handler's memory, valid for the call) and an empty tensor for every other slot;
- * outputs carry a [channels, hop] tensor of the ring dtype for every Streamed output
- * slot, the handler's memory, which anira places at the hop's stream position behind the
- * inferences submitted before it, and an empty tensor for every other slot (a hop
- * carries no Static slot). A status other than ANIRA_OK places zeros. The entry's own
- * return and counts are not touched by a hop. The function has the last word on every
- * output of the block, the Static ones of a _multi form included: anira fills them with
- * the stored value before the call and does not touch them afterwards. What the function
- * writes there reaches the caller's memory only, never the handler's store:
- * anira_handler_get_static_output keeps returning what the model produced. The function
- * must not call a Hard entry, anira_handler_reset or anira_handler_prepare of the same
- * handler, and it is real-time code: no allocation, no lock, no system call. Under clang
- * a function converted to this type must itself be declared ANIRA_NONBLOCKING.
+ * called the Hard entry: the driver thread, or the thread inside a _wait twin. From in
+ * here a control entry of the handler is refused (anira_handler_prepare,
+ * anira_handler_add_variant, anira_handler_remove_variant: ANIRA_ERROR_INVALID_STATE;
+ * anira_handler_destroy does nothing). Under a tensor entry the tensors are the caller's
+ * own (a single-tensor form on a side with several slots passes the handler's array, the
+ * caller's descriptor in its slot and empty tensors beside it, which name no memory: no
+ * pointer of an earlier call stays in a slot). Return ANIRA_OK when the outputs are
+ * filled; any other status makes anira zero-fill every requested Streamed output. Either
+ * way the block counts as missed: the entry returns ANIRA_MISSED with a delivered count
+ * of 0 for every Streamed slot, and the stream stays time-aligned. It also fills every
+ * hop the scheduler drops because no inference slot was free (anira_handler_rt_error
+ * then reports ANIRA_ERROR_CAPACITY): once per dropped hop, at the drop, on the driver
+ * thread inside the Hard entry whose call dropped it. For a hop, inputs carry the
+ * dropped hop of every Streamed input slot ([channels, hop] of the slot's ring dtype,
+ * packed, without ANIRA_TENSOR_PLANAR, the handler's memory, valid for the call) and an
+ * empty tensor for every other slot; outputs carry a [channels, hop] tensor of the ring
+ * dtype for every Streamed output slot, the handler's memory, which anira places at the
+ * hop's stream position behind the inferences submitted before it, and an empty tensor
+ * for every other slot (a hop carries no Static slot). A status other than ANIRA_OK
+ * places zeros. The entry's own return and counts are not touched by a hop. The function
+ * has the last word on every output of the block, the Static ones of a _multi form
+ * included: anira fills them with the stored value before the call and does not touch
+ * them afterwards. What the function writes there reaches the caller's memory only,
+ * never the handler's store: anira_handler_get_static_output keeps returning what the
+ * model produced. The function must not call a Hard entry, anira_handler_reset or
+ * anira_handler_prepare of the same handler, and it is real-time code: no allocation, no
+ * lock, no system call. Under clang a function converted to this type must itself be
+ * declared ANIRA_NONBLOCKING.
  * @param handler The handler whose block was missed.
  * @param inputs One tensor per input slot, in slot order and covering every slot (a slot is the
  *        tensor's position in the model config's input list): the arrays of the running
