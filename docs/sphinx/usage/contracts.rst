@@ -265,6 +265,12 @@ What inline needs and changes:
   comfortable below 10.4 µs at the default ratio and not real-time from 20.8 µs, whatever the hop
   (:ref:`usage-plan-report`). ``get_execution()`` (``anira_handler_get_execution``), every plan
   row's ``execution`` and the plan line of the prepare's log say the mode.
+- **On the web** the driver thread is the audio worklet: an audio node's render callback runs an
+  inline handler's inferences, the prepare's warm-up pass runs on the page's main thread without
+  a Worker, and only an engine of the module runs there (the built-in ONNX Runtime engine, a C
+  engine compiled in). A JavaScript engine runs on the inference Workers alone: a forced inline
+  over one is ``ANIRA_ERROR_NOT_SUPPORTED`` at ``prepare`` and at ``add_variant`` (#259), and
+  ``auto`` keeps such a handler on worker (:ref:`web-inline`).
 
 When inline is the wrong choice: the inference does not fit the host's callback (an overrun hits
 the host's whole graph, and no miss policy fills it); the block is shorter than the hop (worker
