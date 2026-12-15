@@ -32,10 +32,11 @@
  * looks at the count, and sleeps in the kernel (KernelWait): on Linux in FUTEX_WAIT_BITSET on the
  * count's own word with the deadline as an absolute CLOCK_MONOTONIC time
  * (std::chrono::steady_clock's clock on Linux, in libstdc++ and libc++ alike), on Apple platforms
- * in semaphore_timedwait for the time left. After every return from the kernel the waiter looks
- * at the count and then at its clock. The kernel ends the sleep at the deadline, as late as its
- * timer allows (on Linux about 50 us for a thread in the normal scheduling class, none in a
- * real-time class). A release adds one to the count and wakes one sleeper (FUTEX_WAKE,
+ * in semaphore_timedwait for the time left, 100 us at most per sleep (KernelWait::
+ * k_longest_timed_sleep says why). After every return from the kernel the waiter looks at the
+ * count and then at its clock. The kernel ends the sleep at the deadline, as late as its timer
+ * allows (on Linux about 50 us for a thread in the normal scheduling class, none in a real-time
+ * class). A release adds one to the count and wakes one sleeper (FUTEX_WAKE,
  * semaphore_signal) only when a waiter is registered: without one it is an atomic add and a
  * load, no lock and no system call. Nothing spins on another thread's progress: a waiter that
  * gives up at its deadline leaves without waiting for a release in flight.
@@ -119,10 +120,19 @@ public:
     KernelWait(KernelWait&&) = delete;
     KernelWait& operator=(KernelWait&&) = delete;
 
+    /// The longest one timed sleep on the Mach semaphore lasts; a longer wait is a chain of such
+    /// sleeps, each ended at once by a signal. The kernel stretches a Mach timeout by a share of
+    /// its length (timer coalescing): on the CI's macOS image one timed wait of 1 ms ended 4.8 ms
+    /// past its deadline and one of 10 ms 21 ms (p50, build_benchmark run 49408422787), while a
+    /// sleep of 100 us or less ended after about 1.1 to 1.4 ms (usage/context.rst). A deadline
+    /// then overshoots by one short sleep's lateness, whatever the wait's length.
+    static constexpr std::chrono::microseconds k_longest_timed_sleep{100};
+
     /// Wakes one waiter, or lets the next wait return at once.
     void wake_one(std::atomic<uint32_t>& /*word*/) noexcept { semaphore_signal(m_semaphore); }
 
-    /// One sleep until a signal, or until `until` at most (none: no deadline).
+    /// One sleep until a signal, or until `until` at most (none: no deadline), and no longer than
+    /// k_longest_timed_sleep.
     KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/, const Clock::time_point* until) noexcept {
         kern_return_t result = KERN_SUCCESS;
         if (until == nullptr) {
@@ -130,13 +140,11 @@ public:
         } else {
             const std::chrono::nanoseconds left = *until - Clock::now();
             if (left.count() <= 0) { return KernelWaitEnd::Returned; }
-            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(left);
-            const unsigned int max_seconds = std::numeric_limits<unsigned int>::max();
+            const std::chrono::nanoseconds sleep =
+                std::min<std::chrono::nanoseconds>(left, k_longest_timed_sleep);
             mach_timespec_t timeout{};
-            timeout.tv_sec = seconds.count() >= max_seconds
-                                 ? max_seconds
-                                 : static_cast<unsigned int>(seconds.count());
-            timeout.tv_nsec = static_cast<clock_res_t>((left - seconds).count());
+            timeout.tv_sec = 0;  // k_longest_timed_sleep is below a second
+            timeout.tv_nsec = static_cast<clock_res_t>(sleep.count());
             result = semaphore_timedwait(m_semaphore, timeout);
         }
         if (result == KERN_SUCCESS || result == KERN_OPERATION_TIMED_OUT ||
