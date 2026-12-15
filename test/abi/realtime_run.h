@@ -49,6 +49,7 @@
 #include <thread>
 #include <vector>
 
+#include "../support/rtsan_disabled.h"
 #include "capi/handler.h"
 #include "capi/handles.h"
 #include "float_face.h"
@@ -93,16 +94,48 @@ public:
 
     const anira_custom_engine* engine() const noexcept { return m_engine; }
 
+    /// The next call on a handler's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR) waits until a
+    /// call on a shared slot has entered since, at most k_wait_s (m_own_timeouts counts a wait that
+    /// ran out): a hybrid call's first chunk, on the driver thread, then still runs while an
+    /// inference thread serves a ticket of the same call, so the ticket is served by order and not
+    /// by how soon an idle inference thread wakes. The wait sleeps outside RealtimeSanitizer's
+    /// scope. Off until armed.
+    void arm_own_wait() const noexcept {
+        m_shared_target.store(m_shared_entered.load() + 1);
+        m_own_waits.store(true);
+    }
+
     // What the callbacks count through their user data: mutable, so that a const engine counts.
     mutable std::atomic<int> m_calls{0};
     mutable std::atomic<int> m_resets{0};
+    mutable std::atomic<int> m_shared_entered{0};  ///< calls on a shared slot
+    mutable std::atomic<int> m_own_timeouts{0};    ///< armed waits that ran out at k_wait_s
 
 private:
     static anira_status ANIRA_CALL process_slot(const anira_engine_ctx* ctx,
                                                 void* /*prepared*/,
                                                 void* user_data) noexcept {
-        static_cast<const RealtimeEngine*>(user_data)->m_calls.fetch_add(1);
+        const auto* self = static_cast<const RealtimeEngine*>(user_data);
+        self->m_calls.fetch_add(1);
+        if ((ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) == 0U) {
+            self->m_shared_entered.fetch_add(1);
+        } else if (self->m_own_waits.exchange(false)) {
+            self->wait_for_a_shared_call();
+        }
         return passthrough(*ctx);
+    }
+
+    void wait_for_a_shared_call() const noexcept {
+        const RtsanDisabled waiting_on_purpose;
+        const int target = m_shared_target.load();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(k_wait_s);
+        while (m_shared_entered.load() < target) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                m_own_timeouts.fetch_add(1);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
     }
 
     static void ANIRA_CALL reset_slot(const anira_engine_ctx* /*ctx*/,
@@ -112,6 +145,8 @@ private:
     }
 
     anira_custom_engine* m_engine = nullptr;
+    mutable std::atomic<bool> m_own_waits{false};
+    mutable std::atomic<int> m_shared_target{0};
 };
 
 /// The calls of each phase of realtime_processor(), on whichever thread ran it.
