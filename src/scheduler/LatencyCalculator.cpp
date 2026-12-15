@@ -447,6 +447,42 @@ double LatencyCalculator::pass_sizing_ms(const capi::HardContract& hard) {
     return std::max(clock_step_ms, 2.0 * instant_ms);
 }
 
+double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
+                                             const capi::HardContract& hard) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
+    // A range from host_block_min; a fixed block (or an unset minimum) is its largest block alone.
+    const double block_min =
+        hard.m_host_block_min > 0.0 && hard.m_host_block_min < hard.m_host_block_max
+            ? hard.m_host_block_min
+            : hard.m_host_block_max;
+    return inline_load_factor(hop, block_min, hard.m_host_block_max);
+}
+
+double LatencyCalculator::inline_load_factor(double hop, double block_min, double block_max) {
+    if (!(hop >= 1.0) || !(block_min > 0.0)) { return 1.0; }
+    block_max = std::max(block_max, block_min);
+    // The share of one block: the hops it completes over the block in hops, ceil(rho) / rho, in
+    // exact integers over the rational the block in hops is (a fractional block included).
+    const auto share = [hop](double block) {
+        const Rational rho = rationalize(block / hop);
+        if (rho.m_numerator <= 0) { return 1.0; }
+        return static_cast<double>(ceil_div(rho.m_numerator, rho.m_denominator) *
+                                   rho.m_denominator) /
+               static_cast<double>(rho.m_numerator);
+    };
+    double factor = share(block_min);
+    // The last block that completes as many hops as the smallest one, and the first after it: a
+    // call of one whole sample more, or the largest block when that lies before.
+    const Rational rho_min = rationalize(block_min / hop);
+    const double edge =
+        static_cast<double>(ceil_div(rho_min.m_numerator, rho_min.m_denominator)) * hop;
+    if (block_max > edge + k_ceil_epsilon) {
+        factor = std::max(factor, share(std::min(edge + 1.0, block_max)));
+    }
+    return factor;
+}
+
 bool LatencyCalculator::is_feasible() const {
     return m_feasible;
 }

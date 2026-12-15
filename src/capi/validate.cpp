@@ -283,6 +283,12 @@ void check_contract(const anira_contract& contract,
         config_error("contract: driver_ratio must be ANIRA_DRIVER_RATIO_AUTO or from 0 to 1 (got " +
                      std::to_string(hard->m_driver_ratio) + ")");
     }
+    if (!valid_execution(hard->m_execution)) {
+        config_error(
+            "contract: execution must be ANIRA_EXECUTION_WORKER or ANIRA_EXECUTION_INLINE "
+            "(got " +
+            std::to_string(static_cast<int>(hard->m_execution)) + ")");
+    }
     // The ring dtype rules: a ring exists on a Streamed tensor only, and it holds the
     // spec's dtype as is (nothing in anira converts), unless a processor of the pipeline fills the
     // phase that moves that ring (pre_process pops the input rings, post_process pushes the

@@ -965,14 +965,22 @@ struct Hard {
     /// must be declared ANIRA_NONBLOCKING.
     anira_miss_fn miss_fn = nullptr;
     void* miss_user_data = nullptr;
-    /// The share of each host block's period the driver thread may spend on inference, waiting
-    /// for it (anira_contract_hard_set_driver_ratio, the contract file's "driver_ratio"):
-    /// ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is prepared (0 under
-    /// worker execution; InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1.
-    /// Above 0 the process and pop entries wait for a requested Streamed block up to that share
-    /// of the call's own block's period (a call that does not carry the anchored slot: of the
-    /// block the last one that did moved), and the latency is sized for that wait. The 2.x
-    /// blocking_ratio.
+    /// Where the handler's inferences run (anira_contract_hard_set_execution, the contract
+    /// file's "execution"): ANIRA_EXECUTION_WORKER, the default, on the inference threads;
+    /// ANIRA_EXECUTION_INLINE on the driver thread, inside the process or pop call that completes
+    /// the hop, on an executor of the handler's own, without the latency's queue term. The
+    /// handler's for every plan, read at prepare (InferenceHandler::get_execution).
+    anira_execution execution = ANIRA_EXECUTION_WORKER;
+    /// The share of each host block's period the driver thread may spend on inference, running
+    /// it or waiting for it (anira_contract_hard_set_driver_ratio, the contract file's
+    /// "driver_ratio"): ANIRA_DRIVER_RATIO_AUTO, the default, resolved when the handler is
+    /// prepared (0 under worker execution, 0.5 under inline execution;
+    /// InferenceHandler::get_driver_ratio answers it), or a share from 0 to 1. Under worker
+    /// execution above 0 the process and pop entries wait for a requested Streamed block up to
+    /// that share of the call's own block's period (a call that does not carry the anchored
+    /// slot: of the block the last one that did moved), and the latency is sized for that wait;
+    /// under inline execution a plan is comfortable while its inferences take less than that
+    /// share of a block's period. The 2.x blocking_ratio.
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// The ring dtype per Streamed tensor by canonical name (anira_contract_hard_set_ring_dtype;
     /// the spec's dtype for every tensor not named): the element type of the host's samples, set
@@ -1051,6 +1059,8 @@ inline anira_contract* mint(const Hard& hard) {
               "anira_contract_hard_set_on_miss");
         check(anira_contract_hard_set_miss_fn(contract, hard.miss_fn, hard.miss_user_data),
               "anira_contract_hard_set_miss_fn");
+        check(anira_contract_hard_set_execution(contract, hard.execution),
+              "anira_contract_hard_set_execution");
         check(anira_contract_hard_set_driver_ratio(contract, hard.driver_ratio),
               "anira_contract_hard_set_driver_ratio");
         for (const auto& [name, dtype] : hard.ring_dtypes) {
@@ -1230,6 +1240,13 @@ public:
                       "anira_contract_hard_set_miss_fn");
         return *this;
     }
+    /// Where the handler's inferences run (anira_contract_hard_set_execution); see
+    /// Hard::execution.
+    ContractHandle& hard_execution(anira_execution execution) {
+        detail::check(anira_contract_hard_set_execution(m_contract, execution),
+                      "anira_contract_hard_set_execution");
+        return *this;
+    }
     /// The driver ratio (anira_contract_hard_set_driver_ratio): ANIRA_DRIVER_RATIO_AUTO or a
     /// share from 0 to 1; see Hard::driver_ratio.
     ContractHandle& hard_driver_ratio(double ratio) {
@@ -1338,6 +1355,8 @@ public:
                       "anira_contract_hard_on_miss");
         detail::check(anira_contract_hard_miss_fn(m_contract, &out.miss_fn, &out.miss_user_data),
                       "anira_contract_hard_miss_fn");
+        detail::check(anira_contract_hard_execution(m_contract, &out.execution),
+                      "anira_contract_hard_execution");
         detail::check(anira_contract_hard_driver_ratio(m_contract, &out.driver_ratio),
                       "anira_contract_hard_driver_ratio");
         const uint32_t num_ring_dtypes = anira_contract_hard_num_ring_dtypes(m_contract);
@@ -2645,8 +2664,9 @@ public:
     /// refuse another count with an anira::Error of ANIRA_ERROR_NOT_SUPPORTED. A call with
     /// EngineContext::own_executor() runs on it, every other call on the shared instance
     /// EngineContext::instance() names, and the two kinds of one handler may run at once. 1 for
-    /// a stateful handler (beside exclusive()); 0 for a stateless handler, whose calls run on
-    /// the shared instances. Informational for a Processor.
+    /// a stateful handler (beside exclusive()) and for an inline one (Hard::execution
+    /// ANIRA_EXECUTION_INLINE: its driver thread runs every call there); 0 for a stateless
+    /// worker handler, whose calls run on the shared instances. Informational for a Processor.
     uint32_t own_executors() const noexcept { return m_info->own_executors; }
 
     const anira_prepare_info* native() const noexcept { return m_info; }
@@ -2703,14 +2723,16 @@ private:
  * anira_handler_prepare checks the promise against the placement: every filled phase that the
  * contract runs on the driver thread must carry its bit, else prepare fails with
  * ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are pre_process, post_process
- * and reset, so a processor of inference hooks alone needs no promise; a promised phase that is
- * not filled is no error. A processor whose bodies are all real-time says so in one line:
- * realtime_phases() returns phases(). The phase functions and reset are
- * noexcept (an override that throws does not compile without it, and terminates with it) and
- * carry no real-time attribute of their own; everything ProcessorContext, RingView and Tensor offer
- * is nonblocking, so a body that keeps its promise is composed of those calls. A status other
- * than ANIRA_OK fails the chunk: the status goes into anira_handler_rt_error with one latched
- * record naming the phase, and the chunk delivers zeros at its stream position.
+ * and reset, so a processor of inference hooks alone needs no promise, unless the contract runs
+ * the handler inline (Hard::execution ANIRA_EXECUTION_INLINE), which puts before_inference and
+ * after_inference on the driver thread too; a promised phase that is not filled is no error. A
+ * processor whose bodies are all real-time says so in one line: realtime_phases() returns phases().
+ * The phase functions and reset are noexcept (an override that throws does not compile without it,
+ * and terminates with it) and carry no real-time attribute of their own; everything
+ * ProcessorContext, RingView and Tensor offer is nonblocking, so a body that keeps its promise is
+ * composed of those calls. A status other than ANIRA_OK fails the chunk: the status goes into
+ * anira_handler_rt_error with one latched record naming the phase, and the chunk delivers zeros at
+ * its stream position.
  *
  * Why the ownership spelling: the Prepared is polymorphic and lives on the heap; prepare
  * returns a std::unique_ptr because anira is its one owner from then on (the trampoline
@@ -2768,13 +2790,16 @@ public:
         virtual anira_status post_process(ProcessorContext& ctx) noexcept {
             return anira_processor_default_post_process(ctx.native());
         }
-        /// ANIRA_PHASE_BEFORE_INFERENCE, on an inference thread behind the State feed and ahead
-        /// of the edge into the backend's domain. The base class does nothing.
+        /// ANIRA_PHASE_BEFORE_INFERENCE, on the thread that runs the inference (an inference
+        /// thread, or the driver thread of an inline handler, which needs its bit in
+        /// realtime_phases) behind the State feed and ahead of the edge into the backend's
+        /// domain. The base class does nothing.
         virtual anira_status before_inference(ProcessorContext& /*ctx*/) noexcept {
             return ANIRA_OK;
         }
-        /// ANIRA_PHASE_AFTER_INFERENCE, on an inference thread behind the edge out of the
-        /// backend's domain and ahead of the State capture. The base class does nothing.
+        /// ANIRA_PHASE_AFTER_INFERENCE, on the thread that runs the inference (as
+        /// before_inference) behind the edge out of the backend's domain and ahead of the State
+        /// capture. The base class does nothing.
         virtual anira_status after_inference(ProcessorContext& /*ctx*/) noexcept {
             return ANIRA_OK;
         }
@@ -2815,7 +2840,8 @@ public:
     /// promises nothing. Every filled phase the contract runs on the driver thread must carry its
     /// bit, else anira_handler_prepare refuses the processor with ANIRA_ERROR_CONFIG naming the
     /// phase: under a Hard contract k_pre_process, k_post_process and k_reset, so one of
-    /// before_inference and after_inference alone needs no promise there. A promised phase that is
+    /// before_inference and after_inference alone needs no promise there, unless the handler runs
+    /// inline (k_before_inference and k_after_inference then too). A promised phase that is
     /// not filled is no error; a processor whose bodies are all real-time returns phases(). Read
     /// once, when the processor is added to a Pipeline.
     virtual uint32_t realtime_phases() const noexcept { return 0; }
@@ -3073,7 +3099,8 @@ public:
     /// max_instances for a stateless model; 0 for a model declared stateful or with a declared
     /// State pair, whose handlers are exclusive (PrepareInfo::exclusive at their prepare) and
     /// run on the executor their Prepared builds (PrepareInfo::own_executors 1), never on a
-    /// shared slot.
+    /// shared slot, and for the model of an inline handler, which runs every call on its own
+    /// executor too.
     uint32_t instances() const noexcept { return m_info->instances; }
     /// The provider this load is for, as the pair: a provider of the enum, or
     /// ANIRA_PROVIDER_CUSTOM with the custom provider's name in the engine's own vocabulary (an
@@ -3216,14 +3243,16 @@ struct EngineTrampolines;
  * anira never opens a registered row's path or reads its bytes: load does, through the record
  * (EngineLoadInfo::model_path(row()), model_bytes(row()), the config getters on the variant),
  * and binds the slots by the names the record carries where its side has names, so every slot
- * of the plan reports ANIRA_BINDING_ENGINE. process runs on an inference thread, in
+ * of the plan reports ANIRA_BINDING_ENGINE. process runs on an inference thread, or on the
+ * driver thread of an inline handler (Hard::execution ANIRA_EXECUTION_INLINE: inside the host's
+ * Hard entry, and in its prepare's warm-up pass on the preparing thread), in
  * ANIRA_PHASE_INFERENCE, over an EngineContext, on the shared instance the context names or,
  * for a call with EngineContext::own_executor(), on the executor the Prepared built as its own (the
  * two kinds of one handler may run at once); it may block
  * and must not allocate per call. reset runs for an exclusive handler at the first inference
- * of a new stream (after prepare, after anira_handler_reset), with that inference's context,
- * right before its process; a handler whose model is stateless is never reset. A status other
- * than ANIRA_OK from process fails the chunk: it lands in anira_handler_rt_error with one
+ * of a new stream (after prepare, after anira_handler_reset), with that inference's context, on
+ * its thread, right before its process; a handler whose model is stateless is never reset. A status
+ * other than ANIRA_OK from process fails the chunk: it lands in anira_handler_rt_error with one
  * latched record, anira zeroes the outputs, the chunk delivers zeros at its stream position, a
  * State pair keeps its last good value (an aliasing engine writes in place: what a failed call
  * left in the buffer is its own).
@@ -3231,12 +3260,13 @@ struct EngineTrampolines;
  * flags() is the engine's promise (anira_engine_desc::flags): an OR of
  * ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL, ANIRA_ENGINE_FLAG_REALTIME_SAFE,
  * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_STATE_ALIAS, declared and reported in
- * anira_plan_info::engine_flags in this
- * pre-release; the default promises nothing. process and reset are noexcept (an override that
- * throws does not compile without it, and terminates with it) and carry no real-time attribute
- * of their own, like the C typedefs: whether process is real-time is the flag, and everything
- * EngineContext and Tensor offer is nonblocking, so a body that keeps the promise is composed of
- * those calls and the engine's own real-time code.
+ * anira_plan_info::engine_flags; the default promises nothing. A host that forces inline
+ * execution runs an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE on its driver thread all the
+ * same, with a Warning at prepare and its calls outside RealtimeSanitizer's scope. process and
+ * reset are noexcept (an override that throws does not compile without it, and terminates with it)
+ * and carry no real-time attribute of their own, like the C typedefs: whether process is real-time
+ * is the flag, and everything EngineContext and Tensor offer is nonblocking, so a body that keeps
+ * the promise is composed of those calls and the engine's own real-time code.
  *
  * Why the ownership spelling: the Loaded and the Prepared are polymorphic and live on the heap;
  * load and prepare return a std::unique_ptr because anira is their one owner from then on (the
@@ -3266,18 +3296,20 @@ public:
         Prepared(Prepared&&) = delete;
         Prepared& operator=(Prepared&&) = delete;
 
-        /// ANIRA_PHASE_INFERENCE, on an inference thread: one inference over the context's
-        /// tensors, on ctx.instance() of the Loaded, or on this object's own executor when
-        /// ctx.own_executor(). May block, must not allocate per call; every extent and every
+        /// ANIRA_PHASE_INFERENCE, on an inference thread or on the driver thread of an inline
+        /// handler: one inference over the context's tensors, on ctx.instance() of the Loaded,
+        /// or on this object's own executor when ctx.own_executor() (every call of an inline
+        /// handler). May block, must not allocate per call; every extent and every
         /// memory handle from the context's tensors, never from load or prepare. Any status but
         /// ANIRA_OK fails the chunk (zeros at its stream position, the status latched in
         /// anira_handler_rt_error).
         virtual anira_status process(EngineContext& ctx) noexcept = 0;
         /// This plan's first inference of a new stream of an exclusive handler (after prepare,
         /// after anira_handler_reset; every plan is reset at its own first inference, a plan
-        /// switch alone is no boundary), with that inference's context, right before its
-        /// process; never for a handler whose model is stateless: the state this object keeps
-        /// per stream starts over. The base class does nothing.
+        /// switch alone is no boundary), with that inference's context, on its thread, right
+        /// before its process; never for a handler whose model is stateless, whatever its
+        /// execution: the state this object keeps per stream starts over. The base class does
+        /// nothing.
         virtual void reset(EngineContext& /*ctx*/) noexcept {}
     };
 
@@ -4015,14 +4047,14 @@ private:
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
- * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_latency and get_latencies,
- * which are [thread-safe] (the three setters, get_plan and get_driver_ratio nonblocking); the
- * _wait twins ([any-thread, blocking]). prepare, add_variant, remove_variant and the destructor
- * are the handler's control entries: each blocks its caller, they take turns on one handler, and
- * none is called from the driver thread or from inside a callback of another (an engine's load
- * or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). prepare and the destructor need
- * the driver thread to have stopped calling; add_variant and remove_variant are made to run
- * beside it.
+ * set_plan, set_variant, set_backend, get_plan, get_driver_ratio, get_execution, get_latency and
+ * get_latencies, which are [thread-safe] (the three setters, get_plan, get_driver_ratio and
+ * get_execution nonblocking); the _wait twins ([any-thread, blocking]). prepare, add_variant,
+ * remove_variant and the destructor are the handler's control entries: each blocks its caller, they
+ * take turns on one handler, and none is called from the driver thread or from inside a callback of
+ * another (an engine's load or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). prepare
+ * and the destructor need the driver thread to have stopped calling; add_variant and remove_variant
+ * are made to run beside it.
  */
 class InferenceHandler {
 public:
@@ -4211,6 +4243,12 @@ public:
     /// contract (Hard::driver_ratio); ANIRA_DRIVER_RATIO_AUTO while unprepared.
     double get_driver_ratio() const noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_driver_ratio(m_handler);
+    }
+    /// anira_handler_get_execution: where the last prepare runs the handler's inferences
+    /// (Hard::execution), what every row of the plan report says; ANIRA_EXECUTION_WORKER while
+    /// unprepared.
+    anira_execution get_execution() const noexcept ANIRA_NONBLOCKING {
+        return anira_handler_get_execution(m_handler);
     }
     /// anira_handler_set_variant: the variant the next chunk runs, on the backend that runs now:
     /// the plan of `variant` (its position in the list Pipeline::add_inference took) on the

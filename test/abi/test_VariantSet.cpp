@@ -1751,7 +1751,7 @@ TEST(VariantSet, ARemovedVariantKeepsItsRowsAndGivesItsModelBack) {
     shorter_row.before_inference_ms = 7.0;
     shorter_row.after_inference_ms = 8.0;
     shorter_row.hook_source = 99;
-    shorter_row.reserved4 = 66;
+    shorter_row.execution = 66;
     count = 1;
     EXPECT_EQ(anira_plan_report_plans(
                   report,
@@ -1764,7 +1764,7 @@ TEST(VariantSet, ARemovedVariantKeepsItsRowsAndGivesItsModelBack) {
     EXPECT_EQ(shorter_row.before_inference_ms, 7.0) << "a field behind the header was written";
     EXPECT_EQ(shorter_row.after_inference_ms, 8.0) << "a field behind the header was written";
     EXPECT_EQ(shorter_row.hook_source, 99U) << "a field behind the header was written";
-    EXPECT_EQ(shorter_row.reserved4, 66U) << "a field behind the header was written";
+    EXPECT_EQ(shorter_row.execution, 66U) << "a field behind the header was written";
 
     // No lookup finds a removed plan and no entry selects one; the others are found as ever.
     uint32_t plan = 99;
@@ -2291,7 +2291,7 @@ TEST(VariantSet, AnAddedPlansFigureIsItsPassPlusTheHookTimesOfTheLastPrepare) {
     EXPECT_EQ(added.hook_source, k_hooks_estimated);
     EXPECT_EQ(added.before_inference_ms, prepared.before_inference_ms);
     EXPECT_EQ(added.after_inference_ms, prepared.after_inference_ms);
-    EXPECT_EQ(added.reserved4, 0U);
+    EXPECT_EQ(added.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER));
     EXPECT_EQ(added.budget_ms, k_budget_ms) << "an explicit budget is every plan's";
 
     SetRig plain({&two});

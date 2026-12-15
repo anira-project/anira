@@ -372,8 +372,8 @@ bool SessionElement::stateful() const noexcept {
 }
 
 bool SessionElement::on_driver_thread() const noexcept {
-    // Every session runs on the inference threads until the Hard contract carries an execution.
-    return false;
+    // The execution the handler's prepare resolved, in the snapshot this session reads.
+    return capi::runs_on_driver_thread(m_hard);
 }
 
 bool SessionElement::has_dispatch_gate() const noexcept {
@@ -385,7 +385,7 @@ size_t SessionElement::queue_capacity() const noexcept {
 }
 
 bool SessionElement::own_executor() const noexcept {
-    return stateful();
+    return stateful() || on_driver_thread();
 }
 
 size_t SessionElement::output_model_latency(size_t slot) const noexcept {
@@ -808,6 +808,8 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
                                                                       alignment));
         m_struct_pool.back()->m_entry = static_cast<uint32_t>(i);
     }
+    // The batch runner's list of one call's chunks, one entry per struct (Core::run_batch).
+    m_batch.assign(on_driver_thread() ? m_num_structs : 0, nullptr);
 
     // The first inference of the new session is the first of a new stream: the engine of each
     // stateful plan resets before its own first one. The state epoch starts over with

@@ -130,12 +130,17 @@ struct HardContract {
     /// from JSON has none; prepare refuses the policy without a function.
     anira_miss_fn m_miss_fn = nullptr;
     void* m_miss_user_data = nullptr;
-    /// The share of each host block's period the driver thread may spend on inference, waiting
-    /// for it (anira_contract_hard_set_driver_ratio, the JSON key "driver_ratio"):
+    /// The share of each host block's period the driver thread may spend on inference, running
+    /// it or waiting for it (anira_contract_hard_set_driver_ratio, the JSON key "driver_ratio"):
     /// ANIRA_DRIVER_RATIO_AUTO, the default, or 0 to 1 (valid_driver_ratio). The handler's
     /// snapshot holds it resolved (resolved_driver_ratio), so the session, the latency
     /// calculation and an added variant read a share from 0 to 1.
     double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
+    /// Where the handler's inferences run (anira_contract_hard_set_execution, the JSON key
+    /// "execution"): WORKER, the default, or INLINE (valid_execution). The handler's snapshot
+    /// holds what its prepare resolved, which the session reads (SessionElement::
+    /// on_driver_thread) and an added variant keeps.
+    anira_execution m_execution = ANIRA_EXECUTION_WORKER;
     /// What the model's state is when the stream moves to a plan of another variant
     /// (anira_contract_hard_set_variant_state, the JSON key "variant_state"): FRESH, the
     /// default, re-initialises the declared State pairs and resets the plan's exclusive engine
@@ -177,10 +182,21 @@ std::string host_blocks_refusal(double host_block_min, double host_block_max, do
 /// neither).
 bool valid_driver_ratio(double ratio) noexcept;
 
-/// What a prepare resolves a contract's driver_ratio to, the value its snapshot holds: an
-/// explicit share as it is, ANIRA_DRIVER_RATIO_AUTO 0 under worker execution (the one
-/// execution there is), where the ordinary entries wait for nothing.
-double resolved_driver_ratio(double ratio) noexcept;
+/// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
+/// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
+/// execution, where the ordinary entries then wait for nothing, and 0.5 under inline execution,
+/// the share of a block's period a plan's inferences may take for a comfortable verdict.
+double resolved_driver_ratio(double ratio, anira_execution execution) noexcept;
+
+/// The execution rule of anira_contract_hard_set_execution, shared by the C setter and the
+/// validator: ANIRA_EXECUTION_WORKER or ANIRA_EXECUTION_INLINE.
+bool valid_execution(anira_execution execution) noexcept;
+
+/// Whether a contract's Hard half runs its handler's inferences on the driver thread (inline
+/// execution): what the session's on_driver_thread() and the handler's prepare read.
+inline bool runs_on_driver_thread(const HardContract& hard) noexcept {
+    return hard.m_execution == ANIRA_EXECUTION_INLINE;
+}
 
 /// The Async half of a contract.
 struct AsyncContract {

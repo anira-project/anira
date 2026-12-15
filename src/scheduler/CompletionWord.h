@@ -14,11 +14,17 @@ namespace anira {
  * sleeps for it
  *
  * One atomic word per chunk (SessionElement::ThreadSafeStruct::m_completion) and the semaphore
- * a blocked waiter sleeps on. The word holds two bits:
+ * a blocked waiter sleeps on. The word holds four bits:
  * - DONE (k_done): the chunk's inference is over (run, failed, or completed as zeros) and its
  *   outputs are written. Set once per chunk, by whoever completes it.
  * - WAITER (k_waiter): a waiter registered for the chunk and may be asleep on the semaphore.
- * Neither bit: a chunk formed and in flight, or a free struct.
+ * - The claim state of a chunk of a session on the driver thread (inline execution), whose
+ *   inference no inference thread runs: UNCLAIMED (k_state_unclaimed) from its formation until the
+ *   driver thread claims it, DRIVER (k_state_driver) from that claim (claim_for_driver()) until its
+ *   DONE, which the driver thread sets itself behind the inference, in the same call
+ *   (Core::run_batch). Nobody waits for such a chunk (awaits_driver()).
+ * No bit: a worker chunk formed and in flight (queued, or running on an inference thread), or a
+ * free struct.
  *
  * Who writes what, and with which order:
  * - The driver thread clears the word (reset(), relaxed) when it frees the struct after
@@ -62,6 +68,10 @@ public:
     static constexpr uint32_t k_done = 1U << 0U;
     /// A waiter registered for the chunk.
     static constexpr uint32_t k_waiter = 1U << 1U;
+    /// A driver-thread session's chunk, formed and not claimed yet.
+    static constexpr uint32_t k_state_unclaimed = 1U << 2U;
+    /// A driver-thread session's chunk the driver thread claimed and runs.
+    static constexpr uint32_t k_state_driver = 1U << 3U;
 
     CompletionWord() = default;
     ~CompletionWord() = default;
@@ -86,6 +96,28 @@ public:
     /// acquire load: no semaphore, no clock.
     [[nodiscard]] bool done() const noexcept {
         return (m_word.load(std::memory_order::acquire) & k_done) != 0;
+    }
+
+    /// The chunk is formed for the driver thread to run: UNCLAIMED. The driver thread, while it
+    /// forms the chunk in a free struct (its word cleared, nobody else holds it).
+    void form_unclaimed() noexcept { m_word.store(k_state_unclaimed, std::memory_order::relaxed); }
+
+    /// The driver thread claims an UNCLAIMED chunk to run it: UNCLAIMED -> DRIVER, one
+    /// compare-and-swap. False for a chunk that is not UNCLAIMED any more (completed as zeros at
+    /// its formation), which the driver thread leaves alone.
+    [[nodiscard]] bool claim_for_driver() noexcept {
+        uint32_t expected = k_state_unclaimed;
+        return m_word.compare_exchange_strong(expected,
+                                              k_state_driver,
+                                              std::memory_order::acq_rel,
+                                              std::memory_order::relaxed);
+    }
+
+    /// Whether only the driver thread can complete the chunk: UNCLAIMED or DRIVER, not done. A
+    /// wait for it would never end by a completion (Core::wait_for_chunk does not start one).
+    [[nodiscard]] bool awaits_driver() const noexcept {
+        const uint32_t word = m_word.load(std::memory_order::acquire);
+        return (word & k_done) == 0 && (word & (k_state_unclaimed | k_state_driver)) != 0;
     }
 
     /**
