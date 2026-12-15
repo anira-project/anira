@@ -62,7 +62,9 @@
 #                         (the park on the wake word, the notify, the has_exited stop)
 #   anira_em_driver_wait  a Hard contract's driver_wait: the module's default SPIN_BACKOFF read
 #                         back without a record, a BLOCKING set resolved to it with one Info
-#                         record, the plan slots' wait_strategy
+#                         record, the plan slots' wait_strategy, a _wait twin that spins (the
+#                         counted polls) on a pool of Wasm Workers; its source is
+#                         test/emscripten/em_driver_wait.cpp
 #   anira_em_backoff      the last phase of src/utils/Backoff.h on a Wasm Worker and on the
 #                         main thread (the private header alone, no library); its source is
 #                         test/emscripten/em_backoff.cpp
@@ -403,13 +405,19 @@ if(_abi_on_wasm)
         -sNO_DISABLE_EXCEPTION_CATCHING)
     # The driver's wait on WebAssembly (#265): a Hard contract's driver_wait defaults to
     # SPIN_BACKOFF, a prepare of the default logs nothing about it, and a BLOCKING that is set
-    # resolves to SPIN_BACKOFF with one Info record; the plan slots report SPIN_BACKOFF. One
-    # thread, a C engine of the module, no inference thread.
-    add_executable(anira_em_driver_wait em_driver_wait.c)
-    anira_abi_consumer_target(anira_em_driver_wait C)
+    # resolves to SPIN_BACKOFF with one Info record; the plan slots report SPIN_BACKOFF; a _wait
+    # twin of such a handler spins, through the library's counted seam
+    # (anira::CompletionWord::polls, a private header: the gate reads src/), on a pool of two
+    # Wasm Workers that run a C engine of the module. C++ that this toolchain alone compiles: the
+    # source lies in test/emscripten/ (the top of this file has why).
+    add_executable(anira_em_driver_wait "${anira_SOURCE_DIR}/test/emscripten/em_driver_wait.cpp")
+    set_property(TARGET anira_em_driver_wait PROPERTY COMPILE_DEFINITIONS "")
+    target_include_directories(anira_em_driver_wait PRIVATE "${anira_SOURCE_DIR}/src")
+    target_compile_options(anira_em_driver_wait PRIVATE ${_abi_strict_flags})
     target_link_libraries(anira_em_driver_wait PRIVATE anira::anira)
     set_target_properties(anira_em_driver_wait PROPERTIES
-        LINKER_LANGUAGE CXX JOB_POOL_LINK anira_wasm_link)
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
+        JOB_POOL_LINK anira_wasm_link)
     target_link_options(anira_em_driver_wait PRIVATE
         -pthread
         -sWASM_WORKERS
