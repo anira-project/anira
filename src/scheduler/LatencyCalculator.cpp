@@ -151,6 +151,18 @@ void for_each_hybrid_block(const capi::Derived& derived,
                         .m_block);
         return;
     }
+    if (hard.m_host_block_step > 0.0 && hard.m_host_block_min > 0.0 &&
+        hard.m_host_block_min < hard.m_host_block_max) {
+        // A declared step over ends block_grid reads as one block (a relative 1e-6 apart): the
+        // fixed contract's block, as the worker's latency takes it.
+        const LatencyCalculator::Rational one =
+            LatencyCalculator::rationalize(hard.m_host_block_max / hop);
+        if (one.m_numerator > 0) {
+            visit(ceil_div(one.m_numerator, one.m_denominator),
+                  static_cast<double>(one.m_numerator) / static_cast<double>(one.m_denominator));
+        }
+        return;
+    }
     const double block_max = hard.m_host_block_max;
     const double block_min = hard.m_host_block_min > 0.0 && hard.m_host_block_min < block_max
                                  ? hard.m_host_block_min
