@@ -1116,7 +1116,7 @@ TEST(AbiExecution, ABrokenRealtimePromiseIsCaught) {
         EXPECT_EQ(engine.m_resets.load(), 2) << "each stream's first inference";
     }
 #ifdef ANIRA_WITH_RTSAN
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const DeathTestStyle threadsafe("threadsafe");
     EXPECT_DEATH(
         {
             const LockingResetEngine engine(ANIRA_ENGINE_FLAG_REALTIME_SAFE);
@@ -1186,9 +1186,10 @@ TEST(AbiExecution, TheRegisteredEnginesThatPromiseTakeTheInlineRun) {
 }
 
 // Worker's ordinary entries under a driver ratio above 0 wait for their block outside the scope
-// and run the rest of the call inside it: the run on worker at a ratio of 0.5 on a context with a
-// pool (the inference hooks run on its threads), without the twins, whose wait a nonblocking
-// caller would bring into the scope.
+// and run the rest of the call inside it, under either driver_wait (the chunk's semaphore, or the
+// backoff's polls and sleeps): the run on worker at a ratio of 0.5 on a context with a pool (the
+// inference hooks run on its threads), without the twins, whose wait a nonblocking caller would
+// bring into the scope.
 TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
     const Context context(2);
     const anira_test::RealtimeEngine engine;
@@ -1196,7 +1197,12 @@ TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
     anira::Pipeline pipeline;
     anira_test::add_engine(pipeline.native(), engine.engine());
     anira_test::RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
-    take_the_run(handler, {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5});
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
+        take_the_run(
+            handler,
+            {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5, .m_driver_wait = wait});
+    }
     EXPECT_GT(engine.m_calls.load(), 0);
 }
 

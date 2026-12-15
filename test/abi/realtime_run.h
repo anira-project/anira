@@ -40,6 +40,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -250,11 +251,13 @@ inline std::vector<BlockShape> block_shapes() {
     };
 }
 
-/// How a run's handler executes: the contract's execution and driver_ratio, and whether its
-/// prepare measures (the default warm-up) or takes an explicit 5 ms budget without a pass.
+/// How a run's handler executes: the contract's execution, driver_ratio and driver_wait (unset:
+/// the platform's default), and whether its prepare measures (the default warm-up) or takes an
+/// explicit 5 ms budget without a pass.
 struct RunExecution {
     anira_execution m_execution = ANIRA_EXECUTION_INLINE;
     double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
+    std::optional<anira_wait_strategy> m_driver_wait;
     bool m_measured = false;
 };
 
@@ -270,6 +273,7 @@ inline anira::ContractHandle run_contract(const BlockShape& shape, const RunExec
     hard.on_miss = ANIRA_MISS_ZEROS;
     hard.execution = run.m_execution;
     hard.driver_ratio = run.m_driver_ratio;
+    hard.driver_wait = run.m_driver_wait;
     return anira::ContractHandle(hard);
 }
 

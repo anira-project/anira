@@ -70,9 +70,13 @@ TEST(HardEntryAllocation, AnInlineRunAllocatesNothing) {
     expect_a_run_without_an_allocation(context, {.m_execution = ANIRA_EXECUTION_INLINE});
 }
 
+// Under either driver_wait: the chunk's semaphore, or the backoff's polls and sleeps.
 TEST(HardEntryAllocation, AWorkerRunUnderARatioAllocatesNothing) {
     const anira_test::Context context(2);
-    expect_a_run_without_an_allocation(
-        context,
-        {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5});
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
+        expect_a_run_without_an_allocation(
+            context,
+            {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5, .m_driver_wait = wait});
+    }
 }
