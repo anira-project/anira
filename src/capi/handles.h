@@ -134,6 +134,13 @@ struct HardContract {
     /// fractional ones included (host_blocks_refusal).
     double m_host_block_min = 0.0;
     double m_host_block_max = 0.0;
+    /// The step between two blocks of the host block range, in elements of the anchor tensor
+    /// (anira_contract_hard_set_host_block_step, the JSON key "host_block_step"): 0, the default,
+    /// declares none, and a range's blocks are whole samples of the finest stream as before the
+    /// step existed; above 0 they are the range's two ends and every block host_block_min +
+    /// k * step between them (LatencyCalculator::block_grid). A fixed contract's one block is
+    /// what it is, whatever the step.
+    double m_host_block_step = 0.0;
     double m_host_rate = 0.0;
     anira_budget_kind m_budget = ANIRA_BUDGET_MEASURED;
     double m_budget_ms = 0.0;

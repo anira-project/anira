@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -872,4 +873,421 @@ TEST(LatencyCalculatorInline, TheContractsBlocksGiveTheFactor) {
     EXPECT_DOUBLE_EQ(factor(256.0, 512.5), 2.0) << "the smallest block is the worst";
     EXPECT_DOUBLE_EQ(factor(400.0, 512.5), 1024.0 / 512.5)
         << "a fractional largest block of one hop and a half sample completes two hops";
+}
+
+// =============================================================================
+// A declared host_block_step: the blocks of a range are its two ends and every block
+// host_block_min + k * step between them (#294)
+// =============================================================================
+
+namespace {
+
+/// A range from `block_min` to `block_max` (samples of the anchor's stream) with the step `step`
+/// (0: none declared) at `host_rate`, a budget in ms and a driver ratio.
+capi::HardContract step_contract(double block_min,
+                                 double block_max,
+                                 double step,
+                                 double host_rate,
+                                 double budget_ms,
+                                 double driver_ratio) {
+    capi::HardContract hard = hard_contract(block_max, host_rate, budget_ms, driver_ratio);
+    hard.m_host_block_min = block_min;
+    hard.m_host_block_step = step;
+    return hard;
+}
+
+/// A range in exact integers: every figure in units of 1/`m_units` samples of the anchor's stream
+/// (hop `m_hop` samples), the blocks `m_first` + k `m_step` up to `m_last` and `m_last` itself.
+struct StepRange {
+    int64_t m_hop = 1;
+    int64_t m_units = 1;
+    int64_t m_first = 1;
+    int64_t m_step = 1;
+    int64_t m_last = 1;
+
+    double samples(int64_t units) const {
+        return static_cast<double>(units) / static_cast<double>(m_units);
+    }
+    int64_t units_per_hop() const { return m_hop * m_units; }
+    std::vector<int64_t> blocks() const {
+        std::vector<int64_t> blocks;
+        for (int64_t block = m_first; block <= m_last; block += m_step) { blocks.push_back(block); }
+        if (blocks.back() != m_last) { blocks.push_back(m_last); }
+        return blocks;
+    }
+    capi::HardContract contract(double host_rate, double budget_ms, double driver_ratio) const {
+        return step_contract(samples(m_first),
+                             samples(m_last),
+                             samples(m_step),
+                             host_rate,
+                             budget_ms,
+                             driver_ratio);
+    }
+    std::string describe() const {
+        std::ostringstream text;
+        text << "hop " << m_hop << ", blocks " << m_first << " to " << m_last << " by " << m_step
+             << " of 1/" << m_units << " sample";
+        return text.str();
+    }
+};
+
+/// The share of a block's period its inferences take, ceil(b / G) G / b, of a block of `units`.
+double brute_share(int64_t units, int64_t units_per_hop) {
+    const int64_t completed = (units + units_per_hop - 1) / units_per_hop;
+    return static_cast<double>(completed * units_per_hop) / static_cast<double>(units);
+}
+
+}  // namespace
+
+// Step 1 where the anchor is the finest stream (one stream, every tensor of its hop) and the range
+// starts at one sample: the step's blocks are the whole samples the grid without a step counts, so
+// every figure is that grid's, bit for bit (every existing latency stands): the worker's latency,
+// latency in hops and struct count over the oracle's timings, feasible or not, and the inline
+// load and hybrid's delay and load over every range with whole ends of a few hops.
+TEST(LatencyCalculatorStep, StepOneIsTheGridWithoutAStepWhereTheAnchorIsTheFinestStream) {
+    size_t checked = 0;
+    for (const OracleCase& timing : oracle_timings()) {
+        if ((timing.m_p * timing.m_reference) % timing.m_q != 0) { continue; }
+        const int64_t block_max = timing.m_p * timing.m_reference / timing.m_q;
+        if (block_max < 2) { continue; }
+        const capi::Derived derived = streams({timing.m_reference}, {timing.m_reference});
+        const auto contract = [&](double step) {
+            return step_contract(1.0,
+                                 static_cast<double>(block_max),
+                                 step,
+                                 8000.0,
+                                 static_cast<double>(timing.m_inference_samples) / 8.0,
+                                 static_cast<double>(timing.m_beta_quarters) / 4.0);
+        };
+        const LatencyCalculator unset(derived, contract(0.0), timing.m_n);
+        const LatencyCalculator step_one(derived, contract(1.0), timing.m_n);
+        EXPECT_EQ(step_one.get_synced_output_latencies(), unset.get_synced_output_latencies())
+            << describe(timing);
+        EXPECT_EQ(step_one.get_num_structs(), unset.get_num_structs()) << describe(timing);
+        EXPECT_EQ(step_one.get_latency_hops_smaller_buffers(),
+                  unset.get_latency_hops_smaller_buffers())
+            << describe(timing);
+        EXPECT_EQ(step_one.get_send_buffer_sizes(), unset.get_send_buffer_sizes());
+        ++checked;
+    }
+    EXPECT_GT(checked, 200u);
+
+    size_t ranges = 0;
+    for (const int64_t hop : {1, 2, 3, 5, 8, 16, 64}) {
+        const capi::Derived derived = streams({hop}, {hop});
+        const int64_t limit = std::min<int64_t>(3 * hop, 48);
+        for (int64_t block_min = 1; block_min <= limit; ++block_min) {
+            for (int64_t block_max = block_min + 1; block_max <= limit; ++block_max) {
+                const auto contract = [&](double step) {
+                    return step_contract(static_cast<double>(block_min),
+                                         static_cast<double>(block_max),
+                                         step,
+                                         48000.0,
+                                         5.0,
+                                         0.5);
+                };
+                const capi::HardContract unset = contract(0.0);
+                const capi::HardContract step_one = contract(1.0);
+                ASSERT_EQ(LatencyCalculator::inline_load_factor(derived, step_one),
+                          LatencyCalculator::inline_load_factor(derived, unset))
+                    << "hop " << hop << ", blocks " << block_min << " to " << block_max;
+                for (const uint32_t parallel : {1U, 2U, 4U}) {
+                    for (const double time_ms : {0.01, 1.0, 7.5, 30.0}) {
+                        ASSERT_EQ(
+                            LatencyCalculator::hybrid_delay(derived, step_one, parallel, time_ms),
+                            LatencyCalculator::hybrid_delay(derived, unset, parallel, time_ms))
+                            << "hop " << hop << ", blocks " << block_min << " to " << block_max
+                            << ", k " << parallel << ", " << time_ms << " ms";
+                    }
+                    ASSERT_EQ(LatencyCalculator::hybrid_load_factor(derived, step_one, parallel),
+                              LatencyCalculator::hybrid_load_factor(derived, unset, parallel));
+                }
+                ++ranges;
+            }
+        }
+    }
+    EXPECT_GT(ranges, 1000u);
+}
+
+// A range that starts above one sample: without a step the worker counts every whole sample of the
+// finest stream from one on (a smaller block than the range's own may come), under a step only the
+// range's blocks, so a step never asks more and, for a model whose smaller blocks need more,
+// asks less (#228's "make block_min count", for a host that declares the step).
+TEST(LatencyCalculatorStep, UnderAStepTheWorkerCountsFromTheSmallestBlock) {
+    size_t lower = 0;
+    for (const OracleCase& timing : oracle_timings()) {
+        if (timing.m_reference != 64 || (timing.m_p * 64) % timing.m_q != 0) { continue; }
+        const int64_t block_max = timing.m_p * 64 / timing.m_q;
+        if (block_max < 64) { continue; }
+        const capi::Derived derived = streams({64}, {64});
+        const auto contract = [&](double step) {
+            return step_contract(32.0,
+                                 static_cast<double>(block_max),
+                                 step,
+                                 8000.0,
+                                 static_cast<double>(timing.m_inference_samples) / 8.0,
+                                 static_cast<double>(timing.m_beta_quarters) / 4.0);
+        };
+        const LatencyCalculator unset(derived, contract(0.0), timing.m_n);
+        const LatencyCalculator step_one(derived, contract(1.0), timing.m_n);
+        if (!unset.is_feasible()) { continue; }
+        EXPECT_LE(step_one.get_synced_output_latencies()[0], unset.get_synced_output_latencies()[0])
+            << describe(timing);
+        if (step_one.get_synced_output_latencies()[0] < unset.get_synced_output_latencies()[0]) {
+            ++lower;
+        }
+    }
+    EXPECT_GT(lower, 0u) << "a range from 32 samples must spare some timing a smaller block's cost";
+}
+
+// The worker's figures under a step against the brute force over every block of the step: each
+// block (the progression from the smallest by the step, and the largest) as a fixed host block, its
+// inference term (its latency less its own adaptation) on the common grid of 1/G hops, the largest
+// plus the adaptation (G - g) / G, g the finest position a sum of the blocks reaches within a hop;
+// and the largest struct count. Control-rate ranges (audio blocks over 2048 and 256, a step of one
+// audio sample and of three), fractional steps over hop 1, whole steps over hops 3 and 64, ends on
+// and off the progression, outputs of the anchor's hop and of others.
+TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
+    const std::vector<StepRange> ranges{
+        {.m_hop = 1, .m_units = 2048, .m_first = 1, .m_step = 1, .m_last = 512},
+        {.m_hop = 1, .m_units = 256, .m_first = 1, .m_step = 1, .m_last = 64},
+        {.m_hop = 1, .m_units = 256, .m_first = 8, .m_step = 3, .m_last = 64},
+        {.m_hop = 4, .m_units = 256, .m_first = 1, .m_step = 1, .m_last = 64},
+        {.m_hop = 1, .m_units = 4, .m_first = 1, .m_step = 3, .m_last = 9},
+        {.m_hop = 1, .m_units = 4, .m_first = 4, .m_step = 3, .m_last = 14},
+        {.m_hop = 1, .m_units = 3, .m_first = 2, .m_step = 1, .m_last = 11},
+        {.m_hop = 3, .m_units = 1, .m_first = 2, .m_step = 2, .m_last = 9},
+        {.m_hop = 3, .m_units = 1, .m_first = 1, .m_step = 5, .m_last = 12},
+        {.m_hop = 64, .m_units = 1, .m_first = 16, .m_step = 16, .m_last = 256},
+        {.m_hop = 64, .m_units = 1, .m_first = 33, .m_step = 7, .m_last = 200},
+        {.m_hop = 64, .m_units = 2, .m_first = 1, .m_step = 3, .m_last = 129}};
+    size_t checked = 0;
+    for (const StepRange& range : ranges) {
+        const int64_t units_per_hop = range.units_per_hop();
+        const std::vector<int64_t> blocks = range.blocks();
+        int64_t finest = units_per_hop;
+        for (const int64_t block : blocks) {
+            finest = LatencyCalculator::greatest_common_divisor(finest, block);
+        }
+        finest = LatencyCalculator::greatest_common_divisor(finest, range.m_step);
+        const capi::Derived anchor_only = streams({range.m_hop}, {});
+        for (const int64_t sixteenths : {1, 3, 7, 12, 20, 31, 40}) {
+            // kappa = sixteenths / 16 hop periods: the budget in ms at 8000 samples per second.
+            const double budget_ms =
+                static_cast<double>(sixteenths * range.m_hop) / 16.0 * 1000.0 / 8000.0;
+            for (const int64_t beta_quarters : {0, 1, 2, 4}) {
+                for (const uint32_t n : {1U, 2U, 3U}) {
+                    if (sixteenths >= 16 * static_cast<int64_t>(n)) { continue; }
+                    const double beta = static_cast<double>(beta_quarters) / 4.0;
+                    // The brute force: the largest inference term over units_per_hop, the
+                    // largest struct count.
+                    int64_t inference = std::numeric_limits<int64_t>::min();
+                    size_t structs = 0;
+                    for (const int64_t block : blocks) {
+                        const LatencyCalculator fixed(
+                            anchor_only,
+                            hard_contract(range.samples(block), 8000.0, budget_ms, beta),
+                            n);
+                        const LatencyCalculator::Rational rho = fixed.get_block_hops();
+                        ASSERT_EQ(units_per_hop % rho.m_denominator, 0) << range.describe();
+                        const auto numerator = static_cast<int64_t>(std::llround(
+                            fixed.get_latency_hops() * static_cast<double>(rho.m_denominator)));
+                        inference = std::max(inference,
+                                             (numerator - (rho.m_denominator - 1)) *
+                                                 (units_per_hop / rho.m_denominator));
+                        structs = std::max(structs, fixed.get_num_structs());
+                    }
+                    const int64_t latency_numerator = (units_per_hop - finest) + inference;
+                    for (const int64_t output_hop :
+                         {range.m_hop, int64_t{1}, 2 * range.m_hop, int64_t{3}}) {
+                        const capi::Derived derived = streams({range.m_hop}, {output_hop});
+                        const LatencyCalculator stepped(derived,
+                                                        range.contract(8000.0, budget_ms, beta),
+                                                        n);
+                        ASSERT_TRUE(stepped.is_feasible());
+                        EXPECT_EQ(stepped.get_synced_output_latencies()[0],
+                                  static_cast<unsigned int>(output_hop * latency_numerator /
+                                                            units_per_hop))
+                            << range.describe() << ", kappa " << sixteenths << "/16, beta "
+                            << beta_quarters << "/4, n " << n << ", output hop " << output_hop;
+                        EXPECT_EQ(stepped.get_num_structs(), structs)
+                            << range.describe() << ", kappa " << sixteenths << "/16, beta "
+                            << beta_quarters << "/4, n " << n;
+                        EXPECT_NEAR(stepped.get_latency_hops_smaller_buffers(),
+                                    static_cast<double>(latency_numerator) /
+                                        static_cast<double>(units_per_hop),
+                                    1e-9)
+                            << range.describe();
+                        ++checked;
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_GT(checked, 2000u);
+}
+
+// The inline load under a step against the brute force over every block of the step, in exact
+// integers: hops 1, 2, 3 and 5 in units of a whole, a half, a third and a quarter sample, every
+// smallest block, step and largest block up to four hops, steps beyond the hop included (where the
+// first block past a hop edge comes closer to the edge only some stretches later: over hop 1,
+// blocks from 1 by 0.75 have their largest share 4 / 3.25 at the fifth block).
+TEST(LatencyCalculatorStep, TheInlineLoadCountsEveryBlockOfTheStep) {
+    size_t checked = 0;
+    for (const int64_t hop : {1, 2, 3, 5}) {
+        const capi::Derived derived = streams({hop}, {hop});
+        for (const int64_t units : {1, 2, 3, 4}) {
+            const int64_t per_hop = hop * units;
+            const int64_t limit = 4 * per_hop;
+            for (int64_t first = 1; first < limit; ++first) {
+                for (int64_t step = 1; step <= limit; ++step) {
+                    for (int64_t last = first + step; last <= limit; ++last) {
+                        const StepRange range{.m_hop = hop,
+                                              .m_units = units,
+                                              .m_first = first,
+                                              .m_step = step,
+                                              .m_last = last};
+                        double brute = 0.0;
+                        for (const int64_t block : range.blocks()) {
+                            brute = std::max(brute, brute_share(block, per_hop));
+                        }
+                        ASSERT_EQ(LatencyCalculator::inline_load_factor(
+                                      derived,
+                                      range.contract(48000.0, 5.0, 0.5)),
+                                  brute)
+                            << range.describe();
+                        ++checked;
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_GT(checked, 100000u);
+    const capi::Derived one = streams({1}, {1});
+    const StepRange late{.m_hop = 1, .m_units = 4, .m_first = 4, .m_step = 3, .m_last = 32};
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(one, late.contract(48000.0, 5.0, 0.5)),
+                     16.0 / 13.0)
+        << "the fifth block, 3.25 samples, past the edge of three hops by a quarter";
+    // The issue's control-rate range: audio blocks 1 to 512 over 2048, the smallest the worst; and
+    // a range from 3/4 to 3/2 of a frame, whose first block past one hop is one audio sample more
+    // (the step's, where without a step only whole frames would lie between the ends).
+    const StepRange audio{.m_hop = 1, .m_units = 2048, .m_first = 1, .m_step = 1, .m_last = 512};
+    EXPECT_DOUBLE_EQ(
+        LatencyCalculator::inline_load_factor(one, audio.contract(48000.0 / 2048.0, 5.0, 0.5)),
+        2048.0);
+    const StepRange past_one{.m_hop = 1,
+                             .m_units = 2048,
+                             .m_first = 1536,
+                             .m_step = 1,
+                             .m_last = 3072};
+    capi::HardContract unset = past_one.contract(48000.0 / 2048.0, 5.0, 0.5);
+    unset.m_host_block_step = 0.0;
+    EXPECT_DOUBLE_EQ(
+        LatencyCalculator::inline_load_factor(one, past_one.contract(48000.0 / 2048.0, 5.0, 0.5)),
+        4096.0 / 2049.0);
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(one, unset), 4.0 / 3.0)
+        << "without a step the range's blocks are whole frames: none lies past one hop";
+}
+
+// Hybrid execution's delay and the driver thread's share under a step against the brute force over
+// every block of the step, each as a fixed contract's one block.
+TEST(LatencyCalculatorStep, HybridCountsEveryBlockOfTheStep) {
+    const std::vector<StepRange> ranges{
+        {.m_hop = 1, .m_units = 2048, .m_first = 1, .m_step = 1, .m_last = 4096},
+        {.m_hop = 1, .m_units = 4, .m_first = 4, .m_step = 3, .m_last = 32},
+        {.m_hop = 4, .m_units = 8, .m_first = 3, .m_step = 5, .m_last = 200},
+        {.m_hop = 64, .m_units = 1, .m_first = 33, .m_step = 7, .m_last = 400},
+        {.m_hop = 512, .m_units = 1, .m_first = 64, .m_step = 64, .m_last = 2048}};
+    for (const StepRange& range : ranges) {
+        const capi::Derived derived = streams({range.m_hop}, {range.m_hop});
+        for (const double ratio : {0.0, 0.5, 1.0}) {
+            for (const uint32_t parallel : {1U, 2U, 4U}) {
+                for (const double time_ms : {0.05, 1.0, 5.0, 30.0}) {
+                    const double rate = 48000.0;
+                    int64_t delay = 0;
+                    double load = 0.0;
+                    for (const int64_t block : range.blocks()) {
+                        const capi::HardContract fixed =
+                            hard_contract(range.samples(block), rate, time_ms, ratio);
+                        delay = std::max(
+                            delay,
+                            LatencyCalculator::hybrid_delay(derived, fixed, parallel, time_ms));
+                        load = std::max(
+                            load,
+                            LatencyCalculator::hybrid_load_factor(derived, fixed, parallel));
+                    }
+                    const capi::HardContract stepped = range.contract(rate, time_ms, ratio);
+                    EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, stepped, parallel, time_ms),
+                              delay)
+                        << range.describe() << ", k " << parallel << ", " << time_ms << " ms";
+                    EXPECT_DOUBLE_EQ(
+                        LatencyCalculator::hybrid_load_factor(derived, stepped, parallel),
+                        load)
+                        << range.describe() << ", k " << parallel;
+                }
+            }
+        }
+    }
+}
+
+namespace {
+
+/// What a stream of hop `output_hop` needs behind a sequence of calls on a step's blocks when
+/// every inference a call completes is collected in that call (inline execution, and the
+/// adaptation part of every execution): by call k the host has moved floor(A_k) whole samples of
+/// every stream (the accumulation rule, A_k the blocks so far in hops), the inferences the calls
+/// completed cover floor(A_k / 1) hops, and the difference, in samples of the stream, is what the
+/// latency must hold. Exact integers over `units_per_hop`.
+int64_t brute_inline_need(const std::vector<int64_t>& sequence,
+                          int64_t units_per_hop,
+                          int64_t output_hop) {
+    int64_t position = 0;
+    int64_t need = 0;
+    for (const int64_t block : sequence) {
+        position += block;
+        const int64_t moved = position * output_hop / units_per_hop;
+        const int64_t produced = output_hop * (position / units_per_hop);
+        need = std::max(need, moved - produced);
+    }
+    return need;
+}
+
+}  // namespace
+
+// Random block sequences on a step's grid under the latency a session with no inference time is
+// sized for (inline execution's): the latency holds every sequence, exactly, against the brute
+// force of the accumulation rule (a sample moves once a whole one has accumulated, a varying block
+// included). The issue's control-rate model: audio blocks of 1 to 512 samples over 2048 on anchors
+// of hop 1 and 4 frames, with outputs of the anchor's hop and of others; and other steps.
+TEST(LatencyCalculatorStep, VaryingBlocksOnTheStepAreCoveredInline) {
+    const std::vector<StepRange> ranges{
+        {.m_hop = 1, .m_units = 2048, .m_first = 1, .m_step = 1, .m_last = 512},
+        {.m_hop = 4, .m_units = 2048, .m_first = 1, .m_step = 1, .m_last = 512},
+        {.m_hop = 4, .m_units = 2048, .m_first = 64, .m_step = 64, .m_last = 512},
+        {.m_hop = 3, .m_units = 4, .m_first = 2, .m_step = 3, .m_last = 30},
+        {.m_hop = 64, .m_units = 1, .m_first = 16, .m_step = 16, .m_last = 256}};
+    std::mt19937 random(294);
+    size_t reached = 0;
+    size_t checked = 0;
+    for (const StepRange& range : ranges) {
+        const std::vector<int64_t> blocks = range.blocks();
+        std::uniform_int_distribution<size_t> pick(0, blocks.size() - 1);
+        for (const int64_t output_hop : {range.m_hop, int64_t{1}, 2 * range.m_hop, int64_t{5}}) {
+            const capi::Derived derived = streams({range.m_hop}, {output_hop});
+            const LatencyCalculator sized(derived, range.contract(48000.0, 0.0, 0.5), 1, 0.0);
+            const unsigned int latency = sized.get_synced_output_latencies()[0];
+            int64_t worst = 0;
+            for (int trial = 0; trial < 20; ++trial) {
+                std::vector<int64_t> sequence(4000);
+                for (int64_t& block : sequence) { block = blocks[pick(random)]; }
+                const int64_t need = brute_inline_need(sequence, range.units_per_hop(), output_hop);
+                EXPECT_LE(need, static_cast<int64_t>(latency))
+                    << range.describe() << ", output hop " << output_hop << ", trial " << trial;
+                worst = std::max(worst, need);
+            }
+            if (std::cmp_equal(worst, latency)) { ++reached; }
+            ++checked;
+        }
+    }
+    EXPECT_EQ(reached, checked) << "random sequences reach the reported latency: it is no larger";
 }
