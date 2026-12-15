@@ -540,10 +540,10 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
 - **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:
   ``"blocking"`` or ``"spin_backoff"``): how the driver thread waits for a result, under a driver
   ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
-  ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore; until #281
-  a timed wait there can end late (up to about half the wait on Linux arm64; with libc++,
-  on macOS, iOS and Android, a completion does not cut its sleeps short), and on Windows until
-  #282 it ends on the system timer's tick past its deadline. ``ANIRA_WAIT_SPIN_BACKOFF``, the
+  ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore, in the
+  operating system's own wait on Linux, Android and Apple platforms (a completion ends it at
+  once, the deadline as late as the kernel's timer allows); on Windows until #282 a timed wait
+  ends on the system timer's tick past its deadline. ``ANIRA_WAIT_SPIN_BACKOFF``, the
   default on WebAssembly, polls the inference's completion word with the backoff and never
   sleeps past the deadline. ``Hard{}`` leaves it unset
   (``std::nullopt``), which keeps the platform's default; ``hard()`` reads the stored one back.

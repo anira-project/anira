@@ -271,12 +271,14 @@ What the numbers say beyond the choice:
   a driver-thread spin wait past its completion, take up to that, whatever the schedule. A
   timed wait on a semaphore ends on the same tick past its deadline, while a release wakes its
   waiter at once: ``ANIRA_WAIT_BLOCKING`` picks a job up in 0.11 ms or less (p99) there.
-- **A BLOCKING driver wait** wakes at once at a completion where the platform's timed semaphore
-  wait does (Linux x86_64: 21 µs p99 past a completion 0.01 ms in), but on Linux arm64 a wait
-  woken 1 ms or 10 ms in returned 0.6 ms or 4.8 ms late, and on macOS (libc++, whose timed wait
-  polls with sleeps that a completion does not cut short) 10 ms or 31 ms late; a deadline that
-  passes is overshot the same way, and on Windows by a timer tick. #281 replaces the timed wait,
-  #282 the tick (:ref:`usage-driver-wait`).
+- **A BLOCKING driver wait** (a timed wait on a chunk's semaphore) sleeps in the operating
+  system's own wait on Linux, Android and Apple platforms, a futex or a Mach semaphore: it ends
+  at its deadline as late as the kernel's timer allows (about 50 µs on Linux outside the
+  real-time class) and at once for a completion. The table's blocking rows of Linux and macOS
+  were measured on ``std::binary_semaphore``, whose timed wait there does neither (#281;
+  ``src/utils/NativeSemaphore.h`` says why): :ref:`the table below <usage-semaphore-wait>`
+  compares the two. On Windows a deadline that passes is overshot by a timer tick (#282,
+  :ref:`usage-driver-wait`).
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
   core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it
@@ -285,6 +287,123 @@ What the numbers say beyond the choice:
 On WebAssembly an idle Worker parks on the core's wake word instead of sleeping (a notify ends the
 park at once), and the schedule serves only the spin locks there; its sleeps keep the earlier
 values (4 immediate looks, 32 paused, then 100 µs) until a browser measures others.
+
+.. _usage-semaphore-wait:
+
+The driver thread's timed wait on a semaphore, before and after #281: ``std::binary_semaphore``
+(before) against ``anira::Semaphore`` (after: a futex on Linux, a Mach semaphore in sleeps of
+100 µs at most on macOS), measured by the probe in one run on each image, shapes ``std`` and
+``blocking`` (build_benchmark run 49408422787 for Linux, run 49460604701 for macOS). The overshoot
+is p99 in µs past a completion 1 or 10 ms after the wait began, and past a deadline 1 or 10 ms
+away (each time drawn from 0.5 to 1.5 times the nominal); the waiting thread's CPU is the mean
+of the waits for a completion 0.1 ms away, in % of one core. On Linux arm64 the standard
+library's timed wait sleeps by its backoff: its 16 spin rounds took 6.0 µs there (p50; 5.2 µs
+in the real-time class), past the 4 µs below which it reaches its futex, against 0.9 µs on
+x86_64.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Machine
+     - Semaphore
+     - Completion, 1 ms
+     - 10 ms
+     - Deadline, 1 ms
+     - 10 ms
+     - CPU
+   * - Linux arm64 (CI)
+     - before
+     - 649
+     - 7,409
+     - 639
+     - 6,791
+     - 53
+   * - Linux arm64 (CI)
+     - after
+     - 11
+     - 21
+     - 59
+     - 161
+     - 2.4
+   * - Linux arm64 (CI, RT)
+     - before
+     - 601
+     - 6,952
+     - 594
+     - 6,978
+     - 61
+   * - Linux arm64 (CI, RT)
+     - after
+     - 12
+     - 100
+     - 8.9
+     - 87
+     - 2.3
+   * - Linux x86_64 (CI)
+     - before
+     - 274
+     - 250
+     - 95
+     - 186
+     - 5.3
+   * - Linux x86_64 (CI)
+     - after
+     - 223
+     - 269
+     - 125
+     - 176
+     - 4.1
+   * - Linux x86_64 (CI, RT)
+     - before
+     - 9.1
+     - 11
+     - 11
+     - 16
+     - 3.5
+   * - Linux x86_64 (CI, RT)
+     - after
+     - 7.0
+     - 11
+     - 16
+     - 94
+     - 1.9
+   * - macOS arm64 (CI)
+     - before
+     - 6,219
+     - 34,402
+     - 9,368
+     - 50,528
+     - 30
+   * - macOS arm64 (CI)
+     - after
+     - 1,369
+     - 2,531
+     - 1,202
+     - 1,429
+     - 6.5
+
+On macOS a release ends the wait after 25 µs (p50) where the standard library's polling wait
+took 2.7 and 11 ms (1 and 10 ms in); the p99 of 1.4 and 2.5 ms is that image's floor for a
+sleeping thread, which the spin shapes' sleeps of 100 µs or less show alike there (1.1 to 2.0 ms
+p99 past a completion, about 1.2 ms past a deadline). A deadline ends 0.4 to 0.5 ms late (p50),
+whatever the wait's length, because the wait sleeps 100 µs at most at a time and looks at its
+clock after each sleep (``src/utils/NativeSemaphore.h``, ``timed_sleep``): the kernel stretches
+a longer Mach timeout far past its length. One timed wait up to the deadline ended 4.8 ms past
+a 1 ms deadline and 21 ms past a 10 ms one (p50, run 49408422787), and a chain of sleeps each a
+quarter of the time left ended 1.7 and 6.8 ms late (p50; 3.6 and 21 ms p99; run 49550067783):
+its first sleeps, 250 µs and 2.5 ms, were stretched far more than four times.
+
+The price is a wake-up of the waiting thread per sleep while a timed wait lasts: one per 100 µs
+where the timer is exact, about one per half millisecond on the CI's image. A driver's wait under
+a wait ratio lasts the ratio times its block at most, so its wake-ups are few; a long timed wait,
+such as an Explicit ``_wait`` twin's timeout, is where they add up (a 50 ms wait sleeps up to 500
+times). Only the CI's macOS image (a virtual machine) measured this, no Apple hardware.
+
+On x86_64 the standard library's rounds fit and its wait mostly reached the futex, so the two
+are alike at p99; its maxima were the sleeps all the same (5.4 ms past a 10 ms completion,
+2.9 ms past a 10 ms deadline, against 0.37 and 0.22 ms after). On Windows both are the MSVC
+STL's semaphore: a release wakes the wait within 0.1 ms (p99), and a deadline ends on the timer
+tick (#282).
 
 One core, many contexts
 -----------------------

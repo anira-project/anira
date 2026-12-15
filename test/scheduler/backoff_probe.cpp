@@ -7,7 +7,11 @@
  * A shape is a detail::BackoffSchedule, spelled on the command line as
  * immediate:paused:yield:first_sleep_us:factor:cap_us (the library's own is
  * "library"), or "blocking": the reference, an inference thread on ANIRA_WAIT_BLOCKING and a
- * driver-thread wait under driver_wait ANIRA_WAIT_BLOCKING (asleep on the chunk's semaphore).
+ * driver-thread wait under driver_wait ANIRA_WAIT_BLOCKING (asleep on the chunk's semaphore,
+ * anira::Semaphore), or "std": the driver-thread wait on the standard library's
+ * std::binary_semaphore instead, which backed anira::Semaphore on Linux and Apple platforms
+ * before #281 (completion, driver_cpu and deadline alone, and with libstdc++ the std_spin
+ * metric).
  *
  * The metrics, each over the events of its condition as p50, p99 and max (a rate as % of one
  * core):
@@ -28,6 +32,11 @@
  *               (condition deadline_ms after its start) to its return.
  *   idle_cpu    the CPU time of `threads` idle inference threads per wall second, per thread,
  *               sampled in windows of 100 ms over --idle-seconds.
+ *   std_spin    (the std shape, libstdc++ only) how long libstdc++'s timed semaphore wait spins
+ *               before its backoff policy first reads the clock: 16 rounds of a load and a CPU
+ *               pause hint (rounds 1 to 12, x86_64 only) or a sched_yield (bits/atomic_wait.h,
+ *               __atomic_spin), the time that decides whether that wait reaches its futex
+ *               (src/utils/NativeSemaphore.h says how, #281).
  *
  * Each event's gap, delay or deadline is its condition's times a factor drawn from [0.5, 1.5),
  * so that no fixed time locks onto a schedule's grid of wake-ups.
@@ -63,6 +72,16 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// The std shape where the standard library offers its semaphore (libc++ defines
+// __cpp_lib_semaphore only where the deployment target has it).
+#if __has_include(<semaphore>)
+#include <semaphore>
+#endif
+
+#if defined(__GLIBCXX__)
+#include <sched.h>
+#endif
 
 #include "capi/handles.h"
 #include "capi/port.h"
@@ -212,10 +231,14 @@ Summary summarise(std::vector<double> sample) {
 
 // ---- shapes ----------------------------------------------------------------------------
 
-/// What one run measures: a schedule, or the BLOCKING reference.
+/// What one run measures: a schedule, the BLOCKING reference, or the standard library's
+/// semaphore.
 struct Shape {
     std::string m_name;
     bool m_blocking = false;
+    /// The driver-thread wait on std::binary_semaphore instead of anira::Semaphore (with
+    /// m_blocking): the completion, driver_cpu and deadline metrics alone.
+    bool m_std = false;
     BackoffSchedule m_schedule = anira::detail::k_backoff_schedule;
 };
 
@@ -272,6 +295,9 @@ Shape blocking_shape() {
 
 std::optional<Shape> parse_shape(const std::string& text) {
     if (text == "blocking") { return blocking_shape(); }
+#if defined(__cpp_lib_semaphore)
+    if (text == "std") { return Shape{.m_name = "std", .m_blocking = true, .m_std = true}; }
+#endif
     if (text == "library") { return library_shape(); }
     const std::vector<std::string> fields = split(text, ':');
     if (fields.size() != 6) { return std::nullopt; }
@@ -552,7 +578,9 @@ void measure_pickup(Samples& samples,
 /// names, as an inference thread completes a chunk.
 class Completer {
 public:
-    Completer() {
+    /// `std_semaphore`: the completion releases std_semaphore() (the std shape) instead of
+    /// completing the chunk.
+    explicit Completer(bool std_semaphore) : m_std(std_semaphore) {
         m_thread = std::thread([this] { run(); });
     }
     ~Completer() {
@@ -579,6 +607,9 @@ public:
     }
 
     SessionElement::ThreadSafeStruct& chunk() { return m_chunk; }
+#if defined(__cpp_lib_semaphore)
+    std::binary_semaphore& std_semaphore() { return m_std_semaphore; }
+#endif
 
 private:
     void run() {
@@ -588,11 +619,21 @@ private:
             const Clock::time_point when{nanoseconds(at)};
             while (Clock::now() < when) {}
             const Clock::time_point stored = Clock::now();
-            m_chunk.m_completion.complete();
+            if (m_std) {
+#if defined(__cpp_lib_semaphore)
+                m_std_semaphore.release();
+#endif
+            } else {
+                m_chunk.m_completion.complete();
+            }
             m_completed_ns.store(stored.time_since_epoch().count(), std::memory_order::release);
         }
     }
 
+    bool m_std;
+#if defined(__cpp_lib_semaphore)
+    std::binary_semaphore m_std_semaphore{0};
+#endif
     std::atomic<bool> m_quit{false};
     std::atomic<int64_t> m_at_ns{0};
     std::atomic<int64_t> m_completed_ns{0};
@@ -622,8 +663,12 @@ public:
     [[nodiscard]] bool started() const { return m_started; }
     Completer& completer() { return m_completer; }
 
-    /// One wait until the completion or the deadline: whether the chunk completed.
+    /// One wait until the completion or the deadline: whether the chunk completed (for the std
+    /// shape, whether std::binary_semaphore's timed wait took the release).
     bool wait(Clock::time_point deadline) {
+#if defined(__cpp_lib_semaphore)
+        if (m_shape.m_std) { return m_completer.std_semaphore().try_acquire_until(deadline); }
+#endif
         // An Explicit wait, a _wait twin's: it ends at once without an inference thread in a loop.
         return Core::wait_for_chunk(m_session.session(),
                                     m_completer.chunk(),
@@ -639,7 +684,7 @@ private:
     StandInSession m_session;
     anira::scheduler::InferenceThread m_idle;
     bool m_started = false;
-    Completer m_completer;
+    Completer m_completer{m_shape.m_std};
 };
 
 void measure_completion(Samples& samples,
@@ -715,6 +760,40 @@ void measure_deadline(Samples& samples,
         samples.add(shape, "deadline", condition("deadline_ms", deadline_ms), "us", overshoot_us);
     }
 }
+
+// ---- std_spin --------------------------------------------------------------------------
+
+#if defined(__GLIBCXX__)
+/// How long libstdc++'s timed semaphore wait spins before its backoff policy first reads the
+/// clock (see the file's comment): __atomic_spin's 16 rounds of the semaphore's load, then a
+/// CPU pause hint in rounds 1 to 12 on x86_64 and a sched_yield in every other round.
+void measure_std_spin(Samples& samples, const Shape& shape, const Budget& budget) {
+    constexpr int k_rounds = 16;
+    constexpr int k_relaxed_rounds = 12;  // __atomic_spin_count_relax
+    const std::atomic<int> word{0};
+    std::vector<double> spin_us;
+    const int events = budget.events_for(0.0);
+    spin_us.reserve(static_cast<size_t>(events));
+    for (int event = -k_warmup_events; event < events; ++event) {
+        const Clock::time_point start = Clock::now();
+        for (int round = 0; round < k_rounds; ++round) {
+            if (word.load(std::memory_order::acquire) != 0) { break; }
+#if defined(__x86_64__)
+            if (round < k_relaxed_rounds) {
+                __builtin_ia32_pause();
+                continue;
+            }
+#endif
+            sched_yield();
+        }
+        const Clock::time_point end = Clock::now();
+        if (event >= 0) {
+            spin_us.push_back(static_cast<double>((end - start).count()) / k_ns_per_us);
+        }
+    }
+    samples.add(shape, "std_spin", condition("rounds", k_rounds), "us", spin_us);
+}
+#endif
 
 // ---- idle_cpu --------------------------------------------------------------------------
 
@@ -796,7 +875,8 @@ void usage() {
         stderr,
         "usage: anira_backoff_probe [--shape S]... [options]\n"
         "  --shape S          immediate:paused:yield:first_sleep_us:factor:cap_us, 'library'\n"
-        "                     (the library's schedule) or 'blocking' (the reference);\n"
+        "                     (the library's schedule), 'blocking' (the reference) or 'std'\n"
+        "                     (the driver-thread wait on std::binary_semaphore);\n"
         "                     default: library and blocking\n"
         "  --metrics LIST     of pickup,completion,deadline,idle (default all)\n"
         "  --gaps MS,...      pickup's idle gaps (default 0,0.1,1,10,100,1000)\n"
@@ -931,16 +1011,22 @@ int run(const Options& options) {
                          round + 1,
                          budget.m_rounds,
                          shape.m_name.c_str());
-            if (options.m_pickup) { measure_pickup(samples, shape, options.m_gaps, budget); }
+            // The std shape is a driver-thread wait alone: no inference thread waits on it.
+            if (options.m_pickup && !shape.m_std) {
+                measure_pickup(samples, shape, options.m_gaps, budget);
+            }
             if (options.m_completion) {
                 measure_completion(samples, shape, options.m_after, budget);
             }
             if (options.m_deadline) {
                 measure_deadline(samples, shape, options.m_deadlines, budget);
             }
-            if (options.m_idle) {
+            if (options.m_idle && !shape.m_std) {
                 measure_idle(samples, shape, options.m_idle_threads, idle_seconds);
             }
+#if defined(__GLIBCXX__)
+            if (shape.m_std) { measure_std_spin(samples, shape, budget); }
+#endif
         }
     }
     samples.write(csv);

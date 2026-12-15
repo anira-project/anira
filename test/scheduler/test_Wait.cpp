@@ -192,7 +192,7 @@ TEST_P(WaitForChunk, ADeadlineThatPassedGivesUpWithoutASemaphoreCall) {
 
 // A wait that began before its chunk completed ends when the chunk completes: under the wait
 // driver_wait BLOCKING the driver thread sleeps on the chunk's semaphore (its WAITER bit, one
-// release), under SPIN_BACKOFF it polls the word (no semaphore call at all).
+// release at most), under SPIN_BACKOFF it polls the word (no semaphore call at all).
 TEST_P(WaitForChunk, AWaitEndsWhenItsChunkCompletes) {
     WaitRig rig(GetParam());
     ASSERT_NE(rig.m_session, nullptr);
@@ -219,7 +219,11 @@ TEST_P(WaitForChunk, AWaitEndsWhenItsChunkCompletes) {
     EXPECT_TRUE(registered) << "the wait never registered as the chunk's waiter";
     EXPECT_FALSE(returned_early) << "the wait returned before its chunk completed";
     EXPECT_EQ(outcome, Core::WaitOutcome::Done);
-    EXPECT_EQ(chunk->m_completion.semaphore().releases(), sleeps ? 1U : 0U);
+    // One release at most under BLOCKING: the wait sleeps in slices (k_wait_slice), and a chunk
+    // that completes between two of them, after the waiter withdrew its WAITER bit and before it
+    // set it again, completes without a release; the next slice's registration sees DONE.
+    EXPECT_LE(chunk->m_completion.semaphore().releases(), sleeps ? 1U : 0U);
+    if (sleeps) { EXPECT_GE(chunk->m_completion.semaphore().waits(), 1U) << "it slept"; }
     if (!sleeps) { EXPECT_EQ(chunk->m_completion.semaphore().waits(), 0U); }
     EXPECT_EQ(Core::collect_next(rig.m_session, Core::k_no_wait), Core::Collect::Collected);
 }
