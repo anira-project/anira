@@ -2,8 +2,13 @@
 #include <chrono>
 #include <vector>
 
+#include "../support/timed_waits.h"
 #include "gtest/gtest.h"
 #include "utils/Backoff.h"
+
+#if defined(_WIN32)
+#include "utils/HighResolutionTimer.h"
+#endif
 
 using anira::detail::Backoff;
 using anira::detail::BackoffSchedule;
@@ -12,8 +17,9 @@ using std::chrono::microseconds;
 using std::chrono::nanoseconds;
 
 // The steps of a Backoff by counts: how many pauses each phase takes and the sleeps of the last
-// phase, in order (Backoff::next_sleep() before each pause). Nothing here reads a clock; the
-// last phase's pauses do sleep, for the few microseconds the schedules below ask for.
+// phase, in order (Backoff::next_sleep() before each pause). Nothing here reads a clock but
+// AOneMillisecondSleepEndsCloseToIt; the last phase's pauses do sleep, for the few microseconds
+// the schedules below ask for.
 
 namespace {
 
@@ -71,6 +77,39 @@ TEST(Backoff, AFactorOfOneSleepsTheFirstSleepEveryTime) {
     Backoff capped(
         BackoffSchedule{.m_first_sleep = microseconds(9), .m_factor = 2, .m_cap = microseconds(5)});
     EXPECT_EQ(sleeps(capped, 2), std::vector<nanoseconds>(2, microseconds(5)));
+}
+
+// A sleep of the last phase (detail::sleep_for) lasts at least about its time, and on Windows, on
+// the thread's high-resolution timer (as an inference thread has one), ends close to it instead
+// of on the system's 15.6 ms tick (#282). One of the three bounds on a time in the suites (the
+// others: SemaphoreTest.TryAcquireUntilEndsCloseToItsDeadline,
+// WaitForChunkWindows.ASpinWaitSleepsOnTheSessionsTimer), so a loose one: the shortest of 11
+// sleeps of 1 ms under 8 ms, which a tick-bound sleep (15-16 ms each) never meets, so the case
+// fails on Windows without the timer (test/support/timed_waits.h says how the sleeps are timed).
+// Where Windows has no high-resolution timer (before Windows 10 1803) only the lower bound holds.
+TEST(Backoff, AOneMillisecondSleepEndsCloseToIt) {
+    constexpr int k_sleeps = 11;
+    constexpr auto k_sleep = std::chrono::milliseconds(1);
+#if defined(_WIN32)
+    anira::detail::HighResolutionTimer timer;
+    ASSERT_TRUE(timer.valid());
+    const anira::detail::HighResolutionTimer::ThreadScope scope(timer);
+#endif
+    Backoff backoff(BackoffSchedule{.m_first_sleep = k_sleep, .m_factor = 1, .m_cap = k_sleep});
+    ASSERT_TRUE(backoff.in_last_phase());
+    const std::vector<nanoseconds> slept = anira_test::timed_waits(
+        k_sleeps,
+        [&](std::chrono::steady_clock::time_point /*start*/) { backoff.pause(); });
+    const nanoseconds median = slept[k_sleeps / 2];
+    // The high-resolution timer's due time is in the system's interrupt time, which may run a
+    // little apart from the steady clock: a tenth of the sleep of slack below.
+    EXPECT_GE(median, k_sleep - microseconds(100));
+#if defined(_WIN32)
+    if (timer.is_high_resolution()) {
+        EXPECT_LT(slept.front(), std::chrono::milliseconds(8))
+            << "the sleep ended on the system's timer tick, not on the high-resolution timer";
+    }
+#endif
 }
 
 // A default Backoff runs the library's schedule: its spin phases, then its first sleep, each

@@ -542,10 +542,11 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
   ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore, in the
   operating system's own wait on Linux, Android and Apple platforms (a completion ends it at
-  once, the deadline as late as the kernel's timer allows); on Windows until #282 a timed wait
-  ends on the system timer's tick past its deadline. ``ANIRA_WAIT_SPIN_BACKOFF``, the
-  default on WebAssembly, polls the inference's completion word with the backoff and never
-  sleeps past the deadline. ``Hard{}`` leaves it unset
+  once, the deadline as late as the kernel's timer allows), on Windows on a high-resolution
+  timer of the semaphore's, about half a millisecond past its deadline.
+  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, polls the inference's completion word
+  with the backoff and never sleeps past the deadline (on Windows its sleeps end on the session's
+  high-resolution timer). ``Hard{}`` leaves it unset
   (``std::nullopt``), which keeps the platform's default; ``hard()`` reads the stored one back.
   How the inference threads wait for work is the context's (:doc:`context`).
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per

@@ -199,9 +199,15 @@ The backoff probe
 -----------------
 
 ``anira_backoff_probe`` (``test/scheduler/backoff_probe.cpp``) measures what a backoff schedule
-(``src/utils/Backoff.h``) gives and costs on the machine it runs on. The suites never measure a
-time, so it is no test and has no ctest entry; it is built with every desktop test tree. A shape
-is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
+(``src/utils/Backoff.h``) gives and costs on the machine it runs on. The suites hold no
+measurement: three cases bound a time, loosely, where Windows would otherwise end it on its
+15.6 ms timer tick (``Backoff.AOneMillisecondSleepEndsCloseToIt``,
+``SemaphoreTest.TryAcquireUntilEndsCloseToItsDeadline`` and
+``WaitForChunkWindows.ASpinWaitSleepsOnTheSessionsTimer``, the shortest of 11 sleeps or waits of
+1 ms under 8 ms on Windows, timed on a time-critical thread behind one untimed wait;
+``test/support/timed_waits.h`` says why), and nothing ranks one schedule against another. So the
+probe is no test and has no ctest entry; it is built with every desktop test tree. A shape is
+spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
 driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``, asleep on the chunk's semaphore,
 ``anira::Semaphore``). ``std`` is the driver-thread wait on ``std::binary_semaphore`` instead,
@@ -226,13 +232,21 @@ Each event's gap, delay or deadline is its condition's value times a factor draw
 [0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
 about 100 µs with the kernel's timer slack, and ends right at a 0.1 ms gap every time).
 
+The CPU figures come from the thread's and the process's CPU clocks. Windows counts those at its
+timer's tick, to whichever thread the tick finds running, so there the probe counts the threads'
+cycles (``QueryThreadCycleTime``, ``QueryProcessCycleTime``) and turns them into time at the rate
+a busy thread shows when the probe starts; the CSV's first line names that rate and whether the
+probe thread's timer is a high-resolution one. Windows gives no clock for the cycle count, so its
+figures rank schedules on one machine and compare loosely with other machines'.
+
 The driver-thread wait is the scheduler's own, ``Core::wait_for_chunk``, over a chunk of a stand-in
 session whose ``driver_wait`` is the shape's (``ANIRA_WAIT_SPIN_BACKOFF`` with the shape's schedule,
 every sleep no longer than the time left to the deadline); an idle inference thread parked on
 ``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile. The probe is built with the tests, and so
 against a library with its test seams (``ANIRA_TEST_SEAMS``): a spin there adds one relaxed
 increment of the process's poll count per look at the word, which the library a host links does
-not. Build it optimised; the engines do not matter:
+not. On Windows the wait sleeps on the stand-in session's high-resolution timer, as a host's
+driver thread does on its session's. Build it optimised; the engines do not matter:
 
 .. code-block:: bash
 

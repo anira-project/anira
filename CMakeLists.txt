@@ -435,6 +435,15 @@ target_sources(anira_objects
 
         # System
 )
+# Windows: the high-resolution timer the backoff's sleeps and the semaphore's timed wait end by
+# (src/utils/HighResolutionTimer.h), and the native semaphore's kernel wait over it
+# (src/utils/NativeSemaphore.h, KernelWait). Every line of the two files is Windows code, so
+# another platform does not compile them.
+if(TANH_OPERATING_SYSTEM STREQUAL "Windows")
+    target_sources(anira_objects PRIVATE
+        src/utils/HighResolutionTimer.cpp
+        src/utils/WindowsKernelWait.cpp)
+endif()
 
 # include the public headers of the anira library in the top-level project include directory
 target_include_directories(anira_objects

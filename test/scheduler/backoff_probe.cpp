@@ -1,6 +1,7 @@
 /*
  * anira_backoff_probe: what a backoff schedule (src/utils/Backoff.h) gives and costs on the
- * machine it runs on. Not a test (the suites never measure a time) and not registered with
+ * machine it runs on. Not a test (the suites measure nothing; their three bounds on a time on
+ * Windows, a sleep's, a timed wait's and a spin wait's, are loose) and not registered with
  * ctest: a measurement, run by hand (contributing/testing.rst) and by the dispatch of
  * build_benchmark.yml on the CI's images. It writes one CSV row per shape, metric and condition.
  *
@@ -38,6 +39,10 @@
  *               __atomic_spin), the time that decides whether that wait reaches its futex
  *               (src/utils/NativeSemaphore.h says how, #281).
  *
+ * The CPU clocks are the thread's and the process's (CLOCK_THREAD_CPUTIME_ID and
+ * CLOCK_PROCESS_CPUTIME_ID); on Windows, whose CPU times count at the timer's tick, their cycle
+ * counts at the rate a busy thread shows (cycles_per_ns(), in the CSV's comment).
+ *
  * Each event's gap, delay or deadline is its condition's times a factor drawn from [0.5, 1.5),
  * so that no fixed time locks onto a schedule's grid of wake-ups.
  *
@@ -48,7 +53,10 @@
  * session whose contract's driver_wait is the shape's: SPIN_BACKOFF with the shape's schedule
  * (each sleep the schedule's or the time left to the deadline, whichever is shorter), BLOCKING
  * for the reference. An idle inference thread parked on ANIRA_WAIT_BLOCKING keeps a loop
- * active meanwhile (a wait without one ends at once) and costs no CPU.
+ * active meanwhile (a wait without one ends at once) and costs no CPU. On Windows the spin
+ * wait sleeps on the stand-in session's high-resolution timer, which the wait installs as the
+ * shipped one does (src/utils/HighResolutionTimer.h), and the probe's own waits between events
+ * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
 #include <concurrentqueue.h>
@@ -102,6 +110,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+
+#include "utils/HighResolutionTimer.h"
 #else
 #include <time.h>  // NOLINT(modernize-deprecated-headers) clock_gettime and its clocks are POSIX
 #endif
@@ -149,27 +159,50 @@ private:
 // ---- clocks ----------------------------------------------------------------------------
 
 #if defined(_WIN32)
-int64_t filetime_ns(const FILETIME& time) {
-    const auto ticks = (static_cast<uint64_t>(time.dwHighDateTime) << 32U) | time.dwLowDateTime;
-    return static_cast<int64_t>(ticks) * 100;  // FILETIME counts 100 ns
+// Windows counts a thread's CPU times (GetThreadTimes, GetProcessTimes) at its timer's tick, to
+// the thread the tick finds running: a thread that sleeps between ticks shows none, so the
+// figures said nothing (0 to 0.3 %, #282). The cycle counts (QueryThreadCycleTime,
+// QueryProcessCycleTime) are kept at every switch, and a busy thread's rate turns them into time.
+
+/// The cycles one nanosecond of a busy thread counts: the most of five spins of 20 ms on the
+/// calling thread (a preemption lowers a window's rate, never raises it). Windows gives no clock
+/// for the count, so the figures it makes are % of a core at that rate.
+double cycles_per_ns() {
+    static const double rate = [] {
+        constexpr int k_windows = 5;
+        constexpr nanoseconds k_window = std::chrono::milliseconds(20);
+        double best = 0.0;
+        for (int window = 0; window < k_windows; ++window) {
+            ULONG64 cycles_before = 0;
+            QueryThreadCycleTime(GetCurrentThread(), &cycles_before);
+            const Clock::time_point start = Clock::now();
+            Clock::time_point now = start;
+            while (now - start < k_window) { now = Clock::now(); }
+            ULONG64 cycles_after = 0;
+            QueryThreadCycleTime(GetCurrentThread(), &cycles_after);
+            const auto spun = std::chrono::duration_cast<nanoseconds>(now - start);
+            best = std::max(best,
+                            static_cast<double>(cycles_after - cycles_before) /
+                                static_cast<double>(spun.count()));
+        }
+        return best;
+    }();
+    return rate;
 }
-/// The CPU time of the calling thread. Windows counts it at the scheduler's tick.
+int64_t cycles_ns(ULONG64 cycles) {
+    return static_cast<int64_t>(static_cast<double>(cycles) / cycles_per_ns());
+}
+/// The CPU time of the calling thread, by its cycles.
 int64_t thread_cpu_ns() {
-    FILETIME created{};
-    FILETIME exited{};
-    FILETIME kernel{};
-    FILETIME user{};
-    GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user);
-    return filetime_ns(kernel) + filetime_ns(user);
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return cycles_ns(cycles);
 }
-/// The CPU time of every thread of the process.
+/// The CPU time of every thread of the process, by their cycles.
 int64_t process_cpu_ns() {
-    FILETIME created{};
-    FILETIME exited{};
-    FILETIME kernel{};
-    FILETIME user{};
-    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
-    return filetime_ns(kernel) + filetime_ns(user);
+    ULONG64 cycles = 0;
+    QueryProcessCycleTime(GetCurrentProcess(), &cycles);
+    return cycles_ns(cycles);
 }
 #else
 int64_t timespec_ns(const timespec& time) {
@@ -192,10 +225,11 @@ int64_t process_cpu_ns() {
 #endif
 
 /// Waits until `until`, by a sleep that ends k_spin_margin early and a spin, so that the probe's
-/// own waits end where they should whatever the OS's sleep does.
+/// own waits end where they should whatever the OS's sleep does (the library's sleep: on
+/// Windows on the probe thread's high-resolution timer, see run()).
 void wait_until(Clock::time_point until) {
     const Clock::time_point now = Clock::now();
-    if (until - now > k_spin_margin) { std::this_thread::sleep_until(until - k_spin_margin); }
+    if (until - now > k_spin_margin) { anira::detail::sleep_for(until - k_spin_margin - now); }
     while (Clock::now() < until) {}
 }
 
@@ -996,11 +1030,23 @@ int run(const Options& options) {
     // priority where the system grants it (the inference threads ask for it too).
     const bool realtime =
         thl::core::Thread::set_current_priority(thl::core::ThreadPriority::RealTime);
+#if defined(_WIN32)
+    // Windows: the probe thread sleeps on a high-resolution timer of its own, as an inference
+    // thread does (InferenceThread::run_loop): the driver-thread spin wait's sleeps and the
+    // probe's own waits end close to their time, not on the 15.6 ms tick.
+    anira::detail::HighResolutionTimer timer;
+    const anira::detail::HighResolutionTimer::ThreadScope timer_scope(timer);
+    const std::string platform =
+        std::string("; high-resolution timer ") + (timer.is_high_resolution() ? "yes" : "no") +
+        "; cpu clock: cycles at " + std::to_string(cycles_per_ns()) + " per ns";
+#else
+    const std::string platform;
+#endif
     Csv csv(file, options.m_machine);
     csv.comment("anira_backoff_probe; hardware threads " +
                 std::to_string(std::thread::hardware_concurrency()) + "; real-time priority " +
                 (realtime ? "granted" : "denied") + "; library schedule " +
-                spell(anira::detail::k_backoff_schedule));
+                spell(anira::detail::k_backoff_schedule) + platform);
     const Budget& budget = options.m_budget;
     const double idle_seconds = options.m_idle_seconds / budget.m_rounds;
     Samples samples;
