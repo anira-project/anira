@@ -125,9 +125,9 @@ inline load and its verdict, hybrid's delay and verdict, ``auto``'s time rule. I
 sequence of them never misses (:ref:`usage-execution`). The step is in anchor elements, finite,
 above 0 and at most the range's width (``ANIRA_ERROR_INVALID_ARGUMENT`` from the setter,
 ``ANIRA_ERROR_JSON`` from a contract file, ``ANIRA_ERROR_CONFIG`` at prepare for a range patched
-narrower since); a fixed block ignores it. ``0``, the default, declares none: the blocks between
-the ends are whole samples of the finest stream (whole samples of the anchor for hybrid's figures),
-and the worker's latency counts every such block from one sample up, as before the step existed,
+narrower since, or for blocks and a step without a common denominator of at most 2^31 per hop);
+a fixed block, and two ends a relative 1e-6 apart, ignore it. ``0``, the default, declares none:
+the blocks between the ends are whole samples of the finest stream, and the worker's latency counts every such block from one sample up, as before the step existed,
 so a range of fractional blocks without a step counts only its two ends and the whole samples
 between them. Declared with a step of one sample where the anchor is the finest stream, a range
 from one sample gives the same figures as without it; from a larger smallest block the worker's
