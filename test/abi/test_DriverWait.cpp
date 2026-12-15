@@ -424,10 +424,10 @@ class DriverWaitCombination : public ::testing::TestWithParam<Combination> {};
 
 // A wait that began before its inference completed ends at the completion, for the ordinary
 // entry under the ratio and for a twin with a finite timeout alike: the call delivers its block.
-// A BLOCKING driver slept on the chunk's semaphore, woken by the completion's one release; a
-// SPIN_BACKOFF driver touched no semaphore. The stream then runs on, every block its own
-// inference, which the inference threads pick up under the context's strategy (the engine's
-// calls counted).
+// A BLOCKING driver slept on the chunk's semaphore, woken by the completion's one release (or
+// by its next slice, for a completion between two slices); a SPIN_BACKOFF driver touched no
+// semaphore. The stream then runs on, every block its own inference, which the inference threads
+// pick up under the context's strategy (the engine's calls counted).
 TEST_P(DriverWaitCombination, AWaitEndsAtTheCompletion) {
     const Combination combination = GetParam();
     WaitRig rig(combination);
@@ -451,7 +451,12 @@ TEST_P(DriverWaitCombination, AWaitEndsAtTheCompletion) {
         EXPECT_EQ(block.m_out, ramp(static_cast<size_t>(entered))) << "its own inference";
         if (blocking) {
             EXPECT_GT(rig.waits(), waits) << "asleep on the semaphore";
-            EXPECT_EQ(rig.releases(), releases + 1) << "one release, for the registered waiter";
+            // One release at most, not exactly one: the wait sleeps in slices (k_wait_slice),
+            // and a completion between two of them, after the waiter withdrew its WAITER bit and
+            // before it set it again, finds no waiter and releases nothing; the next slice's
+            // registration reads DONE (on Windows both ends fall on one timer tick, so it is
+            // common there).
+            EXPECT_LE(rig.releases(), releases + 1) << "one release at most, for the waiter";
             EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polls nothing";
         } else {
             EXPECT_EQ(rig.waits(), waits) << "a spin touches no semaphore";
@@ -810,7 +815,11 @@ TEST_P(HybridDriverWaitCombination, AWaitEndsAtTheHelpersCompletion) {
         EXPECT_EQ(block.m_out, hybrid_block(index)) << "its own inferences";
         if (blocking) {
             EXPECT_GT(rig.waits(), waits) << "asleep on the semaphore";
-            EXPECT_GT(rig.releases(), releases) << "released for the registered waiter";
+            // A release only for a waiter that slept, and none at all for a completion between
+            // two of the wait's slices (k_wait_slice), which finds no waiter registered; the next
+            // slice's registration reads DONE.
+            EXPECT_LE(rig.releases() - releases, rig.waits() - waits)
+                << "a release without a sleeping waiter";
             EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polls nothing";
         } else {
             EXPECT_EQ(rig.waits(), waits) << "a spin touches no semaphore";
