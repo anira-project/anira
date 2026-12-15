@@ -1228,12 +1228,11 @@ TEST(AbiPrepare, ThePlanReportIsLoggedAtInfo) {
                 const char* mover = row.moved_by == ANIRA_MOVER_ANIRA    ? "anira"
                                     : row.moved_by == ANIRA_MOVER_ENGINE ? "the engine"
                                                                          : "none";
-                const std::string line = plan + (is_input ? "input " : "output ") +
-                                         std::to_string(slot) + " '" + names.at(slot) +
-                                         "': host -> host, edge " + edge + " (allocate " + edge +
-                                         "), moved by " + mover +
-                                         ", wait spin_backoff, recipe host, dtype float32, ring " +
-                                         (slot == 0 ? "float32" : "none");
+                const std::string line =
+                    plan + (is_input ? "input " : "output ") + std::to_string(slot) + " '" +
+                    names.at(slot) + "': host -> host, edge " + edge + " (allocate " + edge +
+                    "), moved by " + mover + ", wait blocking, recipe host, dtype float32, ring " +
+                    (slot == 0 ? "float32" : "none");
                 EXPECT_EQ(count_records(collector, line.c_str(), "native"), 1U) << line;
             }
         }

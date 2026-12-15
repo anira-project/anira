@@ -13,6 +13,7 @@
 #include <tanh/core/threading/Thread.h>
 #endif
 
+#include "../utils/Backoff.h"
 #include "SessionElement.h"
 #ifdef __x86_64__
 #include <immintrin.h>
@@ -79,9 +80,13 @@ public:
      *                      empty (anira_wait_strategy: spin with backoff, or block on
      *                      the queue's semaphore). Ignored on WebAssembly builds,
      *                      where an idle Wasm Worker parks on the wake word.
+     * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()):
+     *                the library's own for every thread anira makes; the backoff probe
+     *                (test/scheduler/backoff_probe.cpp) passes the one it measures.
      */
     InferenceThread(InferenceQueue& next_inference,
-                    anira_wait_strategy wait_strategy = ANIRA_WAIT_SPIN_BACKOFF);
+                    anira_wait_strategy wait_strategy = ANIRA_WAIT_SPIN_BACKOFF,
+                    const detail::BackoffSchedule& backoff = detail::k_backoff_schedule);
 
     ~InferenceThread();
 
@@ -222,6 +227,17 @@ public:
     static unsigned int get_num_loop_active();
 
     /**
+     * @brief How often an idle thread of the process waited for work, by strategy (test seams)
+     *
+     * num_blocking_waits() counts the waits on the job queue's semaphore (ANIRA_WAIT_BLOCKING,
+     * natively), num_spin_waits() the backoffs whose first look found no job
+     * (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test sees which strategy
+     * the context's pool runs. One relaxed increment per wait, none per job that was waiting.
+     */
+    static uint64_t num_blocking_waits() noexcept;
+    static uint64_t num_spin_waits() noexcept;
+
+    /**
      * @brief Number of inferences in flight in the process right now.
      *
      * A thread holds one from the moment it dequeued a job until it is done with it and with
@@ -269,18 +285,13 @@ public:
 
 private:
     /**
-     * @brief Implements exponential backoff strategy for CPU optimization
+     * @brief The spin-with-backoff wait for work: runs one job, or returns at a stop.
      *
-     * Applies an exponential backoff algorithm to reduce CPU usage when the
-     * inference queue is empty or during periods of low activity. This helps
-     * maintain system responsiveness while avoiding unnecessary CPU consumption.
-     *
-     * The backoff strategy includes platform-specific optimizations such as
-     * x86_64 pause instructions for efficient busy-waiting.
-     *
-     * @param iterations Array containing backoff iteration counts and parameters
+     * Retries the dequeue (execute()) with a detail::Backoff of the thread's schedule
+     * (m_backoff) between two empty looks, until a job ran or the thread is told to stop. On
+     * WebAssembly the last phase parks on the wake word instead (notify_work()).
      */
-    void exponential_backoff(std::array<int, 2> iterations);
+    void exponential_backoff();
 
 #ifndef __EMSCRIPTEN__
     /**
@@ -409,6 +420,7 @@ private:
     InferenceData m_inference_data;       ///< Current inference data being processed by this thread
     anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for new work when the queue
                                           ///< is empty
+    detail::BackoffSchedule m_backoff;    ///< The schedule of exponential_backoff()
 
     // The thread counters (see get_num_active_threads()) are defined in
     // InferenceThread.cpp rather than as inline static members: an exported inline
