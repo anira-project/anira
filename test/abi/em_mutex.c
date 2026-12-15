@@ -8,12 +8,14 @@
  * the context registry under capi's (after one round alone, which creates the core's state).
  * With stub mutexes (the no-pthread libraries of emsdk 4,
  * which lock nothing) the two edit those vectors at once. Every call must succeed, and the core
- * must be empty again afterwards. Then one round on a Wasm Worker, the kind of thread AniraWeb's
- * inference threads and its audio worklet are: pthread_self() is 0 there, so the thread's
- * std::thread::id is the id of no thread, the value an owner check stores for "nobody holds it".
- * Its prepare and destroy must not take it for the holder of the handler's control lock or of
- * the core's lifecycle lock (anira::detail::ThreadIdentity): they go through like the main
- * thread's. Exit code 0 on success; every failed check prints one line.
+ * must be empty again afterwards. Then a control entry on a Wasm Worker, the kind of thread
+ * AniraWeb's inference threads and its audio worklet are: pthread_self() is 0 there, so the
+ * thread's std::thread::id is the id of no thread, the value an owner check stores for "nobody
+ * holds it". anira_handler_add_variant on an unprepared handler the main thread made (a call that
+ * waits for nothing: a blocking wait aborts a Wasm Worker in this ASSERTIONS build) must not take
+ * the Worker for the holder of the handler's control lock (anira::detail::ThreadIdentity): it
+ * adds the variant as the main thread would. Exit code 0 on success; every failed check prints
+ * one line.
  */
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
@@ -36,7 +38,11 @@
 static atomic_int s_failures = 0;
 /* Both threads start their rounds together. */
 static atomic_int s_ready = 0;
-/* The Wasm Worker's round is done. */
+/* The Wasm Worker's call: what it calls on, what it got back, and that it is done. */
+static anira_handler* s_worker_handler = NULL;
+static anira_model_config* s_worker_model = NULL;
+static atomic_int s_worker_status = -1;
+static atomic_uint s_worker_variant = 99u;
 static atomic_int s_worker_done = 0;
 
 static void fail(const char* what, anira_status status, const anira_error* err) {
@@ -67,17 +73,19 @@ static anira_status ANIRA_CALL copy_engine(const anira_engine_ctx* ctx,
         }                                    \
     } while (0)
 
+/* The model of every handler of this test: a mono stream of 128 samples on the C engine. */
+static const char k_json[] =
+    "{\"models\": [{\"engine\": \"" MUTEX_ENGINE_ID
+    "\", \"path\": \"never-opened.bin\"}],"
+    " \"inputs\": [{\"name\": \"in\", \"dtype\": \"float32\", \"role\": \"streamed\","
+    " \"axes\": [[\"batch\", 1], [\"channel\", 1], [\"time\", 128]],"
+    " \"window\": {\"min\": 128, \"max\": 128}}],"
+    " \"outputs\": [{\"name\": \"out\", \"dtype\": \"float32\", \"role\": \"streamed\","
+    " \"axes\": [[\"batch\", 1], [\"channel\", 1], [\"time\", 128]],"
+    " \"window\": {\"min\": 128, \"max\": 128}}]}";
+
 /* One round: everything a host builds for one handler, prepared, then destroyed. */
 static void round_trip(void) {
-    static const char k_json[] =
-        "{\"models\": [{\"engine\": \"" MUTEX_ENGINE_ID
-        "\", \"path\": \"never-opened.bin\"}],"
-        " \"inputs\": [{\"name\": \"in\", \"dtype\": \"float32\", \"role\": \"streamed\","
-        " \"axes\": [[\"batch\", 1], [\"channel\", 1], [\"time\", 128]],"
-        " \"window\": {\"min\": 128, \"max\": 128}}],"
-        " \"outputs\": [{\"name\": \"out\", \"dtype\": \"float32\", \"role\": \"streamed\","
-        " \"axes\": [[\"batch\", 1], [\"channel\", 1], [\"time\", 128]],"
-        " \"window\": {\"min\": 128, \"max\": 128}}]}";
     anira_error err = ANIRA_ERROR_INIT;
     anira_context_config* config = NULL;
     anira_context* context = NULL;
@@ -135,10 +143,73 @@ static void* second_thread(void* arg) {
     return NULL;
 }
 
-/* One round on a Wasm Worker, its prepare and destroy among them. */
-static void worker_round(void) {
-    round_trip();
+/* On the Wasm Worker: a variant added to the main thread's unprepared handler. */
+static void worker_add(void) {
+    uint32_t variant = 99u;
+    const anira_status status =
+        anira_handler_add_variant(s_worker_handler, s_worker_model, &variant, NULL);
+    atomic_store(&s_worker_variant, variant);
+    atomic_store(&s_worker_status, (int)status);
     atomic_store(&s_worker_done, 1);
+}
+
+/* An unprepared handler, made on the main thread, takes a variant from a Wasm Worker while
+   nobody holds its control lock. */
+static void check_worker_control_entry(void) {
+    anira_error err = ANIRA_ERROR_INIT;
+    anira_context_config* config = NULL;
+    anira_context* context = NULL;
+    anira_model_config* model = NULL;
+    anira_pipeline* pipeline = NULL;
+    anira_custom_engine* engine = NULL;
+    anira_handler* handler = NULL;
+    anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+    desc.flags = ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL;
+    desc.process = copy_engine;
+
+    REQUIRE(anira_context_config_create(&config, &err), "anira_context_config_create");
+    REQUIRE(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
+            "anira_context_config_set_threads");
+    REQUIRE(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
+            "anira_context_config_set_log_drain");
+    REQUIRE(anira_context_create(config, &context, &err), "anira_context_create");
+    REQUIRE(anira_model_config_from_json(k_json, sizeof k_json - 1, NULL, &model, &err),
+            "anira_model_config_from_json");
+    REQUIRE(anira_model_config_from_json(k_json, sizeof k_json - 1, NULL, &s_worker_model, &err),
+            "anira_model_config_from_json");
+    REQUIRE(anira_pipeline_create(&pipeline, &err), "anira_pipeline_create");
+    const anira_model_config* variants[1] = {model};
+    REQUIRE(anira_pipeline_add_inference(pipeline, variants, 1, NULL, 0, &err),
+            "anira_pipeline_add_inference");
+    REQUIRE(anira_custom_engine_create(MUTEX_ENGINE_ID, &desc, &engine, &err),
+            "anira_custom_engine_create");
+    REQUIRE(anira_pipeline_add_engine(pipeline, engine, &err), "anira_pipeline_add_engine");
+    REQUIRE(anira_handler_create(context, pipeline, &handler, &err), "anira_handler_create");
+    s_worker_handler = handler;
+    const emscripten_wasm_worker_t worker = emscripten_malloc_wasm_worker(1u << 20);
+    if (worker == 0) {
+        printf("FAILED: emscripten_malloc_wasm_worker\n");
+        atomic_fetch_add(&s_failures, 1);
+        goto done;
+    }
+    emscripten_wasm_worker_post_function_v(worker, worker_add);
+    while (atomic_load(&s_worker_done) == 0) {}
+    if (atomic_load(&s_worker_status) != (int)ANIRA_OK || atomic_load(&s_worker_variant) != 1u) {
+        printf(
+            "FAILED: anira_handler_add_variant on a Wasm Worker: %s, variant %u (the Worker "
+            "was taken for the holder of the handler's control lock)\n",
+            anira_status_string((anira_status)atomic_load(&s_worker_status)),
+            atomic_load(&s_worker_variant));
+        atomic_fetch_add(&s_failures, 1);
+    }
+done:
+    anira_handler_destroy(handler);
+    anira_custom_engine_destroy(engine);
+    anira_pipeline_destroy(pipeline);
+    anira_model_config_destroy(s_worker_model);
+    anira_model_config_destroy(model);
+    anira_context_destroy(context);
+    anira_context_config_destroy(config);
 }
 
 int main(void) {
@@ -159,15 +230,8 @@ int main(void) {
     }
     /* A round alone afterwards: the registries the two edited are intact. */
     round_trip();
-    /* A round on a Wasm Worker, while nobody holds a lock: not refused as a call from inside a
-       control entry, and the core's lifecycle lock taken as on any thread. */
-    const emscripten_wasm_worker_t worker = emscripten_malloc_wasm_worker(1u << 20);
-    if (worker == 0) {
-        printf("FAILED: emscripten_malloc_wasm_worker\n");
-        return 1;
-    }
-    emscripten_wasm_worker_post_function_v(worker, worker_round);
-    while (atomic_load(&s_worker_done) == 0) {}
+    /* A control entry on a Wasm Worker, while nobody holds the handler's control lock. */
+    check_worker_control_entry();
     const int failures = atomic_load(&s_failures);
     printf("%s: %d rounds on each of two threads, %d failed check(s)\n",
            failures == 0 ? "PASSED" : "FAILED",
