@@ -2883,12 +2883,17 @@ TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
     rig.m_engine.m_stateful = true;
     ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
 
+    // The gate closes while the driver thread is parked between two calls, so the next block's
+    // call is the one held: a gate closed while the blocks run may come after the last of them.
+    constexpr size_t k_before_hold = 8;
     BackgroundDriver driver(rig.h(), k_hop);
-    driver.step(k_blocks);
-    ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
+    driver.step(k_before_hold);
+    ASSERT_TRUE(driver.wait());
     rig.m_engine.close(1.0F);
+    driver.step(k_blocks - k_before_hold);
     ASSERT_TRUE(wait_for([&] { return rig.m_engine.held_of(1.0F) == 1 && driver.inside_call(); }));
     const size_t held_at = driver.done();
+    ASSERT_EQ(held_at, k_before_hold);
     uint32_t variant = 0;
     ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
     EXPECT_EQ(rig.m_engine.held_of(1.0F), 1) << "the stream's call ended during the add";
