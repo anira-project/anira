@@ -10,7 +10,10 @@
 // order, every pre_process of a call before its inferences, the same samples as worker's at a
 // latency without the queue term, no miss under any block sequence of the range, no clock read
 // and no wait on the success path. Counts, orders, exact streams and thread identities; never a
-// time.
+// time. Its real-time proof (#267): the run of realtime_run.h inline on a real-time-safe engine
+// and on the repository's registered engines that promise it, and worker's wait under a driver
+// ratio, inside RealtimeSanitizer's scope (the desktop-tests-rtsan leg), and the death of an
+// engine that promises and locks in its reset and of a promised hook that allocates.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
@@ -25,6 +28,7 @@
 
 #include <algorithm>
 #include <anira/anira.hpp>
+#include <anira/compat/v2.hpp>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -40,10 +44,13 @@
 #include <thread>
 #include <vector>
 
+#include "../../examples/benchmark/advanced-benchmark/ClearEngine.h"
+#include "../../extras/models/BypassEngine.h"
 #include "../../extras/models/model_files.h"
 #include "../support/log_record_collector.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "realtime_run.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 
@@ -457,6 +464,74 @@ anira_processor_desc resetting_processor(ResettingHook& hook) {
     return processor;
 }
 
+/// A C engine under anira.v2.custom whose process is the pass-through and whose reset locks a
+/// mutex: real-time unsafe on purpose. Its descriptor's flags are the constructor's; the resets
+/// are counted. Declared before the Handler that runs it.
+class LockingResetEngine {
+public:
+    explicit LockingResetEngine(uint32_t flags) {
+        anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+        desc.user_data = this;
+        desc.flags = flags;
+        desc.process = anira_test::passthrough_process;
+        desc.reset = reset_slot;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_custom_engine_create(k_custom, &desc, &m_engine, &err), ANIRA_OK)
+            << err.message;
+    }
+    ~LockingResetEngine() { anira_custom_engine_destroy(m_engine); }
+    LockingResetEngine(const LockingResetEngine&) = delete;
+    LockingResetEngine& operator=(const LockingResetEngine&) = delete;
+    LockingResetEngine(LockingResetEngine&&) = delete;
+    LockingResetEngine& operator=(LockingResetEngine&&) = delete;
+
+    const anira_custom_engine* engine() const noexcept { return m_engine; }
+
+    // What the reset counts through its user data: mutable, so that a const engine counts.
+    mutable std::atomic<int> m_resets{0};
+
+private:
+    static void ANIRA_CALL reset_slot(const anira_engine_ctx* /*ctx*/,
+                                      void* /*prepared*/,
+                                      void* user_data) noexcept {
+        const auto* self = static_cast<const LockingResetEngine*>(user_data);
+        const std::scoped_lock lock(self->m_mutex);
+        self->m_resets.fetch_add(1);
+    }
+
+    mutable std::mutex m_mutex;
+    anira_custom_engine* m_engine = nullptr;
+};
+
+/// An inference hook that allocates (and frees) on every call, real-time unsafe on purpose; it
+/// counts its calls in the std::atomic<int> its user data names.
+anira_status ANIRA_CALL allocating_hook(const anira_processor_ctx* /*ctx*/,
+                                        void* /*prepared*/,
+                                        void* user_data) noexcept {
+    auto* volatile scratch = new (std::nothrow) int(1);
+    delete scratch;
+    static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+    return ANIRA_OK;
+}
+
+/// A processor whose before_inference and after_inference are that hook, counting into `calls`,
+/// with the promise `realtime_phases`.
+anira_processor_desc allocating_hook_processor(std::atomic<int>& calls, uint32_t realtime_phases) {
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &calls;
+    processor.before_inference = allocating_hook;
+    processor.after_inference = allocating_hook;
+    processor.realtime_phases = realtime_phases;
+    return processor;
+}
+
+/// The run of realtime_run.h on `handler` under `run`, without a meter: under RealtimeSanitizer
+/// its check is the process surviving it.
+void take_the_run(anira_test::RunHandler& handler, const anira_test::RunExecution& run) {
+    anira_test::NoMeter meter;
+    anira_test::drive_every_shape(handler, run, meter);
+}
+
 }  // namespace
 
 // ---- the surface -------------------------------------------------------------------------------
@@ -476,7 +551,7 @@ TEST(AbiExecution, TheContractSaysAutoUntilSet) {
         EXPECT_EQ(execution, value) << "the getter returns what was stored";
     }
     ASSERT_EQ(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE), ANIRA_OK);
-    for (const auto value : {3, 7, -1}) {
+    for (const auto value : {3, 7, 0x7ffffffe}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, static_cast<anira_execution>(value)),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
@@ -1034,8 +1109,160 @@ TEST(AbiExecution, OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope) {
             std::vector<float> block = ramp_from(0, k_block);
             static_cast<void>(process_inplace(handler.m_handler, block));
         },
-        "RealtimeSanitizer");
+        "RealtimeSanitizer: unsafe-library-call.*real-time unsafe function `malloc`");
 #endif
+}
+
+// The engine exemption covers an engine's reset as it covers its process: a stateful handler's
+// engine without the flag whose reset locks a mutex runs clean inline (its reset, at each
+// stream's first inference, is outside the scope). On an RTSan build a promise broken inside the
+// scope dies: the same engine with the flag, in its reset at the stream's first inference
+// (pthread_mutex_lock); and inference hooks that promise real-time safety and allocate, at an
+// inline handler's first inference (malloc).
+TEST(AbiExecution, ABrokenRealtimePromiseIsCaught) {
+    const Context context(0);
+    anira::ModelConfig stateful = mono_stream_model();
+    stateful.state(ANIRA_MODEL_STATEFUL);
+    {
+        const LockingResetEngine engine(/*flags=*/0);
+        Handler handler(context, stateful, {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        for (size_t call = 0; call < 4; ++call) {
+            if (call == 2) { anira_handler_reset(handler.m_handler); }
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK) << "call " << call;
+        }
+        EXPECT_EQ(engine.m_resets.load(), 2) << "each stream's first inference";
+    }
+#ifdef ANIRA_WITH_RTSAN
+    const DeathTestStyle threadsafe("threadsafe");
+    EXPECT_DEATH(
+        {
+            const LockingResetEngine engine(ANIRA_ENGINE_FLAG_REALTIME_SAFE);
+            Handler handler(context, stateful, {}, {}, engine.engine());
+            static_cast<void>(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)));
+            std::vector<float> block = ramp_from(0, k_block);
+            static_cast<void>(process_inplace(handler.m_handler, block));
+        },
+        "RealtimeSanitizer: unsafe-library-call.*real-time unsafe function `pthread_mutex_lock`");
+    std::atomic<int> calls{0};
+    const std::array<anira_processor_desc, 1> processors{
+        allocating_hook_processor(calls, k_hook_bits)};
+    EXPECT_DEATH(
+        {
+            RecordingEngine engine;
+            Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+            static_cast<void>(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)));
+            std::vector<float> block = ramp_from(0, k_block);
+            static_cast<void>(process_inplace(handler.m_handler, block));
+        },
+        "RealtimeSanitizer: unsafe-library-call.*real-time unsafe function `malloc`");
+#endif
+}
+
+// A processor phase without its bit in realtime_phases runs outside RealtimeSanitizer's scope on
+// whichever thread runs it, as an engine without the flag does: inference hooks that allocate and
+// promise nothing, legal under worker execution, run clean on the inference threads, every
+// inference calling both (on an RTSan build the hooks' allocations would end the process
+// otherwise, since anira's code around them is checked there). Under inline execution such hooks
+// never run: prepare refuses them (AnInlineHookNeedsItsRealtimeBit).
+TEST(AbiExecution, AnUnpromisedHookRunsOutsideTheScope) {
+    const Context context(2);
+    std::atomic<int> calls{0};
+    RecordingEngine engine;
+    const std::array<anira_processor_desc, 1> processors{
+        allocating_hook_processor(calls, /*realtime_phases=*/0)};
+    Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << handler.m_err.message;
+    for (size_t call = 0; call < 4; ++call) {
+        std::vector<float> block = ramp_from(call * k_block, k_block);
+        const std::array<float*, 1> planes{block.data()};
+        const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+        size_t delivered = 0;
+        EXPECT_EQ(anira_handler_process_wait(handler.m_handler,
+                                             &io,
+                                             0,
+                                             &io,
+                                             0,
+                                             &delivered,
+                                             ANIRA_WAIT_FOREVER),
+                  ANIRA_OK)
+            << "call " << call;
+    }
+    EXPECT_EQ(engine.m_calls.load(), 4);
+    EXPECT_EQ(engine.m_off_driver_calls.load(), 4) << "every inference on an inference thread";
+    EXPECT_EQ(calls.load(), 8) << "both hooks of every inference";
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
+}
+
+// ---- the real-time run (#267) ------------------------------------------------------------------
+
+// The whole inline call inside RealtimeSanitizer's scope: realtime_run.h's run on its engine,
+// which promises real-time safety, through every block shape, the six Hard entries and the four
+// twins from a nonblocking function, with resets, a variant switch from a second thread and Static
+// stores from a third. On an RTSan build an allocation, a lock or a blocking call anywhere in it
+// ends the process. On every build no call fails or misses, and every phase of the processor, the
+// engine's process and its reset (each stream's first inference, each switch) ran.
+TEST(AbiExecution, TheInlineRunIsRealtimeSafe) {
+    const Context context(0);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
+    take_the_run(handler, {.m_execution = ANIRA_EXECUTION_INLINE});
+    EXPECT_GT(engine.m_calls.load(), 0);
+    EXPECT_GT(engine.m_resets.load(), 0);
+    EXPECT_GT(counts.m_pre_process.load(), 0);
+    EXPECT_GT(counts.m_post_process.load(), 0);
+    EXPECT_GT(counts.m_before_inference.load(), 0);
+    EXPECT_GT(counts.m_after_inference.load(), 0);
+    EXPECT_GT(counts.m_reset.load(), 0);
+}
+
+// The registered engines of the repository that promise real-time safety take the same inline run
+// inside the scope, through the C++ engine face (anira::Engine): the examples' BypassEngine
+// (extras/models), the advanced benchmark's ClearEngine, and the 2.x pass-through of
+// anira/compat/v2.hpp.
+TEST(AbiExecution, TheRegisteredEnginesThatPromiseTakeTheInlineRun) {
+    const Context context(0);
+    const std::array<std::shared_ptr<anira::Engine>, 3> engines{
+        std::make_shared<BypassEngine>(),
+        std::make_shared<ClearEngine>(),
+        std::make_shared<anira::v2::PassthroughEngine>()};
+    for (const std::shared_ptr<anira::Engine>& engine : engines) {
+        SCOPED_TRACE(engine->id());
+        anira_test::PhaseCounts counts;
+        anira::Pipeline pipeline;
+        pipeline.add_engine(engine);
+        anira_test::RunHandler handler(context, pipeline, engine->id().c_str(), counts);
+        take_the_run(handler, {.m_execution = ANIRA_EXECUTION_INLINE});
+        EXPECT_GT(counts.m_before_inference.load(), 0);
+    }
+}
+
+// Worker's ordinary entries under a driver ratio above 0 wait for their block outside the scope
+// and run the rest of the call inside it, under either driver_wait: the run on worker at a ratio
+// of 0.5 on a context with a pool (the inference hooks run on its threads), without the twins,
+// whose wait a nonblocking caller would bring into the scope. The run proves the waits happened
+// (drive_every_shape): calls took the ratio's wait, asleep on a chunk's semaphore under BLOCKING
+// and polling a chunk's word under SPIN_BACKOFF.
+TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
+    const Context context(2);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
+        take_the_run(
+            handler,
+            {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5, .m_driver_wait = wait});
+    }
+    EXPECT_GT(engine.m_calls.load(), 0);
 }
 
 // ---- failures --------------------------------------------------------------------------------

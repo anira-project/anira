@@ -39,16 +39,30 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``src/platform/emscripten/`` does; a ``.cpp`` under ``test/abi/`` or ``test/platform/`` is
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
-  white-box ones (``test_utils``, ``test_scheduler``, ``test_engines``, ``test_abi``,
-  ``test_allocation``) link the library's objects with ``src/`` on the include path and
-  ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only what a consumer sees.
+  white-box ones (``test_utils``, ``test_scheduler``, ``test_platform``, ``test_engines``,
+  ``test_abi``, ``test_allocation``, ``test_clock``) link the library's objects with ``src/`` on
+  the include path and ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only
+  what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
-  ``test/scheduler/test_DrainAllocation.cpp``) is a binary of its own because it replaces the
-  global ``operator new`` and ``operator delete`` (``test/support/allocation_probe.h``): it counts
-  what a thread allocates and makes the n-th request fail, so that a suite fails each allocation
-  of a control entry in turn, or the one a drain grows its stack with. It is built on Linux and
-  macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these operators
-  themselves (``test/CMakeLists.txt`` has the reasons).
+  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
+  binary of its own because it replaces the global ``operator new`` and ``operator delete``
+  (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
+  request fail, so that a suite fails each allocation of a control entry in turn, or the one a
+  drain grows its stack with, and checks that the Hard entries of an inline handler, and of a
+  worker handler under a driver ratio above 0, ask for nothing on the driver thread. It is built
+  on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
+  operators themselves (``test/CMakeLists.txt`` has the reasons).
+- ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
+  ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
+  binds every clock read of the process to them, the C++ runtime's included, and they count the
+  reads per thread before they forward to the C library. It checks that the driver thread reads no
+  clock inside the Hard entries of an inline handler, of a worker handler at a driver ratio of 0,
+  and of a call that requests no Streamed output under a ratio above 0. Each case first counts
+  what a measuring prepare reads on the same thread and skips, never passes, where the probe saw
+  nothing. It is built on Linux alone, and not under AddressSanitizer or ThreadSanitizer, whose
+  runtimes define ``clock_gettime`` themselves, nor under LeakSanitizer; elsewhere the inline
+  path's proof is that a stream chunk is never timed
+  (``AbiExecution.AnInlineStreamReadsNoClockAndWaitsForNothing``).
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.
@@ -93,6 +107,11 @@ the ruleset in the repository settings):
 - **What the queue requires:** the ``<name> result`` contexts of the branch's ruleset, each made by
   the ``result`` job at the bottom of its workflow. The ruleset is authoritative, and the branches'
   rulesets need not be identical.
+- **A macOS runner that never comes:** on a pull request, ``build_test result`` and
+  ``mobile result`` pass when the only job that did not succeed is a macOS leg (or the iOS job)
+  that GitHub cancelled before it started because no hosted runner picked it up (ci-actions'
+  ``aggregate-result``, ``TOLERATE_UNSTARTED_LABELS``). In the merge queue, a dispatched run and
+  ``on_tag``, every job must succeed.
 
 Sanitizers
 ----------
@@ -106,17 +125,50 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
 ``desktop-tests-rtsan``
    RealtimeSanitizer over the full engine set (clang 20 or later), no suppressions: an allocation,
    lock, sleep, semaphore or stream syscall reached from an ``ANIRA_NONBLOCKING`` entry fails. The
-   library exempts two things on purpose (``detail::RtsanExempt`` in
+   library exempts three things on purpose (``detail::RtsanExempt`` in
    ``src/utils/RealtimeSanitizer.h``): the wait of an ordinary Hard entry under a driver ratio above
    0 (opened in ``Core::wait_for_chunk`` around the wait alone; the non-real-time mode's wait stays
-   checked), and the ``reset`` and ``process`` of an engine without
+   checked); the ``reset`` and ``process`` of an engine without
    ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread (opened
-   in ``Core::call_engine`` around the engine call alone; a promising engine's calls, the hooks and
-   anira's own code stay checked). Everything else stays checked. The
+   in ``Core::call_engine`` around the engine call alone; a promising engine's calls and anira's own
+   code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
+   thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call alone; that
+   function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context on an
+   inference thread too, and a promised phase stays checked there). Prepare refuses an unpromised
+   phase the driver thread would run, so the phases that run unpromised are ``before_inference``
+   and ``after_inference`` under worker execution, on an inference thread; on the driver thread
+   every phase is checked. Everything else stays checked. The
    compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
    ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
    function converted to a nonblocking callback type (``anira_miss_fn``) is declared
    ``ANIRA_NONBLOCKING`` itself.
+
+   The inline path's proof runs here. ``test/abi/realtime_run.h`` is a pipeline with every
+   per-chunk piece (a Static input and output, a declared State pair, a processor that fills and
+   promises all five phases, an engine that promises real-time safety), driven through blocks of
+   1/4, 1, 3/2 and 4 hops and a range from 1 sample to a hop, the six Hard entries, the ``_wait``
+   twins called from an ``ANIRA_NONBLOCKING`` function, resets, and a variant switch and Static
+   stores on two more threads. ``AbiExecution.TheInlineRunIsRealtimeSafe``,
+   ``TheRegisteredEnginesThatPromiseTakeTheInlineRun`` (the repository's registered engines that
+   set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``) and ``AWorkerRunWaitsOutsideTheScopeUnderARatio`` run it
+   clean; ``OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope`` and
+   ``ABrokenRealtimePromiseIsCaught`` are death tests: an engine that promises and allocates in
+   ``process`` or locks in ``reset``, and hooks that promise and allocate, must end the process,
+   while ``AnUnpromisedHookRunsOutsideTheScope`` runs allocating hooks that promise nothing clean
+   under worker execution. RealtimeSanitizer
+   intercepts no clock function and no ``sem_*`` call, so a green leg proves no allocation, lock,
+   sleep or intercepted system call; ``test_clock`` proves the clock, and ``test_allocation`` the
+   allocations, on every leg that builds them. Locally, without a clang 20 or later on the
+   ``PATH``, LLVM's release tarball unpacked anywhere serves:
+
+   .. code-block:: bash
+
+       cmake --preset desktop-tests-rtsan \
+           -DCMAKE_C_COMPILER=<llvm>/bin/clang -DCMAKE_CXX_COMPILER=<llvm>/bin/clang++
+       cmake --build --preset desktop-tests-rtsan
+       ctest --preset desktop-tests-rtsan -R '^AbiExecution\.'       # the inline path's cases
+       ctest --preset desktop-tests-rtsan -L 'test_clock|test_allocation'
+
 ``desktop-tests-asan``
    AddressSanitizer and UndefinedBehaviorSanitizer, including clang's function sanitizer (hence
    ``no_sanitize("function")`` on the DLPack trampoline of ``src/capi/tensor.cpp``). Set
