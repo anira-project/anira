@@ -194,6 +194,8 @@ static void check_worker_control_entry(void) {
     }
     emscripten_wasm_worker_post_function_v(worker, worker_add);
     while (atomic_load(&s_worker_done) == 0) {}
+    /* An idle Wasm Worker keeps node's process alive behind main: it goes before main returns. */
+    emscripten_terminate_wasm_worker(worker);
     if (atomic_load(&s_worker_status) != (int)ANIRA_OK || atomic_load(&s_worker_variant) != 1u) {
         printf(
             "FAILED: anira_handler_add_variant on a Wasm Worker: %s, variant %u (the Worker "
