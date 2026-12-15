@@ -1,0 +1,529 @@
+// The run of the real-time cases (#267): a pipeline with every per-chunk piece a Hard call can
+// run, and the block shapes and entries it is driven through on the driver thread. Three
+// executables drive it: test_abi under RealtimeSanitizer (test_Execution.cpp, checked by the
+// desktop-tests-rtsan leg), test_clock, which counts the driver thread's clock reads across it
+// (test_DriverClock.cpp), and test_allocation, which counts its requests to operator new
+// (test_HardEntryAllocation.cpp).
+//
+//   the pipeline   two variants of run_model() (a mono Streamed stream, a Static input, a Static
+//                  output and a declared State pair, so the session is stateful and its engine
+//                  is reset at each stream's first inference and behind each variant switch), on
+//                  an engine the caller adds to the pipeline, and realtime_processor(), which
+//                  fills all five per-chunk phases and promises each.
+//   the drive      k_run_blocks blocks of one BlockShape (1/4, 1, 3/2 and 4 hops, and #228's
+//                  sequence over a range from 1 sample to a hop) through the six Hard entries in
+//                  turn (process, process_multi, push_data with pop_data, push_data_multi with
+//                  pop_data_multi) and, for an inline handler, the four _wait twins, each called
+//                  from a function declared ANIRA_NONBLOCKING; anira_handler_reset every
+//                  k_reset_every blocks.
+//   the bystanders meanwhile a second thread switches the variant back and forth (the contract's
+//                  default ANIRA_VARIANT_STATE_FRESH) and a third stores the Static input.
+//
+// A meter (an object with enter() and leave()) is told on the driver thread when each entry
+// starts and when it returns; it sees nothing of the test's own code between the calls.
+#ifndef ANIRA_TEST_ABI_REALTIME_RUN_H
+#define ANIRA_TEST_ABI_REALTIME_RUN_H
+
+#include <anira/abi/config.h>
+#include <anira/abi/engine.h>
+#include <anira/abi/enums.h>
+#include <anira/abi/export.h>
+#include <anira/abi/handler.h>
+#include <anira/abi/processor.h>
+#include <anira/abi/status.h>
+#include <anira/abi/tensor.h>
+#include <gtest/gtest.h>
+
+#include <anira/anira.hpp>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <thread>
+#include <vector>
+
+#include "float_face.h"
+#include "handler_support.h"
+
+namespace anira_test {
+
+inline constexpr size_t k_run_blocks = 4096;   ///< the blocks of one drive
+inline constexpr size_t k_reset_every = 1024;  ///< a drive resets the handler every this many
+inline constexpr uint32_t k_gain_slot = 1;     ///< run_model()'s Static input, by input slot
+
+// ---- the engine and the processor ---------------------------------------------------------------
+
+inline constexpr const char* k_realtime_engine_id = "org.anira.test.realtime";
+
+/// A C engine that keeps ANIRA_ENGINE_FLAG_REALTIME_SAFE: process is the pass-through
+/// (passthrough(): the stream, the Static input into the Static output, the State pair's input
+/// half into its output half) and reset does nothing; both count their calls, and nothing else.
+/// ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL, so run_model() names it by an entry without a source.
+/// Declared before the handler that runs it.
+class RealtimeEngine {
+public:
+    RealtimeEngine() {
+        anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+        desc.user_data = this;
+        desc.flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE | ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL;
+        desc.process = process_slot;
+        desc.reset = reset_slot;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_custom_engine_create(k_realtime_engine_id, &desc, &m_engine, &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~RealtimeEngine() { anira_custom_engine_destroy(m_engine); }
+    RealtimeEngine(const RealtimeEngine&) = delete;
+    RealtimeEngine& operator=(const RealtimeEngine&) = delete;
+    RealtimeEngine(RealtimeEngine&&) = delete;
+    RealtimeEngine& operator=(RealtimeEngine&&) = delete;
+
+    const anira_custom_engine* engine() const noexcept { return m_engine; }
+
+    // What the callbacks count through their user data: mutable, so that a const engine counts.
+    mutable std::atomic<int> m_calls{0};
+    mutable std::atomic<int> m_resets{0};
+
+private:
+    static anira_status ANIRA_CALL process_slot(const anira_engine_ctx* ctx,
+                                                void* /*prepared*/,
+                                                void* user_data) noexcept {
+        static_cast<const RealtimeEngine*>(user_data)->m_calls.fetch_add(1);
+        return passthrough(*ctx);
+    }
+
+    static void ANIRA_CALL reset_slot(const anira_engine_ctx* /*ctx*/,
+                                      void* /*prepared*/,
+                                      void* user_data) noexcept {
+        static_cast<const RealtimeEngine*>(user_data)->m_resets.fetch_add(1);
+    }
+
+    anira_custom_engine* m_engine = nullptr;
+};
+
+/// The calls of each phase of realtime_processor(), on whichever thread ran it.
+struct PhaseCounts {
+    std::atomic<int> m_pre_process{0};
+    std::atomic<int> m_post_process{0};
+    std::atomic<int> m_before_inference{0};
+    std::atomic<int> m_after_inference{0};
+    std::atomic<int> m_reset{0};
+};
+
+inline anira_status ANIRA_CALL counted_pre_process(const anira_processor_ctx* ctx,
+                                                   void* /*prepared*/,
+                                                   void* user_data) noexcept {
+    static_cast<PhaseCounts*>(user_data)->m_pre_process.fetch_add(1);
+    return anira_processor_default_pre_process(ctx);
+}
+
+inline anira_status ANIRA_CALL counted_post_process(const anira_processor_ctx* ctx,
+                                                    void* /*prepared*/,
+                                                    void* user_data) noexcept {
+    static_cast<PhaseCounts*>(user_data)->m_post_process.fetch_add(1);
+    return anira_processor_default_post_process(ctx);
+}
+
+inline anira_status ANIRA_CALL counted_before_inference(const anira_processor_ctx* /*ctx*/,
+                                                        void* /*prepared*/,
+                                                        void* user_data) noexcept {
+    static_cast<PhaseCounts*>(user_data)->m_before_inference.fetch_add(1);
+    return ANIRA_OK;
+}
+
+inline anira_status ANIRA_CALL counted_after_inference(const anira_processor_ctx* /*ctx*/,
+                                                       void* /*prepared*/,
+                                                       void* user_data) noexcept {
+    static_cast<PhaseCounts*>(user_data)->m_after_inference.fetch_add(1);
+    return ANIRA_OK;
+}
+
+inline void ANIRA_CALL counted_reset(const anira_processor_ctx* /*ctx*/,
+                                     void* /*prepared*/,
+                                     void* user_data) noexcept {
+    static_cast<PhaseCounts*>(user_data)->m_reset.fetch_add(1);
+}
+
+/// A processor that fills all five per-chunk phases, each promised real-time (its bit in
+/// realtime_phases): pre_process and post_process count and run the default bodies, the two
+/// inference hooks and reset only count, into `counts`.
+inline anira_processor_desc realtime_processor(PhaseCounts& counts) {
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &counts;
+    processor.pre_process = counted_pre_process;
+    processor.post_process = counted_post_process;
+    processor.before_inference = counted_before_inference;
+    processor.after_inference = counted_after_inference;
+    processor.reset = counted_reset;
+    processor.realtime_phases =
+        ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS) | ANIRA_PHASE_BIT(ANIRA_PHASE_POST_PROCESS) |
+        ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE) |
+        ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE) | ANIRA_PHASE_BIT(ANIRA_PHASE_RESET);
+    return processor;
+}
+
+// ---- the model and the handler ----------------------------------------------------------------
+
+/// The run's model on the engine `engine_id`, named by an entry without a source: inputs [in,
+/// gain, state_in], outputs [out, peak, state_out]. "in" and "out" are a mono Streamed tensor of
+/// one hop (k_block), "gain" and "peak" Static tensors of one element, "state_in" and
+/// "state_out" a declared State pair of two elements. Equal element counts slot by slot, so the
+/// pass-through engines carry every slot.
+inline anira::ModelConfig run_model(const char* engine_id) {
+    anira::ModelConfig model;
+    model.add_model(engine_id);
+    anira::TensorSpec state_in("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_in.axis(0, ANIRA_AXIS_ANY, 2);
+    EXPECT_EQ(anira_tensor_spec_set_state_source(state_in.native(), "state_out"), ANIRA_OK);
+    anira::TensorSpec state_out("state_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_out.axis(0, ANIRA_AXIS_ANY, 2);
+    model.input(stream_tensor("in", 1, k_block, k_block));
+    model.input(static_tensor("gain", {1}));
+    model.input(state_in);
+    model.output(stream_tensor("out", 1, k_block, k_block));
+    model.output(static_tensor("peak", {1}));
+    model.output(state_out);
+    return model;
+}
+
+/// A handler over the run's pipeline: the engine `engine_id` names, which the caller added to
+/// `pipeline` before, two variants of run_model() on it, and realtime_processor(counts). The
+/// handler copies the pipeline at create; `counts` outlives the handler.
+class RunHandler {
+public:
+    RunHandler(const Context& context,
+               anira::Pipeline& pipeline,
+               const char* engine_id,
+               PhaseCounts& counts) {
+        const anira::ModelConfig model = run_model(engine_id);
+        const anira::BackendId candidate{.struct_size = sizeof(anira_backend_id),
+                                         .engine = ANIRA_ENGINE_CUSTOM,
+                                         .provider = ANIRA_PROVIDER_CPU,
+                                         .engine_id = engine_id};
+        pipeline.add_inference({model, model}, {candidate});
+        const anira_processor_desc processor = realtime_processor(counts);
+        EXPECT_EQ(anira_pipeline_add_processor(pipeline.native(), &processor, &m_err), ANIRA_OK)
+            << m_err.message;
+        EXPECT_EQ(anira_handler_create(context.m_context, pipeline.native(), &m_handler, &m_err),
+                  ANIRA_OK)
+            << m_err.message;
+    }
+    ~RunHandler() { anira_handler_destroy(m_handler); }
+    RunHandler(const RunHandler&) = delete;
+    RunHandler& operator=(const RunHandler&) = delete;
+    RunHandler(RunHandler&&) = delete;
+    RunHandler& operator=(RunHandler&&) = delete;
+
+    anira_status prepare(const anira::ContractHandle& contract) {
+        m_err = ANIRA_ERROR_INIT;
+        return anira_handler_prepare(m_handler, contract.native(), &m_err);
+    }
+
+    anira_handler* m_handler = nullptr;
+    anira_error m_err = ANIRA_ERROR_INIT;
+};
+
+// ---- the contract and the block shapes --------------------------------------------------------
+
+/// A host block range and the blocks a drive takes inside it, in order, repeated.
+struct BlockShape {
+    const char* m_name;
+    uint32_t m_min;
+    uint32_t m_max;
+    std::vector<size_t> m_blocks;
+};
+
+/// The shapes every run goes through: blocks of 1/4, 1, 3/2 and 4 hops, and #228's sequence
+/// over a range from 1 sample to a hop.
+inline std::vector<BlockShape> block_shapes() {
+    return {
+        {.m_name = "a quarter hop", .m_min = 128, .m_max = 128, .m_blocks = {128}},
+        {.m_name = "one hop", .m_min = 512, .m_max = 512, .m_blocks = {512}},
+        {.m_name = "three halves of a hop", .m_min = 768, .m_max = 768, .m_blocks = {768}},
+        {.m_name = "four hops", .m_min = 2048, .m_max = 2048, .m_blocks = {2048}},
+        {.m_name = "a range from 1 sample to a hop",
+         .m_min = 1,
+         .m_max = 512,
+         .m_blocks = {512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3}},
+    };
+}
+
+/// How a run's handler executes: the contract's execution, driver_ratio and driver_wait (unset:
+/// the platform's default), and whether its prepare measures (the default warm-up) or takes an
+/// explicit 5 ms budget without a pass.
+struct RunExecution {
+    anira_execution m_execution = ANIRA_EXECUTION_INLINE;
+    double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
+    std::optional<anira_wait_strategy> m_driver_wait;
+    bool m_measured = false;
+};
+
+/// The run's Hard contract over `shape` at k_rate, blocks a miss fills with zeros.
+inline anira::ContractHandle run_contract(const BlockShape& shape, const RunExecution& run) {
+    anira::Hard hard{.host_block_min = static_cast<double>(shape.m_min),
+                     .host_block_max = static_cast<double>(shape.m_max),
+                     .host_rate = k_rate};
+    if (!run.m_measured) {
+        hard.budget = std::chrono::milliseconds(5);
+        hard.warmup = ANIRA_WARMUP_NONE;
+    }
+    hard.on_miss = ANIRA_MISS_ZEROS;
+    hard.execution = run.m_execution;
+    hard.driver_ratio = run.m_driver_ratio;
+    hard.driver_wait = run.m_driver_wait;
+    return anira::ContractHandle(hard);
+}
+
+// ---- the bystanders ---------------------------------------------------------------------------
+
+/// The handler's two other threads while a drive runs: one switches the variant back and
+/// forth, one stores the Static input, each in a loop with a short sleep until this object is
+/// destroyed. Their entries are [thread-safe] ANIRA_NONBLOCKING, so RealtimeSanitizer checks
+/// them on their own threads. Declared after the handler, so they stop before it goes.
+class Bystanders {
+public:
+    explicit Bystanders(anira_handler* handler)
+        : m_switcher([this, handler] { switch_variants(handler); })
+        , m_storer([this, handler] { store_static_input(handler); }) {}
+    ~Bystanders() {
+        m_stop.store(true);
+        m_switcher.join();
+        m_storer.join();
+    }
+    Bystanders(const Bystanders&) = delete;
+    Bystanders& operator=(const Bystanders&) = delete;
+    Bystanders(Bystanders&&) = delete;
+    Bystanders& operator=(Bystanders&&) = delete;
+
+    /// Returns once each thread has landed one more call than when it was called, so that the
+    /// stream around it has a switch and a store in it; fails after k_wait_s.
+    void await_progress() const {
+        const int switches = m_switches.load();
+        const int stores = m_stores.load();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(k_wait_s);
+        while (m_switches.load() == switches || m_stores.load() == stores) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                ADD_FAILURE() << "a bystander made no call in " << k_wait_s << " s";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+
+    int switches() const noexcept { return m_switches.load(); }
+    int stores() const noexcept { return m_stores.load(); }
+
+private:
+    void switch_variants(anira_handler* handler) {
+        uint32_t variant = 0;
+        while (!m_stop.load()) {
+            variant ^= 1U;
+            if (anira_handler_set_variant(handler, variant) == ANIRA_OK) {
+                m_switches.fetch_add(1);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+
+    void store_static_input(anira_handler* handler) {
+        float gain = 0.0F;
+        while (!m_stop.load()) {
+            gain = gain >= 1.0F ? 0.0F : gain + 0.125F;
+            const anira_tensor value = whole_f32(&gain, {1});
+            if (anira_handler_set_static_input(handler, k_gain_slot, &value) == ANIRA_OK) {
+                m_stores.fetch_add(1);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+
+    std::atomic<bool> m_stop{false};
+    std::atomic<int> m_switches{0};
+    std::atomic<int> m_stores{0};
+    std::thread m_switcher;
+    std::thread m_storer;
+};
+
+// ---- the drive --------------------------------------------------------------------------------
+
+/// The _wait twins, each called from a function declared ANIRA_NONBLOCKING: under
+/// RealtimeSanitizer the twin's body runs in a real-time context, as when a host calls it from
+/// its audio callback. For an inline handler alone, whose twins never wait (a twin that waits
+/// sleeps or enters the kernel, which RealtimeSanitizer reports).
+inline anira_status process_wait_nonblocking(anira_handler* handler,
+                                             const anira_tensor* in,
+                                             const anira_tensor* out,
+                                             size_t* delivered,
+                                             double timeout_ms) noexcept ANIRA_NONBLOCKING {
+    return anira_handler_process_wait(handler, in, 0, out, 0, delivered, timeout_ms);
+}
+
+inline anira_status process_multi_wait_nonblocking(anira_handler* handler,
+                                                   const anira_tensor* inputs,
+                                                   const anira_tensor* outputs,
+                                                   uint32_t slots,
+                                                   size_t* delivered,
+                                                   double timeout_ms) noexcept ANIRA_NONBLOCKING {
+    return anira_handler_process_multi_wait(handler,
+                                            inputs,
+                                            slots,
+                                            outputs,
+                                            slots,
+                                            delivered,
+                                            timeout_ms);
+}
+
+inline anira_status pop_data_wait_nonblocking(anira_handler* handler,
+                                              const anira_tensor* out,
+                                              size_t* delivered,
+                                              double timeout_ms) noexcept ANIRA_NONBLOCKING {
+    return anira_handler_pop_data_wait(handler, out, 0, delivered, timeout_ms);
+}
+
+inline anira_status pop_data_multi_wait_nonblocking(anira_handler* handler,
+                                                    const anira_tensor* outputs,
+                                                    uint32_t slots,
+                                                    size_t* delivered,
+                                                    double timeout_ms) noexcept ANIRA_NONBLOCKING {
+    return anira_handler_pop_data_multi_wait(handler, outputs, slots, delivered, timeout_ms);
+}
+
+/// A meter that measures nothing: the drive under RealtimeSanitizer alone.
+struct NoMeter {
+    void enter() noexcept {}
+    void leave() noexcept {}
+};
+
+/// What a drive's Hard calls returned: their number, the misses (a success), the failures
+/// (ANIRA_FAILED) and the first failure's status.
+struct DriveTally {
+    size_t m_calls = 0;
+    size_t m_missed = 0;
+    size_t m_failed = 0;
+    anira_status m_first_failure = ANIRA_OK;
+};
+
+/// Drives a prepared handler of run_model() through k_run_blocks blocks of `shape` on the
+/// calling thread, its driver thread: block b takes form b % 4 of the six Hard entries (process;
+/// process_multi; push_data then pop_data; push_data_multi then pop_data_multi), and with
+/// `twins` form b % 8, whose last four are the twins from a nonblocking function (process_wait
+/// with a 5 ms timeout; process_multi_wait with ANIRA_WAIT_FOREVER; push_data then pop_data_wait,
+/// 5 ms; push_data_multi then pop_data_multi_wait, forever). The multi forms leave the Static
+/// input out (the bystanders store it), read the Static output and carry the empty tensor at
+/// the State positions. anira_handler_reset every k_reset_every blocks. Halfway it waits for
+/// the bystanders' progress, when there are bystanders. `meter` is told around every entry.
+template <class Meter>
+DriveTally drive(anira_handler* handler,
+                 const BlockShape& shape,
+                 bool twins,
+                 const Bystanders* bystanders,
+                 Meter& meter) {
+    constexpr uint32_t k_slots = 3;
+    constexpr double k_timeout_ms = 5.0;
+    std::vector<float> input(shape.m_max);
+    std::vector<float> output(shape.m_max);
+    float peak = 0.0F;
+    const std::array<float*, 1> in_planes{input.data()};
+    const std::array<float*, 1> out_planes{output.data()};
+    const anira_tensor empty = empty_planar_f32(1);
+    DriveTally tally;
+    const auto metered = [&meter, &tally](const auto& call) {
+        meter.enter();
+        const anira_status status = call();
+        meter.leave();
+        ++tally.m_calls;
+        if (status == ANIRA_MISSED) { ++tally.m_missed; }
+        if (ANIRA_FAILED(status) && tally.m_failed++ == 0) { tally.m_first_failure = status; }
+    };
+    const size_t forms = twins ? 8 : 4;
+    size_t position = 0;
+    for (size_t b = 0; b < k_run_blocks; ++b) {
+        if (bystanders != nullptr && b == k_run_blocks / 2) { bystanders->await_progress(); }
+        if (b > 0 && b % k_reset_every == 0) {
+            meter.enter();
+            anira_handler_reset(handler);
+            meter.leave();
+        }
+        const size_t samples = shape.m_blocks[b % shape.m_blocks.size()];
+        for (size_t i = 0; i < samples; ++i) {
+            input[i] = static_cast<float>((position + i) % 4096) / 4096.0F;
+        }
+        position += samples;
+        const anira_tensor in = planar_f32(in_planes.data(), 1, samples);
+        const anira_tensor out = planar_f32(out_planes.data(), 1, samples);
+        const std::array<anira_tensor, k_slots> inputs{in, empty, empty};
+        const std::array<anira_tensor, k_slots> outputs{out, whole_f32(&peak, {1}), empty};
+        std::array<size_t, k_slots> counts{};
+        size_t delivered = 0;
+        switch (b % forms) {
+            case 0:
+                metered(
+                    [&] { return anira_handler_process(handler, &in, 0, &out, 0, &delivered); });
+                break;
+            case 1:
+                metered([&] {
+                    return anira_handler_process_multi(handler,
+                                                       inputs.data(),
+                                                       k_slots,
+                                                       outputs.data(),
+                                                       k_slots,
+                                                       counts.data());
+                });
+                break;
+            case 2:
+                metered([&] { return anira_handler_push_data(handler, &in, 0); });
+                metered([&] { return anira_handler_pop_data(handler, &out, 0, &delivered); });
+                break;
+            case 3:
+                metered(
+                    [&] { return anira_handler_push_data_multi(handler, inputs.data(), k_slots); });
+                metered([&] {
+                    return anira_handler_pop_data_multi(handler,
+                                                        outputs.data(),
+                                                        k_slots,
+                                                        counts.data());
+                });
+                break;
+            case 4:
+                metered([&] {
+                    return process_wait_nonblocking(handler, &in, &out, &delivered, k_timeout_ms);
+                });
+                break;
+            case 5:
+                metered([&] {
+                    return process_multi_wait_nonblocking(handler,
+                                                          inputs.data(),
+                                                          outputs.data(),
+                                                          k_slots,
+                                                          counts.data(),
+                                                          ANIRA_WAIT_FOREVER);
+                });
+                break;
+            case 6:
+                metered([&] { return anira_handler_push_data(handler, &in, 0); });
+                metered([&] {
+                    return pop_data_wait_nonblocking(handler, &out, &delivered, k_timeout_ms);
+                });
+                break;
+            default:
+                metered(
+                    [&] { return anira_handler_push_data_multi(handler, inputs.data(), k_slots); });
+                metered([&] {
+                    return pop_data_multi_wait_nonblocking(handler,
+                                                           outputs.data(),
+                                                           k_slots,
+                                                           counts.data(),
+                                                           ANIRA_WAIT_FOREVER);
+                });
+                break;
+        }
+    }
+    return tally;
+}
+
+}  // namespace anira_test
+
+#endif  // ANIRA_TEST_ABI_REALTIME_RUN_H
