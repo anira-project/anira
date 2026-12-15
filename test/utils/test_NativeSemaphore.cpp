@@ -281,3 +281,66 @@ TEST(NativeSemaphoreTest, TheLibrarysSemaphoreWaitsInTheKernel) {
     sem.release();
     EXPECT_TRUE(sem.try_acquire_until(Clock::now() + k_far));
 }
+
+// ---- the chain of sleeps of a timed wait on Apple platforms (chained_sleep) ----------------
+
+using anira::detail::chained_sleep;
+using anira::detail::k_shortest_chained_sleep;
+using anira::detail::k_tolerated_sleep_stretch;
+using std::chrono::microseconds;
+using std::chrono::milliseconds;
+using std::chrono::nanoseconds;
+
+namespace {
+
+// The sleeps of a chain over `wait` where every sleep lasts its length: how many it takes.
+int sleeps_in_chain(nanoseconds wait) {
+    int sleeps = 0;
+    for (nanoseconds left = wait; left.count() > 0; left -= chained_sleep(left)) { ++sleeps; }
+    return sleeps;
+}
+
+}  // namespace
+
+// A sleep is a quarter of the time left, never shorter than 100 us, and never longer than the
+// time left.
+TEST(ChainedSleepTest, ASleepIsAQuarterOfTheTimeLeftAndNoShorterThan100us) {
+    EXPECT_EQ(k_tolerated_sleep_stretch, 4);
+    EXPECT_EQ(k_shortest_chained_sleep, microseconds(100));
+    EXPECT_EQ(chained_sleep(milliseconds(10)), microseconds(2500));
+    EXPECT_EQ(chained_sleep(milliseconds(1)), microseconds(250));
+    EXPECT_EQ(chained_sleep(microseconds(400)), microseconds(100));
+    EXPECT_EQ(chained_sleep(microseconds(300)), microseconds(100));
+    EXPECT_EQ(chained_sleep(microseconds(100)), microseconds(100));
+    EXPECT_EQ(chained_sleep(microseconds(50)), microseconds(50));
+    EXPECT_EQ(chained_sleep(nanoseconds(1)), nanoseconds(1));
+}
+
+// A sleep the kernel stretches to four times its length still ends by the deadline, wherever a
+// quarter of the time left is above the shortest sleep.
+TEST(ChainedSleepTest, ASleepStretchedToFourTimesItsLengthEndsByTheDeadline) {
+    for (const nanoseconds left : {nanoseconds(microseconds(400)),
+                                   nanoseconds(milliseconds(1)),
+                                   nanoseconds(milliseconds(10)),
+                                   nanoseconds(milliseconds(50)),
+                                   nanoseconds(std::chrono::seconds(10))}) {
+        EXPECT_LE(chained_sleep(left) * k_tolerated_sleep_stretch, left)
+            << left.count() << " ns left";
+    }
+}
+
+// Where every sleep lasts its length, a chain ends exactly at the deadline in few sleeps: 8 for
+// 1 ms, 16 for 10 ms, 21 for 50 ms, where 100 us sleeps took 10, 100 and 500.
+TEST(ChainedSleepTest, AChainEndsAtTheDeadlineInFewSleeps) {
+    EXPECT_EQ(sleeps_in_chain(milliseconds(1)), 8);
+    EXPECT_EQ(sleeps_in_chain(milliseconds(10)), 16);
+    EXPECT_EQ(sleeps_in_chain(milliseconds(50)), 21);
+    nanoseconds slept{0};
+    for (nanoseconds left = milliseconds(10); left.count() > 0;) {
+        const nanoseconds sleep = chained_sleep(left);
+        EXPECT_LE(sleep, left);
+        slept += sleep;
+        left -= sleep;
+    }
+    EXPECT_EQ(slept, milliseconds(10)) << "the chain ends at the deadline, not past it";
+}
