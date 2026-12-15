@@ -10,6 +10,7 @@
 // and no wait on the success path. Counts, orders, exact streams and thread identities; never a
 // time.
 #include <anira/abi/config.h>
+#include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
@@ -34,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include "../../extras/models/model_files.h"
 #include "../support/log_record_collector.h"
 #include "float_face.h"
 #include "handler_support.h"
@@ -818,4 +820,41 @@ TEST(AbiExecution, TheInlineVerdictReadsTheLoadAgainstTheRatio) {
                                         "native"),
               1U);
 #endif
+}
+
+// ---- the built-in engines -----------------------------------------------------------------------
+
+// Forced inline runs on every built-in engine of the build, none of which promises real-time
+// safety (a Warning, and the calls outside RealtimeSanitizer's scope): the bundled model of
+// y = 0.5 x on a 512-sample mono stream, its pass on the preparing thread over a context without
+// a pool, then a stream through the ordinary entry, every block the input times 0.5 at latency 0,
+// every call ANIRA_OK.
+TEST(AbiExecution, EveryBuiltInEngineRunsInlineWhenForced) {
+    const std::vector<anira_engine> engines = anira_test::built_in_engines();
+    if (engines.empty()) { GTEST_SKIP() << "no built-in engine in this build"; }
+    const anira::ModelConfig half = anira::ModelConfig::from_file(k_variant_gain_half_model_json);
+    const Context context(0);
+    for (const anira_engine engine : engines) {
+        SCOPED_TRACE(anira_test::engine_word(engine));
+        const std::array<anira_backend_id, 1> candidates{anira_test::cpu_backend(engine)};
+        Handler handler(context, half, candidates);
+        anira::ContractHandle contract =
+            anira_test::file_contract(k_variant_gain_contract_json, k_block);
+        contract.hard_execution(ANIRA_EXECUTION_INLINE);
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_EQ(rows[0].engine, static_cast<uint32_t>(engine));
+        EXPECT_EQ(rows[0].execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+        EXPECT_EQ(rows[0].engine_flags & ANIRA_ENGINE_FLAG_REALTIME_SAFE, 0U);
+        ASSERT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U);
+        for (size_t call = 0; call < 16; ++call) {
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            const std::vector<float> input = block;
+            ASSERT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK) << "call " << call;
+            for (size_t i = 0; i < block.size(); ++i) {
+                ASSERT_EQ(block[i], 0.5F * input[i]) << "call " << call << ", sample " << i;
+            }
+        }
+    }
 }
