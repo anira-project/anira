@@ -26,6 +26,20 @@ double anchor_hop(const capi::Derived& derived) noexcept {
                : 0.0;
 }
 
+/// The largest hop of the streams, the stream whose samples are the finest grid of time (every
+/// stream covers one inference's time per hop): the grid a range's smaller blocks lie on, as the
+/// worker's latency counts them (smaller_buffers_worst_case); 0 without a stream.
+double finest_hop(const capi::Derived& derived) noexcept {
+    double hop = 0.0;
+    for (const capi::DerivedSpec& spec : derived.m_inputs) {
+        hop = std::max(hop, static_cast<double>(spec.m_hop));
+    }
+    for (const capi::DerivedSpec& spec : derived.m_outputs) {
+        hop = std::max(hop, static_cast<double>(spec.m_hop));
+    }
+    return hop;
+}
+
 // Absolute tolerance for the ceilings of times measured in host blocks or hops. The
 // inputs are float milliseconds and sample rates, so anything closer to an integer than
 // this is that integer; it also keeps a value that is exactly one host block from being
@@ -456,11 +470,20 @@ double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
         hard.m_host_block_min > 0.0 && hard.m_host_block_min < hard.m_host_block_max
             ? hard.m_host_block_min
             : hard.m_host_block_max;
-    return inline_load_factor(hop, block_min, hard.m_host_block_max);
+    // The blocks of a range are whole samples of the finest stream, as the worker's latency
+    // counts them: one such sample is hop / finest_hop samples of the reference stream, one sample
+    // of it where every stream has the anchor's hop.
+    return inline_load_factor(hop,
+                              block_min,
+                              hard.m_host_block_max,
+                              hop / std::max(finest_hop(derived), hop));
 }
 
-double LatencyCalculator::inline_load_factor(double hop, double block_min, double block_max) {
-    if (!(hop >= 1.0) || !(block_min > 0.0)) { return 1.0; }
+double LatencyCalculator::inline_load_factor(double hop,
+                                             double block_min,
+                                             double block_max,
+                                             double grid) {
+    if (!(hop >= 1.0) || !(block_min > 0.0) || !(grid > 0.0)) { return 1.0; }
     block_max = std::max(block_max, block_min);
     // The share of one block: the hops it completes over the block in hops, ceil(rho) / rho, in
     // exact integers over the rational the block in hops is (a fractional block included).
@@ -473,12 +496,12 @@ double LatencyCalculator::inline_load_factor(double hop, double block_min, doubl
     };
     double factor = share(block_min);
     // The last block that completes as many hops as the smallest one, and the first after it: a
-    // call of one whole sample more, or the largest block when that lies before.
+    // call of one step of the grid more, or the largest block when that lies before.
     const Rational rho_min = rationalize(block_min / hop);
     const double edge =
         static_cast<double>(ceil_div(rho_min.m_numerator, rho_min.m_denominator)) * hop;
     if (block_max > edge + k_ceil_epsilon) {
-        factor = std::max(factor, share(std::min(edge + 1.0, block_max)));
+        factor = std::max(factor, share(std::min(edge + grid, block_max)));
     }
     return factor;
 }

@@ -609,12 +609,17 @@ typedef enum anira_execution {
      * inferences that block completes take, over every block from host_block_min to
      * host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO:
      * 0.5). A range from 1 sample makes the inline load the inference time times the host rate:
-     * at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The figure
-     * is the plan's warm-up figure, the hooks included: the model's figure index answers before
-     * anything is built when it holds every plan's inline figure; else an inline build's pass
-     * measures it on the preparing thread, and where a plan does not fit prepare builds the
-     * handler once more as worker within the same call. Without a warm-up the explicit budget
-     * is the figure. An Info record names the resolution and, for worker, the first reason.
+     * at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The blocks
+     * of a range are whole samples of the stream with the largest hop, as the worker latency
+     * counts them. The figure is the plan's warm-up figure, the hooks included; without a
+     * warm-up the explicit budget. Before anything is built every figure already known decides:
+     * the explicit budget, or a plan's inline figure in the model's figure index (an earlier
+     * inline prepare of the model and hooks); one that does not fit is worker, with nothing
+     * built inline, whatever the other plans' figures. Where every known figure fits and the
+     * index lacks some, an inline build's pass measures them on the preparing thread, and where
+     * a plan does not fit prepare gives that build back and builds the handler once more as
+     * worker within the same call. One Info record per prepare names the resolution and, for
+     * worker, the first reason (a replaced inline build's included).
      * anira_handler_get_execution and every plan row's execution say what it resolved, never
      * AUTO.
      */

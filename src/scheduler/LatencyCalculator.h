@@ -273,8 +273,10 @@ public:
      * equal to host_block_max) or the blocks of a range from host_block_min to host_block_max.
      * A fixed block and the two ends of a range count as the blocks they are, a fractional one
      * included (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$ the block in hops as rationalize()
-     * recovers it); the blocks between the ends count as whole samples, the blocks a call of a
-     * range carries (a fractional block is a fixed contract's, contracts.rst "Fractional
+     * recovers it); the blocks between the ends count as whole samples of the finest stream (the
+     * stream of the largest hop; the reference stream where every stream has its hop), the
+     * blocks a call of a range carries, which is the grid the worker's latency counts a range's
+     * smaller blocks on (a fractional block is a fixed contract's, contracts.rst "Fractional
      * blocks").
      *
      * @param derived What the validator derived (the anchor and its hop)
@@ -290,16 +292,22 @@ public:
      * On each stretch of blocks that complete the same number of hops the share falls as the
      * block grows, and from one stretch to the next the first block's share falls too, so the
      * maximum lies at the smallest block or at the first block that completes one hop more than it:
-     * the whole block @f$\lceil b_{min}/R \rceil R + 1@f$, or @f$b_{max}@f$ when that is
-     * smaller (a fractional largest block a call of one sample more than those hops carries).
-     * Two evaluations; a fixed block (@p block_min equal to @p block_max) is the first alone.
+     * the block @f$\lceil b_{min}/R \rceil R + g@f$, one step @f$g@f$ of the grid the range's
+     * blocks lie on, or @f$b_{max}@f$ when that is smaller (a fractional largest block a call of
+     * one step more than those hops carries). Two evaluations; a fixed block (@p block_min equal to
+     * @p block_max) is the first alone.
      *
      * @param hop The reference stream's hop @f$R@f$, a whole number of samples, at least 1
      * @param block_min The smallest block in samples, above 0, fractional or whole
      * @param block_max The largest block in samples, at least block_min
+     * @param grid The step @f$g@f$ of the range's blocks in samples of the reference stream: 1
+     * for whole samples of it, @f$R / H@f$ for whole samples of a finer stream of hop @f$H@f$
      * @return The factor, at least 1
      */
-    static double inline_load_factor(double hop, double block_min, double block_max);
+    static double inline_load_factor(double hop,
+                                     double block_min,
+                                     double block_max,
+                                     double grid = 1.0);
 
     /**
      * @brief The most hops one call of the contract completes: @f$\lceil \lceil b_{max} \rceil /
