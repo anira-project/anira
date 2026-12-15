@@ -1524,14 +1524,17 @@ void Core::run_batch(const std::shared_ptr<SessionElement>& session, size_t form
     const size_t count = std::min(formed, session->m_batch.size());
     for (size_t i = 0; i < count; ++i) {
         SessionElement::ThreadSafeStruct* const chunk = session->m_batch[i];
-        // A reset inside this call (a hook that calls anira_handler_reset) made the chunk stale:
-        // its result would be discarded, and the next call's reclaim completes it unrun.
-        if (chunk->m_dispatch_generation !=
-            session->m_generation.load(std::memory_order::relaxed)) {
-            continue;
-        }
         // A chunk whose pre_process failed completed as zeros at its formation: nothing to run.
         if (!chunk->m_completion.claim_for_driver()) { continue; }
+        // A reset inside this call (a hook that calls anira_handler_reset) made the chunk stale:
+        // its result would be discarded, so it completes as zeros at once, unrun. That gives its
+        // count on its plan slot back now, so a removal's wait for the slot (wait_until_unused)
+        // never waits for a next call, and the next call's reclaim frees the struct.
+        if (chunk->m_dispatch_generation !=
+            session->m_generation.load(std::memory_order::relaxed)) {
+            session->complete_with_zeros(session->m_struct_pool[chunk->m_entry]);
+            continue;
+        }
         run_on_own_executor(session, *chunk);
     }
 }
@@ -2447,10 +2450,11 @@ void Core::reclaim_stale_structs(const std::shared_ptr<SessionElement>& session)
         // was direct-freed by the gate-holder never had a done signal and is already
         // free, so this loop skips it. Until the signal arrives a struct is genuinely
         // in flight — leave it for a later call. The completion word alone is read: a count a
-        // withdrawn waiter left on the semaphore stays there (CompletionWord). A stale chunk of a
-        // session on the driver thread that its call never ran (a reset inside that call, from a
-        // hook, made it stale before the batch runner reached it) waits for no thread but this
-        // one: it completes here as zeros, unrun, and is reclaimed with the rest.
+        // withdrawn waiter left on the semaphore stays there (CompletionWord). A chunk of a session
+        // on the driver thread that is still UNCLAIMED here waits for no thread but this one: it
+        // completes here as zeros, unrun, and is reclaimed with the rest. The batch runner leaves
+        // none (it completes a chunk a reset inside its call made stale at once, run_batch); this
+        // is the guard that no such chunk can hold its struct and its plan slot for good.
         if (s->m_completion.claim_for_driver()) { session->complete_with_zeros(s); }
         if (s->m_completion.done()) {
             s->m_time_stamp = 0;

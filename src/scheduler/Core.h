@@ -1228,10 +1228,11 @@ private:
      * the driver thread claims each one (CompletionWord::claim_for_driver: a chunk completed as
      * zeros at its formation is not UNCLAIMED and is left alone) and runs it
      * (run_on_own_executor()). A chunk a reset inside the call made stale (a processor's hook
-     * that calls anira_handler_reset) is not run: the next call's reclaim completes it
-     * (reclaim_stale_structs()). Nothing is left in flight for an inference thread, nothing waits
-     * and nothing reads the clock (a stream chunk is never timed): the call's collection finds
-     * every chunk done.
+     * that calls anira_handler_reset) is not run: it completes as zeros at once, its plan slot's
+     * count given back, and the next call's reclaim frees its struct (reclaim_stale_structs()).
+     * No chunk the call formed is left UNCLAIMED. Nothing is left in flight for an inference
+     * thread, nothing waits and nothing reads the clock (a stream chunk is never timed): the
+     * call's collection finds every chunk done.
      *
      * Driver thread, inside the entry's lease on the plan table. No allocation, no lock: the
      * list is the session's, sized at prepare.
