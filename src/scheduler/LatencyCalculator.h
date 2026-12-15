@@ -350,8 +350,9 @@ public:
      * keeps from a multiple of @f$G@f$ (@f$M \bmod \gcd(S, G)@f$, or the gcd itself), so every
      * stretch after the @f$c@f$-th has a share of at most @f$(c + 1) G / (c G + r)@f$; the walk
      * over the stretches stops once the maximum found reaches that bound, which is no later than
-     * one period of the distances, at most @f$\max(S, G) / \gcd(S, G)@f$ visited stretches. Every
-     * share is a quotient of exact integers. One walk serves every range: the grid of whole
+     * one period of the distances: about @f$\min(S, E) / \gcd(S, E)@f$ visited stretches, never
+     * more than the range has (@f$E = G@f$ here, @f$E = kG@f$ for hybrid's figures). Every share
+     * is a quotient of exact integers. One walk serves every range: the grid of whole
      * samples without a step (@f$S = 1@f$, which stops at its first block), and hybrid's figures
      * over stretches of @f$k@f$ hops (hybrid_delay(), hybrid_load_factor()).
      *
@@ -463,6 +464,17 @@ public:
     static double hybrid_load_factor(const capi::Derived& derived,
                                      const capi::HardContract& hard,
                                      uint32_t parallel);
+
+    /**
+     * @brief The blocks whose figures the walks over a range (inline_load_factor(), hybrid_delay(),
+     * hybrid_load_factor()) have evaluated in the process so far
+     *
+     * A test seam: counted in a build with tests (ANIRA_TEST_SEAMS, which the library gets with
+     * ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS), 0 in any other build. Relaxed.
+     *
+     * @return The visits so far
+     */
+    static uint64_t walk_visits() noexcept;
 
     /**
      * @brief The host block in hops, @f$\rho = B/R@f$ as a reduced fraction

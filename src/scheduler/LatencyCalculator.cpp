@@ -1,6 +1,7 @@
 #include "LatencyCalculator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +71,19 @@ int64_t hops_of_call(double block, double hop) {
     return static_cast<int64_t>(std::ceil(block / hop - k_ceil_epsilon));
 }
 
+// The blocks whose figures the walks over a range evaluated in the process, largest_share()'s and
+// hybrid's (LatencyCalculator::walk_visits), a test seam that counts only in a build with tests
+// (ANIRA_TEST_SEAMS). Of static storage duration and defined here, as CompletionWord's poll count
+// is.
+std::atomic<uint64_t> s_walk_visits{0};
+
+/// Counts one block whose figures a walk over a range evaluates, in a build with tests.
+void count_walk_visit() noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    s_walk_visits.fetch_add(1, std::memory_order::relaxed);
+#endif
+}
+
 /// The largest share of a progression's blocks and the block that has it.
 struct LargestShare {
     double m_share = 0.0;
@@ -86,8 +100,9 @@ struct LargestShare {
 /// distance the progression keeps from the multiples of `edge` (first mod gcd(step, edge), or the
 /// gcd), so every stretch after the c-th has a share of at most (c + 1) hop / (c edge + r); the
 /// walk stops once the largest share found, or `known` (a share found elsewhere, the range's
-/// ends), reaches that bound, which is no later than one period of the distances. Every share is a
-/// quotient of exact integers.
+/// ends), reaches that bound, which is no later than one period of the distances: about
+/// min(step, edge) / gcd(step, edge) visited blocks, never more than the range has stretches. Every
+/// share is a quotient of exact integers.
 LargestShare largest_share(int64_t first,
                            int64_t step,
                            int64_t last,
@@ -95,6 +110,7 @@ LargestShare largest_share(int64_t first,
                            int64_t edge,
                            double known) {
     const auto share_of = [hop, edge](int64_t block) {
+        count_walk_visit();
         return static_cast<double>(ceil_div(block, edge) * hop) / static_cast<double>(block);
     };
     LargestShare found{.m_share = share_of(first), .m_block = first};
@@ -134,11 +150,16 @@ void for_each_hybrid_block(const capi::Derived& derived,
                            double finest,
                            int64_t parallel,
                            Visit visit) {
+    // Every block whose figures are evaluated counts as a visit of the walk (walk_visits).
+    const auto counted = [&visit](int64_t chunks, double block_hops) {
+        count_walk_visit();
+        visit(chunks, block_hops);
+    };
     if (const std::optional<LatencyCalculator::BlockGrid> grid =
             LatencyCalculator::block_grid(derived, hard)) {
         const auto per_hop = static_cast<double>(grid->m_hop);
         const auto visit_units = [&](int64_t block) {
-            visit(ceil_div(block, grid->m_hop), static_cast<double>(block) / per_hop);
+            counted(ceil_div(block, grid->m_hop), static_cast<double>(block) / per_hop);
         };
         visit_units(grid->m_first);
         visit_units(grid->m_last);
@@ -158,8 +179,8 @@ void for_each_hybrid_block(const capi::Derived& derived,
         const LatencyCalculator::Rational one =
             LatencyCalculator::rationalize(hard.m_host_block_max / hop);
         if (one.m_numerator > 0) {
-            visit(ceil_div(one.m_numerator, one.m_denominator),
-                  static_cast<double>(one.m_numerator) / static_cast<double>(one.m_denominator));
+            counted(ceil_div(one.m_numerator, one.m_denominator),
+                    static_cast<double>(one.m_numerator) / static_cast<double>(one.m_denominator));
         }
         return;
     }
@@ -169,7 +190,7 @@ void for_each_hybrid_block(const capi::Derived& derived,
                                  : block_max;
     const auto visit_end = [&](double block) {
         const int64_t chunks = hops_of_call(block, hop);
-        if (chunks > 0) { visit(chunks, block / hop); }
+        if (chunks > 0) { counted(chunks, block / hop); }
     };
     visit_end(block_min);
     visit_end(block_max);
@@ -184,7 +205,7 @@ void for_each_hybrid_block(const capi::Derived& derived,
         static_cast<int64_t>(std::floor((block_max / hop * per_hop) + (k_ceil_epsilon * per_hop)));
     if (first > last) { return; }
     const int64_t block = largest_share(first, 1, last, grid, parallel * grid, 0.0).m_block;
-    visit(ceil_div(block, grid), static_cast<double>(block) / per_hop);
+    counted(ceil_div(block, grid), static_cast<double>(block) / per_hop);
 }
 
 }  // namespace
@@ -804,6 +825,10 @@ double LatencyCalculator::hybrid_load_factor(const capi::Derived& derived,
             factor = std::max(factor, static_cast<double>(ceil_div(chunks, k)) / block_hops);
         });
     return factor > 0.0 ? factor : 1.0;
+}
+
+uint64_t LatencyCalculator::walk_visits() noexcept {
+    return s_walk_visits.load(std::memory_order::relaxed);
 }
 
 bool LatencyCalculator::is_feasible() const {
