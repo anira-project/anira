@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -1376,8 +1377,8 @@ TEST(LatencyCalculatorStep, AGridItCannotRepresentIsRefused) {
     const std::optional<LatencyCalculator::BlockGrid> widest =
         LatencyCalculator::block_grid(derived,
                                       step_contract(sample, 1.0, 1.0 / 2047.0, 93.75, 1.0, 0.5));
-    ASSERT_TRUE(widest.has_value());
-    EXPECT_EQ(widest->m_hop, int64_t{1048576} * 2047);
+    EXPECT_TRUE(widest.has_value());
+    EXPECT_EQ(widest.value_or(LatencyCalculator::BlockGrid{}).m_hop, int64_t{1048576} * 2047);
     EXPECT_NE(refusal(sample, 1.0 / 2049.0).find("at most 2^31 steps per hop"), std::string::npos);
     EXPECT_NE(refusal(1.0 / 1048573.0, 1.0 / 1048571.0).find("at most 2^31 steps per hop"),
               std::string::npos);
@@ -1413,10 +1414,10 @@ TEST(LatencyCalculatorStep, HybridsWalkIsTheEnumerationOfEveryBlock) {
                             double load = 0.0;
                             for (const int64_t block : range.blocks()) {
                                 const int64_t chunks = (block + per_hop - 1) / per_hop;
-                                load = std::max(
-                                    load,
-                                    static_cast<double>(((chunks + ki - 1) / ki) * per_hop) /
-                                        static_cast<double>(block));
+                                const int64_t batches = (chunks + ki - 1) / ki;
+                                load = std::max(load,
+                                                static_cast<double>(batches * per_hop) /
+                                                    static_cast<double>(block));
                             }
                             const capi::HardContract hard = range.contract(48000.0, 5.0, 0.5);
                             ASSERT_DOUBLE_EQ(
@@ -1452,13 +1453,12 @@ TEST(LatencyCalculatorStep, HybridsWalkIsTheEnumerationOfEveryBlock) {
     double load = 0.0;
     for (const double end : {0.75, 3.5}) {
         const auto chunks = static_cast<int64_t>(std::ceil(end - 1e-9));
-        load = std::max(load, static_cast<double>((chunks + 1) / 2) / end);
+        const int64_t batches = (chunks + 1) / 2;
+        load = std::max(load, static_cast<double>(batches) / end);
     }
     for (int64_t sample = 1536; sample <= 7168; ++sample) {
-        const int64_t chunks = (sample + 2047) / 2048;
-        load =
-            std::max(load,
-                     static_cast<double>(((chunks + 1) / 2) * 2048) / static_cast<double>(sample));
+        const int64_t batches = ((sample + 2047) / 2048 + 1) / 2;
+        load = std::max(load, static_cast<double>(batches * 2048) / static_cast<double>(sample));
     }
     EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_load_factor(latent, range, 2), load);
 }
