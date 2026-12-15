@@ -736,8 +736,8 @@ TEST(LatencyCalculatorClosedForm, ThePassSizingLiesAboveTheInstantTolerance) {
 
 // The inline load factor over a block range (the inline execution's lambda over its real-time
 // factor) equals the brute-force maximum over every whole block of the range of
-// P * ceil(b / P) / b, for hops 1 to 64 and a few audio hops, over every range up to four hops: the
-// two evaluations of the closed form are the maximum.
+// P * ceil(b / P) / b, for hops 1 to 64 and a few audio hops, over every range up to four hops,
+// the reference stream the finest: the closed form's evaluations are the maximum.
 TEST(LatencyCalculatorInline, TheLoadFactorIsTheMaximumOverEveryBlockOfTheRange) {
     std::vector<int64_t> hops;
     for (int64_t hop = 1; hop <= 64; ++hop) { hops.push_back(hop); }
@@ -759,7 +759,8 @@ TEST(LatencyCalculatorInline, TheLoadFactorIsTheMaximumOverEveryBlockOfTheRange)
                 ASSERT_DOUBLE_EQ(
                     LatencyCalculator::inline_load_factor(static_cast<double>(hop),
                                                           static_cast<double>(block_min),
-                                                          static_cast<double>(block_max)),
+                                                          static_cast<double>(block_max),
+                                                          static_cast<double>(hop)),
                     brute)
                     << "hop " << hop << ", blocks " << block_min << " to " << block_max;
             }
@@ -767,34 +768,63 @@ TEST(LatencyCalculatorInline, TheLoadFactorIsTheMaximumOverEveryBlockOfTheRange)
     }
 }
 
+namespace {
+
+/// The brute force of the inline load factor over a range of a reference stream of hop `hop`
+/// beside a finest stream of hop `finest`, every block counted in units of 1 / (2 `finest`) hops
+/// (exact integers): the two ends, `min_units` and `max_units`, as they are, and every whole sample
+/// of the finest stream (an even count of units) between them: the largest share ceil(b) / b of
+/// those blocks of b hops.
+double brute_inline_load_factor(int64_t finest, int64_t min_units, int64_t max_units) {
+    const int64_t per_hop = 2 * finest;  // units per hop
+    const auto share = [per_hop](int64_t units) {
+        const int64_t completed = (units + per_hop - 1) / per_hop;
+        return static_cast<double>(completed * per_hop) / static_cast<double>(units);
+    };
+    double brute = std::max(share(min_units), share(max_units));
+    for (int64_t units = min_units + 1; units < max_units; ++units) {
+        if (units % 2 == 0) { brute = std::max(brute, share(units)); }
+    }
+    return brute;
+}
+
+}  // namespace
+
 // A range's blocks lie on the grid the worker's latency counts them on: whole samples of the
-// finest stream (the largest hop). Over a reference stream of hop 1 beside an output of hop H the
-// grid is 1/H of a reference sample, and the brute force over every block of that grid between
-// the range's ends equals the factor; on a reference stream that is the finest it is one sample.
+// finest stream (the largest hop), and its two ends count as the blocks they are. The brute force
+// over every block of that grid between the ends and the ends themselves equals the factor: for
+// reference hops 1, 2, 3 and 5 beside finest hops from the reference's own to 16 (3 beside 7
+// among them), with ends on the grid and between two of its blocks (half a finest sample off),
+// over ranges up to five hops (c up to 5). The older form missed a largest block off the grid past
+// a later hop edge (1 to 2.5 samples over hop 1: 1.0, where the 2.5 block completes three hops,
+// 1.2).
 TEST(LatencyCalculatorInline, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
-    for (const int64_t finest : {1, 2, 3, 4, 8, 2048}) {
-        for (int64_t min_steps = 1; min_steps <= 3 * finest; ++min_steps) {
-            for (int64_t max_steps = min_steps; max_steps <= 3 * finest; ++max_steps) {
-                double brute = 0.0;
-                for (int64_t steps = min_steps; steps <= max_steps; ++steps) {
-                    const int64_t completed = (steps + finest - 1) / finest;
-                    brute = std::max(
-                        brute,
-                        static_cast<double>(finest * completed) / static_cast<double>(steps));
+    for (const int64_t hop : {1, 2, 3, 5}) {
+        for (int64_t finest = hop; finest <= 16; ++finest) {
+            const int64_t per_hop = 2 * finest;
+            for (int64_t min_units = 1; min_units <= 5 * per_hop; ++min_units) {
+                for (int64_t max_units = min_units; max_units <= 5 * per_hop; ++max_units) {
+                    // Units of 1 / (2 finest) hops, in samples of the reference stream.
+                    const double unit = static_cast<double>(hop) / static_cast<double>(per_hop);
+                    ASSERT_DOUBLE_EQ(
+                        LatencyCalculator::inline_load_factor(static_cast<double>(hop),
+                                                              static_cast<double>(min_units) * unit,
+                                                              static_cast<double>(max_units) * unit,
+                                                              static_cast<double>(finest)),
+                        brute_inline_load_factor(finest, min_units, max_units))
+                        << "hop " << hop << ", finest hop " << finest << ", blocks of " << min_units
+                        << " to " << max_units << " half samples of the finest";
                 }
-                const double grid = 1.0 / static_cast<double>(finest);
-                ASSERT_DOUBLE_EQ(
-                    LatencyCalculator::inline_load_factor(1.0,
-                                                          static_cast<double>(min_steps) * grid,
-                                                          static_cast<double>(max_steps) * grid,
-                                                          grid),
-                    brute)
-                    << "finest hop " << finest << ", blocks " << min_steps << " to " << max_steps
-                    << " of its samples";
             }
-            if (finest > 8) { break; }  // the audio hop: the smallest blocks alone
         }
     }
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(1.0, 1.0, 2.5, 1.0), 1.2)
+        << "the largest block, off the grid past a later hop edge";
+    // A finest stream of 48 kHz audio beside a reference of one sample per hop, c = 25: the first
+    // block past 25 hops is 25 + 1/48000 hops, completing 26 (a rationalised double would read it
+    // as 25 hops).
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(1.0, 25.0, 26.0, 48000.0),
+                     26.0 * 48000.0 / (25.0 * 48000.0 + 1.0));
     // Through the contract: a latent input of hop 1 beside an audio output of hop 2048, a range
     // from 3/4 to 3/2 of a latent sample. The first block past one hop is one audio sample more
     // (2049/2048 hops, two inferences), not a whole latent sample more.
