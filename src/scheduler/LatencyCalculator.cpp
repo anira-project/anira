@@ -478,17 +478,26 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     int64_t const fixed_structs = num_structs(capped);
     m_num_structs = static_cast<size_t>(std::max<int64_t>(fixed_structs, 1));
 
-    // The batches of an infeasible configuration: the burst of the grid's largest block.
-    const auto batch_cap = [this](int64_t largest_block, int64_t grid_hop) -> int64_t {
-        return m_feasible ? 0
-                          : std::max<int64_t>(ceil_div(ceil_div(largest_block, grid_hop), m_n), 1);
-    };
-    if (const std::optional<BlockGrid> grid =
-            m_allow_smaller_buffers ? block_grid(derived, hard) : std::nullopt) {
-        // The blocks of the declared step: the progression from host_block_min and the largest
-        // block, in units of 1/G hops. Sums of those blocks reach every position 1/G apart within
-        // a hop (G is their least common denominator), so the adaptation is (G - 1)/G.
-        int64_t const cap = batch_cap(grid->m_last, grid->m_hop);
+    // The blocks a range counts, in units of 1/G hops: a declared step's (block_grid), or without
+    // one every whole sample of the finest stream from one up to floor(rho H), the progression
+    // M = S = 1 on G = H. Ends a declared step rationalises to one block are the fixed contract's.
+    std::optional<BlockGrid> grid;
+    if (m_allow_smaller_buffers) {
+        if (hard.m_host_block_step > 0.0) {
+            grid = block_grid(derived, hard);
+        } else if (int64_t const max_block = m_rho.m_numerator * m_max_hop / m_rho.m_denominator;
+                   max_block >= 1) {
+            grid = BlockGrid{.m_first = 1, .m_step = 1, .m_last = max_block, .m_hop = m_max_hop};
+        }
+        m_allow_smaller_buffers = grid.has_value();  // else no smaller block exists
+    }
+    if (grid) {
+        // Sums of the grid's blocks reach every position 1/G apart within a hop (G is their least
+        // common denominator), so the adaptation is (G - 1)/G. An infeasible configuration is
+        // capped at the batches of the largest block's burst.
+        int64_t const cap =
+            m_feasible ? 0
+                       : std::max<int64_t>(ceil_div(ceil_div(grid->m_last, grid->m_hop), m_n), 1);
         int64_t grid_latency = 0;
         int64_t grid_structs = 0;
         smaller_buffers_worst_case(grid->m_first,
@@ -502,6 +511,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                    grid_latency,
                                    grid_structs);
         if (grid->last_of_progression() != grid->m_last) {
+            // The largest block, off the progression, counts as the block it is.
             int64_t end_latency = 0;
             int64_t end_structs = 0;
             smaller_buffers_worst_case(grid->m_last,
@@ -521,29 +531,6 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
         m_smaller_numerator = (grid->m_hop - 1) + grid_latency;
         m_num_structs = static_cast<size_t>(
             std::max<int64_t>(static_cast<int64_t>(m_num_structs), grid_structs));
-    } else if (m_allow_smaller_buffers) {
-        // Largest block on the grid of the finest stream, floor(rho H).
-        int64_t const max_block = m_rho.m_numerator * m_max_hop / m_rho.m_denominator;
-        if (max_block >= 1) {
-            int64_t grid_latency = 0;
-            int64_t grid_structs = 0;
-            smaller_buffers_worst_case(1,
-                                       1,
-                                       max_block,
-                                       m_max_hop,
-                                       m_kappa,
-                                       m_beta,
-                                       m_n,
-                                       batch_cap(max_block, m_max_hop),
-                                       grid_latency,
-                                       grid_structs);
-            m_grid_hop = m_max_hop;
-            m_smaller_numerator = (m_max_hop - 1) + grid_latency;
-            m_num_structs = static_cast<size_t>(
-                std::max<int64_t>(static_cast<int64_t>(m_num_structs), grid_structs));
-        } else {
-            m_allow_smaller_buffers = false;  // no smaller whole-sample block exists
-        }
     }
 
     // Send rings: one host block plus the largest leftover the adaptation can leave.
@@ -641,10 +628,15 @@ std::optional<LatencyCalculator::BlockGrid> LatencyCalculator::block_grid(
         return std::nullopt;
     }
     // The three in hops, each the rational the latency recovers from a block (rationalize), on
-    // their least common denominator G, which must stay below k_max_grid_hop.
+    // their least common denominator G, at most k_max_grid_hop. Two ends a relative 1e-6 apart are
+    // one block: the fixed contract's, whatever the step.
     const Rational first = rationalize(hard.m_host_block_min / hop);
-    const Rational step = rationalize(hard.m_host_block_step / hop);
     const Rational last = rationalize(hard.m_host_block_max / hop);
+    if (first.m_numerator > 0 && first.m_numerator == last.m_numerator &&
+        first.m_denominator == last.m_denominator) {
+        return std::nullopt;
+    }
+    const Rational step = rationalize(hard.m_host_block_step / hop);
     if (first.m_numerator <= 0 || step.m_numerator <= 0 || last.m_numerator <= 0) {
         throw std::invalid_argument(
             "contract: host_block_min, host_block_step or host_block_max is too small to "
@@ -670,7 +662,7 @@ std::optional<LatencyCalculator::BlockGrid> LatencyCalculator::block_grid(
                    .m_step = in_units(step),
                    .m_last = in_units(last),
                    .m_hop = units};
-    // Two ends a relative 1e-6 apart are one block: the fixed contract's.
+    // Ends that rationalise out of order are one block as well.
     if (grid.m_last <= grid.m_first) { return std::nullopt; }
     return grid;
 }
