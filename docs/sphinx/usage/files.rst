@@ -110,6 +110,10 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``host_block_min``, ``host_block_max``, ``host_rate``
      - Optional, any number (a fractional block included): the blocks in anchor elements, the rate
        in anchor elements per second; a host patches them in with ``hard_host_blocks``
+   * - ``host_block_step``
+     - Optional, a number above 0 and at most the range's width, or 0 (none, also without the
+       key): the step between two blocks of the range, in anchor elements
+       (:ref:`usage-fractional-blocks`)
    * - ``budget``
      - ``"measured"`` or ``{ "ms": 1.8 }``
    * - ``warmup``
