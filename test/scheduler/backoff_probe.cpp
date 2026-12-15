@@ -8,7 +8,11 @@
  * A shape is a detail::BackoffSchedule, spelled on the command line as
  * immediate:paused:yield:first_sleep_us:factor:cap_us (the library's own is
  * "library"), or "blocking": the reference, an inference thread on ANIRA_WAIT_BLOCKING and a
- * driver-thread wait on the semaphore a chunk's completion releases.
+ * driver-thread wait under driver_wait ANIRA_WAIT_BLOCKING (asleep on the chunk's semaphore,
+ * anira::Semaphore), or "std": the driver-thread wait on the standard library's
+ * std::binary_semaphore instead, which backed anira::Semaphore on Linux and Apple platforms
+ * before #281 (completion, driver_cpu and deadline alone, and with libstdc++ the std_spin
+ * metric).
  *
  * The metrics, each over the events of its condition as p50, p99 and max (a rate as % of one
  * core):
@@ -23,12 +27,17 @@
  *               clock less the probe thread's own; nothing else runs).
  *   completion  a driver-thread wait's overshoot past the completion it waits for (condition
  *               after_ms: the completion comes that long after the wait started): from the
- *               store of the done flag on another thread to the waiter's return.
+ *               completion of the chunk on another thread to the waiter's return.
  *   driver_cpu  the waiting thread's CPU time per wall time of each of those waits.
  *   deadline    a driver-thread wait for a completion that never comes: from its deadline
  *               (condition deadline_ms after its start) to its return.
  *   idle_cpu    the CPU time of `threads` idle inference threads per wall second, per thread,
  *               sampled in windows of 100 ms over --idle-seconds.
+ *   std_spin    (the std shape, libstdc++ only) how long libstdc++'s timed semaphore wait spins
+ *               before its backoff policy first reads the clock: 16 rounds of a load and a CPU
+ *               pause hint (rounds 1 to 12, x86_64 only) or a sched_yield (bits/atomic_wait.h,
+ *               __atomic_spin), the time that decides whether that wait reaches its futex
+ *               (src/utils/NativeSemaphore.h says how, #281).
  *
  * The CPU clocks are the thread's and the process's (CLOCK_THREAD_CPUTIME_ID and
  * CLOCK_PROCESS_CPUTIME_ID); on Windows, whose CPU times count at the timer's tick, their cycle
@@ -40,11 +49,14 @@
  * --rounds N splits every condition into N rounds, each of which runs every shape in turn, and
  * writes the rows once all ran: a load that comes and goes then falls on every shape alike.
  *
- * The driver-thread wait is a stand-in for Core::wait_for_chunk's SPIN_BACKOFF branch as the
- * PR 4b digest specifies it (section 4.9): the completion flag polled with a detail::Backoff of
- * the shape, each sleep the schedule's or the time left to the deadline, whichever is shorter.
- * Once that function exists the probe calls it instead. On Windows the probe thread sleeps on a
- * high-resolution timer of its own (src/utils/HighResolutionTimer.h), as the inference threads do.
+ * The driver-thread wait is the library's, Core::wait_for_chunk over a chunk of a stand-in
+ * session whose contract's driver_wait is the shape's: SPIN_BACKOFF with the shape's schedule
+ * (each sleep the schedule's or the time left to the deadline, whichever is shorter), BLOCKING
+ * for the reference. An idle inference thread parked on ANIRA_WAIT_BLOCKING keeps a loop
+ * active meanwhile (a wait without one ends at once) and costs no CPU. On Windows the spin
+ * wait sleeps on the stand-in session's high-resolution timer, which the wait installs as the
+ * shipped one does (src/utils/HighResolutionTimer.h), and the probe's own waits between events
+ * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
 #include <concurrentqueue.h>
@@ -69,16 +81,26 @@
 #include <utility>
 #include <vector>
 
+// The std shape where the standard library offers its semaphore (libc++ defines
+// __cpp_lib_semaphore only where the deployment target has it).
+#if __has_include(<semaphore>)
+#include <semaphore>
+#endif
+
+#if defined(__GLIBCXX__)
+#include <sched.h>
+#endif
+
 #include "capi/handles.h"
 #include "capi/port.h"
 #include "capi/processor.h"
 #include "capi/validate.h"
+#include "scheduler/ChunkStorage.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/QueueCapacity.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Backoff.h"
-#include "utils/Semaphore.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -96,10 +118,10 @@
 
 namespace {
 
+using anira::Core;
 using anira::InferenceData;
 using anira::InferenceQueue;
 using anira::SessionElement;
-using anira::detail::Backoff;
 using anira::detail::BackoffSchedule;
 using Clock = std::chrono::steady_clock;
 using std::chrono::nanoseconds;
@@ -243,10 +265,14 @@ Summary summarise(std::vector<double> sample) {
 
 // ---- shapes ----------------------------------------------------------------------------
 
-/// What one run measures: a schedule, or the BLOCKING reference.
+/// What one run measures: a schedule, the BLOCKING reference, or the standard library's
+/// semaphore.
 struct Shape {
     std::string m_name;
     bool m_blocking = false;
+    /// The driver-thread wait on std::binary_semaphore instead of anira::Semaphore (with
+    /// m_blocking): the completion, driver_cpu and deadline metrics alone.
+    bool m_std = false;
     BackoffSchedule m_schedule = anira::detail::k_backoff_schedule;
 };
 
@@ -303,6 +329,9 @@ Shape blocking_shape() {
 
 std::optional<Shape> parse_shape(const std::string& text) {
     if (text == "blocking") { return blocking_shape(); }
+#if defined(__cpp_lib_semaphore)
+    if (text == "std") { return Shape{.m_name = "std", .m_blocking = true, .m_std = true}; }
+#endif
     if (text == "library") { return library_shape(); }
     const std::vector<std::string> fields = split(text, ':');
     if (fields.size() != 6) { return std::nullopt; }
@@ -478,6 +507,12 @@ public:
         while (m_session->m_active_inferences->load(std::memory_order::acquire) != 0) {}
     }
 
+    /// The session's contract's driver_wait, which Core::wait_for_chunk reads: set before the
+    /// session is waited on.
+    void set_driver_wait(anira_wait_strategy wait) { m_hard.m_driver_wait = wait; }
+
+    [[nodiscard]] const std::shared_ptr<SessionElement>& session() const { return m_session; }
+
 private:
     InferenceData placeholder() const {
         return InferenceData{.m_session = m_session, .m_thread_safe_struct = nullptr};
@@ -570,11 +605,14 @@ void measure_pickup(Samples& samples,
 
 // ---- completion, driver_cpu and deadline -----------------------------------------------
 
-/// The completion the driver thread waits for: a flag (SPIN_BACKOFF) or a semaphore (the
-/// BLOCKING reference), set by the completer thread at a time the waiter names.
+/// The chunk the driver thread waits for (a chunk of no tensors: its completion word and
+/// semaphore are what a wait reads), completed by the completer thread at a time the waiter
+/// names, as an inference thread completes a chunk.
 class Completer {
 public:
-    explicit Completer(bool blocking) : m_blocking(blocking) {
+    /// `std_semaphore`: the completion releases std_semaphore() (the std shape) instead of
+    /// completing the chunk.
+    explicit Completer(bool std_semaphore) : m_std(std_semaphore) {
         m_thread = std::thread([this] { run(); });
     }
     ~Completer() {
@@ -586,9 +624,10 @@ public:
     Completer(Completer&&) = delete;
     Completer& operator=(Completer&&) = delete;
 
-    /// Arms the completion for `at` (Clock ticks), or never.
+    /// Arms the completion for `at` (Clock ticks), or never: the chunk's word cleared, as the
+    /// driver thread clears it when it frees a struct.
     void arm(std::optional<Clock::time_point> at) {
-        m_done.store(false, std::memory_order::relaxed);
+        m_chunk.m_completion.reset();
         if (!at) { return; }
         m_completed_ns.store(0, std::memory_order::relaxed);
         m_at_ns.store(at->time_since_epoch().count(), std::memory_order::release);
@@ -599,8 +638,10 @@ public:
         return Clock::time_point(nanoseconds(m_completed_ns.load(std::memory_order::acquire)));
     }
 
-    [[nodiscard]] const std::atomic<bool>& done() const { return m_done; }
-    anira::Semaphore& semaphore() { return m_semaphore; }
+    SessionElement::ThreadSafeStruct& chunk() { return m_chunk; }
+#if defined(__cpp_lib_semaphore)
+    std::binary_semaphore& std_semaphore() { return m_std_semaphore; }
+#endif
 
 private:
     void run() {
@@ -610,56 +651,85 @@ private:
             const Clock::time_point when{nanoseconds(at)};
             while (Clock::now() < when) {}
             const Clock::time_point stored = Clock::now();
-            if (m_blocking) {
-                m_semaphore.release();
+            if (m_std) {
+#if defined(__cpp_lib_semaphore)
+                m_std_semaphore.release();
+#endif
             } else {
-                m_done.store(true, std::memory_order::release);
+                m_chunk.m_completion.complete();
             }
             m_completed_ns.store(stored.time_since_epoch().count(), std::memory_order::release);
         }
     }
 
-    bool m_blocking;
+    bool m_std;
+#if defined(__cpp_lib_semaphore)
+    std::binary_semaphore m_std_semaphore{0};
+#endif
     std::atomic<bool> m_quit{false};
-    std::atomic<bool> m_done{false};
     std::atomic<int64_t> m_at_ns{0};
     std::atomic<int64_t> m_completed_ns{0};
-    anira::Semaphore m_semaphore;
-    std::thread m_thread;
+    SessionElement::ThreadSafeStruct m_chunk{{}, {}, {}, {}, anira::host_chunk_storage(), 64};
+    std::thread m_thread;  ///< last: it starts in the constructor
 };
 
-/// The stand-in for Core::wait_for_chunk's SPIN_BACKOFF branch (see the file's comment): polls
-/// the flag with a Backoff of the schedule, no sleep past the deadline. Whether it completed.
-bool spin_wait(const std::atomic<bool>& done,
-               Clock::time_point deadline,
-               const BackoffSchedule& schedule) {
-    Backoff backoff(schedule);
-    while (!done.load(std::memory_order::acquire)) {
-        const Clock::time_point now = Clock::now();
-        if (now >= deadline) { return false; }
-        const nanoseconds left = deadline - now;
-        if (backoff.in_last_phase() && backoff.next_sleep() > left) {
-            if (schedule.m_yield) { std::this_thread::yield(); }
-            anira::detail::sleep_for(left);
-            continue;
+/// The driver thread's waits of one shape: Core::wait_for_chunk over the completer's chunk, in a
+/// stand-in session whose driver_wait is the shape's, with an idle inference thread parked in
+/// its loop (BLOCKING, on a queue of its own) so that the wait does not end for want of one.
+class DriverWait {
+public:
+    explicit DriverWait(const Shape& shape)
+        : m_shape(shape), m_session(m_queue), m_idle(m_idle_queue, ANIRA_WAIT_BLOCKING) {
+        m_session.set_driver_wait(shape.m_blocking ? ANIRA_WAIT_BLOCKING : ANIRA_WAIT_SPIN_BACKOFF);
+        m_started = m_idle.start();
+        while (m_started && !anira::scheduler::InferenceThread::any_loop_active()) {
+            std::this_thread::yield();
         }
-        backoff.pause();
     }
-    return true;
-}
+    ~DriverWait() { m_idle.stop(); }
+    DriverWait(const DriverWait&) = delete;
+    DriverWait& operator=(const DriverWait&) = delete;
+    DriverWait(DriverWait&&) = delete;
+    DriverWait& operator=(DriverWait&&) = delete;
 
-/// One driver-thread wait by the shape: until the completion or the deadline.
-bool driver_wait(const Shape& shape, Completer& completer, Clock::time_point deadline) {
-    if (shape.m_blocking) { return completer.semaphore().try_acquire_until(deadline); }
-    return spin_wait(completer.done(), deadline, shape.m_schedule);
-}
+    [[nodiscard]] bool started() const { return m_started; }
+    Completer& completer() { return m_completer; }
+
+    /// One wait until the completion or the deadline: whether the chunk completed (for the std
+    /// shape, whether std::binary_semaphore's timed wait took the release).
+    bool wait(Clock::time_point deadline) {
+#if defined(__cpp_lib_semaphore)
+        if (m_shape.m_std) { return m_completer.std_semaphore().try_acquire_until(deadline); }
+#endif
+        // An Explicit wait, a _wait twin's: it ends at once without an inference thread in a loop.
+        return Core::wait_for_chunk(m_session.session(),
+                                    m_completer.chunk(),
+                                    deadline,
+                                    Core::Waiter::Explicit,
+                                    m_shape.m_schedule) == Core::WaitOutcome::Done;
+    }
+
+private:
+    Shape m_shape;
+    InferenceQueue m_queue{0};
+    InferenceQueue m_idle_queue{0};
+    StandInSession m_session;
+    anira::scheduler::InferenceThread m_idle;
+    bool m_started = false;
+    Completer m_completer{m_shape.m_std};
+};
 
 void measure_completion(Samples& samples,
                         const Shape& shape,
                         const std::vector<double>& after_ms,
                         const Budget& budget) {
     Jitter jitter;
-    Completer completer(shape.m_blocking);
+    DriverWait driver(shape);
+    if (!driver.started()) {
+        std::fprintf(stderr, "completion: the idle inference thread did not start\n");
+        return;
+    }
+    Completer& completer = driver.completer();
     // A deadline far behind every completion: the wait ends by the completion.
     constexpr nanoseconds k_far = std::chrono::seconds(10);
     for (const double after : after_ms) {
@@ -671,7 +741,7 @@ void measure_completion(Samples& samples,
             const Clock::time_point start = Clock::now();
             completer.arm(start + jitter(delay));
             const int64_t cpu_before = thread_cpu_ns();
-            const bool completed = driver_wait(shape, completer, start + k_far);
+            const bool completed = driver.wait(start + k_far);
             const Clock::time_point returned = Clock::now();
             const int64_t cpu_after = thread_cpu_ns();
             if (!completed) {
@@ -695,7 +765,12 @@ void measure_deadline(Samples& samples,
                       const std::vector<double>& deadlines_ms,
                       const Budget& budget) {
     Jitter jitter;
-    Completer completer(shape.m_blocking);
+    DriverWait driver(shape);
+    if (!driver.started()) {
+        std::fprintf(stderr, "deadline: the idle inference thread did not start\n");
+        return;
+    }
+    Completer& completer = driver.completer();
     for (const double deadline_ms : deadlines_ms) {
         const nanoseconds timeout(static_cast<int64_t>(deadline_ms * k_ns_per_ms));
         const int events = budget.events_for(deadline_ms);
@@ -703,7 +778,7 @@ void measure_deadline(Samples& samples,
         for (int event = -k_warmup_events; event < events; ++event) {
             completer.arm(std::nullopt);
             const Clock::time_point deadline = Clock::now() + jitter(timeout);
-            const bool completed = driver_wait(shape, completer, deadline);
+            const bool completed = driver.wait(deadline);
             const Clock::time_point returned = Clock::now();
             if (completed) {
                 std::fprintf(stderr, "deadline: a wait completed without a completion\n");
@@ -717,6 +792,40 @@ void measure_deadline(Samples& samples,
         samples.add(shape, "deadline", condition("deadline_ms", deadline_ms), "us", overshoot_us);
     }
 }
+
+// ---- std_spin --------------------------------------------------------------------------
+
+#if defined(__GLIBCXX__)
+/// How long libstdc++'s timed semaphore wait spins before its backoff policy first reads the
+/// clock (see the file's comment): __atomic_spin's 16 rounds of the semaphore's load, then a
+/// CPU pause hint in rounds 1 to 12 on x86_64 and a sched_yield in every other round.
+void measure_std_spin(Samples& samples, const Shape& shape, const Budget& budget) {
+    constexpr int k_rounds = 16;
+    constexpr int k_relaxed_rounds = 12;  // __atomic_spin_count_relax
+    const std::atomic<int> word{0};
+    std::vector<double> spin_us;
+    const int events = budget.events_for(0.0);
+    spin_us.reserve(static_cast<size_t>(events));
+    for (int event = -k_warmup_events; event < events; ++event) {
+        const Clock::time_point start = Clock::now();
+        for (int round = 0; round < k_rounds; ++round) {
+            if (word.load(std::memory_order::acquire) != 0) { break; }
+#if defined(__x86_64__)
+            if (round < k_relaxed_rounds) {
+                __builtin_ia32_pause();
+                continue;
+            }
+#endif
+            sched_yield();
+        }
+        const Clock::time_point end = Clock::now();
+        if (event >= 0) {
+            spin_us.push_back(static_cast<double>((end - start).count()) / k_ns_per_us);
+        }
+    }
+    samples.add(shape, "std_spin", condition("rounds", k_rounds), "us", spin_us);
+}
+#endif
 
 // ---- idle_cpu --------------------------------------------------------------------------
 
@@ -798,7 +907,8 @@ void usage() {
         stderr,
         "usage: anira_backoff_probe [--shape S]... [options]\n"
         "  --shape S          immediate:paused:yield:first_sleep_us:factor:cap_us, 'library'\n"
-        "                     (the library's schedule) or 'blocking' (the reference);\n"
+        "                     (the library's schedule), 'blocking' (the reference) or 'std'\n"
+        "                     (the driver-thread wait on std::binary_semaphore);\n"
         "                     default: library and blocking\n"
         "  --metrics LIST     of pickup,completion,deadline,idle (default all)\n"
         "  --gaps MS,...      pickup's idle gaps (default 0,0.1,1,10,100,1000)\n"
@@ -945,16 +1055,22 @@ int run(const Options& options) {
                          round + 1,
                          budget.m_rounds,
                          shape.m_name.c_str());
-            if (options.m_pickup) { measure_pickup(samples, shape, options.m_gaps, budget); }
+            // The std shape is a driver-thread wait alone: no inference thread waits on it.
+            if (options.m_pickup && !shape.m_std) {
+                measure_pickup(samples, shape, options.m_gaps, budget);
+            }
             if (options.m_completion) {
                 measure_completion(samples, shape, options.m_after, budget);
             }
             if (options.m_deadline) {
                 measure_deadline(samples, shape, options.m_deadlines, budget);
             }
-            if (options.m_idle) {
+            if (options.m_idle && !shape.m_std) {
                 measure_idle(samples, shape, options.m_idle_threads, idle_seconds);
             }
+#if defined(__GLIBCXX__)
+            if (shape.m_std) { measure_std_spin(samples, shape, budget); }
+#endif
         }
     }
     samples.write(csv);

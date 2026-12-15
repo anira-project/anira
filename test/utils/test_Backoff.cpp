@@ -128,3 +128,21 @@ TEST(Backoff, TheDefaultIsTheLibrarysSchedule) {
         expected = std::min(expected * k_backoff_schedule.m_factor, k_backoff_schedule.m_cap);
     }
 }
+
+// A polling wait with a deadline never sleeps past it: the last phase's sleep is the schedule's
+// step or the time the deadline leaves, whichever is shorter, and nothing once it passed. A
+// clamped pause moves the schedule on as an unclamped one does.
+TEST(Backoff, TheLastPhaseSleepsNoLongerThanTheDeadlineLeaves) {
+    Backoff backoff(BackoffSchedule{.m_first_sleep = microseconds(50),
+                                    .m_factor = 2,
+                                    .m_cap = microseconds(80)});
+    EXPECT_EQ(backoff.sleep_within(nanoseconds::max()), microseconds(50));
+    EXPECT_EQ(backoff.sleep_within(std::chrono::milliseconds(1)), microseconds(50));
+    EXPECT_EQ(backoff.sleep_within(microseconds(30)), microseconds(30));
+    EXPECT_EQ(backoff.sleep_within(nanoseconds(1)), nanoseconds(1));
+    EXPECT_EQ(backoff.sleep_within(nanoseconds(0)), nanoseconds(0));
+    EXPECT_EQ(backoff.sleep_within(microseconds(-5)), nanoseconds(0));
+    backoff.pause(nanoseconds(1));
+    EXPECT_EQ(backoff.next_sleep(), microseconds(80)) << "the step after the first, at the cap";
+    EXPECT_EQ(backoff.sleep_within(microseconds(30)), microseconds(30));
+}

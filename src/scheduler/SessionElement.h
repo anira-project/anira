@@ -26,8 +26,8 @@
 #include "../utils/RealtimeSanitizer.h"
 #include "../utils/RingBuffer.h"
 #include "../utils/RtLatch.h"
-#include "../utils/Semaphore.h"
 #include "ChunkStorage.h"
+#include "CompletionWord.h"
 #include "LatencyCalculator.h"
 
 namespace anira {
@@ -86,7 +86,7 @@ struct HardContract;
  * model config of its variant, what the validator derived for it under the contract
  * (capi::Derived: every tensor's extents, hop and channel count, the anchor, the
  * statefulness) and the contract's Hard half (capi::HardContract: the host blocks, the budget, the
- * wait ratio). The handler installs the three before it builds the session and keeps them
+ * driver ratio). The handler installs the three before it builds the session and keeps them
  * until the session is released.
  *
  * @note Each session has a unique ID and maintains its own processing state
@@ -219,7 +219,7 @@ public:
      * Correctness is provided by the session generation (see m_generation): the
      * caller (Core::reset_session) bumps the generation first, which makes every
      * already-dispatched inference "stale" — its result is ignored by
-     * Core::new_data_request() and its struct is reclaimed by
+     * the collection (Core::collect_next) and its struct is reclaimed by
      * Core::reclaim_stale_structs() (run from new_data_submitted()) once the
      * worker publishes completion. Valid for all session types; the stateful
      * dispatch chain is reconciled separately (see discard_pending_dispatches()
@@ -231,7 +231,7 @@ public:
      * @brief Prepares the session for the Hard contract it reads
      *
      * Calculates the latencies, sizes the ring of every Streamed slot in its stream port and
-     * builds the chunks, for the contract's host blocks, budget and wait ratio. This method must
+     * builds the chunks, for the contract's host blocks, budget and driver ratio. This method must
      * be called before the session can process audio data. The host block in hops is stored
      * in m_block_hops and whether an input streams in m_input_driven, for the real-time path.
      *
@@ -326,10 +326,6 @@ public:
     /// stream the contract's host blocks count in.
     bool reference_is_input() const noexcept;
     size_t reference_slot() const noexcept;
-    /// Whether every chunk's completion is signalled on its semaphore: the contract's wait
-    /// ratio is above 0, so the driver thread waits for results there; without a wait it
-    /// polls the chunk's atomic flag.
-    bool uses_semaphore() const noexcept;
     /// Whether the model carries state from one inference to the next (capi::Derived::
     /// m_stateful: a stateful model or a declared State pair): the session runs one inference
     /// at a time and in order, and its plans' engines reset at the first inference of every
@@ -368,7 +364,7 @@ public:
      *
      * The structure uses atomic operations and semaphores to coordinate:
      * - Availability checking (m_free)
-     * - Completion notification (m_done_semaphore, m_done_atomic)
+     * - Completion notification (m_completion: one word, and a semaphore for a blocked waiter)
      * - Data integrity during concurrent access
      * - Timestamping for latency tracking
      */
@@ -429,10 +425,12 @@ public:
 
         std::atomic<bool> m_free{true};  ///< Atomic flag indicating if this structure is available
                                          ///< for use
-        anira::Semaphore m_done_semaphore{0};    ///< Semaphore for blocking wait on inference
-                                                 ///< completion
-        std::atomic<bool> m_done_atomic{false};  ///< Atomic flag for non-blocking completion
-                                                 ///< checking
+        // Whether the chunk's inference is done, and whether a waiter sleeps for it (see
+        // CompletionWord): the completer sets DONE (CompletionWord::complete) exactly once per
+        // chunk, after its outputs; a wait reads it through Core::wait_for_chunk, every other
+        // path reads it alone (CompletionWord::done); the driver thread clears it when it frees
+        // the struct.
+        CompletionWord m_completion;
 
         unsigned long m_time_stamp;  ///< Timestamp for latency tracking and debugging. Written
                                      ///< only on the session's driver thread — keep it
@@ -1122,14 +1120,14 @@ public:
 
     // Written by InferenceManager::set_non_realtime() -- typically from a control/UI
     // thread, e.g. a host toggling offline bounce/render mode -- and read on the
-    // audio thread inside Core::new_data_request(). A plain bool would be a
+    // driver thread inside Core::collect_next(). A plain bool would be a
     // data race between those two threads, so this needs real synchronization.
-    std::atomic<bool> m_is_non_real_time{false};  ///< True forces new_data_request() to
+    std::atomic<bool> m_is_non_real_time{false};  ///< True forces every collection to
                                                   ///< block until each pending inference
-                                                  ///< completes, ignoring the wait ratio
+                                                  ///< completes, ignoring the driver ratio
                                                   ///< and any deadline, trading real-time
                                                   ///< safety for complete, deterministic
-                                                  ///< output (see Core::new_data_request).
+                                                  ///< output (see Core::collect_next).
 
     std::vector<unsigned int> m_latency;  ///< Calculated latency values for each output tensor in
                                           ///< samples, index-aligned with the output tensor list;

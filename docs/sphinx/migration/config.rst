@@ -81,15 +81,18 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
        :ref:`usage-budget-warmup`; the default is ``ANIRA_WARMUP_UNTIL_STABLE``). Every executor
        still runs one inference when it is made.
    * - ``anira::InferenceConfig::blocking_ratio``
-     - ``hard.wait_ratio`` (``anira_contract_hard_set_wait_ratio``); consumed by the ``_wait``
-       twins with ``ANIRA_WAIT_CONTRACT``.
+     - ``hard.driver_ratio`` (``anira_contract_hard_set_driver_ratio``), one-to-one from 0 to 1; a
+       ratio above 1 is clamped to 1 with a Warning. The ordinary ``process`` and ``pop_data``
+       wait by it (:ref:`usage-ratio-wait`), asleep on the inference's semaphore as in 2.x: the
+       contract's ``driver_wait``, ``ANIRA_WAIT_BLOCKING`` by default (:ref:`usage-driver-wait`).
    * - ``anira::InferenceConfig::session_exclusive_processor``
      - ``cfg.state(ANIRA_MODEL_STATEFUL)`` (``anira_model_config_set_state``).
    * - ``anira::InferenceConfig::num_parallel_processors``
      - ``cfg.max_instances(n)`` (``anira_model_config_set_max_instances``).
    * - ``anira::ContextConfig::m_num_threads`` / ``m_wait_strategy``
      - ``context.threads(num_threads, wait)`` (``anira_context_config_set_threads``);
-       ``ANIRA_THREADS_AUTO`` is the 2.x default, ``0`` means the host brings its own threads.
+       ``ANIRA_THREADS_AUTO`` is the 2.x default, ``0`` means the host brings its own threads. The
+       strategy is how an idle inference thread waits for work, as in 2.x.
    * - ``anira::LogConfig`` (``level``, ``drain``, ``queue_capacity``, ``drain_interval_ms``)
      - ``context.log_level`` / ``log_drain`` / ``log_queue_capacity``
        (``anira_context_config_set_log_level`` / ``set_log_drain`` /
@@ -200,7 +203,7 @@ key path in ``anira_error::message``.
    * - ``session_exclusive_processor``
      - ``"state": "stateful"``.
    * - ``max_inference_time``, ``warm_up``, ``blocking_ratio``
-     - Held back as a Hard contract (``budget {"ms"}``, ``warmup {"fixed"}``, ``wait_ratio``)
+     - Held back as a Hard contract (``budget {"ms"}``, ``warmup {"fixed"}``, ``driver_ratio``)
        that ``anira_model_config_take_legacy_contract`` hands out once;
        ``anira_contract_from_json`` on the same document yields it directly. A ``warm_up``
        the file leaves out is ``warmup {"fixed": 0}``, the 2.x default, so the contract

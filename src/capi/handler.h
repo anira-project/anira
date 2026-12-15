@@ -11,7 +11,6 @@
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -248,15 +247,12 @@ struct anira_handler {
     /// writes them: destroyed after.
     anira::capi::Ports m_input_ports;
     anira::capi::Ports m_output_ports;
-    std::unique_ptr<anira::capi::ProcessorRunner> m_pp;      ///< the processor runner over
-                                                             ///< m_pipeline.m_processor, rebuilt by
-                                                             ///< every prepare
-    std::unique_ptr<anira::InferenceManager> m_manager;      ///< the session; null while
-                                                             ///< unprepared (declared after m_pp:
-                                                             ///< destroyed first)
-    std::chrono::steady_clock::duration m_contract_wait{0};  ///< ANIRA_WAIT_CONTRACT of the pop
-                                                             ///< twins: wait_ratio x host_block_max
-                                                             ///< / host_rate
+    std::unique_ptr<anira::capi::ProcessorRunner> m_pp;  ///< the processor runner over
+                                                         ///< m_pipeline.m_processor, rebuilt by
+                                                         ///< every prepare
+    std::unique_ptr<anira::InferenceManager> m_manager;  ///< the session; null while
+                                                         ///< unprepared (declared after m_pp:
+                                                         ///< destroyed first)
     /// dense index -> variant/row/backend, over every variant in variant order; rebuilt at
     /// prepare, in the order the session's plan table is built in from the same derivations
     /// (plan_requests), and extended by anira_handler_add_variant, which appends the plans of
@@ -278,7 +274,7 @@ struct anira_handler {
     /// The reader slot of m_plan_rows, the selection entries', added once, with the handler: a
     /// selection entry claims it for its call, and one that finds another selection entry
     /// inside answers ANIRA_ERROR_CONCURRENT_CALL (its calls are short: the caller calls
-    /// again). The driving thread's entries read another RCU through a slot of their own
+    /// again). The driver thread's entries read another RCU through a slot of their own
     /// (SessionElement::claim_plans), so neither group holds the other up. Declared behind the
     /// rows it reads.
     anira::RcuReaderSlot<anira::capi::PlanRows> m_plan_row_reader{m_plan_rows};
@@ -331,7 +327,7 @@ struct anira_handler {
     // slots copies the caller's descriptor into its slot of the array, hands the array to the
     // manager, which takes one tensor per slot, and sets that entry back to the signature's
     // empty tensor before it returns. The entry of a Static or a State slot stays empty: a
-    // single form never names one. Indexed by slot, like the ports. Driving thread only.
+    // single form never names one. Indexed by slot, like the ports. Driver thread only.
     std::vector<anira_tensor> m_staged_inputs;
     std::vector<anira_tensor> m_staged_outputs;
     /// The lengths of the model config's two tensor lists, set by anira_handler_create (the
@@ -342,6 +338,10 @@ struct anira_handler {
     /// reports as the chunk's entry): stored by prepare from the processor's table at every
     /// sizing of the session, 0 while unprepared. anira_handler_num_entries loads it.
     std::atomic<uint32_t> m_num_entries{0};
+    /// The driver ratio the last prepare resolved (the snapshot's m_driver_ratio), stored by
+    /// prepare before m_prepared: anira_handler_get_driver_ratio loads it, and answers
+    /// ANIRA_DRIVER_RATIO_AUTO while the handler is unprepared.
+    std::atomic<double> m_driver_ratio{ANIRA_DRIVER_RATIO_AUTO};
     /// The latency of every output slot in samples, 0 for a tensor without a ring (Static,
     /// State): stored by prepare from the session's vector at every sizing of the session, so
     /// anira_handler_get_latency and anira_handler_get_latencies answer with plain loads and
@@ -383,7 +383,7 @@ struct anira_handler {
     /// Set by the trampoline of ANIRA_MISS_CALLBACK when it ran for the block of the running
     /// call: it filled the Static output elements ahead of the host's function, which may have
     /// overwritten them, so the entry skips its own get step for that block. Cleared by every
-    /// multi form before its stem. Driving thread only.
+    /// multi form before its stem. Driver thread only.
     bool m_miss_fn_ran = false;
 };
 

@@ -591,16 +591,17 @@ typedef enum anira_delivery {
 } anira_delivery;
 
 /**
- * @brief timeout_ms sentinel of the _wait twins: wait without limit (the v2 set_non_realtime
- * behaviour).
+ * @brief timeout_ms sentinel of the _wait twins: wait without limit, and for every inference in
+ * flight, the call's own included (the v2 set_non_realtime behaviour).
  */
 #define ANIRA_WAIT_FOREVER (-1.0)
 
 /**
- * @brief timeout_ms sentinel of the _wait twins: wait_ratio times the block duration (the v2
- * blocking_ratio).
+ * @brief driver_ratio sentinel and default (anira_contract_hard_set_driver_ratio): the share
+ * left to the handler's execution, resolved when the handler is prepared: 0, no wait,
+ * under worker execution.
  */
-#define ANIRA_WAIT_CONTRACT (-2.0)
+#define ANIRA_DRIVER_RATIO_AUTO (-1.0)
 
 /**
  * @brief Who owns the device a descriptor names.
@@ -637,11 +638,26 @@ typedef enum anira_gl_threads {
 } anira_gl_threads;
 
 /**
- * @brief How idle inference threads wait; the v2 WaitStrategy.
+ * @brief How a thread waits, the v2 WaitStrategy, under two settings: the context's
+ * (anira_context_config_set_threads) is how an idle inference thread waits for work, and
+ * nothing else; the Hard contract's driver_wait (anira_contract_hard_set_driver_wait) is
+ * how the driver thread waits for a result.
  */
 typedef enum anira_wait_strategy {
-    ANIRA_WAIT_SPIN_BACKOFF = 0,  /**< Spin with backoff (default). */
-    ANIRA_WAIT_BLOCKING = 1,  /**< Block on a semaphore. */
+    /**
+     * Polling with a backoff: a few retries at once, then retries behind a CPU pause hint, then
+     * a sleep before every retry (the measured schedule of the usage guide); a driver thread's
+     * wait never sleeps past its deadline, and on WebAssembly it spins without a sleep. The
+     * context's default, and driver_wait's on WebAssembly.
+     */
+    ANIRA_WAIT_SPIN_BACKOFF = 0,
+    /**
+     * Asleep on a semaphore: an idle inference thread on the job queue's, which every submit
+     * signals; the driver thread on the chunk's, which a completion releases only for a
+     * registered waiter. driver_wait's default natively; on WebAssembly neither the driver
+     * thread nor an inference thread blocks.
+     */
+    ANIRA_WAIT_BLOCKING = 1,
     ANIRA_WAIT_STRATEGY_FORCE32 = 0x7fffffff
 } anira_wait_strategy;
 

@@ -127,7 +127,8 @@ TEST(AbiJsonUpgrade, SimpleGainUpgrades) {
     EXPECT_DOUBLE_EQ(legacy->hard()->m_budget_ms, 5.0);
     EXPECT_EQ(legacy->hard()->m_warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(legacy->hard()->m_warmup_iterations, 1u);
-    EXPECT_DOUBLE_EQ(legacy->hard()->m_wait_ratio, 0.0);
+    EXPECT_DOUBLE_EQ(legacy->hard()->m_driver_ratio, ANIRA_DRIVER_RATIO_AUTO)
+        << "no blocking_ratio in the file: the contract's default";
     EXPECT_EQ(legacy->hard()->m_host_block_max, 0u) << "no host blocks: the host patches them";
     anira_contract_destroy(legacy);
     legacy = nullptr;
@@ -186,7 +187,7 @@ TEST(AbiJsonUpgrade, RaveShapedDocument) {
     EXPECT_EQ(anira_contract_get_kind(contract), ANIRA_CONTRACT_HARD);
     EXPECT_DOUBLE_EQ(contract->hard()->m_budget_ms, 42.66);
     EXPECT_EQ(contract->hard()->m_warmup_iterations, 5u);
-    EXPECT_DOUBLE_EQ(contract->hard()->m_wait_ratio, 0.5);
+    EXPECT_DOUBLE_EQ(contract->hard()->m_driver_ratio, 0.5);
     anira_contract_destroy(contract);
 }
 

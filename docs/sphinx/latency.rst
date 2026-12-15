@@ -8,7 +8,7 @@ The model behind the formulas is the scheduler's actual worst case:
 * every inference takes exactly the Hard contract's budget,
 * at most :math:`n` inferences run at once (the session's instances), in submission order,
 * an inference is submitted by the host callback that completes its hop of input,
-* results are collected once per callback; a ``_wait`` entry collects after its wait of ``wait_ratio`` block periods (``ANIRA_WAIT_CONTRACT``), the ``ANIRA_NONBLOCKING`` entries collect what has completed,
+* results are collected once per callback, after a wait of up to ``driver_ratio`` block periods: under a ratio above 0 the ordinary ``process`` and ``pop_data`` wait that long for their block (:ref:`usage-ratio-wait`), at 0 they collect what has completed,
 * the host pushes and pops a sample only once a whole one has accumulated in its block, so that a block may be a fractional number of samples on a stream (see the note below).
 
 Quantities
@@ -33,8 +33,8 @@ For a session with reference stream size :math:`R` (the hop of the model's ancho
      - :math:`\kappa / \rho`
      - the inference time measured in host blocks
    * - :math:`\beta`
-     - ``wait_ratio``
-     - the fraction of a host block a ``_wait`` entry waits for results; the credit applies to the latency whether or not the host calls one
+     - ``driver_ratio``, as the prepare resolved it
+     - the fraction of a host block the ordinary entries wait for results (0 unless the contract sets it); the latency counts on that wait
    * - :math:`n`
      - the session's instances
      - the parallelism of the session: ``max_instances``, by default the inference pool's thread count, and 1 for an exclusive (stateful) session
@@ -93,7 +93,7 @@ The same recursion bounds the number of inferences that are submitted but not ye
 
    S \;=\; \max_{m \ge 0} \left[ \lceil (d_m + 1)\rho \rceil - m n \right].
 
-With a wait ratio that covers the inference time this is 1: a ``_wait`` entry collects the result in the callback that submitted it.
+With a driver ratio that covers the inference time this is 1: the ordinary entry waits for the result in the callback that submitted it.
 
 The session allocates twice this many structures. :cpp:func:`anira::InferenceHandler::reset` is wait-free: it does not wait for in-flight inferences but marks them stale, and each keeps its structure until its worker publishes completion. Meanwhile the fresh schedule needs :math:`S` structures of its own, so one pool drains while the other serves and a reset never drops a hop.
 

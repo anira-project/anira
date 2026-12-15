@@ -106,6 +106,10 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
 ``desktop-tests-rtsan``
    RealtimeSanitizer over the full engine set (clang 20 or later), no suppressions: an allocation,
    lock, sleep, semaphore or stream syscall reached from an ``ANIRA_NONBLOCKING`` entry fails. The
+   library exempts one thing on purpose, the wait of an ordinary Hard entry under a driver ratio
+   above 0 (``detail::RtsanExempt`` in ``src/utils/RealtimeSanitizer.h``, opened in
+   ``Core::wait_for_chunk`` around the wait alone); everything before and after it stays checked,
+   and so does the non-real-time mode's wait. The
    compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
    ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
    function converted to a nonblocking callback type (``anira_miss_fn``) is declared
@@ -144,7 +148,12 @@ under 8 ms on Windows), and nothing ranks one schedule against another. So the p
 and has no ctest entry; it is built with every desktop test tree. A shape
 is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
-driver-thread wait on the completion's semaphore). Per shape it writes CSV rows of p50, p99 and max:
+driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``, asleep on the chunk's semaphore,
+``anira::Semaphore``). ``std`` is the driver-thread wait on ``std::binary_semaphore`` instead,
+the backend ``anira::Semaphore`` had on Linux and Apple platforms before #281
+(``src/utils/NativeSemaphore.h`` says what its timed wait does): it runs the ``completion``,
+``driver_cpu`` and ``deadline`` metrics alone, and with libstdc++ ``std_spin``. Per shape it
+writes CSV rows of p50, p99 and max:
 
 - ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
   gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
@@ -153,7 +162,10 @@ driver-thread wait on the completion's semaphore). Per shape it writes CSV rows 
 - ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.01 to
   10 ms after its start, and the waiting thread's CPU;
 - ``deadline``: the overshoot past the deadline of a wait whose completion never comes;
-- ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread.
+- ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread;
+- ``std_spin`` (``std``, libstdc++ only): how long libstdc++'s timed semaphore wait spins before it
+  first reads the clock (16 rounds of a load and a CPU pause hint or a ``sched_yield``), the time
+  that decides whether that wait reaches its futex (``src/utils/NativeSemaphore.h``).
 
 Each event's gap, delay or deadline is its condition's value times a factor drawn from
 [0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
@@ -166,8 +178,14 @@ a busy thread shows when the probe starts; the CSV's first line names that rate 
 probe thread's timer is a high-resolution one. Windows gives no clock for the cycle count, so its
 figures rank schedules on one machine and compare loosely with other machines'.
 
-The driver-thread wait is the probe's stand-in for the scheduler's spin wait (the flag polled with
-the schedule, no sleep past the deadline). Build it optimised; the engines do not matter:
+The driver-thread wait is the scheduler's own, ``Core::wait_for_chunk``, over a chunk of a stand-in
+session whose ``driver_wait`` is the shape's (``ANIRA_WAIT_SPIN_BACKOFF`` with the shape's schedule,
+every sleep no longer than the time left to the deadline); an idle inference thread parked on
+``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile. The probe is built with the tests, and so
+against a library with its test seams (``ANIRA_TEST_SEAMS``): a spin there adds one relaxed
+increment of the process's poll count per look at the word, which the library a host links does
+not. On Windows the wait sleeps on the stand-in session's high-resolution timer, as a host's
+driver thread does on its session's. Build it optimised; the engines do not matter:
 
 .. code-block:: bash
 
@@ -200,7 +218,9 @@ has a second leg, ``-rt``, which runs the probe under ``sudo``, where its thread
 ``SCHED_FIFO``. Each leg interleaves the shapes in five rounds. To measure other shapes, change
 ``BACKOFF_SHAPES`` on a branch and dispatch the workflow on that branch's ref (the Actions tab's
 "Run workflow", or ``gh workflow run build_benchmark.yml --ref <branch>``); the benchmark legs run
-too. The runners are shared virtual machines: their numbers rank shapes and promise no latency.
+too. A second dispatch on the same ref cancels a run still in progress, its probe legs included
+(the workflow's concurrency group): wait for a run's artifacts before dispatching again. The
+runners are shared virtual machines: their numbers rank shapes and promise no latency.
 :ref:`usage-backoff` has the table of the measurement behind the shipped schedule.
 
 The web package

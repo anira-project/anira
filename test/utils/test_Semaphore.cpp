@@ -1,8 +1,6 @@
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
-#include <cstddef>
 #include <thread>
 #include <vector>
 
@@ -15,11 +13,24 @@
 
 using namespace anira;
 
-// These tests exercise whichever backend anira::Semaphore selected at compile
-// time: std::binary_semaphore on macOS 11.0+/iOS 14+/Linux,
-// detail::WindowsSemaphore on Windows, or moodycamel::LightweightSemaphore on
-// older Apple deployment targets. The observable behavior is expected to be
-// identical for all.
+// These tests exercise whichever backend anira::Semaphore selected at compile time:
+// detail::NativeSemaphore on Linux, Android and Apple platforms, detail::WindowsSemaphore on
+// Windows, std::counting_semaphore on WebAssembly. The observable behavior is expected to be
+// identical for all of them. test_NativeSemaphore.cpp looks inside the native backend.
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// A deadline no case reaches: a wait that returns before it was ended by a release.
+constexpr auto k_far = std::chrono::seconds(10);
+// Well below k_far and far above any scheduling delay: a wait that returned within it after a
+// release was woken by the release, not by its deadline.
+constexpr auto k_woken_within = std::chrono::seconds(5);
+// How long a releasing thread lets the waiter go to sleep first.
+constexpr auto k_release_after = std::chrono::milliseconds(20);
+
+}  // namespace
 
 // A freshly constructed semaphore with count 0 has nothing to acquire.
 TEST(SemaphoreTest, TryAcquireOnEmptyFails) {
@@ -33,6 +44,20 @@ TEST(SemaphoreTest, ReleaseThenTryAcquireSucceedsOnce) {
     sem.release();
     EXPECT_TRUE(sem.try_acquire());
     EXPECT_FALSE(sem.try_acquire());
+}
+
+// The semaphore counts on every backend: two releases make two acquires succeed (a completion
+// word's leftover count and the next chunk's release can both be on it, CompletionWord), the
+// third fails; the seam counts every call.
+TEST(SemaphoreTest, TwoReleasesAllowTwoAcquires) {
+    Semaphore sem{0};
+    sem.release();
+    sem.release();
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire_until(Clock::now() + k_far));
+    EXPECT_FALSE(sem.try_acquire());
+    EXPECT_EQ(sem.releases(), 2U);
+    EXPECT_EQ(sem.waits(), 3U);
 }
 
 // A semaphore constructed with an initial count is immediately acquirable.
@@ -50,48 +75,163 @@ TEST(SemaphoreTest, AcquireReturnsWhenPermitAvailable) {
     SUCCEED();
 }
 
-// try_acquire_until on an empty semaphore returns false and actually waits
-// for approximately the requested timeout before giving up.
+// Blocking acquire() returns once another thread releases.
+TEST(SemaphoreTest, AcquireReturnsOnARelease) {
+    Semaphore sem{0};
+    std::thread releaser([&sem] {
+        std::this_thread::sleep_for(k_release_after);
+        sem.release();
+    });
+    sem.acquire();
+    releaser.join();
+    EXPECT_FALSE(sem.try_acquire());
+}
+
+// The deadline missed: try_acquire_until on an empty semaphore returns false,
+// and never before its deadline.
 TEST(SemaphoreTest, TryAcquireUntilTimesOut) {
     Semaphore sem{0};
     constexpr auto k_timeout = std::chrono::milliseconds(20);
 
-    const auto start = std::chrono::steady_clock::now();
-    const bool acquired = sem.try_acquire_until(start + k_timeout);
-    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto deadline = Clock::now() + k_timeout;
+    const bool acquired = sem.try_acquire_until(deadline);
+    const auto returned = Clock::now();
 
     EXPECT_FALSE(acquired);
-    // It should have waited at least most of the timeout. Allow a small slack
-    // to tolerate timer granularity / early wakeups across platforms.
-    EXPECT_GE(elapsed, k_timeout - std::chrono::milliseconds(5));
+    EXPECT_GE(returned, deadline);
 }
 
-// try_acquire_until succeeds immediately when a permit is available, well
+// A release before the wait: try_acquire_until succeeds immediately, well
 // before the deadline elapses.
 TEST(SemaphoreTest, TryAcquireUntilSucceedsImmediately) {
     Semaphore sem{0};
     sem.release();
 
-    const auto start = std::chrono::steady_clock::now();
-    const bool acquired = sem.try_acquire_until(start + std::chrono::seconds(5));
-    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto start = Clock::now();
+    const bool acquired = sem.try_acquire_until(start + k_far);
+    const auto elapsed = Clock::now() - start;
 
     EXPECT_TRUE(acquired);
-    EXPECT_LT(elapsed, std::chrono::seconds(1));
+    EXPECT_LT(elapsed, k_woken_within);
+    EXPECT_FALSE(sem.try_acquire());
+}
+
+// A release during the wait: the deadline is met, and the release ends the
+// wait, not the deadline.
+TEST(SemaphoreTest, TryAcquireUntilIsWokenByARelease) {
+    Semaphore sem{0};
+    const auto start = Clock::now();
+    std::thread releaser([&sem] {
+        std::this_thread::sleep_for(k_release_after);
+        sem.release();
+    });
+    const bool acquired = sem.try_acquire_until(start + k_far);
+    const auto elapsed = Clock::now() - start;
+    releaser.join();
+
+    EXPECT_TRUE(acquired);
+    EXPECT_LT(elapsed, k_woken_within);
+    EXPECT_FALSE(sem.try_acquire());
+}
+
+// A release after a missed deadline is kept: the next wait takes it at once.
+TEST(SemaphoreTest, AReleaseAfterAMissedDeadlineIsKept) {
+    Semaphore sem{0};
+    EXPECT_FALSE(sem.try_acquire_until(Clock::now() + std::chrono::milliseconds(1)));
+    sem.release();
+    EXPECT_TRUE(sem.try_acquire_until(Clock::now() + k_far));
+    EXPECT_FALSE(sem.try_acquire());
 }
 
 // An already-elapsed deadline must not block: it behaves like a non-blocking
-// poll and returns promptly (exercises the clamp-to-zero path in the wrapper).
+// poll and returns promptly.
 TEST(SemaphoreTest, TryAcquireUntilPastDeadlineDoesNotBlock) {
     Semaphore sem{0};
-    const auto past = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    const auto past = Clock::now() - std::chrono::seconds(1);
 
-    const auto start = std::chrono::steady_clock::now();
+    const auto start = Clock::now();
     const bool acquired = sem.try_acquire_until(past);
-    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto elapsed = Clock::now() - start;
 
     EXPECT_FALSE(acquired);
     EXPECT_LT(elapsed, std::chrono::milliseconds(100));
+}
+
+// An already-elapsed deadline still takes a count that is there.
+TEST(SemaphoreTest, TryAcquireUntilPastDeadlineTakesAPermit) {
+    Semaphore sem{0};
+    sem.release();
+    EXPECT_TRUE(sem.try_acquire_until(Clock::now() - std::chrono::seconds(1)));
+    EXPECT_FALSE(sem.try_acquire());
+}
+
+// Two threads hand a turn back and forth through two semaphores, every wait
+// timed: a release that a waiter about to sleep missed would leave that wait to
+// run into its deadline. The first miss ends both loops.
+TEST(SemaphoreTest, TimedWaitsLoseNoRelease) {
+    constexpr int k_rounds = 2000;
+    Semaphore ping{0};
+    Semaphore pong{0};
+    std::atomic<bool> missed{false};
+    std::thread partner([&] {
+        for (int round = 0; round < k_rounds && !missed.load(); ++round) {
+            if (!ping.try_acquire_until(Clock::now() + k_far)) {
+                missed.store(true);
+                break;
+            }
+            pong.release();
+        }
+    });
+    for (int round = 0; round < k_rounds && !missed.load(); ++round) {
+        ping.release();
+        if (!pong.try_acquire_until(Clock::now() + k_far)) {
+            missed.store(true);
+            break;
+        }
+    }
+    partner.join();
+    EXPECT_FALSE(missed.load());
+}
+
+// No unit is lost or counted twice: releasers and waiters whose deadlines are
+// about 10 us away race, so waits time out while releases land. Every release
+// is taken once, by a wait or by the drain at the end.
+TEST(SemaphoreTest, EveryReleaseIsTakenOnce) {
+    constexpr int k_releasers = 4;
+    constexpr int k_releases_each = 2000;
+    constexpr int k_waiters = 4;
+    constexpr auto k_short = std::chrono::microseconds(10);
+    // The releases come about 5 us apart, so that waits time out between them.
+    constexpr auto k_apart = std::chrono::microseconds(5);
+    Semaphore sem{0};
+    std::atomic<bool> releasing{true};
+    std::atomic<int> acquired{0};
+    std::vector<std::thread> waiters;
+    waiters.reserve(k_waiters);
+    for (int w = 0; w < k_waiters; ++w) {
+        waiters.emplace_back([&] {
+            while (releasing.load()) {
+                if (sem.try_acquire_until(Clock::now() + k_short)) { acquired.fetch_add(1); }
+            }
+        });
+    }
+    std::vector<std::thread> releasers;
+    releasers.reserve(k_releasers);
+    for (int r = 0; r < k_releasers; ++r) {
+        releasers.emplace_back([&] {
+            for (int i = 0; i < k_releases_each; ++i) {
+                sem.release();
+                const auto next = Clock::now() + k_apart;
+                while (Clock::now() < next) {}
+            }
+        });
+    }
+    for (std::thread& releaser : releasers) { releaser.join(); }
+    releasing.store(false);
+    for (std::thread& waiter : waiters) { waiter.join(); }
+    int drained = 0;
+    while (sem.try_acquire()) { ++drained; }
+    EXPECT_EQ(acquired.load() + drained, k_releasers * k_releases_each);
 }
 
 // A timed wait that nobody releases ends at its deadline: never before it (a tenth of a
@@ -120,103 +260,4 @@ TEST(SemaphoreTest, TryAcquireUntilEndsCloseToItsDeadline) {
             << "the timed wait ended on the system's timer tick, not at its deadline";
     }
 #endif
-}
-
-// A release wakes a waiter parked in a timed wait, long before its deadline: the wait succeeds.
-TEST(SemaphoreTest, AReleaseEndsAParkedTimedWait) {
-    Semaphore sem{0};
-    std::atomic<bool> acquired{false};
-    std::thread waiter([&] {
-        acquired.store(
-            sem.try_acquire_until(std::chrono::steady_clock::now() + std::chrono::seconds(30)));
-    });
-    // Likely parked by now; a release before the park is the immediate path, also correct.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    sem.release();
-    waiter.join();
-    EXPECT_TRUE(acquired.load());
-    EXPECT_FALSE(sem.try_acquire());
-}
-
-// Timed waits that run out race releases that come at any moment of them. Every release is taken
-// exactly once, by a wait that succeeds or by one whose deadline passed while the release was
-// counting it: none is lost (the waiter would wait for it forever) and none is left over. The
-// releaser releases only once the waiter took the last one, as a done signal is released.
-TEST(SemaphoreTest, TimedWaitsThatRunOutTakeEveryReleaseOnce) {
-    constexpr int k_releases = 500;
-    Semaphore sem{0};
-    std::atomic<int> taken{0};
-    std::atomic<bool> stop{false};  // a lost release: the releaser gives up too
-    std::thread releaser([&] {
-        for (int i = 0; i < k_releases; ++i) {
-            while (taken.load(std::memory_order::acquire) < i) {
-                if (stop.load(std::memory_order::acquire)) { return; }
-                std::this_thread::yield();
-            }
-            // Each release at another point of the waiter's 50 us: from at once to past it.
-            const auto at =
-                std::chrono::steady_clock::now() + std::chrono::microseconds(i % 9 * 10);
-            while (std::chrono::steady_clock::now() < at) {}
-            sem.release();
-        }
-    });
-    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (taken.load(std::memory_order::relaxed) < k_releases &&
-           std::chrono::steady_clock::now() < give_up) {
-        if (sem.try_acquire_until(std::chrono::steady_clock::now() +
-                                  std::chrono::microseconds(50))) {
-            taken.fetch_add(1, std::memory_order::release);
-        }
-    }
-    stop.store(true, std::memory_order::release);
-    releaser.join();
-    EXPECT_EQ(taken.load(), k_releases) << "a release was lost";
-    EXPECT_FALSE(sem.try_acquire()) << "a release was taken twice or left over";
-}
-
-// Several threads in timed waits on one semaphore at once, with deadlines of their own (on
-// Windows they share the semaphore's one timer, which each re-arms), race the releases: every
-// release is taken by exactly one of them, none is lost and none left over. As above, a release
-// comes only once the one before it was taken.
-TEST(SemaphoreTest, ConcurrentTimedWaitersTakeEveryReleaseOnce) {
-    constexpr int k_waiters = 3;
-    constexpr int k_releases = 300;
-    Semaphore sem{0};
-    std::atomic<int> taken{0};
-    std::atomic<bool> stop{false};  // the end, or a lost release: everybody gives up
-    std::vector<std::thread> waiters;
-    waiters.reserve(k_waiters);
-    std::array<std::atomic<int>, k_waiters> taken_by{};
-    for (int w = 0; w < k_waiters; ++w) {
-        waiters.emplace_back([&, w] {
-            // Deadlines of 20, 50 and 140 us: the threads re-arm a shared timer at other moments.
-            const auto timeout = std::chrono::microseconds(20 + (w * w * 30));
-            while (!stop.load(std::memory_order::acquire)) {
-                if (sem.try_acquire_until(std::chrono::steady_clock::now() + timeout)) {
-                    taken_by[static_cast<std::size_t>(w)].fetch_add(1, std::memory_order::relaxed);
-                    taken.fetch_add(1, std::memory_order::release);
-                }
-            }
-        });
-    }
-    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    for (int i = 0; i < k_releases; ++i) {
-        while (taken.load(std::memory_order::acquire) < i &&
-               std::chrono::steady_clock::now() < give_up) {
-            std::this_thread::yield();
-        }
-        if (taken.load(std::memory_order::acquire) < i) { break; }  // a release was lost
-        sem.release();
-    }
-    while (taken.load(std::memory_order::acquire) < k_releases &&
-           std::chrono::steady_clock::now() < give_up) {
-        std::this_thread::yield();
-    }
-    stop.store(true, std::memory_order::release);
-    for (std::thread& waiter : waiters) { waiter.join(); }
-    EXPECT_EQ(taken.load(), k_releases) << "a release was lost or taken twice";
-    int sum = 0;
-    for (const std::atomic<int>& count : taken_by) { sum += count.load(); }
-    EXPECT_EQ(sum, k_releases);
-    EXPECT_FALSE(sem.try_acquire()) << "a release was left over";
 }

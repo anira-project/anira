@@ -235,6 +235,17 @@ public:
     static unsigned int get_num_loop_active();
 
     /**
+     * @brief How often an idle thread of the process waited for work, by strategy (test seams)
+     *
+     * num_blocking_waits() counts the waits on the job queue's semaphore (ANIRA_WAIT_BLOCKING,
+     * natively), num_spin_waits() the backoffs whose first look found no job
+     * (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test sees which strategy
+     * the context's pool runs. One relaxed increment per wait, none per job that was waiting.
+     */
+    static uint64_t num_blocking_waits() noexcept;
+    static uint64_t num_spin_waits() noexcept;
+
+    /**
      * @brief Number of inferences in flight in the process right now.
      *
      * A thread holds one from the moment it dequeued a job until it is done with it and with
@@ -253,8 +264,8 @@ public:
      * @brief True while at least one thread is inside run_loop(), on every platform.
      *
      * The relaxed read of the same count get_num_loop_active() reports (the auto-managed
-     * pool plus every user-created thread that runs the loop), for the bounded waits of
-     * Core::new_data_request(): a wait whose completion no thread could ever signal ends
+     * pool plus every user-created thread that runs the loop), for the waits for a chunk
+     * (Core::wait_for_chunk): a wait whose completion no thread could ever signal ends
      * with Core::WaitOutcome::NoThread instead of running to its deadline. A host that
      * drives execute() itself without run_loop() is not counted. WebAssembly: a thread of
      * start() counts from the start on, while its Wasm Worker still imports its module (as

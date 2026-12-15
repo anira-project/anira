@@ -127,7 +127,11 @@ export type PlanSlot = {
   /** `anira_edge_class`: where the edge taken moves the slot's bytes. */
   edgeClass: number
   allocateClass: number
-  /** `anira_wait_strategy`. */
+  /**
+   * `anira_wait_strategy`: how the driver thread waits for a completion on this edge, the
+   * handler's `driverWait` as the prepare resolved it (always `ANIRA_WAIT_SPIN_BACKOFF` on the
+   * web).
+   */
   waitStrategy: number
   recipe: string | null
   /** Why the edge is what it is; who moves the bytes is `movedBy`. */

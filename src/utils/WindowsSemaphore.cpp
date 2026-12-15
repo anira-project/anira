@@ -10,16 +10,13 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <anira/abi/status.h>
 #include <windows.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <string>
-
-#include "StatusError.h"
+#include <new>  // std::bad_alloc
 
 namespace anira::detail {
 
@@ -39,22 +36,16 @@ constexpr std::chrono::microseconds k_unit_recheck{50};
 /// acquire()'s deadline: a timed wait without one in sight.
 constexpr std::chrono::hours k_no_deadline{24};
 
-/// The status of a kernel object the operating system refused: out of resources, as for a
-/// thread it refuses (anira_inference_thread_start).
-StatusError refused(const char* object) {
-    const DWORD error = GetLastError();
-    return StatusError(ANIRA_ERROR_OUT_OF_MEMORY,
-                       std::string("semaphore: the operating system refused its ") + object +
-                           " (error " + std::to_string(error) + ")");
-}
-
 }  // namespace
 
 WindowsSemaphore::WindowsSemaphore(int initial_count) : m_count(initial_count) {
-    if (!m_timer.valid()) { throw refused("waitable timer"); }
+    // A kernel object Windows refuses is a lack of kernel resources: std::bad_alloc, as the
+    // native semaphore throws for a refused Mach semaphore, which the prepare reports as
+    // ANIRA_ERROR_OUT_OF_MEMORY.
+    if (!m_timer.valid()) { throw std::bad_alloc(); }
     // Units go to the kernel semaphore one per parked waiter, so its count stays small.
     m_parked = CreateSemaphoreW(nullptr, 0, MAXLONG, nullptr);
-    if (m_parked == nullptr) { throw refused("kernel semaphore"); }
+    if (m_parked == nullptr) { throw std::bad_alloc(); }
 }
 
 WindowsSemaphore::~WindowsSemaphore() {

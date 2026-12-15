@@ -84,8 +84,9 @@ message(STATUS "Building ${PROJECT_NAME} for ${CMAKE_SYSTEM_NAME} on ${CMAKE_SYS
 message(STATUS "Project version: ${PROJECT_VERSION_SHORT} (${PROJECT_VERSION_FULL})")
 
 # Minimum macOS version 11.0 (the first release with full C++20 <semaphore> support)
-# unless the caller set one — anira::Semaphore falls back to a portable backend below
-# 11.0 (e.g. -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13). Never FORCE'd (cmake/tanh/apple.cmake).
+# unless the caller set one (e.g. -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13); anira::Semaphore
+# needs no <semaphore> on Apple platforms (a Mach semaphore on every release, #281).
+# Never FORCE'd (cmake/tanh/apple.cmake).
 include(cmake/tanh/apple.cmake)
 tanh_apple_deployment_target(MACOS 11.0)
 # Arch defaults + CMAKE_SYSTEM_PROCESSOR mirror for the engine asset picker. The
@@ -415,6 +416,7 @@ target_sources(anira_objects
         # Scheduler
         src/scheduler/InferenceManager.cpp
         src/scheduler/InferenceThread.cpp
+        src/scheduler/CompletionWord.cpp
         src/scheduler/Core.cpp
         src/scheduler/SessionElement.cpp
         src/scheduler/LatencyCalculator.cpp
@@ -527,6 +529,15 @@ set(ANIRA_COMPILE_DEFINITIONS
 )
 
 target_compile_definitions(anira_objects PUBLIC ${ANIRA_COMPILE_DEFINITIONS})
+# The library's test seams that cost something on a hot path (CompletionWord::poll's count, on
+# every spin of a waiting driver thread; anira::Semaphore's call counts): compiled into a build
+# with tests alone, never into the library a host links. PUBLIC, so that the white-box targets
+# that link the objects and include the private headers compile the seams' inline functions as
+# the objects do (an inline function must read the same in every translation unit); the library
+# itself takes the objects alone ($<TARGET_OBJECTS>), not their usage requirements.
+if(ANIRA_WITH_TESTS OR ANIRA_WITH_ABI_TESTS)
+    target_compile_definitions(anira_objects PUBLIC ANIRA_TEST_SEAMS)
+endif()
 foreach(_anira_definition IN LISTS ANIRA_COMPILE_DEFINITIONS)
     target_compile_definitions(${PROJECT_NAME} PUBLIC $<BUILD_INTERFACE:${_anira_definition}>)
 endforeach()

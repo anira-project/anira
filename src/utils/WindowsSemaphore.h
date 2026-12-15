@@ -33,9 +33,9 @@ namespace anira::detail {
 
 class WindowsSemaphore {
 public:
-    /// A semaphore of `initial_count` free units. Throws anira::StatusError with
-    /// ANIRA_ERROR_OUT_OF_MEMORY when Windows refuses its kernel semaphore or its timer, as for a
-    /// thread it refuses.
+    /// A semaphore of `initial_count` free units. @throws std::bad_alloc when Windows refuses its
+    /// kernel semaphore or its timer (no kernel resources left), as the native semaphore does for
+    /// a refused Mach semaphore: the prepare reports ANIRA_ERROR_OUT_OF_MEMORY.
     explicit WindowsSemaphore(int initial_count);
     ~WindowsSemaphore();
     WindowsSemaphore(const WindowsSemaphore&) = delete;

@@ -386,7 +386,7 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
         .warmup = ANIRA_WARMUP_FIXED,
         .warmup_iterations = 3,
         .on_miss = ANIRA_MISS_ZEROS,
-        .wait_ratio = 0.25,
+        .driver_ratio = 0.25,
         .ring_dtypes = {{"audio_in", ANIRA_DTYPE_I16}},
         .latencies = {{"audio_out", 1024}},
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
@@ -403,7 +403,7 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     EXPECT_EQ(minted.warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(minted.warmup_iterations, 3u);
     EXPECT_EQ(minted.on_miss, ANIRA_MISS_ZEROS);
-    EXPECT_DOUBLE_EQ(minted.wait_ratio, 0.25);
+    EXPECT_DOUBLE_EQ(minted.driver_ratio, 0.25);
     EXPECT_EQ(minted.ring_dtypes, hard.ring_dtypes);
     EXPECT_EQ(minted.latencies, hard.latencies);
     EXPECT_EQ(minted.edge_cost, ANIRA_EDGE_ZERO_COPY);
@@ -426,7 +426,7 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     EXPECT_EQ(zero.budget.kind(), ANIRA_BUDGET_MEASURED);
     EXPECT_EQ(zero.warmup, ANIRA_WARMUP_UNTIL_STABLE);
     EXPECT_EQ(zero.on_miss, ANIRA_MISS_BYPASS);
-    EXPECT_DOUBLE_EQ(zero.wait_ratio, 0.0);
+    EXPECT_DOUBLE_EQ(zero.driver_ratio, ANIRA_DRIVER_RATIO_AUTO);
     EXPECT_TRUE(zero.ring_dtypes.empty());
     EXPECT_TRUE(zero.latencies.empty());
     EXPECT_FALSE(zero.edge_cost.has_value()) << "no limit, the C ANIRA_EDGE_UNKNOWN";
@@ -828,7 +828,7 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     hard.hard_budget(ANIRA_BUDGET_EXPLICIT, std::chrono::milliseconds(7))
         .hard_warmup(ANIRA_WARMUP_FIXED, 4)
         .hard_on_miss(ANIRA_MISS_ZEROS)
-        .hard_wait_ratio(0.5)
+        .hard_driver_ratio(0.5)
         .edge_cost(ANIRA_EDGE_ZERO_COPY);
     const anira::capi::HardContract* fields = hard.native()->hard();
     ASSERT_NE(fields, nullptr);
@@ -837,7 +837,7 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     EXPECT_EQ(fields->m_warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(fields->m_warmup_iterations, 4u);
     EXPECT_EQ(fields->m_on_miss, ANIRA_MISS_ZEROS);
-    EXPECT_DOUBLE_EQ(fields->m_wait_ratio, 0.5);
+    EXPECT_DOUBLE_EQ(fields->m_driver_ratio, 0.5);
     EXPECT_EQ(hard.native()->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
     hard.hard_budget(ANIRA_BUDGET_MEASURED);
     EXPECT_EQ(fields->m_budget, ANIRA_BUDGET_MEASURED);
@@ -1659,9 +1659,9 @@ TEST(AbiCxx, APostOnlyProcessorLeavesTheDefaultPreProcessRunning) {
     expect_scaled_passthrough(plain.m_handler, plain_in, plain_out, 1.0F);
 }
 
-// Under a Hard contract a processor of inference hooks alone runs nothing on the driving thread:
+// Under a Hard contract a processor of inference hooks alone runs nothing on the driver thread:
 // it prepares without promising anything and its reset slot stays empty. One that names k_reset
-// fills reset, which runs on the driving thread: refused without k_reset in realtime_phases (the
+// fills reset, which runs on the driver thread: refused without k_reset in realtime_phases (the
 // hooks' bits do not cover it), with it its reset runs for the first chunk. A Prepared that
 // overrides reset without k_reset in phases() is never reset, beside pre_process too: the slot
 // stays NULL.
@@ -3758,12 +3758,19 @@ TEST(AbiCxx, TheHardFormsAndTheirTwinsCarryTheStereoStream) {
     }
     stream.expect_delayed(latency, "push_data + pop_data_wait");
 
-    // The plain pop delivers what the ring holds and never waits.
+    // The plain pop delivers what the ring holds and never waits. The pop twin before it waited
+    // for its own block alone, so the last pushed block's inference may still be in flight:
+    // settle the stream first (every inference collected, the ring holding the latency), then the
+    // pop has its block whenever the latency is a block or more.
+    anira_test::wait_for_available(handler.native(), latency);
+    ASSERT_FALSE(HasFatalFailure());
     size_t waiting = 0;
     ASSERT_EQ(handler.get_available_samples(0, 0, &waiting), ANIRA_OK);
+    EXPECT_EQ(waiting, latency);
     size_t delivered = 0;
-    ASSERT_EQ(handler.pop_data(stream.m_sink, 0, &delivered), ANIRA_OK);
-    EXPECT_LE(delivered, k_hop);
+    EXPECT_EQ(handler.pop_data(stream.m_sink, 0, &delivered),
+              latency >= k_hop ? ANIRA_OK : ANIRA_MISSED);
+    EXPECT_EQ(delivered, latency >= k_hop ? k_hop : 0U);
     EXPECT_EQ(handler.rt_error(), ANIRA_OK);
 }
 

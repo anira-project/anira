@@ -147,7 +147,7 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> run_one_job(
         std::chrono::steady_clock::now() + std::chrono::seconds(k_user_thread_timeout_s);
     while (std::chrono::steady_clock::now() < deadline) {
         for (const auto& chunk : session->m_struct_pool) {
-            if (chunk->m_done_atomic.load(std::memory_order::acquire)) { return chunk; }
+            if (chunk->m_completion.done()) { return chunk; }
         }
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }

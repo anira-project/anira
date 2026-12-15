@@ -74,10 +74,10 @@ using oracle::Model;
 /// Blocks of up to oracle::k_hop samples at 800 Hz: a hop lasts 10 ms against 1 ms of inference,
 /// so the latency is small and a transcript stays short. BYPASS is prepared as ZEROS (the file
 /// comment) and set on the manager by the rig.
-anira::ContractHandle contract_of(anira_miss_policy policy, double wait_ratio = 0.0) {
+anira::ContractHandle contract_of(anira_miss_policy policy, double driver_ratio = 0.0) {
     return oracle::recording_contract(policy == ANIRA_MISS_BYPASS ? ANIRA_MISS_ZEROS : policy,
                                       oracle::k_hop,
-                                      wait_ratio);
+                                      driver_ratio);
 }
 
 // ---- the rig -----------------------------------------------------------------------------------
@@ -144,8 +144,8 @@ public:
                anira_miss_policy policy,
                Mode mode = Mode::Clocked,
                Model engine = Model::PassThrough,
-               double wait_ratio = 0.0)
-        : m_handler(model, contract_of(policy, wait_ratio), engine), m_mode(mode) {
+               double driver_ratio = 0.0)
+        : m_handler(model, contract_of(policy, driver_ratio), engine), m_mode(mode) {
         if (!m_handler.ready()) { return; }
         m_manager = &m_handler.manager();
         m_session = &m_handler.session();

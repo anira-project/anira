@@ -96,7 +96,8 @@ Threads
   ``anira_drain_log`` instead (:doc:`logging`).
 
 How an idle inference thread waits is the context's wait strategy (``context.threads(n, wait)``,
-``anira_context_config_set_threads``):
+``anira_context_config_set_threads``), and only that: how the driver thread waits for a result is
+the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
 
 - ``ANIRA_WAIT_SPIN_BACKOFF`` (the default) polls the job queue with an exponential backoff, a
   spin of a few microseconds, then sleeps from 10 µs doubling to 100 µs (the measured schedule of

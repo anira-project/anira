@@ -45,6 +45,11 @@ std::atomic<unsigned int> s_num_loop_active{0};
 // to its end (process_dequeued_inference), idle threads none, and a job on a wait list one from
 // its push until a thread takes it (until it is run or given up). The unload hook waits on it.
 std::atomic<unsigned int> s_num_in_flight{0};
+// Process-wide counts of the waits of idle threads for work, by strategy (test seams,
+// InferenceThread::num_blocking_waits / num_spin_waits): one per wait on the job queue's
+// semaphore, one per backoff whose first look found no job.
+std::atomic<uint64_t> s_num_blocking_waits{0};
+std::atomic<uint64_t> s_num_spin_waits{0};
 #ifdef __EMSCRIPTEN__
 // The active count on WebAssembly: threads between start() and stop(), maintained on the
 // main instance, since the Worker enters run_loop() asynchronously (see
@@ -94,7 +99,7 @@ bool InferenceThread::start() {
     // is_running() is set by the start itself, before the thread's body runs. Wait until the
     // thread is inside run_loop() (or already left it): a session prepared after this returns
     // finds a thread able to take its jobs, the warm-up pass's (Core::warm_up_plan) and the
-    // bounded waits' of new_data_request() included.
+    // waits for a chunk (Core::wait_for_chunk) included.
     while (!is_in_loop() && is_running()) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
@@ -212,6 +217,14 @@ unsigned int InferenceThread::get_num_loop_active() {
     return s_num_loop_active.load(std::memory_order::acquire);
 }
 
+uint64_t InferenceThread::num_blocking_waits() noexcept {
+    return s_num_blocking_waits.load(std::memory_order::relaxed);
+}
+
+uint64_t InferenceThread::num_spin_waits() noexcept {
+    return s_num_spin_waits.load(std::memory_order::relaxed);
+}
+
 bool InferenceThread::any_loop_active() noexcept {
     // A relaxed read: the waits re-check between poll iterations, so a thread leaving the
     // loop is seen at the next check.
@@ -312,6 +325,7 @@ void InferenceThread::run_loop_blocking() {
     while (!should_exit()) {
         // The same last resort as run_loop()'s polling loop.
         try {
+            s_num_blocking_waits.fetch_add(1, std::memory_order::relaxed);
             if (m_next_inference.wait_dequeue_timed(m_inference_data, k_exit_check_interval_us)) {
                 process_dequeued_inference();
             }
@@ -334,6 +348,7 @@ void InferenceThread::exponential_backoff() {
     // The thread's schedule (src/utils/Backoff.h; the library's is the one the engine room's
     // claim loop waits with too): immediate retries, paused ones, then a sleep per retry.
     detail::Backoff backoff(m_backoff);
+    bool counted = false;
     while (!should_exit()) {
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // Read before the dequeue: an enqueue after it bumps the word, so the park below
@@ -341,6 +356,10 @@ void InferenceThread::exponential_backoff() {
         const uint32_t seen = s_wake.load(std::memory_order::acquire);
 #endif
         if (run_next_job()) { return; }
+        if (!counted) {
+            s_num_spin_waits.fetch_add(1, std::memory_order::relaxed);
+            counted = true;
+        }
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // WebAssembly: the last phase parks on the wake word, bounded, instead of the Backoff's
         // own last phase (a wait nobody ends before its sleep): an enqueue or a stop ends this
@@ -610,11 +629,9 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
             if (!stale) {
                 Core::run_inference(session, *thread_safe_struct, guard.m_slot, instance, stop);
             }
-            if (session->uses_semaphore()) {
-                thread_safe_struct->m_done_semaphore.release();
-            } else {
-                thread_safe_struct->m_done_atomic.store(true, std::memory_order::release);
-            }
+            // The done signal: DONE in the chunk's completion word, and the semaphore's release
+            // only when the driver thread registered as its waiter.
+            thread_safe_struct->m_completion.complete();
             signalled = true;
             // A gated session: this task is fully done (its state write has
             // completed, or it was skipped), so release the dispatch slot and hand the next

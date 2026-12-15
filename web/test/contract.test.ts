@@ -6,16 +6,30 @@
 // twin, the same way: HardContractOptions.variantState reaches
 // anira_contract_hard_set_variant_state as given, a contract that leaves it out keeps the
 // library's default, fresh (the setter is never called), and ContractHandle.hardVariantState
-// sets it on a handle. A stand-in module with the few exports the contract calls.
+// sets it on a handle. The driver ratio, anira::Hard::driver_ratio's twin, too: left out it stays
+// ANIRA_DRIVER_RATIO_AUTO (the setter is never called), given it reaches
+// anira_contract_hard_set_driver_ratio as given, and ContractHandle.hardDriverRatio sets it on a
+// handle. The driver's wait, anira::Hard::driver_wait's twin, likewise: left out it stays the
+// module's default, ANIRA_WAIT_SPIN_BACKOFF (the setter is never called), given it reaches
+// anira_contract_hard_set_driver_wait as given, and ContractHandle.hardDriverWait sets it on a
+// handle. A stand-in module with the few exports the contract calls.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
-import { anira_edge_class, anira_status, anira_variant_state } from '../src/abi/enums'
+import {
+  ANIRA_DRIVER_RATIO_AUTO,
+  anira_edge_class,
+  anira_status,
+  anira_variant_state,
+  anira_wait_strategy,
+} from '../src/abi/enums'
 import { ContractHandle } from '../src/ContractHandle'
 
 const fakes = () => {
   const costs: [number, number][] = []
   const states: [number, number][] = []
+  const ratios: [number, number][] = []
+  const waits: [number, number][] = []
   const buffer = new ArrayBuffer(1 << 16)
   const u8 = new Uint8Array(buffer)
   let sp = buffer.byteLength
@@ -43,10 +57,61 @@ const fakes = () => {
       states.push([contract, state])
       return anira_status.ANIRA_OK
     },
+    _anira_contract_hard_set_driver_ratio: (contract: number, ratio: number) => {
+      ratios.push([contract, ratio])
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_hard_set_driver_wait: (contract: number, wait: number) => {
+      waits.push([contract, wait])
+      return anira_status.ANIRA_OK
+    },
     _anira_contract_destroy: () => {},
   }
-  return { abi: new AniraBindings(module as unknown as AbiModule), costs, states }
+  return {
+    abi: new AniraBindings(module as unknown as AbiModule),
+    costs,
+    states,
+    ratios,
+    waits,
+  }
 }
+
+test("a Hard contract's driver ratio reaches the setter; left out, AUTO stays", () => {
+  const { abi, ratios } = fakes()
+  const options = { hostBlockMin: 128, hostRate: 48000, budgetMs: 2 }
+  ContractHandle.hard({ abi }, options).destroy()
+  assert.deepEqual(ratios, [], 'no driver ratio: the setter is not called')
+  assert.equal(ANIRA_DRIVER_RATIO_AUTO, -1, "the library's default, as the C define")
+
+  const contract = ContractHandle.hard({ abi }, { ...options, driverRatio: 0.5 })
+  assert.deepEqual(ratios, [[77, 0.5]])
+  assert.equal(contract.hardDriverRatio(ANIRA_DRIVER_RATIO_AUTO), contract)
+  assert.deepEqual(ratios[1], [77, ANIRA_DRIVER_RATIO_AUTO])
+  contract.destroy()
+})
+
+test("a Hard contract's driver wait reaches the setter; left out, the module's default stays", () => {
+  const { abi, waits } = fakes()
+  const options = { hostBlockMin: 128, hostRate: 48000, budgetMs: 2 }
+  ContractHandle.hard({ abi }, options).destroy()
+  assert.deepEqual(
+    waits,
+    [],
+    'no driver wait: the setter is not called, SPIN_BACKOFF stays'
+  )
+
+  const contract = ContractHandle.hard(
+    { abi },
+    { ...options, driverWait: anira_wait_strategy.ANIRA_WAIT_BLOCKING }
+  )
+  assert.deepEqual(waits, [[77, anira_wait_strategy.ANIRA_WAIT_BLOCKING]])
+  assert.equal(
+    contract.hardDriverWait(anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF),
+    contract
+  )
+  assert.deepEqual(waits[1], [77, anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF])
+  contract.destroy()
+})
 
 test("a Hard contract's variant state reaches the setter; left out, fresh stays", () => {
   const { abi, states } = fakes()

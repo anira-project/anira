@@ -46,7 +46,7 @@ inline constexpr const char* k_context_v3 = R"({
 
 inline constexpr const char* k_contract_hard_v3 = R"({ "hard": {
     "host_block_min": 512, "host_block_max": 512, "host_rate": 48000,
-    "budget": "measured", "warmup": "until_stable", "on_miss": "bypass", "wait_ratio": 0
+    "budget": "measured", "warmup": "until_stable", "on_miss": "bypass", "driver_ratio": 0
 } })";
 
 inline constexpr const char* k_contract_async_v3 = R"({ "async": {

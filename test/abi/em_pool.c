@@ -4,7 +4,9 @@
  * on the command line (em_pool_module.mjs: a JavaScript engine that doubles its input, defined on
  * the registry of the Worker's scope) before it enters its loop. The main thread pushes blocks
  * through a Hard handler over that engine and waits for each (anira_handler_process_wait); the
- * blocks come back doubled at the handler's latency. Destroying the handler unloads the engine's
+ * blocks come back doubled at the handler's latency. Prepared again under driver_ratio 1, the
+ * ordinary anira_handler_process spins for each block's own inference (no latency, no miss).
+ * Destroying the handler unloads the engine's
  * model, which both parked Workers are woken for at once (each releases what its engine built
  * for it); destroying the context stops the pool: its Workers return from their loops and are
  * terminated, and the core reports no thread and no loop afterwards. Exit code 0 on success;
@@ -160,6 +162,36 @@ int main(int argc, char** argv) {
     }
     printf("blocks doubled by the pool's Wasm Workers: %u of %u\n", matched, POOL_BLOCKS);
     check(matched >= POOL_BLOCKS - lag - 1u, "the pool's Workers ran the blocks");
+
+    /* The ordinary entry under a driver ratio above 0 (#264): at driver_ratio 1 and a host rate
+     * that makes a block last one second, the latency counts on the wait (none at all), and each
+     * anira_handler_process spins on the main thread until a Worker has doubled the call's own
+     * block, never a miss. */
+    check_status(anira_contract_hard_set_host_blocks(contract, POOL_BLOCK, POOL_BLOCK, POOL_BLOCK),
+                 NULL,
+                 "anira_contract_hard_set_host_blocks");
+    check_status(anira_contract_hard_set_driver_ratio(contract, 1.0),
+                 NULL,
+                 "anira_contract_hard_set_driver_ratio");
+    check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
+    check(anira_handler_get_driver_ratio(handler) == 1.0, "the prepare resolved driver_ratio 1");
+    check(anira_handler_get_latency(handler, 0) == 0u, "the latency counts on the wait");
+    uint32_t waited = 0;
+    for (uint32_t block = 0; block < POOL_BLOCKS; ++block) {
+        for (uint32_t i = 0; i < POOL_BLOCK; ++i) { in[i] = (float)(block + 1u); }
+        size_t delivered = 0;
+        const anira_status status =
+            anira_handler_process(handler, &in_tensor, 0, &out_tensor, 0, &delivered);
+        if (status == ANIRA_OK && delivered == POOL_BLOCK && out[0] == 2.0f * (float)(block + 1u) &&
+            out[POOL_BLOCK - 1u] == 2.0f * (float)(block + 1u)) {
+            ++waited;
+        }
+    }
+    printf("blocks the ordinary entry waited for under driver_ratio 1: %u of %u\n",
+           waited,
+           POOL_BLOCKS);
+    check(waited == POOL_BLOCKS, "the ordinary entry waited for every block, never a miss");
+    check(anira_handler_rt_error(handler) == ANIRA_OK, "nothing was recorded");
 
     anira_handler_destroy(handler);
     anira_pipeline_destroy(pipeline);

@@ -318,7 +318,9 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
         throw std::invalid_argument("contract: host_block_max is too small to represent.");
     }
     m_kappa = hop_periods(derived, hard, budget_ms);
-    m_beta = std::max(hard.m_wait_ratio, 0.0);
+    // The resolved driver ratio of the handler's snapshot; a contract no prepare resolved (a
+    // scheduler test's) may still say ANIRA_DRIVER_RATIO_AUTO, worker's 0.
+    m_beta = std::max(hard.m_driver_ratio, 0.0);
     m_n = std::max<int64_t>(num_instances, 1);
     // An infeasible configuration is sized for one host block's burst below; the handler's
     // prepare says so (the session's record and the plans' real-time verdicts).

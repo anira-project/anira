@@ -7,8 +7,12 @@
  * engine room's wait for a free instance of a loaded model (engine::Loaded::claim_and_run, for
  * a caller that runs a shared call directly) and the spin locks of the scheduler's wait lists
  * (InstanceWaitList) and of the JavaScript engines' list of loaded models (em_hooks.cpp) poll
- * with it. Inference and control threads only: the last phase sleeps, so the audio thread
- * never waits here.
+ * with it, and so does the driver thread's wait for a chunk under the handler's driver_wait
+ * ANIRA_WAIT_SPIN_BACKOFF (Core::wait_for_chunk: the ordinary entries under a driver ratio above
+ * 0, a _wait twin, the non-real-time mode, a warm-up pass), every sleep clamped to the time its
+ * deadline leaves (pause(limit)). The last phase sleeps, so no nonblocking path of the driver
+ * thread ever waits here; a ratio and a _wait twin are the host's choice to wait. Every sleep
+ * of the last phase is detail::sleep_for().
  *
  * On WebAssembly the last phase of a Wasm Worker (every inference thread there is one) is a
  * wait on a word nobody notifies, with the sleep's time as its timeout, instead of the yield
@@ -16,8 +20,9 @@
  *
  * On Windows a sleep ends on the system's timer tick (15.6 ms) unless the thread sleeps on a
  * high-resolution timer: an inference thread's object makes one with it, which its run_loop() and
- * execute() install for the calling thread (src/utils/HighResolutionTimer.h), and every sleep of
- * the last phase is detail::sleep_for(), which sleeps on it.
+ * execute() install for the calling thread, and a session makes one for its driver thread's
+ * waits, which Core::wait_for_chunk installs for the wait (src/utils/HighResolutionTimer.h);
+ * every sleep of the last phase is detail::sleep_for(), which sleeps on the installed one.
  *
  * The probe anira_backoff_probe (test/scheduler/backoff_probe.cpp) measures a schedule's
  * pickup, overshoot and CPU; contributing/testing.rst says how to run it.
@@ -47,12 +52,12 @@
 
 namespace anira::detail {
 
-/// The calling thread sleeps for `duration`: the sleep of a backoff's last phase, and of a wait
-/// that sleeps the time left to its deadline. std::this_thread::sleep_for, except on Windows,
-/// where a thread with a high-resolution timer of its own (an inference thread,
-/// HighResolutionTimer::ThreadScope) sleeps on it and ends close to `duration` instead of on the
-/// next tick of the system's timer; a thread without one, or whose timer could not be armed,
-/// sleeps as before.
+/// The calling thread sleeps for `duration`: the sleep of a backoff's last phase, and so of a
+/// wait that sleeps the time left to its deadline (pause(limit)). std::this_thread::sleep_for,
+/// except on Windows, where a thread with a high-resolution timer installed (an inference
+/// thread's, or the session's for a driver thread's wait, HighResolutionTimer::ThreadScope)
+/// sleeps on it and ends close to `duration` instead of on the next tick of the system's timer;
+/// a thread without one, or whose timer could not be armed, sleeps as before.
 inline void sleep_for(std::chrono::nanoseconds duration) noexcept {
 #if defined(_WIN32)
     HighResolutionTimer* const timer = HighResolutionTimer::of_this_thread();
@@ -163,8 +168,20 @@ public:
     /// The sleep the next pause() of the last phase takes.
     [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return m_sleep; }
 
+    /// The sleep the next pause(limit) of the last phase takes: next_sleep(), or the limit when
+    /// that is shorter (none at a limit of 0 or less).
+    [[nodiscard]] std::chrono::nanoseconds sleep_within(
+        std::chrono::nanoseconds limit) const noexcept {
+        return std::max(std::chrono::nanoseconds(0), std::min(m_sleep, limit));
+    }
+
     /// Waits before the next retry, by the phase the retries so far have reached.
-    void pause() noexcept {
+    void pause() noexcept { pause(std::chrono::nanoseconds::max()); }
+
+    /// pause() with the sleep of the last phase no longer than `limit`: a polling loop with a
+    /// deadline passes the time it has left, so it never sleeps past the deadline
+    /// (sleep_within). The schedule moves on as after an unclamped sleep.
+    void pause(std::chrono::nanoseconds limit) noexcept {
         if (m_step < m_schedule.m_immediate) {
             ++m_step;
             return;
@@ -174,7 +191,7 @@ public:
             cpu_pause();
             return;
         }
-        const std::chrono::nanoseconds sleep = m_sleep;
+        const std::chrono::nanoseconds sleep = sleep_within(limit);
         m_sleep = std::min(m_sleep * m_schedule.m_factor, m_schedule.m_cap);
         // The sleep is what matters: without it the thread consumes a whole core, the pause
         // hints (ISB, WFE) included, and on Linux a thread spinning like that was seen to be
