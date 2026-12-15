@@ -39,9 +39,10 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``src/platform/emscripten/`` does; a ``.cpp`` under ``test/abi/`` or ``test/platform/`` is
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
-  white-box ones (``test_utils``, ``test_scheduler``, ``test_engines``, ``test_abi``,
-  ``test_allocation``) link the library's objects with ``src/`` on the include path and
-  ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only what a consumer sees.
+  white-box ones (``test_utils``, ``test_scheduler``, ``test_platform``, ``test_engines``,
+  ``test_abi``, ``test_allocation``, ``test_clock``) link the library's objects with ``src/`` on
+  the include path and ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only
+  what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
   ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
   binary of its own because it replaces the global ``operator new`` and ``operator delete``
