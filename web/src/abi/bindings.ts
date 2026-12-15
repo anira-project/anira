@@ -6475,13 +6475,16 @@ export class AniraBindings {
    * call then waits until no entry of the driver thread that could still stamp one of the
    * plans is running (a _wait twin inside its wait is waited for, for its timeout) and
    * until every chunk stamped with one of them has left the inference threads: a running
-   * inference of the variant is waited for, without a timeout. Chunks of the variant that
-   * were in flight are delivered normally, and a driver thread that is not running holds
-   * nothing back. Then, on the calling thread, the engines' prepared handles are given
-   * back (a registered engine's unprepare) and the loaded models are released: a model
-   * that no other plan of any handler runs is unloaded (the engine's unload), one that
-   * another handler, or another variant of this one, still runs stays loaded. The call
-   * returns when the memory is released. The variant's index is not given out again:
+   * inference of the variant is waited for, without a timeout, and so, under
+   * ANIRA_EXECUTION_HYBRID, is every chunk of the variant still offered to the inference
+   * threads in the queue (with every inference thread busy the call returns once they
+   * take the offers, which they let go at once). Chunks of the variant that were in
+   * flight are delivered normally, and a driver thread that is not running holds nothing
+   * back. Then, on the calling thread, the engines' prepared handles are given back (a
+   * registered engine's unprepare) and the loaded models are released: a model that no
+   * other plan of any handler runs is unloaded (the engine's unload), one that another
+   * handler, or another variant of this one, still runs stays loaded. The call returns
+   * when the memory is released. The variant's index is not given out again:
    * anira_handler_add_variant continues behind the highest index the stage has had, and a
    * later anira_handler_prepare keeps the indices of the variants that remain and numbers
    * the plans anew, without the removed rows. The selection (unless it raced), the entry

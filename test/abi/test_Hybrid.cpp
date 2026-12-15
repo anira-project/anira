@@ -11,14 +11,21 @@
 // What is checked: the surface and the resolution (a stateful model, a range in which no call
 // completes two hops, a context without a pool: inline, with an Info record); the pooled model
 // and the own executor; the stream (worker's and inline's samples), the latency against the
-// calculator's worker term at n = k; parallel calls by order (the driver thread's on its own
-// executor, the helpers' on shared slots); the wait that follows the block, a varying sequence
+// calculator's worker term at n = k (one batch and several, the pickup margin in its time);
+// parallel calls by order (the driver thread's on its own executor, the helpers' on shared
+// slots, each executor on views of its own); the wait that follows the block, a varying sequence
 // that needs an earlier call's helper chunk; a busy pool, which degrades to inline's work and
-// drops the tickets; a late helper chunk, which is a miss and not a stall; the twins by the
-// host's timeout; the verdict, the rows and the records; an added variant beside the stream.
-// Counts, orders and exact streams; a wait that must end early has a deadline of seconds that
-// a passing run never reaches (host rate 50 Hz: a hop of 512 samples lasts 10.24 s), and a time
-// is only ever waited past, never raced.
+// drops the tickets (at a reachable deadline too, where it overruns the call); a late helper
+// chunk, which is a miss and not a stall; the twins by the host's timeout, the pop twin and a
+// twin without an inference thread; a generator; the verdict (the worse of the stream's and the
+// driver thread's share), the rows and the records; an added variant beside the stream and its
+// Warning; a removal behind queued and running tickets; the promises; a Static output a helper
+// captured; the ticket's paths of instance-aware dispatch and a sequence that wrapped onto
+// another plan, stepped by a thread of the test's own (InferenceThread::execute) behind a pool
+// held busy on another engine, and a seam inside the ticket's service
+// (InferenceThread::set_ticket_claimed_seam). Counts, orders and exact streams; a wait that must
+// end early has a deadline of seconds that a passing run never reaches (host rate 50 Hz: a hop of
+// 512 samples lasts 10.24 s), and a time is only ever waited past, never raced.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
@@ -26,6 +33,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/lifecycle.h>
+#include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <gtest/gtest.h>
@@ -35,21 +43,28 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ratio>
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../support/log_record_collector.h"
 #include "../support/rtsan_disabled.h"
+#include "engines/Adapter.h"  // IWYU pragma: keep (the complete engine::Loaded)
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/CompletionWord.h"
+#include "scheduler/Core.h"
+#include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/InstanceWaitList.h"
 #include "scheduler/LatencyCalculator.h"
@@ -76,6 +91,9 @@ constexpr double k_slow_rate = 50.0;
 /// A finite timeout a passing run never reaches.
 constexpr double k_long_ms = 1000.0 * anira_test::k_wait_s;
 
+/// A thread the test marks: the engine counts the shared calls it runs (m_shared_on_marked).
+thread_local bool t_marked = false;
+
 /// Waits until `condition` holds, at most k_wait_s; whether it held.
 template <typename Condition>
 bool wait_until(Condition condition) {
@@ -90,10 +108,15 @@ bool wait_until(Condition condition) {
 /// A C engine under anira.v2.custom: the pass-through that tells the driver thread's calls (on
 /// the handler's own executor, ANIRA_ENGINE_CALL_OWN_EXECUTOR) from the helpers' (on a shared
 /// slot), records the load's shared slots and the prepares' own_executors, and holds calls on
-/// request: the next own call until a shared call has entered (arm_own_wait), and the next shared
-/// call, or every one, while the shared gate is closed. Every hold is bounded by k_wait_s
-/// (m_timeouts counts the ones that ran out). ANIRA_ENGINE_FLAG_REALTIME_SAFE by default.
-/// Declared before the Handler that runs it.
+/// request: the next own call until a shared call has entered (arm_own_wait) or while the own gate
+/// is closed (m_hold_next_own), the next shared call until an own call has entered
+/// (arm_shared_wait), and the next shared call, or every one, while the shared gate is closed.
+/// Every hold is bounded by k_wait_s (m_timeouts counts the ones that ran out). An own call sleeps
+/// m_own_sleep_us first (a slow model on the driver thread). A second output (a Static one) gets
+/// 1 from an own call and 2 from a shared one. It records the view each call gets (the context's
+/// address): the first per executor, and every call whose view is another one
+/// (m_view_changes). ANIRA_ENGINE_FLAG_REALTIME_SAFE by default. Declared before the Handler that
+/// runs it.
 class HybridEngine {
 public:
     explicit HybridEngine(uint32_t flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE) : m_flags(flags) {}
@@ -131,9 +154,24 @@ public:
         m_own_waits.store(true);
     }
 
+    /// The next shared call waits until one more own call has entered than have now.
+    void arm_shared_wait() noexcept {
+        m_own_target.store(m_own_entered.load() + 1);
+        m_shared_waits.store(true);
+    }
+
+    /// The view the first own call got, and the first shared call on `instance`.
+    const void* own_view() const noexcept { return m_own_view.load(); }
+    const void* shared_view(uint32_t instance) const noexcept {
+        return instance < m_shared_views.size() ? m_shared_views[instance].load() : nullptr;
+    }
+
     std::atomic<bool> m_shared_open{true};        ///< a held shared call waits while false
     std::atomic<bool> m_hold_next_shared{false};  ///< the next shared call is held
     std::atomic<bool> m_hold_shared{false};       ///< every shared call is held
+    std::atomic<bool> m_own_open{true};           ///< a held own call waits while false
+    std::atomic<bool> m_hold_next_own{false};     ///< the next own call is held
+    std::atomic<int> m_own_sleep_us{0};           ///< every own call sleeps this long first
 
     std::mutex m_book;                           ///< the control thread's records below
     std::vector<uint32_t> m_instances_seen;      ///< anira_engine_load_info.instances per load
@@ -143,9 +181,13 @@ public:
     std::atomic<int> m_own_calls{0};
     std::atomic<int> m_shared_calls{0};
     std::atomic<int> m_shared_entered{0};
-    std::atomic<int> m_own_off_driver{0};    ///< own calls on another thread than the driver
-    std::atomic<int> m_shared_on_driver{0};  ///< shared calls on the driver thread
-    std::atomic<int> m_timeouts{0};          ///< holds that ran out at k_wait_s
+    std::atomic<int> m_own_entered{0};
+    std::atomic<int> m_own_off_driver{0};        ///< own calls on another thread than the driver
+    std::atomic<int> m_shared_on_driver{0};      ///< shared calls on the driver thread
+    std::atomic<int> m_shared_on_marked{0};      ///< shared calls on a thread the test marked
+    std::atomic<int> m_view_changes{0};          ///< calls whose view is not their executor's first
+    std::atomic<int> m_own_nonzero_instance{0};  ///< own calls whose instance is not 0
+    std::atomic<int> m_timeouts{0};              ///< holds that ran out at k_wait_s
 
 private:
     /// A hold sleeps between its looks: the engine promises real-time safety, so its call on the
@@ -157,28 +199,65 @@ private:
         if (!wait_until(condition)) { m_timeouts.fetch_add(1); }
     }
 
+    /// Keeps the first view an executor's call got in `first`; a later call on another counts.
+    void see_view(std::atomic<const void*>& first, const void* view) noexcept {
+        const void* expected = nullptr;
+        if (!first.compare_exchange_strong(expected, view) && expected != view) {
+            m_view_changes.fetch_add(1);
+        }
+    }
+
     static anira_status ANIRA_CALL process_slot(const anira_engine_ctx* ctx,
                                                 void* /*prepared*/,
                                                 void* user_data) noexcept {
         auto* self = static_cast<HybridEngine*>(user_data);
         const bool on_driver = std::this_thread::get_id() == self->m_driver;
-        if ((ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U) {
+        const bool own = (ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U;
+        if (own) {
             self->m_own_calls.fetch_add(1);
+            self->m_own_entered.fetch_add(1);
+            self->see_view(self->m_own_view, ctx);
+            if (ctx->instance != 0U) { self->m_own_nonzero_instance.fetch_add(1); }
             if (!on_driver) { self->m_own_off_driver.fetch_add(1); }
             if (self->m_own_waits.exchange(false)) {
                 const int target = self->m_shared_target.load();
                 self->hold_until(
                     [self, target] { return self->m_shared_entered.load() >= target; });
             }
+            if (self->m_hold_next_own.exchange(false)) {
+                self->hold_until([self] { return self->m_own_open.load(); });
+            }
+            if (const int sleep_us = self->m_own_sleep_us.load(); sleep_us > 0) {
+                const anira_test::RtsanDisabled sleeping_on_purpose;
+                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+            }
         } else {
             self->m_shared_calls.fetch_add(1);
             self->m_shared_entered.fetch_add(1);
+            if (ctx->instance < self->m_shared_views.size()) {
+                self->see_view(self->m_shared_views[ctx->instance], ctx);
+            }
             if (on_driver) { self->m_shared_on_driver.fetch_add(1); }
+            if (t_marked) { self->m_shared_on_marked.fetch_add(1); }
+            if (self->m_shared_waits.exchange(false)) {
+                const int target = self->m_own_target.load();
+                self->hold_until([self, target] { return self->m_own_entered.load() >= target; });
+            }
             if (self->m_hold_shared.load() || self->m_hold_next_shared.exchange(false)) {
                 self->hold_until([self] { return self->m_shared_open.load(); });
             }
         }
-        const anira_status status = anira_test::passthrough(*ctx);
+        anira_status status = anira_test::passthrough(*ctx);
+        // A Static output (one element), when the model has one: who ran the chunk.
+        if (status == ANIRA_OK && ctx->num_outputs > 1) {
+            if (auto* const value =
+                    static_cast<float*>(anira_tensor_data(&ctx->outputs[1], ANIRA_DTYPE_F32));
+                value != nullptr) {
+                *value = own ? 1.0F : 2.0F;
+            } else {
+                status = ANIRA_ERROR_INVALID_ARGUMENT;
+            }
+        }
         self->m_calls.fetch_add(1);
         return status;
     }
@@ -206,12 +285,36 @@ private:
     std::thread::id m_driver = std::this_thread::get_id();
     std::atomic<bool> m_own_waits{false};
     std::atomic<int> m_shared_target{0};
+    std::atomic<bool> m_shared_waits{false};
+    std::atomic<int> m_own_target{0};
+    std::atomic<const void*> m_own_view{nullptr};
+    std::array<std::atomic<const void*>, k_slots> m_shared_views{};
     anira_custom_engine* m_engine = nullptr;
 };
 
-/// The mono stream of one hop on the engine, k_slots shared slots.
-anira::ModelConfig hybrid_model() {
-    return anira_test::mono_stream_model(k_block, k_slots);
+/// The mono stream of one hop on the engine, `slots` shared slots.
+anira::ModelConfig hybrid_model(uint32_t slots = k_slots) {
+    return anira_test::mono_stream_model(k_block, slots);
+}
+
+/// hybrid_model() with a Static input "gain" and a Static output "peak", one element each: the
+/// engine writes into "peak" who ran the chunk (1 the driver thread, 2 a helper).
+anira::ModelConfig static_model() {
+    anira::ModelConfig model = anira_test::custom_model(k_slots);
+    model.input(anira_test::stream_tensor("in", 1, k_block, k_block));
+    model.input(anira_test::static_tensor("gain", {1}));
+    model.output(anira_test::stream_tensor("out", 1, k_block, k_block));
+    model.output(anira_test::static_tensor("peak", {1}));
+    return model;
+}
+
+/// A generator: a Static input "param" of one element and the mono stream out, k_slots shared
+/// slots. Its calls form chunks by the demand on the output.
+anira::ModelConfig generator_model() {
+    anira::ModelConfig model = anira_test::custom_model(k_slots);
+    model.input(anira_test::static_tensor("param", {1}));
+    model.output(anira_test::stream_tensor("out", 1, k_block, k_block));
+    return model;
 }
 
 /// A Hard contract over host blocks from `block_min` to `block_max` samples at `rate`, an explicit
@@ -362,6 +465,127 @@ std::vector<anira_backend_id> custom_only() {
              .engine = ANIRA_ENGINE_CUSTOM,
              .provider = ANIRA_PROVIDER_CPU,
              .engine_id = k_custom}};
+}
+
+/// A gate engine that counts the calls inside it.
+class CountingGate : public anira_test::GateEngine {
+public:
+    anira_status process(const anira_engine_ctx& ctx) noexcept override {
+        m_entered.fetch_add(1);
+        return GateEngine::process(ctx);
+    }
+
+    std::atomic<int> m_entered{0};
+};
+
+/// Holds every inference thread of the pool inside an engine of its own: a worker handler of the
+/// mono stream on a gate (another engine object, so another loaded model: the hybrid handlers'
+/// shared slots stay free), whose k_pool calls wait on the closed gate. The queue then keeps what
+/// a hybrid call offers (its tickets) until release() or the end of the object, and a test steps
+/// it with a thread of its own (PoolThread).
+class BusyPool {
+public:
+    explicit BusyPool(const Context& context)
+        : m_handler(context,
+                    anira_test::mono_stream_model(k_block, k_pool),
+                    custom_only(),
+                    {},
+                    m_gate.engine()) {
+        EXPECT_EQ(m_handler.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block)),
+                  ANIRA_OK)
+            << m_handler.m_err.message;
+    }
+
+    /// Closes the gate and makes every inference thread run into it; whether they all did.
+    bool occupy() {
+        m_gate.m_open.store(false);
+        for (size_t block = 0; block < k_pool; ++block) {
+            // A miss is a success: the worker's blocks wait for nothing (its ratio resolves to 0).
+            if (ANIRA_FAILED(
+                    process(m_handler.m_handler, ramp_from(block * k_block, k_block)).m_status)) {
+                return false;
+            }
+        }
+        return wait_until([this] { return m_gate.m_entered.load() == static_cast<int>(k_pool); });
+    }
+
+    /// Opens the gate: the inference threads finish the gate's calls and take the queue again.
+    void release() { m_gate.m_open.store(true); }
+
+private:
+    CountingGate m_gate;  ///< before the handler that runs it
+    Handler m_handler;
+    anira_test::DestroyFirst m_destroy_first{m_handler, &m_gate};
+};
+
+/// An inference thread of the test's own, never started: execute() takes one item of the queue
+/// on the calling thread (one ticket, one job, with the waiting jobs it runs behind it).
+class PoolThread {
+public:
+    PoolThread() : m_thread(anira::Core::make_inference_thread()) {}
+
+    /// Whether the call took an item of the queue.
+    bool execute() { return m_thread->execute(); }
+
+private:
+    std::unique_ptr<InferenceThread> m_thread;
+};
+
+/// Sets serve_ticket's seam (InferenceThread::set_ticket_claimed_seam) to `seam` for its life.
+class TicketSeam {
+public:
+    explicit TicketSeam(std::function<void()> seam) : m_seam(std::move(seam)) {
+        InferenceThread::set_ticket_claimed_seam(&call, this);
+    }
+    ~TicketSeam() { InferenceThread::set_ticket_claimed_seam(nullptr, nullptr); }
+    TicketSeam(const TicketSeam&) = delete;
+    TicketSeam& operator=(const TicketSeam&) = delete;
+    TicketSeam(TicketSeam&&) = delete;
+    TicketSeam& operator=(TicketSeam&&) = delete;
+
+    std::atomic<int> m_calls{0};
+
+private:
+    static void call(void* context) {
+        auto* self = static_cast<TicketSeam*>(context);
+        self->m_calls.fetch_add(1);
+        self->m_seam();
+    }
+
+    std::function<void()> m_seam;
+};
+
+/// Runs `body` on a thread of its own; join() waits for it.
+class Background {
+public:
+    explicit Background(std::function<void()> body) : m_thread(std::move(body)) {}
+    ~Background() { join(); }
+    Background(const Background&) = delete;
+    Background& operator=(const Background&) = delete;
+    Background(Background&&) = delete;
+    Background& operator=(Background&&) = delete;
+
+    void join() {
+        if (m_thread.joinable()) { m_thread.join(); }
+    }
+
+private:
+    std::thread m_thread;
+};
+
+/// A Static output of one element: its value after the latest collected inference.
+float static_output(anira_handler* handler, uint32_t slot) {
+    float value = -1.0F;
+    const anira_tensor out = anira_test::whole_f32(&value, {1});
+    EXPECT_EQ(anira_handler_get_static_output(handler, slot, &out), ANIRA_OK);
+    return value;
+}
+
+/// A hook that does nothing.
+anira_status ANIRA_CALL quiet_hook(const anira_processor_ctx* /*ctx*/,
+                                   void* /*prepared*/,
+                                   void* /*user_data*/) noexcept {
+    return ANIRA_OK;
 }
 
 }  // namespace
@@ -553,8 +777,10 @@ TEST(AbiHybrid, ACallsInferencesRunOnTheDriverAndTheInferenceThreadsAtOnce) {
 // anira::LatencyCalculator at those values, entries included (twice the slot count): inline's
 // where a call's batch fits half a call (5 ms of a 42.7 ms block of four hops), one host block
 // more where it does not (30 ms: the batch is done 0.70 of a block after the call, collected one
-// call later), and the calculator's infeasible case (kappa >= k) NOT_REALTIME. The verdict is a
-// worker's of k parallel inferences: rt_factor / k against 0.75 and 1.
+// call later), and the calculator's infeasible case (kappa >= k) NOT_REALTIME. The pickup margin
+// in the session's sizing time does not move these cases (ThePickupMarginSizesTheInferenceThreads
+// Chunks). The verdict (TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) is certain here
+// at the extreme host rates whatever the machine.
 TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) {
     const Context context(k_pool);
     struct Case {
@@ -772,10 +998,12 @@ TEST(AbiHybrid, TheTwinsWaitByTheHostsTimeout) {
 
 // A busy pool degrades a hybrid call to inline's work: another handler of the same pooled model
 // holds every inference thread inside its engine, so no ticket is served; every chunk runs on the
-// driver thread, every block is delivered, and the tickets that can find no room in the session's
-// reservation are not enqueued. A prepare drains the queued tickets as placeholders (it would wait
-// for them otherwise), and once the pool is free again the stale ones are dropped and their counts
-// come back. No ticket ever reaches a wait list.
+// driver thread, and the tickets that can find no room in the session's reservation are not
+// enqueued. Every block is delivered here because the pass-through takes no time and the deadline
+// is unreachable: a model whose call of four inferences outlasts the block overruns the host's
+// callback instead (ABusyPoolAtAReachableDeadlineOverrunsTheCallRatherThanMiss). A prepare drains
+// the queued tickets as placeholders (it would wait for them otherwise), and once the pool is free
+// again the stale ones are dropped and their counts come back. No ticket ever reaches a wait list.
 TEST(AbiHybrid, ABusyPoolDegradesToInlinesWork) {
     const Context context(k_pool);
     HybridEngine engine;
@@ -968,5 +1196,771 @@ TEST(AbiHybrid, AResetMakesAHelpersChunkInFlightStale) {
     EXPECT_TRUE(std::ranges::all_of(session->m_struct_pool, [](const auto& chunk) {
         return chunk->m_free.load();
     })) << "the stale chunk's struct came back";
+    EXPECT_EQ(engine.m_timeouts.load(), 0);
+}
+
+// ---- review round 1 of #292 --------------------------------------------------------------------
+
+namespace {
+
+/// A hybrid call of `block` on a thread of its own whose first chunk is held on the driver thread
+/// (the own gate) until the test opens it; returns once the driver thread is inside it.
+std::unique_ptr<Background> held_call(HybridEngine& engine,
+                                      anira_handler* handler,
+                                      Call& call,
+                                      std::vector<float> block) {
+    engine.m_own_open.store(false);
+    engine.m_hold_next_own.store(true);
+    const int entered = engine.m_own_entered.load();
+    auto driver = std::make_unique<Background>(
+        [handler, &call, input = std::move(block)] { call = process(handler, input); });
+    EXPECT_TRUE(wait_until([&engine, entered] { return engine.m_own_entered.load() > entered; }));
+    return driver;
+}
+
+/// A hybrid and a worker handler of one stateless model of one shared slot (k = 2), on a context
+/// whose pool a BusyPool holds: the hybrid calls (two hops, one ticket each, at 50 Hz) and the
+/// worker's jobs wait in the queue until a PoolThread of the test takes them.
+struct TicketRig {
+    static constexpr uint32_t k_pair = 2 * k_block;
+
+    TicketRig() {
+        EXPECT_EQ(m_worker.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block)),
+                  ANIRA_OK)
+            << m_worker.m_err.message;
+        EXPECT_EQ(m_hybrid.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0, k_pair)),
+                  ANIRA_OK)
+            << m_hybrid.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(m_hybrid.m_handler), ANIRA_EXECUTION_HYBRID);
+        m_session = anira_test::session_of(m_hybrid.m_handler);
+        EXPECT_TRUE(m_busy.occupy());
+    }
+
+    /// The one plan's slot: its wait list and its loaded model.
+    anira::SessionElement::PlanSlot& slot() const { return *m_session->m_plans[0]; }
+
+    /// Whether the model's one shared slot is free (claimed and given back here).
+    bool slot_free() const {
+        anira::engine::Loaded& loaded = slot().m_prepared->loaded();
+        uint32_t instance = 0;
+        if (!loaded.try_claim(instance)) { return false; }
+        loaded.release(instance);
+        return true;
+    }
+
+    Context m_context{k_pool};
+    HybridEngine m_engine;
+    BusyPool m_busy{m_context};
+    Handler m_worker{m_context, hybrid_model(1), custom_only(), {}, m_engine.engine()};
+    Handler m_hybrid{m_context, hybrid_model(1), custom_only(), {}, m_engine.engine()};
+    std::shared_ptr<anira::SessionElement> m_session;
+};
+
+/// A variant of the mono stream on another model path (another loaded model), k_slots slots.
+anira::ModelConfig variant_model(const char* path) {
+    anira::ModelConfig variant;
+    variant.add_model_path(k_custom, path);
+    variant.max_instances(k_slots);
+    variant.input(anira_test::stream_tensor("in", 1, k_block, k_block));
+    variant.output(anira_test::stream_tensor("out", 1, k_block, k_block));
+    return variant;
+}
+
+/// anira_handler_add_variant of variant_model(`path`); the index it got.
+uint32_t add_variant(anira_handler* handler, const char* path) {
+    const anira::ModelConfig variant = variant_model(path);
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_handler_add_variant(handler, variant.native(), &index, &err), ANIRA_OK)
+        << err.message;
+    return index;
+}
+
+}  // namespace
+
+// The verdict is the worse of two: a worker's of k parallel inferences, and the inline verdict of
+// the driver thread's share of a block against the driver ratio, its ceil(c / k) inferences of a
+// call of c hops. Each measured row's verdict is that function of its own real-time factor. Over
+// hop 512 at 48 kHz, blocks of 2048 and k = 4 the share is the factor over 4, the worker's load
+// too: a driver-thread call of 25 ms (share 0.59) is MARGINAL, above the ratio's half though its
+// four parallel inferences keep up (the worker's verdict alone said COMFORTABLE below 0.75); one
+// of 2 ms (0.05) is COMFORTABLE. At a host rate of 1e-3 every figure is far below a hop period,
+// whatever the machine: COMFORTABLE at the ratio 0.5, MARGINAL at a ratio of 0, which nothing
+// fits. The record prints the share.
+TEST(AbiHybrid, TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) {
+    const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    const auto measured_row = [&context](int sleep_us, double rate, double ratio) {
+        HybridEngine engine;
+        engine.m_own_sleep_us.store(sleep_us);
+        Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+        anira::ContractHandle contract = anira_test::explicit_contract(k_call,
+                                                                       rate,
+                                                                       ANIRA_MISS_ZEROS,
+                                                                       ratio,
+                                                                       1e-6,
+                                                                       /*warmup_iterations=*/2);
+        contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+        EXPECT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        EXPECT_EQ(rows.size(), 1U);
+        return rows.empty() ? anira_plan_info{} : rows[0];
+    };
+    const auto rank = [](anira_rt_verdict verdict) {
+        return verdict == ANIRA_RT_NOT_REALTIME ? 3 : verdict == ANIRA_RT_MARGINAL ? 2 : 1;
+    };
+    // The two rules over a row of a call of four hops: the share is ceil(4 / k) inferences over
+    // the call's four hop periods.
+    const auto expected_of = [&rank](const anira_plan_info& row, double ratio) {
+        const double load = row.rt_factor / static_cast<double>(row.rt_parallel);
+        const anira_rt_verdict worker = load >= 1.0    ? ANIRA_RT_NOT_REALTIME
+                                        : load >= 0.75 ? ANIRA_RT_MARGINAL
+                                                       : ANIRA_RT_COMFORTABLE;
+        const double batches = std::ceil(4.0 / static_cast<double>(row.rt_parallel));
+        const double share = row.rt_factor * batches / 4.0;
+        const anira_rt_verdict driver = share >= 1.0    ? ANIRA_RT_NOT_REALTIME
+                                        : share < ratio ? ANIRA_RT_COMFORTABLE
+                                                        : ANIRA_RT_MARGINAL;
+        return static_cast<uint32_t>(rank(driver) > rank(worker) ? driver : worker);
+    };
+    anira_test::RecordCollector collector;
+    const anira_plan_info slow = measured_row(25000, k_rate, ANIRA_DRIVER_RATIO_AUTO);
+    EXPECT_EQ(slow.rt_parallel, k_parallel);
+    EXPECT_EQ(slow.rt_verdict, expected_of(slow, 0.5)) << "factor " << slow.rt_factor;
+    EXPECT_EQ(slow.rt_verdict, static_cast<uint32_t>(ANIRA_RT_MARGINAL))
+        << "factor " << slow.rt_factor << ": the driver thread's share is above the ratio";
+    EXPECT_LT(slow.rt_factor / k_parallel, 0.75) << "a worker's verdict alone: comfortable";
+    const anira_plan_info fast = measured_row(2000, k_rate, ANIRA_DRIVER_RATIO_AUTO);
+    EXPECT_EQ(fast.rt_verdict, expected_of(fast, 0.5)) << "factor " << fast.rt_factor;
+    EXPECT_EQ(fast.rt_verdict, static_cast<uint32_t>(ANIRA_RT_COMFORTABLE))
+        << "factor " << fast.rt_factor;
+    EXPECT_EQ(measured_row(0, 1e-3, ANIRA_DRIVER_RATIO_AUTO).rt_verdict,
+              static_cast<uint32_t>(ANIRA_RT_COMFORTABLE));
+    EXPECT_EQ(measured_row(0, 1e-3, 0.0).rt_verdict, static_cast<uint32_t>(ANIRA_RT_MARGINAL))
+        << "at a ratio of 0 the driver thread's share fits nothing";
+#ifdef ENABLE_LOGGING
+    EXPECT_GE(anira_test::count_records(collector,
+                                        "the driver thread's share 0.00 against the driver ratio "
+                                        "0.00",
+                                        "native"),
+              1U);
+#endif
+}
+
+// The latency counts an idle inference thread's worst pickup for every inference: an inference
+// time half the margin below the edge where a call's batch stops fitting the ratio's share (two
+// hop periods for a call of four hops, k = 4, ratio 0.5) is sized one call later, as the
+// calculator gives it at the time plus the margin, where the time alone gives inline's latency.
+// The margin is the pool's wait strategy's (InferenceThread::worst_pickup): the backoff schedule's
+// longest sleep under SPIN_BACKOFF, one semaphore wake under BLOCKING.
+TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
+    constexpr double k_hop_period_ms = 1000.0 * k_block / k_rate;
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context context(k_pool, wait);
+        const double margin_ms =
+            std::chrono::duration<double, std::milli>(InferenceThread::worst_pickup(wait)).count();
+        ASSERT_GT(margin_ms, 0.0);
+        const double time_ms = 2.0 * k_hop_period_ms - margin_ms / 2.0;
+        HybridEngine engine;
+        Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_rate, time_ms)), ANIRA_OK)
+            << handler.m_err.message;
+        const std::shared_ptr<anira::SessionElement> session =
+            anira_test::session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+        const anira::capi::Derived& derived = session->m_derived;
+        const anira::capi::HardContract& hard = session->m_hard;
+        const anira::LatencyCalculator alone(derived, hard, k_parallel, time_ms);
+        const anira::LatencyCalculator with_margin(derived, hard, k_parallel, time_ms + margin_ms);
+        EXPECT_EQ(alone.get_synced_output_latencies()[0], 0U) << "the time alone fits the share";
+        EXPECT_EQ(with_margin.get_synced_output_latencies()[0], k_call);
+        EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), k_call) << "the margin decides";
+        EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms), 0);
+        EXPECT_EQ(
+            anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms + margin_ms),
+            1);
+    }
+}
+
+// The calculator's oracle at n = k for a call of more chunks than k, at a host rate whose
+// deadlines a stream reaches: blocks of eight hops (4096 at 48 kHz, 85.3 ms) and k = 4 run two
+// batches a call. At 30 ms the second batch is done 0.71 of a block after the call and collected
+// one call later (d = 1), where one batch of eight (k = 8) would fit the ratio's half (d = 0); its
+// chunks are the call's last four, so the latency is that call's eight hops behind them, four
+// (the calculator's m = 1 term). Latency and entries are the calculator's at the sizing time (the
+// budget and the pickup margin), and an ordinary stream of the pass-through is exact.
+TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
+    const Context context(k_pool);
+    constexpr uint32_t k_eight = 8 * k_block;
+    HybridEngine engine;
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_rate, 30.0, k_eight)), ANIRA_OK)
+        << handler.m_err.message;
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    ASSERT_EQ(session->m_num_instances, k_parallel);
+    const anira::LatencyCalculator calculator(session->m_derived,
+                                              session->m_hard,
+                                              k_parallel,
+                                              session->sizing_ms());
+    EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
+              calculator.get_synced_output_latencies()[0]);
+    EXPECT_EQ(anira_handler_num_entries(handler.m_handler), 2 * calculator.get_num_structs());
+    EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 4 * k_block);
+    EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
+                                                     session->m_hard,
+                                                     k_parallel,
+                                                     session->sizing_ms()),
+              1)
+        << "the second batch";
+    EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
+                                                     session->m_hard,
+                                                     8,
+                                                     session->sizing_ms()),
+              0)
+        << "one batch would fit the ratio's half";
+    const std::vector<size_t> blocks(16, k_eight);
+    stream(handler.m_handler, blocks);
+    EXPECT_EQ(engine.m_calls.load(), static_cast<int>(8 * blocks.size()));
+}
+
+// ---- a ticket's paths of instance-aware dispatch (#197) ---------------------------------------
+
+// A ticket whose thread claimed the model's slot and then finds jobs waiting for it lets the
+// chunk go and runs the oldest waiting job on that slot (no precedence for a ticket): the seam
+// queues a worker job inside the ticket's service, which a second thread of the test puts on the
+// model's wait list (the one slot is the serving thread's). The serving thread runs that job,
+// the driver thread the ticket's chunk; the slot is free afterwards.
+TEST(AbiHybrid, ATicketThatFindsJobsWaitingRunsTheOldestOnItsSlot) {
+    TicketRig rig;
+    PoolThread serving;
+    PoolThread pushing;
+    bool waited = false;
+    const TicketSeam seam([&] {
+        static_cast<void>(process(rig.m_worker.m_handler, ramp_from(0, k_block)));
+        EXPECT_TRUE(pushing.execute()) << "the worker's job";
+        waited = rig.slot().m_waiting->has_waiting();
+    });
+    const uint64_t served = InferenceThread::num_tickets_served();
+    const uint64_t dropped = InferenceThread::num_tickets_dropped();
+    Call call;
+    std::unique_ptr<Background> driver =
+        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, TicketRig::k_pair));
+    t_marked = true;
+    EXPECT_TRUE(serving.execute()) << "the ticket";
+    t_marked = false;
+    EXPECT_EQ(seam.m_calls.load(), 1);
+    EXPECT_TRUE(waited) << "the worker's job waited for the slot";
+    EXPECT_EQ(InferenceThread::num_tickets_dropped() - dropped, 1U);
+    EXPECT_EQ(InferenceThread::num_tickets_served(), served);
+    EXPECT_EQ(rig.m_engine.m_shared_on_marked.load(), 1)
+        << "the waiting job, on the ticket's thread";
+    EXPECT_FALSE(rig.slot().m_waiting->has_waiting());
+    EXPECT_TRUE(rig.slot_free());
+    rig.m_engine.m_own_open.store(true);
+    driver->join();
+    EXPECT_EQ(call.m_status, ANIRA_OK);
+    EXPECT_EQ(call.m_out, ramp_from(0, TicketRig::k_pair)) << "the driver thread ran both chunks";
+    EXPECT_EQ(rig.m_engine.m_own_calls.load(), 2);
+    EXPECT_EQ(rig.m_engine.m_timeouts.load(), 0);
+}
+
+// A ticket whose thread claimed the model's slot and then loses the chunk to the driver thread
+// gives the slot back as a holder does (nothing waits): the seam opens the driver thread's gate
+// inside the ticket's service and waits until the driver thread has claimed the chunk behind its
+// first. The ticket counts as dropped, no shared call runs, and the slot is free afterwards.
+TEST(AbiHybrid, ATicketThatLosesItsChunkToTheDriverThreadGivesItsSlotBack) {
+    TicketRig rig;
+    PoolThread serving;
+    const TicketSeam seam([&rig] {
+        rig.m_engine.m_own_open.store(true);
+        const anira::SessionElement::ThreadSafeStruct& second = *rig.m_session->m_batch[1];
+        EXPECT_TRUE(wait_until([&second] { return !second.m_completion.unclaimed(); }));
+    });
+    const uint64_t dropped = InferenceThread::num_tickets_dropped();
+    Call call;
+    std::unique_ptr<Background> driver =
+        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, TicketRig::k_pair));
+    EXPECT_TRUE(serving.execute()) << "the ticket";
+    EXPECT_EQ(seam.m_calls.load(), 1);
+    EXPECT_EQ(InferenceThread::num_tickets_dropped() - dropped, 1U);
+    EXPECT_EQ(rig.m_engine.m_shared_calls.load(), 0);
+    EXPECT_TRUE(rig.slot_free()) << "the slot went back";
+    driver->join();
+    EXPECT_EQ(call.m_status, ANIRA_OK);
+    EXPECT_EQ(call.m_out, ramp_from(0, TicketRig::k_pair));
+    EXPECT_EQ(rig.m_engine.m_own_calls.load(), 2) << "the driver thread ran the chunk it claimed";
+    EXPECT_EQ(rig.m_engine.m_timeouts.load(), 0);
+}
+
+// A served ticket ends as a worker job's holder does: behind its chunk it takes the model's next
+// waiting job onto its slot before it gives the slot back. The ticket's inference is held while a
+// worker job, which finds the one slot taken, goes on the wait list; once the inference is done,
+// the serving thread runs that job, and the slot is free afterwards. The driver thread collects
+// the ticket's chunk.
+TEST(AbiHybrid, AServedTicketTakesTheModelsNextWaitingJob) {
+    TicketRig rig;
+    PoolThread serving;
+    PoolThread pushing;
+    rig.m_engine.m_shared_open.store(false);
+    rig.m_engine.m_hold_next_shared.store(true);
+    const uint64_t served = InferenceThread::num_tickets_served();
+    Call call;
+    std::unique_ptr<Background> driver =
+        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, TicketRig::k_pair));
+    Background helper([&serving] {
+        t_marked = true;
+        EXPECT_TRUE(serving.execute()) << "the ticket";
+    });
+    ASSERT_TRUE(wait_until([&rig] { return rig.m_engine.m_shared_entered.load() == 1; }));
+    static_cast<void>(process(rig.m_worker.m_handler, ramp_from(0, k_block)));
+    EXPECT_TRUE(pushing.execute()) << "the worker's job";
+    EXPECT_TRUE(rig.slot().m_waiting->has_waiting()) << "it waits for the ticket's slot";
+    rig.m_engine.m_shared_open.store(true);
+    helper.join();
+    EXPECT_EQ(InferenceThread::num_tickets_served() - served, 1U);
+    EXPECT_EQ(rig.m_engine.m_shared_on_marked.load(), 2)
+        << "the ticket's chunk and the waiting job, on the serving thread";
+    EXPECT_FALSE(rig.slot().m_waiting->has_waiting());
+    EXPECT_TRUE(rig.slot_free());
+    rig.m_engine.m_own_open.store(true);
+    driver->join();
+    EXPECT_EQ(call.m_status, ANIRA_OK);
+    EXPECT_EQ(call.m_out, ramp_from(0, TicketRig::k_pair));
+    EXPECT_EQ(rig.m_engine.m_own_calls.load(), 1) << "the driver thread ran its first chunk alone";
+    EXPECT_EQ(rig.m_engine.m_timeouts.load(), 0);
+}
+
+// A ticket claims its chunk by the formation's 24-bit claim sequence alone, which wraps, so a
+// ticket that waited in the queue across a variant switch may find its struct holding a later
+// formation of the same sequence on another plan. The seam forces the match: the session's claim
+// sequence is set back before the next call, which forms the same structs in the same order under
+// the other variant. The old ticket's chunk is then claimed and completed as zeros, never run on
+// the slot of the ticket's model: the call delivers zeros at that hop and the driver thread's
+// samples at the other, and no shared call ran.
+TEST(AbiHybrid, ATicketWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZeros) {
+    constexpr uint32_t k_pair = 2 * k_block;
+    const Context context(k_pool);
+    HybridEngine engine;
+    BusyPool busy(context);
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0, k_pair)),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(add_variant(handler.m_handler, "custom-processor-variant"), 1U);
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(busy.occupy());
+    // The first call, variant 0: its ticket stays queued, the driver thread runs both chunks.
+    const uint32_t sequence = session->m_claim_sequence;
+    EXPECT_EQ(process(handler.m_handler, ramp_from(0, k_pair)).m_out, ramp_from(0, k_pair));
+    ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
+    session->m_claim_sequence = sequence;
+    // The next call, variant 1, its first chunk held on the driver thread: a thread of the test
+    // takes the oldest ticket, the first call's, while the second chunk is unclaimed.
+    Call call;
+    std::unique_ptr<Background> driver =
+        held_call(engine, handler.m_handler, call, ramp_from(k_pair, k_pair));
+    const uint64_t dropped = InferenceThread::num_tickets_dropped();
+    const int shared = engine.m_shared_calls.load();
+    PoolThread stepping;
+    EXPECT_TRUE(stepping.execute()) << "the first call's ticket";
+    EXPECT_EQ(InferenceThread::num_tickets_dropped() - dropped, 1U);
+    EXPECT_EQ(engine.m_shared_calls.load(), shared) << "nothing ran on the first plan's slot";
+    engine.m_own_open.store(true);
+    driver->join();
+    EXPECT_EQ(call.m_status, ANIRA_OK);
+    std::vector<float> expected = ramp_from(k_pair, k_pair);
+    std::fill(expected.begin() + k_block, expected.end(), 0.0F);
+    EXPECT_EQ(call.m_out, expected) << "the wrapped chunk is zeros, the driver thread's chunk not";
+    const std::vector<float> after = ramp_from(size_t{2} * k_pair, k_pair);
+    EXPECT_EQ(process(handler.m_handler, after).m_out, after) << "the stream goes on";
+    EXPECT_EQ(engine.m_timeouts.load(), 0);
+}
+
+// ---- removal, an added variant, the promises ---------------------------------------------------
+
+// A removal waits for the variant's tickets as for its chunks. With the pool held busy, two calls
+// of variant 0 leave their tickets queued, each counting on the variant's plan slot; after a
+// switch to variant 1, anira_handler_remove_variant(0) on another thread is still waiting 100 ms
+// later, and returns ANIRA_OK once the pool is free and its threads took the tickets (which find
+// their chunks collected and let them go). Then a helper's chunk in flight: a chunk of an added
+// variant 2 held inside the engine past its call's twin; its removal waits until the chunk is
+// done, and the stream runs on in variant 1.
+TEST(AbiHybrid, ARemovalWaitsForTheVariantsQueuedAndRunningTickets) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    BusyPool busy(context);
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(add_variant(handler.m_handler, "custom-processor-variant"), 1U);
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    std::atomic<bool> removed{false};
+    std::atomic<anira_status> status{ANIRA_ERROR_INTERNAL};
+    const auto remove = [&](uint32_t variant) {
+        removed.store(false);
+        return std::make_unique<Background>([&, variant] {
+            status.store(anira_handler_remove_variant(handler.m_handler, variant, nullptr));
+            removed.store(true);
+        });
+    };
+
+    ASSERT_TRUE(busy.occupy());
+    stream(handler.m_handler, std::vector<size_t>(2, k_call));
+    EXPECT_GT(session->m_active_inferences->load(), 0) << "tickets wait in the queue";
+    ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
+    std::unique_ptr<Background> remover = remove(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(removed.load()) << "the removal waits for the queued tickets";
+    busy.release();
+    remover->join();
+    EXPECT_EQ(status.load(), ANIRA_OK);
+    EXPECT_TRUE(wait_until([&session] { return session->m_active_inferences->load() == 0; }));
+
+    ASSERT_EQ(add_variant(handler.m_handler, "custom-processor-third"), 2U);
+    ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 2), ANIRA_OK);
+    engine.arm_own_wait();
+    engine.m_shared_open.store(false);
+    engine.m_hold_next_shared.store(true);
+    EXPECT_EQ(process(handler.m_handler, ramp_from(0, k_call), 20.0).m_status, ANIRA_MISSED);
+    ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
+    remover = remove(2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(removed.load()) << "the removal waits for the helper's chunk";
+    engine.m_shared_open.store(true);
+    remover->join();
+    EXPECT_EQ(status.load(), ANIRA_OK);
+    const Call caught_up =
+        process(handler.m_handler, ramp_from(k_call, k_call), ANIRA_WAIT_FOREVER);
+    EXPECT_EQ(caught_up.m_status, ANIRA_OK);
+    EXPECT_EQ(caught_up.m_out, ramp_from(k_call, k_call));
+    for (size_t call = 0; call < 4; ++call) {
+        const std::vector<float> block = ramp_from((2 + call) * k_call, k_call);
+        const Call next = process(handler.m_handler, block, k_long_ms);
+        EXPECT_EQ(next.m_status, ANIRA_OK) << call;
+        EXPECT_EQ(next.m_out, block) << call;
+    }
+    EXPECT_EQ(engine.m_timeouts.load(), 0);
+}
+
+// An added variant whose figure needs more calls than the hybrid stream is sized for warns (its
+// figure's delay above the stream's): the stream is sized for an explicit 5 ms at 48 kHz (d = 0),
+// and the added plan's pass, on the calling thread, measures a driver-thread call of 25 ms
+// (d = 1: 0.59 of a block, above the ratio's half). One whose figure fits writes none.
+TEST(AbiHybrid, AnAddedVariantThatNeedsMoreCallsWarns) {
+    const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
+    const auto warnings = [&context](int sleep_us) -> size_t {
+        HybridEngine engine;
+        Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+        anira::ContractHandle contract = anira_test::explicit_contract(k_call,
+                                                                       k_rate,
+                                                                       ANIRA_MISS_ZEROS,
+                                                                       ANIRA_DRIVER_RATIO_AUTO,
+                                                                       5.0,
+                                                                       /*warmup_iterations=*/2);
+        contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+        EXPECT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        engine.m_own_sleep_us.store(sleep_us);
+        anira_test::RecordCollector collector;
+        EXPECT_EQ(add_variant(handler.m_handler, "custom-processor-variant"), 1U);
+        engine.m_own_sleep_us.store(0);
+        return anira_test::count_records(collector, "the hybrid stream is sized for", "native");
+    };
+    const size_t slow = warnings(25000);
+    const size_t fast = warnings(0);
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(slow, 1U);
+    EXPECT_EQ(fast, 0U);
+#else
+    static_cast<void>(slow);
+    static_cast<void>(fast);
+#endif
+}
+
+// The promises are inline's: a filled inference hook without its bit is refused with
+// ANIRA_ERROR_CONFIG naming hybrid execution (it runs on the driver thread), one with its bit
+// prepares; an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE prepares with one Warning naming the
+// execution and runs, a promising one gets none.
+TEST(AbiHybrid, ThePromisesAreInlines) {
+    const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
+    anira_processor_desc hooks = ANIRA_PROCESSOR_DESC_INIT;
+    hooks.before_inference = quiet_hook;
+    hooks.after_inference = quiet_hook;
+    {
+        HybridEngine engine;
+        const std::array<anira_processor_desc, 1> unpromised{hooks};
+        Handler handler(context, hybrid_model(), custom_only(), unpromised, engine.engine());
+        EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)),
+                  ANIRA_ERROR_CONFIG);
+        const std::string message = handler.m_err.message;
+        EXPECT_NE(message.find("before_inference"), std::string::npos) << message;
+        EXPECT_NE(message.find("ANIRA_EXECUTION_HYBRID"), std::string::npos) << message;
+        EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0)), ANIRA_OK)
+            << handler.m_err.message;
+    }
+    {
+        HybridEngine engine;
+        anira_processor_desc promised = hooks;
+        promised.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE) |
+                                   ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE);
+        const std::array<anira_processor_desc, 1> processors{promised};
+        Handler handler(context, hybrid_model(), custom_only(), processors, engine.engine());
+        EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+            << handler.m_err.message;
+    }
+    for (const uint32_t flags : {0U, static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)}) {
+        SCOPED_TRACE(flags);
+        HybridEngine engine(flags);
+        Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "execution hybrid on an engine without "
+                                            "ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0",
+                                            "native"),
+                  flags == 0U ? 1U : 0U);
+#endif
+        stream(handler.m_handler, std::vector<size_t>(4, k_call));
+        EXPECT_EQ(engine.m_timeouts.load(), 0);
+    }
+}
+
+// ---- the twins, a generator, the views ---------------------------------------------------------
+
+// The pop twin of a hybrid handler waits by the host's timeout for the chunks the inference
+// threads took: a push of four hops never waits and leaves a helper's chunk held, and
+// pop_data_wait with a long timeout waits until that chunk is done (the gate opens once it waits)
+// and delivers the block.
+TEST(AbiHybrid, ThePopTwinWaitsForTheInferenceThreadsChunks) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U);
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    engine.arm_own_wait();
+    engine.m_shared_open.store(false);
+    engine.m_hold_next_shared.store(true);
+    const std::vector<float> block = ramp_from(0, k_call);
+    const std::array<const float*, 1> in_planes{block.data()};
+    const anira_tensor in = anira_test::planar_f32(in_planes.data(), 1, block.size());
+    ASSERT_EQ(anira_handler_push_data(handler.m_handler, &in, 0), ANIRA_OK);
+    EXPECT_FALSE(engine.m_shared_open.load()) << "the push returned with the chunk held";
+    EXPECT_FALSE(session->m_time_stamps.empty());
+    Opener opener(engine, *session);
+    std::vector<float> out(k_call, -1.0F);
+    const std::array<float*, 1> out_planes{out.data()};
+    const anira_tensor out_tensor = anira_test::planar_f32(out_planes.data(), 1, out.size());
+    size_t delivered = 0;
+    EXPECT_EQ(anira_handler_pop_data_wait(handler.m_handler, &out_tensor, 0, &delivered, k_long_ms),
+              ANIRA_OK);
+    EXPECT_TRUE(opener.in_time()) << "the pop waited for the helper's chunk";
+    EXPECT_EQ(delivered, size_t{k_call});
+    EXPECT_EQ(out, block);
+    EXPECT_EQ(engine.m_timeouts.load(), 0);
+}
+
+// A hybrid twin needs no inference thread to begin with, and is not refused without one (a
+// worker's is, ANIRA_ERROR_INVALID_STATE): with the pool stopped behind the prepare
+// (anira::Core::shutdown, the unload hook's backstop, which leaves the session registered and
+// writes an Error record of it), a twin's call shares nothing, runs every chunk on the driver
+// thread and delivers its block, with nothing in rt_error.
+TEST(AbiHybrid, AHybridTwinWithoutAnInferenceThreadRunsInlinesWork) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+        << handler.m_err.message;
+    {
+        const anira_test::RecordCollector collector;
+        anira::Core::shutdown();
+    }
+    ASSERT_FALSE(InferenceThread::any_loop_active());
+    for (size_t call = 0; call < 4; ++call) {
+        const std::vector<float> block = ramp_from(call * k_call, k_call);
+        const Call twin = process(handler.m_handler, block, k_long_ms);
+        EXPECT_EQ(twin.m_status, ANIRA_OK) << call;
+        EXPECT_EQ(twin.m_out, block) << call;
+    }
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
+    EXPECT_EQ(engine.m_own_calls.load(), 16);
+    EXPECT_EQ(engine.m_shared_calls.load(), 0);
+}
+
+// A generator shares a call by its demand (InferenceManager::hops_formable's generator branch): a
+// pop of four hops forms four chunks from the demand and shares them (its first chunk held until
+// a helper's has started), and the call takes the ratio's wait, which a call that cannot share
+// does not; a pop of one hop forms one chunk and takes none. Every pop delivers its block.
+TEST(AbiHybrid, AGeneratorSharesACallByItsDemand) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    Handler handler(context, generator_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+    const anira::InferenceManager& manager = *handler.m_handler->m_manager;
+    const auto pop = [&handler](size_t samples) {
+        std::vector<float> out(samples, -1.0F);
+        const std::array<float*, 1> planes{out.data()};
+        const anira_tensor tensor = anira_test::planar_f32(planes.data(), 1, samples);
+        size_t delivered = 0;
+        EXPECT_EQ(anira_handler_pop_data(handler.m_handler, &tensor, 0, &delivered), ANIRA_OK);
+        EXPECT_EQ(delivered, samples);
+    };
+    const uint64_t waits = manager.ratio_waits();
+    engine.arm_own_wait();
+    pop(k_call);
+    EXPECT_EQ(manager.ratio_waits(), waits + 1) << "four hops of demand: the call shares, waits";
+    EXPECT_GE(engine.m_shared_calls.load(), 1) << "a helper took a chunk";
+    pop(k_block);
+    EXPECT_EQ(manager.ratio_waits(), waits + 1) << "one hop: nothing to share, no wait";
+    EXPECT_EQ(engine.m_timeouts.load(), 0);
+}
+
+// The driver thread's calls and a helper's run at once on views of their own: the own executor's
+// (the prepared handle's last) and each shared slot's, by instance. The driver thread's first
+// chunk waits until a helper's call has entered and that call until the driver thread's has, so
+// the two are inside the engine together, and a stream runs on after. Each executor's calls get
+// one view throughout, never another executor's, and an own call's instance is 0. Under
+// ThreadSanitizer the two at once are the race this would be if they shared a view.
+TEST(AbiHybrid, TheDriverThreadAndAHelperRunOnViewsOfTheirOwn) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+        << handler.m_err.message;
+    engine.arm_own_wait();
+    engine.arm_shared_wait();
+    const std::vector<size_t> blocks(16, k_call);
+    stream(handler.m_handler, blocks);
+    EXPECT_EQ(engine.m_timeouts.load(), 0) << "the two calls met inside the engine";
+    EXPECT_EQ(engine.m_view_changes.load(), 0) << "one view per executor";
+    EXPECT_EQ(engine.m_own_nonzero_instance.load(), 0);
+    const void* own = engine.own_view();
+    ASSERT_NE(own, nullptr);
+    size_t seen = 0;
+    for (uint32_t instance = 0; instance < k_slots; ++instance) {
+        const void* view = engine.shared_view(instance);
+        if (view == nullptr) { continue; }
+        ++seen;
+        EXPECT_NE(view, own) << "instance " << instance << " ran on the own executor's view";
+        for (uint32_t other = instance + 1; other < k_slots; ++other) {
+            EXPECT_NE(view, engine.shared_view(other)) << instance << " and " << other;
+        }
+    }
+    EXPECT_GE(seen, 1U);
+}
+
+// ---- contention, the miss policies, a Static output --------------------------------------------
+
+// A busy pool at a deadline a stream reaches (48 kHz: a block of four hops lasts 42.7 ms, the
+// ratio's share 21.3 ms) is inline's work in full, with no look at the clock: each of the driver
+// thread's inferences takes 12 ms, the call runs all four (48 ms, past the block's period) and
+// delivers its block (ANIRA_OK: nothing in flight, nothing missed). That is the documented price
+// of a busy pool: the host's callback overruns, as a forced inline handler's of that model would,
+// and nothing caps the call at the ratio's share.
+TEST(AbiHybrid, ABusyPoolAtAReachableDeadlineOverrunsTheCallRatherThanMiss) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    BusyPool busy(context);
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_rate, 5.0)), ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U);
+    ASSERT_TRUE(busy.occupy());
+    engine.m_own_sleep_us.store(12000);
+    const std::vector<float> block = ramp_from(0, k_call);
+    const auto started = Clock::now();
+    const Call call = process(handler.m_handler, block);
+    const auto took = Clock::now() - started;
+    EXPECT_EQ(call.m_status, ANIRA_OK);
+    EXPECT_EQ(call.m_out, block);
+    EXPECT_GE(took, std::chrono::milliseconds(48)) << "four inferences, one after the other";
+    EXPECT_EQ(engine.m_own_calls.load(), 4);
+    EXPECT_EQ(engine.m_shared_calls.load(), 0);
+}
+
+// A late helper chunk fills the call by its on_miss as every miss does: ANIRA_MISS_BYPASS delivers
+// the input block, ANIRA_MISS_HOLD_LAST the block delivered before (the first call's).
+TEST(AbiHybrid, ALateHelperChunkFillsByTheMissPolicy) {
+    const Context context(k_pool);
+    for (const anira_miss_policy policy : {ANIRA_MISS_BYPASS, ANIRA_MISS_HOLD_LAST}) {
+        SCOPED_TRACE(policy == ANIRA_MISS_BYPASS ? "bypass" : "hold last");
+        HybridEngine engine;
+        Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+        anira::ContractHandle contract = anira_test::explicit_contract(k_call,
+                                                                       k_rate,
+                                                                       policy,
+                                                                       ANIRA_DRIVER_RATIO_AUTO,
+                                                                       5.0,
+                                                                       /*warmup_iterations=*/0);
+        contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        ASSERT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U);
+        const std::vector<float> first = ramp_from(0, k_call);
+        EXPECT_EQ(process(handler.m_handler, first, k_long_ms).m_out, first);
+        engine.arm_own_wait();
+        engine.m_shared_open.store(false);
+        engine.m_hold_next_shared.store(true);
+        const std::vector<float> second = ramp_from(k_call, k_call);
+        const Call missed = process(handler.m_handler, second);
+        EXPECT_EQ(missed.m_status, ANIRA_MISSED);
+        EXPECT_EQ(missed.m_out, policy == ANIRA_MISS_BYPASS ? second : first);
+        engine.m_shared_open.store(true);
+        ASSERT_TRUE(wait_until([&engine] { return engine.m_calls.load() == 8; }));
+        const std::vector<float> third = ramp_from(size_t{2} * k_call, k_call);
+        const Call caught_up = process(handler.m_handler, third, ANIRA_WAIT_FOREVER);
+        EXPECT_EQ(caught_up.m_status, ANIRA_OK);
+        EXPECT_EQ(caught_up.m_out, third);
+        EXPECT_EQ(engine.m_timeouts.load(), 0);
+    }
+}
+
+// A call that requests no Streamed output never waits in an ordinary entry, and the Static
+// outputs its helpers' chunks capture arrive with later calls (QH27): a push of two hops leaves its
+// second chunk to a helper, held inside the engine, and returns at once with nothing collected
+// ("peak" still 0); once the chunk is done, the next call collects both chunks, and "peak" reads
+// 2, what the helper's chunk captured (the driver thread's chunk writes 1).
+TEST(AbiHybrid, AStaticOutputAHelperCapturedArrivesWithALaterCall) {
+    constexpr uint32_t k_pair = 2 * k_block;
+    const Context context(k_pool);
+    HybridEngine engine;
+    Handler handler(context, static_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0, k_pair)),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+    engine.arm_own_wait();
+    engine.m_shared_open.store(false);
+    engine.m_hold_next_shared.store(true);
+    const std::vector<float> block = ramp_from(0, k_pair);
+    const std::array<const float*, 1> in_planes{block.data()};
+    const anira_tensor in = anira_test::planar_f32(in_planes.data(), 1, block.size());
+    ASSERT_EQ(anira_handler_push_data(handler.m_handler, &in, 0), ANIRA_OK);
+    EXPECT_FALSE(engine.m_shared_open.load()) << "the push returned with the chunk held";
+    EXPECT_EQ(static_output(handler.m_handler, 1), 0.0F) << "nothing collected yet";
+    engine.m_shared_open.store(true);
+    ASSERT_TRUE(wait_until([&engine] { return engine.m_calls.load() == 2; }));
+    std::vector<float> out(k_pair, -1.0F);
+    const std::array<float*, 1> out_planes{out.data()};
+    const anira_tensor out_tensor = anira_test::planar_f32(out_planes.data(), 1, out.size());
+    size_t delivered = 0;
+    EXPECT_EQ(anira_handler_pop_data(handler.m_handler, &out_tensor, 0, &delivered), ANIRA_OK);
+    EXPECT_EQ(out, block);
+    EXPECT_EQ(static_output(handler.m_handler, 1), 2.0F) << "the helper's capture, a call later";
     EXPECT_EQ(engine.m_timeouts.load(), 0);
 }

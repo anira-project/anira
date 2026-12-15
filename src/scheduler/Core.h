@@ -296,7 +296,10 @@ public:
      * The slot left the published table and SessionElement::synchronize_plans() returned, so
      * no chunk is stamped with it any more: its count (PlanSlot::active_chunks) only falls. It
      * reaches 0 without the driver thread: an inference thread ends every chunk that is
-     * queued, waiting for an instance or running. For a gated session a pending chunk
+     * queued, waiting for an instance or running, and every hybrid ticket that counts on the slot
+     * from the queue (it lets one go whose chunk the driver thread claimed or collected), so
+     * with every inference thread busy the wait lasts until they take the queue again. For a
+     * gated session a pending chunk
      * whose dispatch passed the gate's release is otherwise kicked by the driver thread's next
      * call alone, so this call kicks the dispatch chain itself while it waits, and a stopped
      * transport does not pin it. Blocks for as long as an inference of the plan runs (an engine
@@ -711,15 +714,18 @@ public:
      * submits one inference per full hop of every streamable input; a generator
      * session (no streamable input) submits one inference per hop of demanded
      * reference-output samples (SessionElement::m_pending_pull_samples). A session on the driver
-     * thread (inline execution) runs the inferences of the chunks it formed behind the
-     * formation loop, on this thread, before the call collects (run_batch).
+     * thread (inline or hybrid execution) runs the inferences of the chunks it formed behind
+     * the formation loop, on this thread, before the call collects (run_batch).
      *
      * @param session Shared pointer to the session that has new data available
      * @param plans The published plan table every chunk of this call is stamped from: the
      * version of the read lease the caller holds (SessionElement::claim_plans)
+     * @param share Whether the call shares its chunks with the inference threads, as its entry
+     * decided once for the whole call (InferenceManager::shares_call): run_batch's tickets
      */
     static void new_data_submitted(const std::shared_ptr<SessionElement>& session,
-                                   const SessionElement::PlanTable& plans);
+                                   const SessionElement::PlanTable& plans,
+                                   bool share);
 
     /// A deadline of a wait for a chunk: a point of steady_clock, or one of the two below.
     using Deadline = std::chrono::steady_clock::time_point;
@@ -1238,8 +1244,9 @@ private:
      * call formed are the first `formed` entries of SessionElement::m_batch, in the order they
      * were formed.
      *
-     * 1. Hybrid execution (SessionElement::hybrid), a call of two chunks or more, an inference
-     *    thread inside its loop: a ticket for every chunk but the first (enqueue_tickets()).
+     * 1. A call that shares its chunks (`share`: hybrid execution with an inference thread
+     *    inside its loop, InferenceManager::shares_call) and formed two or more: a ticket for
+     *    every chunk but the first (enqueue_tickets()).
      * 2. The driver thread claims each chunk in order (CompletionWord::claim_for_driver: a chunk
      *    completed as zeros at its formation, or claimed by an inference thread through its
      *    ticket, is not UNCLAIMED and is left alone) and runs it (run_on_own_executor()). A chunk
@@ -1259,8 +1266,11 @@ private:
      *
      * @param session The session, on the driver thread
      * @param formed How many chunks the call formed (pre_process() formed)
+     * @param share Whether the call shares its chunks (new_data_submitted's)
      */
-    static void run_batch(const std::shared_ptr<SessionElement>& session, size_t formed) noexcept;
+    static void run_batch(const std::shared_ptr<SessionElement>& session,
+                          size_t formed,
+                          bool share) noexcept;
 
     /**
      * @brief A hybrid call's tickets: the chunks of the call but the first, shared with the

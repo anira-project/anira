@@ -347,6 +347,10 @@ public:
     /// thread's executor plus the shared slots the pool can run (Core::create_session), the
     /// latency's parallel inferences.
     bool hybrid() const noexcept;
+    /// Whether the session runs every inference on the driver thread alone (inline execution,
+    /// GLOSSARY.md): on_driver_thread() and not hybrid(). Its call runs and collects every chunk
+    /// it forms, so it never waits for one, and nothing of it enters the inference queue.
+    bool runs_inline() const noexcept;
     /// Whether the session's chunks pass the dispatch gate, which lets one job of the session be
     /// queued or running at a time (a gated session): a stateful session under worker execution,
     /// stateful() && !on_driver_thread(), the two facts together. The gate's pending queue, its
@@ -1124,6 +1128,23 @@ public:
      * dropped task always runs. */
     void complete_with_zeros(const std::shared_ptr<ThreadSafeStruct>& thread_safe_struct) noexcept;
 
+    /**
+     * @brief The struct a hybrid ticket names, while it holds the ticket's formation unclaimed:
+     * what an inference thread may claim for the ticket (InferenceThread::serve_ticket)
+     *
+     * The struct at `entry` of the pool, when the session runs (m_initialized: its pool stays as
+     * it is while the ticket counts on the session, since a prepare rebuilds the pool only behind
+     * a drain that waits for the count) and its completion word is UNCLAIMED with the claim
+     * sequence `sequence` (CompletionWord::unclaimed). Reads the word alone, nothing else of the
+     * struct, which may be the driver thread's.
+     *
+     * @param entry The struct's index in the pool (ThreadSafeStruct::m_entry)
+     * @param sequence The formation's claim sequence
+     * @return The struct, or nullptr: the session does not run, or the struct holds no unclaimed
+     * chunk of that formation (claimed already, collected, or formed anew)
+     */
+    ThreadSafeStruct* ticket_chunk(uint32_t entry, uint32_t sequence) const noexcept;
+
     capi::ProcessorRunner& m_processor;  ///< The handler's processor runner: the four phases of
                                          ///< every chunk, and the port vectors of the rings
     /// The model's own latency of every output, in samples of its stream: the largest over the
@@ -1145,6 +1166,18 @@ public:
     /// slowest plan's figure). The contract keeps what the user set. Control thread only, while
     /// no chunk of the session exists.
     double m_budget_ms;
+    /// What a hybrid session's sizing adds to m_budget_ms, in ms (Core::create_session; 0 for
+    /// every other execution): the longest an idle inference thread takes to pick up a ticket
+    /// under the pool's wait strategy (scheduler::InferenceThread::worst_pickup), so that a chunk
+    /// an inference thread runs is sized to be done m_budget_ms plus the margin after the call
+    /// that formed it. The latency term counts it once per inference (sizing_ms()): exact for a
+    /// call of one batch, conservative for more, whose later batches an inference thread picks
+    /// up without a wait. Control thread only, as m_budget_ms.
+    double m_pickup_margin_ms = 0.0;
+
+    /// The inference time prepare() sizes the session for, in ms: m_budget_ms plus the pickup
+    /// margin (LatencyCalculator's T).
+    double sizing_ms() const noexcept { return m_budget_ms + m_pickup_margin_ms; }
 
     RtLatch m_rt_own;  ///< The session's own real-time latch: what m_rt points at when the
                        ///< constructor received no latch (a 2.x session); nothing reads its
@@ -1239,16 +1272,23 @@ private:
  * concurrent queues and enables decoupled processing between audio
  * threads and inference threads.
  *
- * Three kinds travel through the queue: a job (a chunk, m_thread_safe_struct set), a placeholder
- * of a session's reservation (no chunk, no ticket: Core::reserve_inference_capacity), and a
- * hybrid session's ticket (no chunk, a ticket: Core::run_batch), which names a chunk by its entry
- * and claim sequence without holding it, so that nothing reads the chunk before an inference
- * thread's claim made it its own (CompletionWord::claim_for_pool).
+ * Three kinds travel through the queue (m_kind, which its producer names): a job (a chunk,
+ * m_thread_safe_struct), a placeholder of a session's reservation (neither a chunk nor a ticket:
+ * Core::reserve_inference_capacity), and a hybrid session's ticket (m_ticket: Core::run_batch),
+ * which names a chunk by its entry and claim sequence without holding it, so that nothing reads
+ * the chunk before an inference thread's claim made it its own (CompletionWord::claim_for_pool).
  *
  * @note This struct uses shared pointers to ensure safe memory management
  *       across multiple threads and to avoid data copying overhead.
  */
 struct InferenceData {
+    /// What an item of the inference queue is: what its producer enqueued it as.
+    enum class Kind : uint8_t {
+        Placeholder,  ///< a slot of a session's reservation: nothing to run, a count to give back
+        Job,          ///< a chunk to run (m_thread_safe_struct)
+        Ticket,       ///< a hybrid session's ticket (m_ticket): a chunk named, not held
+    };
+
     /**
      * @brief What a hybrid session's ticket names: one chunk of a call that the driver thread
      * shares with the inference threads (Core::run_batch)
@@ -1261,7 +1301,7 @@ struct InferenceData {
      * the ticket; and, like every job, a count on its session's active inferences.
      */
     struct Ticket {
-        SessionElement::PlanSlot* m_slot = nullptr;  ///< the chunk's plan slot; nullptr: no ticket
+        SessionElement::PlanSlot* m_slot = nullptr;  ///< the chunk's plan slot
         uint32_t m_entry = 0;     ///< the chunk's struct (ThreadSafeStruct::m_entry)
         uint32_t m_sequence = 0;  ///< its formation's claim sequence
     };
@@ -1274,12 +1314,8 @@ struct InferenceData {
                                                                              ///< containing buffers
                                                                              ///< and
                                                                              ///< synchronization
-    Ticket m_ticket;  ///< A hybrid ticket's chunk (m_thread_safe_struct nullptr then)
-
-    /// Whether this is a hybrid session's ticket (no chunk, a ticket's plan slot).
-    bool is_ticket() const noexcept {
-        return m_thread_safe_struct == nullptr && m_ticket.m_slot != nullptr;
-    }
+    Ticket m_ticket;                  ///< A ticket's chunk (Kind::Ticket alone)
+    Kind m_kind = Kind::Placeholder;  ///< What this item is
 };
 
 /**
