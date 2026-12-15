@@ -446,6 +446,11 @@ static void check_pipeline(void) {
                  NULL,
                  "anira_contract_hard_set_warmup");
     check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
+    /* The contract leaves the execution to its default, ANIRA_EXECUTION_AUTO, and the engine
+       declares ANIRA_ENGINE_FLAG_REALTIME_SAFE: a JavaScript engine never counts for auto, so the
+       handler runs on the inference threads (#259, #268). */
+    check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_WORKER,
+          "auto keeps a JavaScript engine on worker, whatever flags it declared");
     check(smoke_count("init") == 1u, "the processor's init crossed once");
     check(smoke_count("prepare") == 1u, "the processor's prepare crossed once");
 

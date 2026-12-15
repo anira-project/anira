@@ -383,18 +383,18 @@ typedef void (ANIRA_CALL* anira_engine_unprepare_fn)(void* prepared, void* user_
  * once. On an inference thread, or on the driver thread of an inline handler
  * (ANIRA_EXECUTION_INLINE: inside the host's Hard entry, on the own executor, and during
  * its prepare on the preparing thread), whose host forced inline execution on this
- * engine or, for an engine that sets ANIRA_ENGINE_FLAG_REALTIME_SAFE, may let anira
- * choose it in a later release. It may block; it must not allocate per call; on the
- * driver thread its time is the host's callback's. The engine rule of the file comment:
- * every extent and every memory handle comes from the tensors of THIS call, never from a
- * value kept at load, and no tensor is assumed to be anira's own buffer. A Time extent
- * below the template is legal only under ANIRA_ENGINE_FLAG_DYNAMIC_TIME. Return
- * ANIRA_OK, or any other status to fail the chunk: it lands in anira_handler_rt_error
- * with one latched record, anira zeroes the outputs, the chunk delivers zeros at its
- * stream position, a State pair keeps its last good value. A throw across this boundary
- * is undefined. The typedef carries no real-time attribute: whether the body is
- * real-time is the engine's promise, ANIRA_ENGINE_FLAG_REALTIME_SAFE, and the calls of
- * an engine without it run outside RealtimeSanitizer's scope.
+ * engine or, for an engine that sets ANIRA_ENGINE_FLAG_REALTIME_SAFE, let anira choose
+ * it (ANIRA_EXECUTION_AUTO). It may block; it must not allocate per call; on the driver
+ * thread its time is the host's callback's. The engine rule of the file comment: every
+ * extent and every memory handle comes from the tensors of THIS call, never from a value
+ * kept at load, and no tensor is assumed to be anira's own buffer. A Time extent below
+ * the template is legal only under ANIRA_ENGINE_FLAG_DYNAMIC_TIME. Return ANIRA_OK, or
+ * any other status to fail the chunk: it lands in anira_handler_rt_error with one
+ * latched record, anira zeroes the outputs, the chunk delivers zeros at its stream
+ * position, a State pair keeps its last good value. A throw across this boundary is
+ * undefined. The typedef carries no real-time attribute: whether the body is real-time
+ * is the engine's promise, ANIRA_ENGINE_FLAG_REALTIME_SAFE, and the calls of an engine
+ * without it run outside RealtimeSanitizer's scope.
  * @param ctx The context of this call; valid until the callback returns. Its loaded field is
  *        what this loaded model's load handed back.
  * @param prepared What this handler's prepare on this loaded model handed back; NULL when the

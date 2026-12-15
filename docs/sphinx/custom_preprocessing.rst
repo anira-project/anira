@@ -191,7 +191,8 @@ thread must carry its bit, else prepare is ``ANIRA_ERROR_CONFIG``, naming the ph
 ``realtime_phases``. Under a Hard contract those are ``pre_process``, ``post_process`` and
 ``reset``, so a processor of ``before_inference`` and ``after_inference`` alone needs no promise,
 unless the contract runs the handler inline (``ANIRA_EXECUTION_INLINE``), which puts the two hooks
-on the driver thread and needs their bits too; under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
+on the driver thread and needs their bits too; under ``ANIRA_EXECUTION_AUTO`` a filled hook without
+its bit is no error but keeps the handler on worker (:ref:`usage-execution`); under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
 all real-time says so in one line, ``realtime_phases()`` returning ``phases()``. The bit of any
 other phase (the engine call's, a lifecycle phase's) is ``ANIRA_ERROR_INVALID_ARGUMENT`` at
 ``anira_pipeline_add_processor``. anira's own side (the accessors, the ring calls, the defaults) is
