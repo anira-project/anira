@@ -1599,7 +1599,7 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
         // neither may block or sleep (detail::Backoff's file comment). The prepare resolved the
         // handler's driver_wait to SPIN_BACKOFF, and the spin stays on the pause hint until the
         // chunk is done or the deadline passes.
-        while (!word.done()) {
+        while (!word.poll()) {
             if (no_thread()) { return WaitOutcome::NoThread; }
             if (!forever && std::chrono::steady_clock::now() >= deadline) {
                 return WaitOutcome::Deadline;
@@ -1626,7 +1626,7 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     // SPIN_BACKOFF: polling the word with the backoff, nothing for a few retries, then the pause
     // hint, then a sleep per retry, every sleep no longer than the time the deadline leaves.
     detail::Backoff backoff(schedule);
-    while (!word.done()) {
+    while (!word.poll()) {
         if (no_thread()) { return WaitOutcome::NoThread; }
         if (forever) {
             backoff.pause();

@@ -2,10 +2,13 @@
 // context's strategy, which is the inference threads' wait for work alone. Its surface (the C
 // setter and getter, the contract file's key, anira::Hard's std::optional), the platform's
 // default a contract nobody set reads back (BLOCKING natively; the WebAssembly half is the node
-// gate em_driver_wait.c), the plan slots' wait_strategy, which reports the handler's driver_wait
-// whatever the context's strategy, and the four combinations of the two strategies under worker
-// execution. The driver thread's waits run outside RealtimeSanitizer's scope, so these cases run
-// under RTSan as well.
+// gate test/emscripten/em_driver_wait.cpp), the plan slots' wait_strategy, which reports the
+// handler's driver_wait whatever the context's strategy, and the four combinations of the two
+// strategies under worker execution: the driver thread's waits (the ordinary entry under a
+// ratio, the twins, the non-real-time mode, the warm-up passes of a prepare and of an add) and
+// the inference threads' waits for work, each counted (the semaphores' calls,
+// CompletionWord::polls, InferenceThread::num_blocking_waits / num_spin_waits). The ratio's wait
+// runs outside RealtimeSanitizer's scope, so these cases run under RTSan as well.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
@@ -30,8 +33,12 @@
 #include <vector>
 
 #include "../support/log_record_collector.h"
+#include "../support/rtsan_disabled.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/CompletionWord.h"
+#include "scheduler/InferenceManager.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Logger.h"
 
@@ -328,27 +335,30 @@ struct WaitRig {
 
 /// Opens the gate from a thread of its own once the inference threads hold `entered` chunks on
 /// it and the driver thread is in its wait: under a BLOCKING driver_wait once a chunk's WAITER
-/// bit is set; under SPIN_BACKOFF, which leaves no trace, a few milliseconds after the last chunk
-/// entered (the wait ends by the completion either way, which is what the cases check). After
-/// k_wait_s it opens the gate anyway.
+/// bit is set; under SPIN_BACKOFF once the driver thread polled a completion word since the
+/// opener was made (CompletionWord::polls, counted). After k_wait_s it opens the gate anyway, and
+/// in_time() says false.
 class Opener {
 public:
     Opener(EnteringGate& gate,
            const anira::SessionElement& session,
            anira_wait_strategy driver,
            int entered)
-        : m_thread([this, &gate, &session, driver, entered] {
+        : m_polls(anira::CompletionWord::polls())
+        , m_thread([this, &gate, &session, driver, entered] {
             const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
             while (Clock::now() < deadline && gate.m_entered.load() < entered) {
                 std::this_thread::sleep_for(std::chrono::microseconds(20));
             }
-            if (driver == ANIRA_WAIT_SPIN_BACKOFF) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            while (driver == ANIRA_WAIT_BLOCKING && Clock::now() < deadline &&
-                   !std::ranges::any_of(session.m_struct_pool, [](const auto& chunk) {
-                       return chunk->m_completion.has_waiter();
-                   })) {
+            const auto waiting = [&] {
+                if (driver == ANIRA_WAIT_SPIN_BACKOFF) {
+                    return anira::CompletionWord::polls() != m_polls;
+                }
+                return std::ranges::any_of(session.m_struct_pool, [](const auto& chunk) {
+                    return chunk->m_completion.has_waiter();
+                });
+            };
+            while (Clock::now() < deadline && !waiting()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(20));
             }
             m_in_time.store(Clock::now() < deadline);
@@ -372,6 +382,7 @@ private:
     }
 
     std::atomic<bool> m_in_time{false};
+    uint32_t m_polls;      ///< the process's polls when the opener was made
     std::thread m_thread;  ///< last: it starts in the constructor's initialiser list
 };
 
@@ -428,19 +439,22 @@ TEST_P(DriverWaitCombination, AWaitEndsAtTheCompletion) {
         SCOPED_TRACE(timeout ? "the finite twin" : "the ordinary entry");
         const uint32_t waits = rig.waits();
         const uint32_t releases = rig.releases();
+        const uint32_t polls = anira::CompletionWord::polls();
         rig.m_gate.m_open.store(false);
         ++entered;
         Opener opener(rig.m_gate, *rig.m_session, combination.m_driver, entered);
         const Block block = process(rig.h(), ramp(static_cast<size_t>(entered)), timeout);
-        EXPECT_TRUE(opener.in_time()) << "the gate opened for the driver thread's wait";
+        EXPECT_TRUE(opener.in_time()) << "the driver thread was in its wait when the gate opened";
         EXPECT_EQ(block.m_status, ANIRA_OK);
         EXPECT_EQ(block.m_out, ramp(static_cast<size_t>(entered))) << "its own inference";
         if (blocking) {
             EXPECT_GT(rig.waits(), waits) << "asleep on the semaphore";
             EXPECT_EQ(rig.releases(), releases + 1) << "one release, for the registered waiter";
+            EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polls nothing";
         } else {
             EXPECT_EQ(rig.waits(), waits) << "a spin touches no semaphore";
             EXPECT_EQ(rig.releases(), releases);
+            EXPECT_NE(anira::CompletionWord::polls(), polls) << "the spin polled the word";
         }
     }
     for (size_t block = 3; block <= 16; ++block) {
@@ -550,6 +564,100 @@ TEST_P(DriverWaitCombination, TheWarmUpPassCompletes) {
     if (combination.m_driver == ANIRA_WAIT_SPIN_BACKOFF) {
         EXPECT_EQ(rig.waits() + rig.releases(), 0U);
     }
+}
+
+// The inference threads wait for work by the context's strategy, whatever the driver's: under
+// the context's BLOCKING every wait of an idle pool thread is on the job queue's semaphore and
+// none a backoff, under SPIN_BACKOFF the reverse (InferenceThread::num_blocking_waits,
+// num_spin_waits). A pool that ignored the context would fail one of the two.
+TEST_P(DriverWaitCombination, TheInferenceThreadsWaitForWorkByTheContextsStrategy) {
+    const Combination combination = GetParam();
+    const WaitRig rig(combination);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    using anira::scheduler::InferenceThread;
+    const uint64_t blocking = InferenceThread::num_blocking_waits();
+    const uint64_t spinning = InferenceThread::num_spin_waits();
+    for (size_t block = 1; block <= 16; ++block) {
+        ASSERT_EQ(process(rig.h(), ramp(block), std::nullopt).m_status, ANIRA_OK) << block;
+    }
+    EXPECT_EQ(rig.m_gate.m_calls.load(), 16) << "the pool ran every block's inference";
+    if (combination.m_context == ANIRA_WAIT_BLOCKING) {
+        EXPECT_GT(InferenceThread::num_blocking_waits(), blocking);
+        EXPECT_EQ(InferenceThread::num_spin_waits(), spinning) << "no backoff in a BLOCKING pool";
+    } else {
+        EXPECT_GT(InferenceThread::num_spin_waits(), spinning);
+        EXPECT_EQ(InferenceThread::num_blocking_waits(), blocking)
+            << "no semaphore wait in a SPIN_BACKOFF pool";
+    }
+}
+
+// The warm-up pass of anira_handler_add_variant waits for its chunks on the calling thread by
+// the handler's driver_wait and completes under every combination: the new plan's row carries
+// its figure. A BLOCKING driver polls no completion word on the way, prepare's pass included.
+TEST_P(DriverWaitCombination, AnAddsMeasurementCompletes) {
+    const Combination combination = GetParam();
+    const uint32_t polls = anira::CompletionWord::polls();
+    const WaitRig rig(combination, /*ratio=*/0.0, /*warmup=*/3);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    ASSERT_EQ(rig.m_gate.m_calls.load(), 3);
+    // Another file of the engine: a model of its own, whose figure no earlier pass measured.
+    anira::ModelConfig variant;
+    variant.add_model_path(anira_test::k_custom, "custom-processor-variant");
+    variant.max_instances(2);
+    variant.input(anira_test::stream_tensor("in", 1, k_block, k_block));
+    variant.output(anira_test::stream_tensor("out", 1, k_block, k_block));
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.h(), variant.native(), &index, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(index, 1U);
+    EXPECT_EQ(rig.m_gate.m_calls.load(), 6) << "the add's pass ran its three inferences";
+    const anira_plan_report* report = anira_handler_plan_report(rig.h());
+    ASSERT_EQ(anira_plan_report_num_plans(report), 2U);
+    std::array<anira_plan_info, 2> rows{};
+    uint32_t count = 2;
+    ASSERT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, rows.data()),
+              ANIRA_OK);
+    EXPECT_EQ(rows[1].variant, 1U);
+    EXPECT_EQ(rows[1].warmup_iterations, 3U);
+    EXPECT_EQ(rows[1].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_FIXED));
+    if (combination.m_driver == ANIRA_WAIT_BLOCKING) {
+        EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polls nothing";
+    }
+}
+
+// The non-real-time mode (InferenceManager::set_non_realtime, the 2.x class's set_non_realtime)
+// collects every inference without limit by the driver_wait: an ordinary call whose chunk the
+// gate holds returns once it completed, with nothing left in flight. BLOCKING sleeps on the
+// semaphore (polls nothing), SPIN_BACKOFF polls (touches no semaphore). The wait is not exempt
+// from RealtimeSanitizer, inside a nonblocking entry: the call runs under RtsanDisabled.
+TEST_P(DriverWaitCombination, TheNonRealTimeModeCollectsEveryInference) {
+    const Combination combination = GetParam();
+    WaitRig rig(combination, /*ratio=*/0.0);
+    ASSERT_TRUE(rig.m_fresh);
+    ASSERT_NE(rig.m_session, nullptr);
+    rig.m_handler.m_handler->m_manager->set_non_realtime(true);
+    const uint32_t polls = anira::CompletionWord::polls();
+    rig.m_gate.m_open.store(false);
+    Opener opener(rig.m_gate, *rig.m_session, combination.m_driver, 1);
+    const Block block = [&] {
+        const anira_test::RtsanDisabled waiting_without_limit;
+        return process(rig.h(), ramp(1), std::nullopt);
+    }();
+    EXPECT_TRUE(opener.in_time()) << "the driver thread was in its wait when the gate opened";
+    EXPECT_EQ(block.m_status, ANIRA_OK);
+    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_EQ(rig.m_gate.m_calls.load(), 1);
+    if (combination.m_driver == ANIRA_WAIT_BLOCKING) {
+        EXPECT_GT(rig.waits(), 0U);
+        EXPECT_EQ(anira::CompletionWord::polls(), polls);
+    } else {
+        EXPECT_EQ(rig.waits() + rig.releases(), 0U);
+        EXPECT_NE(anira::CompletionWord::polls(), polls);
+    }
+    rig.m_handler.m_handler->m_manager->set_non_realtime(false);
 }
 
 INSTANTIATE_TEST_SUITE_P(

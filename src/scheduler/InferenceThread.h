@@ -227,6 +227,17 @@ public:
     static unsigned int get_num_loop_active();
 
     /**
+     * @brief How often an idle thread of the process waited for work, by strategy (test seams)
+     *
+     * num_blocking_waits() counts the waits on the job queue's semaphore (ANIRA_WAIT_BLOCKING,
+     * natively), num_spin_waits() the backoffs whose first look found no job
+     * (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test sees which strategy
+     * the context's pool runs. One relaxed increment per wait, none per job that was waiting.
+     */
+    static uint64_t num_blocking_waits() noexcept;
+    static uint64_t num_spin_waits() noexcept;
+
+    /**
      * @brief Number of inferences in flight in the process right now.
      *
      * A thread holds one from the moment it dequeued a job until it is done with it and with
