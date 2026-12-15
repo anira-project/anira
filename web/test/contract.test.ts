@@ -15,7 +15,12 @@
 // handle. The execution, anira::Hard::execution's twin, likewise: left out it stays the library's
 // default, ANIRA_EXECUTION_AUTO (the setter is never called), each of the four values reaches
 // anira_contract_hard_set_execution as given, and ContractHandle.hardExecution sets it on a
-// handle. A stand-in module with the few exports the contract calls.
+// handle. The step between two blocks of the range, anira::Hard::host_block_step's twin,
+// likewise: left out none is declared (the setter is never called), given it reaches
+// anira_contract_hard_set_host_block_step as given, ContractHandle.hardHostBlockStep sets it on a
+// handle, and hardHostBlocks sets it after the blocks when it is given, as the four-argument
+// anira::ContractHandle::hard_host_blocks does. A stand-in module with the few exports the
+// contract calls.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -35,6 +40,7 @@ const fakes = () => {
   const ratios: [number, number][] = []
   const waits: [number, number][] = []
   const executions: [number, number][] = []
+  const calls: string[] = []
   const buffer = new ArrayBuffer(1 << 16)
   const u8 = new Uint8Array(buffer)
   let sp = buffer.byteLength
@@ -74,6 +80,19 @@ const fakes = () => {
       executions.push([contract, execution])
       return anira_status.ANIRA_OK
     },
+    _anira_contract_hard_set_host_blocks: (
+      contract: number,
+      min: number,
+      max: number,
+      rate: number
+    ) => {
+      calls.push(`blocks ${contract} ${min} ${max} ${rate}`)
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_hard_set_host_block_step: (contract: number, step: number) => {
+      calls.push(`step ${contract} ${step}`)
+      return anira_status.ANIRA_OK
+    },
     _anira_contract_destroy: () => {},
   }
   return {
@@ -83,8 +102,38 @@ const fakes = () => {
     ratios,
     waits,
     executions,
+    calls,
   }
 }
+
+test("a Hard contract's host block step reaches the setter; left out, none is declared", () => {
+  const { abi, calls } = fakes()
+  const options = {
+    hostBlockMin: 1 / 2048,
+    hostBlockMax: 512 / 2048,
+    hostRate: 48000 / 2048,
+  }
+  ContractHandle.hard({ abi }, options).destroy()
+  assert.deepEqual(calls, [], 'no step: the setter is not called')
+
+  const contract = ContractHandle.hard({ abi }, { ...options, hostBlockStep: 1 / 2048 })
+  assert.deepEqual(calls, [`step 77 ${1 / 2048}`])
+  assert.equal(contract.hardHostBlockStep(0), contract)
+  assert.deepEqual(calls[1], 'step 77 0')
+  assert.equal(contract.hardHostBlocks(1, 512, 48000), contract)
+  assert.deepEqual(
+    calls.slice(2),
+    ['blocks 77 1 512 48000'],
+    'without a step: the blocks alone'
+  )
+  contract.hardHostBlocks(64, 512, 48000, 64)
+  assert.deepEqual(
+    calls.slice(3),
+    ['blocks 77 64 512 48000', 'step 77 64'],
+    'with a step: the blocks, then the step'
+  )
+  contract.destroy()
+})
 
 test("a Hard contract's execution reaches the setter; left out, AUTO stays", () => {
   const { abi, executions } = fakes()

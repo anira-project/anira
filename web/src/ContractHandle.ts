@@ -16,6 +16,17 @@ export type HardContractOptions = {
   /** The largest; default `hostBlockMin` (a fixed block, the render quantum). */
   hostBlockMax?: number
   /**
+   * The step between two blocks of the range, in elements of the anchor tensor
+   * (`anira::Hard::host_block_step`, `anira_contract_hard_set_host_block_step`): the range's
+   * blocks are its two ends and every block `hostBlockMin + k * hostBlockStep` between them, and
+   * the latency, the inline load and auto's time rule count exactly those. For a range of
+   * fractional blocks: audio blocks of 1 to 512 samples on a control-rate anchor at 1/2048 of the
+   * audio rate are `hostBlockMin: 1 / 2048`, `hostBlockMax: 512 / 2048`, `hostBlockStep:
+   * 1 / 2048`. Left out (the default), none is declared and no setter is called: whole samples of
+   * the finest stream. At most the range's width; a fixed block ignores it.
+   */
+  hostBlockStep?: number
+  /**
    * The anchor's elements per second the host runs at (the context's sample rate for an audio
    * anchor).
    */
@@ -163,6 +174,8 @@ export class ContractHandle {
     )
     try {
       // The library's defaults where the options leave a field out, as anira::Hard's.
+      if (options.hostBlockStep !== undefined)
+        contract.hardHostBlockStep(options.hostBlockStep)
       if (options.budgetMs === undefined) {
         contract.hardBudget(anira_budget_kind.ANIRA_BUDGET_MEASURED)
       } else {
@@ -192,15 +205,34 @@ export class ContractHandle {
    * Patch a Hard contract's host blocks (`anira_contract_hard_set_host_blocks`): the smallest and
    * largest block in elements of the model's anchor tensor and the host rate, the anchor's
    * elements per second (a block may be fractional). What the host provides carries the host
-   * prefix (`hostBlockMin`, `hostBlockMax`, `hostRate`).
+   * prefix (`hostBlockMin`, `hostBlockMax`, `hostRate`). With `hostBlockStep`, the step between
+   * two blocks of the range too, set after the blocks and checked against them (the
+   * four-argument `anira::ContractHandle::hard_host_blocks`).
    */
-  hardHostBlocks(hostBlockMin: number, hostBlockMax: number, hostRate: number): this {
+  hardHostBlocks(
+    hostBlockMin: number,
+    hostBlockMax: number,
+    hostRate: number,
+    hostBlockStep?: number
+  ): this {
     this.abi.anira_contract_hard_set_host_blocks(
       this.contract,
       hostBlockMin,
       hostBlockMax,
       hostRate
     )
+    if (hostBlockStep !== undefined) this.hardHostBlockStep(hostBlockStep)
+    return this
+  }
+
+  /**
+   * The step between two blocks of this Hard contract's range
+   * (`anira_contract_hard_set_host_block_step`, `anira::ContractHandle::hard_host_block_step`),
+   * checked against the host blocks stored now; 0 declares none. See
+   * `HardContractOptions.hostBlockStep`.
+   */
+  hardHostBlockStep(hostBlockStep: number): this {
+    this.abi.anira_contract_hard_set_host_block_step(this.contract, hostBlockStep)
     return this
   }
 
