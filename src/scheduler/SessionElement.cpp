@@ -74,6 +74,19 @@ SessionElement::SessionElement(int new_session_id,
     // A new session starts on plan 0, whoever owns the atomic: a handler's keeps the value of
     // the session before this one.
     m_current_plan.store(0, std::memory_order_relaxed);
+#if defined(_WIN32)
+    // Without a high-resolution timer (Windows before 10 1803 refuses the flag) the driver
+    // thread's spin waits sleep on the system timer's tick: said once per session, at its
+    // creation, so that the fallback is seen.
+    if (!m_driver_timer.is_high_resolution()) {
+        ANIRA_LOG_WARNING(log_group::k_scheduler,
+                          "session %d: Windows gave no high-resolution waitable timer (before "
+                          "Windows 10 1803, or out of kernel resources); the driver thread's "
+                          "ANIRA_WAIT_SPIN_BACKOFF waits sleep on the system timer's tick "
+                          "(15.6 ms)",
+                          m_session_id);
+    }
+#endif
 }
 
 bool SessionElement::select_plan(uint32_t plan) noexcept {

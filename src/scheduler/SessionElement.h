@@ -1126,7 +1126,10 @@ public:
     /// (Core::wait_for_chunk makes it the waiting thread's for the wait,
     /// src/utils/HighResolutionTimer.h), so that its sleeps end close to their time instead of
     /// on the system's 15.6 ms tick. Made with the session, off every call path: the driver
-    /// thread is the host's, which anira cannot give a timer at its start.
+    /// thread is the host's, which anira cannot give a timer at its start. One waiter per
+    /// session at a time, by contract: the driver entries exclude each other, the warm-up pass
+    /// runs inside the prepare, and an add warms up on a build session of its own, with its own
+    /// timer.
     detail::HighResolutionTimer m_driver_timer;
 #endif
 

@@ -361,8 +361,10 @@ TEST(WarmUpPass, APassWhoseInferenceThreadsLeaveFailsAtOnce) {
 // makes the waiting thread's for the wait alone. A wait for a chunk held on the closed gate runs
 // to its deadline of 1 ms; the median of 11 such waits ends under 8 ms, which a wait whose sleeps
 // end on the system's 15.6 ms tick never meets (loose, as a bound on a time must be on a shared
-// machine), and after each wait the thread has no timer installed again. Where Windows has no
-// high-resolution timer (before Windows 10 1803) the bound is not asserted.
+// machine), and after each wait the thread has no timer installed again. The session's timer
+// counts the sleeps it took (its test seam): every wait reached the last phase of the backoff, so
+// each slept on it at least once. Where Windows has no high-resolution timer (before Windows 10
+// 1803) the bound is not asserted.
 TEST(WaitForChunkWindows, ASpinWaitSleepsOnTheSessionsTimer) {
     constexpr int k_waits = 11;
     constexpr auto k_deadline = std::chrono::milliseconds(1);
@@ -374,6 +376,7 @@ TEST(WaitForChunkWindows, ASpinWaitSleepsOnTheSessionsTimer) {
     ASSERT_NE(chunk, nullptr);
     std::vector<std::chrono::nanoseconds> waited;
     for (int i = 0; i < k_waits; ++i) {
+        const uint32_t sleeps_before = rig.m_session->m_driver_timer.sleeps();
         const auto start = Clock::now();
         EXPECT_EQ(Core::wait_for_chunk(rig.m_session,
                                        *chunk,
@@ -381,6 +384,8 @@ TEST(WaitForChunkWindows, ASpinWaitSleepsOnTheSessionsTimer) {
                                        Core::Waiter::DriverRatio),
                   Core::WaitOutcome::Deadline);
         waited.emplace_back(Clock::now() - start);
+        EXPECT_GT(rig.m_session->m_driver_timer.sleeps(), sleeps_before)
+            << "the wait's sleeps did not go through the session's timer";
         EXPECT_EQ(anira::detail::HighResolutionTimer::of_this_thread(), nullptr)
             << "the wait left the session's timer installed";
     }
