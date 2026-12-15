@@ -1397,7 +1397,7 @@
             {
               "name": "ANIRA_EXECUTION_INLINE",
               "value": 1,
-              "doc": "On the driver thread, inside the Hard entry that completes the hop: the call forms its chunks (every pre_process first), runs each chunk's inference in order on an executor of the handler's own (anira_prepare_info.own_executors 1), then collects them, so the block it pops is the one its own inferences produced. No inference thread runs, nothing waits and the call's success path reads no clock; the latency drops the queue term. The call takes its inferences' time on the host's thread, which the plan's verdict measures against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare."
+              "doc": "On the driver thread, inside the Hard entry that completes the hop: the call forms its chunks (every pre_process first), runs each chunk's inference in order on an executor of the handler's own (anira_prepare_info.own_executors 1), then collects them, so the block it pops is the one its own inferences produced. No inference thread runs, nothing waits and the call's success path reads no clock; the latency drops the queue term. The call takes its inferences' time on the host's thread, which the plan's verdict measures against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an anira_handler_add_variant that adds such plans."
             },
             {
               "name": "ANIRA_EXECUTION_FORCE32",
@@ -2089,7 +2089,7 @@
           "kind": "define",
           "name": "ANIRA_ENGINE_FLAG_REALTIME_SAFE",
           "value": "2u",
-          "doc": "anira_engine_desc.flags bit: the engine promises that every call of its process, and of its reset for a stateful handler, that returns ANIRA_OK after prepare allocates nothing, takes no lock and makes no system call; a failing call is outside the promise, and the promise says nothing about how long a call takes. Reported in anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its engine's calls on the driver thread: one without the flag runs there all the same when the contract forces it, with a Warning at prepare and its calls outside RealtimeSanitizer's scope. No built-in engine sets it."
+          "doc": "anira_engine_desc.flags bit: the engine promises that every call of its process, and of its reset for a stateful handler, that returns ANIRA_OK after prepare allocates nothing, takes no lock and makes no system call; a failing call is outside the promise, and the promise says nothing about how long a call takes. Reported in anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its engine's calls on the driver thread: one without the flag runs there all the same when the contract forces it, with a Warning at prepare and at an anira_handler_add_variant that adds such plans, and its calls outside RealtimeSanitizer's scope. No built-in engine sets it."
         },
         {
           "kind": "define",

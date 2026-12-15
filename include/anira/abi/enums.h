@@ -592,7 +592,8 @@ typedef enum anira_execution {
      * and the call's success path reads no clock; the latency drops the queue term. The call
      * takes its inferences' time on the host's thread, which the plan's verdict measures
      * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
-     * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare.
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
+     * anira_handler_add_variant that adds such plans.
      */
     ANIRA_EXECUTION_INLINE = 1,
     ANIRA_EXECUTION_FORCE32 = 0x7fffffff
@@ -1079,8 +1080,9 @@ typedef enum anira_phase {
  * promise, and the promise says nothing about how long a call takes. Reported in
  * anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its
  * engine's calls on the driver thread: one without the flag runs there all the same when
- * the contract forces it, with a Warning at prepare and its calls outside
- * RealtimeSanitizer's scope. No built-in engine sets it.
+ * the contract forces it, with a Warning at prepare and at an anira_handler_add_variant
+ * that adds such plans, and its calls outside RealtimeSanitizer's scope. No built-in
+ * engine sets it.
  */
 #define ANIRA_ENGINE_FLAG_REALTIME_SAFE 2u
 

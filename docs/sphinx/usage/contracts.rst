@@ -230,8 +230,9 @@ What inline needs and changes:
   thread, so a filled one needs its bit in ``realtime_phases`` (``ANIRA_ERROR_CONFIG`` naming the
   phase otherwise). The engine runs on the host's thread: one that does not set
   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does) still runs inline when the
-  contract forces it, with one Warning at ``prepare`` naming its plans, and its calls run outside
-  RealtimeSanitizer's scope (:ref:`engines-flags`).
+  contract forces it, with one Warning naming its plans at ``prepare`` and when an added variant
+  brings such plans (``anira_handler_add_variant``), and its calls run outside RealtimeSanitizer's
+  scope (:ref:`engines-flags`).
 - **An executor of the handler's own.** The engine builds one for the handler
   (``anira_prepare_info.own_executors`` 1) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never
