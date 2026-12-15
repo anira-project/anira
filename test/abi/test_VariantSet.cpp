@@ -2942,7 +2942,7 @@ TEST(VariantSet, AnInlineAddKeepsTheExecutionAndWarnsWhereAutoWouldNot) {
             .m_message;
     expect_contains(promise, k_auto_would_not);
     expect_contains(promise,
-                    ": plan 2 (models[0] on " + std::string(k_second_engine) +
+                    ": plan 2 (" + std::string(k_second_engine) +
                         "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE; only a prepare resolves the "
                         "execution again");
     // Where such a plan's calls run is the prepare's record for an unpromised engine, which the
@@ -2960,8 +2960,7 @@ TEST(VariantSet, AnInlineAddKeepsTheExecutionAndWarnsWhereAutoWouldNot) {
                                 "anira_handler_add_variant: variants[3] runs inline",
                                 "native")
             .m_message;
-    expect_contains(load, ": plan 3 (models[0] on ");
-    expect_contains(load, "): an inline load of ");
+    expect_contains(load, ": plan 3 (" + std::string(k_engine) + "): an inline load of ");
     expect_contains(load, ", not below the driver ratio 0.50; only a prepare resolves");
     EXPECT_EQ(load.find("ANIRA_ENGINE_FLAG_REALTIME_SAFE"), std::string::npos) << load;
 #endif
