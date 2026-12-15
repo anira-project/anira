@@ -128,6 +128,15 @@ the model's figure, estimated for a variant added at run time, or none). A brows
 clock the Worker reads, so a hook faster than one of its steps reads 0 ms; ``hookSource`` tells it
 from a hook that is not filled.
 
+Where the inferences run is the contract's ``execution`` (``ANIRA_EXECUTION_AUTO`` when left out,
+as in ``anira::Hard``): the example's handler runs on the Workers, the default's choice for every
+built-in engine and every JavaScript engine. ``execution: anira_execution.ANIRA_EXECUTION_INLINE``
+runs the built-in ONNX Runtime engine (or a C engine compiled into the module) in the audio node's
+render callback instead: the latency has no queue term, no Worker is needed, and the prepare runs
+its warm-up pass on the main thread without ``context.ready()``.
+:js:meth:`InferenceHandler.getExecution` and every row's ``execution`` say what the prepare chose
+(:ref:`web-inline`).
+
 Every prepare starts the handler on the config's default plan. A host that runs another one
 looks its index up in the report with :js:meth:`PlanReport.find`, which takes the fields of
 ``anira::PlanQuery`` (``variant``, ``engine``, ``engineId``, ``provider``, ``providerId``; a field

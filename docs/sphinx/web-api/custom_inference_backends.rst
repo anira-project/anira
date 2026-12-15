@@ -127,6 +127,13 @@ id:
 file, so its model entry needs no ``path``). Register before ``InferenceHandler.create``: a
 handler copies the pipeline.
 
+A JavaScript engine runs on the inference Workers alone, the realms that import the worker
+module, never in the audio worklet (#259): a contract's ``execution`` of
+``ANIRA_EXECUTION_INLINE`` over a plan on one is refused at prepare with
+``ANIRA_ERROR_NOT_SUPPORTED`` naming the engine, and so is ``addVariant`` of such a variant on an
+inline handler, while the default, ``ANIRA_EXECUTION_AUTO``, runs a handler with such a plan on the
+Workers, also when ``flags`` carries ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (:ref:`web-inline`).
+
 ``edge`` states how the engine passes the slots to its runtime, for the plan report's slot rows
 and the contract's edge cost (``anira::Engine::Loaded::edge``, the native descriptor's ``edge``,
 :doc:`../custom_engines`): the engine runs in the inference Workers, so the main thread gives the

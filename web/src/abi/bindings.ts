@@ -1680,22 +1680,26 @@ export class AniraBindings {
    * on an executor of the handler's own, with the latency's queue term dropped
    * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
    * runs the warm-up pass on the calling thread, and a context without a pool streams it.
-   * HYBRID: as INLINE, a call that completes several hops sharing its inferences with the
-   * inference threads, its latency sized as a worker's with the driver thread as one more
-   * parallel inference (natively only: a WebAssembly build refuses it at prepare with
-   * ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host block range in which no call
-   * completes two hops and a context without a pool resolve it to INLINE with an Info
-   * record). A processor that fills before_inference or after_inference must promise them
-   * in realtime_phases under INLINE and HYBRID, since they run on the driver thread then
-   * (ANIRA_ERROR_CONFIG at prepare otherwise; under HYBRID they run on an inference
-   * thread too, at once with the driver thread's); an engine that does not set
-   * ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's
-   * scope. AUTO, the default: the prepare chooses inline where every plan's engine and
-   * every filled inference hook promise real-time safety and every plan's inline load is
-   * below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO);
-   * it never chooses HYBRID. Read at anira_handler_prepare with the rest of the contract;
-   * the handler's, for every plan of its table (anira_handler_get_execution,
-   * anira_plan_info.execution).
+   * On WebAssembly no plan of an inline handler runs on a JavaScript engine
+   * (anira_em_pipeline_add_js_engine), which runs on the inference threads alone: a
+   * forced INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare, naming the plan and
+   * the engine, and so is anira_handler_add_variant of such a variant beside an inline
+   * stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that completes several
+   * hops sharing its inferences with the inference threads, its latency sized as a
+   * worker's with the driver thread as one more parallel inference (natively only: a
+   * WebAssembly build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful
+   * handler, a host block range in which no call completes two hops and a context without
+   * a pool resolve it to INLINE with an Info record). A processor that fills
+   * before_inference or after_inference must promise them in realtime_phases under INLINE
+   * and HYBRID, since they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare
+   * otherwise; under HYBRID they run on an inference thread too, at once with the driver
+   * thread's); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a
+   * Warning, outside RealtimeSanitizer's scope. AUTO, the default: the prepare chooses
+   * inline where every plan's engine and every filled inference hook promise real-time
+   * safety and every plan's inline load is below the driver_ratio, worker otherwise, with
+   * an Info record (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at
+   * anira_handler_prepare with the rest of the contract; the handler's, for every plan of
+   * its table (anira_handler_get_execution, anira_plan_info.execution).
    *
    * @param contract A Hard contract.
    * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE,
@@ -6006,11 +6010,13 @@ export class AniraBindings {
    *   ANIRA_ERROR_CONFIG for a rule the configuration breaks, with the offending field
    *   named in the message; ANIRA_ERROR_NOT_SUPPORTED for what this pre-release cannot do,
    *   a Buffer spec under a Hard contract included (Buffer tensors arrive with the Async
-   *   contract; the message names the tensor); ANIRA_ERROR_EXTENSION_UNKNOWN or
-   *   ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension on the contract, the model or a
-   *   spec that this build does not know or nothing consumes; ANIRA_ERROR_NO_SUCH_FILE,
-   *   ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model does not load;
-   *   ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
+   *   contract; the message names the tensor), and on WebAssembly a forced
+   *   ANIRA_EXECUTION_HYBRID and a forced ANIRA_EXECUTION_INLINE over a plan on a
+   *   JavaScript engine (the message names the plan and the engine);
+   *   ANIRA_ERROR_EXTENSION_UNKNOWN or ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension on
+   *   the contract, the model or a spec that this build does not know or nothing consumes;
+   *   ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
+   *   does not load; ANIRA_ERROR_ENGINE when an inference of the warm-up pass fails,
    *   ANIRA_ERROR_INVALID_STATE when a warm-up finds no inference thread inside its loop or
    *   an inference of it does not complete within 10 s; ANIRA_ERROR_EDGE_UNREACHABLE when
    *   no plan is within the contract's edge cost, every dropped plan's slots named in the
@@ -6437,12 +6443,14 @@ export class AniraBindings {
    * forced inline prepare writes for them); and beside an inline stream that
    * ANIRA_EXECUTION_AUTO chose, the plans auto would not have chosen inline for, each
    * named with what it lacks of auto's own rule: its engine's
-   * ANIRA_ENGINE_FLAG_REALTIME_SAFE (on WebAssembly a JavaScript engine never counts,
-   * whatever flags it declared), and an inline load below the driver ratio. Those plans
-   * run inline all the same until the next prepare, which resolves the execution again
-   * over every variant; under a forced inline nothing would resolve otherwise, and that
-   * last record is not written. A first inference of an added plan in the stream may make
-   * its engine bind memory: the pass reached one chunk of the build's own, and a built-in
+   * ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load below the driver ratio. A variant
+   * with a plan on a JavaScript engine (WebAssembly), which never runs on the driver
+   * thread, is no such plan: beside an inline stream, forced or chosen by auto, the add
+   * is refused with ANIRA_ERROR_NOT_SUPPORTED before anything is built. Those plans run
+   * inline all the same until the next prepare, which resolves the execution again over
+   * every variant; under a forced inline nothing would resolve otherwise, and that last
+   * record is not written. A first inference of an added plan in the stream may make its
+   * engine bind memory: the pass reached one chunk of the build's own, and a built-in
    * engine binds a chunk's buffers at its first inference on each (LiteRT keeps a buffer
    * per chunk memory); no built-in engine promises real-time safety, so that runs outside
    * RealtimeSanitizer's scope. A plan whose engine binds a chunk's buffers on a coarser

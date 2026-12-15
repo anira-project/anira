@@ -273,6 +273,13 @@ What inline needs and changes:
   for. ``remove_variant``
   waits for the one call that runs, and finds nothing in flight behind it
   (:ref:`usage-variant-set`).
+- **On the web** the driver thread is the audio worklet: an audio node's render callback runs an
+  inline handler's inferences, the prepare's warm-up pass runs on the page's main thread without
+  a Worker, and only an engine of the module runs there (the built-in ONNX Runtime engine, a C
+  engine compiled in). A JavaScript engine runs on the inference Workers alone (#259): a forced
+  inline over one is ``ANIRA_ERROR_NOT_SUPPORTED`` at ``prepare``, ``add_variant`` refuses a
+  variant with a plan on one beside any inline stream, forced or the one ``auto`` chose, with
+  the same status, and ``auto`` keeps a handler with such a plan on worker (:ref:`web-inline`).
 
 When inline is the wrong choice: the inference does not fit the host's callback (an overrun hits
 the host's whole graph, and no miss policy fills it); the block is shorter than the hop (worker
