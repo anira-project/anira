@@ -32,6 +32,7 @@ import {
   anira_variant_state,
   anira_wait_strategy,
 } from '../src/abi/enums'
+import { AniraError } from '../src/AniraError'
 import { ContractHandle } from '../src/ContractHandle'
 
 const fakes = () => {
@@ -41,12 +42,15 @@ const fakes = () => {
   const waits: [number, number][] = []
   const executions: [number, number][] = []
   const calls: string[] = []
+  // The host blocks the stand-in stores (min, max, rate), as anira_contract_create_hard does.
+  const blocks = [0, 0, 0]
   const buffer = new ArrayBuffer(1 << 16)
   const u8 = new Uint8Array(buffer)
   let sp = buffer.byteLength
   const module = {
     HEAPU8: u8,
     HEAPU32: new Uint32Array(buffer),
+    HEAPF64: new Float64Array(buffer),
     stackSave: () => sp,
     stackRestore: (value: number) => {
       sp = value
@@ -54,7 +58,13 @@ const fakes = () => {
     stackAlloc: (bytes: number) => (sp = (sp - bytes) & ~7),
     UTF8ToString: () => '',
     _anira_status_string: () => 0,
-    _anira_contract_create_hard: (_a: number, _b: number, _c: number, out: number) => {
+    _anira_contract_create_hard: (
+      min: number,
+      max: number,
+      rate: number,
+      out: number
+    ) => {
+      blocks.splice(0, 3, min, max, rate)
       module.HEAPU32[out >>> 2] = 77
       return anira_status.ANIRA_OK
     },
@@ -87,10 +97,25 @@ const fakes = () => {
       rate: number
     ) => {
       calls.push(`blocks ${contract} ${min} ${max} ${rate}`)
+      blocks.splice(0, 3, min, max, rate)
       return anira_status.ANIRA_OK
     },
+    // The library's rule: a step wider than a stored range is refused.
     _anira_contract_hard_set_host_block_step: (contract: number, step: number) => {
       calls.push(`step ${contract} ${step}`)
+      return blocks[0] < blocks[1] && step > blocks[1] - blocks[0]
+        ? anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+        : anira_status.ANIRA_OK
+    },
+    _anira_contract_hard_host_blocks: (
+      _contract: number,
+      min: number,
+      max: number,
+      rate: number
+    ) => {
+      module.HEAPF64[min >>> 3] = blocks[0]
+      module.HEAPF64[max >>> 3] = blocks[1]
+      module.HEAPF64[rate >>> 3] = blocks[2]
       return anira_status.ANIRA_OK
     },
     _anira_contract_destroy: () => {},
@@ -131,6 +156,12 @@ test("a Hard contract's host block step reaches the setter; left out, none is de
     calls.slice(3),
     ['blocks 77 64 512 48000', 'step 77 64'],
     'with a step: the blocks, then the step'
+  )
+  assert.throws(() => contract.hardHostBlocks(1, 2, 44100, 4), AniraError)
+  assert.deepEqual(
+    calls.slice(5),
+    ['blocks 77 1 2 44100', 'step 77 4', 'blocks 77 64 512 48000'],
+    'a refused step puts the blocks back: the four-argument form is atomic'
   )
   contract.destroy()
 })

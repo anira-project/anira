@@ -479,6 +479,20 @@ TEST(AbiCxx, TheHostBlockStepRoundTrips) {
     EXPECT_TRUE(wide.m_thrown);
     EXPECT_EQ(wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(handle.hard().host_block_step, 2 * sample) << "the refused step left the stored one";
+    // The four-argument form is atomic: a step wider than the new range is refused and leaves
+    // the blocks and the step as they were, as a refused patch of the blocks does.
+    const Thrown wide_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, 4); });
+    EXPECT_TRUE(wide_patch.m_thrown);
+    EXPECT_EQ(wide_patch.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    const anira::Hard kept = handle.hard();
+    EXPECT_EQ(kept.host_block_min, 64 * sample);
+    EXPECT_EQ(kept.host_block_max, 256 * sample);
+    EXPECT_EQ(kept.host_rate, 48000.0 / 2048.0);
+    EXPECT_EQ(kept.host_block_step, 2 * sample);
+    const Thrown bad_blocks = thrown_by([&] { handle.hard_host_blocks(2, 1, 44100.0, 0.5); });
+    EXPECT_EQ(bad_blocks.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(handle.hard().host_block_min, 64 * sample) << "refused blocks change nothing";
+    EXPECT_EQ(handle.hard().host_block_step, 2 * sample);
     EXPECT_EQ(handle.hard_host_block_step(0.0).hard().host_block_step, 0.0) << "none again";
     const Thrown minted_wide = thrown_by([&] {
         const ContractHandle refused(anira::Hard{.host_block_min = 1,

@@ -1222,18 +1222,33 @@ public:
                       "anira_contract_hard_set_host_blocks");
         return *this;
     }
-    /// hard_host_blocks() with the step between two blocks of the range (Hard::host_block_step):
-    /// the blocks, then the step, checked against them. For the fractional blocks of a
-    /// control-rate anchor, `hard_host_blocks(1 / 2048.0, block / 2048.0, rate / 2048.0,
-    /// 1 / 2048.0)`. @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for host blocks the rules refuse
-    /// or a step that is not finite and above 0 (0 declares none) or is wider than the range,
+    /// hard_host_blocks() with the step between two blocks of the range (Hard::host_block_step),
+    /// the step checked against the new blocks; a refusal of either leaves the host blocks and the
+    /// step as they were. For the fractional blocks of a control-rate anchor,
+    /// `hard_host_blocks(1 / 2048.0, block / 2048.0, rate / 2048.0, 1 / 2048.0)`.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for host blocks the rules refuse or a step that
+    /// is not finite and above 0 (0 declares none) or is wider than the range,
     /// Error{ANIRA_ERROR_WRONG_CONTRACT} on an Async handle.
     ContractHandle& hard_host_blocks(double host_block_min,
                                      double host_block_max,
                                      double host_rate,
                                      double host_block_step) {
+        // The step's setter checks it against the blocks stored: store the new ones, and put the
+        // old ones back where the step is refused.
+        double old_min = 0.0;
+        double old_max = 0.0;
+        double old_rate = 0.0;
+        detail::check(anira_contract_hard_host_blocks(m_contract, &old_min, &old_max, &old_rate),
+                      "anira_contract_hard_host_blocks");
         hard_host_blocks(host_block_min, host_block_max, host_rate);
-        return hard_host_block_step(host_block_step);
+        const anira_status status =
+            anira_contract_hard_set_host_block_step(m_contract, host_block_step);
+        if (status != ANIRA_OK) {
+            static_cast<void>(
+                anira_contract_hard_set_host_blocks(m_contract, old_min, old_max, old_rate));
+            detail::check(status, "anira_contract_hard_set_host_block_step");
+        }
+        return *this;
     }
     /// The step between two blocks of the range (anira_contract_hard_set_host_block_step; see
     /// Hard::host_block_step), checked against the host blocks stored now; 0 declares none.

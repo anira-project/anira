@@ -207,8 +207,9 @@ export class ContractHandle {
    * largest block in elements of the model's anchor tensor and the host rate, the anchor's
    * elements per second (a block may be fractional). What the host provides carries the host
    * prefix (`hostBlockMin`, `hostBlockMax`, `hostRate`). With `hostBlockStep`, the step between
-   * two blocks of the range too, set after the blocks and checked against them (the
-   * four-argument `anira::ContractHandle::hard_host_blocks`).
+   * two blocks of the range too, checked against the new blocks; a refusal of either leaves the
+   * host blocks and the step as they were (the four-argument
+   * `anira::ContractHandle::hard_host_blocks`).
    */
   hardHostBlocks(
     hostBlockMin: number,
@@ -216,13 +217,31 @@ export class ContractHandle {
     hostRate: number,
     hostBlockStep?: number
   ): this {
+    // The step's setter checks it against the blocks stored: store the new ones, and put the old
+    // ones back where the step is refused.
+    const old =
+      hostBlockStep === undefined
+        ? undefined
+        : this.abi.anira_contract_hard_host_blocks(this.contract)
     this.abi.anira_contract_hard_set_host_blocks(
       this.contract,
       hostBlockMin,
       hostBlockMax,
       hostRate
     )
-    if (hostBlockStep !== undefined) this.hardHostBlockStep(hostBlockStep)
+    if (hostBlockStep !== undefined && old !== undefined) {
+      try {
+        this.hardHostBlockStep(hostBlockStep)
+      } catch (error) {
+        this.abi.anira_contract_hard_set_host_blocks(
+          this.contract,
+          old.host_block_min,
+          old.host_block_max,
+          old.host_rate
+        )
+        throw error
+      }
+    }
     return this
   }
 
