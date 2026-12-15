@@ -103,6 +103,9 @@
 #include "words.h"
 
 #ifdef __EMSCRIPTEN__
+#include <emscripten/wasm_worker.h>
+#include <pthread.h>
+
 #include "../platform/emscripten/em_hooks.h"
 #endif
 
@@ -256,6 +259,52 @@ bool has_arguments(anira_handler& handler, bool ok, const char* entry) noexcept 
 bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
     return handler.m_control_holder.load(std::memory_order_acquire) == std::this_thread::get_id();
 }
+
+// The calling thread as anira_handler::m_driver_entry_thread names it (ThreadIdentity), never
+// the value-initialised identity: natively its id; on WebAssembly the Wasm Worker's id (which
+// the audio worklet has too, emsdk 4.0.23: libwebaudio.js gives it one) in the high half and the
+// pthread's in the low half, since pthread_self() is 0 on every Wasm Worker and on the worklet,
+// while the main thread and the pthreads have a pthread and Worker id 0. No system call, no
+// lock, no allocation: legal on the driver thread.
+anira::capi::ThreadIdentity this_thread_identity() noexcept ANIRA_NONBLOCKING {
+#ifdef __EMSCRIPTEN__
+    const auto worker = static_cast<uint64_t>(emscripten_wasm_worker_self_id());
+    const auto thread = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pthread_self()));
+    return (worker << 32U) | thread;
+#else
+    return std::this_thread::get_id();
+#endif
+}
+
+// Whether the calling thread is inside a driver-thread entry of the handler (DriverEntryScope),
+// which it is when it runs a processor's phase or hook, or the miss callback, of such an entry.
+// One load and a compare: no lock.
+bool inside_driver_entry(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
+    return handler.m_driver_entry_thread.load(std::memory_order_acquire) == this_thread_identity();
+}
+
+// The mark of a driver-thread entry on its handler for the length of its call, made behind the
+// claim of the plan table's reader slot and gone before the slot is given back (declared after
+// the lease: destroyed first), so one entry at a time writes it: a control entry its callbacks
+// call is refused (refuse_inside_control). Two stores to an atomic the entry alone writes.
+class DriverEntryScope {
+public:
+    explicit DriverEntryScope(anira_handler& handler) noexcept ANIRA_NONBLOCKING
+        : m_handler(handler) {
+        handler.m_driver_entry_thread.store(this_thread_identity(), std::memory_order_release);
+    }
+    ~DriverEntryScope() {
+        m_handler.m_driver_entry_thread.store(anira::capi::ThreadIdentity{},
+                                              std::memory_order_release);
+    }
+    DriverEntryScope(const DriverEntryScope&) = delete;
+    DriverEntryScope& operator=(const DriverEntryScope&) = delete;
+    DriverEntryScope(DriverEntryScope&&) = delete;
+    DriverEntryScope& operator=(DriverEntryScope&&) = delete;
+
+private:
+    anira_handler& m_handler;
+};
 
 // ==== the read leases =========================================================================
 //
@@ -3972,8 +4021,20 @@ private:
 // The refusal of a control entry called from inside a callback of a control entry of the same
 // handler (an engine's or a processor's init, load, prepare, unprepare or unload, which runs on
 // the thread that holds the control lock): it would wait for itself, and it must not run
-// inside the entry that called it.
+// inside the entry that called it. So is one called from inside a driver-thread entry of the
+// same handler (a processor's phase or hook, or the miss callback, which that entry runs on the
+// driver thread, inside its call under inline execution): a removal would wait for the slot of
+// the plan table this very thread holds, and a prepare or a destroy would tear down what the
+// entry runs on.
 void refuse_inside_control(const anira_handler& handler, const char* entry) {
+    if (inside_driver_entry(handler)) {
+        throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                          std::string(entry) +
+                              ": called from inside a driver-thread entry of the same handler (a "
+                              "processor's phase or hook, or the miss callback, which run on the "
+                              "driver thread inside its call); a control entry runs on a control "
+                              "thread, beside the stream");
+    }
     if (!holds_control(handler)) { return; }
     throw StatusError(ANIRA_ERROR_INVALID_STATE,
                       std::string(entry) +
@@ -5342,12 +5403,20 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
     // the contract snapshot and the derivation go with the handler. Under the control lock,
     // which a control entry on another thread holds until it is done; given back before the
     // handler, and the lock with it, is deleted. A destroy from inside a callback of a control
-    // entry of this handler would free the handler under that entry: it does nothing, and says
-    // so (the entry has no status to return).
+    // entry of this handler, or from inside one of its driver-thread entries (a processor's
+    // phase or hook, the miss callback), would free the handler under that entry: it does
+    // nothing, and says so (the entry has no status to return).
     if (holds_control(*handler)) {
         ANIRA_LOG_ERROR(anira::log_group::k_capi,
                         "anira_handler_destroy: called from inside a callback of a control entry "
                         "of the same handler, which runs on this thread; nothing is destroyed");
+        return;
+    }
+    if (inside_driver_entry(*handler)) {
+        ANIRA_LOG_ERROR(anira::log_group::k_capi,
+                        "anira_handler_destroy: called from inside a driver-thread entry of the "
+                        "same handler (a processor's phase or hook, or the miss callback); "
+                        "nothing is destroyed");
         return;
     }
     {
@@ -5693,6 +5762,7 @@ anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     const StagedSlotArray inputs(*handler, true, *in, in_slot);
     const StagedSlotArray outputs(*handler, false, *out, out_slot);
     const size_t* counts =
@@ -5722,6 +5792,7 @@ anira_status ANIRA_CALL anira_handler_process_multi(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     // The sequence: the Static inputs, the streamed call, the Static outputs.
     set_static_inputs(*handler, inputs);
     handler->m_miss_fn_ran = false;
@@ -5742,6 +5813,7 @@ anira_status ANIRA_CALL anira_handler_push_data(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     const StagedSlotArray inputs(*handler, true, *in, slot);
     handler->m_manager->push_data(inputs.array(), &plans->data());
     return ANIRA_OK;
@@ -5760,6 +5832,7 @@ anira_status ANIRA_CALL anira_handler_push_data_multi(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     set_static_inputs(*handler, inputs);
     handler->m_manager->push_data(inputs, &plans->data());
     return ANIRA_OK;
@@ -5779,6 +5852,7 @@ anira_status ANIRA_CALL anira_handler_pop_data(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     const StagedSlotArray outputs(*handler, false, *out, slot);
     const size_t* counts = handler->m_manager->pop_data(outputs.array(), &plans->data());
     set_delivered(delivered, counts[slot]);
@@ -5802,6 +5876,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     handler->m_miss_fn_ran = false;
     const size_t* counts = handler->m_manager->pop_data(outputs, &plans->data());
     finish_multi(*handler, outputs, counts, delivered);
@@ -5906,6 +5981,7 @@ anira_status ANIRA_CALL anira_handler_get_available_samples(anira_handler* handl
     // of that thread's entries.
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     // An output without a ring (Static, State): 0, nothing recorded, and the completed
     // inferences collected all the same (the manager's call collects before it answers 0), so a
     // Static output's stored value is the latest collected one after this call too.
@@ -5971,6 +6047,7 @@ anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     const StagedSlotArray inputs(*handler, true, *in, in_slot);
     const StagedSlotArray outputs(*handler, false, *out, out_slot);
     const size_t* counts = nullptr;
@@ -6007,6 +6084,7 @@ anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     set_static_inputs(*handler, inputs);
     handler->m_miss_fn_ran = false;
     const size_t* counts = nullptr;
@@ -6038,6 +6116,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_wait(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     const StagedSlotArray outputs(*handler, false, *out, slot);
     const size_t* counts = nullptr;
     status = pop_tensors_wait_body(*handler,
@@ -6068,6 +6147,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi_wait(anira_handler* handler
     if (status != ANIRA_OK) { return status; }
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
+    const DriverEntryScope driver_entry(*handler);
     handler->m_miss_fn_ran = false;
     const size_t* counts = nullptr;
     status = pop_tensors_wait_body(*handler, outputs, timeout_ms, __func__, plans->data(), counts);

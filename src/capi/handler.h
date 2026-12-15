@@ -131,6 +131,16 @@ enum class AllocationScope : uint8_t {
     ModelRecord,
 };
 
+/// What tells one thread from every other running thread (this_thread_identity in handler.cpp):
+/// natively the thread's id; on WebAssembly the Wasm Worker's id beside the pthread's, since
+/// pthread_self() is 0 on every Wasm Worker and on the audio worklet. The value-initialised one
+/// names no thread.
+#ifdef __EMSCRIPTEN__
+using ThreadIdentity = uint64_t;
+#else
+using ThreadIdentity = std::thread::id;
+#endif
+
 }  // namespace anira::capi
 
 // The handle bodies carry the C tag names the header forward-declares.
@@ -367,6 +377,16 @@ struct anira_handler {
      */
     std::mutex m_control;
     std::atomic<std::thread::id> m_control_holder{};
+    /// The thread inside a driver-thread entry of this handler (a Hard entry, a _wait twin,
+    /// anira_handler_get_available_samples; anira_handler_reset calls no callback and is not
+    /// marked), the value-initialised identity while none is: stored by that entry behind its
+    /// claim of the plan table's reader slot and
+    /// cleared before it gives the slot back (DriverEntryScope in handler.cpp), so one entry at a
+    /// time writes it. A control entry called from inside such an entry (from a processor's phase
+    /// or hook, or the miss callback, which run on the driver thread) finds itself there and is
+    /// refused with ANIRA_ERROR_INVALID_STATE: it would wait for the slot this very thread holds
+    /// (a removal), or tear down what the entry runs on (a prepare, a destroy).
+    std::atomic<anira::capi::ThreadIdentity> m_driver_entry_thread{};
     /// A white-box seam of the allocation test (test/abi/test_VariantSetAllocation.cpp), NULL
     /// everywhere else: called on the control thread when a part of a control entry that the
     /// test treats on its own starts (true) and when it is done (false), with which part it is

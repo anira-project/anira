@@ -48,7 +48,7 @@
 //                       every plan auto would not have chosen (none under a forced inline);
 //                       selections apply from the next block; a removal waits for the one call
 //                       that runs; a stateful stream's state is left alone;
-//                       the stream never misses;
+//                       a control entry from inside a call is refused; the stream never misses;
 //   real models         the bundled variant gain models on every built-in engine of the build:
 //                       one joins a playing handler, is switched to, and the first one leaves.
 //
@@ -90,6 +90,7 @@
 
 #include "../../extras/models/model_files.h"
 #include "../support/log_record_collector.h"
+#include "../support/rtsan_disabled.h"
 #include "engines/Adapter.h"  // IWYU pragma: keep (the complete engine::Loaded)
 #include "float_face.h"
 #include "handler_support.h"
@@ -2612,6 +2613,43 @@ AddRecords add_records(SetRig& rig, RecordCollector& collector, const anira::Mod
     return records;
 }
 
+/// What reentering_before_inference() calls on its handler from inside a driver-thread entry,
+/// once it is armed, and what it got back.
+struct ControlReentry {
+    anira_handler* m_handler = nullptr;
+    const anira::ModelConfig* m_model = nullptr;
+    const anira::ContractHandle* m_contract = nullptr;
+    std::atomic<bool> m_armed{false};
+    std::atomic<bool> m_done{false};
+    anira_status m_remove = ANIRA_OK;
+    anira_status m_add = ANIRA_OK;
+    anira_status m_prepare = ANIRA_OK;
+    std::string m_message;  ///< of the removal
+};
+
+/// A before_inference that, armed, calls the four control entries of its handler once:
+/// anira_handler_remove_variant (variants[1]), anira_handler_add_variant, anira_handler_prepare
+/// and anira_handler_destroy, on the thread that runs the inference.
+anira_status ANIRA_CALL reentering_before_inference(const anira_processor_ctx* /*ctx*/,
+                                                    void* /*prepared*/,
+                                                    void* user_data) noexcept {
+    auto& reentry = *static_cast<ControlReentry*>(user_data);
+    if (!reentry.m_armed.exchange(false)) { return ANIRA_OK; }
+    // Unsafe on purpose: the refusals make their messages on this thread.
+    const anira_test::RtsanDisabled unchecked;
+    anira_error err = ANIRA_ERROR_INIT;
+    reentry.m_remove = anira_handler_remove_variant(reentry.m_handler, 1, &err);
+    reentry.m_message = err.message;
+    uint32_t variant = 0;
+    reentry.m_add =
+        anira_handler_add_variant(reentry.m_handler, reentry.m_model->native(), &variant, nullptr);
+    reentry.m_prepare =
+        anira_handler_prepare(reentry.m_handler, reentry.m_contract->native(), nullptr);
+    anira_handler_destroy(reentry.m_handler);
+    reentry.m_done.store(true);
+    return ANIRA_OK;
+}
+
 }  // namespace
 
 // A variant joins a stream that runs its inferences on the driver thread, and the first one
@@ -3069,6 +3107,61 @@ TEST(VariantSet, AnAddBesideAForcedInlineOrAWorkerStreamNamesNoPlanForAuto) {
         EXPECT_EQ(none.m_auto, "");
         EXPECT_EQ(none.m_unpromised, 0U);
     }
+}
+
+// A control entry called from inside a driver-thread entry of the same handler is refused with
+// ANIRA_ERROR_INVALID_STATE, and a destroy from there does nothing: here a before_inference that
+// runs inside an inline process call (on the driver thread) calls anira_handler_remove_variant,
+// anira_handler_add_variant, anira_handler_prepare and anira_handler_destroy, once. The removal
+// would wait for the plan table's slot that call holds, and the others would tear down what it
+// runs on. The stream goes on, and the same removal from the test's thread goes through.
+TEST(VariantSet, AControlEntryFromInsideAnInlineCallIsRefused) {
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    const anira::ModelConfig four = gain_model("4");
+    ControlReentry reentry;
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &reentry;
+    processor.before_inference = reentering_before_inference;
+    processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE);
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one, &two}, &processor, ANIRA_LOG_ERROR, {}, {.m_threads = 0});
+    const anira::ContractHandle contract = inline_contract(0);
+    ASSERT_EQ(rig.prepare(contract), ANIRA_OK) << rig.m_message;
+    reentry.m_handler = rig.h();
+    reentry.m_model = &four;
+    reentry.m_contract = &contract;
+
+    BackgroundDriver driver(rig.h(), k_hop);
+    driver.step(2);
+    ASSERT_TRUE(driver.wait());
+    reentry.m_armed.store(true);
+    driver.step(4);
+    ASSERT_TRUE(driver.wait()) << "the driver thread hangs inside its call";
+    ASSERT_TRUE(reentry.m_done.load());
+    EXPECT_EQ(reentry.m_remove, ANIRA_ERROR_INVALID_STATE);
+    expect_contains(reentry.m_message,
+                    "called from inside a driver-thread entry of the same handler");
+    EXPECT_EQ(reentry.m_add, ANIRA_ERROR_INVALID_STATE);
+    EXPECT_EQ(reentry.m_prepare, ANIRA_ERROR_INVALID_STATE);
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "anira_handler_destroy: called from inside a driver-thread "
+                                        "entry of the same handler",
+                                        "native"),
+              1U);
+#endif
+    expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
+    EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
+              (std::vector<uint32_t>{k_ready, k_ready}))
+        << "a refused removal removed";
+    EXPECT_EQ(rig.m_engine.calls_of(4.0F), 0) << "a refused add ran its pass";
+    ASSERT_EQ(rig.remove(1), ANIRA_OK) << rig.m_message;
+    driver.step(2);
+    ASSERT_TRUE(driver.wait());
+    expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
 }
 
 // ==== real models =============================================================================
