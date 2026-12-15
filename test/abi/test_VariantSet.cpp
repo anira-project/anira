@@ -124,7 +124,10 @@ constexpr size_t k_max_factor = 128;
 /// The path k_fail_path does not load (ANIRA_ERROR_MODEL_LOAD). Every slot of the lifecycle is
 /// filled and counted, and a call is counted under its model's factor, so a test reads which
 /// loaded model ran how often. A closed gate of a factor holds the calls of that model inside
-/// process (m_held counts them); a sleep of a factor makes that model slow.
+/// process (m_held counts them); a sleep of a factor makes that model slow, at least as slow as
+/// the sleep (it may end much later: a timer's period, a loaded machine), and a busy wait of a
+/// factor makes it as slow as the wait on the steady clock, ending as soon as the clock
+/// passes.
 ///
 /// m_stateful: the model has one declared State pair (input slot 1 fed from output slot 1). An
 /// inference adds the model's factor to the state it reads, writes the sum as the new state and
@@ -155,6 +158,7 @@ struct SetEngine {
     std::array<std::atomic<bool>, k_max_factor> m_closed{};
     std::array<std::atomic<int>, k_max_factor> m_held{};
     std::array<std::atomic<int>, k_max_factor> m_sleep_us{};
+    std::array<std::atomic<int>, k_max_factor> m_busy_us{};
     /// Per factor: every inference of that model fails (ANIRA_ERROR_ENGINE).
     std::array<std::atomic<bool>, k_max_factor> m_failing{};
     /// The record of the prepare that ran last: its flags, its own_executors, its entry count,
@@ -246,6 +250,12 @@ anira_status ANIRA_CALL set_process(const anira_engine_ctx* ctx, void* prepared,
     engine->m_held.at(index).fetch_sub(1);
     if (const int sleep_us = engine->m_sleep_us.at(index).load(); sleep_us > 0) {
         std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+    }
+    if (const int busy_us = engine->m_busy_us.at(index).load(); busy_us > 0) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(busy_us);
+        while (std::chrono::steady_clock::now() < until) {
+            // The clock alone: no sleep, no yield, so the call ends when the clock passes.
+        }
     }
     if (engine->m_failing.at(index).load()) { return ANIRA_ERROR_ENGINE; }
     const float* in = anira_tensor_data_f32(&ctx->inputs[0]);
@@ -3098,11 +3108,13 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
 }
 
 // Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load lies
-// between it and 1 (a model that sleeps 0.3 hop periods against a ratio of 0.2) is named, and its
-// verdict is marginal, not real-time. The hop lasts 100 ms (k_hop at 640 Hz), so the rule holds
-// by wide margins where a sleep ends late (a loaded machine; Windows rounds a sleep up to its
-// timer period, 15.6 ms by default): the sleep of 30 ms may run 70 ms long before the load
-// reaches 1, and the gain model's calls take microseconds against the ratio's 20 ms.
+// between it and 1 (a model whose calls busy-wait 0.25 hop periods against a ratio of 0.2) is
+// named, and its verdict is marginal, not real-time. A busy wait on the steady clock, not a
+// sleep: a sleep ends late by a timer's whim (Windows rounds it up to its 15.6 ms period; on the
+// macOS CI machine 30 ms measured 88 to 110 ms), a busy wait when the clock passes, so the load
+// is at least 0.25 for certain. The hop lasts 100 ms (k_hop at 640 Hz): the wait may run 75 ms
+// long, preempted, before the load reaches 1, and the gain model's calls take microseconds
+// against the ratio's 20 ms.
 TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
     constexpr double k_long_hop_rate = 640.0;
     ASSERT_TRUE(anira_test::fresh_core());
@@ -3115,7 +3127,7 @@ TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
                ANIRA_LOG_WARNING,
                {},
                {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
-    rig.m_engine.m_sleep_us.at(8).store(30'000);
+    rig.m_engine.m_busy_us.at(8).store(25'000);
     ASSERT_EQ(rig.prepare(auto_contract(0.2, k_long_hop_rate)), ANIRA_OK) << rig.m_message;
     ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
     EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.2);
