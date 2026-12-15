@@ -11,6 +11,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -267,6 +268,12 @@ void check_contract(const anira_contract& contract,
     const std::string refusal =
         host_blocks_refusal(hard->m_host_block_min, hard->m_host_block_max, hard->m_host_rate);
     if (!refusal.empty()) { config_error("contract: " + refusal); }
+    // The setter checked the step against the blocks of its time; a range patched since may be
+    // narrower than it.
+    const std::string step_refusal = host_block_step_refusal(hard->m_host_block_min,
+                                                             hard->m_host_block_max,
+                                                             hard->m_host_block_step);
+    if (!step_refusal.empty()) { config_error("contract: " + step_refusal); }
     if (hard->m_budget == ANIRA_BUDGET_EXPLICIT && !(hard->m_budget_ms > 0.0)) {
         config_error("contract: an explicit budget must be positive (got " +
                      std::to_string(hard->m_budget_ms) + " ms)");
@@ -1023,6 +1030,13 @@ void validate(const anira_model_config& model,
     }
     resolve_anchor(model, out);
     pin_anchor_hop(model, hard, out);
+    // A declared step's blocks in hops of the anchor need a common denominator the latency can
+    // count on (LatencyCalculator::block_grid).
+    if (hard != nullptr) {
+        try {
+            static_cast<void>(anira::LatencyCalculator::block_grid(out, *hard));
+        } catch (const std::invalid_argument& error) { config_error(error.what()); }
+    }
     out.m_stateful = model.m_state == ANIRA_MODEL_STATEFUL ||
                      std::ranges::any_of(model.m_inputs, [](const anira_tensor_spec& spec) {
                          return spec.m_role == ANIRA_ROLE_STATE;

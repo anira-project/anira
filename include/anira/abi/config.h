@@ -475,13 +475,18 @@ ANIRA_API void ANIRA_CALL anira_tensor_spec_destroy(anira_tensor_spec* spec) ANI
  * edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
  * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here)
  * or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
- * host_block_max allows every smaller block. A block need not be whole: a fractional
- * block (for a model with no stream at the host rate, e.g. a control-rate decoder at
- * samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers
- * from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a
- * stream only once a whole one has accumulated: after its k-th call it has pushed and
- * popped floor(k * b) elements of a stream whose block is b, so one call carries
- * floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call).
+ * host_block_max allows every smaller block (whole samples of the finest stream, unless
+ * anira_contract_hard_set_host_block_step declares the step between them). A block need
+ * not be whole: a fractional block (for a model with no stream at the host rate, e.g. a
+ * control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the latency
+ * calculation recovers from it (1e-6 relative, denominator at most 2^20), and the host
+ * moves an element of a stream only once a whole one has accumulated: after its k-th
+ * call it has pushed and popped floor(k * b) elements of a stream whose block is b, so
+ * one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth
+ * call); under a range of fractional blocks, floor(b_1 + ... + b_k) of the blocks so
+ * far, the same rule for a varying block, and such a range declares its step
+ * (anira_contract_hard_set_host_block_step: audio blocks of 1 to 512 samples over 2048
+ * are the range 1/2048 to 512/2048 with the step 1/2048).
  * @param host_block_min Smallest block the host callback delivers, in Time-axis elements of the
  *        anchor tensor; may be fractional (0.25: one element every fourth
  *        callback).
@@ -519,7 +524,10 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_create_async(anira_contract** o
 
 /**
  * @brief Patches the host blocks, e.g. of a contract loaded from a file (section 8), under the
- * rules of anira_contract_create_hard; a refusal leaves the host blocks as they were.
+ * rules of anira_contract_create_hard; a refusal leaves the host blocks as they were. A
+ * stored host_block_step stays: a range narrower than it is refused at
+ * anira_handler_prepare (ANIRA_ERROR_CONFIG); patch the step with the blocks
+ * (anira_contract_hard_set_host_block_step).
  * @param contract A Hard contract.
  * @param host_block_min See anira_contract_create_hard; may be fractional.
  * @param host_block_max See anira_contract_create_hard; may be fractional.
@@ -536,6 +544,43 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
                                                                       double host_block_min,
                                                                       double host_block_max,
                                                                       double host_rate) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The step between two blocks of the host block range: a range's blocks are its two ends
+ * as they are and every block host_block_min + k * host_block_step between them (k = 1,
+ * 2, ...), and the worker latency and inference-slot count, the inline load and its
+ * verdict (anira_rt_verdict), hybrid execution's delay and verdict and
+ * ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. For a range of fractional
+ * blocks, whose blocks no grid of whole samples finds: audio blocks of 1 to 512 samples
+ * on a control-rate anchor at 1/2048 of the audio rate are the range 1/2048 to 512/2048
+ * with the step 1/2048 (a range from 64 samples has the smallest block 1/32, and 65/2048
+ * occurs). The host moves a stream's elements by the accumulation rule, floor(b_1 + ...
+ * + b_k) by its k-th call, whatever block each call carries
+ * (anira_contract_create_hard). With a step or without, under worker execution the
+ * latency covers each block of the range held from call to call, and a sequence that
+ * varies the block can need more (issue #228); inline, a varying sequence never misses.
+ * 0, the default, declares none: the blocks between the ends are whole samples of the
+ * finest stream (the stream of the largest hop), and the worker latency counts every
+ * such block from one sample up, as before the step existed. A fixed contract
+ * (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one block
+ * whatever the step. Read at prepare, which refuses a step wider than the range
+ * (ANIRA_ERROR_CONFIG) and one whose blocks share no common denominator of at most 2^31
+ * per hop with the anchor's hop. The contract file's "host_block_step".
+ * @param contract A Hard contract.
+ * @param host_block_step The step between two blocks of the host block range, in Time-axis
+ *        elements of the anchor tensor, finite and > 0; 0 (the default)
+ *        declares none.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
+ *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a step that is NaN, infinite or
+ *         negative, or one above the width of the contract's range (host_block_max -
+ *         host_block_min, where the host blocks are set and differ); a refusal leaves the step
+ *         as it was.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.4
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_block_step(anira_contract* contract,
+                                                                          double host_block_step) ANIRA_NOEXCEPT;
 
 /**
  * @brief The per-inference budget of a Hard contract (v2's max_inference_time when EXPLICIT):
@@ -1966,7 +2011,9 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_to_json(const anira_conte
 /**
  * @brief Loads a contract from JSON text (section 8.3): budget is "measured" or {"ms": x},
  * warmup is "until_stable", "none" or {"fixed": n}, variant_state is "fresh" or "keep"
- * (anira_contract_hard_set_variant_state), driver_wait is "blocking" or "spin_backoff"
+ * (anira_contract_hard_set_variant_state), host_block_step is a number, under the
+ * setter's rule against the file's host blocks (anira_contract_hard_set_host_block_step;
+ * absent: none), driver_wait is "blocking" or "spin_backoff"
  * (anira_contract_hard_set_driver_wait; absent: the platform's default, blocking
  * natively and spin_backoff on WebAssembly); a file with both roots or neither is
  * ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract directly
@@ -2310,6 +2357,20 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_host_blocks(const anira_co
                                                                   double* host_block_min,
                                                                   double* host_block_max,
                                                                   double* host_rate) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The step between two blocks of the host block range as
+ * anira_contract_hard_set_host_block_step or the contract file's "host_block_step"
+ * stored it: 0, the default, when none is declared.
+ * @param contract A Hard contract.
+ * @param host_block_step Receives the step as stored; 0 when none is declared.
+ * @return As anira_contract_hard_host_blocks.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.4
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_host_block_step(const anira_contract* contract,
+                                                                      double* host_block_step) ANIRA_NOEXCEPT;
 
 /**
  * @brief The budget as anira_contract_hard_set_budget stored it.

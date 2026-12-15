@@ -454,6 +454,59 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     EXPECT_EQ(from_file.hard().variant_state, ANIRA_VARIANT_STATE_KEEP);
 }
 
+// The step between two blocks of the range: 0 (none) on the aggregate and read back so; the
+// aggregate's field, the four-argument hard_host_blocks and hard_host_block_step set it, and hard()
+// reads it back as stored; a step wider than the range throws INVALID_ARGUMENT and leaves the
+// stored one.
+TEST(AbiCxx, TheHostBlockStepRoundTrips) {
+    const double sample = 1.0 / 2048.0;
+    EXPECT_EQ(anira::Hard{}.host_block_step, 0.0);
+    EXPECT_EQ(ContractHandle(anira::Hard{}).hard().host_block_step, 0.0) << "none declared";
+    const anira::Hard control{.host_block_min = sample,
+                              .host_block_max = 512 * sample,
+                              .host_block_step = sample,
+                              .host_rate = 48000.0 / 2048.0};
+    ContractHandle handle(control);
+    EXPECT_EQ(handle.hard().host_block_step, sample);
+    EXPECT_EQ(&handle.hard_host_blocks(64 * sample, 256 * sample, 48000.0 / 2048.0, 2 * sample),
+              &handle)
+        << "the four-argument form chains";
+    const anira::Hard patched = handle.hard();
+    EXPECT_EQ(patched.host_block_min, 64 * sample);
+    EXPECT_EQ(patched.host_block_max, 256 * sample);
+    EXPECT_EQ(patched.host_block_step, 2 * sample);
+    const Thrown wide = thrown_by([&] { handle.hard_host_block_step(0.5); });
+    EXPECT_TRUE(wide.m_thrown);
+    EXPECT_EQ(wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(handle.hard().host_block_step, 2 * sample) << "the refused step left the stored one";
+    // The four-argument form is atomic: a step wider than the new range is refused and leaves
+    // the blocks and the step as they were, as a refused patch of the blocks does.
+    const Thrown wide_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, 4); });
+    EXPECT_TRUE(wide_patch.m_thrown);
+    EXPECT_EQ(wide_patch.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    const anira::Hard kept = handle.hard();
+    EXPECT_EQ(kept.host_block_min, 64 * sample);
+    EXPECT_EQ(kept.host_block_max, 256 * sample);
+    EXPECT_EQ(kept.host_rate, 48000.0 / 2048.0);
+    EXPECT_EQ(kept.host_block_step, 2 * sample);
+    const Thrown bad_blocks = thrown_by([&] { handle.hard_host_blocks(2, 1, 44100.0, 0.5); });
+    EXPECT_EQ(bad_blocks.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(handle.hard().host_block_min, 64 * sample) << "refused blocks change nothing";
+    EXPECT_EQ(handle.hard().host_block_step, 2 * sample);
+    EXPECT_EQ(handle.hard_host_block_step(0.0).hard().host_block_step, 0.0) << "none again";
+    const Thrown minted_wide = thrown_by([&] {
+        const ContractHandle refused(anira::Hard{.host_block_min = 1,
+                                                 .host_block_max = 2,
+                                                 .host_block_step = 4,
+                                                 .host_rate = 48000});
+    });
+    EXPECT_TRUE(minted_wide.m_thrown);
+    EXPECT_EQ(minted_wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        ContractHandle::from_json(R"({"hard": {"host_block_step": 0.25}})").hard().host_block_step,
+        0.25);
+}
+
 // The edge cost of anira.hpp is an optional: std::nullopt, the aggregates' default, is no limit
 // (ANIRA_EDGE_UNKNOWN to the C entries, every edge admitted), a class of the scale a limit. A
 // limit round-trips through the handle and reads back; ContractHandle::edge_cost(std::nullopt)

@@ -43,11 +43,18 @@ device (``hard_host_blocks``).
 - ``host_block_min == host_block_max`` is a fixed block, at the lowest latency, for a host that
   never changes it.
 - ``host_block_min`` below the maximum lets the host deliver any smaller block; the latency anira
-  reserves covers every size of the range held from call to call. A plugin declares the range its
+  reserves covers every block of the range held from call to call. A plugin declares the range its
   host promises: JUCE's ``prepareToPlay`` names the largest block only
-  (``hard_host_blocks(1, samplesPerBlock, sampleRate)``), CLAP's ``activate`` both ends. A host that
-  changes the size between calls can still miss a block in rare sequences (a full block right after
-  a short one that completed a hop, `#228 <https://github.com/anira-project/anira/issues/228>`_).
+  (``hard_host_blocks(1, samplesPerBlock, sampleRate)``), CLAP's ``activate`` both ends. Under worker
+  execution a host that changes the size between calls can still miss a block in rare sequences (a
+  full block right after a short one that completed a hop, `#228
+  <https://github.com/anira-project/anira/issues/228>`_).
+- The blocks of a range: without ``host_block_step`` (the default) today's grids, the two ends and
+  every whole sample of the finest stream (the stream of the largest hop) between them, from one
+  sample for the worker's latency; with a declared step the two ends and every block
+  ``host_block_min + k * host_block_step`` between them, on every path alike
+  (:ref:`usage-fractional-blocks`). The latency, the inline load and its verdict, hybrid's figures
+  and ``auto``'s time rule count those blocks.
 - The blocks are doubles, both 0 (unset) or both finite and above 0 with ``min <= max``; anything
   else is ``ANIRA_ERROR_INVALID_ARGUMENT``. Unset blocks are legal on the contract and refused at
   prepare (``ANIRA_ERROR_CONFIG``, "Hard host blocks missing"). ``host_block_max`` is also the most
@@ -84,29 +91,61 @@ Fractional blocks
 
 A model with no stream at the host rate (a control-rate model whose streams move one frame per 2048
 audio samples) has an anchor whose block is a fraction of a sample. Anchor on a stream at the host
-rate whenever the model has one; the fractional block is for the model that has none, and it is a
-fixed block: a plugin, whose host promises only a largest block, anchors on a stream at the host
-rate and declares its range there.
+rate whenever the model has one; the fractional block is for the model that has none. Its host may
+hold one block or vary it, as a plugin's does: a range of fractional blocks declares the step
+between two of its blocks, ``host_block_step``, since no grid of whole samples finds them (audio
+blocks of 1 to 512 samples are anchor blocks of 1/2048 to 1/4 on a grid of 1/2048: a range from 64
+audio samples has the smallest block 1/32, yet 65/2048 occurs).
 
 .. code-block:: cpp
 
-    // a host block of host_block samples at sample_rate: 512 samples are 0.25 of a frame
-    const double block = host_block / 2048.0;
-    contract.hard_host_blocks(block, block, sample_rate / 2048.0);
+    // audio blocks of 1 to max_block samples at sample_rate, a step of one audio sample
+    const double sample = 1 / 2048.0;
+    contract.hard_host_blocks(sample, max_block * sample, sample_rate * sample, sample);
+    // or one block the host holds: contract.hard_host_blocks(block * sample, block * sample, ...)
 
-    // per call k = 1, 2, ...: the whole samples accumulated since the last call
-    const auto moved = static_cast<int64_t>(std::floor(k * block));
+    // per call: the whole frames accumulated from every audio sample so far
+    audio_so_far += audio_block;                      // the call's block, 1 to max_block
+    const int64_t moved = audio_so_far / 2048;        // floor(b_1 + ... + b_k)
     latent_in.shape[1] = params_out.shape[1] = moved - moved_so_far;   // 0 or 1
     moved_so_far = moved;
     anira_handler_process(handler, &latent_in, 0, &params_out, 0, &delivered);
 
-anira takes the block as the rational it recovers from it (a relative tolerance of 1e-6: 1/3 and
+anira takes each block as the rational it recovers from it (a relative tolerance of 1e-6: 1/3 and
 1/4 exactly) and assumes the host moves a sample only once a whole one has accumulated: by its
-``k``-th call, ``floor(k * b)`` samples of a stream whose block is ``b``. The latency is computed for
-the sample arriving on the last call of its accumulation. ``ceil(b)`` is the most one call may carry,
-on every Streamed slot: a call handed more is refused with ``ANIRA_ERROR_INVALID_ARGUMENT`` before
-anything moves; a pop within the bound that the stream cannot cover returns ``ANIRA_MISSED``. A
-flexible window under a fractional block gets the smallest anchor hop the windows and time ratios
+``k``-th call, ``floor(b_1 + ... + b_k)`` samples of a stream, the blocks so far, which is
+``floor(k * b)`` for a fixed block ``b`` and the same rule for a varying one. The latency is
+computed for the sample arriving on the last call of its accumulation. ``ceil`` of
+``host_block_max`` is the most one call may carry, on every Streamed slot: a call handed more is
+refused with ``ANIRA_ERROR_INVALID_ARGUMENT`` before anything moves; a pop within the bound that
+the stream cannot cover returns ``ANIRA_MISSED``.
+
+Which blocks a range counts:
+
+- **No step** (``host_block_step`` 0, the default): today's grids. The blocks between the two ends
+  are whole samples of the finest stream (the stream of the largest hop), and the worker's latency
+  counts every such block from one sample up to the largest, whatever the smallest is. A range of
+  fractional blocks without a step counts its two ends and the whole samples between them only.
+- **A declared step**: the two ends, as they are, and every block ``host_block_min + k *
+  host_block_step`` between them, on every path alike: the worker's latency and inference slots,
+  the inline load and its verdict, hybrid's delay and verdict, ``auto``'s time rule. Where the
+  anchor is the finest stream, a step of one sample over a range from one sample gives the figures
+  of no step; from a larger smallest block the worker's latency counts from that block, and may be
+  lower.
+
+What the latency guarantees is the same with or without a step. Inline, a varying sequence of the
+range's blocks never misses (:ref:`usage-execution`). Under worker execution the latency covers
+each block of the range held from call to call; a sequence that varies the block can need more,
+a hop completed late by a short block and needed soon after (`#228
+<https://github.com/anira-project/anira/issues/228>`_, which a fractional range shares).
+
+The step is in anchor elements, finite, above 0 and at most the range's width
+(``ANIRA_ERROR_INVALID_ARGUMENT`` from the setter, ``ANIRA_ERROR_JSON`` from a contract file,
+``ANIRA_ERROR_CONFIG`` at prepare for a range patched narrower since, or for blocks and a step
+without a common denominator of at most 2^31 per hop); a fixed block, and two ends a relative 1e-6
+apart, ignore it.
+
+A flexible window under a fractional block gets the smallest anchor hop the windows and time ratios
 allow: a latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an
 output at ``time_ratio(2, 1)`` beside it gets a window of 2.
 
@@ -383,9 +422,10 @@ chose and why (:doc:`../logging`).
   second build).
 - **The whole block range counts,** ``host_block_min`` included: the inline load is the largest
   share of a block's period the inferences that block completes take, over every block from
-  ``host_block_min`` to ``host_block_max``. The blocks of a range are whole samples, of the stream
-  with the largest hop where the streams differ, as the worker's latency counts them; the two ends
-  count as the blocks they are, a fractional one included. A range from 1 sample makes it the
+  ``host_block_min`` to ``host_block_max``. The blocks of a range are those the worker's latency
+  counts: the declared ``host_block_step``'s (:ref:`usage-fractional-blocks`), else whole samples,
+  of the stream with the largest hop where the streams differ; the two ends count as the blocks
+  they are, a fractional one included. A range from 1 sample makes it the
   inference time over one sample's period, the inference time times the host rate, whatever the hop:
   at 48 kHz auto takes inline for a model below 10.4 µs at the default ratio, and an inline plan of
   20.8 µs or more is not real-time. Over hop 512 at 48 kHz and a 5 ms budget a fixed block of 512 is
