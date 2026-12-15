@@ -244,16 +244,17 @@ public:
      * @param outputs One tensor per output slot; the same tensor as the input for in place
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
      * @param share Whether the call shares its chunks with the inference threads, decided
-     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
-     * itself (and a session that is not hybrid never shares)
+     * once at the call's entry (shares_call()), never defaulted, so that no caller turns sharing
+     * off unawares; false: the call runs every chunk it forms itself (a session that is not hybrid
+     * never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Real-time safe: allocates nothing, never waits.
      */
     const size_t* process_nowait(const anira_tensor* inputs,
                                  const anira_tensor* outputs,
-                                 const SessionElement::PlanTable* plans = nullptr,
-                                 bool share = false);
+                                 const SessionElement::PlanTable* plans,
+                                 bool share);
 
     /**
      * @brief The process call that waits up to a budget for the block's result
@@ -276,8 +277,9 @@ public:
      * @param waiter Whose wait (Core::Waiter): Explicit for a _wait twin, DriverRatio for the
      * ordinary entry's wait (process()), finite budgets only
      * @param share Whether the call shares its chunks with the inference threads, decided
-     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
-     * itself (and a session that is not hybrid never shares)
+     * once at the call's entry (shares_call()), never defaulted, so that no caller turns sharing
+     * off unawares; false: the call runs every chunk it forms itself (a session that is not hybrid
+     * never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Not real-time safe for as long as it waits.
@@ -286,9 +288,9 @@ public:
                                const anira_tensor* outputs,
                                std::chrono::steady_clock::duration budget,
                                Core::WaitOutcome& outcome,
-                               const SessionElement::PlanTable* plans = nullptr,
-                               Core::Waiter waiter = Core::Waiter::Explicit,
-                               bool share = false);
+                               const SessionElement::PlanTable* plans,
+                               Core::Waiter waiter,
+                               bool share);
 
     /**
      * @brief Pushes input to the inference pipeline for asynchronous processing
@@ -320,15 +322,16 @@ public:
      * @param outputs One tensor per output slot (see "The tensor stems")
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
      * @param share Whether the call shares its chunks with the inference threads, decided
-     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
-     * itself (and a session that is not hybrid never shares)
+     * once at the call's entry (shares_call()), never defaulted, so that no caller turns sharing
+     * off unawares; false: the call runs every chunk it forms itself (a session that is not hybrid
+     * never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Real-time safe: allocates nothing, never waits.
      */
     const size_t* pop_data_nowait(const anira_tensor* outputs,
-                                  const SessionElement::PlanTable* plans = nullptr,
-                                  bool share = false);
+                                  const SessionElement::PlanTable* plans,
+                                  bool share);
 
     /**
      * @brief The ordinary pop: pop_data_nowait(), or under the driver ratio a wait for the block
@@ -362,8 +365,9 @@ public:
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
      * @param waiter Whose wait (Core::Waiter), as process_wait()'s
      * @param share Whether the call shares its chunks with the inference threads, decided
-     * once at the call's entry (shares_call()); false: the call runs every chunk it forms
-     * itself (and a session that is not hybrid never shares)
+     * once at the call's entry (shares_call()), never defaulted, so that no caller turns sharing
+     * off unawares; false: the call runs every chunk it forms itself (a session that is not hybrid
+     * never shares)
      * @return The delivered count per output slot (0 on a miss)
      *
      * @note Not real-time safe for as long as it waits.
@@ -371,9 +375,9 @@ public:
     const size_t* pop_data_wait(const anira_tensor* outputs,
                                 std::chrono::steady_clock::duration budget,
                                 Core::WaitOutcome& outcome,
-                                const SessionElement::PlanTable* plans = nullptr,
-                                Core::Waiter waiter = Core::Waiter::Explicit,
-                                bool share = false);
+                                const SessionElement::PlanTable* plans,
+                                Core::Waiter waiter,
+                                bool share);
 
     /**
      * @brief The ordinary process call: process_nowait(), or under the driver ratio a wait for

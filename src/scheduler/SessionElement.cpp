@@ -656,9 +656,11 @@ void SessionElement::complete_with_zeros(
     // of the dispatch gate that follows a drop therefore always runs.
     thread_safe_struct->zero_outputs();
     thread_safe_struct->m_completed_as_zeros = true;  // before the done signal
-    // No inference thread gets a chunk dropped here: its count on its plan slot goes back
-    // while the chunk is still the caller's. Nothing for a chunk an inference thread's job
-    // completes this way: the job took the slot and gives the count back at its end.
+    // The chunk's count on its plan slot goes back here while the chunk is the caller's: the
+    // driver thread's, or an inference thread's that claimed it through a hybrid ticket and drops
+    // it (InferenceThread::serve_ticket, a sequence that wrapped onto another plan). Nothing for a
+    // chunk an inference thread's job completes this way: the job took the slot and gives the
+    // count back at its end.
     thread_safe_struct->leave_slot();
     thread_safe_struct->m_completion.complete();
 }

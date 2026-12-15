@@ -360,13 +360,15 @@ public:
      * b@f$
      *
      * A call of a block of @f$b@f$ samples completes at most @f$c = \lceil b/R \rceil@f$ hops,
-     * which @f$k@f$ executors run in @f$\lceil c/k \rceil@f$ batches: the driver thread runs one
-     * chunk of each batch at least, @f$\lceil c/k \rceil@f$ inference times @f$T@f$ inside its
-     * call, whose period is @f$b/R@f$ hop periods. Times @f$\kappa = T@f$ in hop periods (the
-     * plan's real-time factor) it is the share of the block's period the driver thread spends
-     * on inferences when every inference thread takes its chunk: what hybrid's verdict holds
-     * against the driver ratio beside the worker's verdict of its @f$k@f$ parallel inferences
-     * (the C handler's set_real_time). Over the blocks hybrid_delay() takes.
+     * which @f$k@f$ executors run in @f$\lceil c/k \rceil@f$ batches: when every inference
+     * thread takes its chunk, the driver thread runs one chunk of each batch,
+     * @f$\lceil c/k \rceil@f$ inference times @f$T@f$ inside its call, whose period is @f$b/R@f$
+     * hop periods (an inference thread that takes none leaves it more). Times @f$\kappa = T@f$ in
+     * hop periods, the session's sizing time (the plan's figure and the pickup margin,
+     * SessionElement::sizing_ms(), as hybrid_delay() counts it), it is the share of the block's
+     * period the driver thread spends on inferences: what hybrid's verdict holds against the
+     * driver ratio beside the worker's verdict of its @f$k@f$ parallel inferences (the C
+     * handler's set_real_time). Over the blocks hybrid_delay() takes.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks)

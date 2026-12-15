@@ -449,9 +449,11 @@ private:
      * that waited in the queue across 2^24 formations of its session may claim a later
      * formation of its struct whose sequence matches. A chunk claimed that way that runs another
      * plan than the ticket's (a variant switch between the two) is not run on the slot of the
-     * ticket's model: it completes as zeros (SessionElement::complete_with_zeros), a miss at its
-     * stream position, and the ticket counts as dropped. One of the ticket's own plan runs as
-     * its ticket would have run it.
+     * ticket's model: it is a dropped hop, as a job the queue refused is (RtLatch::record_drop,
+     * ANIRA_ERROR_CAPACITY in the handler's rt_error), which completes as zeros
+     * (SessionElement::complete_with_zeros) and delivers silence at its stream position; the
+     * ticket counts as dropped. One of the ticket's own plan runs as its ticket would have run
+     * it.
      *
      * @param ticket The ticket (InferenceData::Kind::Ticket); empty on return
      * @param hold Receives the held instance and the waiting job taken (InstanceHold::m_taken)
