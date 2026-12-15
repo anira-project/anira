@@ -99,7 +99,10 @@ TEST(NativeSemaphoreTest, AReleaseWithoutAWaiterMakesNoSystemCall) {
 }
 
 // A release during a timed wait: the waiter registered and slept, the release wakes it with one
-// system call, and the wait returns long before its deadline.
+// system call at most, and the wait returns long before its deadline. At most, not exactly: on
+// Apple platforms a timed wait sleeps in a chain, and a release that lands between two sleeps
+// may find the waiter's look at the count taking it and deregistering before the release looks
+// for a waiter (AcquireSleepsUntilARelease counts the wake of an untimed wait exactly).
 TEST(NativeSemaphoreTest, AReleaseWakesARegisteredWaiter) {
     CountingSemaphore sem{0};
     const auto start = Clock::now();
@@ -112,7 +115,7 @@ TEST(NativeSemaphoreTest, AReleaseWakesARegisteredWaiter) {
 
     EXPECT_TRUE(acquired);
     EXPECT_LT(elapsed, k_woken_within);
-    EXPECT_EQ(sem.kernel().wakes(), 1U);
+    EXPECT_LE(sem.kernel().wakes(), 1U);
     EXPECT_GE(sem.kernel().waits(), 1U);
     EXPECT_EQ(sem.waiters(), 0U);
 }
@@ -139,29 +142,27 @@ TEST(NativeSemaphoreTest, APastDeadlineRegistersNobody) {
     EXPECT_EQ(sem.kernel().waits(), 0U);
 }
 
-// The semaphore counts: two sleeping waiters, two releases, both take one, and each release finds
-// a waiter to wake (the second waiter stays registered until the second release).
+// The semaphore counts: two waiters asleep without a deadline, two releases, both take one, and
+// each release finds a waiter to wake: the second waiter stays registered until the second
+// release, since an untimed wait sleeps until a signal (a timed one may wake between two sleeps
+// of its chain on Apple platforms, see AReleaseWakesARegisteredWaiter).
 TEST(NativeSemaphoreTest, TwoWaitersTakeTwoReleases) {
     CountingSemaphore sem{0};
-    const auto deadline = Clock::now() + k_far;
-    bool first = false;
-    bool second = false;
-    std::thread one([&] { first = sem.try_acquire_until(deadline); });
-    std::thread two([&] { second = sem.try_acquire_until(deadline); });
+    std::thread one([&sem] { sem.acquire(); });
+    std::thread two([&sem] { sem.acquire(); });
     until_waiters_sleep(sem, 2);
     sem.release();
     sem.release();
     one.join();
     two.join();
 
-    EXPECT_TRUE(first);
-    EXPECT_TRUE(second);
     EXPECT_FALSE(sem.try_acquire());
     EXPECT_EQ(sem.kernel().wakes(), 2U);
     EXPECT_EQ(sem.waiters(), 0U);
 }
 
-// The latest deadline steady_clock can name is a wait without a deadline, and a release ends it.
+// The latest deadline steady_clock can name is a wait without a deadline, and a release ends it
+// (with one wake at most, as in AReleaseWakesARegisteredWaiter).
 TEST(NativeSemaphoreTest, TheLatestDeadlineWaitsForARelease) {
     CountingSemaphore sem{0};
     bool acquired = false;
@@ -170,7 +171,7 @@ TEST(NativeSemaphoreTest, TheLatestDeadlineWaitsForARelease) {
     sem.release();
     waiter.join();
     EXPECT_TRUE(acquired);
-    EXPECT_EQ(sem.kernel().wakes(), 1U);
+    EXPECT_LE(sem.kernel().wakes(), 1U);
 }
 
 // acquire() sleeps until a release.
