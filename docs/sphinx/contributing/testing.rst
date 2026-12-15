@@ -39,9 +39,10 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``src/platform/emscripten/`` does; a ``.cpp`` under ``test/abi/`` or ``test/platform/`` is
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
-  white-box ones (``test_utils``, ``test_scheduler``, ``test_engines``, ``test_abi``,
-  ``test_allocation``) link the library's objects with ``src/`` on the include path and
-  ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only what a consumer sees.
+  white-box ones (``test_utils``, ``test_scheduler``, ``test_platform``, ``test_engines``,
+  ``test_abi``, ``test_allocation``, ``test_clock``) link the library's objects with ``src/`` on
+  the include path and ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only
+  what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
   ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
   binary of its own because it replaces the global ``operator new`` and ``operator delete``
@@ -119,13 +120,19 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
 ``desktop-tests-rtsan``
    RealtimeSanitizer over the full engine set (clang 20 or later), no suppressions: an allocation,
    lock, sleep, semaphore or stream syscall reached from an ``ANIRA_NONBLOCKING`` entry fails. The
-   library exempts two things on purpose (``detail::RtsanExempt`` in
+   library exempts three things on purpose (``detail::RtsanExempt`` in
    ``src/utils/RealtimeSanitizer.h``): the wait of an ordinary Hard entry under a driver ratio above
    0 (opened in ``Core::wait_for_chunk`` around the wait alone; the non-real-time mode's wait stays
-   checked), and the ``reset`` and ``process`` of an engine without
+   checked); the ``reset`` and ``process`` of an engine without
    ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread (opened
-   in ``Core::call_engine`` around the engine call alone; a promising engine's calls, the hooks and
-   anira's own code stay checked). Everything else stays checked. The
+   in ``Core::call_engine`` around the engine call alone; a promising engine's calls and anira's own
+   code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
+   thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call alone; that
+   function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context on an
+   inference thread too, and a promised phase stays checked there). Prepare lets an unpromised
+   phase run only off the driver thread (an inference hook under worker execution, any phase under
+   an Async contract), so on the driver thread every phase is checked. Everything else stays
+   checked. The
    compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
    ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
    function converted to a nonblocking callback type (``anira_miss_fn``) is declared
@@ -141,8 +148,9 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``) and ``AWorkerRunWaitsOutsideTheScopeUnderARatio`` run it
    clean; ``OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope`` and
    ``ABrokenRealtimePromiseIsCaught`` are death tests: an engine that promises and allocates in
-   ``process`` or locks in ``reset``, and a hook that promises and allocates, must end the process
-   (processor phases have no exemption: they are inside the scope on every thread). RealtimeSanitizer
+   ``process`` or locks in ``reset``, and hooks that promise and allocate, must end the process,
+   while ``AnUnpromisedHookRunsOutsideTheScope`` runs allocating hooks that promise nothing clean
+   under worker execution. RealtimeSanitizer
    intercepts no clock function and no ``sem_*`` call, so a green leg proves no allocation, lock,
    sleep or intercepted system call; ``test_clock`` proves the clock, and ``test_allocation`` the
    allocations, on every leg that builds them. Locally, without a clang 20 or later on the
