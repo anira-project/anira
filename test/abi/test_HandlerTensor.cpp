@@ -2136,6 +2136,55 @@ TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepNeverMissesInline) {
     }
 }
 
+// A step whose blocks the latency cannot count on is refused at prepare with ANIRA_ERROR_CONFIG,
+// naming why: a common denominator above 2^31 units per hop (1/1048573 to 1 frame by 1/1048571),
+// a block or step rationalize() reads as 0 (1e-7 of a frame). Ends a relative 1e-6 apart are one
+// block, the fixed contract's, whatever the step: they prepare at the fixed block's latency.
+TEST(AbiHandlerTensor, AStepsGridItCannotCountOnIsConfigAtPrepare) {
+    const anira_test::Context context(2);
+    const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
+                                                    .engine = ANIRA_ENGINE_CUSTOM,
+                                                    .provider = ANIRA_PROVIDER_CPU,
+                                                    .engine_id = anira_test::k_custom}};
+    struct Prepared {
+        anira_status m_status;
+        std::string m_message;
+        size_t m_latency;
+    };
+    const auto prepare = [&](int64_t hop, double block_min, double block_max, double step) {
+        anira_test::Handler handler(context, VaryingFractionalRig::model(hop), candidates);
+        anira::Hard hard{.host_block_min = block_min,
+                         .host_block_max = block_max,
+                         .host_block_step = step,
+                         .host_rate = 48000.0 / 2048.0,
+                         .budget = std::chrono::milliseconds(1)};
+        hard.warmup = ANIRA_WARMUP_NONE;
+        hard.execution = ANIRA_EXECUTION_WORKER;
+        const anira_status status = handler.prepare(anira::ContractHandle(hard));
+        return Prepared{
+            .m_status = status,
+            .m_message = handler.m_err.message,
+            .m_latency = status == ANIRA_OK ? anira_handler_get_latency(handler.m_handler, 0) : 0};
+    };
+    const Prepared coarse = prepare(1, 1.0 / 1048573.0, 1.0, 1.0 / 1048571.0);
+    EXPECT_EQ(coarse.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(coarse.m_message.find("contract: host_block_min, host_block_step and host_block_max "
+                                    "share no grid of at most 2^31 steps per hop"),
+              std::string::npos)
+        << coarse.m_message;
+    const Prepared tiny = prepare(1, 1e-7, 1.0, 1e-7);
+    EXPECT_EQ(tiny.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(tiny.m_message.find("too small to represent"), std::string::npos) << tiny.m_message;
+    const Prepared fine = prepare(1, 1.0 / 2048.0, 1.0, 1.0 / 2048.0);
+    EXPECT_EQ(fine.m_status, ANIRA_OK) << fine.m_message;
+
+    const Prepared fixed = prepare(4, 0.25, 0.25, 0.0);
+    ASSERT_EQ(fixed.m_status, ANIRA_OK) << fixed.m_message;
+    const Prepared close = prepare(4, 0.25, 0.25 * (1.0 + 1e-8), 1e-9);
+    ASSERT_EQ(close.m_status, ANIRA_OK) << close.m_message;
+    EXPECT_EQ(close.m_latency, fixed.m_latency) << "ends of one block are the fixed contract";
+}
+
 // Under worker execution, settled after each call: the same sequence delivers every frame at the
 // latency the step's blocks size.
 TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepStreamsWhole) {
