@@ -102,6 +102,10 @@
 #include "validate.h"
 #include "words.h"
 
+#ifdef __EMSCRIPTEN__
+#include "../platform/emscripten/em_hooks.h"
+#endif
+
 using anira::capi::translate_exception;
 
 namespace {
@@ -1615,11 +1619,13 @@ anira::engine::Model model_of_row(const anira_model_config& model,
 // handler keeps of its own is the prepared handle's, not the model's), with the handler's context
 // for the engine's init. Every custom row has a registered engine by then, anira.v2.custom included
 // (validate refused one without); the engine-free roundtrip is the 2.x class's alone. The requests
-// of one variant (`variant_index`, its derivation `derived`), appended to `requests`: the table
+// of one variant (`variant_index`, its derivation `derived`) under the Hard half `hard` (the
+// execution decides the records' shared slots, model_of_row), appended to `requests`: the table
 // spans the variants in variant order (plan_requests).
 void append_plan_requests(const anira_handler& handler,
                           size_t variant_index,
                           const anira::capi::Derived& derived,
+                          const anira::capi::HardContract& hard,
                           std::vector<anira::engine::PlanRequest>& requests) {
     const anira_model_config& model = handler.m_pipeline.m_variants[variant_index];
     // The variant a registered engine's load reads (the load record names it, the plan's own
@@ -1632,7 +1638,7 @@ void append_plan_requests(const anira_handler& handler,
         const anira::capi::ModelEntry& row = model.m_models[row_index];
         anira::engine::PlanRequest request;
         request.m_variant = static_cast<uint32_t>(variant_index);
-        request.m_model = model_of_row(model, row, derived, *handler.m_contract.hard());
+        request.m_model = model_of_row(model, row, derived, hard);
         // The provider is the plan's, part of the pool key: two providers of one row are two
         // loaded models, and so are two option sets of the context for one backend (the
         // "provider_options" extension of the handler's context config).
@@ -1691,16 +1697,17 @@ void append_plan_requests(const anira_handler& handler,
     }
 }
 
-// The plan table of this handler as the core takes it: the requests of every variant, in
-// variant order and, within a variant, in the order of its derivation's plans. The dense plan
-// index is the position here, in the session's table and in the handler's (build_plans walks
-// the same derivations in the same order).
+// The plan table of this handler as the core takes it under the Hard half `hard`: the requests
+// of every variant, in variant order and, within a variant, in the order of its derivation's
+// plans. The dense plan index is the position here, in the session's table and in the handler's
+// (build_plans walks the same derivations in the same order).
 std::vector<anira::engine::PlanRequest> plan_requests(
     const anira_handler& handler,
-    const std::vector<anira::capi::Derived>& variants) {
+    const std::vector<anira::capi::Derived>& variants,
+    const anira::capi::HardContract& hard) {
     std::vector<anira::engine::PlanRequest> requests;
     for (size_t variant = 0; variant < variants.size(); ++variant) {
-        append_plan_requests(handler, variant, variants[variant], requests);
+        append_plan_requests(handler, variant, variants[variant], hard, requests);
     }
     return requests;
 }
@@ -2324,12 +2331,21 @@ double inline_load_of(double rt_factor,
     return rt_factor * anira::LatencyCalculator::inline_load_factor(form, hard);
 }
 
+// Whether an inline load (inline_load_of) fits the resolved driver ratio: the inferences a host
+// block completes take less than the share of its period the driver thread may spend on them.
+// What ANIRA_EXECUTION_AUTO asks of every plan to choose inline, and what a comfortable inline
+// verdict is. At a ratio of 0 nothing fits.
+bool inline_load_fits(double inline_load, double driver_ratio) noexcept {
+    return inline_load < driver_ratio;
+}
+
 // The verdict of a measured inline plan: its inline load against the resolved driver ratio,
-// comfortable below it, marginal below 1 (a block's inferences fit its period), else not
-// real-time (the host's callback overruns). At a ratio of 0 a plan is at best marginal.
+// comfortable below it (inline_load_fits), marginal below 1 (a block's inferences fit its
+// period), else not real-time (the host's callback overruns). At a ratio of 0 a plan is at best
+// marginal.
 anira_rt_verdict inline_verdict_of(double inline_load, double driver_ratio) noexcept {
     if (inline_load >= 1.0) { return ANIRA_RT_NOT_REALTIME; }
-    if (inline_load < driver_ratio) { return ANIRA_RT_COMFORTABLE; }
+    if (inline_load_fits(inline_load, driver_ratio)) { return ANIRA_RT_COMFORTABLE; }
     return ANIRA_RT_MARGINAL;
 }
 
@@ -2507,30 +2523,29 @@ bool fills_inference_hook(const anira::capi::ProcessorCarrier* processor) noexce
                                     processor->desc().after_inference != nullptr);
 }
 
-// The key of one plan's figure (FigureKey): its loaded model's record (a bytes model by the
-// content hash of its bytes, never their address or owner, so the index keeps no model in
-// memory), the registered engine's id where the row is a custom one (its registration under the
-// 2.x catch-all id), and the identity of the processor's inference hooks: its id, else its
-// registration, and nothing for a processor that fills neither hook. `loaded` is the plan's
-// loaded model. Without `with_hooks` the processor's identity is left out: the key of the model
-// as a pipeline without inference hooks runs it, which is what a pass that does not call the
-// processor measures (an add's).
+// The key of one plan's figure (FigureKey): its model's record (a bytes model by the content hash
+// of its bytes, never their address or owner, so the index keeps no model in memory), the
+// registered engine's id where the row is a custom one (its registration under the 2.x catch-all
+// id), and the identity of the processor's inference hooks: its id, else its registration, and
+// nothing for a processor that fills neither hook. `record` is the plan's loaded model's record,
+// or before anything loads its plan request's (a record without shared slots, which the core
+// resolves nothing in, is the one its loaded model will have); `engine` is the plan's registered
+// engine, null for a built-in one. Without `with_hooks` the processor's identity is left out:
+// the key of the model as a pipeline without inference hooks runs it, which is what a pass that
+// does not call the processor measures (an add's).
 anira::FigureKey figure_key(const anira_handler& handler,
-                            const anira::engine::Loaded& loaded,
-                            const anira::capi::Plan& plan,
-                            bool with_hooks = true) {
+                            const anira::engine::Model& record,
+                            const std::shared_ptr<const anira::capi::EngineCarrier>& engine,
+                            bool with_hooks) {
     anira::FigureKey key;
-    key.m_model = loaded.model();
+    key.m_model = record;
     // A bytes model by its content (hash and size, the record's m_num_bytes), never by the
     // bytes' address or owner: two plugins that each borrow or copy the same model bytes are
     // one model, and a buffer reused for other bytes never matches.
     key.m_bytes_hash = key.m_model.m_bytes_hash;
     key.m_model.m_bytes = nullptr;
     key.m_model.m_bytes_owner.reset();
-    const anira::capi::ModelEntry& row =
-        handler.m_pipeline.m_variants[plan.m_variant].m_models[plan.m_row];
-    if (const std::shared_ptr<const anira::capi::EngineCarrier> engine =
-            registered_engine(handler.m_pipeline, row)) {
+    if (engine != nullptr) {
         // The engine's id: every registration of one id shares the figure (identical plugins
         // report the same latency), as a processor's id does for its hooks. The 2.x catch-all
         // id names every 2.x custom backend, so those are told apart by their registration.
@@ -2551,6 +2566,20 @@ anira::FigureKey figure_key(const anira_handler& handler,
         }
     }
     return key;
+}
+
+// The key of the figure of a plan of a session: over its loaded model's record (`loaded`) and the
+// registered engine its row names.
+anira::FigureKey figure_key(const anira_handler& handler,
+                            const anira::engine::Loaded& loaded,
+                            const anira::capi::Plan& plan,
+                            bool with_hooks = true) {
+    const anira::capi::ModelEntry& row =
+        handler.m_pipeline.m_variants[plan.m_variant].m_models[plan.m_row];
+    return figure_key(handler,
+                      loaded.model(),
+                      registered_engine(handler.m_pipeline, row),
+                      with_hooks);
 }
 
 // What known_figures() answers: what is known of each plan's inference time before any pass.
@@ -3105,6 +3134,254 @@ void prepare_registered_plans(anira::SessionElement& session, const anira_prepar
     }
 }
 
+// ==== ANIRA_EXECUTION_AUTO: the execution a prepare builds in ===================================
+
+// A contract snapshot's Hard half resolved for a build in `execution` (WORKER or INLINE): the
+// execution, and the driver ratio as it resolves under it (resolved_driver_ratio: the host's
+// share as it is, ANIRA_DRIVER_RATIO_AUTO 0 under worker and 0.5 under inline).
+void resolve_execution(anira_contract& snapshot, anira_execution execution) noexcept {
+    anira::capi::HardContract& hard = *snapshot.hard();
+    hard.m_execution = execution;
+    hard.m_driver_ratio = anira::capi::resolved_driver_ratio(hard.m_driver_ratio, execution);
+}
+
+// What a prepare builds its handler in (choose_execution): WORKER or INLINE, and whether the
+// inline build is ANIRA_EXECUTION_AUTO's, which stands only where every plan's figure fits
+// (build_handler).
+struct ExecutionChoice {
+    anira_execution m_execution = ANIRA_EXECUTION_WORKER;
+    bool m_auto_inline = false;
+};
+
+// The Info record of what ANIRA_EXECUTION_AUTO resolved to, and why (D14): one per prepare, or
+// two when its inline build was replaced by a worker one.
+void log_auto_execution([[maybe_unused]] anira_execution execution,
+                        [[maybe_unused]] const std::string& why) {
+    ANIRA_LOG_INFO(anira::log_group::k_capi,
+                   "anira_handler_prepare: execution auto resolves to %s: %s",
+                   anira::capi::execution_word(execution),
+                   why.c_str());
+}
+
+// A plan as auto's records name it: its dense index, its variant (in a pipeline of several) and
+// its entry on its backend, before its build (from the derivation's plan key) or after it (from
+// its row), the same words.
+std::string auto_plan_label(const anira_handler& handler,
+                            size_t plan,
+                            size_t variant,
+                            size_t row,
+                            anira_provider provider,
+                            const std::string& provider_id) {
+    const anira::capi::ModelEntry& entry = handler.m_pipeline.m_variants[variant].m_models[row];
+    return "plan " + std::to_string(plan) + " (" + variant_prefix(handler.m_pipeline, variant) +
+           "models[" + std::to_string(row) + "] on " +
+           anira::capi::backend_label(entry.m_engine, entry.m_engine_id, provider, provider_id) +
+           ")";
+}
+
+// The figure auto judged a plan by, in words: the explicit budget of a contract without a
+// warm-up, the model's figure an earlier prepare measured, or what the inline build's pass
+// measured.
+const char* figure_words(PlanMeasurement::Source source) noexcept {
+    switch (source) {
+        case PlanMeasurement::Source::Reused: return "the model's figure";
+        case PlanMeasurement::Source::Measured: return "the inline pass's figure";
+        default: return "the explicit budget";
+    }
+}
+
+// Why auto does not take inline for `plan`, in words: its inline load against the driver ratio
+// inline resolves to, and the figure it comes from (`figure`, figure_words; `time_ms` per
+// inference, the hooks included).
+std::string auto_misfit_words(const std::string& plan,
+                              double load,
+                              double driver_ratio,
+                              const char* figure,
+                              double time_ms) {
+    std::array<char, 160> numbers{};
+    static_cast<void>(std::snprintf(numbers.data(),
+                                    numbers.size(),
+                                    "inline load %.2f, not below the driver ratio %.2f (%s, "
+                                    "%.3f ms per inference)",
+                                    load,
+                                    driver_ratio,
+                                    figure,
+                                    time_ms));
+    return plan + ": " + numbers.data();
+}
+
+// Why auto takes inline, in words: every promise, and the largest inline load of the plans below
+// the driver ratio.
+std::string auto_fit_words(double largest_load, double driver_ratio) {
+    std::array<char, 96> numbers{};
+    static_cast<void>(std::snprintf(numbers.data(),
+                                    numbers.size(),
+                                    "below the driver ratio %.2f (%.2f at most)",
+                                    driver_ratio,
+                                    largest_load));
+    return std::string(
+               "every plan's engine and every filled inference hook promise real-time "
+               "safety, and every plan's inline load is ") +
+           numbers.data();
+}
+
+// The first promise ANIRA_EXECUTION_AUTO needs for inline that the handler lacks, in words, or
+// the empty string when it has every one; all of them known before anything loads (D5). The
+// processor: a filled inference hook (before_inference, after_inference) needs its bit in
+// realtime_phases, since inline runs it on the driver thread (the phases every Hard execution
+// runs there were checked already, check_realtime_phases). The engines: every plan of the table,
+// the plans of every variant included (`variants`, this prepare's derivations, in the table's
+// order), runs on an engine that sets ANIRA_ENGINE_FLAG_REALTIME_SAFE: a registered engine by its
+// descriptor, a built-in one by its adapter on the plan's provider (engine::builtin_flags), never
+// by the model; what the plan's loaded model will answer (engine::Loaded::flags). On the web a
+// JavaScript engine promises nothing here, whatever flags it declared: its calls cross into a
+// registry only an inference thread's Worker has (#259).
+std::string missing_inline_promise(const anira_handler& handler,
+                                   const std::vector<anira::capi::Derived>& variants) {
+    if (const anira::capi::ProcessorCarrier* processor = handler.m_pipeline.m_processor.get()) {
+        const anira_processor_desc& desc = processor->desc();
+        const std::array<std::pair<anira_phase, bool>, 2> hooks{{
+            {ANIRA_PHASE_BEFORE_INFERENCE, desc.before_inference != nullptr},
+            {ANIRA_PHASE_AFTER_INFERENCE, desc.after_inference != nullptr},
+        }};
+        for (const auto& [phase, filled] : hooks) {
+            if (filled && (desc.realtime_phases & ANIRA_PHASE_BIT(phase)) == 0) {
+                return std::string("the processor fills ") + anira::capi::phase_word(phase) +
+                       " without its bit in realtime_phases";
+            }
+        }
+    }
+    size_t plan = 0;
+    for (size_t variant = 0; variant < variants.size(); ++variant) {
+        const anira_model_config& model = handler.m_pipeline.m_variants[variant];
+        for (const anira::capi::PlanKey& key : variants[variant].m_plans) {
+            const anira::capi::ModelEntry& row = model.m_models[key.m_row];
+            const std::shared_ptr<const anira::capi::EngineCarrier> engine =
+                registered_engine(handler.m_pipeline, row);
+            const std::string label = auto_plan_label(handler,
+                                                      plan,
+                                                      variant,
+                                                      key.m_row,
+                                                      key.m_provider,
+                                                      key.m_provider_id);
+#ifdef __EMSCRIPTEN__
+            if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
+                return label +
+                       " runs on a JavaScript engine, which runs on the inference threads "
+                       "alone";
+            }
+#endif
+            const uint32_t flags = engine != nullptr
+                                       ? engine->desc().flags
+                                       : anira::engine::builtin_flags(row.m_engine, key.m_provider);
+            if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
+                return label + " runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE";
+            }
+            ++plan;
+        }
+    }
+    return {};
+}
+
+// The execution a prepare builds in, decided before anything is built (D5). WORKER and INLINE as
+// the contract forces them. ANIRA_EXECUTION_AUTO: worker without one of inline's promises
+// (missing_inline_promise), and nothing is built inline; else the time rule from what is known
+// before a build, every plan's inline load below the driver ratio as inline resolves it
+// (inline_load_fits): for a contract without a warm-up the explicit budget (every plan's), else
+// the model's figures in the core's index, under the keys of the plans' requests as inline makes
+// them (a record without shared slots, which the core resolves nothing in). A known figure that
+// does not fit is worker, and nothing is built inline; else inline, whose build checks every
+// plan's figure once it has them all (its pass measures those the index lacks). One Info record
+// for a worker decided here; the inline build writes its own. `variants` are this prepare's
+// derivations, `form` the stream's, `hard` the Hard half as validated (the execution and the
+// ratio as the host set them).
+ExecutionChoice choose_execution(const anira_handler& handler,
+                                 const std::vector<anira::capi::Derived>& variants,
+                                 const anira::capi::Derived& form,
+                                 const anira::capi::HardContract& hard) {
+    if (hard.m_execution != ANIRA_EXECUTION_AUTO) { return {.m_execution = hard.m_execution}; }
+    const std::string missing = missing_inline_promise(handler, variants);
+    if (!missing.empty()) {
+        log_auto_execution(ANIRA_EXECUTION_WORKER, missing + "; nothing is built inline");
+        return {.m_execution = ANIRA_EXECUTION_WORKER};
+    }
+    anira::capi::HardContract inline_hard = hard;
+    inline_hard.m_execution = ANIRA_EXECUTION_INLINE;
+    inline_hard.m_driver_ratio =
+        anira::capi::resolved_driver_ratio(hard.m_driver_ratio, ANIRA_EXECUTION_INLINE);
+    // The inline load of a plan whose inference takes `time_ms`, the hooks included.
+    const auto load_of = [&form, &inline_hard](double time_ms) {
+        return inline_load_of(anira::LatencyCalculator::hop_periods(form, inline_hard, time_ms),
+                              form,
+                              inline_hard);
+    };
+    const ExecutionChoice inline_choice{.m_execution = ANIRA_EXECUTION_INLINE,
+                                        .m_auto_inline = true};
+    const ExecutionChoice worker_choice{.m_execution = ANIRA_EXECUTION_WORKER};
+    if (!hard.warms_up()) {
+        const double load = load_of(hard.m_budget_ms);
+        if (inline_load_fits(load, inline_hard.m_driver_ratio)) { return inline_choice; }
+        log_auto_execution(ANIRA_EXECUTION_WORKER,
+                           auto_misfit_words("every plan",
+                                             load,
+                                             inline_hard.m_driver_ratio,
+                                             figure_words(PlanMeasurement::Source::None),
+                                             hard.m_budget_ms) +
+                               "; nothing is built inline");
+        return worker_choice;
+    }
+    const std::vector<anira::engine::PlanRequest> requests =
+        plan_requests(handler, variants, inline_hard);
+    size_t plan = 0;
+    for (size_t variant = 0; variant < variants.size(); ++variant) {
+        for (const anira::capi::PlanKey& key : variants[variant].m_plans) {
+            const anira::engine::PlanRequest& request = requests[plan];
+            const std::optional<anira::ModelFigure> figure = anira::Core::find_figure(
+                figure_key(handler, request.m_model, request.m_carrier, /*with_hooks=*/true),
+                hard.m_warmup,
+                hard.m_warmup_iterations);
+            if (figure.has_value()) {
+                const double time_ms = figure->m_figure.m_measured_ms;
+                const double load = load_of(time_ms);
+                if (!inline_load_fits(load, inline_hard.m_driver_ratio)) {
+                    log_auto_execution(
+                        ANIRA_EXECUTION_WORKER,
+                        auto_misfit_words(auto_plan_label(handler,
+                                                          plan,
+                                                          variant,
+                                                          key.m_row,
+                                                          key.m_provider,
+                                                          key.m_provider_id),
+                                          load,
+                                          inline_hard.m_driver_ratio,
+                                          figure_words(PlanMeasurement::Source::Reused),
+                                          time_ms) +
+                            "; nothing is built inline");
+                    return worker_choice;
+                }
+            }
+            ++plan;
+        }
+    }
+    return inline_choice;
+}
+
+// What the validation of anira_handler_prepare found beside the contract snapshot and the
+// derivations, which every build of the call reads (build_handler): what the processor and the
+// registered engines mean to the validator, the variants' bounds, the ring dtypes.
+struct PrepareFacts {
+    const anira::capi::ProcessorFacts& m_processors;
+    const anira::capi::EngineFacts& m_engines;
+    const anira::VariantBounds& m_bounds;
+    const anira::RingDtypes& m_ring_dtypes;
+};
+
+std::optional<std::string> build_handler(anira_handler& handler,
+                                         anira_contract snapshot,
+                                         std::vector<anira::capi::Derived> variants,
+                                         const PrepareFacts& facts,
+                                         bool auto_inline);
+
 // anira_handler_prepare's body, step by step; any throw leaves through the caller, which
 // unprepares the handler.
 void prepare_handler(anira_handler& handler, const anira_contract& contract) {
@@ -3131,15 +3408,13 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
-    // The execution as the contract forces it (worker or inline; validate refused Async and any
-    // other value), then the driver ratio as this prepare resolves it under that execution: the
-    // snapshot holds the share the session, the latency calculation and a later add_variant
-    // read, and anira_handler_get_driver_ratio answers it.
-    snapshot.hard()->m_driver_ratio =
-        anira::capi::resolved_driver_ratio(snapshot.hard()->m_driver_ratio,
-                                           snapshot.hard()->m_execution);
+    // The Hard half as the host set it: the execution (worker, inline or auto; validate refused
+    // Async and any other value) and the driver ratio are resolved below, before the build.
     const anira::capi::HardContract& hard = *snapshot.hard();
     check_buffer_specs(model);
+    // The processor's promise for the phases the execution runs on the driver thread: under auto
+    // those every Hard execution runs there, the inference hooks being auto's own question
+    // (missing_inline_promise).
     check_realtime_phases(processor, hard);
     const anira::RingDtypes ring_dtypes = anira::capi::ring_dtypes_of(snapshot, model);
     check_host_blocks(hard);
@@ -3180,6 +3455,58 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                                   anira_status_string(init_status) + ")");
         }
     }
+    // The execution this prepare builds in, decided before anything is built (choose_execution):
+    // as the contract forces it, or what ANIRA_EXECUTION_AUTO's promises and time rule allow. The
+    // snapshot holds it resolved, with the driver ratio resolved under it (resolve_execution):
+    // what the session, the latency calculation and a later add_variant read, and the getters
+    // answer.
+    const ExecutionChoice choice = choose_execution(handler, variants, derived, hard);
+    const PrepareFacts facts{.m_processors = processors,
+                             .m_engines = engines,
+                             .m_bounds = bounds,
+                             .m_ring_dtypes = ring_dtypes};
+    if (!choice.m_auto_inline) {
+        resolve_execution(snapshot, choice.m_execution);
+        build_handler(handler, std::move(snapshot), std::move(variants), facts, false);
+        return;
+    }
+    // Auto's inline build stands where every plan's figure fits it; else the handler is built
+    // once more, as worker, within this call, from the contract and the derivations as validated
+    // (a model no other handler holds is unloaded and loaded again).
+    anira_contract worker_snapshot = snapshot;
+    std::vector<anira::capi::Derived> worker_variants = variants;
+    resolve_execution(snapshot, ANIRA_EXECUTION_INLINE);
+    const std::optional<std::string> misfit =
+        build_handler(handler, std::move(snapshot), std::move(variants), facts, true);
+    if (!misfit.has_value()) { return; }
+    log_auto_execution(ANIRA_EXECUTION_WORKER, *misfit + "; built again as worker");
+    resolve_execution(worker_snapshot, ANIRA_EXECUTION_WORKER);
+    build_handler(handler, std::move(worker_snapshot), std::move(worker_variants), facts, false);
+}
+
+// The build of anira_handler_prepare, from the release of the previous session on, in the
+// execution the snapshot's Hard half holds resolved (WORKER or INLINE, the driver ratio resolved
+// under it, resolve_execution): the sequence of a prepare as a function of the execution, so that
+// ANIRA_EXECUTION_AUTO can build twice in one call. `snapshot` and `variants` are the contract and
+// the derivations the validation made, which the handler keeps from here on; `facts` what it
+// found besides. `auto_inline`: the build is the inline one ANIRA_EXECUTION_AUTO chose, which
+// stands only where every plan's figure fits (inline_load_fits): the first plan that does not is
+// returned in words, before anything of the build is logged or published, for the caller to
+// build the handler again as worker; a build that stands logs the choice. Nothing is returned
+// otherwise: the handler is prepared. Throws whatever a step throws; the caller unprepares.
+std::optional<std::string> build_handler(anira_handler& handler,
+                                         anira_contract snapshot,
+                                         std::vector<anira::capi::Derived> variants,
+                                         const PrepareFacts& facts,
+                                         bool auto_inline) {
+    const size_t first_variant = handler.m_pipeline.first_variant();
+    const anira_model_config& model = handler.m_pipeline.m_variants[first_variant];
+    const anira::capi::ProcessorCarrier* const processor = handler.m_pipeline.m_processor.get();
+    // The form of the stream; it stays valid once the derivations are the handler's (the move
+    // takes the vector's elements along).
+    const anira::capi::Derived& derived = variants[first_variant];
+    const anira::VariantBounds& bounds = facts.m_bounds;
+    const anira::RingDtypes& ring_dtypes = facts.m_ring_dtypes;
     // Quiescence: the previous session is released before the new one is built, and with it
     // the last reader of the previous snapshot and derivation.
     unprepare(handler);
@@ -3214,7 +3541,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
             bounds,
             prepared,
             prepared_hard,
-            plan_requests(handler, handler.m_variant_derived),
+            plan_requests(handler, handler.m_variant_derived, prepared_hard),
             handler.m_context->m_config,
             &handler.m_rt,
             &handler.m_selected_plan);
@@ -3357,7 +3684,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     build_report(handler,
                  report,
                  prepared_contract,
-                 anira::capi::pipeline_consumers(&processors, &engines),
+                 anira::capi::pipeline_consumers(&facts.m_processors, &facts.m_engines),
                  host_domains);
     // Under a driver ratio above 0 the ordinary entries wait for their block, whatever runs the
     // inferences. What is checked: the context starts no inference threads of its own, so only a
@@ -3474,6 +3801,36 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
         zero_state_ports(handler);
     }
 
+    // Auto's inline build stands only where every plan's figure fits; the first plan whose
+    // figure does not is why the caller builds the handler again as worker. Nothing of this
+    // build is logged or published yet; what its pass measured stays the model's figure.
+    if (auto_inline) {
+        double largest = 0.0;
+        for (uint32_t plan = 0; plan < num_plans; ++plan) {
+            const anira::capi::Plan& row = handler.m_plans[plan];
+            const double load = inline_load_of(row.m_info.rt_factor, prepared, prepared_hard);
+            if (!inline_load_fits(load, prepared_hard.m_driver_ratio)) {
+                return auto_misfit_words(
+                    auto_plan_label(
+                        handler,
+                        plan,
+                        row.m_variant,
+                        row.m_row,
+                        static_cast<anira_provider>(row.m_info.provider),
+                        row.m_info.provider_id != nullptr ? row.m_info.provider_id : ""),
+                    load,
+                    prepared_hard.m_driver_ratio,
+                    figure_words(figures.m_measurements[plan].m_source),
+                    figures.m_measurements[plan].m_source == PlanMeasurement::Source::None
+                        ? row.m_info.budget_ms
+                        : row.m_info.measured_ms);
+            }
+            largest = std::max(largest, load);
+        }
+        log_auto_execution(ANIRA_EXECUTION_INLINE,
+                           auto_fit_words(largest, prepared_hard.m_driver_ratio));
+    }
+
     log_measurement(handler, figures.m_measurements);
     log_report(handler);
     const uint32_t suppressed = handler.m_rt.rearm();
@@ -3490,6 +3847,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // Hard entries and reset run from here on (the getters answered since m_prepared above,
     // for the callbacks).
     handler.m_runnable.store(true, std::memory_order_release);
+    return std::nullopt;
 }
 
 // ==== the report enumerators ==================================================================
@@ -3946,7 +4304,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     BuildSession build(handler, model);
     const auto make_session = [&] {
         std::vector<anira::engine::PlanRequest> requests;
-        append_plan_requests(handler, variant, handler.m_variant_derived[variant], requests);
+        append_plan_requests(handler, variant, handler.m_variant_derived[variant], hard, requests);
         return std::make_unique<anira::InferenceManager>(build.m_runner,
                                                          bounds,
                                                          handler.m_derived,

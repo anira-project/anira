@@ -595,6 +595,27 @@ typedef enum anira_execution {
      * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare.
      */
     ANIRA_EXECUTION_INLINE = 1,
+    /**
+     * anira chooses at anira_handler_prepare, for the handler as a whole: inline where every
+     * promise and every plan's figure allow it, worker otherwise; never refused. The promises,
+     * checked before anything loads: every plan's engine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE
+     * (no built-in engine does; on WebAssembly a JavaScript engine never counts, whatever flags
+     * it declared), and every filled inference hook (before_inference, after_inference) has its
+     * bit in the processor's realtime_phases; without one the handler runs worker, and nothing
+     * is built inline. The time rule: every plan's inline load (anira_rt_verdict: the largest
+     * share of a host block's period the inferences that block completes take, over every block
+     * from host_block_min to host_block_max) is below the driver_ratio as inline resolves it
+     * (ANIRA_DRIVER_RATIO_AUTO: 0.5). A range from 1 sample makes the inline load the inference
+     * time times the host rate: at 48 kHz inline takes a model below 10.4 microseconds at the
+     * default ratio. The figure is the plan's warm-up figure, the hooks included: the model's
+     * figure index answers before anything is built when it holds every plan's inline figure;
+     * else an inline build's pass measures it on the preparing thread, and where a plan does
+     * not fit prepare builds the handler once more as worker within the same call. Without a
+     * warm-up the explicit budget is the figure. An Info record names the resolution and, for
+     * worker, the first reason. anira_handler_get_execution and every plan row's execution say
+     * what it resolved, never AUTO.
+     */
+    ANIRA_EXECUTION_AUTO = 2,
     ANIRA_EXECUTION_FORCE32 = 0x7fffffff
 } anira_execution;
 
@@ -635,7 +656,8 @@ typedef enum anira_delivery {
 /**
  * @brief driver_ratio sentinel and default (anira_contract_hard_set_driver_ratio): the share
  * left to the handler's execution, resolved when the handler is prepared: 0, no wait,
- * under worker execution; 0.5 under inline execution.
+ * under worker execution; 0.5 under inline execution, the share ANIRA_EXECUTION_AUTO
+ * judges inline by.
  */
 #define ANIRA_DRIVER_RATIO_AUTO (-1.0)
 
@@ -1080,7 +1102,8 @@ typedef enum anira_phase {
  * anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its
  * engine's calls on the driver thread: one without the flag runs there all the same when
  * the contract forces it, with a Warning at prepare and its calls outside
- * RealtimeSanitizer's scope. No built-in engine sets it.
+ * RealtimeSanitizer's scope. ANIRA_EXECUTION_AUTO chooses inline only for a handler
+ * whose every plan's engine sets it. No built-in engine sets it.
  */
 #define ANIRA_ENGINE_FLAG_REALTIME_SAFE 2u
 

@@ -187,7 +187,8 @@ double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
 }
 
 bool valid_execution(anira_execution execution) noexcept {
-    return execution == ANIRA_EXECUTION_WORKER || execution == ANIRA_EXECUTION_INLINE;
+    return execution == ANIRA_EXECUTION_WORKER || execution == ANIRA_EXECUTION_INLINE ||
+           execution == ANIRA_EXECUTION_AUTO;
 }
 
 }  // namespace anira::capi

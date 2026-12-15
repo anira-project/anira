@@ -968,8 +968,10 @@ struct Hard {
     /// Where the handler's inferences run (anira_contract_hard_set_execution, the contract
     /// file's "execution"): ANIRA_EXECUTION_WORKER, the default, on the inference threads;
     /// ANIRA_EXECUTION_INLINE on the driver thread, inside the process or pop call that completes
-    /// the hop, on an executor of the handler's own, without the latency's queue term. The
-    /// handler's for every plan, read at prepare (InferenceHandler::get_execution).
+    /// the hop, on an executor of the handler's own, without the latency's queue term;
+    /// ANIRA_EXECUTION_AUTO inline where every plan's engine and every filled inference hook
+    /// promise real-time safety and every plan's inline load is below the driver ratio, worker
+    /// otherwise. The handler's for every plan, read at prepare (InferenceHandler::get_execution).
     anira_execution execution = ANIRA_EXECUTION_WORKER;
     /// The share of each host block's period the driver thread may spend on inference, running
     /// it or waiting for it (anira_contract_hard_set_driver_ratio, the contract file's
@@ -2725,7 +2727,8 @@ private:
  * ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are pre_process, post_process
  * and reset, so a processor of inference hooks alone needs no promise, unless the contract runs
  * the handler inline (Hard::execution ANIRA_EXECUTION_INLINE), which puts before_inference and
- * after_inference on the driver thread too; a promised phase that is not filled is no error. A
+ * after_inference on the driver thread too (under ANIRA_EXECUTION_AUTO a filled hook without its
+ * bit keeps the handler on worker instead); a promised phase that is not filled is no error. A
  * processor whose bodies are all real-time says so in one line: realtime_phases() returns phases().
  * The phase functions and reset are noexcept (an override that throws does not compile without it,
  * and terminates with it) and carry no real-time attribute of their own; everything
@@ -3262,7 +3265,8 @@ struct EngineTrampolines;
  * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_STATE_ALIAS, declared and reported in
  * anira_plan_info::engine_flags; the default promises nothing. A host that forces inline
  * execution runs an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE on its driver thread all the
- * same, with a Warning at prepare and its calls outside RealtimeSanitizer's scope. process and
+ * same, with a Warning at prepare and its calls outside RealtimeSanitizer's scope;
+ * ANIRA_EXECUTION_AUTO chooses inline only where every plan's engine sets it. process and
  * reset are noexcept (an override that throws does not compile without it, and terminates with it)
  * and carry no real-time attribute of their own, like the C typedefs: whether process is real-time
  * is the flag, and everything EngineContext and Tensor offer is nonblocking, so a body that keeps
@@ -4245,8 +4249,8 @@ public:
         return anira_handler_get_driver_ratio(m_handler);
     }
     /// anira_handler_get_execution: where the last prepare runs the handler's inferences
-    /// (Hard::execution), what every row of the plan report says; ANIRA_EXECUTION_WORKER while
-    /// unprepared.
+    /// (Hard::execution), what every row of the plan report says: WORKER or INLINE, never AUTO,
+    /// which the prepare resolved; ANIRA_EXECUTION_WORKER while unprepared.
     anira_execution get_execution() const noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_execution(m_handler);
     }

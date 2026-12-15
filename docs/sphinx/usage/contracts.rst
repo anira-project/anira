@@ -218,6 +218,8 @@ for every plan of its table, read at ``prepare`` and fixed until the next one.
   samples). A block is delivered by the call that asks for it, so a varying block sequence never
   misses. The success path never waits and reads no clock; an inference that takes too long is the
   host's overrun, which anira does not see.
+- ``ANIRA_EXECUTION_AUTO`` (``"auto"``): the prepare chooses inline where every engine and hook
+  promised real-time safety and every plan fits the host's callback, else worker (below).
 
 What inline needs and changes:
 
@@ -254,6 +256,31 @@ the host's whole graph, and no miss policy fills it); the block is shorter than 
 spreads one hop's inference over several callbacks, inline puts all of it into the one that
 completes the hop); the engine allocates or locks (most runtimes do, as built); the model needs
 inferences in parallel; the provider is a device (a GPU round trip on the host's callback).
+
+**What auto chooses.** ``ANIRA_EXECUTION_AUTO`` takes inline where it is safe on the host's thread
+and fits its callback, worker everywhere else; it never refuses, and one Info record says what it
+chose and why (:doc:`../logging`).
+
+- **The promises,** read before anything loads: every plan's engine, the plans of every variant
+  included, sets ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does, so a handler with a
+  plan on one runs worker; on the web a JavaScript engine never counts, whatever flags it
+  declared), and every filled inference hook has its bit in ``realtime_phases``
+  (under auto a hook without it is no error). Without one the handler runs worker, and nothing is
+  built inline.
+- **The time rule:** every plan's inline load is below the driver ratio as inline resolves it
+  (0.5 when left to the execution, so at an explicit 0 auto never takes inline). The figure is the
+  plan's warm-up figure, the hooks included, or the explicit budget of a contract without a
+  warm-up. When the core's figure index holds every plan's inline figure (any earlier inline
+  prepare of the model and hooks), the rule is applied before anything is built; else the handler
+  is built inline, its pass measures on the preparing thread, and a plan that does not fit makes
+  the prepare build the handler once more, as worker, within the same call.
+- **The whole block range counts,** ``host_block_min`` included: the inline load is the largest
+  share of a block's period the inferences that block completes take, over every block from
+  ``host_block_min`` to ``host_block_max``. A range from 1 sample makes it the inference time over one
+  sample's period, the inference time times the host rate, whatever the hop: at 48 kHz auto takes
+  inline for a model below 10.4 µs at the default ratio, and an inline plan of 20.8 µs or more is
+  not real-time. Over hop 512 at 48 kHz and a 5 ms budget a fixed block of 512 is an inline load
+  of 0.47 (inline), a range from 256 twice that (worker), a range from 1 sample 240 (worker).
 
 .. _usage-miss-policy:
 

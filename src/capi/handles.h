@@ -137,9 +137,9 @@ struct HardContract {
     /// calculation and an added variant read a share from 0 to 1.
     double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// Where the handler's inferences run (anira_contract_hard_set_execution, the JSON key
-    /// "execution"): WORKER, the default, or INLINE (valid_execution). The handler's snapshot
-    /// holds what its prepare resolved, which the session reads (SessionElement::
-    /// on_driver_thread) and an added variant keeps.
+    /// "execution"): WORKER, the default, INLINE or AUTO (valid_execution). The handler's
+    /// snapshot holds what its prepare resolved, WORKER or INLINE, which the session reads
+    /// (SessionElement::on_driver_thread) and an added variant keeps.
     anira_execution m_execution = ANIRA_EXECUTION_WORKER;
     /// What the model's state is when the stream moves to a plan of another variant
     /// (anira_contract_hard_set_variant_state, the JSON key "variant_state"): FRESH, the
@@ -189,7 +189,7 @@ bool valid_driver_ratio(double ratio) noexcept;
 double resolved_driver_ratio(double ratio, anira_execution execution) noexcept;
 
 /// The execution rule of anira_contract_hard_set_execution, shared by the C setter and the
-/// validator: ANIRA_EXECUTION_WORKER or ANIRA_EXECUTION_INLINE.
+/// validator: ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE or ANIRA_EXECUTION_AUTO.
 bool valid_execution(anira_execution execution) noexcept;
 
 /// Whether a contract's Hard half runs its handler's inferences on the driver thread (inline

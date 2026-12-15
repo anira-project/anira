@@ -1,7 +1,9 @@
-// The execution of a Hard contract (#266): ANIRA_EXECUTION_WORKER, the default, runs a handler's
-// inferences on the inference threads; ANIRA_EXECUTION_INLINE runs them on the driver thread,
-// inside the Hard entry that completes the hop, on an executor of the handler's own, without the
-// latency's queue term. Its surface (the C setter and getter, the contract file's key,
+// The execution of a Hard contract (#266, #268): ANIRA_EXECUTION_WORKER, the default, runs a
+// handler's inferences on the inference threads; ANIRA_EXECUTION_INLINE runs them on the driver
+// thread, inside the Hard entry that completes the hop, on an executor of the handler's own,
+// without the latency's queue term; ANIRA_EXECUTION_AUTO takes inline where every promise and
+// every plan's inline load allow it, worker otherwise. Its surface (the C setter and getter, the
+// contract file's key,
 // anira::Hard), what an inline prepare builds (own_executors, a load without shared slots, the
 // pass on the preparing thread, the resolved driver_ratio, the hooks' bits, the Warning for an
 // engine without the real-time promise), and the stream: every inference inside its call, in
@@ -32,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <ratio>
 #include <span>
 #include <string>
 #include <thread>
@@ -422,13 +425,14 @@ TEST(AbiExecution, TheContractSaysWorkerUntilSetInline) {
     anira_execution execution = ANIRA_EXECUTION_FORCE32;
     ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
     EXPECT_EQ(execution, ANIRA_EXECUTION_WORKER) << "never set: the default";
-    for (const anira_execution value : {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_WORKER}) {
+    for (const anira_execution value :
+         {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_AUTO, ANIRA_EXECUTION_WORKER}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, value), ANIRA_OK);
         ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
         EXPECT_EQ(execution, value) << "the getter returns what was stored";
     }
     ASSERT_EQ(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE), ANIRA_OK);
-    for (const auto value : {2, 3, 7, -1}) {
+    for (const auto value : {3, 7, -1}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, static_cast<anira_execution>(value)),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
@@ -469,8 +473,9 @@ TEST(AbiExecution, AContractFileSpellsItAsAWord) {
     EXPECT_EQ(execution_of(""), ANIRA_EXECUTION_WORKER) << "an absent key is the default";
     EXPECT_EQ(execution_of(R"("execution": "worker")"), ANIRA_EXECUTION_WORKER);
     EXPECT_EQ(execution_of(R"("execution": "inline")"), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(execution_of(R"("execution": "auto")"), ANIRA_EXECUTION_AUTO);
     for (const char* refused :
-         {R"("execution": "auto")", R"("execution": "Inline")", R"("execution": 1)"}) {
+         {R"("execution": "Auto")", R"("execution": "Inline")", R"("execution": 1)"}) {
         EXPECT_EQ(execution_of(refused, ANIRA_ERROR_JSON), ANIRA_EXECUTION_FORCE32) << refused;
     }
 }
@@ -488,6 +493,8 @@ TEST(AbiExecution, TheCppContractCarriesIt) {
         anira::Hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate});
     set.hard_execution(ANIRA_EXECUTION_INLINE);
     EXPECT_EQ(set.hard().execution, ANIRA_EXECUTION_INLINE);
+    set.hard_execution(ANIRA_EXECUTION_AUTO);
+    EXPECT_EQ(set.hard().execution, ANIRA_EXECUTION_AUTO);
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) an unknown value on purpose
     EXPECT_THROW(set.hard_execution(static_cast<anira_execution>(7)), anira::Error);
 }
@@ -1344,6 +1351,290 @@ TEST(AbiExecution, TheInlineVerdictReadsTheLoadAgainstTheRatio) {
                                         "machine; the host's callback will overrun",
                                         "native"),
               1U);
+#endif
+}
+
+// ---- auto ---------------------------------------------------------------------------------------
+
+namespace {
+
+/// A Hard contract under ANIRA_EXECUTION_AUTO over host blocks from `block_min` to `block_max` of
+/// the mono stream (hop 512) at `host_rate`: an explicit budget (5 ms) and no warm-up, so the
+/// budget is every plan's figure and the time rule is exact (no clock in the decision), unless a
+/// `warmup_iterations` above 0 measures the figure (the budget then sizes a worker session alone).
+anira::ContractHandle auto_contract(double block_min,
+                                    double block_max,
+                                    double host_rate,
+                                    double driver_ratio = ANIRA_DRIVER_RATIO_AUTO,
+                                    uint32_t warmup_iterations = 0,
+                                    double budget_ms = 5.0) {
+    anira::Hard hard{.host_block_min = block_min,
+                     .host_block_max = block_max,
+                     .host_rate = host_rate,
+                     .budget = std::chrono::duration<double, std::milli>(budget_ms)};
+    hard.warmup = ANIRA_WARMUP_FIXED;
+    hard.warmup_iterations = warmup_iterations;
+    hard.on_miss = ANIRA_MISS_ZEROS;
+    hard.execution = ANIRA_EXECUTION_AUTO;
+    hard.driver_ratio = driver_ratio;
+    return anira::ContractHandle(hard);
+}
+
+/// What a prepared handler resolved: anira_handler_get_execution, which every row's execution
+/// must say too.
+anira_execution resolved_execution(const Handler& handler) {
+    const anira_execution execution = anira_handler_get_execution(handler.m_handler);
+    for (const anira_plan_info& row : rows_of(handler.m_handler)) {
+        EXPECT_EQ(row.execution, static_cast<uint32_t>(execution));
+    }
+    return execution;
+}
+
+}  // namespace
+
+// The promises and the time rule hold: auto takes inline. The budget of 5 ms over a fixed block of
+// one hop (10.7 ms at 48 kHz) is an inline load of 0.47, below the default ratio 0.5. One build,
+// the inline one (a load without shared slots, the own executor), the ratio resolved as inline's,
+// the latency without the queue term, every call on the driver thread, and one Info record saying
+// why; no Warning, every engine having promised.
+TEST(AbiExecution, AutoTakesInlineWhereEveryPromiseAndFigureFits) {
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordingEngine engine;
+    engine.expect_driver(std::this_thread::get_id());
+    const std::array<anira_processor_desc, 1> processors{hook_processor(k_hook_bits)};
+    Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+    anira_test::RecordCollector collector;
+    ASSERT_EQ(handler.prepare(auto_contract(k_block, k_block, k_rate)), ANIRA_OK)
+        << handler.m_err.message;
+    EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.5);
+    EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0})) << "one build, inline";
+    EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
+    EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U) << "no queue term";
+    const std::array<size_t, 4> blocks{k_block, k_block, k_block, k_block};
+    stream_inline(handler.m_handler, engine, blocks);
+    EXPECT_EQ(engine.m_own_calls.load(), 4);
+    EXPECT_EQ(engine.m_off_driver_calls.load(), 0);
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "anira_handler_prepare: execution auto resolves to inline: "
+                                        "every plan's engine and every filled inference hook "
+                                        "promise real-time safety, and every plan's inline load is "
+                                        "below the driver ratio 0.50 (0.47 at most)",
+                                        "native"),
+              1U);
+    EXPECT_EQ(
+        anira_test::count_records(collector, "without ANIRA_ENGINE_FLAG_REALTIME_SAFE", "native"),
+        0U);
+#endif
+}
+
+// A missing promise keeps auto on worker, and nothing is built inline (the engine saw one load,
+// with the shared slots, and one prepare without an own executor): an engine without
+// ANIRA_ENGINE_FLAG_REALTIME_SAFE, or a filled inference hook without its bit in realtime_phases,
+// which is no error under auto. The ratio resolves as worker's; one Info record names the reason,
+// and no Warning is written (nothing runs inline).
+TEST(AbiExecution, AutoTakesWorkerWithoutEveryPromise) {
+    const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    {
+        RecordingEngine engine(/*flags=*/0);
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(auto_contract(k_block, k_block, k_rate)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
+        EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
+        EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{2})) << "no inline build";
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0}));
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "execution auto resolves to worker: plan 0 (models[0] "
+                                            "on anira.v2.custom",
+                                            "native"),
+                  1U);
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "runs on an engine without "
+                                            "ANIRA_ENGINE_FLAG_REALTIME_SAFE; nothing is built "
+                                            "inline",
+                                            "native"),
+                  1U);
+        EXPECT_EQ(anira_test::count_records(collector, "execution inline on", "native"), 0U);
+#endif
+    }
+    {
+        RecordingEngine engine;
+        const std::array<anira_processor_desc, 1> unpromised{hook_processor(0)};
+        Handler handler(context, mono_stream_model(), {}, unpromised, engine.engine());
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(auto_contract(k_block, k_block, k_rate)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0})) << "no inline build";
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "execution auto resolves to worker: the processor "
+                                            "fills before_inference without its bit in "
+                                            "realtime_phases; nothing is built inline",
+                                            "native"),
+                  1U);
+#endif
+    }
+}
+
+// The time rule's edge against the driver ratio inline resolves to: the budget of 5 ms over a
+// block of one hop at 48 kHz is an inline load of exactly 0.46875. Auto takes inline below the
+// ratio and worker at it or above, the default 0.5 and an explicit ratio alike; at a ratio of 0
+// never inline. An explicit ratio is answered as it is in either execution.
+TEST(AbiExecution, AutoWeighsTheInlineLoadAgainstTheDriverRatio) {
+    const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    const auto resolved = [&context](double driver_ratio) {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        EXPECT_EQ(handler.prepare(auto_contract(k_block, k_block, k_rate, driver_ratio)), ANIRA_OK)
+            << handler.m_err.message;
+        if (driver_ratio != ANIRA_DRIVER_RATIO_AUTO) {
+            EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), driver_ratio);
+        }
+        return resolved_execution(handler);
+    };
+    anira_test::RecordCollector collector;
+    EXPECT_EQ(resolved(ANIRA_DRIVER_RATIO_AUTO), ANIRA_EXECUTION_INLINE) << "0.46875 < 0.5";
+    EXPECT_EQ(resolved(0.47), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(resolved(0.46875), ANIRA_EXECUTION_WORKER) << "not below the ratio";
+    EXPECT_EQ(resolved(0.25), ANIRA_EXECUTION_WORKER);
+    EXPECT_EQ(resolved(0.0), ANIRA_EXECUTION_WORKER) << "at a ratio of 0 never inline";
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "execution auto resolves to worker: every plan: inline "
+                                        "load 0.47, not below the driver ratio 0.25 (the explicit "
+                                        "budget, 5.000 ms per inference); nothing is built inline",
+                                        "native"),
+              1U);
+#endif
+}
+
+// The time rule counts every block of the host's range, host_block_min included: over hop 512 at a
+// budget of 5 ms, a fixed block of 512 at 48 kHz is an inline load of 0.47 (inline), a range from
+// 256 twice that (worker), and a range from 1 sample the budget over one sample's period, 240 at
+// 48 kHz (worker): the inference time times the host rate. At 50 Hz that is 0.25, and auto takes
+// inline for the range from 1 sample, whose stream then never misses; at 100 Hz exactly 0.5, not
+// below the default ratio.
+TEST(AbiExecution, AutoCountsTheWholeHostBlockRange) {
+    const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    const auto resolved = [&context](double block_min, double host_rate) {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        EXPECT_EQ(handler.prepare(auto_contract(block_min, k_block, host_rate)), ANIRA_OK)
+            << handler.m_err.message;
+        return resolved_execution(handler);
+    };
+    anira_test::RecordCollector collector;
+    EXPECT_EQ(resolved(k_block, k_rate), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(resolved(k_block / 2.0, k_rate), ANIRA_EXECUTION_WORKER) << "0.9375";
+    EXPECT_EQ(resolved(1, k_rate), ANIRA_EXECUTION_WORKER) << "5 ms x 48 kHz = 240";
+    EXPECT_EQ(resolved(1, 100.0), ANIRA_EXECUTION_WORKER) << "5 ms x 100 Hz = 0.5";
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "every plan: inline load 240.00, not below the "
+                                        "driver ratio 0.50",
+                                        "native"),
+              1U);
+#endif
+
+    // 5 ms x 50 Hz = 0.25: inline over the range from 1 sample, and #228's pattern never misses.
+    RecordingEngine engine;
+    engine.expect_driver(std::this_thread::get_id());
+    Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(auto_contract(1, k_block, 50.0)), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(resolved_execution(handler), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), k_block - 1);
+    const std::array<size_t, 12> pattern{512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3};
+    std::vector<size_t> blocks;
+    for (int round = 0; round < 4; ++round) {
+        blocks.insert(blocks.end(), pattern.begin(), pattern.end());
+    }
+    stream_inline(handler.m_handler, engine, blocks);
+    EXPECT_EQ(engine.m_off_driver_calls.load(), 0);
+}
+
+// A contract that warms up, with no figure in the index: auto builds inline and its pass measures
+// every plan on the preparing thread. At a host rate of 1e12 a block's period is below a
+// nanosecond, so no figure fits (a figure is never below one clock step: an inline load of 1.95
+// at least): the handler is built once more, as worker, within the same call (the engine saw the
+// inline load and prepare, then the worker's), and the rows, the verdict and the ratio are
+// worker's. The explicit budget of a nanosecond sizes that worker session for two hops. A
+// second prepare of the model finds the inline figure in the index and decides before building:
+// worker alone.
+TEST(AbiExecution, AutoBuildsWorkerAgainWhenTheInlinePassDoesNotFit) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordingEngine engine;
+    const anira::ContractHandle contract =
+        auto_contract(k_block, k_block, 1e12, ANIRA_DRIVER_RATIO_AUTO, 4, /*budget_ms=*/1e-6);
+    anira_test::RecordCollector collector;
+    {
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_WORKER);
+        EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
+        EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0, 2})) << "inline, then worker";
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1, 0}));
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_TRUE(rows[0].rt_verdict == static_cast<uint32_t>(ANIRA_RT_MARGINAL) ||
+                    rows[0].rt_verdict == static_cast<uint32_t>(ANIRA_RT_NOT_REALTIME))
+            << "worker's verdict, from worker's own figure over two instances: "
+            << rows[0].rt_verdict;
+        EXPECT_NE(rows[0].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED))
+            << "the worker pass measured its own key";
+    }
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "execution auto resolves to worker: plan 0 (models[0] on "
+                                        "anira.v2.custom",
+                                        "native"),
+              1U);
+    EXPECT_EQ(anira_test::count_records(collector, "(the inline pass's figure, ", "native"), 1U);
+    EXPECT_EQ(anira_test::count_records(collector, "; built again as worker", "native"), 1U);
+#endif
+    {
+        Handler again(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(again.prepare(contract), ANIRA_OK) << again.m_err.message;
+        EXPECT_EQ(resolved_execution(again), ANIRA_EXECUTION_WORKER);
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1, 0, 0}))
+            << "decided from the index: no inline build";
+    }
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "(the model's figure, ", "native"), 1U);
+#endif
+}
+
+// A contract that warms up, at a host rate of 1e-3 (a block's period of ages): the inline pass's
+// figure fits, and the inline build stands, its row comfortable, as the verdict under inline reads
+// the same load the rule did. A second prepare reuses the inline figure, still inline.
+TEST(AbiExecution, AutoKeepsTheInlineBuildWhenThePassFits) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordingEngine engine;
+    anira_test::RecordCollector collector;
+    for (const bool reused : {false, true}) {
+        SCOPED_TRACE(reused ? "the figure reused" : "the figure measured");
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(
+            handler.prepare(auto_contract(k_block, k_block, 1e-3, ANIRA_DRIVER_RATIO_AUTO, 4)),
+            ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(resolved_execution(handler), ANIRA_EXECUTION_INLINE);
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_EQ(rows[0].rt_verdict, static_cast<uint32_t>(ANIRA_RT_COMFORTABLE));
+        EXPECT_EQ(rows[0].warmup_outcome == static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED),
+                  reused);
+    }
+    EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1, 1})) << "inline builds alone";
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "execution auto resolves to inline", "native"),
+              2U);
 #endif
 }
 

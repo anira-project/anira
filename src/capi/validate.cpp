@@ -285,8 +285,8 @@ void check_contract(const anira_contract& contract,
     }
     if (!valid_execution(hard->m_execution)) {
         config_error(
-            "contract: execution must be ANIRA_EXECUTION_WORKER or ANIRA_EXECUTION_INLINE "
-            "(got " +
+            "contract: execution must be ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE or "
+            "ANIRA_EXECUTION_AUTO (got " +
             std::to_string(static_cast<int>(hard->m_execution)) + ")");
     }
     // The ring dtype rules: a ring exists on a Streamed tensor only, and it holds the
