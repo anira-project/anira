@@ -148,7 +148,7 @@ TEST(AbiDriverWait, TheContractStoresThePlatformsDefaultAndEitherStrategy) {
     ASSERT_EQ(anira_contract_hard_set_driver_wait(hard.m_contract, ANIRA_WAIT_SPIN_BACKOFF),
               ANIRA_OK);
     for (const anira_wait_strategy wait :
-         {bad_wait(2), bad_wait(-1), ANIRA_WAIT_STRATEGY_FORCE32}) {
+         {bad_wait(2), bad_wait(0x7ffffffe), ANIRA_WAIT_STRATEGY_FORCE32}) {
         EXPECT_EQ(anira_contract_hard_set_driver_wait(hard.m_contract, wait),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << wait;

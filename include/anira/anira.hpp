@@ -2764,8 +2764,10 @@ private:
  * the handler inline or hybrid (Hard::execution ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID),
  * which puts before_inference and after_inference on the driver thread too (under hybrid on the
  * inference threads at the same time; under ANIRA_EXECUTION_AUTO a filled hook without its
- * bit keeps the handler on worker instead); a promised phase that is not filled is no error. A
- * processor whose bodies are all real-time says so in one line: realtime_phases() returns phases().
+ * bit keeps the handler on worker instead); a promised phase that is not filled is no error. In a
+ * build of anira with RealtimeSanitizer a promised phase runs inside its scope on whichever thread
+ * runs it, a phase without its bit outside it. A processor whose bodies are all real-time says so
+ * in one line: realtime_phases() returns phases().
  * The phase functions and reset are noexcept (an override that throws does not compile without it,
  * and terminates with it) and carry no real-time attribute of their own; everything
  * ProcessorContext, RingView and Tensor offer is nonblocking, so a body that keeps its promise is
