@@ -605,12 +605,15 @@ the call, in order:
     the resolved driver ratio, as a prepared plan's does. A plan on an engine without
     ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` gets the Warning a forced inline prepare writes for it.
   - Where ``ANIRA_EXECUTION_AUTO`` chose inline at the last prepare, a plan it would not have
-    chosen inline for, because its engine does not set the flag (on WebAssembly a JavaScript
-    engine never counts, whatever flags it declared: auto's own rule) or its inline load is not
-    below the driver ratio, still runs inline, with one Warning per add naming each such plan and what
+    chosen inline for, because its engine does not set the flag or its inline load is not below
+    the driver ratio, still runs inline, with one Warning per add naming each such plan and what
     it lacks (:ref:`usage-variant-cost`); the next prepare resolves the execution again over every
     variant the handler has then. Under a forced inline nothing would resolve otherwise, and there
     is no such Warning.
+  - On WebAssembly a variant with a plan on a JavaScript engine is refused beside an inline
+    stream, forced or chosen by ``auto`` (``ANIRA_ERROR_NOT_SUPPORTED``, naming the plan, the
+    engine and the remedy, the handler as it was): such an engine runs on the inference Workers
+    alone, so the plan could not run on the driver thread at all (:ref:`web-inline`).
 
 **Removing.** ``remove_variant`` refuses an index that names no variant, or one removed before
 (``ANIRA_ERROR_NOT_FOUND``), the last variant the handler has (``ANIRA_ERROR_INVALID_STATE``: a

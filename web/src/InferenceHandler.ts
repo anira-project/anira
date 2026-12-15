@@ -253,10 +253,11 @@ export class InferenceHandler {
    * the playing one). The call blocks the main thread for all of it, as long as a prepare does
    * for those plans; a pass needs the Workers in their loops (`await context.ready()` first, as
    * before a prepare). An add keeps the handler's execution: beside an inline stream
-   * (`getExecution()`) the new plans run inline too, their pass runs on the main thread itself and
-   * needs no Worker, and a variant with a plan on a JavaScript engine is refused (such an engine
-   * runs on the Workers alone). It then appends the plans behind the existing ones and publishes a new
-   * report: read `planReport()` again (a `PlanReport` taken earlier keeps the rows it had). A
+   * (`getExecution()`) the new plans run inline too, their pass runs on the main thread itself
+   * and needs no Worker, and a variant with a plan on a JavaScript engine is refused (such an
+   * engine runs on the Workers alone). It then appends the plans behind the existing ones and
+   * publishes a new report: read `planReport()` again (a `PlanReport` taken earlier keeps the
+   * rows it had). A
    * plan keeps its index between two prepares; a prepare numbers the plans anew and keeps the
    * variants' indices. The selection, the latency (`getLatency`) and `numEntries()` do not
    * change: `setVariant` or `setPlan` selects the new variant, and what the switch does to the
