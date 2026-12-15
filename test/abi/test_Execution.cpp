@@ -1276,7 +1276,12 @@ TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
 // and with one call later (30 ms, d = 1). The twins are driven at a timeout of 0, whose wait ends
 // at its start and never sleeps: the twin's body, its chunks offered to the inference threads
 // included, is inside the scope in full (a longer twin's wait is the host's choice to block, which
-// the library does not exempt).
+// the library does not exempt). Whether an inference thread serves one of the run's tickets is
+// timing alone (the pass-through takes no time, so the driver thread often claims every chunk of a
+// call before an idle inference thread wakes, and where a sleep ends on the system's timer tick,
+// 15.6 ms on Windows, it always does); one more call of four hops makes it certain by order: its
+// first chunk waits on the driver thread until an inference thread has entered a chunk of the same
+// call.
 TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
     const Context context(3);
     const anira_test::RealtimeEngine engine;
@@ -1288,7 +1293,6 @@ TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
                                    anira_test::k_realtime_engine_id,
                                    counts,
                                    /*with_state=*/false);
-    const uint64_t served = anira::scheduler::InferenceThread::num_tickets_served();
     for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
         for (const double budget_ms : {5.0, 30.0}) {
             SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
@@ -1301,8 +1305,28 @@ TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
     }
     EXPECT_GT(engine.m_calls.load(), 0);
     EXPECT_GT(counts.m_before_inference.load(), 0);
+
+    const std::vector<anira_test::BlockShape> shapes = anira_test::block_shapes();
+    const auto four_hops = std::ranges::find_if(shapes, [](const anira_test::BlockShape& shape) {
+        return shape.m_max == 4 * k_block;
+    });
+    ASSERT_NE(four_hops, shapes.end());
+    ASSERT_EQ(handler.prepare(
+                  anira_test::run_contract(*four_hops, {.m_execution = ANIRA_EXECUTION_HYBRID})),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+    std::vector<float> block(four_hops->m_max, 0.25F);
+    const std::array<float*, 1> planes{block.data()};
+    const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+    const uint64_t served = anira::scheduler::InferenceThread::num_tickets_served();
+    engine.arm_own_wait();
+    size_t delivered = 0;
+    EXPECT_FALSE(
+        ANIRA_FAILED(anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered)));
+    EXPECT_EQ(engine.m_own_timeouts.load(), 0) << "no inference thread entered the call's chunk";
     EXPECT_GT(anira::scheduler::InferenceThread::num_tickets_served(), served)
-        << "the inference threads took chunks of the driver thread's calls";
+        << "an inference thread served a ticket of the driver thread's call";
 }
 
 // ---- failures --------------------------------------------------------------------------------
