@@ -6,9 +6,10 @@
 namespace anira {
 
 namespace {
-// The polls of every completion word of the process (CompletionWord::poll), a test seam. Of
-// static storage duration and defined here, not an inline static member: an exported inline
-// variable would be bound STB_GNU_UNIQUE by GCC (see InferenceThread.h).
+// The polls of every completion word of the process (CompletionWord::poll), a test seam that
+// counts only in a build with tests (ANIRA_TEST_SEAMS). Of static storage duration and defined
+// here, not an inline static member: an exported inline variable would be bound STB_GNU_UNIQUE
+// by GCC (see InferenceThread.h).
 std::atomic<uint32_t> s_polls{0};
 }  // namespace
 

@@ -162,8 +162,10 @@ about 100 µs with the kernel's timer slack, and ends right at a 0.1 ms gap ever
 The driver-thread wait is the scheduler's own, ``Core::wait_for_chunk``, over a chunk of a stand-in
 session whose ``driver_wait`` is the shape's (``ANIRA_WAIT_SPIN_BACKOFF`` with the shape's schedule,
 every sleep no longer than the time left to the deadline); an idle inference thread parked on
-``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile. Build it optimised; the engines do not
-matter:
+``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile. The probe is built with the tests, and so
+against a library with its test seams (``ANIRA_TEST_SEAMS``): a spin there adds one relaxed
+increment of the process's poll count per look at the word, which the library a host links does
+not. Build it optimised; the engines do not matter:
 
 .. code-block:: bash
 
