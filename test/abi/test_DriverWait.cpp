@@ -582,11 +582,22 @@ TEST_P(DriverWaitCombination, TheInferenceThreadsWaitForWorkByTheContextsStrateg
         ASSERT_EQ(process(rig.h(), ramp(block), std::nullopt).m_status, ANIRA_OK) << block;
     }
     EXPECT_EQ(rig.m_gate.m_calls.load(), 16) << "the pool ran every block's inference";
+    // A wait for work is counted when an idle thread's look finds no job, and the thread that ran
+    // the last inference makes that look after it: on a slow machine (the Android emulator) the
+    // pool runs every queued inference back to back, each look finding the next one, so the first
+    // empty look may come after the inferences are done. The counts are read once it came.
+    const auto advanced = [](uint64_t (*count)() noexcept, uint64_t before) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (count() <= before && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return count() > before;
+    };
     if (combination.m_context == ANIRA_WAIT_BLOCKING) {
-        EXPECT_GT(InferenceThread::num_blocking_waits(), blocking);
+        EXPECT_TRUE(advanced(&InferenceThread::num_blocking_waits, blocking));
         EXPECT_EQ(InferenceThread::num_spin_waits(), spinning) << "no backoff in a BLOCKING pool";
     } else {
-        EXPECT_GT(InferenceThread::num_spin_waits(), spinning);
+        EXPECT_TRUE(advanced(&InferenceThread::num_spin_waits, spinning));
         EXPECT_EQ(InferenceThread::num_blocking_waits(), blocking)
             << "no semaphore wait in a SPIN_BACKOFF pool";
     }
