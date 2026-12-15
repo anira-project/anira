@@ -17,8 +17,12 @@ no limit, every edge admitted. ``hardVariantState`` (the ``variantState`` field 
 ``hardDriverRatio`` (the ``driverRatio`` field of ``ContractHandle.hard``'s options, the contract
 file's ``"driver_ratio"``) is the share of each host block the driver thread may spend on
 inference, from 0 to 1; left out, ``ANIRA_DRIVER_RATIO_AUTO``, which the prepare resolves
-(:ref:`usage-contract-options`).
+(:ref:`usage-contract-options`). ``hardDriverWait`` (the ``driverWait`` field, the contract file's
+``"driver_wait"``) is how the driver thread waits for a result; left out, the module's default,
+``ANIRA_WAIT_SPIN_BACKOFF``: the audio worklet and the page's main thread may not block, so an
+``ANIRA_WAIT_BLOCKING`` set here spins all the same, with an Info record at prepare
+(:ref:`usage-driver-wait`).
 
 .. js:autoclass:: ContractHandle.ContractHandle
    :short-name:
-   :members: fromUrl, fromJson, hard, hardHostBlocks, hardBudget, hardWarmup, hardDriverRatio, hardRingDtype, hardVariantState, edgeCost, native, destroy
+   :members: fromUrl, fromJson, hard, hardHostBlocks, hardBudget, hardWarmup, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, edgeCost, native, destroy

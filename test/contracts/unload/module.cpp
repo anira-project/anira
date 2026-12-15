@@ -481,8 +481,9 @@ int unloadtest_shutdown(void) {
 
 void unloadtest_leak_thread(void) {
     // A context that is never destroyed and a user-managed inference thread that is never
-    // stopped. SpinBackoff (the configuration's default): the thread wakes every <= 100 us,
-    // so it runs into the unmapped code within a millisecond of the unload.
+    // stopped. SpinBackoff (the configuration's default): the thread wakes at least once per
+    // cap of the backoff schedule (src/utils/Backoff.h, well below a millisecond), so it runs
+    // into the unmapped code within a few milliseconds of the unload.
     anira_context_config* config = nullptr;
     anira_context* context = nullptr;
     anira_inference_thread* thread = nullptr;

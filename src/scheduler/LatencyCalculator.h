@@ -269,10 +269,13 @@ public:
      * @f$\lceil b/R \rceil@f$ hops (a leftover holds at most @f$R - 1@f$ samples), inside its
      * own period @f$b / f_s@f$; every inference the block completes is counted, over every block
      * the contract allows. So the inline load of a plan is its real-time factor times
-     * @f$\max_b R \lceil b/R \rceil / b@f$, the block of a fixed contract (host_block_min equal to
-     * host_block_max) or every block of a range from host_block_min to host_block_max, a
-     * fractional one counted as the block it is (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$
-     * the block in hops as rationalize() recovers it).
+     * @f$\max_b R \lceil b/R \rceil / b@f$, over the block of a fixed contract (host_block_min
+     * equal to host_block_max) or the blocks of a range from host_block_min to host_block_max.
+     * A fixed block and the two ends of a range count as the blocks they are, a fractional one
+     * included (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$ the block in hops as rationalize()
+     * recovers it); the blocks between the ends count as whole samples, the blocks a call of a
+     * range carries (a fractional block is a fixed contract's, contracts.rst "Fractional
+     * blocks").
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks)

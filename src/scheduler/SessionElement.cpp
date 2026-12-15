@@ -363,10 +363,6 @@ size_t SessionElement::reference_slot() const noexcept {
     return m_derived.m_anchor_index;
 }
 
-bool SessionElement::uses_semaphore() const noexcept {
-    return m_hard.m_driver_ratio > 0.0;
-}
-
 bool SessionElement::stateful() const noexcept {
     return m_derived.m_stateful;
 }
