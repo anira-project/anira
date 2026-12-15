@@ -376,7 +376,7 @@ struct Snapshot {
         const auto lease = rig.h()->m_plan_row_reader.claim();
         return lease.has_value() ? &lease->data() : nullptr;
     }
-    /// The version of the session's plan table the driving thread would stamp from now.
+    /// The version of the session's plan table the driver thread would stamp from now.
     static const void* published_table(const Rig& rig) {
         const auto lease = rig.session().claim_plans();
         return lease.has_value() ? &lease->data() : nullptr;
@@ -430,7 +430,7 @@ void expect_unchanged(const Rig& rig, const Snapshot& before) {
 
 // ---- the stream ------------------------------------------------------------------------------
 
-/// The driving thread of a rig, played by the test's own thread between two control calls: one
+/// The driver thread of a rig, played by the test's own thread between two control calls: one
 /// block of a ramp per call of anira_handler_process, in place, each block's inference waited
 /// for, so the stream is complete and block k of the output is the chunk of call k minus the
 /// latency. Every block is checked against it: the ramp of that call times the factor of the

@@ -35,7 +35,7 @@
 //                       and unload run once, and a model another handler or another variant
 //                       still runs stays loaded; a chunk in flight on the variant is delivered,
 //                       and the call waits for it and for a _wait twin inside its wait; a
-//                       driving thread that never calls again holds nothing back; a selection
+//                       driver thread that never calls again holds nothing back; a selection
 //                       that races a removal ends on a ready plan; a prepare behind removals
 //                       keeps the variant indices and numbers the plans anew, and an add
 //                       behind one gets a new index;
@@ -45,7 +45,7 @@
 //
 // Engine-free but for the last case: every plan runs on one registered engine whose loaded model
 // is a gain, the factor the number its entry's path spells, so a block of the stream says which
-// variant ran it. The driving thread is anira_test::BackgroundDriver, which feeds a ramp and
+// variant ran it. The driver thread is anira_test::BackgroundDriver, which feeds a ramp and
 // checks every block against the delayed input times one factor.
 
 #include <anira/abi/config.h>
@@ -542,7 +542,7 @@ anira_status ANIRA_CALL count_before(const anira_processor_ctx* /*ctx*/,
 /// What pre_process was told of every chunk of a stream, in the order the chunks were formed:
 /// the variant, and whether the engine the context names is the custom one under k_engine or
 /// under k_second_engine (0: neither). The phase runs inside the real-time process call, so the
-/// room is fixed; the driving thread's own data, read while it is parked.
+/// room is fixed; the driver thread's own data, read while it is parked.
 struct StampRecorder {
     static constexpr size_t k_capacity = size_t{1} << 16;
     std::vector<uint32_t> m_variant = std::vector<uint32_t>(k_capacity, 0);
@@ -602,7 +602,7 @@ constexpr auto k_hooks_estimated = static_cast<uint32_t>(ANIRA_HOOK_SOURCE_ESTIM
 
 // ==== the add =================================================================================
 
-// A variant added while a free-running driving thread plays joins the plan table behind the
+// A variant added while a free-running driver thread plays joins the plan table behind the
 // plans the handler has: the stream stays ordered and complete through the call, the new row
 // carries the figure of its own pass, and a switch to the variant runs its model from the next
 // chunk on. A report pointer a host took before the add still reads the rows it had; the
@@ -1180,7 +1180,7 @@ TEST(VariantSet, AnAddBesideAPlayingExclusiveHandlerLeavesItsStateAlone) {
     twin_driver.step(k_blocks);
     driver.step(k_blocks);
     ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
-    // The add, while the handler's driving thread runs the rest of its blocks. The engine's
+    // The add, while the handler's driver thread runs the rest of its blocks. The engine's
     // prepare of the build is a live one of an exclusive handler, with an executor of its own.
     uint32_t variant = 0;
     ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
@@ -1974,7 +1974,7 @@ TEST(VariantSet, AChunkInFlightOnARemovedVariantIsDeliveredAndWaitedFor) {
 
 // A _wait twin that is inside its wait holds its read lease on the plan table, and a removal
 // waits for the lease, whatever the twin waits for: an entry inside its call may still stamp a
-// chunk from the table it read. With the driving thread parked inside
+// chunk from the table it read. With the driver thread parked inside
 // anira_handler_process_wait on a block of the OTHER variant (no chunk of the removed one is
 // in flight), the removal stays inside until the twin returns.
 TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
@@ -2002,7 +2002,7 @@ TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
     }));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT_FALSE(returned.load(std::memory_order_acquire))
-        << "the removal did not wait for an entry of the driving thread inside its call";
+        << "the removal did not wait for an entry of the driver thread inside its call";
     EXPECT_TRUE(driver.inside_call());
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 0);
     EXPECT_EQ(rig.m_engine.calls_of(2.0F), 0) << "no chunk of the removed variant was in flight";
@@ -2018,12 +2018,12 @@ TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
     expect_stream(driver, [](size_t /*chunk*/) { return 1.0F; });
 }
 
-// A driving thread that never calls again holds no removal back. An exclusive handler runs its
+// A driver thread that never calls again holds no removal back. An exclusive handler runs its
 // chunks one at a time, each dispatched when the one before it is done, and a chunk whose turn
-// has come is otherwise sent off by the driving thread's next call: the removal keeps that
-// chain moving itself. Three chunks of the variant are pushed and the driving thread stops;
+// has come is otherwise sent off by the driver thread's next call: the removal keeps that
+// chain moving itself. Three chunks of the variant are pushed and the driver thread stops;
 // the removal returns once the three ran, and they are delivered when the stream is read.
-TEST(VariantSet, ADrivingThreadThatNeverRunsDoesNotPinARemoval) {
+TEST(VariantSet, ADriverThreadThatNeverRunsDoesNotPinARemoval) {
     const anira::ModelConfig one = state_model("1");
     const anira::ModelConfig three = state_model("3");
     SetRig rig({&one, &three});
@@ -2050,7 +2050,7 @@ TEST(VariantSet, ADrivingThreadThatNeverRunsDoesNotPinARemoval) {
     // No entry of the handler is called from here until the removal has returned.
     rig.m_engine.open(3.0F);
     ASSERT_TRUE(wait_for([&returned] { return returned.load(std::memory_order_acquire); }))
-        << "the removal waits for a call of the driving thread";
+        << "the removal waits for a call of the driver thread";
     remover.join();
     EXPECT_EQ(status, ANIRA_OK);
     EXPECT_EQ(rig.m_engine.calls_of(3.0F), 3) << "a chunk in flight was not run";
@@ -2364,7 +2364,7 @@ TEST(VariantSet, AnAddUnderAFigureMeasuredWithTheHooksReusesItUnestimated) {
 }
 
 // Nothing is estimated where no ready row of the handler has hook times: without a processor,
-// under a processor that fills a phase of the driving thread alone, and under a contract
+// under a processor that fills a phase of the driver thread alone, and under a contract
 // without a warm-up, whose rows are unmeasured whatever the processor fills.
 TEST(VariantSet, AnAddWithoutHookTimesToTakeEstimatesNothing) {
     const anira::ModelConfig one = gain_model("1");
@@ -2511,7 +2511,7 @@ TEST(VariantSet, VariantsAddedSelectedAndRemovedBesideAFreeRunningStream) {
 // ==== real models =============================================================================
 
 // The bundled VariantGainNetwork files (y = 0.5 x, 2 x and -x) on every built-in engine of the
-// build. A handler prepared with half and double plays under a free-running driving thread while
+// build. A handler prepared with half and double plays under a free-running driver thread while
 // invert joins it: the model loads and its plan is prepared and measured beside the stream. The
 // stream moves to it, and the first variant leaves, its model unloaded, while the thread goes on
 // playing; the two that remain switch as before. Every block of the stream is the delayed input
