@@ -956,9 +956,10 @@ TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
 }
 
 // The _wait twins wait by the host's timeout, not by the driver ratio (QH22): with a helper chunk
-// held past the ratio's deadline (half a 42.7 ms block at 48 kHz) and released 100 ms after the
-// driver thread began to wait, the ordinary entry misses and a twin with a 20 s timeout delivers
-// its block. ANIRA_WAIT_FOREVER collects every chunk in flight, its own call's included.
+// held past the ratio's deadline (half a 42.7 ms block at 48 kHz), the ordinary entry misses (the
+// chunk released once it returned), and a twin with a 20 s timeout, its chunk released 100 ms after
+// the driver thread began to wait, delivers its block. ANIRA_WAIT_FOREVER collects every chunk in
+// flight, its own call's included.
 TEST(AbiHybrid, TheTwinsWaitByTheHostsTimeout) {
     const Context context(k_pool);
     HybridEngine engine;
@@ -969,18 +970,22 @@ TEST(AbiHybrid, TheTwinsWaitByTheHostsTimeout) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    const auto held_call = [&](std::optional<double> timeout_ms, size_t first) {
+    // A helper's chunk held: the call's first chunk waits until a helper has entered one (by
+    // order, not by how soon an idle inference thread wakes), and that one is held.
+    const auto hold_a_helper_chunk = [&engine] {
         engine.arm_own_wait();
         engine.m_shared_open.store(false);
         engine.m_hold_next_shared.store(true);
-        Opener opener(engine, *session, std::chrono::milliseconds(100));
-        const Call call = process(handler.m_handler, ramp_from(first, k_call), timeout_ms);
-        EXPECT_TRUE(opener.in_time());
-        return call;
     };
-    const Call ordinary = held_call(std::nullopt, 0);
+    // The ordinary entry, its chunk released only once the call has returned: its deadline may
+    // pass before the driver thread begins to wait (where a sleep ends on the system's timer tick,
+    // 15.6 ms on Windows, the helper's pickup and the first chunk's hold take that long), and the
+    // call misses all the same.
+    hold_a_helper_chunk();
+    const Call ordinary = process(handler.m_handler, ramp_from(0, k_call));
     EXPECT_EQ(ordinary.m_status, ANIRA_MISSED) << "the ratio's deadline passed";
     EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK) << "a miss is not recorded";
+    engine.m_shared_open.store(true);
     // The late chunk's samples are caught up by the next call, which waits forever.
     ASSERT_TRUE(wait_until([&] { return engine.m_calls.load() == 4; }));
     const Call caught_up =
@@ -988,7 +993,12 @@ TEST(AbiHybrid, TheTwinsWaitByTheHostsTimeout) {
     EXPECT_EQ(caught_up.m_status, ANIRA_OK);
     EXPECT_EQ(caught_up.m_out, ramp_from(k_call, k_call)) << "the late block discarded";
     EXPECT_TRUE(session->m_time_stamps.empty()) << "forever: nothing left in flight";
-    const Call twin = held_call(k_long_ms, size_t{2} * k_call);
+    // The twin, its chunk released 100 ms after the driver thread began to wait: a timeout of 20 s
+    // that no timer tick reaches.
+    hold_a_helper_chunk();
+    Opener opener(engine, *session, std::chrono::milliseconds(100));
+    const Call twin = process(handler.m_handler, ramp_from(size_t{2} * k_call, k_call), k_long_ms);
+    EXPECT_TRUE(opener.in_time()) << "the twin waited for the held chunk";
     EXPECT_EQ(twin.m_status, ANIRA_OK) << "the twin's timeout, not the ratio's deadline";
     EXPECT_EQ(twin.m_out, ramp_from(size_t{2} * k_call, k_call));
     EXPECT_EQ(engine.m_timeouts.load(), 0);
