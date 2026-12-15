@@ -157,10 +157,10 @@ struct HardContract {
     /// nothing resolves to INLINE), which the session reads (SessionElement::on_driver_thread,
     /// SessionElement::hybrid) and an added variant keeps.
     anira_execution m_execution = ANIRA_EXECUTION_AUTO;
-    /// The execution the host asked for, WORKER, INLINE or AUTO: what m_execution held before
-    /// the handler's prepare resolved it (resolve_execution), kept beside the resolved one in the
-    /// snapshot so that an add beside an inline stream knows whether ANIRA_EXECUTION_AUTO chose
-    /// inline. Meaningful in a handler's snapshot alone; a contract's own is the default.
+    /// The execution the host asked for, WORKER, INLINE, HYBRID or AUTO: what m_execution held
+    /// before the handler's prepare resolved it (resolve_execution), kept beside the resolved one
+    /// in the snapshot so that an add beside an inline stream knows whether ANIRA_EXECUTION_AUTO
+    /// chose inline. Meaningful in a handler's snapshot alone; a contract's own is the default.
     anira_execution m_requested_execution = ANIRA_EXECUTION_AUTO;
     /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the JSON
     /// key "driver_wait"): the platform's default (k_default_driver_wait) until a setter or a
