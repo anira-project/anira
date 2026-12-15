@@ -1111,7 +1111,7 @@ TEST(AbiExecution, ABrokenRealtimePromiseIsCaught) {
             std::vector<float> block = ramp_from(0, k_block);
             static_cast<void>(process_inplace(handler.m_handler, block));
         },
-        "RealtimeSanitizer");
+        "RealtimeSanitizer: unsafe-library-call.*real-time unsafe function `pthread_mutex_lock`");
     std::atomic<int> calls{0};
     const std::array<anira_processor_desc, 1> processors{
         allocating_hook_processor(calls, k_hook_bits)};
@@ -1123,7 +1123,7 @@ TEST(AbiExecution, ABrokenRealtimePromiseIsCaught) {
             std::vector<float> block = ramp_from(0, k_block);
             static_cast<void>(process_inplace(handler.m_handler, block));
         },
-        "RealtimeSanitizer");
+        "RealtimeSanitizer: unsafe-library-call.*real-time unsafe function `malloc`");
 #endif
 }
 
