@@ -1075,7 +1075,7 @@ TEST(AbiExecution, OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope) {
             std::vector<float> block = ramp_from(0, k_block);
             static_cast<void>(process_inplace(handler.m_handler, block));
         },
-        "RealtimeSanitizer");
+        "RealtimeSanitizer: unsafe-library-call.*real-time unsafe function `malloc`");
 #endif
 }
 
