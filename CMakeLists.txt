@@ -522,10 +522,13 @@ set(ANIRA_COMPILE_DEFINITIONS
 
 target_compile_definitions(anira_objects PUBLIC ${ANIRA_COMPILE_DEFINITIONS})
 # The library's test seams that cost something on a hot path (CompletionWord::poll's count, on
-# every spin of a waiting driver thread): compiled into a build with tests alone, never into the
-# library a host links.
+# every spin of a waiting driver thread; anira::Semaphore's call counts): compiled into a build
+# with tests alone, never into the library a host links. PUBLIC, so that the white-box targets
+# that link the objects and include the private headers compile the seams' inline functions as
+# the objects do (an inline function must read the same in every translation unit); the library
+# itself takes the objects alone ($<TARGET_OBJECTS>), not their usage requirements.
 if(ANIRA_WITH_TESTS OR ANIRA_WITH_ABI_TESTS)
-    target_compile_definitions(anira_objects PRIVATE ANIRA_TEST_SEAMS)
+    target_compile_definitions(anira_objects PUBLIC ANIRA_TEST_SEAMS)
 endif()
 foreach(_anira_definition IN LISTS ANIRA_COMPILE_DEFINITIONS)
     target_compile_definitions(${PROJECT_NAME} PUBLIC $<BUILD_INTERFACE:${_anira_definition}>)
