@@ -2883,8 +2883,9 @@ TEST(VariantSet, ARemovalBesideAnInlineStreamWaitsForTheRunningCallAlone) {
 // An added variant keeps the handler's execution: beside an inline stream an add never resolves
 // the execution again, and every plan it adds runs inline. A plan that ANIRA_EXECUTION_AUTO
 // would not have run inline is one Warning per add, naming the plan and what it lacks: the real-
-// time promise of its engine (the second engine sets no flag), and an inline load below the
-// driver ratio (a model that sleeps longer than a hop's period). A plan with both gets none, and
+// time promise of its engine (the second engine sets no flag; the add also writes the prepare's
+// record for an unpromised engine, for that plan alone), and an inline load below the driver
+// ratio (a model that sleeps longer than a hop's period). A plan with both gets none, and
 // neither does an add beside a worker stream.
 TEST(VariantSet, AnInlineAddKeepsTheExecutionAndWarnsWhereAutoWouldNot) {
     ASSERT_TRUE(anira_test::fresh_core());
@@ -2940,9 +2941,18 @@ TEST(VariantSet, AnInlineAddKeepsTheExecutionAndWarnsWhereAutoWouldNot) {
     expect_contains(promise, k_auto_would_not);
     expect_contains(promise,
                     ": plan 2 (models[0] on " + std::string(k_second_engine) +
-                        "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE, so its engine's reset and "
-                        "process run on the driver thread outside RealtimeSanitizer's scope; only "
-                        "a prepare resolves the execution again");
+                        "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE; only a prepare resolves the "
+                        "execution again");
+    // Where such a plan's calls run is the prepare's record for an unpromised engine, which the
+    // add writes beside this one for that plan alone.
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "anira_handler_add_variant: execution inline on an engine "
+                                        "without ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 2 (",
+                                        "native"),
+              1U);
+    EXPECT_EQ(
+        anira_test::count_records(collector, "execution inline on an engine without", "native"),
+        1U);
     const std::string load =
         anira_test::find_record(collector,
                                 "anira_handler_add_variant: variants[3] runs inline",
