@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "../support/log_record_collector.h"
+#include "../support/rtsan_disabled.h"
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/CompletionWord.h"
@@ -147,8 +148,12 @@ public:
     std::atomic<int> m_timeouts{0};          ///< holds that ran out at k_wait_s
 
 private:
+    /// A hold sleeps between its looks: the engine promises real-time safety, so its call on the
+    /// driver thread is inside RealtimeSanitizer's scope, and the test's own hold is taken out of
+    /// it (an RTSan build; nothing otherwise).
     template <typename Condition>
     void hold_until(Condition condition) noexcept {
+        const anira_test::RtsanDisabled holding_on_purpose;
         if (!wait_until(condition)) { m_timeouts.fetch_add(1); }
     }
 
