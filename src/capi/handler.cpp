@@ -69,7 +69,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -302,9 +301,9 @@ public:
 
     /// Whether the entry holds the lease (and the mark).
     bool claimed() const noexcept ANIRA_NONBLOCKING { return m_lease.has_value(); }
-    /// The plan table the lease holds; claimed() only.
-    const anira::SessionElement::PlanTable& plans() const noexcept ANIRA_NONBLOCKING {
-        return m_lease->data();
+    /// The plan table the lease holds; NULL without the lease (an entry asks claimed() first).
+    const anira::SessionElement::PlanTable* plans() const noexcept ANIRA_NONBLOCKING {
+        return m_lease.has_value() ? &m_lease->data() : nullptr;
     }
 
 private:
@@ -5797,7 +5796,7 @@ anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
     const StagedSlotArray inputs(*handler, true, *in, in_slot);
     const StagedSlotArray outputs(*handler, false, *out, out_slot);
     const size_t* counts =
-        handler->m_manager->process(inputs.array(), outputs.array(), &entry.plans());
+        handler->m_manager->process(inputs.array(), outputs.array(), entry.plans());
     set_delivered(delivered, counts[out_slot]);
     return block_status(*handler);
 }
@@ -5826,7 +5825,7 @@ anira_status ANIRA_CALL anira_handler_process_multi(anira_handler* handler,
     // The sequence: the Static inputs, the streamed call, the Static outputs.
     set_static_inputs(*handler, inputs);
     handler->m_miss_fn_ran = false;
-    const size_t* counts = handler->m_manager->process(inputs, outputs, &entry.plans());
+    const size_t* counts = handler->m_manager->process(inputs, outputs, entry.plans());
     finish_multi(*handler, outputs, counts, delivered);
     return block_status(*handler);
 }
@@ -5844,7 +5843,7 @@ anira_status ANIRA_CALL anira_handler_push_data(anira_handler* handler,
     const DriverEntry entry(*handler);
     if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     const StagedSlotArray inputs(*handler, true, *in, slot);
-    handler->m_manager->push_data(inputs.array(), &entry.plans());
+    handler->m_manager->push_data(inputs.array(), entry.plans());
     return ANIRA_OK;
 }
 
@@ -5862,7 +5861,7 @@ anira_status ANIRA_CALL anira_handler_push_data_multi(anira_handler* handler,
     const DriverEntry entry(*handler);
     if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     set_static_inputs(*handler, inputs);
-    handler->m_manager->push_data(inputs, &entry.plans());
+    handler->m_manager->push_data(inputs, entry.plans());
     return ANIRA_OK;
 }
 
@@ -5881,7 +5880,7 @@ anira_status ANIRA_CALL anira_handler_pop_data(anira_handler* handler,
     const DriverEntry entry(*handler);
     if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     const StagedSlotArray outputs(*handler, false, *out, slot);
-    const size_t* counts = handler->m_manager->pop_data(outputs.array(), &entry.plans());
+    const size_t* counts = handler->m_manager->pop_data(outputs.array(), entry.plans());
     set_delivered(delivered, counts[slot]);
     return block_status(*handler);
 }
@@ -5904,7 +5903,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi(anira_handler* handler,
     const DriverEntry entry(*handler);
     if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     handler->m_miss_fn_ran = false;
-    const size_t* counts = handler->m_manager->pop_data(outputs, &entry.plans());
+    const size_t* counts = handler->m_manager->pop_data(outputs, entry.plans());
     finish_multi(*handler, outputs, counts, delivered);
     return block_status(*handler);
 }
@@ -6080,7 +6079,7 @@ anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
                                        outputs.array(),
                                        timeout_ms,
                                        __func__,
-                                       entry.plans(),
+                                       *entry.plans(),
                                        counts);
     set_delivered(delivered, counts[out_slot]);
     return status;
@@ -6116,7 +6115,7 @@ anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler* handler,
                                        outputs,
                                        timeout_ms,
                                        __func__,
-                                       entry.plans(),
+                                       *entry.plans(),
                                        counts);
     finish_multi(*handler, outputs, counts, delivered);
     return status;
@@ -6145,7 +6144,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_wait(anira_handler* handler,
                                    outputs.array(),
                                    timeout_ms,
                                    __func__,
-                                   entry.plans(),
+                                   *entry.plans(),
                                    counts);
     set_delivered(delivered, counts[slot]);
     return status;
@@ -6171,7 +6170,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi_wait(anira_handler* handler
     if (!entry.claimed()) { return concurrent_driver_call(*handler, __func__); }
     handler->m_miss_fn_ran = false;
     const size_t* counts = nullptr;
-    status = pop_tensors_wait_body(*handler, outputs, timeout_ms, __func__, entry.plans(), counts);
+    status = pop_tensors_wait_body(*handler, outputs, timeout_ms, __func__, *entry.plans(), counts);
     finish_multi(*handler, outputs, counts, delivered);
     return status;
 }
