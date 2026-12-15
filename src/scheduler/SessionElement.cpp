@@ -808,6 +808,8 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
                                                                       alignment));
         m_struct_pool.back()->m_entry = static_cast<uint32_t>(i);
     }
+    // The batch runner's list of one call's chunks, one entry per struct (Core::run_batch).
+    m_batch.assign(on_driver_thread() ? m_num_structs : 0, nullptr);
 
     // The first inference of the new session is the first of a new stream: the engine of each
     // stateful plan resets before its own first one. The state epoch starts over with

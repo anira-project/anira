@@ -270,6 +270,31 @@ anira_processor_desc hook_processor(uint32_t realtime_phases) {
 constexpr uint32_t k_hook_bits =
     ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE) | ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE);
 
+/// A before_inference that calls anira_handler_reset on `m_handler` at its inference `m_at` (0
+/// the first), on the driver thread inside the call: a reset from a hook.
+struct ResettingHook {
+    anira_handler* m_handler = nullptr;
+    int m_at = -1;
+    std::atomic<int> m_seen{0};
+};
+
+anira_status ANIRA_CALL resetting_before_inference(const anira_processor_ctx* /*ctx*/,
+                                                   void* /*prepared*/,
+                                                   void* user_data) noexcept {
+    auto* hook = static_cast<ResettingHook*>(user_data);
+    if (hook->m_seen.fetch_add(1) == hook->m_at) { anira_handler_reset(hook->m_handler); }
+    return ANIRA_OK;
+}
+
+/// A processor of that before_inference alone, promised real-time.
+anira_processor_desc resetting_processor(ResettingHook& hook) {
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &hook;
+    processor.before_inference = resetting_before_inference;
+    processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE);
+    return processor;
+}
+
 }  // namespace
 
 // ---- the surface -------------------------------------------------------------------------------
@@ -494,7 +519,7 @@ TEST(AbiExecution, AnUnpromisedEngineRunsInlineWithAWarning) {
 
 // An inline handler needs no inference thread: on a context without a pool its measured prepare
 // runs the warm-up pass on the preparing thread (every engine call there), and the plan's row has
-// the figure; a context with a pool starts no pool thread for it.
+// the figure; a context with a pool starts no inference thread for it.
 TEST(AbiExecution, AnInlinePrepareMeasuresOnThePreparingThread) {
     {
         const Context context(0);
@@ -728,6 +753,50 @@ TEST(AbiExecution, AnInlineStreamReadsNoClockAndWaitsForNothing) {
         EXPECT_EQ(chunk->m_completion.semaphore().releases(), 0U) << "entry " << chunk->m_entry;
         EXPECT_TRUE(chunk->m_free.load()) << "every chunk collected in its own call";
     }
+}
+
+// A reset inside a call: a before_inference that calls anira_handler_reset at the second
+// inference of the second call of four hops (outside the thread contract, which allows a hook the
+// [callback-safe] entries alone, but a hook can do it). The rest of that call's chunks are stale:
+// the batch runner does not run them, and the next call's reclaim completes them, so no struct of
+// the pool stays taken and nothing is ever dropped, call after call. The call whose block the
+// reset emptied owes the stream that block (the catch-up), which the host's own reset between two
+// calls clears: from there the stream is exact again.
+TEST(AbiExecution, AResetFromAHookLeavesNoChunkBehind) {
+    const Context context(0);
+    RecordingEngine engine;
+    ResettingHook hook;
+    hook.m_at = 5;
+    const std::array<anira_processor_desc, 1> processors{resetting_processor(hook)};
+    Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+    hook.m_handler = handler.m_handler;
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE, 4 * k_block)), ANIRA_OK)
+        << handler.m_err.message;
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    const auto all_free = [&session] {
+        return std::ranges::all_of(session->m_struct_pool,
+                                   [](const auto& chunk) { return chunk->m_free.load(); });
+    };
+    std::vector<float> block = ramp_from(0, 4 * k_block);
+    EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+    EXPECT_TRUE(all_free());
+    block = ramp_from(4 * k_block, 4 * k_block);
+    EXPECT_FALSE(ANIRA_FAILED(process_inplace(handler.m_handler, block))) << "the reset's call";
+    EXPECT_EQ(engine.m_calls.load(), 6) << "the reset's chunk ran; the two behind it did not";
+    EXPECT_FALSE(all_free()) << "the call's four chunks wait for the next call's reclaim";
+    for (size_t call = 0; call < 8; ++call) {
+        block = ramp_from((call + 2) * 4 * k_block, 4 * k_block);
+        EXPECT_FALSE(ANIRA_FAILED(process_inplace(handler.m_handler, block))) << "call " << call;
+        EXPECT_TRUE(all_free()) << "call " << call << ": a struct stayed taken";
+    }
+    EXPECT_EQ(engine.m_calls.load(), 6 + 32) << "every later call ran its four inferences";
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK) << "nothing was dropped";
+    anira_handler_reset(handler.m_handler);
+    const std::vector<size_t> blocks(8, 4 * k_block);
+    stream_inline(handler.m_handler, engine, blocks);
+    EXPECT_TRUE(all_free());
 }
 
 // ---- the report --------------------------------------------------------------------------------

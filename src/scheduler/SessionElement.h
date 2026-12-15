@@ -577,6 +577,13 @@ public:
     /// them, so a session never has more jobs in the queue than this pool has structs.
     std::vector<std::shared_ptr<ThreadSafeStruct>> m_struct_pool;
 
+    /// The chunks one call of a session on the driver thread formed, in the order it formed them:
+    /// what the batch runner runs behind the call's formation loop (Core::run_batch). One entry per
+    /// struct of the pool, made by prepare (a call forms one chunk per free struct at most), so a
+    /// call writes it without allocating; empty for a session on the inference threads. Driver
+    /// thread only, inside one call; the entries do not own.
+    std::vector<ThreadSafeStruct*> m_batch;
+
     /// No chunk carries this dispatch stamp: what a plan's m_engine_generation holds after
     /// prepare, so that the plan's first inference of the session is its first of a new stream.
     static constexpr uint64_t k_no_generation = UINT64_MAX;
@@ -640,7 +647,8 @@ public:
         /// loaded model's flags, engine::Loaded::flags): its reset and process allocate, lock and
         /// block on nothing. A call on the session's own executor of an engine without the
         /// promise (a forced inline handler's, which its prepare warns about) runs outside
-        /// RealtimeSanitizer's scope (Core::run_inference). Set by Core::create_session.
+        /// RealtimeSanitizer's scope (the exemption Core::call_engine opens). Set by
+        /// Core::create_session.
         bool m_realtime_safe = false;
         /**
          * @brief The dispatch stamp this plan's engine last ran under: the plan's reset boundary

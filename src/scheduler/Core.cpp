@@ -1414,8 +1414,8 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
     session->prepare(custom_latencies, ring_dtypes);
 
     // A session on the driver thread (inline execution) never puts a chunk into the inference
-    // queue and needs no inference thread: no room is reserved for it there and no pool thread
-    // is started for it, so a process whose handlers all run inline starts none.
+    // queue and needs no inference thread: no room is reserved for it there and no inference
+    // thread is started for it, so a process whose handlers all run inline starts none.
     if (!session->on_driver_thread()) {
         // The session's room in the inference queue, now that its struct pool exists: before
         // the session is initialised, so nothing of it is queued, and before the pool starts.
@@ -1466,9 +1466,9 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             if (session->m_pending_pull_samples < hop) { break; }
             session->m_pending_pull_samples -= hop;
         }
-        bool const success = pre_process(session, plans);
+        SessionElement::ThreadSafeStruct* const chunk = pre_process(session, plans);
 
-        if (!success) {
+        if (chunk == nullptr) {
             // No slot is free: every slot holds a chunk not yet collected. This hop and every
             // other one the call made ready get no inference. Each is dropped (drop_hop: one hop
             // of every Streamed input, its fill kept under the miss policy) and owes one hop of
@@ -1501,6 +1501,16 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                       dropped);
             break;
         }
+        if (session->on_driver_thread()) {
+            // The call's list for the batch runner. A call forms one chunk per free struct at
+            // most, so the list (one entry per struct) has the room; a chunk that found none would
+            // be anira's own bug, and it completes as zeros rather than staying unrun.
+            if (formed < session->m_batch.size()) {
+                session->m_batch[formed] = chunk;
+            } else {
+                session->complete_with_zeros(session->m_struct_pool[chunk->m_entry]);
+            }
+        }
         ++formed;
     }
     // Inline execution: every pre_process of the call ran above, and now its inferences run, in
@@ -1509,35 +1519,33 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
 }
 
 void Core::run_batch(const std::shared_ptr<SessionElement>& session, size_t formed) noexcept {
-    // The call's chunks are the newest `formed` time stamps (pre_process puts each one in front),
-    // so the oldest of them sits at formed - 1. A stateful model carries its state from one to
-    // the next, in that order.
-    const std::vector<unsigned long>& stamps = session->m_time_stamps;
-    const uint64_t generation = session->m_generation.load(std::memory_order::relaxed);
-    for (size_t age = formed; age-- > 0;) {
-        const unsigned long stamp = stamps[age];
-        SessionElement::ThreadSafeStruct* chunk = nullptr;
-        for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& candidate :
-             session->m_struct_pool) {
-            if (!candidate->m_free.load(std::memory_order::relaxed) &&
-                candidate->m_time_stamp == stamp &&
-                candidate->m_dispatch_generation == generation) {
-                chunk = candidate.get();
-                break;
-            }
+    // The call's chunks, in the order they were formed: a stateful model carries its state from
+    // one to the next.
+    const size_t count = std::min(formed, session->m_batch.size());
+    for (size_t i = 0; i < count; ++i) {
+        SessionElement::ThreadSafeStruct* const chunk = session->m_batch[i];
+        // A reset inside this call (a hook that calls anira_handler_reset) made the chunk stale:
+        // its result would be discarded, and the next call's reclaim completes it unrun.
+        if (chunk->m_dispatch_generation !=
+            session->m_generation.load(std::memory_order::relaxed)) {
+            continue;
         }
         // A chunk whose pre_process failed completed as zeros at its formation: nothing to run.
-        if (chunk == nullptr || !chunk->m_completion.claim_for_driver()) { continue; }
-        // The item's plan slot is this call's from here, its count given back behind the body,
-        // inside the entry and its lease (a removal's wait for the slot finds 0 once the call
-        // returns).
-        SessionElement::PlanSlot* const slot = chunk->take_slot();
-        run_inference(session, *chunk, slot, k_own, engine::StopSignal{});
-        if (slot != nullptr) { slot->release_chunk(); }
-        // DONE, stored by the thread that ran it: nobody waits for a chunk of the driver thread
-        // (CompletionWord::awaits_driver), so the semaphore is never touched.
-        chunk->m_completion.complete();
+        if (!chunk->m_completion.claim_for_driver()) { continue; }
+        run_on_own_executor(session, *chunk);
     }
+}
+
+void Core::run_on_own_executor(const std::shared_ptr<SessionElement>& session,
+                               SessionElement::ThreadSafeStruct& chunk) noexcept {
+    // The chunk's plan slot is this thread's from here, its count given back behind the body
+    // (a removal's wait for the slot finds 0 once the call returns).
+    SessionElement::PlanSlot* const slot = chunk.take_slot();
+    run_inference(session, chunk, slot, k_own, engine::StopSignal{});
+    if (slot != nullptr) { slot->release_chunk(); }
+    // DONE, stored by the thread that ran it: nobody waits for such a chunk
+    // (CompletionWord::awaits_driver), so the semaphore is never touched.
+    chunk.m_completion.complete();
 }
 
 // Full realtime safe path
@@ -1713,8 +1721,8 @@ size_t Core::get_num_loaded_models() {
     return state.m_loaded_models.size();
 }
 
-bool Core::pre_process(const std::shared_ptr<SessionElement>& session,
-                       const SessionElement::PlanTable& plans) {
+SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<SessionElement>& session,
+                                                    const SessionElement::PlanTable& plans) {
     for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
         if (session->m_struct_pool[i]->m_free.exchange(false)) {
             // The one load of the session's selection for this chunk, out of the table the
@@ -1782,10 +1790,10 @@ bool Core::pre_process(const std::shared_ptr<SessionElement>& session,
             } else {
                 session->m_current_queue++;
             }
-            return true;
+            return session->m_struct_pool[i].get();
         }
     }
-    return false;
+    return nullptr;
 }
 
 void Core::try_dispatch_stateful(const std::shared_ptr<SessionElement>& session) {
@@ -2019,10 +2027,8 @@ anira_status Core::call_engine(const SessionElement& session,
         // prepare warns about) runs its reset and process outside RealtimeSanitizer's scope:
         // what it does there is its own, and everything of anira around the call stays checked.
         // On an inference thread nothing is in the scope to begin with.
-        if (!slot.m_realtime_safe) {
-            [[maybe_unused]] const detail::RtsanExempt exempt;
-            return slot.m_prepared->run_own(ctx, reset_first);
-        }
+        std::optional<detail::RtsanExempt> exempt;
+        if (!slot.m_realtime_safe) { exempt.emplace(); }
         return slot.m_prepared->run_own(ctx, reset_first);
     }
     // k_unclaimed: the claim loop on the shared slots, never an own executor the handle has
@@ -2103,10 +2109,7 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
         // (run_batch: the hooks, the declared state's feed and capture, the engine call), timed
         // here. Its figure stands in for the driver thread's, which no pass can measure. No
         // inference thread takes part, and the chunk is done when the wait below looks at it.
-        SessionElement::PlanSlot* const slot = chunk->take_slot();
-        run_inference(session, *chunk, slot, k_own, engine::StopSignal{});
-        if (slot != nullptr) { slot->release_chunk(); }
-        chunk->m_completion.complete();
+        run_on_own_executor(session, *chunk);
     } else if (session->has_dispatch_gate()) {
         session->enqueue_pending_dispatch(chunk);
         try_dispatch_stateful(session);
@@ -2444,7 +2447,11 @@ void Core::reclaim_stale_structs(const std::shared_ptr<SessionElement>& session)
         // was direct-freed by the gate-holder never had a done signal and is already
         // free, so this loop skips it. Until the signal arrives a struct is genuinely
         // in flight — leave it for a later call. The completion word alone is read: a count a
-        // withdrawn waiter left on the semaphore stays there (CompletionWord).
+        // withdrawn waiter left on the semaphore stays there (CompletionWord). A stale chunk of a
+        // session on the driver thread that its call never ran (a reset inside that call, from a
+        // hook, made it stale before the batch runner reached it) waits for no thread but this
+        // one: it completes here as zeros, unrun, and is reclaimed with the rest.
+        if (s->m_completion.claim_for_driver()) { session->complete_with_zeros(s); }
         if (s->m_completion.done()) {
             s->m_time_stamp = 0;
             s->m_completion.reset();
