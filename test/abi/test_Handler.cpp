@@ -958,8 +958,8 @@ TEST(AbiHandler, PlanReportRows) {
         EXPECT_EQ(slots[i].edge_class, input_edge) << "plan 0's engine " << rows.at(0).engine;
         EXPECT_EQ(slots[i].allocate_class, input_edge);
         EXPECT_EQ(slots[i].moved_by, static_cast<uint32_t>(gain_input.m_moved_by));
-        EXPECT_EQ(slots[i].wait_strategy, static_cast<uint32_t>(ANIRA_WAIT_SPIN_BACKOFF))
-            << "the strategy the core runs: this context is the first user of its generation";
+        EXPECT_EQ(slots[i].wait_strategy, static_cast<uint32_t>(ANIRA_WAIT_BLOCKING))
+            << "the contract's driver_wait, the native default; not the context's strategy";
         ASSERT_NE(slots[i].recipe, nullptr);
         EXPECT_STREQ(slots[i].recipe, "host");
         EXPECT_EQ(slots[i].reason != nullptr, input_edge != ANIRA_EDGE_ZERO_COPY)
@@ -1011,12 +1011,15 @@ TEST(AbiHandler, PlanReportRows) {
         EXPECT_EQ(padded[i].m_pad[1], 0x5A5A5A5A5A5A5A5AULL);
     }
 
-    // A second context asking for BLOCKING while the first lives reports the strategy the core
-    // runs: first-wins (the "wait strategy mismatch" record is expected).
+    // The slots report the handler's driver_wait, whatever the context's strategy, which is the
+    // inference threads' alone: a second context asking for BLOCKING (first-wins, the "wait
+    // strategy mismatch" record is expected) under a contract whose driver spins.
     {
         const Context second(1, ANIRA_WAIT_BLOCKING);
         Handler other(second, model, candidates);
-        ASSERT_EQ(other.prepare(explicit_contract()), ANIRA_OK) << other.m_err.message;
+        anira::ContractHandle spinning = explicit_contract();
+        spinning.hard_driver_wait(ANIRA_WAIT_SPIN_BACKOFF);
+        ASSERT_EQ(other.prepare(spinning), ANIRA_OK) << other.m_err.message;
         anira_plan_slot slot = ANIRA_PLAN_SLOT_INIT;
         count = 1;
         EXPECT_EQ(anira_plan_report_slots(anira_handler_plan_report(other.m_handler),

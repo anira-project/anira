@@ -230,8 +230,9 @@ What inline needs and changes:
   thread, so a filled one needs its bit in ``realtime_phases`` (``ANIRA_ERROR_CONFIG`` naming the
   phase otherwise). The engine runs on the host's thread: one that does not set
   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does) still runs inline when the
-  contract forces it, with one Warning at ``prepare`` naming its plans, and its calls run outside
-  RealtimeSanitizer's scope (:ref:`engines-flags`).
+  contract forces it, with one Warning naming its plans at ``prepare`` and when an added variant
+  brings such plans (``anira_handler_add_variant``), and its calls run outside RealtimeSanitizer's
+  scope (:ref:`engines-flags`).
 - **An executor of the handler's own.** The engine builds one for the handler
   (``anira_prepare_info.own_executors`` 1) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never
@@ -355,10 +356,21 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   was set. Above 0 a worker handler's ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of the call's own block's period, and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
-  never waits. The ratio is each handler's own: handlers that share a driver thread add up. A wait is for the call's own block alone, from the start of the call; it sleeps on
-  the inference's semaphore when the ratio is above 0, else a ``_wait`` twin polls the inference's
-  completion word with a short backoff that never sleeps past the deadline. It replaces the
-  alpha's ``wait_ratio`` and is the 2.x ``blocking_ratio``.
+  never waits. The ratio is each handler's own: handlers that share a driver thread add up. A
+  wait is for the call's own block alone, from the start of the call, by the contract's
+  ``driver_wait`` (below). It replaces the alpha's ``wait_ratio`` and is the 2.x
+  ``blocking_ratio``.
+- **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:
+  ``"blocking"`` or ``"spin_backoff"``): how the driver thread waits for a result, under a driver
+  ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
+  ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore; until #281
+  a timed wait there can end late (up to about half the wait on Linux arm64; with libc++,
+  on macOS, iOS and Android, a completion does not cut its sleeps short), and on Windows until
+  #282 it ends on the system timer's tick past its deadline. ``ANIRA_WAIT_SPIN_BACKOFF``, the
+  default on WebAssembly, polls the inference's completion word with the backoff and never
+  sleeps past the deadline. ``Hard{}`` leaves it unset
+  (``std::nullopt``), which keeps the platform's default; ``hard()`` reads the stored one back.
+  How the inference threads wait for work is the context's (:doc:`context`).
 - **Ring dtypes** (``ring_dtypes``, ``hard_ring_dtype``): the element type of the host's samples per
   Streamed tensor, by canonical name, where it differs from the model's. Nothing converts: it needs
   a processor that converts (:ref:`usage-dtypes`).

@@ -1989,18 +1989,20 @@ struct Context {
  * single forms carry their one slot per side and nothing else (2.x resent what the last call
  * left in the other slots); a block above the HostConfig buffer size (ceil of it, scaled to each
  * stream) is refused, nothing moves and rt_error() reports ANIRA_ERROR_INVALID_ARGUMENT (2.x kept
- * its tail); push_data never waits, pop_data with a deadline polls on a handler
- * without a blocking ratio; the blocking ratio is the contract's driver_ratio (at most 1, a
- * larger one clamped with a Warning), under which process and pop_data wait for a requested
- * stream's block in the C handler's ordinary entries, as every 3.x host's do; process under a
- * blocking ratio and pop_data with a deadline wait for their own block alone, from the start of
- * the call (2.x waited for every inference in flight, from after the submit): an inference the
- * block does not need is collected by a later call, its Static output with it, unless it is done
- * by then; set_non_realtime still waits for every inference, and is never refused (a wait without
- * an inference loop fails the call instead, which rt_error() reports); set_inference_backend of a
- * backend
- * without a plan keeps the selection and logs; get_num_inference_threads is the pool size, 0 until
- * the first prepare in the process; every failure is an anira::Error.
+ * its tail); push_data never waits, pop_data with a deadline also waits on a handler without a
+ * blocking ratio (2.x neither waited nor collected there), the blocking ratio is the contract's
+ * driver_ratio (at most 1, a larger one clamped with a Warning), under which process and pop_data
+ * wait for a requested stream's block in the C handler's ordinary entries, as every 3.x host's
+ * do; process under a blocking ratio and pop_data with a deadline wait for their own block alone,
+ * from the start of the call (2.x waited for every inference in flight, from after the submit):
+ * an inference the block does not need is collected by a later call, its Static output with it,
+ * unless it is done by then; every wait sleeps on the inference's semaphore, the contract's
+ * driver_wait default (polling with a backoff on WebAssembly), where 2.x polled without a
+ * blocking ratio; set_non_realtime still waits for every inference, and is never refused (a wait
+ * without an inference loop fails the call instead, which rt_error() reports);
+ * set_inference_backend of a backend without a plan keeps the selection and logs;
+ * get_num_inference_threads is the pool size, 0 until the first prepare in the process; every
+ * failure is an anira::Error.
  *
  * Real time: reset, get_latency, get_available_samples, set_inference_backend,
  * get_inference_backend and rt_error never wait and carry ANIRA_NONBLOCKING; the process, push and
@@ -2202,8 +2204,9 @@ public:
         pop_data(m_single_out.data(), m_single_out_counts.data());
         return tensor_index < m_single_out_counts.size() ? m_single_out_counts[tensor_index] : 0;
     }
-    /// pop_data() that waits for the block's inference until wait_until (polling on a handler
-    /// without a blocking ratio, where 2.x neither waited nor collected): for this block alone,
+    /// pop_data() that waits for the block's inference until wait_until (also on a handler
+    /// without a blocking ratio, where 2.x neither waited nor collected; by the contract's
+    /// driver_wait, asleep on the inference's semaphore natively): for this block alone,
     /// not for later inferences in flight (2.x waited for each of them); under set_non_realtime
     /// without limit and for every inference, as in 2.x.
     size_t pop_data(float* const* output_data,
