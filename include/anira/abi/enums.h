@@ -467,12 +467,15 @@ typedef enum anira_hook_source {
  * thread beside the shared slots; under inline execution the inline load, the largest
  * share of a host block's period the inferences that block completes take on the driver
  * thread, over every block of the contract's range (rt_factor * max over the blocks b of
- * P * ceil(b / P) / b, P the anchor's hop: rt_factor * ceil(rho) / rho for a fixed block
- * of rho hops, and for a range from 1 sample the inference time over one sample's
- * period), against the resolved driver_ratio. An estimate at prepare, measured under
- * that moment's load: below the limit a likelihood, above it a certainty. anira owns the
- * thresholds, so every host applies the same rule; an offline render, which does not run
- * against the clock, is never gated by it.
+ * P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a range's two
+ * ends as they are and every whole sample of the finest stream between them, of the
+ * largest hop H, a step of P / H, as the worker latency counts a range's blocks;
+ * rt_factor * ceil(rho) / rho for a fixed block of rho hops, and for a range from 1
+ * sample the inference time over one sample's period), against the resolved
+ * driver_ratio. An estimate at prepare, measured under that moment's load: below the
+ * limit a likelihood, above it a certainty. anira owns the thresholds, so every host
+ * applies the same rule; an offline render, which does not run against the clock, is
+ * never gated by it.
  */
 typedef enum anira_rt_verdict {
     /**
