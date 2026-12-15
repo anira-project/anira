@@ -1289,7 +1289,12 @@ TEST(LatencyCalculatorStep, AnInfeasibleStepIsCappedAtTheLargestBlocksBurst) {
         {.m_hop = 1, .m_units = 4, .m_first = 4, .m_step = 3, .m_last = 14},
         {.m_hop = 3, .m_units = 1, .m_first = 1, .m_step = 5, .m_last = 12},
         {.m_hop = 64, .m_units = 1, .m_first = 33, .m_step = 7, .m_last = 200},
-        {.m_hop = 64, .m_units = 2, .m_first = 1, .m_step = 3, .m_last = 600}};
+        {.m_hop = 64, .m_units = 2, .m_first = 1, .m_step = 3, .m_last = 600},
+        // The largest block a hop past the progression's last: 9 quarter samples (3 hops' burst)
+        // beside 6 (2 hops), and 129 samples beside 70 over hop 64, so a cap taken from the
+        // progression's last block instead of the largest block is short.
+        {.m_hop = 1, .m_units = 4, .m_first = 2, .m_step = 4, .m_last = 9},
+        {.m_hop = 64, .m_units = 1, .m_first = 10, .m_step = 60, .m_last = 129}};
     size_t checked = 0;
     for (const StepRange& range : ranges) {
         const int64_t units_per_hop = range.units_per_hop();
@@ -1357,6 +1362,60 @@ TEST(LatencyCalculatorStep, EndsOfOneBlockAreTheFixedContract) {
         EXPECT_EQ(LatencyCalculator::inline_load_factor(derived, close),
                   LatencyCalculator::inline_load_factor(derived, fixed));
     }
+    // Ends about 1000 hops out, a relative 5e-7 apart, with the step their width (1/2000 hop, a
+    // legal step): one block, 1000 hops, where the whole-sample grid from one hop up (blocks of a
+    // quarter hop to 1000 hops beside the output of hop 4) would ask more of the worker at an
+    // inference of 0.9 hop periods and a driver ratio of 0.5.
+    const capi::HardContract fixed_far = step_contract(1000.0, 1000.0, 0.0, 93.75, 9.6, 0.5);
+    const capi::HardContract close_far = step_contract(1000.0, 1000.0005, 0.0005, 93.75, 9.6, 0.5);
+    EXPECT_FALSE(LatencyCalculator::block_grid(derived, close_far).has_value());
+    capi::HardContract whole_samples = close_far;
+    whole_samples.m_host_block_step = 0.0;
+    for (const uint32_t n : {1U, 2U}) {
+        const LatencyCalculator a(derived, fixed_far, n);
+        const LatencyCalculator b(derived, close_far, n);
+        EXPECT_EQ(b.get_synced_output_latencies(), a.get_synced_output_latencies());
+        EXPECT_EQ(b.get_num_structs(), a.get_num_structs());
+        EXPECT_EQ(b.get_latency_hops_smaller_buffers(), a.get_latency_hops_smaller_buffers());
+        EXPECT_GT(LatencyCalculator(derived, whole_samples, n).get_synced_output_latencies()[0],
+                  a.get_synced_output_latencies()[0])
+            << "the whole-sample grid asks more here: the case tells the two apart";
+        EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, close_far, n + 1, 30.0),
+                  LatencyCalculator::hybrid_delay(derived, fixed_far, n + 1, 30.0));
+        EXPECT_EQ(LatencyCalculator::hybrid_load_factor(derived, close_far, n + 1),
+                  LatencyCalculator::hybrid_load_factor(derived, fixed_far, n + 1));
+    }
+    EXPECT_EQ(LatencyCalculator::inline_load_factor(derived, close_far),
+              LatencyCalculator::inline_load_factor(derived, fixed_far));
+}
+
+// The walk's cost over the widest grid a step allows: blocks from 1/2047 to 512 frames by 2^-20
+// of a frame (2^20 * 2047 units per hop, about 5.4e8 blocks an enumeration would visit). The
+// inline load and hybrid's two figures for k = 1 to 4 take a handful of the walk's visits (the
+// test seam LatencyCalculator::walk_visits), and the smallest block decides: 2047 hops of work per
+// hop of time, a load of 2047.
+TEST(LatencyCalculatorStep, TheWalkOverTheWidestGridTakesAFewVisits) {
+    const capi::Derived derived = streams({1}, {1});
+    const capi::HardContract widest =
+        step_contract(1.0 / 2047.0, 512.0, 1.0 / 1048576.0, 48000.0 / 2048.0, 0.01, 0.5);
+    const std::optional<LatencyCalculator::BlockGrid> grid =
+        LatencyCalculator::block_grid(derived, widest);
+    EXPECT_EQ(grid.value_or(LatencyCalculator::BlockGrid{}).m_hop, int64_t{1048576} * 2047);
+    const uint64_t before = LatencyCalculator::walk_visits();
+    EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, widest), 2047.0);
+    for (const uint32_t k : {1U, 2U, 3U, 4U}) {
+        EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_load_factor(derived, widest, k), 2047.0) << k;
+        const double kappa = LatencyCalculator::hop_periods(derived, widest, 0.01);
+        const auto delay = static_cast<int64_t>(std::ceil((2047.0 * kappa) - 0.5 - 1e-6));
+        EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, widest, k, 0.01),
+                  std::max<int64_t>(delay, 0))
+            << k;
+    }
+    // A build with tests counts (the library gets ANIRA_TEST_SEAMS with them): every figure's ends
+    // and walk, a few blocks a call.
+    const uint64_t visits = LatencyCalculator::walk_visits() - before;
+    EXPECT_GT(visits, 0U) << "the seam counts";
+    EXPECT_LT(visits, 100U) << "an enumeration of the step's blocks would visit about 5.4e8";
 }
 
 // The grid of a step's blocks has at most 2^31 units per hop, and every figure must be
