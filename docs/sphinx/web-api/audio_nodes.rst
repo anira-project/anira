@@ -163,8 +163,8 @@ for every stream's ring), but
 
 * ``ANIRA_MISS_BYPASS`` passes the input through only on the call that carries the anchored
   slot: the other node gets zeros on a miss;
-* the wait credit of ``ANIRA_WAIT_CONTRACT`` (the ``_wait`` forms' budget from the anchored
-  tensor) is never taken for the other call;
+* the driver ratio's wait (its deadline measured on the anchored tensor) is never made for the
+  other call;
 * an ``anira_miss_fn`` is called once per node, each time with one slot, instead of once per
   block with all of them.
 
@@ -220,9 +220,11 @@ Options
    two sources, and a ``setStaticInput`` that meets the callback's store of the AudioParam's
    value stores nothing and throws (``ANIRA_ERROR_CONCURRENT_CALL``).
 ``waitMs``
-   0 (the default): never wait, a live context. Above 0: wait up to this long per quantum for its
-   inference, an offline render; the Workers must run, so ``await context.ready()`` first (a
-   prepare that warms up awaited it already).
+   0 (the default): a live context; a quantum waits only under the handler's driver ratio, and
+   then spins up to that share of the quantum for its inference (``driverRatio`` of the
+   contract, :ref:`usage-ratio-wait`; at 0, the default under worker execution, it never waits).
+   Above 0: wait up to this long per quantum for its inference, an offline render; the Workers
+   must run, so ``await context.ready()`` first (a prepare that warms up awaited it already).
 ``workletModules``
    Modules the context's ``audioWorklet`` loads before the node: the worklet side of the
    handler's JavaScript processor (:doc:`custom_pre_post_processing`), bundled into one file each.

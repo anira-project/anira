@@ -279,7 +279,7 @@ inline anira::ModelConfig mismatched_channels_model() {
 inline anira::ContractHandle explicit_contract(uint32_t block = k_block,
                                                double host_rate = k_rate,
                                                anira_miss_policy on_miss = ANIRA_MISS_BYPASS,
-                                               double wait_ratio = 0.0,
+                                               double driver_ratio = 0.0,
                                                double budget_ms = 5.0,
                                                uint32_t warmup_iterations = 0) {
     anira::Hard hard{.host_block_min = static_cast<double>(block),
@@ -289,7 +289,7 @@ inline anira::ContractHandle explicit_contract(uint32_t block = k_block,
     hard.warmup = ANIRA_WARMUP_FIXED;
     hard.warmup_iterations = warmup_iterations;
     hard.on_miss = on_miss;
-    hard.wait_ratio = wait_ratio;
+    hard.driver_ratio = driver_ratio;
     return anira::ContractHandle(hard);
 }
 
@@ -827,7 +827,7 @@ inline RecordCollector::Record find_record(RecordCollector& collector,
 }
 
 /**
- * @brief A background "audio" thread over one handler: the driving thread of a test whose own
+ * @brief A background "audio" thread over one handler: the driver thread of a test whose own
  * thread does something else meanwhile (a control call, a switch, a table that is replaced)
  *
  * The thread feeds a ramp, one block of `block` samples per call, through the single form of

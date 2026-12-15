@@ -74,7 +74,7 @@ constexpr std::array<Form, 5> k_forms{Form::InPlace,
                                       Form::PushPopMulti};
 
 /// The latency of the bundled gain model under its contract at 512 samples and 48 kHz (a
-/// 5 ms budget, no wait ratio): the closed form of LatencyCalculator, one hop.
+/// 5 ms budget, no driver ratio): the closed form of LatencyCalculator, one hop.
 constexpr uint32_t k_gain_latency = 512U;
 
 /// The plan rows of a prepared handler.

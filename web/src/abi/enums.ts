@@ -450,6 +450,7 @@ export const ANIRA_MAX_RANK = 8
 export const ANIRA_DYNAMIC: bigint = -1n
 export const ANIRA_UNBOUNDED: bigint = -1n
 export const ANIRA_FOURCC = (a: number, b: number, c: number, d: number): number => (a | (b << 8) | (c << 16) | (d << 24)) >>> 0
+export const ANIRA_DRIVER_RATIO_AUTO = -1
 export const ANIRA_THREADS_AUTO = 4294967295
 export const ANIRA_INSTANCES_AUTO = 4294967295
 export const ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK = 1
