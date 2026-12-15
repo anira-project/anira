@@ -68,8 +68,11 @@ export type ProcessorOptions = {
    * an OR of `ANIRA_PHASE_BIT(phase)` over the hooks of pre_process, post_process,
    * before_inference, after_inference and reset that allocate nothing, lock nothing and block on
    * nothing. A Hard contract requires the bit of every pre_process, post_process and reset hook,
-   * which run on the audio thread. Default: those three bits (the C++ default promises nothing;
-   * the web's differs because its usual processor is a JavaScript hook on the audio thread).
+   * which run on the audio thread, and inline execution (`HardContractOptions.execution`) the bit
+   * of a before_inference and an after_inference hook too, which run there under it; under the
+   * default, auto, such a hook without its bit keeps the handler on worker. Default: the first
+   * three bits (the C++ default promises nothing; the web's differs because its usual processor
+   * is a JavaScript hook on the audio thread).
    */
   realtimePhases?: number
 }

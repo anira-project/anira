@@ -12,6 +12,9 @@
 // handle. The driver's wait, anira::Hard::driver_wait's twin, likewise: left out it stays the
 // module's default, ANIRA_WAIT_SPIN_BACKOFF (the setter is never called), given it reaches
 // anira_contract_hard_set_driver_wait as given, and ContractHandle.hardDriverWait sets it on a
+// handle. The execution, anira::Hard::execution's twin, likewise: left out it stays the library's
+// default, ANIRA_EXECUTION_AUTO (the setter is never called), each of the four values reaches
+// anira_contract_hard_set_execution as given, and ContractHandle.hardExecution sets it on a
 // handle. A stand-in module with the few exports the contract calls.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -19,6 +22,7 @@ import { AniraBindings, type AbiModule } from '../src/abi/bindings'
 import {
   ANIRA_DRIVER_RATIO_AUTO,
   anira_edge_class,
+  anira_execution,
   anira_status,
   anira_variant_state,
   anira_wait_strategy,
@@ -30,6 +34,7 @@ const fakes = () => {
   const states: [number, number][] = []
   const ratios: [number, number][] = []
   const waits: [number, number][] = []
+  const executions: [number, number][] = []
   const buffer = new ArrayBuffer(1 << 16)
   const u8 = new Uint8Array(buffer)
   let sp = buffer.byteLength
@@ -65,6 +70,10 @@ const fakes = () => {
       waits.push([contract, wait])
       return anira_status.ANIRA_OK
     },
+    _anira_contract_hard_set_execution: (contract: number, execution: number) => {
+      executions.push([contract, execution])
+      return anira_status.ANIRA_OK
+    },
     _anira_contract_destroy: () => {},
   }
   return {
@@ -73,8 +82,40 @@ const fakes = () => {
     states,
     ratios,
     waits,
+    executions,
   }
 }
+
+test("a Hard contract's execution reaches the setter; left out, AUTO stays", () => {
+  const { abi, executions } = fakes()
+  const options = { hostBlockMin: 128, hostRate: 48000, budgetMs: 2 }
+  ContractHandle.hard({ abi }, options).destroy()
+  assert.deepEqual(executions, [], 'no execution: the setter is not called, AUTO stays')
+  assert.equal(
+    anira_execution.ANIRA_EXECUTION_AUTO,
+    2,
+    "the library's default, as the C enum"
+  )
+
+  const values = [
+    anira_execution.ANIRA_EXECUTION_WORKER,
+    anira_execution.ANIRA_EXECUTION_INLINE,
+    anira_execution.ANIRA_EXECUTION_AUTO,
+    anira_execution.ANIRA_EXECUTION_HYBRID,
+  ]
+  for (const execution of values) {
+    ContractHandle.hard({ abi }, { ...options, execution }).destroy()
+  }
+  assert.deepEqual(
+    executions,
+    values.map((execution) => [77, execution]),
+    'each of the four values as given'
+  )
+  const contract = ContractHandle.hard({ abi }, options)
+  assert.equal(contract.hardExecution(anira_execution.ANIRA_EXECUTION_INLINE), contract)
+  assert.deepEqual(executions[4], [77, anira_execution.ANIRA_EXECUTION_INLINE])
+  contract.destroy()
+})
 
 test("a Hard contract's driver ratio reaches the setter; left out, AUTO stays", () => {
   const { abi, ratios } = fakes()
