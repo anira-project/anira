@@ -114,9 +114,9 @@ jobs:
           - {name: Linux-x86_64-rt, os: ubuntu-24.04, preset: ci-tests-shared, tree: build/ci/tests-shared, sudo: true}
           - {name: Linux-arm64, os: ubuntu-24.04-arm, preset: ci-tests-shared, tree: build/ci/tests-shared}
           - {name: Linux-arm64-rt, os: ubuntu-24.04-arm, preset: ci-tests-shared, tree: build/ci/tests-shared, sudo: true}
-          - {name: macOS-arm64, os: macOS-latest, preset: ci-tests-shared, tree: build/ci/tests-shared}
-          - {name: Windows-x86_64, os: windows-latest, preset: windows-msvc-tests-shared, vcvars: x64, tree: build/ci/windows-msvc-shared}
-          - {name: Windows-arm64, os: windows-11-arm, preset: windows-msvc-tests-shared, vcvars: arm64, tree: build/ci/windows-msvc-shared}
+          - {name: macOS-arm64, os: macos-26, preset: ci-tests-shared, tree: build/ci/tests-shared}
+          - {name: Windows-x86_64, os: windows-2025-vs2026, preset: windows-msvc-tests-shared, vcvars: x64, tree: build/ci/windows-msvc-shared}
+          - {name: Windows-arm64, os: windows-11-vs2026-arm, preset: windows-msvc-tests-shared, vcvars: arm64, tree: build/ci/windows-msvc-shared}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
