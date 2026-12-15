@@ -155,6 +155,7 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
        cmake --build --preset desktop-tests-rtsan
        ctest --preset desktop-tests-rtsan -R '^AbiExecution\.'       # the inline path's cases
        ctest --preset desktop-tests-rtsan -L 'test_clock|test_allocation'
+
 ``desktop-tests-asan``
    AddressSanitizer and UndefinedBehaviorSanitizer, including clang's function sanitizer (hence
    ``no_sanitize("function")`` on the DLPack trampoline of ``src/capi/tensor.cpp``). Set
