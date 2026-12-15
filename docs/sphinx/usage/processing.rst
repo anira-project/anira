@@ -375,9 +375,9 @@ spins on the CPU's pause hint without a sleep.
 
 What the waits cost where, as the backoff probe measured them (:ref:`usage-backoff`):
 
-- **Linux arm64:** a ``BLOCKING`` wait ends late, by about two thirds of its length past a
-  completion and past its deadline alike (0.6 ms on a 1 ms wait): the C++ library's timed
-  semaphore wait overshoots there. A timed ``BLOCKING`` wait keeps its deadline once #281 lands.
+- **Linux arm64:** a ``BLOCKING`` wait ends late, up to about half the wait past a completion
+  and past its deadline alike (0.6 ms on a 1 ms wait, 4.8 ms on a 10 ms one): the C++ library's
+  timed semaphore wait sleeps in steps of half the time left there. A timed ``BLOCKING`` wait keeps its deadline once #281 lands.
 - **libc++ (macOS, iOS, Android):** the C++ library's timed semaphore wait polls with sleeps, which
   a release does not cut short; #281 replaces it as well.
 - **Windows:** every sleep, and a timed wait on a semaphore, ends at the next tick of the system's

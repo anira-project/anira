@@ -297,7 +297,7 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
   ``"blocking"`` or ``"spin_backoff"``): how the driver thread waits for a result, under a driver
   ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
   ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore; until #281
-  a timed wait there can end late (by about two thirds of its length on Linux arm64; with libc++,
+  a timed wait there can end late (up to about half the wait on Linux arm64; with libc++,
   on macOS, iOS and Android, a completion does not cut its sleeps short), and on Windows until
   #282 it ends on the system timer's tick past its deadline. ``ANIRA_WAIT_SPIN_BACKOFF``, the
   default on WebAssembly, polls the inference's completion word with the backoff and never
