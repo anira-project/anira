@@ -277,7 +277,7 @@ needs more calls than the stream is sized for writes a Warning. Over hop 512 at 
 
 .. code-block:: text
 
-    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.70 against the driver ratio 0.50; a call's batch collected up to 1 calls later, an inference thread's pickup of 0.100 ms included; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
+    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, an inference thread's pickup of 0.100 ms included; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
     anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later (an inference thread's pickup of 0.100 ms in its time), budget 30.000 ms, explicit: unmeasured; latency 2048 samples, 16 entries
     anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range completes two hops (host_block_max 512 samples of the anchor: 1 at most)
 

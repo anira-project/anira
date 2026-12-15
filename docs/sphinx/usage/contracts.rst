@@ -327,10 +327,10 @@ driver thread and the inference threads:
 - **The verdict** is the worse of two: a worker's of ``k`` parallel inferences, ``rt_factor / k``
   against 0.75 and 1 (``NOT_REALTIME``: even ``k`` executors cannot keep up, the stream misses), and
   the inline verdict of the driver thread's share against the driver ratio: the largest share of a
-  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops take, over every block
-  the contract allows (comfortable below the ratio, marginal below 1, else the host's callback
-  overruns). Over hop 512 at 48 kHz, blocks of 2048 and ``k = 4`` at the default ratio: a 5 ms
-  inference is comfortable (share 0.12), a 30 ms one marginal (share 0.70, above the ratio, though
+  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops take, each at the
+  latency's inference time (the figure and the pickup margin), over every block the contract allows
+  (comfortable below the ratio, marginal below 1, else the host's callback overruns). Over hop 512 at 48 kHz, blocks of 2048 and ``k = 4`` at the default ratio: a 5 ms
+  inference is comfortable (share 0.12), a 30 ms one marginal (share 0.71, above the ratio, though
   its four parallel inferences keep up). The measurement record prints both loads, the largest
   delay of a call's batch in calls and the inline load, what the driver thread takes when no
   inference thread is free.
