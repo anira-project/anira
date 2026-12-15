@@ -10,9 +10,11 @@
  *   the same samples, at the worker latency, which is longer by the queue term;
  * - the default, ANIRA_EXECUTION_AUTO, takes inline for the promising engine and worker for the
  *   same engine without the flag.
- * The refusals of the web (a forced hybrid, a forced inline over a JavaScript engine) are
- * em_smoke.c's, the driver's spin em_driver_wait.cpp's. Exit code 0 on success; every failed check
- * prints one line.
+ * The refusals of the web (a forced hybrid, a forced inline over a JavaScript engine, the add of a
+ * JavaScript engine's variant beside an inline stream) are em_smoke.c's, the driver's spin
+ * em_driver_wait.cpp's. The build also pins the wasm32 layout of the plan row that the TypeScript
+ * PlanReport reads, its execution included. Exit code 0 on success; every failed check prints one
+ * line.
  */
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
@@ -27,6 +29,34 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+/* The wasm32 layout of the plan row that web/src/PlanReport.ts reads by offset (PLAN_INFO,
+   PLAN_INFO_TAIL), the execution among them: a Tier-2 row has no layout that holds on every
+   target (its pointers are 4 bytes here, 8 on a 64-bit target), so abi/layout-0.txt does not list
+   it, and a field that moves fails this build instead of the package's rows. */
+#define INLINE_PLAN_FIELD(field, offset) \
+    _Static_assert(offsetof(anira_plan_info, field) == (offset), "PlanReport.ts reads " #field)
+_Static_assert(sizeof(anira_plan_info) == 128u, "PlanReport.ts strides 128 bytes");
+INLINE_PLAN_FIELD(variant, 4u);
+INLINE_PLAN_FIELD(engine, 8u);
+INLINE_PLAN_FIELD(provider, 12u);
+INLINE_PLAN_FIELD(engine_id, 16u);
+INLINE_PLAN_FIELD(budget_ms, 24u);
+INLINE_PLAN_FIELD(engine_flags, 32u);
+INLINE_PLAN_FIELD(provider_id, 40u);
+INLINE_PLAN_FIELD(memory_kind, 44u);
+INLINE_PLAN_FIELD(warmup_iterations, 48u);
+INLINE_PLAN_FIELD(measured_ms, 56u);
+INLINE_PLAN_FIELD(median_ms, 64u);
+INLINE_PLAN_FIELD(warmup_outcome, 72u);
+INLINE_PLAN_FIELD(rt_parallel, 76u);
+INLINE_PLAN_FIELD(rt_factor, 80u);
+INLINE_PLAN_FIELD(rt_verdict, 88u);
+INLINE_PLAN_FIELD(state, 96u);
+INLINE_PLAN_FIELD(before_inference_ms, 104u);
+INLINE_PLAN_FIELD(after_inference_ms, 112u);
+INLINE_PLAN_FIELD(hook_source, 120u);
+INLINE_PLAN_FIELD(execution, 124u);
 
 #define INLINE_BLOCK 128u
 #define INLINE_HOP 512u

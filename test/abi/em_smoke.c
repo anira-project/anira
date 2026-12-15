@@ -6,7 +6,10 @@
  * the inference queue itself with anira_inference_thread_execute, catches a throwing hook in the
  * trampoline, and receives a log record through the JavaScript log hook; a forced hybrid
  * execution is refused at prepare (#260), and so is a forced inline over the JavaScript engine
- * (#259), which auto runs on the inference threads. Exit code 0 on success; every failed check
+ * (#259), which auto runs on the inference threads. Beside a stream whose inline execution
+ * ANIRA_EXECUTION_AUTO chose (a C engine of the module with the real-time promise), an added
+ * variant on the JavaScript engine is refused too, whatever flags that engine declared: it could
+ * only run inline, on the driver thread. Exit code 0 on success; every failed check
  * prints one line.
  */
 #include <anira/abi/config.h>
@@ -35,6 +38,7 @@
 #define SMOKE_ENGINE_ID "org.anira-test.js-double"
 #define SMOKE_QUERY_KEY 8u
 #define SMOKE_QUERY_ID "org.anira-test.js-query"
+#define SMOKE_C_ENGINE_ID "org.anira-test.c-copy-promised"
 
 /* The EM_JS macros end their own declarations: no semicolon follows them (-pedantic). */
 EM_JS_DEPS(anira_em_smoke, "$UTF8ToString")
@@ -113,8 +117,8 @@ static void check_throwing_hook(void) {
     check(smoke_count("reported") == 1u, "one console report for the three throws");
 }
 
-#define SMOKE_MODEL_JSON(path)                                                           \
-    "{\"models\": [{\"engine\": \"" SMOKE_ENGINE_ID "\", \"path\": \"" path              \
+#define SMOKE_MODEL_JSON_ON(engine, path)                                                \
+    "{\"models\": [{\"engine\": \"" engine "\", \"path\": \"" path                       \
     "\"}],"                                                                              \
     " \"inputs\": [{\"name\": \"in\", \"dtype\": \"float32\", \"role\": \"streamed\","   \
     " \"axes\": [[\"batch\", 1], [\"channel\", 1], [\"time\", 128]],"                    \
@@ -122,6 +126,7 @@ static void check_throwing_hook(void) {
     " \"outputs\": [{\"name\": \"out\", \"dtype\": \"float32\", \"role\": \"streamed\"," \
     " \"axes\": [[\"batch\", 1], [\"channel\", 1], [\"time\", 128]],"                    \
     " \"window\": {\"min\": 128, \"max\": 128}}]}"
+#define SMOKE_MODEL_JSON(path) SMOKE_MODEL_JSON_ON(SMOKE_ENGINE_ID, path)
 
 static anira_model_config* model_of(const char* json, size_t size, anira_error* err) {
     anira_model_config* model = NULL;
@@ -535,6 +540,119 @@ static void check_pipeline(void) {
     anira_context_config_destroy(config);
 }
 
+/* A C engine of the module that promises real-time safety: output 0 is input 0. */
+static anira_status ANIRA_CALL promised_copy_engine(const anira_engine_ctx* ctx,
+                                                    void* prepared,
+                                                    void* user_data) {
+    (void)prepared;
+    (void)user_data;
+    if (ctx->num_inputs == 0u || ctx->num_outputs == 0u) { return ANIRA_OK; }
+    const float* in = anira_tensor_data_f32(&ctx->inputs[0]);
+    float* out = anira_tensor_data_f32(&ctx->outputs[0]);
+    if (in == NULL || out == NULL) { return ANIRA_ERROR_ENGINE; }
+    const size_t count = anira_tensor_num_elements(&ctx->outputs[0]);
+    for (size_t i = 0; i < count; ++i) { out[i] = in[i]; }
+    return ANIRA_OK;
+}
+
+/* ANIRA_EXECUTION_AUTO takes inline over the C engine (its promise, and an explicit budget far
+   below the block's period). An add keeps the execution, so a variant on the JavaScript engine,
+   which declares ANIRA_ENGINE_FLAG_REALTIME_SAFE too, would run inline on the driver thread,
+   which the JavaScript engine's registry does not reach (#259): the add is refused with
+   ANIRA_ERROR_NOT_SUPPORTED naming the engine, the handler keeps its one plan and its execution,
+   and no record is written. */
+static void check_auto_inline_refuses_a_javascript_variant(void) {
+    static const char k_c_json[] = SMOKE_MODEL_JSON_ON(SMOKE_C_ENGINE_ID, "never-opened.bin");
+    anira_error err = ANIRA_ERROR_INIT;
+    anira_context_config* config = NULL;
+    anira_context* context = NULL;
+    check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
+    check_status(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
+                 NULL,
+                 "anira_context_config_set_threads");
+    check_status(anira_context_config_set_log_level(config, ANIRA_LOG_WARNING),
+                 NULL,
+                 "anira_context_config_set_log_level");
+    check_status(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
+                 NULL,
+                 "anira_context_config_set_log_drain");
+    check_status(anira_context_create(config, &context, &err), &err, "anira_context_create");
+    anira_model_config* on_c = model_of(k_c_json, sizeof k_c_json - 1, &err);
+    anira_model_config* on_js = smoke_model(&err);
+    anira_pipeline* pipeline = NULL;
+    check_status(anira_pipeline_create(&pipeline, &err), &err, "anira_pipeline_create");
+    const anira_model_config* variants[1] = {on_c};
+    check_status(anira_pipeline_add_inference(pipeline, variants, 1, NULL, 0, &err),
+                 &err,
+                 "anira_pipeline_add_inference");
+    anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+    desc.flags = ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL | ANIRA_ENGINE_FLAG_REALTIME_SAFE;
+    desc.process = promised_copy_engine;
+    anira_custom_engine* engine = NULL;
+    check_status(anira_custom_engine_create(SMOKE_C_ENGINE_ID, &desc, &engine, &err),
+                 &err,
+                 "anira_custom_engine_create");
+    check_status(anira_pipeline_add_engine(pipeline, engine, &err),
+                 &err,
+                 "anira_pipeline_add_engine");
+    check_status(anira_em_pipeline_add_js_engine(
+                     pipeline,
+                     SMOKE_ENGINE_ID,
+                     SMOKE_ENGINE_KEY,
+                     0,
+                     ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL | ANIRA_ENGINE_FLAG_REALTIME_SAFE,
+                     NULL,
+                     NULL,
+                     &err),
+                 &err,
+                 "anira_em_pipeline_add_js_engine");
+    anira_handler* handler = NULL;
+    check_status(anira_handler_create(context, pipeline, &handler, &err),
+                 &err,
+                 "anira_handler_create");
+    anira_contract* contract = NULL;
+    check_status(anira_contract_create_hard(SMOKE_BLOCK, SMOKE_BLOCK, 48000.0, &contract, &err),
+                 &err,
+                 "anira_contract_create_hard");
+    check_status(anira_contract_hard_set_budget(contract, ANIRA_BUDGET_EXPLICIT, 0.1),
+                 NULL,
+                 "anira_contract_hard_set_budget");
+    check_status(anira_contract_hard_set_warmup(contract, ANIRA_WARMUP_FIXED, 0),
+                 NULL,
+                 "anira_contract_hard_set_warmup");
+    check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
+    check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_INLINE,
+          "auto takes inline over a C engine of the module that promises it");
+
+    anira_em_set_log_hook(1u);
+    uint32_t variant = 77u;
+    err = ANIRA_ERROR_INIT;
+    check(anira_handler_add_variant(handler, on_js, &variant, &err) == ANIRA_ERROR_NOT_SUPPORTED,
+          "the add of a JavaScript engine's variant beside an auto-chosen inline stream is "
+          "refused");
+    anira_em_set_log_hook(0u);
+    check(strstr(err.message, SMOKE_ENGINE_ID) != NULL && strstr(err.message, "inline") != NULL,
+          "the refusal names inline and the JavaScript engine");
+    check(strstr(err.message, "as ANIRA_EXECUTION_AUTO chose") != NULL &&
+              strstr(err.message, "ANIRA_EXECUTION_WORKER") != NULL,
+          "the refusal says auto chose inline and names the worker prepare as a remedy");
+    check(variant == 77u, "a refused add hands out no index");
+    check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_INLINE,
+          "the handler keeps its execution");
+    check(anira_plan_report_num_plans(anira_handler_plan_report(handler)) == 1u,
+          "the handler keeps its one plan");
+    check(smoke_count("autoJavaScript") == 0u, "a refused add writes no record of its plans");
+
+    anira_handler_destroy(handler);
+    anira_contract_destroy(contract);
+    anira_custom_engine_destroy(engine);
+    anira_pipeline_destroy(pipeline);
+    anira_model_config_destroy(on_js);
+    anira_model_config_destroy(on_c);
+    anira_context_destroy(context);
+    anira_context_config_destroy(config);
+}
+
 /* A record of the core reaches the registry's log while the hook is registered, none after. */
 static void check_log_hook(void) {
     anira_em_set_log_hook(1u);
@@ -553,6 +671,7 @@ int main(void) {
                      (uint32_t)offsetof(anira_log_record, message));
     check_throwing_hook();
     check_pipeline();
+    check_auto_inline_refuses_a_javascript_variant();
     check_log_hook();
     printf("%s: %d failed check(s)\n", s_failures == 0 ? "PASSED" : "FAILED", s_failures);
     return s_failures == 0 ? 0 : 1;

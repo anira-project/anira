@@ -33,6 +33,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "../utils/RtLatch.h"
+#include "../utils/ThreadIdentity.h"
 #include "CompletionWord.h"
 #include "FigureKey.h"
 #include "InferenceThread.h"
@@ -65,27 +66,28 @@ namespace detail {
 /// engine's init or load that ends the process from inside anira_handler_prepare. Such a call
 /// never resumes, so the state is that thread's alone, and a wait for the lock would never end;
 /// lock_unless_held() is what the exit paths take instead. try_lock() answers false to the
-/// holder (std::mutex's is undefined there).
+/// holder (std::mutex's is undefined there). The holder is a ThreadIdentity, which tells a Wasm
+/// Worker and the audio worklet from nobody (their std::thread::id is the id of no thread).
 class LifecycleMutex {
 public:
     void lock() {
         m_mutex.lock();
-        m_owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        m_owner.store(this_thread_identity(), std::memory_order_relaxed);
     }
     bool try_lock() {
         if (held_by_this_thread() || !m_mutex.try_lock()) { return false; }
-        m_owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        m_owner.store(this_thread_identity(), std::memory_order_relaxed);
         return true;
     }
     void unlock() {
-        m_owner.store(std::thread::id{}, std::memory_order_relaxed);
+        m_owner.store(ThreadIdentity{}, std::memory_order_relaxed);
         m_mutex.unlock();
     }
 
     /// Whether the calling thread holds the lock: exact for the caller, since only the holder
     /// writes its own id and clears it before it lets go.
     bool held_by_this_thread() const noexcept {
-        return m_owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+        return m_owner.load(std::memory_order_relaxed) == this_thread_identity();
     }
 
     /// The lock of an exit path: taken, or left alone (not owned) when the calling thread holds
@@ -98,7 +100,7 @@ public:
 
 private:
     std::mutex m_mutex;
-    std::atomic<std::thread::id> m_owner{};
+    std::atomic<ThreadIdentity> m_owner{};
 };
 
 }  // namespace detail
