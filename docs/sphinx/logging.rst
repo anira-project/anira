@@ -265,17 +265,21 @@ entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
 **What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the
-execution it resolved and why, ahead of the records above: inline, where every promise is there
+execution it resolved and why, ahead of the build's records: inline, where every promise is there
 and every plan's inline load is below the ratio, or worker, naming the first promise or plan that
-kept it from inline and whether anything was built inline first (when the figure index lacked a
-plan's inline figure, the inline build's pass measured it, and a plan that did not fit made the
-prepare build the handler again as worker; a second record then says so):
+kept it from inline (a plan by its entry, its variant in a pipeline of several and its backend)
+and whether anything was built inline first. A figure known before the build (the explicit
+budget, or the model's figure from an earlier prepare) that does not fit decides worker with
+nothing built inline. Where the figure index lacked a plan's inline figure, the inline build's
+pass measured it; a plan whose pass figure did not fit made the prepare build the handler again
+as worker, and the one record, worker's, says so:
 
 .. code-block:: text
 
-    anira_handler_prepare: execution auto resolves to worker: plan 0 (models[0] on onnxruntime) runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; nothing is built inline
+    anira_handler_prepare: execution auto resolves to worker: models[0] on onnxruntime runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; nothing is built inline
     anira_handler_prepare: execution auto resolves to worker: every plan: inline load 240.00, not below the driver ratio 0.50 (the explicit budget, 5.000 ms per inference); nothing is built inline
-    anira_handler_prepare: execution auto resolves to worker: plan 0 (models[0] on anira.v2.custom): inline load 2.40, not below the driver ratio 0.50 (the inline pass's figure, 0.050 ms per inference); built again as worker
+    anira_handler_prepare: execution auto resolves to worker: models[0] on anira.v2.custom: inline load 2.40, not below the driver ratio 0.50 (the model's figure, 0.050 ms per inference); nothing is built inline
+    anira_handler_prepare: execution auto resolves to worker: models[1] of variants[1] on my.engine: inline load 2.40, not below the driver ratio 0.50 (the inline pass's figure, 0.050 ms per inference); built again as worker
     anira_handler_prepare: execution auto resolves to inline: every plan's engine and every filled inference hook promise real-time safety, and every plan's inline load is below the driver ratio 0.50 (0.47 at most)
 
 **The hooks' times.** A plan whose row has hook times (``anira_plan_info.hook_source`` other than
