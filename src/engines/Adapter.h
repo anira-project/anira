@@ -515,8 +515,8 @@ private:
     /// Prepared::run_claimed; this loop serves the callers that run a shared call themselves
     /// (the engine room's tests drive it from several threads). While every slot is busy it waits
     /// with the backoff of the inference thread's loop (src/utils/Backoff.h: spins, pause
-    /// hints, then a yield and a 100 us sleep per pass), and gives up once `stop` says the
-    /// thread is being stopped, so a pool's join never waits on a thread that waits for a
+    /// hints, then a sleep per pass that grows to the schedule's cap), and gives up once `stop`
+    /// says the thread is being stopped, so a pool's join never waits on a thread that waits for a
     /// slot another thread holds. ANIRA_ERROR_INVALID_STATE, and no engine call, on a model
     /// without a shared slot and when it gave up.
     anira_status claim_and_run(Prepared& prepared,

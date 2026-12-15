@@ -985,6 +985,18 @@ struct Hard {
     /// under inline execution a plan is comfortable while its inferences take less than that
     /// share of a block's period. The 2.x blocking_ratio.
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
+    /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the
+    /// contract file's "driver_wait"): under a driver_ratio above 0, in the _wait entries, the
+    /// non-real-time mode and the warm-up passes of prepare and add_variant (on the thread that
+    /// calls them). ANIRA_WAIT_BLOCKING asleep on the inference's semaphore (a timed wait ends
+    /// as late as the platform's timed semaphore wait: on Linux arm64, with libc++ and on
+    /// Windows later than its deadline; the usage guide lists the limits), and
+    /// ANIRA_WAIT_SPIN_BACKOFF polling with the backoff, never past the deadline.
+    /// std::nullopt, the default, leaves the platform's default: BLOCKING natively,
+    /// SPIN_BACKOFF on WebAssembly, where a BLOCKING that is set resolves to SPIN_BACKOFF at
+    /// prepare with an Info record. The inference threads' wait for work is the context's
+    /// (ContextConfig::threads). ContractHandle::hard() reads the stored strategy back.
+    std::optional<anira_wait_strategy> driver_wait{};
     /// The ring dtype per Streamed tensor by canonical name (anira_contract_hard_set_ring_dtype;
     /// the spec's dtype for every tensor not named): the element type of the host's samples, set
     /// only where it differs from the model's and a converting processor goes with it.
@@ -1066,6 +1078,11 @@ inline anira_contract* mint(const Hard& hard) {
               "anira_contract_hard_set_execution");
         check(anira_contract_hard_set_driver_ratio(contract, hard.driver_ratio),
               "anira_contract_hard_set_driver_ratio");
+        // Unset keeps the platform's default, which the header does not name: no setter call.
+        if (hard.driver_wait) {
+            check(anira_contract_hard_set_driver_wait(contract, *hard.driver_wait),
+                  "anira_contract_hard_set_driver_wait");
+        }
         for (const auto& [name, dtype] : hard.ring_dtypes) {
             check(anira_contract_hard_set_ring_dtype(contract, name.c_str(), dtype),
                   "anira_contract_hard_set_ring_dtype");
@@ -1257,6 +1274,13 @@ public:
                       "anira_contract_hard_set_driver_ratio");
         return *this;
     }
+    /// How the driver thread waits (anira_contract_hard_set_driver_wait):
+    /// ANIRA_WAIT_BLOCKING or ANIRA_WAIT_SPIN_BACKOFF; see Hard::driver_wait.
+    ContractHandle& hard_driver_wait(anira_wait_strategy wait) {
+        detail::check(anira_contract_hard_set_driver_wait(m_contract, wait),
+                      "anira_contract_hard_set_driver_wait");
+        return *this;
+    }
     /// The state of a variant switch (anira_contract_hard_set_variant_state); see
     /// Hard::variant_state.
     ContractHandle& hard_variant_state(anira_variant_state state) {
@@ -1362,6 +1386,10 @@ public:
                       "anira_contract_hard_execution");
         detail::check(anira_contract_hard_driver_ratio(m_contract, &out.driver_ratio),
                       "anira_contract_hard_driver_ratio");
+        anira_wait_strategy driver_wait = ANIRA_WAIT_BLOCKING;
+        detail::check(anira_contract_hard_driver_wait(m_contract, &driver_wait),
+                      "anira_contract_hard_driver_wait");
+        out.driver_wait = driver_wait;
         const uint32_t num_ring_dtypes = anira_contract_hard_num_ring_dtypes(m_contract);
         for (uint32_t i = 0; i < num_ring_dtypes; ++i) {
             const char* name = nullptr;
@@ -1922,7 +1950,9 @@ public:
         return *this;
     }
 
-    /// The thread pool: ANIRA_THREADS_AUTO sizes it, 0 means the host brings its threads.
+    /// The thread pool: ANIRA_THREADS_AUTO sizes it, 0 means the host brings its threads; `wait`
+    /// is how an idle inference thread waits for work (the driver thread's waits follow the
+    /// contract's Hard::driver_wait).
     ContextConfig& threads(uint32_t num_threads,
                            anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF) {
         detail::check(anira_context_config_set_threads(m_config, num_threads, wait),
@@ -4048,7 +4078,9 @@ private:
  * or ANIRA_WAIT_FOREVER; any other negative value or NaN is ANIRA_ERROR_INVALID_ARGUMENT); they
  * are not nonblocking. A finite timeout counts from the start of the call and ends once the
  * call's block is deliverable (a call without a Streamed output: once the inferences it
- * submitted are collected); ANIRA_WAIT_FOREVER collects every inference in flight.
+ * submitted are collected); ANIRA_WAIT_FOREVER collects every inference in flight. Every such
+ * wait follows the contract's Hard::driver_wait: asleep on the inference's semaphore (BLOCKING,
+ * the native default) or polling with the backoff (SPIN_BACKOFF, WebAssembly's).
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,

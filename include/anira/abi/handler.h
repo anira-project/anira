@@ -160,9 +160,10 @@ typedef struct anira_plan_slot {
      */
     uint32_t allocate_class;
     /**
-     * anira_wait_strategy: how a completion on this edge is waited for; on a host edge the
-     * strategy the core runs, which is the first context's or session's (see the file comment
-     * of anira/abi/context.h), not necessarily this handler's context's request.
+     * anira_wait_strategy: how the driver thread waits for a completion on this edge, the
+     * handler's driver_wait as the last prepare resolved it
+     * (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference
+     * threads' wait for work is the context's and is reported by anira_context_config_threads.
      */
     uint32_t wait_strategy;
     /**
@@ -1453,8 +1454,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * only until the block is deliverable, as a _wait twin with a finite timeout waits
  * (anira_handler_process_wait); the latency (anira_handler_get_latency) is sized for
  * that wait, so a block the inference completes within it is delivered and not missed.
- * The wait follows the chunks' completion words, runs outside RealtimeSanitizer's scope
- * (the wait alone; the non-real-time mode's wait is not exempt), and is bounded by its
+ * The wait follows the chunks' completion words by the contract's driver_wait
+ * (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the
+ * wait alone; the non-real-time mode's wait is not exempt), and is bounded by its
  * deadline whether or not an inference thread is inside its loop: a host thread that
  * lends itself through anira_inference_thread_execute may complete the block meanwhile
  * (on a context that starts no inference threads of its own anira_handler_prepare logs a
@@ -1903,20 +1905,21 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  * that collects it. A call that requests no Streamed output (a _multi form that pops
  * nothing, a model without a Streamed output) waits until the inferences it submitted
  * itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this
- * call's included. Each inference is waited for on its completion word: asleep on its
- * semaphore when the resolved driver_ratio is above 0, else polling the word with a
- * backoff whose every sleep ends at the deadline at the latest. A block not completed at
- * the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED.
- * Without an inference thread inside its loop (anira_inference_thread_run_loop, or the
- * core's pool) the call does what the ANIRA_NONBLOCKING entry does, records
- * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
- * leaving during a wait is noticed within 10 ms. A host that pumps
- * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
- * entries. Accepts a planar tensor. Legal from the driver thread only if the host
- * accepts a wait there; on WebAssembly every wait spins. Whatever thread calls it is the
- * handler's driver thread for the length of the call, the wait included: a _wait twin
- * never overlaps another driver-thread entry or _wait twin of the same handler
- * (ANIRA_ERROR_CONCURRENT_CALL).
+ * call's included. Each inference is waited for on its completion word by the contract's
+ * driver_wait (anira_contract_hard_set_driver_wait): asleep on its semaphore under
+ * ANIRA_WAIT_BLOCKING, the native default, or polling the word with a backoff whose
+ * every sleep ends at the deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block
+ * not completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry,
+ * ANIRA_MISSED. Without an inference thread inside its loop
+ * (anira_inference_thread_run_loop, or the core's pool) the call does what the
+ * ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
+ * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
+ * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not
+ * counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from
+ * the driver thread only if the host accepts a wait there; on WebAssembly every wait
+ * spins. Whatever thread calls it is the handler's driver thread for the length of the
+ * call, the wait included: a _wait twin never overlaps another driver-thread entry or
+ * _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
  * @param handler The handler.
  * @param in The input block of in_slot, as in anira_handler_process.
  * @param in_slot The slot of in: the tensor's position in the model config's input list; a

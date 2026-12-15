@@ -4,7 +4,6 @@
 #include <anira/abi/status.h>
 #include <tanh/core/threading/Thread.h>
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -42,6 +41,11 @@ std::atomic<unsigned int> s_num_loop_active{0};
 // to its end (process_dequeued_inference), idle threads none, and a job on a wait list one from
 // its push until a thread takes it (until it is run or given up). The unload hook waits on it.
 std::atomic<unsigned int> s_num_in_flight{0};
+// Process-wide counts of the waits of idle threads for work, by strategy (test seams,
+// InferenceThread::num_blocking_waits / num_spin_waits): one per wait on the job queue's
+// semaphore, one per backoff whose first look found no job.
+std::atomic<uint64_t> s_num_blocking_waits{0};
+std::atomic<uint64_t> s_num_spin_waits{0};
 #ifdef __EMSCRIPTEN__
 // The active count on WebAssembly: threads between start() and stop(), maintained on the
 // main instance, since the Worker enters run_loop() asynchronously (see
@@ -70,8 +74,10 @@ constexpr double k_worker_stop_timeout_ms = 5000.0;
 
 namespace scheduler {
 
-InferenceThread::InferenceThread(InferenceQueue& next_inference, anira_wait_strategy wait_strategy)
-    : m_next_inference(next_inference), m_wait_strategy(wait_strategy) {}
+InferenceThread::InferenceThread(InferenceQueue& next_inference,
+                                 anira_wait_strategy wait_strategy,
+                                 const detail::BackoffSchedule& backoff)
+    : m_next_inference(next_inference), m_wait_strategy(wait_strategy), m_backoff(backoff) {}
 
 InferenceThread::~InferenceThread() {
     stop();
@@ -207,6 +213,14 @@ unsigned int InferenceThread::get_num_loop_active() {
     return s_num_loop_active.load(std::memory_order::acquire);
 }
 
+uint64_t InferenceThread::num_blocking_waits() noexcept {
+    return s_num_blocking_waits.load(std::memory_order::relaxed);
+}
+
+uint64_t InferenceThread::num_spin_waits() noexcept {
+    return s_num_spin_waits.load(std::memory_order::relaxed);
+}
+
 bool InferenceThread::any_loop_active() noexcept {
     // A relaxed read: the waits re-check between poll iterations, so a thread leaving the
     // loop is seen at the next check.
@@ -263,17 +277,15 @@ void InferenceThread::run_loop() {
     }
 #endif
     while (!should_exit()) {
-        constexpr std::array<int, 2> k_iterations = {detail::Backoff::k_immediate,
-                                                     detail::Backoff::k_paused};
-        // The times for the exponential backoff. The first retries try to dequeue at once, the
-        // next ones wait approximately 100ns each. Beyond that, the thread yields and sleeps
-        // for 100us.
+        // The wait for one job by the thread's backoff schedule (m_backoff, the library's
+        // detail::k_backoff_schedule for every thread anira makes), which starts over after
+        // every job.
         //
         // Last resort: nothing below may throw (a failed inference is handled inside
         // process_dequeued_inference), but an exception that still reaches the loop must not
         // end the thread through tanh-lib's thread-body handler. Logged once per prepare.
         try {
-            exponential_backoff(k_iterations);
+            exponential_backoff();
         } catch (const std::exception& e) {
             ANIRA_LOG_RT_ERROR_ONCE(RtSite::InferenceThreadBodyThrew,
                                     log_group::k_scheduler,
@@ -302,6 +314,7 @@ void InferenceThread::run_loop_blocking() {
     while (!should_exit()) {
         // The same last resort as run_loop()'s polling loop.
         try {
+            s_num_blocking_waits.fetch_add(1, std::memory_order::relaxed);
             if (m_next_inference.wait_dequeue_timed(m_inference_data, k_exit_check_interval_us)) {
                 process_dequeued_inference();
             }
@@ -320,10 +333,11 @@ void InferenceThread::run_loop_blocking() {
 }
 #endif
 
-void InferenceThread::exponential_backoff(std::array<int, 2> iterations) {
-    // The schedule is the shared one of src/utils/Backoff.h (the engine room's claim loop
-    // waits with it too): immediate retries, paused ones, then a yield and a sleep per retry.
-    detail::Backoff backoff(iterations[0], iterations[1]);
+void InferenceThread::exponential_backoff() {
+    // The thread's schedule (src/utils/Backoff.h; the library's is the one the engine room's
+    // claim loop waits with too): immediate retries, paused ones, then a sleep per retry.
+    detail::Backoff backoff(m_backoff);
+    bool counted = false;
     while (!should_exit()) {
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // Read before the dequeue: an enqueue after it bumps the word, so the park below
@@ -331,9 +345,13 @@ void InferenceThread::exponential_backoff(std::array<int, 2> iterations) {
         const uint32_t seen = s_wake.load(std::memory_order::acquire);
 #endif
         if (execute()) { return; }
+        if (!counted) {
+            s_num_spin_waits.fetch_add(1, std::memory_order::relaxed);
+            counted = true;
+        }
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // WebAssembly: the last phase parks on the wake word, bounded, instead of the Backoff's
-        // own last phase (a wait nobody ends before its 100 us): an enqueue or a stop ends this
+        // own last phase (a wait nobody ends before its sleep): an enqueue or a stop ends this
         // one at once. Only a Worker runs run_loop(): the worklet and the main thread, which
         // may not wait, never get here.
         if (backoff.in_last_phase()) {

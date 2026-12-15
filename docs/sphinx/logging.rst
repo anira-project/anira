@@ -259,7 +259,9 @@ model of 0.05 ms is not real-time at 48 kHz, one sample's period being 20.8 µs:
 
 A forced inline prepare whose engines do not set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` writes one
 Warning naming those plans (``execution inline on an engine without
-ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``). Set the context's
+ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``), and so does an
+``anira_handler_add_variant`` of an inline handler for the plans it adds, its record opened by the
+entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
 **What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the

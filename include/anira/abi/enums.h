@@ -592,7 +592,8 @@ typedef enum anira_execution {
      * and the call's success path reads no clock; the latency drops the queue term. The call
      * takes its inferences' time on the host's thread, which the plan's verdict measures
      * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
-     * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare.
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
+     * anira_handler_add_variant that adds such plans.
      */
     ANIRA_EXECUTION_INLINE = 1,
     /**
@@ -697,11 +698,26 @@ typedef enum anira_gl_threads {
 } anira_gl_threads;
 
 /**
- * @brief How idle inference threads wait; the v2 WaitStrategy.
+ * @brief How a thread waits, the v2 WaitStrategy, under two settings: the context's
+ * (anira_context_config_set_threads) is how an idle inference thread waits for work, and
+ * nothing else; the Hard contract's driver_wait (anira_contract_hard_set_driver_wait) is
+ * how the driver thread waits for a result.
  */
 typedef enum anira_wait_strategy {
-    ANIRA_WAIT_SPIN_BACKOFF = 0,  /**< Spin with backoff (default). */
-    ANIRA_WAIT_BLOCKING = 1,  /**< Block on a semaphore. */
+    /**
+     * Polling with a backoff: a few retries at once, then retries behind a CPU pause hint, then
+     * a sleep before every retry (the measured schedule of the usage guide); a driver thread's
+     * wait never sleeps past its deadline, and on WebAssembly it spins without a sleep. The
+     * context's default, and driver_wait's on WebAssembly.
+     */
+    ANIRA_WAIT_SPIN_BACKOFF = 0,
+    /**
+     * Asleep on a semaphore: an idle inference thread on the job queue's, which every submit
+     * signals; the driver thread on the chunk's, which a completion releases only for a
+     * registered waiter. driver_wait's default natively; on WebAssembly neither the driver
+     * thread nor an inference thread blocks.
+     */
+    ANIRA_WAIT_BLOCKING = 1,
     ANIRA_WAIT_STRATEGY_FORCE32 = 0x7fffffff
 } anira_wait_strategy;
 
@@ -1102,9 +1118,10 @@ typedef enum anira_phase {
  * promise, and the promise says nothing about how long a call takes. Reported in
  * anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its
  * engine's calls on the driver thread: one without the flag runs there all the same when
- * the contract forces it, with a Warning at prepare and its calls outside
- * RealtimeSanitizer's scope. ANIRA_EXECUTION_AUTO chooses inline only for a handler
- * whose every plan's engine sets it. No built-in engine sets it.
+ * the contract forces it, with a Warning at prepare and at an anira_handler_add_variant
+ * that adds such plans, and its calls outside RealtimeSanitizer's scope.
+ * ANIRA_EXECUTION_AUTO chooses inline only for a handler whose every plan's engine sets
+ * it. No built-in engine sets it.
  */
 #define ANIRA_ENGINE_FLAG_REALTIME_SAFE 2u
 

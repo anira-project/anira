@@ -109,8 +109,23 @@ struct ModelEntry {
     }
 };
 
+/// Whether the driver thread may block or sleep in a wait for a result: natively it may; on
+/// WebAssembly it is the audio worklet or the page's main thread, and neither may. The one place
+/// the platform decides it: driver_wait's default (k_default_driver_wait), the prepare's
+/// resolution (resolved_driver_wait) and the wait itself (Core::wait_for_chunk) read it.
+#ifdef __EMSCRIPTEN__
+inline constexpr bool k_driver_may_block = false;
+#else
+inline constexpr bool k_driver_may_block = true;
+#endif
+
+/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING where
+/// the driver thread may block, SPIN_BACKOFF where it may not (WebAssembly).
+inline constexpr anira_wait_strategy k_default_driver_wait =
+    k_driver_may_block ? ANIRA_WAIT_BLOCKING : ANIRA_WAIT_SPIN_BACKOFF;
+
 /// The Hard (real-time) half of a contract: the host blocks, the budget, the warmup, the miss
-/// policy and the driver ratio, which the session reads by reference.
+/// policy, the driver ratio and the driver's wait, which the session reads by reference.
 /// Namespace-level (not nested in anira_contract): clang parses a nested class's default
 /// member initializers only once the enclosing class is complete, which would leave
 /// std::variant without a default constructor.
@@ -141,6 +156,11 @@ struct HardContract {
     /// snapshot holds what its prepare resolved, WORKER or INLINE, which the session reads
     /// (SessionElement::on_driver_thread) and an added variant keeps.
     anira_execution m_execution = ANIRA_EXECUTION_AUTO;
+    /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the JSON
+    /// key "driver_wait"): the platform's default (k_default_driver_wait) until a setter or a
+    /// contract file sets it. The handler's snapshot holds it resolved (resolved_driver_wait),
+    /// which Core::wait_for_chunk reads through the session and the plan slots report.
+    anira_wait_strategy m_driver_wait = k_default_driver_wait;
     /// What the model's state is when the stream moves to a plan of another variant
     /// (anira_contract_hard_set_variant_state, the JSON key "variant_state"): FRESH, the
     /// default, re-initialises the declared State pairs and resets the plan's exclusive engine
@@ -197,6 +217,18 @@ bool valid_execution(anira_execution execution) noexcept;
 inline bool runs_on_driver_thread(const HardContract& hard) noexcept {
     return hard.m_execution == ANIRA_EXECUTION_INLINE;
 }
+
+/// The rule of an anira_wait_strategy, shared by the two setters that take one (the context's,
+/// anira_context_config_set_threads, and anira_contract_hard_set_driver_wait) and the validator:
+/// SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two strategies by
+/// word (json.cpp's k_waits), so a file holds nothing else.
+bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
+
+/// What a prepare resolves a contract's driver_wait to, the value its snapshot holds: the
+/// contract's strategy where the driver thread may block (k_driver_may_block); SPIN_BACKOFF where
+/// it may not (WebAssembly: a BLOCKING there is always one the host set, which the prepare logs
+/// as Info).
+anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
 /// The Async half of a contract.
 struct AsyncContract {
