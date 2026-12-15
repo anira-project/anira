@@ -1516,13 +1516,15 @@ export class AniraBindings {
    * deadline. A call that does not wait reads the completion words alone under either. A
    * completion ends a BLOCKING wait at once; a timed one ends as late as the kernel's
    * timer allows on Linux, Android and Apple platforms (the operating system's own wait:
-   * a futex, a Mach semaphore), and on Windows on the system timer's tick past its
-   * deadline (the usage guide lists the measured limits). Default BLOCKING; SPIN_BACKOFF
-   * on WebAssembly, where the driver thread (the audio worklet, the page's main thread)
-   * may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when the handler
-   * is prepared, with an Info record, and a wait spins without a sleep. Read at prepare
-   * only; every plan slot's wait_strategy reports what the prepare resolved. The
-   * inference threads' wait for work is the context's (anira_context_config_set_threads).
+   * a futex, a Mach semaphore), and on Windows on a high-resolution timer of the
+   * semaphore's, about half a millisecond past its deadline, where a SPIN_BACKOFF wait
+   * sleeps on its session's (the usage guide lists the measured limits). Default
+   * BLOCKING; SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet,
+   * the page's main thread) may not block: there a BLOCKING that is set resolves to
+   * SPIN_BACKOFF when the handler is prepared, with an Info record, and a wait spins
+   * without a sleep. Read at prepare only; every plan slot's wait_strategy reports what
+   * the prepare resolved. The inference threads' wait for work is the context's
+   * (anira_context_config_set_threads).
    *
    * @param contract A Hard contract.
    * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF

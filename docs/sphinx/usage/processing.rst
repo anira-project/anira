@@ -383,10 +383,13 @@ What the waits cost where, as the backoff probe measured them (:ref:`usage-backo
   which anira used before #281, ended up to about half the wait late (0.6 ms on a 1 ms wait,
   7 ms on a 10 ms one, p99), and libc++'s, on Apple platforms, slept through a release
   (:ref:`the measurement <usage-semaphore-wait>`, ``src/utils/NativeSemaphore.h``).
-- **Windows:** every sleep, and a timed wait on a semaphore, ends at the next tick of the system's
-  timer (15.6 ms): a ``SPIN_BACKOFF`` wait that reaches its sleeps, and a ``BLOCKING`` wait that
-  runs to its deadline, end up to a tick late, until #282 puts them on a high-resolution timer. A
-  release wakes a ``BLOCKING`` waiter at once.
+- **Windows:** a plain sleep and a timed wait end at the next tick of the system's timer
+  (15.6 ms), so anira's waits end on high-resolution waitable timers instead (#282): a
+  ``SPIN_BACKOFF`` wait sleeps on its session's timer, made at the prepare, and a ``BLOCKING``
+  wait's deadline is its semaphore's own timer, made with the chunk. Each ends about half a
+  millisecond past its time, the timer's resolution (0.5 to 0.9 ms p99 on the CI's images), and
+  a release wakes a ``BLOCKING`` waiter at once. Before Windows 10 1803 the timers are ordinary
+  ones and end on the tick.
 - **CPU:** a ``SPIN_BACKOFF`` wait spins through the schedule's first microseconds before it
   sleeps, so a wait of a few tens of microseconds is mostly spinning.
 
