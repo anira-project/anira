@@ -107,6 +107,11 @@ the ruleset in the repository settings):
 - **What the queue requires:** the ``<name> result`` contexts of the branch's ruleset, each made by
   the ``result`` job at the bottom of its workflow. The ruleset is authoritative, and the branches'
   rulesets need not be identical.
+- **A macOS runner that never comes:** on a pull request, ``build_test result`` and
+  ``mobile result`` pass when the only job that did not succeed is a macOS leg (or the iOS job)
+  that GitHub cancelled before it started because no hosted runner picked it up (ci-actions'
+  ``aggregate-result``, ``TOLERATE_UNSTARTED_LABELS``). In the merge queue, a dispatched run and
+  ``on_tag``, every job must succeed.
 
 Sanitizers
 ----------
@@ -129,10 +134,10 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
    thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call alone; that
    function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context on an
-   inference thread too, and a promised phase stays checked there). Prepare lets an unpromised
-   phase run only off the driver thread (an inference hook under worker execution, any phase under
-   an Async contract), so on the driver thread every phase is checked. Everything else stays
-   checked. The
+   inference thread too, and a promised phase stays checked there). Prepare refuses an unpromised
+   phase the driver thread would run, so the phases that run unpromised are ``before_inference``
+   and ``after_inference`` under worker execution, on an inference thread; on the driver thread
+   every phase is checked. Everything else stays checked. The
    compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
    ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
    function converted to a nonblocking callback type (``anira_miss_fn``) is declared

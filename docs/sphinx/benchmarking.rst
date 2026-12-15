@@ -89,7 +89,8 @@ prepares it with the contract for the buffer size, selects the plan to measure, 
   ``std::nullopt`` when the report has none; a pipeline with one candidate has one plan, plan 0.
 - ``process_buffer()`` returns ``process``'s status. The inference runs asynchronously, so the loop
   waits for ``buffer_processed()`` before it stops the clock: the time is the whole round trip.
-  The contract pins ``ANIRA_EXECUTION_WORKER``, as the bundled benchmarks do: the default,
+  The contract pins ``ANIRA_EXECUTION_WORKER``, as the advanced and the CNN-size benchmarks do
+  (their ``ClearEngine`` and ``BypassEngine`` promise real-time safety): the default,
   ``ANIRA_EXECUTION_AUTO``, runs a handler inline where its engines promise real-time safety and
   its figures fit (:ref:`usage-execution`), and the fixture measures the inference threads' path.
 
