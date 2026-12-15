@@ -422,7 +422,9 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
   thread: an engine without the flag runs there all the same when the contract forces inline,
   with a Warning at prepare and at an ``anira_handler_add_variant`` that adds such plans, and its
   ``reset`` and ``process`` run outside RealtimeSanitizer's scope; an engine with it runs inside
-  the scope, as every call of anira around it does.
+  the scope, as every call of anira around it does. The flag is what ``ANIRA_EXECUTION_AUTO``
+  asks of every plan's engine before it chooses inline (where the plan's figure fits too,
+  :ref:`usage-execution`); a handler with a plan on an engine without it runs worker.
 - ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: ``process`` accepts a Time extent that varies per call at or
   below the template's. Reported.
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable

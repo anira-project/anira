@@ -434,10 +434,11 @@ typedef struct anira_plan_info {
     /**
      * anira_execution: where this plan's inferences run since the last prepare:
      * ANIRA_EXECUTION_WORKER (on an inference thread) or ANIRA_EXECUTION_INLINE (on the driver
-     * thread, inside the Hard entry that completes the hop). The handler's, the same in every
-     * row of a report and what anira_handler_get_execution answers; a plan
-     * anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A
-     * tail field: a caller whose header ends before it gets its rows without it.
+     * thread, inside the Hard entry that completes the hop), never ANIRA_EXECUTION_AUTO, which
+     * the prepare resolved to one of the two. The handler's, the same in every row of a report
+     * and what anira_handler_get_execution answers; a plan anira_handler_add_variant adds
+     * carries it, and a removed plan's row keeps what it said. A tail field: a caller whose
+     * header ends before it gets its rows without it.
      */
     uint32_t execution;
 } anira_plan_info;
@@ -1183,7 +1184,8 @@ ANIRA_API double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* 
 /**
  * @brief Where the last prepare runs the handler's inferences
  * (anira_contract_hard_set_execution): ANIRA_EXECUTION_WORKER on the inference threads,
- * ANIRA_EXECUTION_INLINE on the driver thread; what every row of the plan report says
+ * ANIRA_EXECUTION_INLINE on the driver thread, never ANIRA_EXECUTION_AUTO, which the
+ * prepare resolved to one of the two; what every row of the plan report says
  * (anira_plan_info.execution) until the next prepare. One relaxed load. Not while
  * anira_handler_prepare runs.
  * @param handler The handler.

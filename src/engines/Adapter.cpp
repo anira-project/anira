@@ -21,6 +21,7 @@
 #include "../capi/words.h"
 #include "../utils/Backoff.h"
 #include "../utils/StatusError.h"
+#include "Adapters.h"
 #include "ProcessingGuard.h"
 
 namespace anira::engine {
@@ -183,6 +184,10 @@ anira_status Prepared::run_claimed(const anira_engine_ctx& ctx, uint32_t instanc
 }
 
 // ---- ExecutorLoaded -------------------------------------------------------------------------
+
+uint32_t ExecutorLoaded::flags() const noexcept {
+    return builtin_flags(m_engine->kind(), model().m_provider);
+}
 
 void ExecutorLoaded::require_initialised() const {
     if (m_engine->initialised()) { return; }

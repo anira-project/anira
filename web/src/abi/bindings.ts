@@ -1261,8 +1261,8 @@ export class AniraBindings {
    * Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns
    * the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on
    * miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, driver_wait ANIRA_WAIT_BLOCKING
-   * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), worker execution (ANIRA_EXECUTION_WORKER),
-   * no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
+   * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), auto execution (ANIRA_EXECUTION_AUTO), no
+   * edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
    * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal
    * here) or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
    * host_block_max allows every smaller block. A block need not be whole: a fractional
@@ -1488,11 +1488,12 @@ export class AniraBindings {
    * is sized for that wait; a call that requests no Streamed output never waits in an
    * ordinary entry. Under inline execution (anira_contract_hard_set_execution) nothing
    * waits: a plan's verdict is ANIRA_RT_COMFORTABLE while the share of a block's period
-   * its inferences take stays below the ratio (anira_rt_verdict). ANIRA_DRIVER_RATIO_AUTO
-   * (the default) resolves when the handler is prepared: 0, no wait, under worker
-   * execution, 0.5 under inline execution; an explicit value from 0 to 1 applies to
-   * either as it is; anira_handler_get_driver_ratio answers the resolved value. Replaces
-   * 3.0.0-alpha's wait_ratio; the 2.x blocking_ratio.
+   * its inferences take stays below the ratio (anira_rt_verdict), and
+   * ANIRA_EXECUTION_AUTO chooses inline only while every plan's share does.
+   * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
+   * wait, under worker execution, 0.5 under inline execution; an explicit value from 0 to
+   * 1 applies to either as it is; anira_handler_get_driver_ratio answers the resolved
+   * value. Replaces 3.0.0-alpha's wait_ratio; the 2.x blocking_ratio.
    *
    * @param contract A Hard contract.
    * @param ratio ANIRA_DRIVER_RATIO_AUTO (the default), or a share from 0 to 1; the 2.x
@@ -1670,20 +1671,24 @@ export class AniraBindings {
 
   /**
    * Where the handler's inferences run (anira_execution; the JSON key "execution":
-   * "worker" or "inline" of the hard object). WORKER, the default: on the inference
-   * threads. INLINE: on the driver thread, inside the Hard entry that completes the hop,
-   * on an executor of the handler's own, with the latency's queue term dropped
+   * "worker", "inline" or "auto" of the hard object). WORKER: on the inference threads.
+   * INLINE: on the driver thread, inside the Hard entry that completes the hop, on an
+   * executor of the handler's own, with the latency's queue term dropped
    * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
    * runs the warm-up pass on the calling thread, and a context without a pool streams it.
    * A processor that fills before_inference or after_inference must promise them in
    * realtime_phases, since they run on the driver thread then (ANIRA_ERROR_CONFIG at
    * prepare otherwise); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs
-   * with a Warning, outside RealtimeSanitizer's scope. Read at anira_handler_prepare with
-   * the rest of the contract; the handler's, for every plan of its table
+   * with a Warning, outside RealtimeSanitizer's scope. AUTO, the default: the prepare
+   * chooses inline where every plan's engine and every filled inference hook promise
+   * real-time safety and every plan's inline load is below the driver_ratio, worker
+   * otherwise, with an Info record (ANIRA_EXECUTION_AUTO). Read at anira_handler_prepare
+   * with the rest of the contract; the handler's, for every plan of its table
    * (anira_handler_get_execution, anira_plan_info.execution).
    *
    * @param contract A Hard contract.
-   * @param execution ANIRA_EXECUTION_WORKER (default) or ANIRA_EXECUTION_INLINE.
+   * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE or
+   *   ANIRA_EXECUTION_AUTO (default).
    * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
    *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a value anira_execution does not
    *   name. A failed status throws an AniraError.
@@ -4243,7 +4248,7 @@ export class AniraBindings {
 
   /**
    * The execution as anira_contract_hard_set_execution or the JSON key "execution" stored
-   * it; ANIRA_EXECUTION_WORKER when never set. What a prepared handler runs is
+   * it; ANIRA_EXECUTION_AUTO when never set. What a prepared handler runs is
    * anira_handler_get_execution's to say.
    *
    * @param contract A Hard contract.
@@ -6264,7 +6269,8 @@ export class AniraBindings {
   /**
    * Where the last prepare runs the handler's inferences
    * (anira_contract_hard_set_execution): ANIRA_EXECUTION_WORKER on the inference threads,
-   * ANIRA_EXECUTION_INLINE on the driver thread; what every row of the plan report says
+   * ANIRA_EXECUTION_INLINE on the driver thread, never ANIRA_EXECUTION_AUTO, which the
+   * prepare resolved to one of the two; what every row of the plan report says
    * (anira_plan_info.execution) until the next prepare. One relaxed load. Not while
    * anira_handler_prepare runs.
    *

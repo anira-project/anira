@@ -645,6 +645,10 @@ public:
     /// The engine object's init, once per object (BuiltinEngine::ensure_init).
     void init(const anira_init_info& info) override { m_engine->ensure_init(info); }
 
+    /// The adapter's promises on the record's provider (builtin_flags), the same before and
+    /// after load.
+    uint32_t flags() const noexcept override;
+
     /// The executor of a shared slot; the slot is below num_instances().
     Executor& executor(uint32_t instance) const noexcept { return *m_shared[instance]; }
 

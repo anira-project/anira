@@ -152,10 +152,10 @@ struct HardContract {
     /// calculation and an added variant read a share from 0 to 1.
     double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// Where the handler's inferences run (anira_contract_hard_set_execution, the JSON key
-    /// "execution"): WORKER, the default, or INLINE (valid_execution). The handler's snapshot
-    /// holds what its prepare resolved, which the session reads (SessionElement::
-    /// on_driver_thread) and an added variant keeps.
-    anira_execution m_execution = ANIRA_EXECUTION_WORKER;
+    /// "execution"): WORKER, INLINE or AUTO, the default (valid_execution). The handler's
+    /// snapshot holds what its prepare resolved, WORKER or INLINE, which the session reads
+    /// (SessionElement::on_driver_thread) and an added variant keeps.
+    anira_execution m_execution = ANIRA_EXECUTION_AUTO;
     /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the JSON
     /// key "driver_wait"): the platform's default (k_default_driver_wait) until a setter or a
     /// contract file sets it. The handler's snapshot holds it resolved (resolved_driver_wait),
@@ -209,7 +209,7 @@ bool valid_driver_ratio(double ratio) noexcept;
 double resolved_driver_ratio(double ratio, anira_execution execution) noexcept;
 
 /// The execution rule of anira_contract_hard_set_execution, shared by the C setter and the
-/// validator: ANIRA_EXECUTION_WORKER or ANIRA_EXECUTION_INLINE.
+/// validator: ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE or ANIRA_EXECUTION_AUTO.
 bool valid_execution(anira_execution execution) noexcept;
 
 /// Whether a contract's Hard half runs its handler's inferences on the driver thread (inline
