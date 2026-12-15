@@ -224,7 +224,7 @@ What inline needs and changes:
 - **No inference thread.** A context without a pool streams an inline handler; its prepare runs
   the warm-up pass on the thread that calls ``prepare``, on the handler's own executor, the
   processor's hooks included, and that figure stands in for the driver thread's. A prepare of
-  inline handlers alone starts no pool thread. The ``_wait`` twins of an inline handler wait for
+  inline handlers alone starts no inference thread. The ``_wait`` twins of an inline handler wait for
   nothing: they deliver the call's block at once, with or without an inference thread.
 - **The promises.** The processor's ``before_inference`` and ``after_inference`` run on the driver
   thread, so a filled one needs its bit in ``realtime_phases`` (``ANIRA_ERROR_CONFIG`` naming the
@@ -236,6 +236,11 @@ What inline needs and changes:
   (``anira_prepare_info.own_executors`` 1) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never
   reset; a stateful one's is reset at every stream start, as under worker.
+- **The floating-point environment** is the host's: inline, the engine and the hooks run on the
+  host's thread with its rounding and denormal mode (a host that sets flush-to-zero and
+  denormals-are-zero keeps them set for the inference), where an inference thread runs with the
+  default one. An output may therefore differ between the two executions in the denormal range;
+  anira does not set or restore the mode on the driver thread.
 - **The driver ratio** left to the execution resolves to 0.5 under inline (below), and the plan's
   verdict reads the **inline load** against it: the largest share of a host block's period the
   inferences that block completes take, over every block the contract allows. A range from 1
