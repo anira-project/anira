@@ -315,10 +315,10 @@ anira::ModelConfig static_model(const char* factor) {
 }
 
 /// An explicit budget of k_budget_ms and a pass of `warmup` inferences per plan (0: no pass, the
-/// rows stay unmeasured).
-anira::ContractHandle set_contract(uint32_t warmup = k_warmup) {
+/// rows stay unmeasured), at the sample rate `rate` (k_rate: a hop of 10 ms).
+anira::ContractHandle set_contract(uint32_t warmup = k_warmup, double rate = k_rate) {
     return anira_test::explicit_contract(static_cast<uint32_t>(k_hop),
-                                         k_rate,
+                                         rate,
                                          ANIRA_MISS_ZEROS,
                                          0.0,
                                          k_budget_ms,
@@ -346,6 +346,34 @@ bool wait_for(Predicate done) {
     }
     return true;
 }
+
+/// The held calls of a case (a closed gate of `engine`, or a read lease the case holds itself)
+/// and the control call it runs beside them on a thread of its own: when the case ends, an
+/// assertion's early return included, every gate opens and that thread is joined. A failed wait
+/// then reports a failure, where a driver thread joined on a call still held, or a handler
+/// destroyed under one, would hang the binary and a joinable std::thread would abort it. Declared
+/// after the rig, the driver thread and what the control call writes, so it ends before them.
+class HeldCallScope {
+public:
+    explicit HeldCallScope(SetEngine& engine) : m_engine(&engine) {}
+    ~HeldCallScope() {
+        m_engine->open_all();
+        if (m_control.joinable()) { m_control.join(); }
+    }
+    HeldCallScope(const HeldCallScope&) = delete;
+    HeldCallScope& operator=(const HeldCallScope&) = delete;
+    HeldCallScope(HeldCallScope&&) = delete;
+    HeldCallScope& operator=(HeldCallScope&&) = delete;
+
+    /// Runs `call` on the case's control thread.
+    void run_control(const std::function<void()>& call) { m_control = std::thread(call); }
+    /// Waits until the control thread's call has returned.
+    void join_control() { m_control.join(); }
+
+private:
+    SetEngine* m_engine;
+    std::thread m_control;
+};
 
 // ---- the rig ---------------------------------------------------------------------------------
 
@@ -1975,15 +2003,16 @@ TEST(VariantSet, AChunkInFlightOnARemovedVariantIsDeliveredAndWaitedFor) {
 
     // One chunk on the second variant, held inside its engine; the selection back on the
     // first, so the variant may go.
+    std::atomic<bool> returned{false};
+    anira_status status = ANIRA_ERROR_INTERNAL;
+    HeldCallScope held(rig.m_engine);
     ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     rig.m_engine.close(2.0F);
     ASSERT_EQ(push_hop(rig.h(), 1), ANIRA_OK);
     ASSERT_TRUE(wait_for([&rig] { return rig.m_engine.held_of(2.0F) == 1; }));
     ASSERT_EQ(anira_handler_set_variant(rig.h(), 0), ANIRA_OK);
 
-    std::atomic<bool> returned{false};
-    anira_status status = ANIRA_ERROR_INTERNAL;
-    std::thread remover([&] {
+    held.run_control([&] {
         status = anira_handler_remove_variant(rig.h(), 1, nullptr);
         returned.store(true, std::memory_order_release);
     });
@@ -2000,7 +2029,7 @@ TEST(VariantSet, AChunkInFlightOnARemovedVariantIsDeliveredAndWaitedFor) {
     EXPECT_EQ(anira_handler_set_plan(rig.h(), 1), ANIRA_ERROR_NOT_FOUND);
 
     rig.m_engine.open(2.0F);
-    remover.join();
+    held.join_control();
     EXPECT_EQ(status, ANIRA_OK);
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
     EXPECT_EQ(rig.m_engine.m_unloads.load(), 1);
@@ -2028,13 +2057,14 @@ TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
     driver.step(3);
     ASSERT_TRUE(driver.wait());
 
+    std::atomic<bool> returned{false};
+    anira_status status = ANIRA_ERROR_INTERNAL;
+    HeldCallScope held(rig.m_engine);
     rig.m_engine.close(1.0F);
     driver.step(1);
     ASSERT_TRUE(wait_for([&] { return rig.m_engine.held_of(1.0F) == 1 && driver.inside_call(); }));
 
-    std::atomic<bool> returned{false};
-    anira_status status = ANIRA_ERROR_INTERNAL;
-    std::thread remover([&] {
+    held.run_control([&] {
         status = anira_handler_remove_variant(rig.h(), 1, nullptr);
         returned.store(true, std::memory_order_release);
     });
@@ -2050,7 +2080,7 @@ TEST(VariantSet, ARemovalWaitsForAWaitTwinInsideItsCall) {
     EXPECT_EQ(rig.m_engine.calls_of(2.0F), 0) << "no chunk of the removed variant was in flight";
 
     rig.m_engine.open(1.0F);
-    remover.join();
+    held.join_control();
     EXPECT_EQ(status, ANIRA_OK);
     ASSERT_TRUE(driver.wait());
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
@@ -2073,15 +2103,16 @@ TEST(VariantSet, ADriverThreadThatNeverRunsDoesNotPinARemoval) {
     ASSERT_EQ(rig.prepare(set_contract(0)), ANIRA_OK) << rig.m_message;
     const size_t latency = anira_handler_get_latency(rig.h(), 0);
 
+    std::atomic<bool> returned{false};
+    anira_status status = ANIRA_ERROR_INTERNAL;
+    HeldCallScope held(rig.m_engine);
     ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     rig.m_engine.close(3.0F);
     for (size_t hop = 1; hop <= 3; ++hop) { ASSERT_EQ(push_hop(rig.h(), hop), ANIRA_OK); }
     ASSERT_TRUE(wait_for([&rig] { return rig.m_engine.held_of(3.0F) == 1; }));
     ASSERT_EQ(anira_handler_set_variant(rig.h(), 0), ANIRA_OK);
 
-    std::atomic<bool> returned{false};
-    anira_status status = ANIRA_ERROR_INTERNAL;
-    std::thread remover([&] {
+    held.run_control([&] {
         status = anira_handler_remove_variant(rig.h(), 1, nullptr);
         returned.store(true, std::memory_order_release);
     });
@@ -2093,7 +2124,7 @@ TEST(VariantSet, ADriverThreadThatNeverRunsDoesNotPinARemoval) {
     rig.m_engine.open(3.0F);
     ASSERT_TRUE(wait_for([&returned] { return returned.load(std::memory_order_acquire); }))
         << "the removal waits for a call of the driver thread";
-    remover.join();
+    held.join_control();
     EXPECT_EQ(status, ANIRA_OK);
     EXPECT_EQ(rig.m_engine.calls_of(3.0F), 3) << "a chunk in flight was not run";
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
@@ -2180,14 +2211,14 @@ TEST(VariantSet, ASelectionThatRacedARemovalIsMovedToTheFirstReadyPlan) {
 
     std::atomic<bool> returned{false};
     anira_status status = ANIRA_ERROR_INTERNAL;
-    std::thread remover;
+    HeldCallScope held(rig.m_engine);
     {
         const auto lease = rig.h()->m_plan_row_reader.claim();
         if (!lease.has_value()) {
             FAIL() << "no free reader slot on an idle handler";
             return;
         }
-        remover = std::thread([&] {
+        held.run_control([&] {
             status = anira_handler_remove_variant(rig.h(), 1, nullptr);
             returned.store(true, std::memory_order_release);
         });
@@ -2203,7 +2234,7 @@ TEST(VariantSet, ASelectionThatRacedARemovalIsMovedToTheFirstReadyPlan) {
         EXPECT_EQ(lease->data().m_rows.at(1).state, k_ready);
         rig.h()->m_selected_plan.store(1, std::memory_order_relaxed);
     }
-    remover.join();
+    held.join_control();
     EXPECT_EQ(status, ANIRA_OK);
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U) << "the first ready plan";
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
@@ -2265,25 +2296,32 @@ TEST(VariantSet, ASelectionHammerAgainstRemovalsEndsOnAReadyPlan) {
         return selected < states.size() && states[selected] == k_ready;
     };
     int not_ready = 0;
-    for (uint32_t round = 0; round < k_rounds; ++round) {
-        uint32_t variant = 0;
-        ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
-        ASSERT_EQ(variant, round + 1);
-        num_rows.store(variant + 1, std::memory_order_release);
-        // The hammers select the new plan now and then: the removal is refused while they do.
-        anira_status status = ANIRA_ERROR_INVALID_STATE;
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
-        while (status == ANIRA_ERROR_INVALID_STATE && std::chrono::steady_clock::now() < deadline) {
-            status = rig.remove(variant);
+    // The rounds in a function of their own: a failed assertion ends them alone, and the hammers
+    // are stopped and joined behind them (a joinable std::thread would abort the binary).
+    const auto rounds = [&] {
+        for (uint32_t round = 0; round < k_rounds; ++round) {
+            uint32_t variant = 0;
+            ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
+            ASSERT_EQ(variant, round + 1);
+            num_rows.store(variant + 1, std::memory_order_release);
+            // The hammers select the new plan now and then: the removal is refused while they do.
+            anira_status status = ANIRA_ERROR_INVALID_STATE;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+            while (status == ANIRA_ERROR_INVALID_STATE &&
+                   std::chrono::steady_clock::now() < deadline) {
+                status = rig.remove(variant);
+            }
+            ASSERT_EQ(status, ANIRA_OK) << rig.m_message;
+            // Behind a removal that returned, every plan a hammer can still store is a ready one.
+            if (!selection_is_ready()) { ++not_ready; }
         }
-        ASSERT_EQ(status, ANIRA_OK) << rig.m_message;
-        // Behind a removal that returned, every plan a hammer can still store is a ready one.
-        if (!selection_is_ready()) { ++not_ready; }
-    }
+    };
+    rounds();
     stop.store(true, std::memory_order_release);
     first.join();
     second.join();
+    if (::testing::Test::HasFatalFailure()) { return; }
     EXPECT_EQ(not_ready, 0) << "a selection was left on a removed plan";
     EXPECT_EQ(unexpected.load(), 0);
     EXPECT_TRUE(selection_is_ready());
@@ -2577,9 +2615,10 @@ constexpr const char* k_auto_would_not =
     "choose for its plan";
 
 /// set_contract() under ANIRA_EXECUTION_AUTO with the driver ratio `driver_ratio` (unset: 0.5
-/// once auto takes inline).
-anira::ContractHandle auto_contract(double driver_ratio = ANIRA_DRIVER_RATIO_AUTO) {
-    anira::ContractHandle contract = set_contract();
+/// once auto takes inline), at the sample rate `rate`.
+anira::ContractHandle auto_contract(double driver_ratio = ANIRA_DRIVER_RATIO_AUTO,
+                                    double rate = k_rate) {
+    anira::ContractHandle contract = set_contract(k_warmup, rate);
     contract.hard_execution(ANIRA_EXECUTION_AUTO);
     contract.hard_driver_ratio(driver_ratio);
     return contract;
@@ -2793,9 +2832,12 @@ TEST(VariantSet, SelectionsBesideAnInlineStreamApplyFromTheNextBlock) {
     });
     const size_t done = driver.done();
     driver.run_free(1U << 20);
-    ASSERT_TRUE(wait_for([&] { return driver.done() >= done + 64 && selections.load() >= 64; }));
+    // The selector is stopped and joined before the verdict: a joinable std::thread would abort.
+    const bool ran =
+        wait_for([&] { return driver.done() >= done + 64 && selections.load() >= 64; });
     stop.store(true, std::memory_order_release);
     selector.join();
+    ASSERT_TRUE(ran);
     driver.stop();
     ASSERT_TRUE(driver.wait());
     driver.expect_continuous();
@@ -2883,12 +2925,18 @@ TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
     rig.m_engine.m_stateful = true;
     ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
 
+    // The gate closes while the driver thread is parked between two calls, so the next block's
+    // call is the one held: a gate closed while the blocks run may come after the last of them.
+    constexpr size_t k_before_hold = 8;
     BackgroundDriver driver(rig.h(), k_hop);
-    driver.step(k_blocks);
-    ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
+    const HeldCallScope held(rig.m_engine);
+    driver.step(k_before_hold);
+    ASSERT_TRUE(driver.wait());
     rig.m_engine.close(1.0F);
+    driver.step(k_blocks - k_before_hold);
     ASSERT_TRUE(wait_for([&] { return rig.m_engine.held_of(1.0F) == 1 && driver.inside_call(); }));
     const size_t held_at = driver.done();
+    ASSERT_EQ(held_at, k_before_hold);
     uint32_t variant = 0;
     ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
     EXPECT_EQ(rig.m_engine.held_of(1.0F), 1) << "the stream's call ended during the add";
@@ -2929,12 +2977,13 @@ TEST(VariantSet, ARemovalBesideAnInlineStreamWaitsForTheRunningCallAlone) {
     driver.step(3);
     ASSERT_TRUE(driver.wait());
 
+    std::atomic<bool> returned{false};
+    anira_status status = ANIRA_ERROR_INTERNAL;
+    HeldCallScope held(rig.m_engine);
     rig.m_engine.close(1.0F);
     driver.step(1);
     ASSERT_TRUE(wait_for([&] { return rig.m_engine.held_of(1.0F) == 1 && driver.inside_call(); }));
-    std::atomic<bool> returned{false};
-    anira_status status = ANIRA_ERROR_INTERNAL;
-    std::thread remover([&] {
+    held.run_control([&] {
         status = anira_handler_remove_variant(rig.h(), 2, nullptr);
         returned.store(true, std::memory_order_release);
     });
@@ -2947,7 +2996,7 @@ TEST(VariantSet, ARemovalBesideAnInlineStreamWaitsForTheRunningCallAlone) {
         << "the removal did not wait for the call of the driver thread";
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 0);
     rig.m_engine.open(1.0F);
-    remover.join();
+    held.join_control();
     EXPECT_EQ(status, ANIRA_OK);
     ASSERT_TRUE(driver.wait());
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 1);
@@ -3050,8 +3099,12 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
 
 // Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load lies
 // between it and 1 (a model that sleeps 0.3 hop periods against a ratio of 0.2) is named, and its
-// verdict is marginal, not real-time.
+// verdict is marginal, not real-time. The hop lasts 100 ms (k_hop at 640 Hz), so the rule holds
+// by wide margins where a sleep ends late (a loaded machine; Windows rounds a sleep up to its
+// timer period, 15.6 ms by default): the sleep of 30 ms may run 70 ms long before the load
+// reaches 1, and the gain model's calls take microseconds against the ratio's 20 ms.
 TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
+    constexpr double k_long_hop_rate = 640.0;
     ASSERT_TRUE(anira_test::fresh_core());
     const anira::ModelConfig one = gain_model("1");
     const anira::ModelConfig slower = gain_model("8");
@@ -3062,8 +3115,8 @@ TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
                ANIRA_LOG_WARNING,
                {},
                {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
-    rig.m_engine.m_sleep_us.at(8).store(3'000);
-    ASSERT_EQ(rig.prepare(auto_contract(0.2)), ANIRA_OK) << rig.m_message;
+    rig.m_engine.m_sleep_us.at(8).store(30'000);
+    ASSERT_EQ(rig.prepare(auto_contract(0.2, k_long_hop_rate)), ANIRA_OK) << rig.m_message;
     ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
     EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.2);
     const AddRecords between = add_records(rig, collector, slower);
