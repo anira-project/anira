@@ -29,6 +29,9 @@
 #include "ChunkStorage.h"
 #include "CompletionWord.h"
 #include "LatencyCalculator.h"
+#if defined(_WIN32)
+#include "../utils/HighResolutionTimer.h"
+#endif
 
 namespace anira {
 
@@ -1190,6 +1193,18 @@ public:
     // What every ring of this session points at (anira_ring::owner), set by prepare(): m_rt,
     // and the name of the processor a 3.x handler's chain is running on the driver thread.
     RingOwner m_ring_owner;
+
+#if defined(_WIN32)
+    /// Windows: the timer a driver_wait ANIRA_WAIT_SPIN_BACKOFF wait of this session sleeps on
+    /// (Core::wait_for_chunk makes it the waiting thread's for the wait,
+    /// src/utils/HighResolutionTimer.h), so that its sleeps end close to their time instead of
+    /// on the system's 15.6 ms tick. Made with the session, off every call path: the driver
+    /// thread is the host's, which anira cannot give a timer at its start. One waiter per
+    /// session at a time, by contract: the driver entries exclude each other, the warm-up pass
+    /// runs inside the prepare, and an add warms up on a build session of its own, with its own
+    /// timer.
+    detail::HighResolutionTimer m_driver_timer;
+#endif
 
     // Written by InferenceManager::set_non_realtime() -- typically from a control/UI
     // thread, e.g. a host toggling offline bounce/render mode -- and read on the

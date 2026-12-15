@@ -1,17 +1,21 @@
-
 #include <atomic>
 #include <chrono>
 #include <thread>
 #include <vector>
 
+#include "../support/timed_waits.h"
 #include "gtest/gtest.h"
 #include "utils/Semaphore.h"
+
+#if defined(_WIN32)
+#include "utils/HighResolutionTimer.h"
+#endif
 
 using namespace anira;
 
 // These tests exercise whichever backend anira::Semaphore selected at compile time:
-// detail::NativeSemaphore on Linux, Android and Apple platforms, std::counting_semaphore
-// elsewhere. The observable behavior is expected to be identical for all of them.
+// detail::NativeSemaphore on Linux, Android, Apple platforms and Windows, std::counting_semaphore
+// on WebAssembly. The observable behavior is expected to be identical for all of them.
 // test_NativeSemaphore.cpp looks inside the native backend.
 
 namespace {
@@ -228,4 +232,29 @@ TEST(SemaphoreTest, EveryReleaseIsTakenOnce) {
     int drained = 0;
     while (sem.try_acquire()) { ++drained; }
     EXPECT_EQ(acquired.load() + drained, k_releasers * k_releases_each);
+}
+
+// A timed wait that nobody releases ends at its deadline: never before it (a tenth of a
+// millisecond of slack for the clocks), and on Windows within a few milliseconds of it rather
+// than on the system's 15.6 ms timer tick (#282: the backend's high-resolution timer). Loose, as
+// a bound on a time must be on a shared machine: the shortest of 11 waits of 1 ms under 8 ms,
+// which a tick-bound wait (15-16 ms each) never meets (test/support/timed_waits.h says how the
+// waits are timed). Where Windows has no high-resolution timer (before Windows 10 1803) only the
+// lower bound holds.
+TEST(SemaphoreTest, TryAcquireUntilEndsCloseToItsDeadline) {
+    constexpr int k_waits = 11;
+    constexpr auto k_timeout = std::chrono::milliseconds(1);
+    Semaphore sem{0};
+    const std::vector<std::chrono::nanoseconds> waited = anira_test::timed_waits(
+        k_waits,
+        [&](Clock::time_point start) { EXPECT_FALSE(sem.try_acquire_until(start + k_timeout)); });
+    const std::chrono::nanoseconds median = waited[k_waits / 2];
+    EXPECT_GE(median, k_timeout - std::chrono::microseconds(100));
+#if defined(_WIN32)
+    // The backend's timer is of the kind this one is.
+    if (const detail::HighResolutionTimer timer; timer.is_high_resolution()) {
+        EXPECT_LT(waited.front(), std::chrono::milliseconds(8))
+            << "the timed wait ended on the system's timer tick, not at its deadline";
+    }
+#endif
 }

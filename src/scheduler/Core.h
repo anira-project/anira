@@ -781,7 +781,8 @@ public:
      * (CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
      * waiter), in slices of at most k_wait_slice; ANIRA_WAIT_SPIN_BACKOFF polls the word with
      * the backoff, every sleep no longer than the time the deadline leaves
-     * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for). On WebAssembly
+     * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for; on Windows on the
+     * session's high-resolution timer, SessionElement::m_driver_timer). On WebAssembly
      * the resolved strategy is always SPIN_BACKOFF, and the wait spins on the pause hint and
      * never sleeps or blocks (the audio worklet and the main thread may not). Between two
      * slices or polls an Explicit wait checks InferenceThread::any_loop_active(); a DriverRatio

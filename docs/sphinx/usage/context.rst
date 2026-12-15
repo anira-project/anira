@@ -76,9 +76,11 @@ after the wait began, ``Core::wait_for_chunk`` itself under ``driver_wait`` ``SP
 the schedule (``BLOCKING`` for the blocking rows). CI's pickup and idle CPU are run 49364183099
 of ``build_benchmark`` (3ea0227b), its overshoot run 49420680157 (43e3d803); the build server's
 overshoot is the probe's earlier stand-in for that wait (the flag polled with the schedule, a
-semaphore for blocking). CI's runners are shared virtual machines, so their numbers rank
-schedules and promise no latency; "RT" is the probe under ``sudo``, where its threads run
-``SCHED_FIFO``.
+semaphore for blocking). The Windows rows are run 49406095949 (e2797c06, #282), with the
+high-resolution timers below and the CPU counted by cycles; their overshoot is the stand-in's,
+sleeping on a timer of the probe thread's. CI's runners are shared virtual machines, so their
+numbers rank schedules and promise no latency; "RT" is the probe under ``sudo``, where its
+threads run ``SCHED_FIFO``.
 
 .. list-table::
    :header-rows: 1
@@ -218,46 +220,46 @@ schedules and promise no latency; "RT" is the probe under ``sudo``, where its th
      - 0.09
    * - Windows x86_64 (CI)
      - before
-     - 16,111
-     - 15,401
-     - 16,351
-     - 16,454
-     - 0.00
+     - 506
+     - 524
+     - 517
+     - 539
+     - 1.34
    * - Windows x86_64 (CI)
      - after
-     - 16,069
-     - 15,575
-     - 16,368
-     - 16,390
-     - 0.14
+     - 499
+     - 519
+     - 520
+     - 537
+     - 1.26
    * - Windows x86_64 (CI)
      - blocking
-     - 44
-     - 46
-     - 45
-     - 31
-     - 0.14
+     - 22
+     - 27
+     - 156
+     - 146
+     - 0.12
    * - Windows arm64 (CI)
      - before
-     - 16,802
-     - 15,922
-     - 16,084
-     - 17,398
-     - 0.00
+     - 462
+     - 496
+     - 504
+     - 542
+     - 0.61
    * - Windows arm64 (CI)
      - after
-     - 16,506
-     - 15,737
-     - 16,642
-     - 17,544
-     - 0.00
+     - 465
+     - 502
+     - 832
+     - 531
+     - 0.46
    * - Windows arm64 (CI)
      - blocking
-     - 9.2
      - 10
-     - 97
-     - 11
-     - 0.00
+     - 23
+     - 122
+     - 10
+     - 0.09
 
 What the numbers say beyond the choice:
 
@@ -266,19 +268,35 @@ What the numbers say beyond the choice:
   that. Real-time threads sleep to the microsecond.
 - **macOS** (the CI's arm64 image) ended a sleep of 100 µs or less after about 1.1 to 1.4 ms;
   the short first sleeps take a job that comes soon after the last one sooner.
-- **Windows** ends every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
+- **Windows** ended every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
   images: under ``ANIRA_WAIT_SPIN_BACKOFF`` a pickup after any idle gap longer than the spin, and
-  a driver-thread spin wait past its completion, take up to that, whatever the schedule. A
-  timed wait on a semaphore ends on the same tick past its deadline, while a release wakes its
-  waiter at once: ``ANIRA_WAIT_BLOCKING`` picks a job up in 0.11 ms or less (p99) there.
+  a driver-thread spin wait past its completion, took 15 to 17 ms (p99), whatever the schedule,
+  and its CPU clock, which counts at the same tick, said nothing (0 to 0.14 %). A timed wait on a
+  semaphore ended on the same tick past its deadline, while a release woke its waiter at once.
+  Since #282 each inference thread sleeps on a high-resolution waitable timer of its own, made
+  with the thread (a host thread lent to the pool sleeps on it in the loop or within each
+  ``anira_inference_thread_execute`` call); a driver thread's spin wait for a chunk sleeps on its
+  session's, made at the prepare, and the semaphore a ``BLOCKING`` driver wait sleeps on carries
+  one too, made with the chunk (Windows 10 1803 and later; before it the timers are ordinary ones
+  and end on the tick). The table's Windows rows are that run: a
+  sleep ends about half a millisecond after its time, the timer's resolution, so every shape with
+  a cap of 0.1 ms picks a job up after 0.46 to 0.61 ms (p99; one condition 0.83 ms), a job right
+  behind the last one included (the spin is over before the probe's next job comes there), and a
+  spin wait overshoots its completion or deadline by about the same, while the 1 ms cap takes
+  1.5 ms. A timed semaphore wait ends 0.51 to 0.94 ms (p99) past its deadline, and a release still
+  wakes its waiter at once. The CPU, now counted by the threads' cycles, ranks the shapes as on
+  the other machines: the chosen schedule's idle thread costs 1.26 % of a core for the earlier
+  schedule's 1.34 % (x86_64) and 0.46 for 0.61 % (arm64). No timer is made by a wait, and the
+  system's timer resolution is left alone (``timeBeginPeriod`` would speed up the tick for every
+  process, and cost power, for as long as anira's threads run).
 - **A BLOCKING driver wait** (a timed wait on a chunk's semaphore) sleeps in the operating
   system's own wait on Linux, Android and Apple platforms, a futex or a Mach semaphore: it ends
   at its deadline as late as the kernel's timer allows (about 50 µs on Linux outside the
   real-time class) and at once for a completion. The table's blocking rows of Linux and macOS
   were measured on ``std::binary_semaphore``, whose timed wait there does neither (#281;
   ``src/utils/NativeSemaphore.h`` says why): :ref:`the table below <usage-semaphore-wait>`
-  compares the two. On Windows a deadline that passes is overshot by a timer tick (#282,
-  :ref:`usage-driver-wait`).
+  compares the two. On Windows the semaphore's own high-resolution timer ends it about half a
+  millisecond past its deadline (#282, above; :ref:`usage-driver-wait`).
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
   core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it
@@ -401,9 +419,11 @@ times). Only the CI's macOS image (a virtual machine) measured this, no Apple ha
 
 On x86_64 the standard library's rounds fit and its wait mostly reached the futex, so the two
 are alike at p99; its maxima were the sleeps all the same (5.4 ms past a 10 ms completion,
-2.9 ms past a 10 ms deadline, against 0.37 and 0.22 ms after). On Windows both are the MSVC
-STL's semaphore: a release wakes the wait within 0.1 ms (p99), and a deadline ends on the timer
-tick (#282).
+2.9 ms past a 10 ms deadline, against 0.37 and 0.22 ms after). On Windows both were the MSVC
+STL's semaphore in that run: a release woke the wait within 0.1 ms (p99), and a deadline ended on
+the timer tick. Since #282 anira's semaphore there is its own, over a high-resolution timer: a
+deadline ends 0.51 to 0.94 ms past (p99, run 49406095949), and a release still wakes the wait at
+once.
 
 One core, many contexts
 -----------------------

@@ -102,8 +102,10 @@ the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two comb
 - ``ANIRA_WAIT_SPIN_BACKOFF`` (the default) polls the job queue with an exponential backoff, a
   spin of a few microseconds, then sleeps from 10 µs doubling to 100 µs (the measured schedule of
   :ref:`usage-backoff`): the lowest pickup latency when work arrives within microseconds of the
-  thread going idle, at the cost of wake-ups while idle. On Windows a sleep ends at the next timer
-  tick (15.6 ms on the CI images), so there a pickup after an idle gap takes up to that.
+  thread going idle, at the cost of wake-ups while idle. On Windows, where a sleep would end at
+  the next tick of the system's timer (15.6 ms), each inference thread sleeps on a
+  high-resolution timer of its own (Windows 10 1803 and later), which ends within about half a
+  millisecond of the sleep's time.
 - ``ANIRA_WAIT_BLOCKING`` blocks on the queue's semaphore, which an enqueue signals when a thread
   sleeps (one bounded, non-blocking signal on the submitting thread, the kind audio servers issue
   every cycle): almost no idle CPU (a wake-up every 5 ms that looks for a stop).
