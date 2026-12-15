@@ -394,7 +394,13 @@ private:
         if (pause.count() > 0) { std::this_thread::sleep_for(pause); }
     }
 
+#if defined(_MSC_VER)
+    // MSVC ignores [[no_unique_address]] (its ABI spells it msvc::no_unique_address) and
+    // clang-cl warns about it; the Windows kernel wait holds its handles anyway.
+    Kernel m_kernel;
+#else
     [[no_unique_address]] Kernel m_kernel;
+#endif
     std::atomic<uint32_t> m_count;
     std::atomic<uint32_t> m_waiters{0};
 };
