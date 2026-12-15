@@ -373,7 +373,7 @@ struct anira_handler {
     /// anira_handler_get_available_samples; anira_handler_reset calls no callback and is not
     /// marked), the value-initialised identity while none is: stored by that entry behind its
     /// claim of the plan table's reader slot and cleared before it gives the slot back
-    /// (DriverEntryScope in handler.cpp), so one entry at a time writes it. A control entry called
+    /// (DriverEntry in handler.cpp), so one entry at a time writes it. A control entry called
     /// from inside such an entry (from a processor's phase or hook, or the miss callback, which
     /// run on the driver thread) finds itself there and is refused with
     /// ANIRA_ERROR_INVALID_STATE: it would wait for the slot this very thread holds (a removal),
