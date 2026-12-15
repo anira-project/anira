@@ -731,6 +731,12 @@ public:
      */
     std::vector<std::shared_ptr<PlanSlot>> m_plans;
 
+    /// The claim sequence of the next chunk a session on the driver thread forms
+    /// (CompletionWord::form_unclaimed): one more per chunk, wrapping, so that a hybrid ticket
+    /// names its chunk's formation and finds nothing to claim once its struct holds another
+    /// (CompletionWord::claim_for_pool). Driver thread only (Core::pre_process).
+    uint32_t m_claim_sequence = 0;
+
     /**
      * @brief The plan table as the driver thread reads it: one published version
      *
@@ -916,12 +922,6 @@ public:
     /// table has no plan under the selection (stamp_selected_plan). The selected plan at
     /// prepare. Driver thread only, like the state epoch above.
     uint32_t m_applied_plan = 0;
-
-    /// The claim sequence of the next chunk a session on the driver thread forms
-    /// (CompletionWord::form_unclaimed): one more per chunk, wrapping, so that a hybrid ticket
-    /// names its chunk's formation and finds nothing to claim once its struct holds another
-    /// (CompletionWord::claim_for_pool). Driver thread only (Core::pre_process).
-    uint32_t m_claim_sequence = 0;
 
     /// The boundary every chunk's buffers start on, in bytes: what prepare built the struct
     /// pool with, the largest any plan of m_plans asked for then

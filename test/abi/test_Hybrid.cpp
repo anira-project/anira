@@ -932,3 +932,36 @@ TEST(AbiHybrid, AnAddedVariantRunsHybridBesideTheStream) {
         EXPECT_EQ(next.m_out, line.next(block)) << call;
     }
 }
+
+// A reset with a helper's chunk in flight makes it stale: the call before the reset misses (the
+// chunk held past its twin's 20 ms), the reset leaves the chunk to its inference thread, whose
+// result is discarded and whose struct the next call's reclaim frees once it is done; the stream
+// starts over and is exact, and no struct stays taken.
+TEST(AbiHybrid, AResetMakesAHelpersChunkInFlightStale) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+        << handler.m_err.message;
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    engine.arm_own_wait();
+    engine.m_shared_open.store(false);
+    engine.m_hold_next_shared.store(true);
+    EXPECT_EQ(process(handler.m_handler, ramp_from(0, k_call), 20.0).m_status, ANIRA_MISSED);
+    anira_handler_reset(handler.m_handler);
+    engine.m_shared_open.store(true);
+    ASSERT_TRUE(wait_until([&] { return engine.m_calls.load() == 4; }));
+    for (size_t call = 0; call < 8; ++call) {
+        const std::vector<float> block = ramp_from((1 + call) * k_call, k_call);
+        const Call next = process(handler.m_handler, block, k_long_ms);
+        EXPECT_EQ(next.m_status, ANIRA_OK) << call;
+        EXPECT_EQ(next.m_out, block) << call;
+    }
+    EXPECT_TRUE(session->m_time_stamps.empty());
+    EXPECT_TRUE(std::ranges::all_of(session->m_struct_pool, [](const auto& chunk) {
+        return chunk->m_free.load();
+    })) << "the stale chunk's struct came back";
+    EXPECT_EQ(engine.m_timeouts.load(), 0);
+}

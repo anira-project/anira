@@ -874,7 +874,7 @@ TEST_P(HybridDriverWaitCombination, ForeverCollectsEveryChunk) {
 // a later call through the completion words alone.
 TEST_P(HybridDriverWaitCombination, TheNonWaitingPathCallsNoSemaphore) {
     const Combination combination = GetParam();
-    HybridRig rig(combination, /*ratio=*/0.0);
+    const HybridRig rig(combination, /*ratio=*/0.0);
     ASSERT_TRUE(rig.m_fresh);
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), k_hybrid_call) << "one call at ratio 0";
