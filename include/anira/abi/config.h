@@ -556,13 +556,16 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
  * with the step 1/2048 (a range from 64 samples has the smallest block 1/32, and 65/2048
  * occurs). The host moves a stream's elements by the accumulation rule, floor(b_1 + ...
  * + b_k) by its k-th call, whatever block each call carries
- * (anira_contract_create_hard). 0, the default, declares none: the blocks between the
- * ends are whole samples of the finest stream (the stream of the largest hop), and the
- * worker latency counts every such block from one sample up, as before the step existed.
- * A fixed contract (host_block_min == host_block_max), and two ends a relative 1e-6
- * apart, have one block whatever the step. Read at prepare, which refuses a step wider
- * than the range (ANIRA_ERROR_CONFIG) and one whose blocks share no common denominator
- * of at most 2^31 per hop with the anchor's hop. The contract file's "host_block_step".
+ * (anira_contract_create_hard). With a step or without, under worker execution the
+ * latency covers each block of the range held from call to call, and a sequence that
+ * varies the block can need more (issue #228); inline, a varying sequence never misses.
+ * 0, the default, declares none: the blocks between the ends are whole samples of the
+ * finest stream (the stream of the largest hop), and the worker latency counts every
+ * such block from one sample up, as before the step existed. A fixed contract
+ * (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one block
+ * whatever the step. Read at prepare, which refuses a step wider than the range
+ * (ANIRA_ERROR_CONFIG) and one whose blocks share no common denominator of at most 2^31
+ * per hop with the anchor's hop. The contract file's "host_block_step".
  * @param contract A Hard contract.
  * @param host_block_step The step between two blocks of the host block range, in Time-axis
  *        elements of the anchor tensor, finite and > 0; 0 (the default)
