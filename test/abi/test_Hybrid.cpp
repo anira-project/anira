@@ -1279,65 +1279,113 @@ uint32_t add_variant(anira_handler* handler, const char* path) {
 }  // namespace
 
 // The verdict is the worse of two: a worker's of k parallel inferences, and the inline verdict of
-// the driver thread's share of a block against the driver ratio, its ceil(c / k) inferences of a
-// call of c hops. Each measured row's verdict is that function of its own real-time factor. Over
-// hop 512 at 48 kHz, blocks of 2048 and k = 4 the share is the factor over 4, the worker's load
-// too: a driver-thread call of 25 ms (share 0.59) is MARGINAL, above the ratio's half though its
-// four parallel inferences keep up (the worker's verdict alone said COMFORTABLE below 0.75); one
-// of 2 ms (0.05) is COMFORTABLE. At a host rate of 1e-3 every figure is far below a hop period,
-// whatever the machine: COMFORTABLE at the ratio 0.5, MARGINAL at a ratio of 0, which nothing
-// fits. The record prints the share.
+// the driver thread's share of a block against the driver ratio: its ceil(c / k) inferences of a
+// call of c hops over the block, each counted with the session's pickup margin (its sizing time),
+// at the worst block of the range. Every measured row's verdict is that function of its own
+// real-time factor, whatever the machine measured: the oracle below walks the range's blocks as
+// the calculator does. A sleep never measures shorter than it slept, so each slow row is at least
+// MARGINAL by the share alone. Over hop 512 at 48 kHz and k = 4:
+// - blocks of 2048 (c = k): a driver-thread call of 25 ms has a share of at least 0.59, above the
+//   ratio's half (where a worker's verdict holds 0.59 against 0.75); a call of no time is
+//   COMFORTABLE;
+// - blocks of 2560 (c = 5 > k): the driver thread runs two of a call's inferences, a share of 2/5
+//   of the factor, at least 0.56 for a call of 15 ms (c / k inferences would give 0.35);
+// - a range from 512 to 2048: its block of one hop puts a whole inference on the driver thread,
+//   the share the factor itself, at least 0.75 for a call of 8 ms (blocks of 2048 alone: 0.19);
+// - at a host rate of 1e-3 every figure is far below a hop period: COMFORTABLE at the ratio 0.5,
+//   MARGINAL at a ratio of 0, which nothing fits.
+// The record prints the share.
 TEST(AbiHybrid, TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) {
     const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
-    const auto measured_row = [&context](int sleep_us, double rate, double ratio) {
+    struct Row {
+        uint32_t m_block_min = k_call;
+        uint32_t m_block_max = k_call;
+        int m_sleep_us = 0;
+        double m_rate = k_rate;
+        double m_ratio = ANIRA_DRIVER_RATIO_AUTO;
+    };
+    struct Measured {
+        anira_plan_info m_row{};
+        double m_margin_ms = 0.0;
+    };
+    const auto measure = [&context](const Row& row) {
         HybridEngine engine;
-        engine.m_own_sleep_us.store(sleep_us);
+        engine.m_own_sleep_us.store(row.m_sleep_us);
         Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
-        anira::ContractHandle contract = anira_test::explicit_contract(k_call,
-                                                                       rate,
+        anira::ContractHandle contract = anira_test::explicit_contract(row.m_block_max,
+                                                                       row.m_rate,
                                                                        ANIRA_MISS_ZEROS,
-                                                                       ratio,
+                                                                       row.m_ratio,
                                                                        1e-6,
                                                                        /*warmup_iterations=*/2);
+        if (row.m_block_min != row.m_block_max) {
+            contract.hard_host_blocks(row.m_block_min, row.m_block_max, row.m_rate);
+        }
         contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+        Measured measured;
         EXPECT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
         EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
         const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
         EXPECT_EQ(rows.size(), 1U);
-        return rows.empty() ? anira_plan_info{} : rows[0];
+        if (!rows.empty()) { measured.m_row = rows[0]; }
+        if (const auto session = anira_test::session_of(handler.m_handler); session != nullptr) {
+            measured.m_margin_ms = session->m_pickup_margin_ms;
+        }
+        return measured;
     };
-    const auto rank = [](anira_rt_verdict verdict) {
+    const auto rank = [](uint32_t verdict) {
         return verdict == ANIRA_RT_NOT_REALTIME ? 3 : verdict == ANIRA_RT_MARGINAL ? 2 : 1;
     };
-    // The two rules over a row of a call of four hops: the share is ceil(4 / k) inferences over
-    // the call's four hop periods.
-    const auto expected_of = [&rank](const anira_plan_info& row, double ratio) {
-        const double load = row.rt_factor / static_cast<double>(row.rt_parallel);
-        const anira_rt_verdict worker = load >= 1.0    ? ANIRA_RT_NOT_REALTIME
-                                        : load >= 0.75 ? ANIRA_RT_MARGINAL
-                                                       : ANIRA_RT_COMFORTABLE;
-        const double batches = std::ceil(4.0 / static_cast<double>(row.rt_parallel));
-        const double share = row.rt_factor * batches / 4.0;
-        const anira_rt_verdict driver = share >= 1.0    ? ANIRA_RT_NOT_REALTIME
-                                        : share < ratio ? ANIRA_RT_COMFORTABLE
-                                                        : ANIRA_RT_MARGINAL;
-        return static_cast<uint32_t>(rank(driver) > rank(worker) ? driver : worker);
+    // The two rules over a measured row: the worker's load, and the share over every block of
+    // the range (the two ends and every whole block between), its inferences at the sizing time.
+    const auto expected_of = [&rank](const Row& row, const Measured& measured) {
+        const anira_plan_info& info = measured.m_row;
+        const double ratio = row.m_ratio == ANIRA_DRIVER_RATIO_AUTO ? 0.5 : row.m_ratio;
+        const double load = info.rt_factor / static_cast<double>(info.rt_parallel);
+        const uint32_t worker = load >= 1.0    ? ANIRA_RT_NOT_REALTIME
+                                : load >= 0.75 ? ANIRA_RT_MARGINAL
+                                               : ANIRA_RT_COMFORTABLE;
+        const double sized =
+            info.rt_factor + measured.m_margin_ms * row.m_rate / (1000.0 * k_block);
+        double factor = 0.0;
+        for (uint32_t block = row.m_block_min; block <= row.m_block_max; ++block) {
+            const double chunks = std::ceil(static_cast<double>(block) / k_block);
+            const double batches = std::ceil(chunks / static_cast<double>(info.rt_parallel));
+            factor = std::max(factor, batches * k_block / static_cast<double>(block));
+        }
+        const double share = sized * factor;
+        const uint32_t driver = share >= 1.0    ? ANIRA_RT_NOT_REALTIME
+                                : share < ratio ? ANIRA_RT_COMFORTABLE
+                                                : ANIRA_RT_MARGINAL;
+        return rank(driver) > rank(worker) ? driver : worker;
     };
     anira_test::RecordCollector collector;
-    const anira_plan_info slow = measured_row(25000, k_rate, ANIRA_DRIVER_RATIO_AUTO);
-    EXPECT_EQ(slow.rt_parallel, k_parallel);
-    EXPECT_EQ(slow.rt_verdict, expected_of(slow, 0.5)) << "factor " << slow.rt_factor;
-    EXPECT_EQ(slow.rt_verdict, static_cast<uint32_t>(ANIRA_RT_MARGINAL))
-        << "factor " << slow.rt_factor << ": the driver thread's share is above the ratio";
-    EXPECT_LT(slow.rt_factor / k_parallel, 0.75) << "a worker's verdict alone: comfortable";
-    const anira_plan_info fast = measured_row(2000, k_rate, ANIRA_DRIVER_RATIO_AUTO);
-    EXPECT_EQ(fast.rt_verdict, expected_of(fast, 0.5)) << "factor " << fast.rt_factor;
-    EXPECT_EQ(fast.rt_verdict, static_cast<uint32_t>(ANIRA_RT_COMFORTABLE))
-        << "factor " << fast.rt_factor;
-    EXPECT_EQ(measured_row(0, 1e-3, ANIRA_DRIVER_RATIO_AUTO).rt_verdict,
+    const std::array<Row, 4> cases{{
+        {.m_sleep_us = 25000},
+        {.m_block_min = 5 * k_block, .m_block_max = 5 * k_block, .m_sleep_us = 15000},
+        {.m_block_min = k_block, .m_block_max = k_call, .m_sleep_us = 8000},
+        {.m_sleep_us = 0},
+    }};
+    for (const Row& row : cases) {
+        SCOPED_TRACE(::testing::Message() << "blocks " << row.m_block_min << " to "
+                                          << row.m_block_max << ", " << row.m_sleep_us << " us");
+        const Measured measured = measure(row);
+        EXPECT_EQ(measured.m_row.rt_parallel, k_parallel);
+        EXPECT_EQ(measured.m_row.rt_verdict, expected_of(row, measured))
+            << "factor " << measured.m_row.rt_factor;
+        if (row.m_sleep_us > 0) {
+            EXPECT_GE(rank(measured.m_row.rt_verdict), 2)
+                << "factor " << measured.m_row.rt_factor << ": the share is above the ratio";
+        } else {
+            EXPECT_EQ(measured.m_row.rt_verdict, static_cast<uint32_t>(ANIRA_RT_COMFORTABLE))
+                << "factor " << measured.m_row.rt_factor;
+        }
+    }
+    EXPECT_EQ(measure({.m_rate = 1e-3}).m_row.rt_verdict,
               static_cast<uint32_t>(ANIRA_RT_COMFORTABLE));
-    EXPECT_EQ(measured_row(0, 1e-3, 0.0).rt_verdict, static_cast<uint32_t>(ANIRA_RT_MARGINAL))
-        << "at a ratio of 0 the driver thread's share fits nothing";
+    EXPECT_EQ(measure({.m_rate = 1e-3, .m_ratio = 0.0}).m_row.rt_verdict,
+              static_cast<uint32_t>(ANIRA_RT_MARGINAL))
+        << "at a ratio of 0 the driver thread's share fits nothing, a worker's verdict would";
 #ifdef ENABLE_LOGGING
     EXPECT_GE(anira_test::count_records(collector,
                                         "the driver thread's share 0.00 against the driver ratio "
@@ -1429,6 +1477,32 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
 }
 
 // ---- a ticket's paths of instance-aware dispatch (#197) ---------------------------------------
+
+// A job taken from a model's wait list is named a job, whatever the item it is taken into held
+// before: a ticket's thread takes the model's waiting job into its hold's empty item, a
+// placeholder by default (InstanceWaitList::pop). Its chunk is the one that was pushed.
+TEST(AbiHybrid, AJobTakenFromAWaitListIsNamedAJob) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    Handler worker(context, hybrid_model(), custom_only(), {}, engine.engine());
+    ASSERT_EQ(worker.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block)),
+              ANIRA_OK)
+        << worker.m_err.message;
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(worker.m_handler);
+    ASSERT_NE(session, nullptr);
+    anira::InstanceWaitList list;
+    list.push(anira::InferenceData{.m_session = session,
+                                   .m_thread_safe_struct = session->m_struct_pool[0],
+                                   .m_kind = anira::InferenceData::Kind::Job});
+    EXPECT_TRUE(list.has_waiting());
+    anira::InferenceData taken;
+    ASSERT_EQ(taken.m_kind, anira::InferenceData::Kind::Placeholder);
+    ASSERT_TRUE(list.pop(taken));
+    EXPECT_EQ(taken.m_kind, anira::InferenceData::Kind::Job);
+    EXPECT_EQ(taken.m_thread_safe_struct, session->m_struct_pool[0]);
+    EXPECT_EQ(taken.m_session, session);
+    EXPECT_FALSE(list.has_waiting());
+}
 
 // A ticket whose thread claimed the model's slot and then finds jobs waiting for it lets the
 // chunk go and runs the oldest waiting job on that slot (no precedence for a ticket): the seam
@@ -1540,8 +1614,9 @@ TEST(AbiHybrid, AServedTicketTakesTheModelsNextWaitingJob) {
 // formation of the same sequence on another plan. The seam forces the match: the session's claim
 // sequence is set back before the next call, which forms the same structs in the same order under
 // the other variant. The old ticket's chunk is then claimed and completed as zeros, never run on
-// the slot of the ticket's model: the call delivers zeros at that hop and the driver thread's
-// samples at the other, and no shared call ran.
+// the slot of the ticket's model: it is a dropped hop (ANIRA_ERROR_CAPACITY in rt_error, as a job
+// the queue refused), the call delivers its silence at that hop and the driver thread's samples at
+// the other, and no shared call ran.
 TEST(AbiHybrid, ATicketWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZeros) {
     constexpr uint32_t k_pair = 2 * k_block;
     const Context context(k_pool);
@@ -1568,6 +1643,7 @@ TEST(AbiHybrid, ATicketWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZer
         held_call(engine, handler.m_handler, call, ramp_from(k_pair, k_pair));
     const uint64_t dropped = InferenceThread::num_tickets_dropped();
     const int shared = engine.m_shared_calls.load();
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
     PoolThread stepping;
     EXPECT_TRUE(stepping.execute()) << "the first call's ticket";
     EXPECT_EQ(InferenceThread::num_tickets_dropped() - dropped, 1U);
@@ -1578,6 +1654,7 @@ TEST(AbiHybrid, ATicketWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZer
     std::vector<float> expected = ramp_from(k_pair, k_pair);
     std::fill(expected.begin() + k_block, expected.end(), 0.0F);
     EXPECT_EQ(call.m_out, expected) << "the wrapped chunk is zeros, the driver thread's chunk not";
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_ERROR_CAPACITY) << "a dropped hop";
     const std::vector<float> after = ramp_from(size_t{2} * k_pair, k_pair);
     EXPECT_EQ(process(handler.m_handler, after).m_out, after) << "the stream goes on";
     EXPECT_EQ(engine.m_timeouts.load(), 0);

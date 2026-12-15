@@ -88,7 +88,9 @@ public:
     /// InferenceManager::process_nowait() likewise.
     const size_t* process_nowait(const anira_tensor* inputs, const anira_tensor* outputs) {
         take_inputs(inputs);
-        return give_outputs(outputs, m_manager.process_nowait(inputs, outputs));
+        return give_outputs(
+            outputs,
+            m_manager.process_nowait(inputs, outputs, nullptr, m_manager.shares_call()));
     }
 
     /// InferenceManager::process_wait() likewise.
@@ -97,7 +99,14 @@ public:
                                std::chrono::steady_clock::duration budget,
                                Core::WaitOutcome& outcome) {
         take_inputs(inputs);
-        return give_outputs(outputs, m_manager.process_wait(inputs, outputs, budget, outcome));
+        return give_outputs(outputs,
+                            m_manager.process_wait(inputs,
+                                                   outputs,
+                                                   budget,
+                                                   outcome,
+                                                   nullptr,
+                                                   Core::Waiter::Explicit,
+                                                   m_manager.shares_call()));
     }
 
     /// InferenceManager::push_data() likewise: the input half alone.
@@ -121,7 +130,13 @@ public:
     const size_t* pop_data_wait(const anira_tensor* outputs,
                                 std::chrono::steady_clock::duration budget,
                                 Core::WaitOutcome& outcome) {
-        return give_outputs(outputs, m_manager.pop_data_wait(outputs, budget, outcome));
+        return give_outputs(outputs,
+                            m_manager.pop_data_wait(outputs,
+                                                    budget,
+                                                    outcome,
+                                                    nullptr,
+                                                    Core::Waiter::Explicit,
+                                                    m_manager.shares_call()));
     }
 
 private:
