@@ -19,7 +19,10 @@
 //                     the handler existed;
 //   the hooks         an add under a processor that fills the inference hooks also takes the
 //                     hooks' estimate from the handler's rows and adds it to the figures of its
-//                     plans: both of the above hold for it too, and its rows carry the estimate.
+//                     plans: both of the above hold for it too, and its rows carry the estimate;
+//   the driver thread the driver thread of an inline handler, which runs every inference inside
+//                     its calls, asks for no memory while adds, removals and switches run beside
+//                     it.
 //
 // One part of an add is left out of "each allocation": the JSON record of the variant, which a
 // registered engine's plans are pooled by (anira::capi::model_config_json). It is made with
@@ -203,14 +206,15 @@ anira::ModelConfig gain_model(const char* factor) {
 
 /// A context, a pipeline with the engine and an inference stage over `variants` under the
 /// default candidate set, with `processor` when one is given, and the handler over it, prepared
-/// under an explicit budget with a warm-up pass of k_warmup inferences per plan (an add then
-/// runs a pass of its own on the inference threads) and with the probe of this file on its last
-/// parts.
+/// in `execution` under an explicit budget with a warm-up pass of k_warmup inferences per plan
+/// (an add then runs a pass of its own, on the inference threads under worker execution and on
+/// the calling thread under inline) and with the probe of this file on its last parts.
 class Rig {
 public:
     Rig(std::initializer_list<const anira::ModelConfig*> variants,
         anira_log_level level = ANIRA_LOG_ERROR,
-        const anira_processor_desc* processor = nullptr)
+        const anira_processor_desc* processor = nullptr,
+        anira_execution execution = ANIRA_EXECUTION_WORKER)
         : m_context(2, ANIRA_WAIT_SPIN_BACKOFF, level) {
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_pipeline_create(&m_pipeline, &err), ANIRA_OK) << err.message;
@@ -243,13 +247,13 @@ public:
         }
         EXPECT_EQ(anira_handler_create(m_context.m_context, m_pipeline, &m_handler, &err), ANIRA_OK)
             << err.message;
-        const anira::ContractHandle contract =
-            anira_test::explicit_contract(static_cast<uint32_t>(k_hop),
-                                          k_rate,
-                                          ANIRA_MISS_ZEROS,
-                                          0.0,
-                                          k_budget_ms,
-                                          k_warmup);
+        anira::ContractHandle contract = anira_test::explicit_contract(static_cast<uint32_t>(k_hop),
+                                                                       k_rate,
+                                                                       ANIRA_MISS_ZEROS,
+                                                                       0.0,
+                                                                       k_budget_ms,
+                                                                       k_warmup);
+        contract.hard_execution(execution);
         EXPECT_EQ(anira_handler_prepare(m_handler, contract.native(), &err), ANIRA_OK)
             << err.message;
         if (m_handler != nullptr) { m_handler->m_allocation_probe = probe; }
@@ -622,6 +626,82 @@ TEST(VariantSetAllocation, TheTailOfARemovalThatMovesASelectionAllocatesNothing)
     EXPECT_EQ(counted.m_commits, 1U);
     EXPECT_EQ(counted.m_requests, 0U) << "the tail of a removal that moved a selection asked "
                                          "for memory";
+}
+
+// ---- the driver thread beside the calls ------------------------------------------------------
+
+// The driver thread of an inline handler asks for no memory while the control thread changes
+// the variant set beside it: an add (its pass on the control thread), a switch to the new
+// variant, the removal of the first one, a second add and a switch by plan index. Each of its
+// calls forms its chunk, runs the inference on the driver thread inside the call over the plan
+// table published last, and collects it; every call is ANIRA_OK and none of them asks for memory,
+// counted from the thread's first call on.
+TEST(VariantSetAllocation, AnInlineDriverThreadAllocatesNothingBesideTheVariantSet) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    const anira::ModelConfig three = gain_model("3");
+    Rig rig({&one}, ANIRA_LOG_ERROR, nullptr, ANIRA_EXECUTION_INLINE);
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> not_ok{0};
+    std::atomic<uint64_t> requests{0};
+    std::thread driver([&] {
+        std::array<float, k_hop> block{};
+        const std::array<float*, 1> planes{block.data()};
+        const std::array<int64_t, 2> shape{1, static_cast<int64_t>(k_hop)};
+        anira_tensor io{};
+        anira_tensor_init_host_planar(&io,
+                                      static_cast<const void*>(planes.data()),
+                                      1,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      shape.data());
+        const uint64_t at_start = t_probe.m_requests;
+        while (!stop.load(std::memory_order_acquire)) {
+            block.fill(0.5F);
+            size_t delivered = 0;
+            if (anira_handler_process(rig.h(), &io, 0, &io, 0, &delivered) != ANIRA_OK ||
+                delivered != k_hop) {
+                not_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+            calls.fetch_add(1, std::memory_order_release);
+        }
+        requests.store(t_probe.m_requests - at_start, std::memory_order_release);
+    });
+    const auto play = [&calls](uint64_t blocks) {
+        const uint64_t until = calls.load(std::memory_order_acquire) + blocks;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (calls.load(std::memory_order_acquire) < until &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        return calls.load(std::memory_order_acquire) >= until;
+    };
+
+    EXPECT_TRUE(play(16));
+    uint32_t variant = 0;
+    EXPECT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_TRUE(play(16));
+    EXPECT_EQ(anira_handler_set_variant(rig.h(), variant), ANIRA_OK);
+    EXPECT_TRUE(play(16));
+    EXPECT_EQ(rig.remove(0), ANIRA_OK) << rig.m_message;
+    EXPECT_TRUE(play(16));
+    EXPECT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(anira_handler_set_plan(rig.h(), 2), ANIRA_OK);
+    EXPECT_TRUE(play(16));
+    stop.store(true, std::memory_order_release);
+    driver.join();
+
+    EXPECT_GE(calls.load(), 80U);
+    EXPECT_EQ(not_ok.load(), 0U) << "a call missed or failed";
+    EXPECT_EQ(requests.load(), 0U) << "the driver thread asked for memory";
+    EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
+              (std::vector<uint32_t>{k_removed, k_ready, k_ready}));
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
 // ---- a call that cannot allocate changes nothing ---------------------------------------------
