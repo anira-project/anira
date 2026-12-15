@@ -1,5 +1,5 @@
 [
- {"name": "Linux-x86_64", "os": "ubuntu-24.04", "preset": "ci-tests-shared", "pr": false},
- {"name": "macOS-arm64", "os": "macOS-latest", "preset": "ci-tests-shared", "pr": false},
- {"name": "Windows-x86_64", "os": "windows-latest", "preset": "windows-msvc-tests-shared", "vcvars": "x64", "pr": false}
+ {"name": "Linux-x86_64", "os": "ubuntu-24.04", "preset": "ci-tests-shared", "args": "-DANIRA_WITH_BENCHMARK=ON -DANIRA_WITH_EXAMPLES=ON", "targets": "cnn-size-benchmark advanced-benchmark simple-benchmark", "pr": false},
+ {"name": "macOS-arm64", "os": "macos-26", "preset": "ci-tests-shared", "args": "-DANIRA_WITH_BENCHMARK=ON -DANIRA_WITH_EXAMPLES=ON", "targets": "cnn-size-benchmark advanced-benchmark simple-benchmark", "pr": false},
+ {"name": "Windows-x86_64", "os": "windows-2025-vs2026", "preset": "windows-msvc-tests-shared", "vcvars": "x64", "args": "-DANIRA_WITH_BENCHMARK=ON -DANIRA_WITH_EXAMPLES=ON", "targets": "cnn-size-benchmark advanced-benchmark simple-benchmark", "pr": false}
 ]
