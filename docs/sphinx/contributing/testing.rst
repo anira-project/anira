@@ -196,7 +196,9 @@ has a second leg, ``-rt``, which runs the probe under ``sudo``, where its thread
 ``SCHED_FIFO``. Each leg interleaves the shapes in five rounds. To measure other shapes, change
 ``BACKOFF_SHAPES`` on a branch and dispatch the workflow on that branch's ref (the Actions tab's
 "Run workflow", or ``gh workflow run build_benchmark.yml --ref <branch>``); the benchmark legs run
-too. The runners are shared virtual machines: their numbers rank shapes and promise no latency.
+too. A second dispatch on the same ref cancels a run still in progress, its probe legs included
+(the workflow's concurrency group): wait for a run's artifacts before dispatching again. The
+runners are shared virtual machines: their numbers rank shapes and promise no latency.
 :ref:`usage-backoff` has the table of the measurement behind the shipped schedule.
 
 The web package

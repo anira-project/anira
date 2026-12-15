@@ -976,8 +976,11 @@ struct Hard {
     double driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the
     /// contract file's "driver_wait"): under a driver_ratio above 0, in the _wait entries, the
-    /// non-real-time mode and the warm-up pass. ANIRA_WAIT_BLOCKING asleep on the inference's
-    /// semaphore, ANIRA_WAIT_SPIN_BACKOFF polling with the backoff, never past the deadline.
+    /// non-real-time mode and the warm-up passes of prepare and add_variant (on the thread that
+    /// calls them). ANIRA_WAIT_BLOCKING asleep on the inference's semaphore (a timed wait ends
+    /// as late as the platform's timed semaphore wait: on Linux arm64, with libc++ and on
+    /// Windows later than its deadline; the usage guide lists the limits), and
+    /// ANIRA_WAIT_SPIN_BACKOFF polling with the backoff, never past the deadline.
     /// std::nullopt, the default, leaves the platform's default: BLOCKING natively,
     /// SPIN_BACKOFF on WebAssembly, where a BLOCKING that is set resolves to SPIN_BACKOFF at
     /// prepare with an Info record. The inference threads' wait for work is the context's

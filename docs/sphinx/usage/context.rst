@@ -70,11 +70,15 @@ CPU on an idle machine, and on a loaded one it gave the thread's CPU away, so th
 milliseconds.
 
 p99 in µs (the idle CPU as the mean, in % of one core, of one idle thread); before = the earlier
-schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING`` and a wait on a semaphore. The
-pickup is from an enqueue to the dequeue after an idle gap; the overshoot is a driver-thread
-wait's, past a completion 0.01 ms after the wait began. CI's runners are shared virtual
-machines, so their numbers rank schedules and promise no latency; "RT" is the probe under
-``sudo``, where its threads run ``SCHED_FIFO``.
+schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING``. The pickup is from an enqueue to
+the dequeue after an idle gap; the overshoot is a driver-thread wait's past a completion 0.01 ms
+after the wait began, ``Core::wait_for_chunk`` itself under ``driver_wait`` ``SPIN_BACKOFF`` with
+the schedule (``BLOCKING`` for the blocking rows). CI's pickup and idle CPU are run 49364183099
+of ``build_benchmark`` (3ea0227b), its overshoot run 49420680157 (43e3d803); the build server's
+overshoot is the probe's earlier stand-in for that wait (the flag polled with the schedule, a
+semaphore for blocking). CI's runners are shared virtual machines, so their numbers rank
+schedules and promise no latency; "RT" is the probe under ``sudo``, where its threads run
+``SCHED_FIFO``.
 
 .. list-table::
    :header-rows: 1
@@ -112,42 +116,42 @@ machines, so their numbers rank schedules and promise no latency; "RT" is the pr
      - 115
      - 163
      - 165
-     - 164
+     - 162
      - 3.19
    * - Linux x86_64 (CI)
      - after
      - 96
      - 161
      - 165
-     - 77
+     - 78
      - 2.99
    * - Linux x86_64 (CI)
      - blocking
      - 30
      - 199
      - 270
-     - 19
+     - 21
      - 0.43
    * - Linux x86_64 (CI, RT)
      - before
      - 108
      - 108
      - 110
-     - 109
+     - 103
      - 4.74
    * - Linux x86_64 (CI, RT)
      - after
      - 87
      - 107
      - 105
-     - 19
+     - 15
      - 4.17
    * - Linux x86_64 (CI, RT)
      - blocking
      - 10
      - 14
      - 68
-     - 11
+     - 3.1
      - 0.33
    * - Linux arm64 (CI)
      - before
@@ -161,14 +165,14 @@ machines, so their numbers rank schedules and promise no latency; "RT" is the pr
      - 93
      - 154
      - 157
-     - 65
+     - 66
      - 1.03
    * - Linux arm64 (CI)
      - blocking
      - 11
      - 12
      - 104
-     - 0.9
+     - 3.3
      - 0.13
    * - Linux arm64 (CI, RT)
      - before
@@ -196,63 +200,63 @@ machines, so their numbers rank schedules and promise no latency; "RT" is the pr
      - 1,346
      - 1,358
      - 1,596
-     - 1,408
+     - 1,701
      - 1.62
    * - macOS arm64 (CI)
      - after
      - 200
      - 1,092
      - 1,399
-     - 9.9
+     - 0.7
      - 1.51
    * - macOS arm64 (CI)
      - blocking
      - 75
      - 54
      - 411
-     - 39
+     - 8.9
      - 0.09
    * - Windows x86_64 (CI)
      - before
      - 16,111
      - 15,401
      - 16,351
-     - 16,175
+     - 16,454
      - 0.00
    * - Windows x86_64 (CI)
      - after
      - 16,069
      - 15,575
      - 16,368
-     - 16,220
+     - 16,390
      - 0.14
    * - Windows x86_64 (CI)
      - blocking
      - 44
      - 46
      - 45
-     - 48
+     - 31
      - 0.14
    * - Windows arm64 (CI)
      - before
      - 16,802
      - 15,922
      - 16,084
-     - 16,940
+     - 17,398
      - 0.00
    * - Windows arm64 (CI)
      - after
      - 16,506
      - 15,737
      - 16,642
-     - 16,570
+     - 17,544
      - 0.00
    * - Windows arm64 (CI)
      - blocking
      - 9.2
      - 10
      - 97
-     - 7.8
+     - 11
      - 0.00
 
 What the numbers say beyond the choice:
@@ -267,6 +271,12 @@ What the numbers say beyond the choice:
   a driver-thread spin wait past its completion, take up to that, whatever the schedule. A
   timed wait on a semaphore ends on the same tick past its deadline, while a release wakes its
   waiter at once: ``ANIRA_WAIT_BLOCKING`` picks a job up in 0.11 ms or less (p99) there.
+- **A BLOCKING driver wait** wakes at once at a completion where the platform's timed semaphore
+  wait does (Linux x86_64: 21 µs p99 past a completion 0.01 ms in), but on Linux arm64 a wait
+  woken 1 ms or 10 ms in returned 0.6 ms or 4.8 ms late, and on macOS (libc++, whose timed wait
+  polls with sleeps that a completion does not cut short) 10 ms or 31 ms late; a deadline that
+  passes is overshot the same way, and on Windows by a timer tick. #281 replaces the timed wait,
+  #282 the tick (:ref:`usage-driver-wait`).
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
   core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it

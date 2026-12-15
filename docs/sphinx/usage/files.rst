@@ -126,8 +126,9 @@ decoder files add ``"on_miss": "zeros"``):
        alpha's ``"wait_ratio"`` is refused, naming this key
    * - ``driver_wait``
      - ``"blocking"`` or ``"spin_backoff"`` (the words of the context's ``wait_strategy``): how the
-       driver thread waits for a result (:ref:`usage-driver-wait`); without the key the platform's
-       default, ``"blocking"`` natively and ``"spin_backoff"`` on WebAssembly
+       driver thread waits for a result (:ref:`usage-driver-wait`, which lists the limits of a
+       timed ``"blocking"`` wait until #281 and #282); without the key the platform's default,
+       ``"blocking"`` natively and ``"spin_backoff"`` on WebAssembly
    * - ``ring_dtypes``, ``latencies``
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``
