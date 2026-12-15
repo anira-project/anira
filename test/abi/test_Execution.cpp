@@ -520,7 +520,7 @@ TEST(AbiExecution, TheContractSaysWorkerUntilSetInline) {
         EXPECT_EQ(execution, value) << "the getter returns what was stored";
     }
     ASSERT_EQ(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE), ANIRA_OK);
-    for (const auto value : {2, 3, 7, -1}) {
+    for (const auto value : {2, 3, 7, 0x7ffffffe}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, static_cast<anira_execution>(value)),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
