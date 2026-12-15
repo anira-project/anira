@@ -289,7 +289,7 @@ What inline needs and changes:
   brings such plans (``anira_handler_add_variant``), and its calls run outside RealtimeSanitizer's
   scope (:ref:`engines-flags`).
 - **An executor of the handler's own.** The engine builds one for the handler
-  (``anira_prepare_info.own_executors`` 1) over a load without shared slots, so a worker and an
+  (``ANIRA_PREPARE_OWN_EXECUTOR``) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never
   reset; a stateful one's is reset at every stream start, as under worker.
 - **The floating-point environment** is the host's: inline, the engine and the hooks run on the
@@ -345,7 +345,7 @@ driver thread and the inference threads:
   driver ratio's share).
 - **The pooled model.** The plan runs on the model's ordinary load, a worker handler's, with its
   shared slots, and the engine builds one executor of its own beside them for the driver thread
-  (``anira_prepare_info.own_executors`` 1): a worker and a hybrid handler of one stateless model load
+  (``ANIRA_PREPARE_OWN_EXECUTOR``): a worker and a hybrid handler of one stateless model load
   it once. The engine's calls on its own executor and on the shared slots of one handler run at once
   (:ref:`engines-flags`).
 - **The latency** is sized as a worker's (:doc:`../latency`) from the plan's figure, with the

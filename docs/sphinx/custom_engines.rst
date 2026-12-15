@@ -209,8 +209,8 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
      - Once per handler and loaded model, on the caller of ``anira_handler_prepare``, after the plan
        report is built and while the handler already counts as prepared (its getters answer), before
        the processor's ``prepare``. Build
-       what the engine keeps per handler (the executor of its own ``own_executors`` asks for,
-       an exclusive handler's state per stream). The prepares and
+       what the engine keeps per handler (the executor of its own ``ANIRA_PREPARE_OWN_EXECUTOR``
+       asks for, an exclusive handler's state per stream). The prepares and
        unprepares of one loaded model never overlap (two handlers prepared on two threads reach it one
        after the other; different loaded models may run at once). It may call the
        ``[callback-safe]`` entries, the handler's getters and the two Static entries, never a Hard
@@ -229,11 +229,11 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
        Hard entry, and in its prepare's warm-up pass on the preparing thread). A **shared call**
        claims one of the loaded model's shared slots and runs on it; an **own call**
        (``ANIRA_ENGINE_CALL_OWN_EXECUTOR``) claims nothing and runs on the executor of the
-       handler's own that its ``prepare`` built (``own_executors``; every call of an inline
-       handler, and every call a hybrid handler's driver thread runs); the two kinds of one handler
-       run at once under hybrid execution, the driver thread's own call beside the inference
-       threads' shared ones of the same call. It may block, never allocate per call; on the driver
-       thread its time is the host's callback's.
+       handler's own that its ``prepare`` built (``ANIRA_PREPARE_OWN_EXECUTOR``; every call of an
+       inline handler, and every call a hybrid handler's driver thread runs); the two kinds of one
+       handler run at once under hybrid execution, the driver thread's own call beside the
+       inference threads' shared ones of the same call. It may block, never allocate per call; on
+       the driver thread its time is the host's callback's.
    * - ``reset(ctx, prepared, user_data)``
      - Re-initialises what an **exclusive** handler keeps per stream (a hidden state the model does
        not declare, a variable tensor, a filter's history): at the first inference of a new stream
@@ -319,29 +319,29 @@ engines do over every executor they make.
 while the handler stays prepared, the arrays for the call): ``handler``, ``report``,
 ``num_entries`` (the chunks in flight at once; ``ctx->entry`` stays below it), one template per slot
 of the **model end** as the processor sees it (the spec's dtype and shape at the pinned window, the
-slot's host domain, no memory), the canonical names, ``flags`` and ``own_executors``:
+slot's host domain, no memory), the canonical names and ``flags``:
 
-- ``ANIRA_PREPARE_EXCLUSIVE`` in ``flags`` when the handler's inferences run one at a time and in
-  order (a stateful model or a State pair), with a ``reset`` at every stream start: the engine builds
-  what it keeps per stream here. The bit says nothing about where the calls run.
-- ``own_executors``: how many executors of its own the engine builds for the handler here, beside
-  the load's shared slots, 0 or 1 in 3.x (an engine handed a count it does not build refuses it
-  with ``ANIRA_ERROR_NOT_SUPPORTED``). A call carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` runs on that
-  executor, every other call on the shared slot its ``instance`` names, and the two kinds of one
-  handler may run at once. 1 for a stateful handler, beside ``ANIRA_PREPARE_EXCLUSIVE`` (its load
-  has no shared slot), and for an inline handler (``ANIRA_EXECUTION_INLINE``), whose driver thread
-  runs every call there: its load has no shared slot either, so a worker and an inline handler of
-  one stateless model are two loaded models, and its prepare carries ``ANIRA_PREPARE_EXCLUSIVE``
-  only for a stateful model. 1 for a hybrid handler (``ANIRA_EXECUTION_HYBRID``) too, over the
-  model's ordinary load with its shared slots: its driver thread runs its calls on the own
-  executor while the inference threads run the same call's other chunks on the shared slots, so
-  a worker and a hybrid handler of one stateless model share one loaded model. 0 for a stateless
-  worker handler, whose calls run on the shared slots, so an engine that keeps nothing per
-  handler hands back nothing. An engine that built its own executor on
-  ``ANIRA_PREPARE_EXCLUSIVE`` alone reads ``own_executors`` instead: a stateless inline or hybrid
-  handler asks for one without the bit.
-- ``ANIRA_PREPARE_LIVE`` in ``flags`` says the prepare runs while the handler's stream plays
-  (below).
+- ``ANIRA_PREPARE_EXCLUSIVE`` when the handler's inferences run one at a time and in order (a
+  stateful model or a State pair), with a ``reset`` at every stream start: the engine builds what it
+  keeps per stream here. The bit says nothing about where the calls run.
+- ``ANIRA_PREPARE_OWN_EXECUTOR`` when the engine builds one executor of its own for the handler
+  here, beside the load's shared slots. A call carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR``, the call
+  bit of the same name, runs on that executor, every other call on the shared slot its
+  ``instance`` names, and the two kinds of one handler may run at once. Set for a stateful
+  handler, beside ``ANIRA_PREPARE_EXCLUSIVE`` (its load has no shared slot), and for an inline
+  handler (``ANIRA_EXECUTION_INLINE``), whose driver thread runs every call there: its load has no
+  shared slot either, so a worker and an inline handler of one stateless model are two loaded
+  models, and its prepare carries ``ANIRA_PREPARE_EXCLUSIVE`` only for a stateful model. Set for a
+  hybrid handler (``ANIRA_EXECUTION_HYBRID``) too, over the model's ordinary load with its shared
+  slots: its driver thread runs its calls on the own executor while the inference threads run the
+  same call's other chunks on the shared slots, so a worker and a hybrid handler of one stateless
+  model share one loaded model. Clear for a stateless worker handler, whose calls run on the
+  shared slots, so an engine that keeps nothing per handler hands back nothing. An engine that
+  built its own executor on ``ANIRA_PREPARE_EXCLUSIVE`` reads ``ANIRA_PREPARE_OWN_EXECUTOR``
+  instead: a stateless inline or hybrid handler asks for one without the exclusive bit. A handler
+  has one own executor at most; should several ever be needed, they would come as a field appended
+  to the record and an index on the call side.
+- ``ANIRA_PREPARE_LIVE`` says the prepare runs while the handler's stream plays (below).
 
 .. _engines-live:
 
@@ -367,9 +367,9 @@ the same moment for another prepared handle of the same handler.
   engine gets its ``reset`` first.
 - Beside an inline stream (:ref:`usage-execution`) the build is the one an inline prepare makes:
   the load's record has no shared slot (``instances`` 0), the prepare record carries
-  ``own_executors`` 1, and the pass's ``process`` calls run on the thread that called the add, on
-  that executor (``ANIRA_ENGINE_CALL_OWN_EXECUTOR``). Once the plan is selected, its calls run on
-  the driver thread.
+  ``ANIRA_PREPARE_OWN_EXECUTOR``, and the pass's ``process`` calls run on the thread that called
+  the add, on that executor (``ANIRA_ENGINE_CALL_OWN_EXECUTOR``). Once the plan is selected, its
+  calls run on the driver thread.
 - ``anira_handler_remove_variant`` gives the handles back beside the playing stream too:
   ``unprepare`` for every plan of the variant, then ``unload`` for a loaded model no other plan of
   any handler runs, on the thread that called the removal, once no ``process`` of those handles is
@@ -438,8 +438,8 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
-No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE``, ``own_executors`` and
-``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
+No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
+and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the
 pair is ``ANIRA_ENGINE_CUSTOM`` with the id and the plan's provider beside it (``ANIRA_PROVIDER_CUSTOM``
 with ``provider_id`` for a custom one): ``anira_plan_info.engine`` / ``engine_id`` / ``provider`` /
@@ -533,7 +533,7 @@ pointers, split as the C levels are:
   ``instances()``, ``provider()`` (an :cpp:struct:`anira::ProviderRef`),
   ``option_keys()`` / ``option_values()``), :cpp:class:`anira::PrepareInfo` (``handler()``,
   ``report()``, ``num_entries()``, ``inputs()`` / ``outputs()``, the names, ``flags()``,
-  ``exclusive()``, ``own_executors()``) and :cpp:class:`anira::EngineContext` (``instance()``,
+  ``exclusive()``, ``own_executor()``) and :cpp:class:`anira::EngineContext` (``instance()``,
   ``entry()``, ``ticket()``,
   ``flags()``, ``own_executor()``, ``loaded()``, ``inputs()`` and the writable ``outputs()``; every
   method a ``noexcept`` field read).

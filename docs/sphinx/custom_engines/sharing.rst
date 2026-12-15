@@ -57,8 +57,9 @@ slots, and ``load`` runs once for both, when
 
 Whether a handler is exclusive, and whether it runs on an executor of its own, is the handler's
 property, not part of the key: a stateful model is loaded once too, with ``instances`` 0, and its
-handlers are prepared on it one by one, each with ``ANIRA_PREPARE_EXCLUSIVE`` and ``own_executors``
-1, the executor its ``prepare`` builds; they are the only handlers ``reset`` runs on.
+handlers are prepared on it one by one, each with ``ANIRA_PREPARE_EXCLUSIVE`` and
+``ANIRA_PREPARE_OWN_EXECUTOR``, the executor its ``prepare`` builds; they are the only handlers
+``reset`` runs on.
 
 The order for one engine serving two handlers of one model: ``init`` (once), ``load`` (once), the
 ``prepare`` of each handler (with an ``unprepare`` and a second ``prepare`` inside it when a

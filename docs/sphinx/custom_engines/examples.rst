@@ -29,7 +29,7 @@ read but not opened, since this engine has no file to load:
     typedef struct gain_prepared {                                  /* one handler on it */
         const gain_loaded* loaded;
         int exclusive;                                              /* ANIRA_PREPARE_EXCLUSIVE */
-        uint32_t own_executors;                                     /* executors of its own */
+        int own_executor;                                           /* ANIRA_PREPARE_OWN_EXECUTOR */
     } gain_prepared;
 
     /* Once per engine object, before its first load: the facts of the core; nothing to build. */
@@ -68,14 +68,14 @@ read but not opened, since this engine has no file to load:
                                                 void** out_prepared) {
         gain_prepared* p;
         (void)user_data;
-        if (info->own_executors > 1u) { return ANIRA_ERROR_NOT_SUPPORTED; }   /* 0 or 1 */
         p = (gain_prepared*)calloc(1, sizeof(gain_prepared));
         if (p == NULL) { return ANIRA_ERROR_OUT_OF_MEMORY; }
         p->loaded = (const gain_loaded*)loaded;
         p->exclusive = (info->flags & ANIRA_PREPARE_EXCLUSIVE) != 0;
-        p->own_executors = info->own_executors;
-        /* An engine with an executor builds it here when own_executors is 1 (the calls with
-           ANIRA_ENGINE_CALL_OWN_EXECUTOR run on it), and its state per stream when exclusive. */
+        p->own_executor = (info->flags & ANIRA_PREPARE_OWN_EXECUTOR) != 0;
+        /* An engine with an executor builds it here under ANIRA_PREPARE_OWN_EXECUTOR (the calls
+           with ANIRA_ENGINE_CALL_OWN_EXECUTOR run on it), and its state per stream when
+           exclusive. */
         *out_prepared = p;                       /* every process, reset and unprepare gets it */
         return ANIRA_OK;
     }
@@ -220,8 +220,8 @@ with ``ctx.own_executor()`` on what it built at prepare: nothing, since the gain
 
     std::unique_ptr<anira::Engine::Prepared>
     Gain::Shared::prepare(const anira::PrepareInfo& info) {
-        // An engine with an executor builds one more here when info.own_executors() is 1 (the
-        // calls with ctx.own_executor() run on it), and its state per stream when info.exclusive().
+        // An engine with an executor builds one more here when info.own_executor() (the calls
+        // with ctx.own_executor() run on it), and its state per stream when info.exclusive().
         // This one keeps neither: every call does the same work.
         static_cast<void>(info);
         return std::make_unique<Run>(m_gain, m_elements);   // anira owns it
@@ -262,7 +262,7 @@ of the engine. Never link an engine by any other path next to anira.
 
 **Keep the engine out of your header.** What one load shares (the environment, the options) and the
 executors of the shared slots belong in the ``Engine::Loaded``, the executor of a handler's own
-(``PrepareInfo::own_executors()``) in its ``Engine::Prepared`` (:doc:`../architecture` shows how the
+(``PrepareInfo::own_executor()``) in its ``Engine::Prepared`` (:doc:`../architecture` shows how the
 built-in engines draw the line).
 Declare both subclasses in the ``.cpp`` alone, so the header a plugin includes names no engine type:
 
@@ -317,11 +317,8 @@ Declare both subclasses in the ``.cpp`` alone, so the header a plugin includes n
     };
 
     std::unique_ptr<anira::Engine::Prepared> Model::prepare(const anira::PrepareInfo& info) {
-        if (info.own_executors() > 1) {
-            throw anira::Error(ANIRA_ERROR_NOT_SUPPORTED, "one executor of its own at most");
-        }
         std::unique_ptr<Ort::Session> own;
-        if (info.own_executors() == 1) { own = make_session(); }   // its calls claim no slot
+        if (info.own_executor()) { own = make_session(); }   // its calls claim no slot
         return std::make_unique<Run>(*this, std::move(own));
     }
 

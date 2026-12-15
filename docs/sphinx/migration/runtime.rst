@@ -237,10 +237,10 @@ What each virtual of a custom ``anira::BackendBase`` becomes on the engine (the 
        ``input_names`` / ``output_names``; size ``instances`` shared call slots (``0`` for a
        model whose handlers are exclusive). A status other than ``ANIRA_OK`` fails
        ``anira_handler_prepare`` naming the engine (``refused load``); a C++ ``load`` may
-       throw. Then ``prepare``, per handler: the executor of the handler's own when
-       ``info->own_executors`` is 1 and what an exclusive handler keeps per stream
-       (``ANIRA_PREPARE_EXCLUSIVE`` in ``info->flags``); a handler with ``own_executors`` 0 runs
-       on the shared slots and may get ``NULL`` back.
+       throw. Then ``prepare``, per handler: the executor of the handler's own under
+       ``ANIRA_PREPARE_OWN_EXECUTOR`` in ``info->flags`` and what an exclusive handler keeps per
+       stream (``ANIRA_PREPARE_EXCLUSIVE``); a handler without ``ANIRA_PREPARE_OWN_EXECUTOR``
+       runs on the shared slots and may get ``NULL`` back.
    * - ``process(std::vector<BufferF>& input, std::vector<BufferF>& output,
        std::shared_ptr<SessionElement> session)``
      - ``process(const anira_engine_ctx* ctx, void* prepared, void* user_data)`` /

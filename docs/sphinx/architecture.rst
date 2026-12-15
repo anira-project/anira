@@ -167,7 +167,7 @@ with run-time state; a load shares only what is immutable during a run:
        every call runs inline on the inference thread
 
 Each engine makes the executors of the shared instances at load and one more for a handler whose
-prepare asks for an executor of its own (``anira_prepare_info.own_executors`` 1: a stateful handler
+prepare asks for an executor of its own (``ANIRA_PREPARE_OWN_EXECUTOR``: a stateful handler
 in this release, beside ``ANIRA_PREPARE_EXCLUSIVE``, which says only that its inferences run one at
 a time and in order with a reset at every stream start), never one of the shared instances; a call
 carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` runs on it, every other call on the shared instance it

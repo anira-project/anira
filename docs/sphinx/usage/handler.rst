@@ -593,10 +593,11 @@ the call, in order:
   rows' ``execution`` says so.
 
   - **Beside an inline stream** the call loads each model without a shared slot and prepares
-    each plan with an executor of its own (``own_executors`` 1, as the handler's other plans), and
-    the warm-up pass runs on the calling thread, one inference at a time on that executor: no
-    inference thread takes part, and none is needed. The pass shares nothing with the stream but
-    the machine; the stream's inferences go on running on the driver thread inside its calls.
+    each plan with an executor of its own (``ANIRA_PREPARE_OWN_EXECUTOR``, as the handler's other
+    plans), and the warm-up pass runs on the calling thread, one inference at a time on that
+    executor: no inference thread takes part, and none is needed. The pass shares nothing with the
+    stream but the machine; the stream's inferences go on running on the driver thread inside its
+    calls.
   - The pass runs in chunks of the build's own, so an added plan's first inference on each chunk
     of the stream may make its engine bind that chunk's memory there, on the driver thread (LiteRT
     keeps a buffer per chunk memory it has seen). No built-in engine promises real-time safety,
