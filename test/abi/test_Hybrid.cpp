@@ -822,12 +822,18 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
         EXPECT_EQ(rows[0].rt_parallel, k_parallel);
         EXPECT_EQ(rows[0].rt_verdict, static_cast<uint32_t>(c.m_verdict)) << "no warm-up";
     }
-    // Measured verdicts, at host rates that make them certain whatever the machine: at 1e12 every
-    // figure is far above k hop periods (NOT_REALTIME: any figure above 2 ns), at 1e-3 far below
-    // (COMFORTABLE). The session is sized for an explicit budget of 1 ns, which keeps it as
-    // small as the other cases' (1.95 hop periods at 1e12), and the warm-up's figure is reported
-    // (the pass on the preparing thread).
-    for (const double rate : {1e12, 1e-3}) {
+    // Measured verdicts, at host rates that make them certain whatever the machine: at 1e8 a hop
+    // lasts 5.12 us, and the pickup margin the driver thread's share counts with each inference
+    // (0.1 ms under SPIN_BACKOFF: 19.5 hop periods) alone makes that share, one inference per
+    // block of four hops, 4.9 blocks at least, whatever the figure (NOT_REALTIME); at 1e-3 every
+    // figure is far below a hop (COMFORTABLE). The warm-up's figure is reported (the pass on the
+    // preparing thread). The session is sized for the explicit budget of 1 ns plus the margin
+    // (SessionElement::sizing_ms): 48 entries and a latency of five calls at 1e8. The margin is a
+    // time, so the rate stays moderate: at 1e12 the same 0.1 ms is 1e8 samples, a session of
+    // 390,640 entries and 4 GB, which the memory killer of the Android emulator and the iOS
+    // simulator ends with SIGKILL. The bounds on the session keep a later margin, or a sizing
+    // that counts it more often, from growing it unnoticed.
+    for (const double rate : {1e8, 1e-3}) {
         SCOPED_TRACE(rate);
         HybridEngine engine;
         Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
@@ -839,6 +845,18 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
                                                                        /*warmup_iterations=*/2);
         contract.hard_execution(ANIRA_EXECUTION_HYBRID);
         ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        const std::shared_ptr<anira::SessionElement> session =
+            anira_test::session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        const double margin_hops =
+            anira::LatencyCalculator::hop_periods(session->m_derived,
+                                                  session->m_hard,
+                                                  session->m_pickup_margin_ms);
+        if (rate > 1.0) {
+            EXPECT_GE(margin_hops, 4.0) << "the margin alone fills the driver thread's block";
+        }
+        EXPECT_LE(anira_handler_num_entries(handler.m_handler), 128U) << "a small session";
+        EXPECT_LE(anira_handler_get_latency(handler.m_handler, 0), 32U * k_call);
         const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
         ASSERT_EQ(rows.size(), 1U);
         EXPECT_EQ(rows[0].execution, static_cast<uint32_t>(ANIRA_EXECUTION_HYBRID));
