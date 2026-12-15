@@ -567,7 +567,7 @@ TEST_P(DriverWaitCombination, TheWarmUpPassCompletes) {
 }
 
 // The inference threads wait for work by the context's strategy, whatever the driver's: under
-// the context's BLOCKING every wait of an idle pool thread is on the job queue's semaphore and
+// the context's BLOCKING every wait of an idle inference thread is on the job queue's semaphore and
 // none a backoff, under SPIN_BACKOFF the reverse (InferenceThread::num_blocking_waits,
 // num_spin_waits). A pool that ignored the context would fail one of the two.
 TEST_P(DriverWaitCombination, TheInferenceThreadsWaitForWorkByTheContextsStrategy) {
