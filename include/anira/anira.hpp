@@ -977,9 +977,10 @@ struct Hard {
     /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the
     /// contract file's "driver_wait"): under a driver_ratio above 0, in the _wait entries, the
     /// non-real-time mode and the warm-up passes of prepare and add_variant (on the thread that
-    /// calls them). ANIRA_WAIT_BLOCKING asleep on the inference's semaphore (a timed wait ends
-    /// as late as the platform's timed semaphore wait: on Linux arm64, with libc++ and on
-    /// Windows later than its deadline; the usage guide lists the limits), and
+    /// calls them). ANIRA_WAIT_BLOCKING asleep on the inference's semaphore (a completion ends
+    /// it at once; a timed wait ends as late as the kernel's timer allows on Linux, Android and
+    /// Apple platforms, and on Windows on the system timer's tick past its deadline; the usage
+    /// guide lists the limits), and
     /// ANIRA_WAIT_SPIN_BACKOFF polling with the backoff, never past the deadline.
     /// std::nullopt, the default, leaves the platform's default: BLOCKING natively,
     /// SPIN_BACKOFF on WebAssembly, where a BLOCKING that is set resolves to SPIN_BACKOFF at

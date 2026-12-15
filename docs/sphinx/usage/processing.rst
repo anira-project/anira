@@ -375,11 +375,14 @@ spins on the CPU's pause hint without a sleep.
 
 What the waits cost where, as the backoff probe measured them (:ref:`usage-backoff`):
 
-- **Linux arm64:** a ``BLOCKING`` wait ends late, up to about half the wait past a completion
-  and past its deadline alike (0.6 ms on a 1 ms wait, 4.8 ms on a 10 ms one): the C++ library's
-  timed semaphore wait sleeps in steps of half the time left there. A timed ``BLOCKING`` wait keeps its deadline once #281 lands.
-- **libc++ (macOS, iOS, Android):** the C++ library's timed semaphore wait polls with sleeps, which
-  a release does not cut short; #281 replaces it as well.
+- **Linux, Android and Apple platforms:** a ``BLOCKING`` wait sleeps in the operating system's
+  own wait (a futex, a Mach semaphore), which a completion ends at once; it ends at its deadline
+  as late as the kernel's timer allows: about 50 µs on Linux outside the real-time class, and on
+  Apple platforms about one short sleep late (it sleeps 100 µs at most at a time, since the
+  kernel stretches a long Mach timeout). On Linux arm64 the C++ library's timed semaphore wait,
+  which anira used before #281, ended up to about half the wait late (0.6 ms on a 1 ms wait,
+  7 ms on a 10 ms one, p99), and libc++'s, on Apple platforms, slept through a release
+  (:ref:`the measurement <usage-semaphore-wait>`, ``src/utils/NativeSemaphore.h``).
 - **Windows:** every sleep, and a timed wait on a semaphore, ends at the next tick of the system's
   timer (15.6 ms): a ``SPIN_BACKOFF`` wait that reaches its sleeps, and a ``BLOCKING`` wait that
   runs to its deadline, end up to a tick late, until #282 puts them on a high-resolution timer. A
