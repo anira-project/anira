@@ -82,7 +82,8 @@ TEST(DriverClock, AnInlineRunReadsNoClock) {
 }
 
 // Worker's entries at a driver ratio of 0 never wait, so they read no clock either: the same run
-// on a context with a pool.
+// on a context with a pool, at an explicit 0 and with the ratio left unset (it resolves to 0
+// under worker execution).
 TEST(DriverClock, AWorkerRunAtARatioOfZeroReadsNoClock) {
     ASSERT_TRUE(anira_test::fresh_core());
     const anira_test::Context context(2);
@@ -91,11 +92,17 @@ TEST(DriverClock, AWorkerRunAtARatioOfZeroReadsNoClock) {
     anira::Pipeline pipeline;
     anira_test::add_engine(pipeline.native(), engine.engine());
     RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
-    const RunExecution run{.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.0};
-    if (reads_of_a_measuring_prepare(handler, run) == 0) {
+    const RunExecution unset{.m_execution = ANIRA_EXECUTION_WORKER};
+    if (reads_of_a_measuring_prepare(handler, unset) == 0) {
         GTEST_SKIP() << "the probe saw no clock read of a measuring prepare";
     }
-    expect_a_run_without_a_clock(handler, run);
+    for (const double ratio : {0.0, ANIRA_DRIVER_RATIO_AUTO}) {
+        SCOPED_TRACE(ratio == 0.0 ? "driver_ratio 0" : "driver_ratio unset");
+        expect_a_run_without_a_clock(
+            handler,
+            {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = ratio});
+        EXPECT_EQ(anira_handler_get_driver_ratio(handler.m_handler), 0.0);
+    }
 }
 
 // Under a driver ratio above 0 a worker's ordinary call that requests no Streamed output never

@@ -5,15 +5,20 @@
 // counts the driver thread's requests to operator new. The allocator is the allocation suites'
 // (test/support/allocation_probe.h, the executable test_allocation): it counts per thread, so
 // what the bystanders, the inference threads and the test's own code allocate is not counted.
-// RealtimeSanitizer sees malloc too, but only on its own leg; this check runs on every leg that
-// builds test_allocation.
+// The meter's own control: an engine that allocates in its process, forced inline, allocates
+// inside the entries, and the meter counts it. RealtimeSanitizer sees malloc too, but only on its
+// own leg; this check runs on every leg that builds test_allocation.
 
+#include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
 #include <gtest/gtest.h>
 
 #include <anira/anira.hpp>
+#include <atomic>
 #include <cstdint>
+#include <new>
+#include <vector>
 
 #include "../support/allocation_probe.h"
 #include "handler_support.h"
@@ -50,7 +55,72 @@ void expect_a_run_without_an_allocation(const anira_test::Context& context,
     EXPECT_GT(engine.m_calls.load(), 0);
 }
 
+inline constexpr const char* k_allocating_engine_id = "org.anira.test.allocating";
+
+/// A C engine that does not promise real-time safety and allocates (and frees) once in every
+/// process, then passes through; it counts its calls. ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL, for
+/// run_model(). Forced inline it runs on the driver thread, outside RealtimeSanitizer's scope.
+class AllocatingEngine {
+public:
+    AllocatingEngine() {
+        anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+        desc.user_data = this;
+        desc.flags = ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL;
+        desc.process = process_slot;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_custom_engine_create(k_allocating_engine_id, &desc, &m_engine, &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~AllocatingEngine() { anira_custom_engine_destroy(m_engine); }
+    AllocatingEngine(const AllocatingEngine&) = delete;
+    AllocatingEngine& operator=(const AllocatingEngine&) = delete;
+    AllocatingEngine(AllocatingEngine&&) = delete;
+    AllocatingEngine& operator=(AllocatingEngine&&) = delete;
+
+    const anira_custom_engine* engine() const noexcept { return m_engine; }
+
+    // What the callback counts through its user data: mutable, so that a const engine counts.
+    mutable std::atomic<int> m_calls{0};
+
+private:
+    static anira_status ANIRA_CALL process_slot(const anira_engine_ctx* ctx,
+                                                void* /*prepared*/,
+                                                void* user_data) noexcept {
+        auto* volatile scratch = new (std::nothrow) int(1);
+        delete scratch;
+        static_cast<const AllocatingEngine*>(user_data)->m_calls.fetch_add(1);
+        return anira_test::passthrough(*ctx);
+    }
+
+    anira_custom_engine* m_engine = nullptr;
+};
+
 }  // namespace
+
+// The meter's control: an engine that allocates in its process, forced inline, runs inside the
+// entries on the driver thread, so the meter counts at least one request per inference.
+TEST(HardEntryAllocation, TheMeterCountsAnAllocationInsideAnEntry) {
+    const anira_test::Context context(0);
+    const AllocatingEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    RunHandler handler(context, pipeline, k_allocating_engine_id, counts);
+    const std::vector<anira_test::BlockShape> shapes = anira_test::block_shapes();
+    const anira_test::BlockShape& one_hop = shapes[1];
+    ASSERT_EQ(
+        handler.prepare(anira_test::run_contract(one_hop, {.m_execution = ANIRA_EXECUTION_INLINE})),
+        ANIRA_OK)
+        << handler.m_err.message;
+    CountingMeter meter = allocation_meter();
+    const anira_test::DriveTally tally =
+        anira_test::drive(handler.m_handler, one_hop, /*twins=*/true, nullptr, meter);
+    EXPECT_EQ(tally.m_failed, 0U) << "the first failure: " << tally.m_first_failure;
+    EXPECT_GT(engine.m_calls.load(), 0);
+    EXPECT_GE(meter.m_count, static_cast<uint64_t>(engine.m_calls.load()))
+        << "the engine's allocations inside the entries";
+}
 
 TEST(HardEntryAllocation, AnInlineRunAllocatesNothing) {
     const anira_test::Context context(0);
