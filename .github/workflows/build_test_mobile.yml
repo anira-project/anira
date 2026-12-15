@@ -36,6 +36,7 @@ concurrency:
 jobs:
   ios:
     name: iOS
+    if: false # DIAG: Android test_abi only
     runs-on: macos-26 # Apple Silicon -> arm64 device + arm64 simulator slices
     env:
       GITHUB_TOKEN: ${{ github.token }} # authenticated backend integrity check
@@ -125,6 +126,8 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             LEGS=$(echo "$LEGS" | jq -c '[ .[] | select(.pr == true) ]')
           fi
+          # DIAG: the two shared legs whose test_abi loses its adb shell
+          LEGS=$(echo "$LEGS" | jq -c '[ .[] | select(.name == "onnx-litert-shared" or .name == "no-backend-shared") ]')
           echo "matrix=$(echo "$LEGS" | jq -c .)" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
@@ -227,17 +230,24 @@ jobs:
             echo "ANIRA_EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: run x86_64 suite on the emulator
-        uses: tanh-lab/ci-actions/cmake-test-android@v0.4.4
-        with:
-          PRESET: android-emulator-tests
-          TEST_BINARIES: "test_utils test_scheduler test_engines test_handler test_abi"
-          API_LEVEL: "34"
-          ARCH: x86_64
-          TARGET: google_apis
-          DEVICE_DIR: /data/local/tmp/anira
+      # DIAG: test_abi alone, case by case, with logcat/dmesg (see the script).
+      - name: Enable KVM
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: diagnose test_abi on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
           EXTRA_PUSH_PATHS: ${{ steps.push_paths.outputs.paths }}
-          RUN_ENV: "LD_LIBRARY_PATH=/data/local/tmp/anira"
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect
+          disable-animations: true
+          script: bash .github/scripts/diag_android_test_abi.sh
 
   # The queue's required status for this workflow.
   result:
