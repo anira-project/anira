@@ -280,9 +280,32 @@ add_subdirectory(abi)
 if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND NOT ANIRA_WITH_LSAN)
     anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
+        abi/test_HardEntryAllocation.cpp
         scheduler/test_DrainAllocation.cpp
         support/allocation_probe.cpp
     )
+endif()
+
+# What the driver thread reads of the clock (abi/test_DriverClock.cpp, #267): an executable of
+# its own, because support/clock_probe.cpp defines clock_gettime and gettimeofday, which count
+# every call per thread and forward to the C library's. ELF symbol interposition binds the whole
+# process's calls to them, the C++ runtime's included; ENABLE_EXPORTS puts them into the dynamic
+# symbol table, so that a shared library's call binds to them too, and dlsym(RTLD_NEXT) finds the
+# C library's. White-box like test_abi (the run of abi/realtime_run.h reads the C handler's body
+# through handler_support.h). Built:
+#   - on Linux alone: the interposition is ELF's and glibc's; elsewhere the inline path's proof is
+#     a stream chunk's timing flag (abi/test_Execution.cpp);
+#   - not under AddressSanitizer or ThreadSanitizer, whose runtimes define clock_gettime
+#     themselves (ThreadSanitizer's gettimeofday too; LLVM 20's), nor under LeakSanitizer, which
+#     was not tried. RealtimeSanitizer's runtime defines neither, and its leg runs the suite.
+if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_WITH_TSAN
+   AND NOT ANIRA_WITH_LSAN)
+    anira_add_test_binary(test_clock WHITE_BOX
+        abi/test_DriverClock.cpp
+        support/clock_probe.cpp
+    )
+    set_target_properties(test_clock PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(test_clock ${CMAKE_DL_LIBS})
 endif()
 
 # Host-shaped library-unload test: a plugin-like module embedding anira is dlopen'ed,

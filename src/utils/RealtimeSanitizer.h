@@ -18,13 +18,15 @@ namespace anira::detail {
 /**
  * @brief RealtimeSanitizer off for the calling thread while an object of this type lives
  *
- * On an ANIRA_WITH_RTSAN build __rtsan::ScopedDisabler, nothing otherwise. For the two things
- * the library does inside an ANIRA_NONBLOCKING entry on purpose, which its docs put outside
+ * On an ANIRA_WITH_RTSAN build __rtsan::ScopedDisabler, nothing otherwise. For the three things
+ * the library runs inside a real-time context on purpose, which its docs put outside
  * RealtimeSanitizer's scope: the wait of an ordinary Hard entry under a driver ratio above 0 for
- * its block (Core::wait_for_chunk), and the reset and process of an engine without
+ * its block (Core::wait_for_chunk); the reset and process of an engine without
  * ANIRA_ENGINE_FLAG_REALTIME_SAFE that a forced inline handler runs on the driver thread
- * (Core::call_engine). Everything around them stays checked. Never to silence a finding of
- * real-time code.
+ * (Core::call_engine); and a processor phase whose bit is not in the processor's realtime_phases,
+ * on whichever thread runs it (capi::ProcessorRunner::run_phase, which is ANIRA_NONBLOCKING, so
+ * an inference hook on an inference thread runs in a real-time context too). Everything around
+ * them stays checked. Never to silence a finding of real-time code.
  */
 #ifdef ANIRA_WITH_RTSAN
 using RtsanExempt = __rtsan::ScopedDisabler;

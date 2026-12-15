@@ -648,10 +648,12 @@ typedef anira_status (ANIRA_CALL* anira_processor_prepare_fn)(const anira_prepar
  * checked against the placement at anira_handler_prepare. A body that promises it
  * allocates nothing, locks nothing, blocks on nothing and calls of anira only the
  * [callback-safe] entries, which are ANIRA_NONBLOCKING; an author who wants the
- * compiler's check declares the function ANIRA_NONBLOCKING itself. Return ANIRA_OK, or
- * any other status to fail the chunk: the status goes into anira_handler_rt_error with
- * one latched record naming the phase, and the chunk delivers zeros at its stream
- * position (the file comment has the rule per phase).
+ * compiler's check declares the function ANIRA_NONBLOCKING itself. In a build of anira
+ * with RealtimeSanitizer a promised phase runs inside its scope on whichever thread runs
+ * it, a phase without its bit outside it. Return ANIRA_OK, or any other status to fail
+ * the chunk: the status goes into anira_handler_rt_error with one latched record naming
+ * the phase, and the chunk delivers zeros at its stream position (the file comment has
+ * the rule per phase).
  * @param ctx The context of this call; valid until the callback returns.
  * @param prepared What this handler's prepare handed back; NULL when the processor has no
  *        prepare or it handed back NULL.

@@ -194,7 +194,9 @@ unless the contract runs the handler inline (``ANIRA_EXECUTION_INLINE``), which 
 on the driver thread and needs their bits too; under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
 all real-time says so in one line, ``realtime_phases()`` returning ``phases()``. The bit of any
 other phase (the engine call's, a lifecycle phase's) is ``ANIRA_ERROR_INVALID_ARGUMENT`` at
-``anira_pipeline_add_processor``. anira's own side (the accessors, the ring calls, the defaults) is
+``anira_pipeline_add_processor``. In a build of anira with RealtimeSanitizer (``ANIRA_WITH_RTSAN``) a
+promised phase runs inside the sanitizer's scope on whichever thread runs it, and a phase without
+its bit outside it, as an engine without ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` does. anira's own side (the accessors, the ring calls, the defaults) is
 ``ANIRA_NONBLOCKING``, so a body made of them can be checked by clang: declare the callback
 ``ANIRA_NONBLOCKING`` yourself (``anira_processor_fn`` carries no attribute).
 
