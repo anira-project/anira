@@ -1323,22 +1323,23 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * inference time above the budget the stream is sized for (expect misses on that plan
  * until the next prepare); and beside an inline stream, plans that ANIRA_EXECUTION_AUTO
  * would not have chosen inline for, each named with what it lacks: its engine's
- * ANIRA_ENGINE_FLAG_REALTIME_SAFE (its reset and process then run on the driver thread
- * outside RealtimeSanitizer's scope), and an inline load below the driver ratio. Those
- * plans run inline all the same, whether the contract forced inline or auto chose it. A
- * plan whose engine binds a chunk's buffers on a coarser boundary than the chunks of the
- * playing stream start on is refused (ANIRA_ERROR_CONFIG naming both figures): only a
- * prepare builds the chunks. On a failure nothing is published and everything the call
- * built is released: the report, the plan count, the latency, the entry count and
- * anira_handler_rt_error are as before the call. So it is when the call runs out of
- * memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it allocates, the tables it publishes
- * included, exists before the first new plan is visible, and nothing behind that can
- * fail. The callbacks of the call (an engine's init, load, prepare, unprepare and
- * unload) run on the calling thread beside the playing stream: from inside one, every
- * control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the getters
- * answer and the two Static entries work. Beside a worker stream the load and the
- * warm-up share the inference threads and the core with the playing stream, so misses
- * during the call are possible. A model of another form is another handler.
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE (for such a plan the call also writes the Warning an
+ * inline prepare writes for an engine without the flag, whose reset and process run on
+ * the driver thread outside RealtimeSanitizer's scope), and an inline load below the
+ * driver ratio. Those plans run inline all the same, whether the contract forced inline
+ * or auto chose it. A plan whose engine binds a chunk's buffers on a coarser boundary
+ * than the chunks of the playing stream start on is refused (ANIRA_ERROR_CONFIG naming
+ * both figures): only a prepare builds the chunks. On a failure nothing is published and
+ * everything the call built is released: the report, the plan count, the latency, the
+ * entry count and anira_handler_rt_error are as before the call. So it is when the call
+ * runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it allocates, the tables it
+ * publishes included, exists before the first new plan is visible, and nothing behind
+ * that can fail. The callbacks of the call (an engine's init, load, prepare, unprepare
+ * and unload) run on the calling thread beside the playing stream: from inside one,
+ * every control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the
+ * getters answer and the two Static entries work. Beside a worker stream the load and
+ * the warm-up share the inference threads and the core with the playing stream, so
+ * misses during the call are possible. A model of another form is another handler.
  * @param handler The handler; prepared or not.
  * @param model The variant: a model of the form the handler's variants have
  *        (anira_pipeline_add_inference). Copied; the handle may be destroyed when the
