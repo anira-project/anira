@@ -291,8 +291,9 @@ values (4 immediate looks, 32 paused, then 100 µs) until a browser measures oth
 .. _usage-semaphore-wait:
 
 The driver thread's timed wait on a semaphore, before and after #281: ``std::binary_semaphore``
-(before) against ``anira::Semaphore`` (after, a futex on Linux), measured by the probe in one run
-on each image (build_benchmark run 49408422787, shapes ``std`` and ``blocking``). The overshoot
+(before) against ``anira::Semaphore`` (after: a futex on Linux, a Mach semaphore in sleeps of
+100 µs at most on macOS), measured by the probe in one run on each image, shapes ``std`` and
+``blocking`` (build_benchmark run 49408422787 for Linux, run 49460604701 for macOS). The overshoot
 is p99 in µs past a completion 1 or 10 ms after the wait began, and past a deadline 1 or 10 ms
 away (each time drawn from 0.5 to 1.5 times the nominal); the waiting thread's CPU is the mean
 of the waits for a completion 0.1 ms away, in % of one core. On Linux arm64 the standard
@@ -366,6 +367,27 @@ x86_64.
      - 16
      - 94
      - 1.9
+   * - macOS arm64 (CI)
+     - before
+     - 6,219
+     - 34,402
+     - 9,368
+     - 50,528
+     - 30
+   * - macOS arm64 (CI)
+     - after
+     - 1,369
+     - 2,531
+     - 1,202
+     - 1,429
+     - 6.5
+
+On macOS a release ends the wait after 25 µs (p50) where the standard library's polling wait
+took 2.7 and 11 ms (1 and 10 ms in); the p99 of 1.4 and 2.5 ms is that image's floor for a
+sleeping thread, which the spin shapes' sleeps of 100 µs or less show alike there (1.1 to 2.0 ms
+p99 past a completion, about 1.2 ms past a deadline). The sleeps are short because the kernel
+stretches a long Mach timeout: one timed wait of 1 ms ended 4.8 ms past its deadline and one of
+10 ms 21 ms (p50, run 49408422787).
 
 On x86_64 the standard library's rounds fit and its wait mostly reached the futex, so the two
 are alike at p99; its maxima were the sleeps all the same (5.4 ms past a 10 ms completion,
