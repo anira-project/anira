@@ -823,21 +823,30 @@ TEST_P(HybridDriverWaitCombination, AWaitEndsAtTheHelpersCompletion) {
 }
 
 // A twin's deadline that passes with a helper's chunk held is a miss, not a failure:
-// ANIRA_MISSED, nothing recorded, under either driver strategy. Once the chunk is done, the next
-// call discards the late samples and delivers its block exactly.
+// ANIRA_MISSED, nothing recorded, under either driver strategy. The chunk is held until the call
+// has returned. The twin's timeout, 1 s, lies past the point where the driver thread begins to
+// wait: behind its own first chunk, which waits until a helper's has entered (a timer tick or two
+// where a sleep ends on one, 15.6 ms on Windows; a timeout of 20 ms passed before it there). So it
+// waits into the deadline: a BLOCKING driver asleep on the chunk's semaphore, a SPIN_BACKOFF one
+// polling the word. Once the chunk is done, the next call discards the late samples and delivers
+// its block exactly.
 TEST_P(HybridDriverWaitCombination, AMissedDeadlineIsAMissAndTheStreamCatchesUp) {
+    constexpr double k_miss_ms = 1000.0;
     const Combination combination = GetParam();
     HybridRig rig(combination);
     ASSERT_TRUE(rig.m_fresh);
     ASSERT_NE(rig.m_session, nullptr);
     rig.m_gate.arm();
-    const Block missed = process(rig.h(), hybrid_block(1), 20.0);
+    const uint32_t polls = anira::CompletionWord::polls();
+    const Block missed = process(rig.h(), hybrid_block(1), k_miss_ms);
     EXPECT_EQ(missed.m_status, ANIRA_MISSED);
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK) << "a miss is not recorded";
     if (combination.m_driver == ANIRA_WAIT_BLOCKING) {
         EXPECT_GT(rig.waits(), 0U) << "asleep on the semaphore until the deadline";
+        EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polls nothing";
     } else {
         EXPECT_EQ(rig.waits(), 0U) << "a spin touches no semaphore";
+        EXPECT_NE(anira::CompletionWord::polls(), polls) << "the spin polled until the deadline";
     }
     rig.m_gate.m_open.store(true);
     const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
