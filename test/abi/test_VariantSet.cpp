@@ -2929,7 +2929,7 @@ TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
     // call is the one held: a gate closed while the blocks run may come after the last of them.
     constexpr size_t k_before_hold = 8;
     BackgroundDriver driver(rig.h(), k_hop);
-    HeldCallScope held(rig.m_engine);
+    const HeldCallScope held(rig.m_engine);
     driver.step(k_before_hold);
     ASSERT_TRUE(driver.wait());
     rig.m_engine.close(1.0F);
