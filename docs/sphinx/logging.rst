@@ -346,7 +346,9 @@ so a non-flushing ``abort()`` loses nothing).
 every ``drain_interval_ms`` (default 10 ms; a low-priority thread named ``anira-log``, so that under
 contention delivery is delayed rather than competing with the audio; the core starts it with the
 first context and stops and joins it when the last context and handler are destroyed, flushing the
-queue on the destroying thread), or by the host through ``anira_drain_log()`` under
+queue on the destroying thread; at process exit on Linux and macOS the core's exit handler does the
+same on the exiting thread, before the logger's static state is torn down), or by the host through
+``anira_drain_log()`` under
 ``ANIRA_LOG_DRAIN_MANUAL``. That window is the only place a record can be lost, and it is closed where
 it matters: **when a** ``[main-thread]`` **entry fails, it drains the real-time queue on the failing
 caller's thread before it returns**, so the records that preceded the failure are in front of you

@@ -244,7 +244,8 @@ namespace detail {
 /// since both tell the pool's threads to stop without joining them.
 struct UnloadHook {
     /// The exit handler's: tells every pool thread to stop and waits a bounded time for the
-    /// threads to leave their loops and the inferences in flight to finish.
+    /// threads to leave their loops and the inferences in flight to finish, then stops the
+    /// log drain thread.
     static void stop_at_exit();
     /// The unload hook's.
     static void run();
@@ -254,6 +255,10 @@ private:
     /// thread holds it: exit() from inside a lifecycle call) and returns them; the pool keeps
     /// the threads, which only shutdown() empties, so the pointers outlive a wait.
     static std::vector<const scheduler::InferenceThread*> stop_pool();
+    /// Takes the log drain thread out of the core (under the lifecycle lock, unless the calling
+    /// thread holds it), for the caller to stop once the lock is released; null without a core
+    /// or a drain thread.
+    static std::unique_ptr<LogDrainLoop> take_log_drain();
 };
 
 }  // namespace detail
@@ -286,7 +291,8 @@ std::atomic<void*> s_state{nullptr};
 // stops the pool and waits for the inferences in flight (UnloadHook::stop_at_exit) before that
 // state goes, instead of leaving the threads running into the loader's exit pass: an ONNX
 // Runtime inference in flight over its torn-down type tables fails ("GetElementType is not
-// implemented") and the process crashes.
+// implemented") and the process crashes. Then it stops the log drain thread, before tanh-lib's
+// logger state goes, which the first context or session built ahead of it.
 std::atomic<bool> s_process_exiting{false};
 std::atomic<bool> s_exit_watched{false};
 
@@ -386,6 +392,15 @@ std::vector<const scheduler::InferenceThread*> UnloadHook::stop_pool() {
     return pool;
 }
 
+std::unique_ptr<LogDrainLoop> UnloadHook::take_log_drain() {
+    void* existing = s_state.load(std::memory_order_acquire);
+    if (existing == nullptr) { return nullptr; }
+    Core::State& state = *static_cast<Core::State*>(existing);
+    const std::unique_lock<LifecycleMutex> lifecycle_lock =
+        state.m_lifecycle_mutex.lock_unless_held();
+    return Core::take_log_drain_locked(state);
+}
+
 void UnloadHook::stop_at_exit() {
     // Every pool thread is told to stop, so no new inference starts and a thread that holds an
     // instance gives the jobs waiting for it up (they count as in flight until then); then the
@@ -394,6 +409,16 @@ void UnloadHook::stop_at_exit() {
     // takes, as it always did. A user-managed thread is the host's: its inference in flight is
     // waited for all the same, and the thread itself is left alone.
     static_cast<void>(wait_for_inferences(stop_pool()));
+    // Then the log drain thread. Left running, it would drain until the unload hook's
+    // shutdown(), through the exit handlers registered ahead of this one, and tanh-lib's
+    // logger state is among them: the first context or session configures the logger
+    // (ensure_log_queue_locked) before a prepare registers this handler. A pass that was
+    // dispatching a record while that state's destructor ran wrote into it after the free
+    // (glibc: "double free or corruption" in the file sink's early buffer). Stopping joins the
+    // thread and flushes what the queue holds on this thread, into the live logger; a record
+    // queued later waits for the unload hook's drain, which finds the logger shut down and
+    // writes it to stderr. Stopped outside the lifecycle lock, as release_session() does.
+    take_log_drain().reset();
 }
 
 void UnloadHook::run() {

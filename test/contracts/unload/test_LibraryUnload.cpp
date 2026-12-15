@@ -124,6 +124,7 @@ constexpr int k_torn_down_exit_code = 9;  // UNLOADTEST_TORN_DOWN_EXIT_CODE
 // UNLOADTEST_RAN_OVER_LIVE_STATE_MARKER, as a death test's stderr pattern.
 constexpr const char* k_ran_over_live_state_marker =
     "unloadtest: the inference ran over live runtime state";
+constexpr int k_log_drain_at_exit_code = 10;  // UNLOADTEST_LOG_DRAIN_AT_EXIT_CODE
 
 using CreateFn = void* (*)();
 using CreateEngineFn = void* (*)(int, int);
@@ -150,6 +151,7 @@ struct Api {
     IntFn m_shutdown = nullptr;
     VoidFn m_leak_thread = nullptr;
     VoidFn m_hold_until_exit = nullptr;
+    VoidFn m_check_log_drain_at_exit = nullptr;
 };
 
 // The loaded module, plus the resolved API. Mirrors what a host does with a plugin.
@@ -184,7 +186,8 @@ public:
                resolve(m_api.m_release_core_if_idle, "unloadtest_release_core_if_idle") &&
                resolve(m_api.m_shutdown, "unloadtest_shutdown") &&
                resolve(m_api.m_leak_thread, "unloadtest_leak_thread") &&
-               resolve(m_api.m_hold_until_exit, "unloadtest_hold_until_exit");
+               resolve(m_api.m_hold_until_exit, "unloadtest_hold_until_exit") &&
+               resolve(m_api.m_check_log_drain_at_exit, "unloadtest_check_log_drain_at_exit");
     }
 
     void unload() {
@@ -650,6 +653,39 @@ TEST(LibraryUnloadDeathTest, ExitWaitsForTheInferenceBeforeTheRuntimesStaticsGo)
         ::testing::ExitedWithCode(0),
         k_ran_over_live_state_marker);
     static_cast<void>(k_torn_down_exit_code);
+#endif
+}
+
+// The same for the log drain thread ("anira-log"): it dispatches the queued records through
+// tanh-lib's logger, whose state is static, built by the first context and torn down by a
+// destructor registered ahead of the core's exit handler. The handler stops the thread (joins it
+// and flushes the queue on the exiting thread) before that state goes. Left running, a pass that
+// was dispatching a record while the destructor ran wrote into the freed state (glibc: "double
+// free or corruption"; about once in two thousand exits with records queued, seen in
+// ExitWithABuiltInInferenceInFlightExitsNormally). That race is rare, so the module's exit
+// handler, registered before the instance and run after the core's, looks for the thread
+// instead: it must be gone. Linux only: the names of the threads are read under /proc.
+TEST(LibraryUnloadDeathTest, ExitStopsTheLogDrainBeforeTheLoggersStateGoes) {
+    pin_backend_runtimes();
+    static_cast<void>(k_log_drain_at_exit_code);  // the status of a child that fails, for a reader
+#if !defined(__linux__)
+    GTEST_SKIP() << "the check reads the names of the threads under /proc/self/task";
+#else
+    EXPECT_EXIT(
+        {
+            start_watchdog(std::chrono::seconds(30));
+            pin_backend_runtimes();
+            Module module;
+            if (!module.load()) { _exit(3); }
+            module.api().m_check_log_drain_at_exit();
+            void* instance = module.api().m_create_engine(k_engine_slow, 0);
+            if (instance == nullptr) { _exit(3); }
+            // Blocks that miss, so records may still wait in the queue at the exit.
+            module.api().m_process(instance, 10);
+            std::exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
 #endif
 }
 
