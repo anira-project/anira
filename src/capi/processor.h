@@ -218,8 +218,12 @@ private:
     anira_processor_ctx make_ctx(anira_phase phase,
                                  const Chunk& chunk,
                                  const ProcessorFrame& frame) const noexcept ANIRA_NONBLOCKING;
+    /// The processor promised `phase` real-time: its bit is in realtime_phases.
+    bool promised(uint32_t phase) const noexcept ANIRA_NONBLOCKING;
     /// Runs the processor's slot of one phase (the caller checked that it is filled) with the
-    /// prepared pointer; a status that is not ANIRA_OK is recorded and returned.
+    /// prepared pointer; a status that is not ANIRA_OK is recorded and returned. A phase the
+    /// processor did not promise (promised()) runs outside RealtimeSanitizer's scope
+    /// (detail::RtsanExempt around the processor's call alone), on any thread.
     anira_status run_phase(const anira_processor_ctx& ctx) noexcept ANIRA_NONBLOCKING;
     /// run_phase() for one of the two inference hooks; for a `timed` chunk (Chunk::m_timed)
     /// between two readings of steady_clock: `hook_ns` gets the time between them, in ns
@@ -228,8 +232,8 @@ private:
     /// (fail(): the latch and the log record). No time of a failed hook is ever reported: its
     /// chunk completes as zeros, and a warm-up pass gives up on such a job. A chunk that is not
     /// timed reads no clock and leaves `hook_ns` as it was. The two readings lie outside the
-    /// scope RTSan checks, as Core::run_inference's own two do; run_phase() keeps the processor's
-    /// call inside it.
+    /// scope RTSan checks, as Core::run_inference's own two do; run_phase() keeps a promised
+    /// hook's call inside it.
     anira_status run_inference_hook(const anira_processor_ctx& ctx,
                                     bool timed,
                                     int64_t& hook_ns) noexcept;
