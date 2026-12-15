@@ -137,10 +137,10 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
    thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call alone; that
    function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context on an
-   inference thread too, and a promised phase stays checked there). Prepare lets an unpromised
-   phase run only off the driver thread (an inference hook under worker execution, any phase under
-   an Async contract), so on the driver thread every phase is checked. Everything else stays
-   checked. The
+   inference thread too, and a promised phase stays checked there). Prepare refuses an unpromised
+   phase the driver thread would run, so the phases that run unpromised are ``before_inference``
+   and ``after_inference`` under worker execution, on an inference thread; on the driver thread
+   every phase is checked. Everything else stays checked. The
    compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
    ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
    function converted to a nonblocking callback type (``anira_miss_fn``) is declared
