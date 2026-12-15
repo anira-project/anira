@@ -135,6 +135,7 @@ endfunction()
 # forms, and the session runs on the 3.x configuration.
 
 anira_add_test_binary(test_utils WHITE_BOX
+	utils/test_Backoff.cpp
 	utils/test_ContentHash.cpp
 	utils/test_RingBuffer.cpp
 	utils/test_Semaphore.cpp
@@ -149,6 +150,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_ConcurrentLifecycle.cpp
 	scheduler/test_ContextConfigMismatch.cpp
 	scheduler/test_CopyPathOracle.cpp
+	scheduler/test_CompletionWord.cpp
 	scheduler/test_CoreLifecycle.cpp
 	scheduler/test_CreateSessionFailure.cpp
 	scheduler/test_FallbackPaths.cpp
@@ -162,6 +164,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_SessionElement.cpp
 	scheduler/test_StatefulOrdering.cpp
 	scheduler/test_TensorStems.cpp
+	scheduler/test_Wait.cpp
 	scheduler/test_Warmup.cpp
 )
 # The C handler's body (src/capi/handler.h: the session a handler prepared, its ports) and the
@@ -220,6 +223,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_HandlerStatic.cpp
 	abi/test_HandlerTensor.cpp
 	abi/test_HandlerWait.cpp
+	abi/test_DriverRatio.cpp
 	abi/test_InstanceDispatch.cpp
 	abi/test_PlanTable.cpp
 	abi/test_Prepare.cpp

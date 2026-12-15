@@ -857,7 +857,7 @@ std::vector<SlotBinding> bind_side_in_key_order(const std::vector<TensorInfo>& s
 /// (SharedModel, loaded once), the binding rule over a probe's signature, checked against the
 /// signature tensors' ranked types (a dynamic extent of the file matches anything, a static
 /// one must be the record's); the probe is the executor of shared slot 0 or, for a record
-/// without a shared slot, the spare of the first exclusive session.
+/// without a shared slot, the spare of the first session with an executor of its own.
 class LiteRtLoaded final : public ExecutorLoaded {
 public:
     explicit LiteRtLoaded(std::shared_ptr<LiteRtEngine> engine)

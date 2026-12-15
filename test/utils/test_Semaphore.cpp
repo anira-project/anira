@@ -7,7 +7,7 @@
 using namespace anira;
 
 // These tests exercise whichever backend anira::Semaphore selected at compile
-// time: std::binary_semaphore on macOS 11.0+/iOS 14+/Linux/Windows, or
+// time: std::counting_semaphore on macOS 11.0+/iOS 14+/Linux/Windows, or
 // moodycamel::LightweightSemaphore on older Apple deployment targets. The
 // observable behavior is expected to be identical for both.
 
@@ -23,6 +23,20 @@ TEST(SemaphoreTest, ReleaseThenTryAcquireSucceedsOnce) {
     sem.release();
     EXPECT_TRUE(sem.try_acquire());
     EXPECT_FALSE(sem.try_acquire());
+}
+
+// The semaphore counts: two releases make two acquires succeed (a completion word's leftover
+// count and the next chunk's release can both be on it, CompletionWord), the third fails; the
+// seam counts every call.
+TEST(SemaphoreTest, TwoReleasesAllowTwoAcquires) {
+    Semaphore sem{0};
+    sem.release();
+    sem.release();
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire_until(std::chrono::steady_clock::now() + std::chrono::seconds(5)));
+    EXPECT_FALSE(sem.try_acquire());
+    EXPECT_EQ(sem.releases(), 2U);
+    EXPECT_EQ(sem.waits(), 3U);
 }
 
 // A semaphore constructed with an initial count is immediately acquirable.

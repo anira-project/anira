@@ -1,6 +1,7 @@
 #ifndef ANIRA_SEMAPHORE_H
 #define ANIRA_SEMAPHORE_H
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 
@@ -42,9 +43,17 @@ namespace anira {
 /**
  * @brief Thin semaphore wrapper that mirrors the std::semaphore interface.
  *
- * Backed either by std::binary_semaphore (modern platforms) or
+ * Backed either by std::counting_semaphore (modern platforms) or
  * moodycamel::LightweightSemaphore (older Apple deployment targets), selected
  * at compile time. Call sites use a single uniform API regardless of backend.
+ *
+ * A counting semaphore, not a binary one: the one user, a chunk's completion word
+ * (CompletionWord), may leave a count behind for a waiter that gave up at its deadline, and a
+ * second release on top of it must not exceed the maximum (a binary semaphore's is 1). The word
+ * decides whether a chunk is done; a count is a wake and nothing more.
+ *
+ * Every call is counted (releases(), waits()): the white-box seam of the tests that prove which
+ * paths touch a semaphore at all. A relaxed increment beside a call that may enter the kernel.
  */
 class Semaphore {
 public:
@@ -55,8 +64,9 @@ public:
      * implementations behind this wrapper has one to report (libstdc++ and the MSVC STL
      * declare theirs noexcept, libc++'s is an atomic add and a notify, the lightweight
      * semaphore's signal repeats its system call until it succeeds). A chunk's done signal
-     * relies on it (SessionElement::complete_with_zeros). */
+     * relies on it (CompletionWord::complete). */
     void release() noexcept {
+        m_releases.fetch_add(1, std::memory_order::relaxed);
 #if ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
         m_semaphore.signal();
 #else
@@ -66,6 +76,7 @@ public:
 
     /** Block until the counter is positive, then decrement (std::semaphore::acquire). */
     void acquire() {
+        m_waits.fetch_add(1, std::memory_order::relaxed);
 #if ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
         m_semaphore.wait();
 #else
@@ -75,6 +86,7 @@ public:
 
     /** Try to decrement without blocking (std::semaphore::try_acquire). */
     bool try_acquire() {
+        m_waits.fetch_add(1, std::memory_order::relaxed);
 #if ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
         return m_semaphore.tryWait();
 #else
@@ -84,6 +96,7 @@ public:
 
     /** Try to decrement, blocking until at most wait_until (std::semaphore::try_acquire_until). */
     bool try_acquire_until(std::chrono::steady_clock::time_point wait_until) {
+        m_waits.fetch_add(1, std::memory_order::relaxed);
 #if ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
         // LightweightSemaphore takes a relative timeout in microseconds; a
         // negative value would mean "wait forever", so clamp an elapsed
@@ -98,12 +111,24 @@ public:
 #endif
     }
 
+    /// How many times release() was called on this semaphore (a test seam).
+    [[nodiscard]] uint32_t releases() const noexcept {
+        return m_releases.load(std::memory_order::relaxed);
+    }
+    /// How many times acquire(), try_acquire() or try_acquire_until() was called on this
+    /// semaphore, whatever each returned (a test seam).
+    [[nodiscard]] uint32_t waits() const noexcept {
+        return m_waits.load(std::memory_order::relaxed);
+    }
+
 private:
 #if ANIRA_USE_LIGHTWEIGHT_SEMAPHORE
     moodycamel::LightweightSemaphore m_semaphore;
 #else
-    std::binary_semaphore m_semaphore;
+    std::counting_semaphore<> m_semaphore;
 #endif
+    std::atomic<uint32_t> m_releases{0};
+    std::atomic<uint32_t> m_waits{0};
 };
 
 }  // namespace anira

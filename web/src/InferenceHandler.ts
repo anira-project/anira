@@ -173,6 +173,15 @@ export class InferenceHandler {
   }
 
   /**
+   * The driver ratio the last prepare resolved from its contract (`anira_handler_get_driver_ratio`,
+   * as `anira::InferenceHandler::get_driver_ratio`): `HardContractOptions.driverRatio`, or what
+   * `ANIRA_DRIVER_RATIO_AUTO` resolved to; `ANIRA_DRIVER_RATIO_AUTO` while unprepared.
+   */
+  getDriverRatio(): number {
+    return this.abi.anira_handler_get_driver_ratio(this.handler)
+  }
+
+  /**
    * Select the variant the next chunk runs, on the backend that runs now
    * (`anira_handler_set_variant`, as `anira::InferenceHandler::set_variant`): the plan of `variant`
    * (its position in the list `Pipeline.addInference` took) on the selected plan's engine and

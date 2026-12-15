@@ -141,9 +141,10 @@ struct SetEngine {
     std::array<std::atomic<int>, k_max_factor> m_sleep_us{};
     /// Per factor: every inference of that model fails (ANIRA_ERROR_ENGINE).
     std::array<std::atomic<bool>, k_max_factor> m_failing{};
-    /// The record of the prepare that ran last: its flags, its entry count, the rows of its
-    /// report.
+    /// The record of the prepare that ran last: its flags, its own_executors, its entry count,
+    /// the rows of its report.
     std::atomic<uint32_t> m_prepare_flags{0};
+    std::atomic<uint32_t> m_prepare_own_executors{0};
     std::atomic<uint32_t> m_prepare_entries{0};
     std::atomic<uint32_t> m_prepare_rows{0};
     std::atomic<float> m_static_seen{0.0F};
@@ -191,6 +192,7 @@ anira_status ANIRA_CALL set_prepare(const anira_prepare_info* info,
     auto* engine = static_cast<SetEngine*>(user_data);
     if (loaded == nullptr) { return ANIRA_ERROR_INTERNAL; }
     engine->m_prepare_flags.store(info->flags);
+    engine->m_prepare_own_executors.store(info->own_executors);
     engine->m_prepare_entries.store(info->num_entries);
     engine->m_prepare_rows.store(anira_plan_report_num_plans(info->report));
     if (engine->m_on_prepare) { engine->m_on_prepare(*info); }
@@ -664,6 +666,7 @@ TEST(VariantSet, AVariantAddedBesideAPlayingStreamJoinsThePlanTable) {
     EXPECT_EQ(rig.m_engine.m_unloads.load(), 0);
     EXPECT_EQ(rig.m_engine.m_unprepares.load(), 0);
     EXPECT_NE(rig.m_engine.m_prepare_flags.load() & ANIRA_PREPARE_LIVE, 0U);
+    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 0U) << "a stateless handler's";
     EXPECT_EQ(rig.m_engine.m_prepare_entries.load(), before.m_entries);
     EXPECT_EQ(rig.m_engine.m_prepare_rows.load(), 2U);
 
@@ -1063,7 +1066,7 @@ TEST(VariantSet, AnAddToAnExclusiveHandlerIgnoresMaxInstances) {
         }
         const std::shared_ptr<SessionElement> session = anira_test::session_of(rig.h());
         ASSERT_NE(session, nullptr);
-        EXPECT_TRUE(session->exclusive());
+        EXPECT_TRUE(session->stateful());
         EXPECT_EQ(session->m_num_instances, 1U);
     }
 }
@@ -1177,10 +1180,13 @@ TEST(VariantSet, AnAddBesideAPlayingExclusiveHandlerLeavesItsStateAlone) {
     twin_driver.step(k_blocks);
     driver.step(k_blocks);
     ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
-    // The add, while the handler's driving thread runs the rest of its blocks.
+    // The add, while the handler's driving thread runs the rest of its blocks. The engine's
+    // prepare of the build is a live one of an exclusive handler, with an executor of its own.
     uint32_t variant = 0;
     ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
     EXPECT_EQ(variant, 1U);
+    EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_LIVE);
+    EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 1U);
     ASSERT_TRUE(driver.wait());
     ASSERT_TRUE(twin_driver.wait());
 
@@ -2528,7 +2534,7 @@ TEST(VariantSet, ABundledModelJoinsAPlayingStreamAndTheFirstLeavesItOnEveryEngin
                       anira_test::file_contract(k_variant_gain_contract_json, anira_test::k_block)),
                   ANIRA_OK)
             << rig.m_message;
-        EXPECT_FALSE(anira_test::session_of(rig.h())->exclusive());
+        EXPECT_FALSE(anira_test::session_of(rig.h())->stateful());
         const uint32_t latency = anira_handler_get_latency(rig.h(), 0);
         const uint32_t entries = anira_handler_num_entries(rig.h());
         const size_t loaded = anira::Core::get_num_loaded_models();

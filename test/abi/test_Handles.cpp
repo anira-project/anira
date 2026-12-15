@@ -870,8 +870,8 @@ TEST(AbiContract, HardAndAsyncGateTheirSetters) {
     EXPECT_EQ(anira_contract_hard_set_warmup(hard, ANIRA_WARMUP_FIXED, 5), ANIRA_OK);
     EXPECT_EQ(hard->hard()->m_warmup_iterations, 5u);
     EXPECT_EQ(anira_contract_hard_set_on_miss(hard, ANIRA_MISS_ZEROS), ANIRA_OK);
-    EXPECT_EQ(anira_contract_hard_set_wait_ratio(hard, -0.5), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_contract_hard_set_wait_ratio(hard, 0.5), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_set_driver_ratio(hard, -0.5), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_set_driver_ratio(hard, 0.5), ANIRA_OK);
     EXPECT_EQ(anira_contract_hard_set_ring_dtype(hard, "audio_in", ANIRA_DTYPE_I16), ANIRA_OK);
     EXPECT_EQ(hard->hard()->m_ring_dtypes.at("audio_in"), ANIRA_DTYPE_I16);
     EXPECT_EQ(anira_contract_hard_set_ring_dtype(hard, "audio_in", ANIRA_DTYPE_F32), ANIRA_OK)

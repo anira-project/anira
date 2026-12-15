@@ -120,8 +120,10 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``variant_state``
      - ``"fresh"`` or ``"keep"``: the model's state behind a switch to another variant of the
        inference stage (:ref:`usage-variant-state`)
-   * - ``wait_ratio``
-     - A number
+   * - ``driver_ratio``
+     - A number from 0 to 1, or ``"auto"`` (the default, also without the key): the share of a
+       host block the driver thread may spend on inference (:ref:`usage-contract-options`); the
+       alpha's ``"wait_ratio"`` is refused, naming this key
    * - ``ring_dtypes``, ``latencies``
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``

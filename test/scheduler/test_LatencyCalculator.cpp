@@ -109,11 +109,11 @@ capi::Derived streams(const std::vector<int64_t>& inputs, const std::vector<int6
 }
 
 // The Hard half of a contract: blocks of `block` samples of the anchor's stream at `host_rate`
-// (host_block_min half of it when `smaller`), a budget in ms and a wait ratio.
+// (host_block_min half of it when `smaller`), a budget in ms and a driver ratio.
 capi::HardContract hard_contract(double block,
                                  double host_rate,
                                  double budget_ms,
-                                 double wait_ratio,
+                                 double driver_ratio,
                                  bool smaller = false) {
     capi::HardContract hard;
     hard.m_host_block_max = block;
@@ -121,7 +121,7 @@ capi::HardContract hard_contract(double block,
     hard.m_host_rate = host_rate;
     hard.m_budget = ANIRA_BUDGET_EXPLICIT;
     hard.m_budget_ms = budget_ms;
-    hard.m_wait_ratio = wait_ratio;
+    hard.m_driver_ratio = driver_ratio;
     return hard;
 }
 }  // namespace
@@ -227,7 +227,7 @@ capi::HardContract make_hard(const OracleCase& c, bool smaller = false) {
                          smaller);
 }
 
-// The timings of the oracle (block, reference hop, inference time, wait ratio, instances), each
+// The timings of the oracle (block, reference hop, inference time, driver ratio, instances), each
 // without outputs.
 std::vector<OracleCase> oracle_timings() {
     std::vector<OracleCase> timings;

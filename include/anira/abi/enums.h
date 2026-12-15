@@ -591,16 +591,17 @@ typedef enum anira_delivery {
 } anira_delivery;
 
 /**
- * @brief timeout_ms sentinel of the _wait twins: wait without limit (the v2 set_non_realtime
- * behaviour).
+ * @brief timeout_ms sentinel of the _wait twins: wait without limit, and for every inference in
+ * flight, the call's own included (the v2 set_non_realtime behaviour).
  */
 #define ANIRA_WAIT_FOREVER (-1.0)
 
 /**
- * @brief timeout_ms sentinel of the _wait twins: wait_ratio times the block duration (the v2
- * blocking_ratio).
+ * @brief driver_ratio sentinel and default (anira_contract_hard_set_driver_ratio): the share
+ * left to the handler's execution, resolved when the handler is prepared: 0, no wait,
+ * under worker execution.
  */
-#define ANIRA_WAIT_CONTRACT (-2.0)
+#define ANIRA_DRIVER_RATIO_AUTO (-1.0)
 
 /**
  * @brief Who owns the device a descriptor names.
@@ -1022,7 +1023,7 @@ typedef enum anira_phase {
  * anira_processor_desc.realtime_phases is an OR of them, the processor's real-time
  * promise per phase (ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS) |
  * ANIRA_PHASE_BIT(ANIRA_PHASE_POST_PROCESS) | ANIRA_PHASE_BIT(ANIRA_PHASE_RESET) for a
- * processor whose three driving-thread phases are real-time). The index space of
+ * processor whose three driver-thread phases are real-time). The index space of
  * anira.hpp's Processor::phase_bit and its k_* phase bits.
  */
 #define ANIRA_PHASE_BIT(phase) (1u << (phase))
@@ -1076,10 +1077,11 @@ typedef enum anira_phase {
 /**
  * @brief anira_prepare_info.flags bit (anira/abi/lifecycle.h): the handler's inferences run one
  * at a time and in order, under the dispatch gate of a model declared
- * ANIRA_MODEL_STATEFUL or with a declared State pair, with a reset at every stream
- * start. An engine builds what it keeps per stream at this prepare, its own executor
- * included: its process calls for this handler carry ANIRA_ENGINE_CALL_EXCLUSIVE and
- * claim no shared slot of the loaded model. For a processor the bit is informational.
+ * ANIRA_MODEL_STATEFUL or with a declared State pair, with a reset at every stream start
+ * (anira_engine_reset_fn). An engine builds what it keeps per stream at this prepare.
+ * Where the calls run is anira_prepare_info.own_executors' to say, not this bit's: such
+ * a handler's load has no shared slot, and its prepare carries own_executors 1. For a
+ * processor the bit is informational.
  */
 #define ANIRA_PREPARE_EXCLUSIVE 1u
 
@@ -1101,11 +1103,14 @@ typedef enum anira_phase {
 #define ANIRA_PREPARE_LIVE 2u
 
 /**
- * @brief anira_engine_ctx.flags bit: the call is an exclusive handler's
- * (ANIRA_PREPARE_EXCLUSIVE at its prepare): it runs on what that handler's prepare
- * built, no shared slot of the loaded model was claimed, and instance is 0.
+ * @brief anira_engine_ctx.flags bit: the call runs on the executor of the handler's own that
+ * its prepare built (anira_prepare_info.own_executors 1): no shared slot of the loaded
+ * model was claimed, and instance is 0. An engine that keeps per-slot state indexed by
+ * instance checks this bit first. Every call without it runs on the shared slot its
+ * instance names. Named ANIRA_ENGINE_CALL_EXCLUSIVE in 3.0.0-alpha.3, when only an
+ * exclusive handler's calls carried it.
  */
-#define ANIRA_ENGINE_CALL_EXCLUSIVE 1u
+#define ANIRA_ENGINE_CALL_OWN_EXECUTOR 1u
 
 /**
  * @brief How a plan bound a slot to the engine's tensor (anira_plan_slot.binding): by name

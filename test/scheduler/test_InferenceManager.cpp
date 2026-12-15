@@ -27,7 +27,7 @@ struct InferenceManagerTestParams {
     std::vector<SizingSlot> m_inputs;
     std::vector<SizingSlot> m_outputs;
     double m_budget_ms = 0.0;
-    double m_wait_ratio = 0.0;
+    double m_driver_ratio = 0.0;
     uint32_t m_instances = 2;
     std::vector<unsigned int> m_expected_latency;
 };
@@ -49,7 +49,7 @@ anira::ModelConfig model_of(const InferenceManagerTestParams& params) {
 anira::ContractHandle contract_of(const InferenceManagerTestParams& params) {
     return anira_test::sizing_contract(params.m_host_blocks,
                                        params.m_budget_ms,
-                                       params.m_wait_ratio);
+                                       params.m_driver_ratio);
 }
 
 /// The latencies the prepared handler reports, one per output.
@@ -100,7 +100,7 @@ InferenceManagerTestParams non_streamable_mix_param() {
 /// A window of 1024 samples moving 160 per inference in, 360 elements over two channels
 /// moving one sample per inference out.
 InferenceManagerTestParams hop_160_param(double budget_ms,
-                                         double wait_ratio,
+                                         double driver_ratio,
                                          uint32_t instances,
                                          unsigned int latency) {
     return InferenceManagerTestParams{
@@ -108,7 +108,7 @@ InferenceManagerTestParams hop_160_param(double budget_ms,
         .m_inputs = {{.m_elements = 1024, .m_hop = 160}},
         .m_outputs = {{.m_elements = 360, .m_channels = 2, .m_hop = 1}},
         .m_budget_ms = budget_ms,
-        .m_wait_ratio = wait_ratio,
+        .m_driver_ratio = driver_ratio,
         .m_instances = instances,
         .m_expected_latency = {latency}};
 }

@@ -198,7 +198,7 @@ and not always their sum. ``hook_source`` (``anira_hook_source``) says where the
   processor that fills neither hook, or a plan without a measurement.
 
 A filled hook faster than one clock step reads 0 ms under ``MEASURED``: ``hook_source`` tells it
-from a hook that is not filled. ``pre_process`` and ``post_process`` run on the driving thread,
+from a hook that is not filled. ``pre_process`` and ``post_process`` run on the driver thread,
 outside the inference time, and a pass never calls them: they are in none of these figures.
 
 **The log.** Every successful prepare logs the measurement, then the report, in the group
@@ -259,7 +259,9 @@ on and constant until the next one: what a plugin reports to its host for compen
 computes the figure from the host blocks, the budget and the model (:doc:`../latency`); a contract
 that declares one per output replaces it (:ref:`usage-contract-options`). The first ``latency``
 samples of the stream are zeros. A plan switch does not change it, and neither does a variant
-added or removed at run time.
+added or removed at run time. The latency is sized for the contract's driver ratio as the prepare
+resolved it, which ``get_driver_ratio()`` (``anira_handler_get_driver_ratio``) answers
+(:ref:`usage-contract-options`).
 
 .. _usage-variants:
 
@@ -541,7 +543,7 @@ the call, in order:
     it is (``ANIRA_HOOK_SOURCE_REUSED``).
   - The model's figure the core keeps for the added plan is the engine's alone: a handler
     without the processor that prepares the same model reuses it and reports no hook time.
-  - ``pre_process`` and ``post_process`` run on the driving thread, outside the inference time:
+  - ``pre_process`` and ``post_process`` run on the driver thread, outside the inference time:
     they are in no figure, a prepare's or an add's.
 - **It logs** one measurement record per added plan, the record a prepare writes for a plan
   (:ref:`logging-prepare`): Info, and Warning for a marginal or not real-time plan.

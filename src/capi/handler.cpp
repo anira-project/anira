@@ -257,7 +257,7 @@ bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
 //
 // What a control thread replaces while the stream runs is read through a lease
 // (RcuReaderSlot.h), claimed by the entry behind its checks and before anything moves, and held
-// until the entry returns: the session's plan table by every entry of the driving thread (the
+// until the entry returns: the session's plan table by every entry of the driver thread (the
 // Hard entries, their _wait twins, the ring state, reset: handler->m_manager->claim_plans();
 // every chunk of the call is stamped from the one version the lease holds), the handler's plan
 // rows by a selection entry (handler->m_plan_row_reader.claim()). The control thread waits for
@@ -266,15 +266,15 @@ bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
 // Each of the two groups has one reader slot, on an RCU of its own, so neither holds the other
 // up. No lease means another entry of the same group is inside its call: the entry does nothing
 // and returns ANIRA_ERROR_CONCURRENT_CALL. What that says depends on the group:
-// - The driving thread's entries never overlap on one handler (the thread contract), so a
-//   second one is a second driving thread: a contract violation, recorded and logged like every
+// - The driver thread's entries never overlap on one handler (the thread contract), so a
+//   second one is a second driver thread: a contract violation, recorded and logged like every
 //   other refusal of a Hard entry (concurrent_driver_call below).
 // - The selection entries are thread-safe, and two of them may meet. Their calls are a lookup
 //   and one store, so the second one is told to call again instead of being given a slot of its
 //   own: a legal overlap, neither recorded in anira_handler_rt_error nor logged.
 
-// The refusal of a driving-thread entry that found the reader slot of the session's plan table
-// held: another driving-thread entry of the handler is inside its call.
+// The refusal of a driver-thread entry that found the reader slot of the session's plan table
+// held: another driver-thread entry of the handler is inside its call.
 anira_status concurrent_driver_call(anira_handler& handler,
                                     const char* entry) noexcept ANIRA_NONBLOCKING {
     rt_refuse(handler, ANIRA_ERROR_CONCURRENT_CALL, entry);
@@ -565,7 +565,7 @@ anira_status side_tensors_status(anira_handler& handler,
 // The first step of a multi form: anira_handler_set_static_input's store for every non-empty
 // Static element of `inputs`. Every element passed side_tensors_status. An element whose slot
 // another thread is storing into at this moment (anira_handler_set_static_input from a UI
-// thread) is left out of this call: the driving thread does not wait for the other writer, and
+// thread) is left out of this call: the driver thread does not wait for the other writer, and
 // the block is processed. The chunks this call forms then read the value stored before both
 // (the other store is not published yet), and from its publication on the slot holds the other
 // writer's value: this call's value is lost, and the call does not say so. A host that carries
@@ -704,31 +704,23 @@ anira_status block_status(const anira_handler& handler) noexcept ANIRA_NONBLOCKI
 
 // ==== the wait budget =========================================================================
 
-// timeout_ms -> the budget a _wait twin hands the manager: ANIRA_WAIT_CONTRACT is wait_ratio
-// times the block's duration (the pop forms have no input block to measure by, so theirs is
-// the constant computed at prepare); 0 or more milliseconds below k_max_wait_ms is that
-// budget; ANIRA_WAIT_FOREVER, any other negative value, NaN and anything at or above
-// k_max_wait_ms wait without limit.
-std::chrono::steady_clock::duration explicit_wait(double timeout_ms) noexcept {
+// A _wait twin's timeout_ms is 0 or more milliseconds, or ANIRA_WAIT_FOREVER; any other
+// negative value and NaN are refused as an argument. The alpha's ANIRA_WAIT_CONTRACT (-2.0),
+// which a binary built against it may still pass, is one of them: it would otherwise wait
+// without limit on the caller's thread.
+bool accepted_timeout(double timeout_ms) noexcept ANIRA_NONBLOCKING {
+    return timeout_ms >= 0.0 || timeout_ms == ANIRA_WAIT_FOREVER;
+}
+
+// timeout_ms -> the budget a _wait twin hands the manager: 0 or more milliseconds below
+// k_max_wait_ms is that budget; ANIRA_WAIT_FOREVER and anything at or above k_max_wait_ms wait
+// without limit. Only a timeout accepted_timeout() accepted reaches it.
+std::chrono::steady_clock::duration twin_budget(double timeout_ms) noexcept {
     if (timeout_ms >= 0.0 && timeout_ms < k_max_wait_ms) {
         return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double, std::milli>(timeout_ms));
     }
     return std::chrono::steady_clock::duration::max();
-}
-
-// The budget of a twin, over the tensors its stem takes (the caller's, or a single-tensor
-// form's staged array): the block of ANIRA_WAIT_CONTRACT is measured by
-// shape[1] of the anchored tensor; `inputs` is NULL for a pop.
-std::chrono::steady_clock::duration wait_budget(const anira_handler& handler,
-                                                double timeout_ms,
-                                                const anira_tensor* inputs,
-                                                const anira_tensor* outputs) noexcept {
-    if (timeout_ms == ANIRA_WAIT_CONTRACT) {
-        return inputs == nullptr ? handler.m_contract_wait
-                                 : handler.m_manager->contract_wait_budget(inputs, outputs);
-    }
-    return explicit_wait(timeout_ms);
 }
 
 // ==== the bodies of the _wait twins ===========================================================
@@ -756,11 +748,8 @@ anira_status process_tensors_wait_body(anira_handler& handler,
         return ANIRA_ERROR_INVALID_STATE;
     }
     anira::Core::WaitOutcome outcome = anira::Core::WaitOutcome::Done;
-    counts = handler.m_manager->process_wait(inputs,
-                                             outputs,
-                                             wait_budget(handler, timeout_ms, inputs, outputs),
-                                             outcome,
-                                             &plans);
+    counts =
+        handler.m_manager->process_wait(inputs, outputs, twin_budget(timeout_ms), outcome, &plans);
     if (outcome == anira::Core::WaitOutcome::NoThread) {
         rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
         return ANIRA_ERROR_INVALID_STATE;
@@ -775,15 +764,12 @@ anira_status pop_tensors_wait_body(anira_handler& handler,
                                    const anira::SessionElement::PlanTable& plans,
                                    const size_t*& counts) noexcept {
     if (!anira::scheduler::InferenceThread::any_loop_active()) {
-        counts = handler.m_manager->pop_data(outputs, &plans);
+        counts = handler.m_manager->pop_data_nowait(outputs, &plans);
         rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
         return ANIRA_ERROR_INVALID_STATE;
     }
     anira::Core::WaitOutcome outcome = anira::Core::WaitOutcome::Done;
-    counts = handler.m_manager->pop_data_wait(outputs,
-                                              wait_budget(handler, timeout_ms, nullptr, outputs),
-                                              outcome,
-                                              &plans);
+    counts = handler.m_manager->pop_data_wait(outputs, twin_budget(timeout_ms), outcome, &plans);
     if (outcome == anira::Core::WaitOutcome::NoThread) {
         rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
         return ANIRA_ERROR_INVALID_STATE;
@@ -1086,7 +1072,7 @@ void check_buffer_specs(const anira_model_config& model) {
 }
 
 // The real-time rule of prepare: the processor's realtime_phases are its promise, per phase,
-// checked against where its phases run. Every filled phase the contract runs on the driving
+// checked against where its phases run. Every filled phase the contract runs on the driver
 // thread must carry its bit. Under a Hard contract (the only contract of this pre-release)
 // those are pre_process, post_process and reset (the reset right before the first pre_process
 // of a new stream); the two hooks run on an inference thread and need no promise. The default
@@ -1119,7 +1105,7 @@ void check_realtime_phases(const anira::capi::ProcessorCarrier* processor) {
         std::string message = "the processor: ";
         message += word;
         message +=
-            " is filled and runs on the driving thread under a Hard contract, which requires its "
+            " is filled and runs on the driver thread under a Hard contract, which requires its "
             "bit, ";
         message += phase.m_bit;
         message += ", in anira_processor_desc.realtime_phases (the processor's promise that ";
@@ -1242,7 +1228,7 @@ std::vector<anira::capi::Derived> validate_variants(const anira_pipeline& pipeli
 // What sizes the session over the variants (anira::VariantBounds): per output the largest
 // internal latency any variant the pipeline has declares, and the instances the variants
 // declare, read off the first one: the variants of a shared handler declare one max_instances
-// (the form rule, anira::capi::check_same_form), and an exclusive session, whose variants may
+// (the form rule, anira::capi::check_same_form), and a stateful session, whose variants may
 // differ in it, never reads the figure. The variants have one form, so every one has the first
 // one's output count.
 anira::VariantBounds variant_bounds(const anira_pipeline& pipeline) {
@@ -1580,15 +1566,14 @@ anira::engine::Model model_of_row(const anira_model_config& model,
     };
     record.m_inputs = tensors_of(model.m_inputs, derived.m_inputs);
     record.m_outputs = tensors_of(model.m_outputs, derived.m_outputs);
-    // A session-exclusive handler runs one inference at a time (the dispatch gate) on what its
-    // own prepare builds, so its loaded model has no shared call slot whatever the model's
-    // max_instances: the built-in engines size their shared executors from the count, and a
-    // registered engine's load record reads the same count (0 says: the handlers of this model
-    // run on what their prepare builds). Exclusivity is the handler's, not the model's: the
-    // model config says whether its handlers are exclusive (a stateful model, a declared State
-    // pair), so every handler of one variant is of one kind and the pool shares one loaded
-    // model between them, prepared per handler.
-    record.m_instances = derived.m_exclusive ? 0U : model.m_max_instances;
+    // A stateful handler runs one inference at a time on what its own prepare builds, so its
+    // loaded model has no shared call slot whatever the model's max_instances: the built-in
+    // engines size their shared executors from the count, and a registered engine's load record
+    // reads the same count (0 says: the handlers of this model run on what their prepare
+    // builds). The model config says whether its handlers are stateful (a stateful model, a
+    // declared State pair), so every handler of one variant is of one kind and the pool shares
+    // one loaded model between them, prepared per handler.
+    record.m_instances = derived.m_stateful ? 0U : model.m_max_instances;
     return record;
 }
 
@@ -1596,12 +1581,12 @@ anira::engine::Model model_of_row(const anira_model_config& model,
 // table (a surviving row on a provider, in entry order and candidate order). A built-in
 // engine's plan asks for its loaded model (pooled by the record, the provider in it); a
 // registered engine's plan brings a DescriptorLoaded over its carrier, the row and the variant
-// (pooled by the record and the carrier, whether the handler is exclusive or not: exclusivity
-// is the prepared handle's, not the model's), with the handler's context for the engine's
-// init. Every custom row has a registered engine by then, anira.v2.custom included (validate
-// refused one without); the engine-free roundtrip is the 2.x class's alone. The requests of one
-// variant (`variant_index`, its derivation `derived`), appended to `requests`: the table spans
-// the variants in variant order (plan_requests).
+// (pooled by the record and the carrier, whether the model is stateful or not: what a stateful
+// handler keeps of its own is the prepared handle's, not the model's), with the handler's context
+// for the engine's init. Every custom row has a registered engine by then, anira.v2.custom included
+// (validate refused one without); the engine-free roundtrip is the 2.x class's alone. The requests
+// of one variant (`variant_index`, its derivation `derived`), appended to `requests`: the table
+// spans the variants in variant order (plan_requests).
 void append_plan_requests(const anira_handler& handler,
                           size_t variant_index,
                           const anira::capi::Derived& derived,
@@ -2303,7 +2288,7 @@ void set_real_time(anira_plan_info& info,
     info.rt_verdict = static_cast<uint32_t>(rt_verdict_of(info.rt_factor, info.rt_parallel));
 }
 
-// The inferences of one plan that run at once (anira_plan_info.rt_parallel): 1 for an exclusive
+// The inferences of one plan that run at once (anira_plan_info.rt_parallel): 1 for a stateful
 // session, else the shared instances of the plan's loaded model (`loaded`): the max_instances
 // its variant declares, as the core resolved it and clamped it to the pool when it built the
 // plan. The row reads the model's count because that is the plan's own fact: the instances its
@@ -2316,7 +2301,7 @@ void set_real_time(anira_plan_info& info,
 // than the playing session's count, and its row carries the model's.
 uint32_t parallel_of(const anira::SessionElement& session,
                      const anira::engine::Loaded* loaded) noexcept {
-    if (session.exclusive() || loaded == nullptr) {
+    if (session.stateful() || loaded == nullptr) {
         return std::max<uint32_t>(session.m_num_instances, 1);
     }
     return std::max<uint32_t>(loaded->model().m_instances, 1);
@@ -2922,14 +2907,16 @@ std::vector<const char*> canonical_names(const std::vector<anira_tensor_spec>& s
 // The shared prepare record (anira/abi/lifecycle.h) with what its pointers name: the handler,
 // a plan report, the entry count the handler's getter answers, a template of the model end of
 // every slot (the form's extents, the model's dtypes, the declared host domains), the
-// canonical names and the flags: ANIRA_PREPARE_EXCLUSIVE for an exclusive form, and what the
-// caller adds (ANIRA_PREPARE_LIVE). The same for every registered engine of a plan table and
-// for the processor, valid while this object lives. `model` is a variant of the handler's
-// pipeline copy, whose names the record points at; every variant has the same.
+// canonical names, the flags (ANIRA_PREPARE_EXCLUSIVE for a stateful form, and what the
+// caller adds: ANIRA_PREPARE_LIVE) and own_executors, 1 where `session` runs on an executor of
+// its own. The same for every registered engine of a plan table and for the processor, valid
+// while this object lives. `model` is a variant of the handler's pipeline copy, whose names the
+// record points at; every variant has the same.
 struct PrepareRecord {
     PrepareRecord(anira_handler& handler,
                   const anira_model_config& model,
                   const anira::capi::Derived& form,
+                  const anira::SessionElement& session,
                   const anira::capi::HostDomains& host_domains,
                   const anira_plan_report& report,
                   uint32_t flags)
@@ -2948,7 +2935,8 @@ struct PrepareRecord {
         m_info.output_names = m_output_names.data();
         m_info.num_inputs = static_cast<uint32_t>(m_input_templates.size());
         m_info.num_outputs = static_cast<uint32_t>(m_output_templates.size());
-        m_info.flags = (form.m_exclusive ? ANIRA_PREPARE_EXCLUSIVE : 0U) | flags;
+        m_info.flags = (form.m_stateful ? ANIRA_PREPARE_EXCLUSIVE : 0U) | flags;
+        m_info.own_executors = session.own_executor() ? 1U : 0U;
     }
     ~PrepareRecord() = default;
     // The record names the arrays beside it.
@@ -2966,14 +2954,17 @@ struct PrepareRecord {
 
 // Every registered engine's plan of a session gets the session's prepared handle (the core
 // made the other plans' at the session's create): the engine's prepare, on this thread, with
-// the record. A plan that has its handle keeps it. Throws StatusError naming the engine for a
-// refused prepare; the handles made so far stay in their slots, which give them back with the
-// session.
+// the record, whose own_executors the handle's views follow (what the engine builds is what the
+// record told it). A plan that has its handle keeps it. Throws StatusError naming the engine
+// for a refused prepare; the handles made so far stay in their slots, which give them back with
+// the session.
 void prepare_registered_plans(anira::SessionElement& session, const anira_prepare_info& info) {
     for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : session.m_plans) {
         if (slot == nullptr || !slot->m_registered || slot->m_prepared != nullptr) { continue; }
         slot->m_prepared = slot->m_loaded->prepare(
-            anira::engine::PrepareRequest{.m_exclusive = session.exclusive(), .m_info = &info});
+            anira::engine::PrepareRequest{.m_exclusive = session.stateful(),
+                                          .m_own_executor = info.own_executors != 0U,
+                                          .m_info = &info});
     }
 }
 
@@ -3003,7 +2994,12 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
-    const anira::capi::HardContract& hard = *snapshot.hard();  // validate refused Async
+    // The driver ratio as this prepare resolves it (validate refused Async): the snapshot holds
+    // the share the session, the latency calculation and a later add_variant read, and
+    // anira_handler_get_driver_ratio answers it.
+    snapshot.hard()->m_driver_ratio =
+        anira::capi::resolved_driver_ratio(snapshot.hard()->m_driver_ratio);
+    const anira::capi::HardContract& hard = *snapshot.hard();
     check_buffer_specs(model);
     check_realtime_phases(processor);
     const anira::RingDtypes ring_dtypes = anira::capi::ring_dtypes_of(snapshot, model);
@@ -3184,12 +3180,6 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     }
     size_session(first_budget_ms);
 
-    // ANIRA_WAIT_CONTRACT of the pop twins: wait_ratio x host_block_max / host_rate, the block a
-    // pop has no input to measure by.
-    handler.m_contract_wait = std::chrono::microseconds(static_cast<std::chrono::microseconds::rep>(
-        prepared_hard.m_host_block_max / prepared_hard.m_host_rate * 1e6 *
-        prepared_hard.m_wait_ratio));
-
     // The declared host-end domain per slot (validate refused a name that is no tensor's and,
     // in this pre-release, any domain but host memory): what the slot rows report, and the
     // domain of every declared State pair, set while no chunk exists.
@@ -3218,8 +3208,25 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                  prepared_contract,
                  anira::capi::pipeline_consumers(&processors, &engines),
                  host_domains);
-    // The getters answer from here on: the report first, then the flag they check first (the
-    // entries and the latencies were stored by the sizing above, the selection by build_plans).
+    // Under a driver ratio above 0 the ordinary entries wait for their block, whatever runs the
+    // inferences. What is checked: the context starts no inference threads of its own, so only a
+    // host thread that lends itself (anira_inference_thread_run_loop, or
+    // anira_inference_thread_execute concurrently) can run them.
+    if (prepared_hard.m_driver_ratio > 0.0 &&
+        anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
+        ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                          "anira_handler_prepare: driver_ratio %g, and the context starts no "
+                          "inference threads of its own: the ordinary Hard entries wait up to "
+                          "that share of each block for inferences that only a host thread "
+                          "lending itself through anira_inference_thread_run_loop or "
+                          "anira_inference_thread_execute can run; without one every such block "
+                          "is a miss after the wait",
+                          prepared_hard.m_driver_ratio);
+    }
+    // The getters answer from here on: the report and the resolved driver ratio first, then the
+    // flag they check first (the entries and the latencies were stored by the sizing above, the
+    // selection by build_plans).
+    handler.m_driver_ratio.store(prepared_hard.m_driver_ratio, std::memory_order_relaxed);
     handler.m_published_report.store(&report, std::memory_order_release);
     handler.m_prepared.store(true, std::memory_order_release);
 
@@ -3229,7 +3236,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // this prepare, valid for the duration of the calls below. The handler counts as prepared
     // while they run, so its getters answer (the entry count among them); no driver thread
     // runs (prepare overlaps no other entry).
-    PrepareRecord record(handler, model, prepared, host_domains, report, 0U);
+    PrepareRecord record(handler, model, prepared, session, host_domains, report, 0U);
     anira_prepare_info& info = record.m_info;
 
     // The user code of the prepare, in this order, with the record:
@@ -3291,8 +3298,8 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
         }
         // The session again, sized for what the pass measured (an explicit budget sizes it as
         // before: the timings are only reported). This is the same session: its plan table and
-        // its prepared handles stay. Its prepare drains, bumps the generation (every exclusive
-        // engine is reset at the stream's first inference) and rebuilds the struct pool, so
+        // its prepared handles stay. Its prepare drains, bumps the generation (every stateful
+        // model's engine is reset at the stream's first inference) and rebuilds the struct pool, so
         // nothing of the pass survives in it; the processor binds again.
         const uint32_t pass_entries = handler.m_num_entries.load(std::memory_order_relaxed);
         size_session(measured ? slowest_ms : prepared_hard.m_budget_ms);
@@ -3517,7 +3524,7 @@ size_t add_variant_unprepared(anira_handler& handler, const anira_model_config& 
 // selection of its own (the session's). So a warm-up inference of the build never touches a
 // chunk, a ring or a State pair of the playing stream, records nothing into the handler's
 // rt_error, and never calls the processor: its hooks would run beside the stream's with the
-// handler's one prepared pointer (an exclusive handler's run one at a time, and a hook may hold
+// handler's one prepared pointer (a stateful handler's run one at a time, and a hook may hold
 // the stream's own state). The plan slots the build made move into the handler's session when
 // the call succeeds; what is left (the rings, the chunk pool, the state, a slot that did not
 // move) goes with this object: the manager first, which releases the session.
@@ -3696,7 +3703,7 @@ StagedAddition stage_added_plans(anira_handler& handler,
 // handler. Their slots (the loaded model and the prepared handle of each) move from the build's
 // session into the handler's, at the dense indices the rows get, and what the stream reads is
 // published in the order that keeps every selectable index valid: the session's table first
-// (the driving thread could stamp the new plans, but nobody can select them), the handler's
+// (the driver thread could stamp the new plans, but nobody can select them), the handler's
 // rows second (the selection entries see them), then the report. A slot goes into the handler's
 // list before it leaves the build's, so that a registered session's list holds its model at
 // every moment (another handler that releases the same model never drops its pool entry in
@@ -3769,7 +3776,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // count when it is prepared. The new variant of a shared handler declares the max_instances
     // the stream's count was resolved from (the form rule, checked above), so its loaded models
     // are resolved from the same value (parallel_of names the one case in which the result
-    // differs); an exclusive handler's count is 1 whatever a variant declares.
+    // differs); a stateful handler's count is 1 whatever a variant declares.
     // Core::create_session loads the models (a model the pool has is shared) and makes the
     // prepared handles of the built-in engines' plans. A plan above the contract's edge cost
     // leaves the variant's table, as at prepare.
@@ -3847,6 +3854,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
         const PrepareRecord record(handler,
                                    model,
                                    handler.m_derived,
+                                   built,
                                    host_domains,
                                    *report,
                                    ANIRA_PREPARE_LIVE);
@@ -4004,16 +4012,16 @@ struct MovedSelection {
 //    while the plans were ready: such an entry stores inside its lease.
 // 2. A selection one of those entries left on a removed plan (a set_plan that raced the call)
 //    is moved to the first ready plan, by compare-and-swap, so a selection made meanwhile
-//    stands. The table still has the plans: a chunk the driving thread formed on one of them
+//    stands. The table still has the plans: a chunk the driver thread formed on one of them
 //    in between is a chunk in flight like any other.
 // 3. The session's table without the plans (their entries stay, empty: the indices are the
-//    session's for its life), and the wait for the leases of the driving thread's entries
+//    session's for its life), and the wait for the leases of the driver thread's entries
 //    (synchronize_plans): no entry that could still stamp one of the plans is running.
 // 4. The wait for the chunks stamped with one of the plans to leave the inference threads
-//    (Core::wait_until_unused, which also keeps an exclusive session's dispatch chain moving,
-//    so a driving thread that never calls again holds nothing back). Such chunks are
+//    (Core::wait_until_unused, which also keeps a gated session's dispatch chain moving,
+//    so a driver thread that never calls again holds nothing back). Such chunks are
 //    delivered as every chunk is: their results are in their structs, whose slot nothing on
-//    the driving thread reads.
+//    the driver thread reads.
 // 5. The release, on this thread: the prepared handle of each plan goes back (a registered
 //    engine's unprepare), then its loaded model, which the pool forgets when no plan of any
 //    registered session holds it any more and which dies here then (the engine's unload); a
@@ -4967,6 +4975,16 @@ uint32_t ANIRA_CALL anira_handler_get_plan(const anira_handler* handler)
     return handler->m_selected_plan.load(std::memory_order_relaxed);
 }
 
+double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* handler)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (handler == nullptr || !handler->m_prepared.load(std::memory_order_acquire)) {
+        return ANIRA_DRIVER_RATIO_AUTO;
+    }
+    // The handler's own atomic, which prepare stores from its resolved snapshot: no read of the
+    // snapshot or the session, which a prepare on another thread may be replacing.
+    return handler->m_driver_ratio.load(std::memory_order_relaxed);
+}
+
 anira_status ANIRA_CALL anira_handler_set_variant(anira_handler* handler, uint32_t variant)
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
@@ -5046,7 +5064,10 @@ anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* handler,
 // The order of every entry: the caller's counts zeroed, the NULL handler (not recorded), the
 // prepared check, the arguments, every tensor validated before anything is pushed, the read
 // lease on the session's plan table (see "the read leases": held until the entry returns, its
-// table handed to the stem), the stem, the counts the stem returns, the status.
+// table handed to the stem), the stem, the counts the stem returns, the status. The process and
+// pop stems wait for the call's block under a resolved driver_ratio above 0 when the call
+// requests a Streamed output (InferenceManager::waits_by_ratio), the wait outside
+// RealtimeSanitizer's scope; at 0 they read no clock and never wait. A push never waits.
 
 anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
                                               const anira_tensor* in,
@@ -5070,7 +5091,7 @@ anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
     const StagedSlotArray inputs(*handler, true, *in, in_slot);
     const StagedSlotArray outputs(*handler, false, *out, out_slot);
     const size_t* counts =
-        handler->m_manager->process_nowait(inputs.array(), outputs.array(), &plans->data());
+        handler->m_manager->process(inputs.array(), outputs.array(), &plans->data());
     set_delivered(delivered, counts[out_slot]);
     return block_status(*handler);
 }
@@ -5099,7 +5120,7 @@ anira_status ANIRA_CALL anira_handler_process_multi(anira_handler* handler,
     // The sequence: the Static inputs, the streamed call, the Static outputs.
     set_static_inputs(*handler, inputs);
     handler->m_miss_fn_ran = false;
-    const size_t* counts = handler->m_manager->process_nowait(inputs, outputs, &plans->data());
+    const size_t* counts = handler->m_manager->process(inputs, outputs, &plans->data());
     finish_multi(*handler, outputs, counts, delivered);
     return block_status(*handler);
 }
@@ -5276,7 +5297,7 @@ anira_status ANIRA_CALL anira_handler_get_available_samples(anira_handler* handl
     if (stream != nullptr && !has_arguments(*handler, channel < stream->m_channels, __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
-    // The call collects the completed inferences, on the driving thread: under the read lease
+    // The call collects the completed inferences, on the driver thread: under the read lease
     // of that thread's entries.
     const auto plans = handler->m_manager->claim_plans();
     if (!plans.has_value()) { return concurrent_driver_call(*handler, __func__); }
@@ -5294,10 +5315,10 @@ anira_status ANIRA_CALL anira_handler_get_available_samples(anira_handler* handl
 void ANIRA_CALL anira_handler_reset(anira_handler* handler) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return; }
     if (handler->m_runnable.load(std::memory_order_acquire)) {
-        // The stream's reset, on the driving thread: under the read lease of that thread's
+        // The stream's reset, on the driver thread: under the read lease of that thread's
         // entries, so that a control thread which waits for the leases waits for a reset in
         // progress too. The reset reads no table and has no status to refuse with: when another
-        // driving-thread entry holds the reader slot (two threads drive the handler, which the
+        // driver-thread entry holds the reader slot (two threads drive the handler, which the
         // thread contract forbids) it resets all the same, and records nothing, since the latch
         // is re-armed right below.
         const auto plans = handler->m_manager->claim_plans();
@@ -5319,8 +5340,8 @@ anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* handler)
 
 // ==== the _wait twins over host tensors =======================================================
 // A twin is its bare form with `double timeout_ms` appended as the last parameter. The same
-// checks as the nonblocking stems (the prepared check before the thread count), then the wait;
-// not ANIRA_NONBLOCKING.
+// checks as the nonblocking stems (the prepared check before the thread count), the timeout
+// among the arguments (accepted_timeout), then the wait; not ANIRA_NONBLOCKING.
 
 anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
                                                    const anira_tensor* in,
@@ -5332,7 +5353,10 @@ anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
     set_delivered(delivered, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
-    if (!has_arguments(*handler, both_slots(*handler, in, in_slot, out, out_slot), __func__)) {
+    if (!has_arguments(
+            *handler,
+            both_slots(*handler, in, in_slot, out, out_slot) && accepted_timeout(timeout_ms),
+            __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     anira_status status = slot_tensor_status(*handler, *in, true, in_slot, __func__);
@@ -5368,7 +5392,8 @@ anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler* handler,
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
     if (!has_arguments(*handler,
                        slot_array(inputs, num_inputs, handler->m_num_inputs) &&
-                           slot_array(outputs, num_outputs, handler->m_num_outputs),
+                           slot_array(outputs, num_outputs, handler->m_num_outputs) &&
+                           accepted_timeout(timeout_ms),
                        __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -5399,7 +5424,9 @@ anira_status ANIRA_CALL anira_handler_pop_data_wait(anira_handler* handler,
     set_delivered(delivered, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
-    if (!has_arguments(*handler, output_slot(*handler, out, slot), __func__)) {
+    if (!has_arguments(*handler,
+                       output_slot(*handler, out, slot) && accepted_timeout(timeout_ms),
+                       __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     anira_status status = slot_tensor_status(*handler, *out, false, slot, __func__);
@@ -5427,7 +5454,8 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi_wait(anira_handler* handler
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
     if (!has_arguments(*handler,
-                       slot_array(outputs, num_outputs, handler->m_num_outputs),
+                       slot_array(outputs, num_outputs, handler->m_num_outputs) &&
+                           accepted_timeout(timeout_ms),
                        __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }

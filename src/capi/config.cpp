@@ -175,6 +175,14 @@ std::string host_blocks_refusal(double host_block_min, double host_block_max, do
     return {};
 }
 
+bool valid_driver_ratio(double ratio) noexcept {
+    return ratio == ANIRA_DRIVER_RATIO_AUTO || (ratio >= 0.0 && ratio <= 1.0);
+}
+
+double resolved_driver_ratio(double ratio) noexcept {
+    return ratio == ANIRA_DRIVER_RATIO_AUTO ? 0.0 : ratio;
+}
+
 }  // namespace anira::capi
 
 // ==== registry ==============================================================================
@@ -421,13 +429,13 @@ anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract* contract
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_contract_hard_set_wait_ratio(anira_contract* contract,
-                                                           double ratio) ANIRA_NOEXCEPT try {
+anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_contract* contract,
+                                                             double ratio) ANIRA_NOEXCEPT try {
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    if (!(ratio >= 0.0)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    hard->m_wait_ratio = ratio;
+    if (!anira::capi::valid_driver_ratio(ratio)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    hard->m_driver_ratio = ratio;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1451,12 +1459,12 @@ anira_status ANIRA_CALL anira_contract_hard_miss_fn(const anira_contract* contra
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_contract_hard_wait_ratio(const anira_contract* contract,
-                                                       double* ratio) ANIRA_NOEXCEPT try {
+anira_status ANIRA_CALL anira_contract_hard_driver_ratio(const anira_contract* contract,
+                                                         double* ratio) ANIRA_NOEXCEPT try {
     if (contract == nullptr || ratio == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     const anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    *ratio = hard->m_wait_ratio;
+    *ratio = hard->m_driver_ratio;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

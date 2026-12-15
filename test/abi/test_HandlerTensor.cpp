@@ -1204,7 +1204,7 @@ TEST(AbiHandlerTensor, AWaitTwinWithoutAThreadRunsTheStemAndRefuses) {
 
     // The ring is empty now: the stem misses, and the counts say so.
     delivered = k_unset;
-    EXPECT_EQ(anira_handler_pop_data_wait(h, outputs.data(), 0, &delivered, ANIRA_WAIT_CONTRACT),
+    EXPECT_EQ(anira_handler_pop_data_wait(h, outputs.data(), 0, &delivered, 5.0),
               ANIRA_ERROR_INVALID_STATE);
     EXPECT_EQ(delivered, 0U);
     counts = {k_unset, k_unset};
@@ -1214,7 +1214,7 @@ TEST(AbiHandlerTensor, AWaitTwinWithoutAThreadRunsTheStemAndRefuses) {
                                                outputs.data(),
                                                2,
                                                counts.data(),
-                                               ANIRA_WAIT_CONTRACT),
+                                               5.0),
               ANIRA_ERROR_INVALID_STATE);
     EXPECT_EQ(counts[0], 0U);
     EXPECT_EQ(counts[1], 3U) << "the sequence ran: the Static output is the stored value, whole";

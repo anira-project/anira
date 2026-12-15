@@ -159,7 +159,7 @@ extern "C" {
  * (it frees the record behind user_data, after the hook's release when
  * ANIRA_EM_PROCESSOR_HOOK_RELEASE is set), and realtime_phases as given. The promise is
  * stated, never derived from the hook bits: under a Hard contract a processor with a
- * pre_process, post_process or reset hook runs it on the driving thread (the audio
+ * pre_process, post_process or reset hook runs it on the driver thread (the audio
  * worklet), and anira_handler_prepare refuses it with ANIRA_ERROR_CONFIG, naming the
  * phase, unless realtime_phases carries that phase's bit. The descriptor is for
  * anira_pipeline_add_processor; one that is never added keeps its record, so
@@ -383,19 +383,19 @@ ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
  * anira_handler_process_multi (or anira_handler_process_multi_wait) once for every
  * Streamed slot it serves, an empty tensor at every other position, so a model with
  * several streams keeps every guarantee of the multi form (ANIRA_MISS_BYPASS passes the
- * anchored input through to every output, the wait credit of ANIRA_WAIT_CONTRACT, one
- * anira_miss_fn call per block); the miss rule: ANIRA_MISSED keeps the miss policy's
- * fill, a failure is silence, a success silences what an output was not delivered. Every
- * Streamed slot of the model is served by exactly one input or output of the node,
- * unless ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out (their positions stay
- * empty). Driving one handler from several nodes, one slot each, is not the supported
- * form: the streams stay aligned, but a non-anchored call loses BYPASS (zeros on a
- * miss), the wait credit and the miss callback's view of the block. A quantum other than
- * the declared one is silence. A JavaScript processor of the handler runs its worklet
- * phases on the worklet scope's registry, which the caller fills before
- * (audioWorklet.addModule of a module that calls defineProcessor) and anira boots over
- * the worklet's instance at every create. The render callback allocates nothing and
- * locks nothing; nodes are at most 256 at once.
+ * anchored input through to every output, the driver ratio's wait for the block measured
+ * on the anchored input, one anira_miss_fn call per block); the miss rule: ANIRA_MISSED
+ * keeps the miss policy's fill, a failure is silence, a success silences what an output
+ * was not delivered. Every Streamed slot of the model is served by exactly one input or
+ * output of the node, unless ANIRA_EM_AUDIO_NODE_FLAG_PARTIAL_STREAMS leaves some out
+ * (their positions stay empty). Driving one handler from several nodes, one slot each,
+ * is not the supported form: the streams stay aligned, but a non-anchored call loses
+ * BYPASS (zeros on a miss), the driver ratio's wait and the miss callback's view of the
+ * block. A quantum other than the declared one is silence. A JavaScript processor of the
+ * handler runs its worklet phases on the worklet scope's registry, which the caller
+ * fills before (audioWorklet.addModule of a module that calls defineProcessor) and anira
+ * boots over the worklet's instance at every create. The render callback allocates
+ * nothing and locks nothing; nodes are at most 256 at once.
  * @param handler A handler prepared under a Hard contract whose block range holds the context's
  *        render quantum; it must outlive the node (anira_em_audio_node_destroy first).
  * @param audio_context The audio context: what emscriptenRegisterAudioObject returned for an
@@ -420,8 +420,9 @@ ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
  * @param num_tensor_slots Their count.
  * @param flags ANIRA_EM_AUDIO_NODE_FLAG_*; 0 for none.
  * @param wait_ms 0: every quantum calls anira_handler_process_multi (a live context); above 0:
- *        anira_handler_process_multi_wait with this bound (an offline render that waits
- *        for every inference).
+ *        anira_handler_process_multi_wait with this bound, which waits for each
+ *        quantum's own block (an offline render that never misses a block the bound
+ *        allows; only ANIRA_WAIT_FOREVER waits for every inference in flight).
  * @param out_status Written later: ANIRA_INCOMPLETE now, the creation's status once it
  *        completed (written last, with release ordering); the caller keeps the word
  *        alive until then.
