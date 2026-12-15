@@ -68,8 +68,9 @@ Static outputs, and feeds and captures declared state itself. A processor is for
 - a layout the default fill does not make, such as overlapping windows as one batch
   (``anira_ring_pop_windows``);
 - a value normalised on the way in and denormalised on the way out, one object for both;
-- work beside the engine call on the inference thread (``before_inference`` / ``after_inference``):
-  a constraint on a fed state, a statistic of the outputs, the heavy half of a transform.
+- work beside the engine call on the thread that runs it (``before_inference`` /
+  ``after_inference``): a constraint on a fed state, a statistic of the outputs, the heavy half of
+  a transform.
 
 Not a processor's job: chunking a stream (the default does it), feeding a recurrent state back
 (declare the pair, :ref:`usage-state`), and an engine (:doc:`custom_engines`).
@@ -85,8 +86,12 @@ A chunk is one inference's worth of data, one hop of every Streamed tensor. In o
 2. ``pre_process``, on the thread that produces the host end (the one that drives the Hard entries;
    under Async an inference thread): every input slot's host end to its model tensor. One call forms
    exactly one chunk; a host block of several hops forms several;
-3. on an inference thread: bind the State pairs, ``before_inference``, the edge into the engine's
-   domain, the engine, the edge back, ``after_inference``, flip the State pairs;
+3. on an inference thread, or under inline execution (:ref:`usage-execution`) on the driver
+   thread once every chunk of the call is formed: bind the State pairs, ``before_inference``, the
+   edge into the engine's domain, the engine, the edge back, ``after_inference``, flip the State
+   pairs. Under hybrid execution (:ref:`usage-hybrid`) both: the driver thread runs this step for
+   some chunks of a call while the inference threads run it for others, at the same time, so the
+   two hooks of one handler may run concurrently on different chunks;
 4. ``post_process``, on the thread that consumes the host end: every output slot's model tensor to
    its ring; then capture the Static outputs.
 
@@ -183,14 +188,21 @@ Whether a body is real-time is the processor's own promise, per phase, its ``rea
 (C++ ``realtime_phases()``): the bit of a phase, ``ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS)`` in C
 and ``k_pre_process`` in C++, the bits of ``phases()``, says that phase allocates nothing, locks
 nothing and blocks on nothing; 0 promises nothing. A real-time body calls only the
-``[callback-safe]`` entries of anira. Every filled phase that the contract runs on the driver
+``[callback-safe]`` entries of anira. A phase that runs inside a driver-thread entry is refused
+every control entry of its handler (``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing,
+:ref:`usage-variant-set`). Every filled phase that the contract runs on the driver
 thread must carry its bit, else prepare is ``ANIRA_ERROR_CONFIG``, naming the phase and
 ``realtime_phases``. Under a Hard contract those are ``pre_process``, ``post_process`` and
-``reset``, so a processor of ``before_inference`` and ``after_inference`` alone needs no promise;
-under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
+``reset``, so a processor of ``before_inference`` and ``after_inference`` alone needs no promise,
+unless the contract runs the handler inline or hybrid (``ANIRA_EXECUTION_INLINE``,
+``ANIRA_EXECUTION_HYBRID``), which puts the two hooks on the driver thread and needs their bits
+too; under ``ANIRA_EXECUTION_AUTO`` a filled hook without
+its bit is no error but keeps the handler on worker (:ref:`usage-execution`); under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
 all real-time says so in one line, ``realtime_phases()`` returning ``phases()``. The bit of any
 other phase (the engine call's, a lifecycle phase's) is ``ANIRA_ERROR_INVALID_ARGUMENT`` at
-``anira_pipeline_add_processor``. anira's own side (the accessors, the ring calls, the defaults) is
+``anira_pipeline_add_processor``. In a build of anira with RealtimeSanitizer (``ANIRA_WITH_RTSAN``) a
+promised phase runs inside the sanitizer's scope on whichever thread runs it, and a phase without
+its bit outside it, as an engine without ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` does. anira's own side (the accessors, the ring calls, the defaults) is
 ``ANIRA_NONBLOCKING``, so a body made of them can be checked by clang: declare the callback
 ``ANIRA_NONBLOCKING`` yourself (``anira_processor_fn`` carries no attribute).
 

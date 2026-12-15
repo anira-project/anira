@@ -40,7 +40,7 @@
  },
  {
   "name": "Windows-x86_64-shared",
-  "os": "windows-latest",
+  "os": "windows-2025-vs2026",
   "preset": "windows-msvc-tests-shared",
   "pr": true,
   "assert_grep": "disabling ANIRA_WITH_EXECUTORCH",
@@ -49,7 +49,7 @@
  },
  {
   "name": "Windows-x86_64-static",
-  "os": "windows-latest",
+  "os": "windows-2025-vs2026",
   "preset": "windows-msvc-tests-static",
   "pr": false,
   "assert_grep": "disabling ANIRA_WITH_LIBTORCH",
@@ -58,7 +58,7 @@
  },
  {
   "name": "Windows-arm64-shared",
-  "os": "windows-11-arm",
+  "os": "windows-11-vs2026-arm",
   "preset": "windows-msvc-tests-shared",
   "pr": false,
   "assert_grep": "disabling ANIRA_WITH_EXECUTORCH",
@@ -67,7 +67,7 @@
  },
  {
   "name": "Windows-arm64-static",
-  "os": "windows-11-arm",
+  "os": "windows-11-vs2026-arm",
   "preset": "windows-msvc-tests-static",
   "pr": false,
   "assert_grep": "disabling ANIRA_WITH_LIBTORCH",
@@ -76,7 +76,7 @@
  },
  {
   "name": "macOS-universal-shared",
-  "os": "macOS-latest",
+  "os": "macos-26",
   "preset": "macos-universal-tests-shared",
   "pr": true,
   "assert_grep": "disabling ANIRA_WITH_EXECUTORCH",
@@ -85,7 +85,7 @@
  },
  {
   "name": "macOS-universal-static",
-  "os": "macOS-latest",
+  "os": "macos-26",
   "preset": "macos-universal-tests-static",
   "pr": false,
   "assert_grep": "disabling ANIRA_WITH_LIBTORCH",
@@ -108,7 +108,7 @@
  },
  {
   "name": "Windows-x86_64-tflite-shared",
-  "os": "windows-latest",
+  "os": "windows-2025-vs2026",
   "preset": "windows-msvc-tests-shared",
   "pr": false,
   "vcvars": "x64",
@@ -116,7 +116,7 @@
  },
  {
   "name": "Windows-x86_64-tflite-static",
-  "os": "windows-latest",
+  "os": "windows-2025-vs2026",
   "preset": "windows-msvc-tests-static",
   "pr": false,
   "vcvars": "x64",
@@ -124,7 +124,7 @@
  },
  {
   "name": "macOS-universal-tflite-static",
-  "os": "macOS-latest",
+  "os": "macos-26",
   "preset": "macos-universal-tests-static",
   "pr": false,
   "args": "-DANIRA_WITH_LIBTORCH=OFF -DANIRA_WITH_ONNXRUNTIME=ON -DANIRA_WITH_LITERT=OFF -DANIRA_WITH_EXECUTORCH=OFF -DANIRA_WITH_TFLITE=ON"

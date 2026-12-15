@@ -57,7 +57,8 @@ public:
         unlock();
     }
 
-    /// Takes the oldest waiting job into `job` (which must be empty); false when none waits.
+    /// Takes the oldest waiting job into `job` (which must be empty), named a job
+    /// (InferenceData::Kind::Job: only jobs wait); false when none waits.
     bool pop(InferenceData& job) noexcept {
         lock();
         SessionElement::ThreadSafeStruct* const node = m_head;
@@ -74,6 +75,7 @@ public:
         // m_entry): the pool is rebuilt only by a prepare, after a drain that waited for this
         // job.
         job.m_thread_safe_struct = job.m_session->m_struct_pool[node->m_entry];
+        job.m_kind = InferenceData::Kind::Job;
         return true;
     }
 

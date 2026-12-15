@@ -64,16 +64,10 @@ jobs:
           key: anira-models-v1-${{ hashFiles('extras/fetch-models.cmake') }}
           enableCrossOsArchive: true
       - name: setup build tools
-        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.3.16
+        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.4
       - name: add juce deps
         shell: bash
-        run: |
-          if [ "${{ matrix.name }}" == "Linux-x86_64" ]; then
-            sudo apt install libxrandr-dev libxinerama-dev libxcursor-dev libfreetype6-dev libasound2-dev libfontconfig1-dev
-            # Fix the juce bug with ft2build.h not found
-            sudo ln -s /usr/include/freetype2/ft2build.h /usr/include/ft2build.h
-            sudo ln -s /usr/include/freetype2/freetype /usr/include/freetype
-          fi
+        run: bash .github/scripts/install_juce_deps.sh
       # Ninja needs cl.exe and its headers/libs from a vcvars environment.
       - name: MSVC environment
         if: matrix.vcvars
@@ -81,14 +75,17 @@ jobs:
         with:
           arch: ${{ matrix.vcvars }}
       - name: build
-        uses: tanh-lab/ci-actions/cmake-build@v0.3.16
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: ${{ matrix.preset }}
-          TARGETS: cnn-size-benchmark advanced-benchmark simple-benchmark
-          # Benchmark + tests + examples: the combination the benchmark fixture needs.
-          CMAKE_BUILD_ARGS: "-DANIRA_WITH_BENCHMARK=ON -DANIRA_WITH_EXAMPLES=ON"
+          # The rows give the three benchmark executables as targets and enable
+          # benchmark + tests + examples, the combination the benchmark fixture needs.
+          # In the matrix file, so that the warm rows of warm_caches.yml build the same
+          # (the args are the ccache key, the targets what the entry holds).
+          TARGETS: ${{ matrix.targets }}
+          CMAKE_BUILD_ARGS: ${{ matrix.args }}
       - name: test
-        uses: tanh-lab/ci-actions/cmake-test@v0.3.16
+        uses: tanh-lab/ci-actions/cmake-test@v0.4.4
         with:
           PRESET: ${{ matrix.preset }}
           # Only the Benchmark.* suites (the unit tests run in build_test), and
@@ -117,9 +114,9 @@ jobs:
           - {name: Linux-x86_64-rt, os: ubuntu-24.04, preset: ci-tests-shared, tree: build/ci/tests-shared, sudo: true}
           - {name: Linux-arm64, os: ubuntu-24.04-arm, preset: ci-tests-shared, tree: build/ci/tests-shared}
           - {name: Linux-arm64-rt, os: ubuntu-24.04-arm, preset: ci-tests-shared, tree: build/ci/tests-shared, sudo: true}
-          - {name: macOS-arm64, os: macOS-latest, preset: ci-tests-shared, tree: build/ci/tests-shared}
-          - {name: Windows-x86_64, os: windows-latest, preset: windows-msvc-tests-shared, vcvars: x64, tree: build/ci/windows-msvc-shared}
-          - {name: Windows-arm64, os: windows-11-arm, preset: windows-msvc-tests-shared, vcvars: arm64, tree: build/ci/windows-msvc-shared}
+          - {name: macOS-arm64, os: macos-26, preset: ci-tests-shared, tree: build/ci/tests-shared}
+          - {name: Windows-x86_64, os: windows-2025-vs2026, preset: windows-msvc-tests-shared, vcvars: x64, tree: build/ci/windows-msvc-shared}
+          - {name: Windows-arm64, os: windows-11-vs2026-arm, preset: windows-msvc-tests-shared, vcvars: arm64, tree: build/ci/windows-msvc-shared}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -141,14 +138,14 @@ jobs:
       - name: get repo
         uses: actions/checkout@v4
       - name: setup build tools
-        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.3.16
+        uses: tanh-lab/ci-actions/setup-cpp-build-tools@v0.4.4
       - name: MSVC environment
         if: matrix.vcvars
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.vcvars }}
       - name: build
-        uses: tanh-lab/ci-actions/cmake-build@v0.3.16
+        uses: tanh-lab/ci-actions/cmake-build@v0.4.4
         with:
           PRESET: ${{ matrix.preset }}
           TARGETS: anira_backoff_probe

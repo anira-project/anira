@@ -70,10 +70,11 @@ runs:
         mkdir -p artefacts;
         mv "${{ inputs.BUILD_DIR }}/${{ inputs.PROJECT_NAME }}-${{ steps.get_project_version.outputs.INSTALL_VERSION }}" ${{ steps.declare_artefact_variables.outputs.PACKAGE_DIR }};
 
-    # We need to import the apple developer certificate so that we can codesign our binaries
+    # We need to import the apple developer certificate so that we can codesign our binaries.
+    # The steps below go by the runner's OS, not by the runner label, which names an image.
     - name: import certificates (macOS)
       uses: apple-actions/import-codesign-certs@v3
-      if: ${{ matrix.os == 'macOS-latest' }}
+      if: ${{ runner.os == 'macOS' }}
       with:
         # GitHub encrypted secrets
         p12-file-base64: ${{ inputs.DEV_ID_APP_CERT }}
@@ -83,7 +84,7 @@ runs:
     # so glob with nullglob and skip when there is nothing to sign.
     - name: codesign (macOS)
       shell: bash
-      if: ${{ startsWith(matrix.os, 'macOS') }}
+      if: ${{ runner.os == 'macOS' }}
       run: |
         shopt -s nullglob
         dylibs=(${{ steps.declare_artefact_variables.outputs.PACKAGE_DIR }}/lib/*.dylib)
@@ -99,9 +100,9 @@ runs:
       shell: bash
       run: |
         P="${{ steps.declare_artefact_variables.outputs.PRODUCT_NAME }}"
-        if [[ "${{ matrix.os }}" == windows* ]]; then
+        if [[ "${{ runner.os }}" == Windows ]]; then
           pwsh -command "Compress-Archive -Path '$P/' -DestinationPath '$P.zip'"
-        elif [[ "${{ matrix.os }}" == macOS* ]]; then
+        elif [[ "${{ runner.os }}" == macOS ]]; then
           zip -vr "$P.zip" "$P/" -x "*.DS_Store"
         else
           zip -r "$P.zip" "$P/"

@@ -76,6 +76,9 @@ BENCHMARK_DEFINE_F(ProcessBlockFixture, BM_CNNSIZE)(::benchmark::State& state) {
     anira::ContractHandle contract = anira::ContractHandle::from_file(k_contracts[size]);
     const auto block = static_cast<double>(get_buffer_size());
     contract.hard_host_blocks(block, block, SAMPLE_RATE);
+    // The benchmark measures the inference threads' path: the default, auto, could run the
+    // BypassEngine plan inline.
+    contract.hard_execution(ANIRA_EXECUTION_WORKER);
 
     // Only report errors, so the log output of the engines does not pollute the benchmark
     // results.

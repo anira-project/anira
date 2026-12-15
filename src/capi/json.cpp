@@ -761,6 +761,9 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
             hard.m_host_block_min = require_number(value, key_path);
         } else if (key == "host_block_max") {
             hard.m_host_block_max = require_number(value, key_path);
+        } else if (key == "host_block_step") {
+            // The setter's rule against the file's blocks (host_block_step_refusal below).
+            hard.m_host_block_step = require_number(value, key_path);
         } else if (key == "host_rate") {
             hard.m_host_rate = require_number(value, key_path);
             if (hard.m_host_rate < 0.0) { fail_json(key_path, "must not be negative"); }
@@ -801,6 +804,8 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
             hard.m_on_miss = vocabulary(value, key_path, k_miss);
         } else if (key == "variant_state") {
             hard.m_variant_state = vocabulary(value, key_path, k_variant_states);
+        } else if (key == "execution") {
+            hard.m_execution = vocabulary(value, key_path, anira::capi::k_execution_words);
         } else if (key == "driver_ratio") {
             // "auto" is ANIRA_DRIVER_RATIO_AUTO, as an absent key is; a number is a share, under
             // the setter's rule (valid_driver_ratio). The file spells AUTO as "auto" alone, not as
@@ -845,6 +850,10 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
                                                                  hard.m_host_block_max,
                                                                  hard.m_host_rate);
     if (!refusal.empty()) { fail_json(path, refusal); }
+    const std::string step_refusal = anira::capi::host_block_step_refusal(hard.m_host_block_min,
+                                                                          hard.m_host_block_max,
+                                                                          hard.m_host_block_step);
+    if (!step_refusal.empty()) { fail_json(child(path, "host_block_step"), step_refusal); }
 }
 
 void load_async_v3(const Json& node,

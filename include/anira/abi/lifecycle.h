@@ -129,8 +129,12 @@ typedef struct anira_prepare_info {
      * ANIRA_ENGINE_CALL_OWN_EXECUTOR runs on it; every other call on the shared slot its
      * instance names, and the calls on the own executor and on the shared slots of one handler
      * may run at once. 1 for a stateful handler (beside ANIRA_PREPARE_EXCLUSIVE, over a load
-     * without shared slots); 0 for a stateless handler, whose calls run on the shared slots.
-     * For a processor the count is informational.
+     * without shared slots) and for an inline one (ANIRA_EXECUTION_INLINE: its driver thread
+     * runs every call there, over a load without shared slots too), and for a hybrid one
+     * (ANIRA_EXECUTION_HYBRID: its driver thread runs its calls there while the inference
+     * threads run the same calls' other chunks on the shared slots of the model's ordinary
+     * load); 0 for a stateless worker handler, whose calls run on the shared slots. For a
+     * processor the count is informational.
      */
     uint32_t own_executors;
 } anira_prepare_info;

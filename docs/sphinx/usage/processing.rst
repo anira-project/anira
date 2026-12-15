@@ -269,8 +269,15 @@ The driver ratio's wait
 The contract's ``driver_ratio`` (:ref:`usage-contract-options`) is the share of each host block's
 period the driver thread may spend waiting for inference. At 0, what ``ANIRA_DRIVER_RATIO_AUTO``
 resolves to under worker execution, the block entries never wait and read no clock: a block whose
-inference is not done is a miss. Above 0, ``process`` and ``pop_data`` (both forms) wait for the
-call's block when the call requests a Streamed output:
+inference is not done is a miss. An inline handler (``ANIRA_EXECUTION_INLINE``,
+:ref:`usage-execution`) never waits whatever its ratio: its call runs the inferences it completes
+itself, before it collects, so its block is never late, and its ``_wait`` twins wait for nothing
+either. A hybrid handler (``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) waits by the same rule
+for the chunks the inference threads took, and only when a wait can come (a chunk of an earlier
+call is in flight, or the call shared its chunks): a call that runs everything itself reads no
+clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a worker handler's
+``process`` and ``pop_data`` (both forms) wait for the call's block when the call requests a
+Streamed output:
 
 - the deadline counts from the call's start: the ratio times the period of the call's own block, the
   ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot
@@ -378,8 +385,9 @@ What the waits cost where, as the backoff probe measured them (:ref:`usage-backo
 - **Linux, Android and Apple platforms:** a ``BLOCKING`` wait sleeps in the operating system's
   own wait (a futex, a Mach semaphore), which a completion ends at once; it ends at its deadline
   as late as the kernel's timer allows: about 50 µs on Linux outside the real-time class, and on
-  Apple platforms about one short sleep late (it sleeps in a chain, each sleep a quarter of the
-  time left and 100 µs at least, since the kernel stretches a long Mach timeout). On Linux arm64 the C++ library's timed semaphore wait,
+  Apple platforms one short sleep late, about 0.4 ms on the CI's macOS image (it sleeps 100 µs
+  at a time, since the kernel stretches a longer Mach timeout far past its length, and wakes
+  once per sleep while the wait lasts). On Linux arm64 the C++ library's timed semaphore wait,
   which anira used before #281, ended up to about half the wait late (0.6 ms on a 1 ms wait,
   7 ms on a 10 ms one, p99), and libc++'s, on Apple platforms, slept through a release
   (:ref:`the measurement <usage-semaphore-wait>`, ``src/utils/NativeSemaphore.h``).

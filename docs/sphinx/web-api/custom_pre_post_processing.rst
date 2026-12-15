@@ -29,7 +29,10 @@ The phases run in different scopes (:doc:`architecture`): ``preProcess``, ``post
 ``release`` on the main thread. Define the processor in each scope its phases need: import the
 module on the main thread, list it in the context's ``workerModule`` for the Workers' phases,
 and in ``createAudioNode``'s ``workletModules`` for the worklet's. One name is one processor
-(:js:func:`~registry.keyOf`).
+(:js:func:`~registry.keyOf`). Under inline execution (:ref:`web-inline`) ``beforeInference`` and
+``afterInference`` run where the inference runs, in the audio worklet, and for the prepare's
+warm-up pass on the main thread: a processor that fills them is defined in both, and the Workers
+need none of it.
 
 Adding It to the Pipeline
 -------------------------
@@ -50,7 +53,10 @@ stated, never derived from ``phases``: an OR of ``ANIRA_PHASE_BIT(phase)``, the 
 hooks that allocate nothing, lock nothing and wait for nothing. A Hard contract requires the bit of
 every ``preProcess``, ``postProcess`` and ``reset`` hook (they run on the audio thread), and the
 default is those three bits; ``beforeInference`` and ``afterInference`` run on the Workers and
-need none. Where the C++ ``realtime_phases()`` defaults to no promise, the web's defaults to the
+need none under worker execution. Under inline execution they run on the audio thread too and
+need their bits (``ANIRA_ERROR_CONFIG`` naming the phase otherwise), and under the default,
+``ANIRA_EXECUTION_AUTO``, a filled one without its bit keeps the handler on the Workers. Where
+the C++ ``realtime_phases()`` defaults to no promise, the web's defaults to the
 three phases of the audio thread, since a JavaScript processor's usual hook runs there:
 
 .. code-block:: ts
@@ -62,7 +68,8 @@ three phases of the audio thread, since a JavaScript processor's usual hook runs
 
 **The warm-up.** Under any warm-up but ``ANIRA_WARMUP_NONE``, unless the model's figure is
 reused, the prepare's pass runs
-``beforeInference`` and ``afterInference`` on the Workers (never ``preProcess`` or
+``beforeInference`` and ``afterInference`` on the Workers (on the main thread under inline
+execution; never ``preProcess`` or
 ``postProcess``), timed with the engine call, so a hook must accept an entry ``preProcess`` never
 filled. Under a measured budget ``prepare`` may run twice in one prepare: ``prepare``, the pass, then
 ``unprepare`` and ``prepare`` again when the pass moved the entry count (:ref:`processor-lifecycle`).

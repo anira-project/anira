@@ -110,6 +110,10 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``host_block_min``, ``host_block_max``, ``host_rate``
      - Optional, any number (a fractional block included): the blocks in anchor elements, the rate
        in anchor elements per second; a host patches them in with ``hard_host_blocks``
+   * - ``host_block_step``
+     - Optional, a number above 0 and at most the range's width, or 0 (none, also without the
+       key): the step between two blocks of the range, in anchor elements
+       (:ref:`usage-fractional-blocks`)
    * - ``budget``
      - ``"measured"`` or ``{ "ms": 1.8 }``
    * - ``warmup``
@@ -120,6 +124,9 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``variant_state``
      - ``"fresh"`` or ``"keep"``: the model's state behind a switch to another variant of the
        inference stage (:ref:`usage-variant-state`)
+   * - ``execution``
+     - ``"worker"``, ``"inline"``, ``"hybrid"`` or ``"auto"`` (the default, also without the
+       key): where the handler's inferences run (:ref:`usage-execution`, :ref:`usage-hybrid`)
    * - ``driver_ratio``
      - A number from 0 to 1, or ``"auto"`` (the default, also without the key): the share of a
        host block the driver thread may spend on inference (:ref:`usage-contract-options`); the

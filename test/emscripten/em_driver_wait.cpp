@@ -11,7 +11,9 @@
  *   that holds each inference until the driver thread polled a completion word since the
  *   inference began (anira::CompletionWord::polls, the library's counted seam), so every block
  *   is delivered only through polls, and a wait that blocked instead would leave the engine to
- *   its time bound, which the case reports.
+ *   its time bound, which the case reports;
+ * - so does the ordinary entry of a worker handler under a driver ratio above 0, an audio node's
+ *   call when its waitMs is 0 (#271), with the module's default driver_wait.
  * Exit code 0 on success; every failed check prints one line.
  *
  * The target is anira_em_driver_wait (test/abi/CMakeLists.txt, with the other node gates). The
@@ -274,19 +276,36 @@ void check_defaults(anira_context* context) {
     anira_contract_destroy(plain);
 }
 
-// A twin of a handler whose contract asks for BLOCKING spins: a block lasts a second
-// (k_block samples at a host rate of k_block) and the driver ratio is 1, so the latency is 0 and
-// every block is its own inference, which the held engine releases only to a poll.
-void check_twin_spins(anira_context* context) {
+// The entry a spin case drives: a _wait twin, or the ordinary entry (what an audio node's
+// quantum calls with a waitMs of 0, #271).
+enum class Entry { Twin, Ordinary };
+
+// The entry of a worker handler under a driver ratio of 1 spins: a block lasts a second (k_block
+// samples at a host rate of k_block), so the latency is 0, every block is its own inference, which
+// the held engine releases only to a poll, and the ordinary entry's deadline is a second after its
+// start. The twin's contract asks for BLOCKING, which resolves to the spin with one Info record;
+// the ordinary entry's leaves driver_wait to the module's default, without a record.
+void check_entry_spins(anira_context* context, Entry entry) {
+    const bool twin = entry == Entry::Twin;
+    const char* name = twin ? "the twin" : "the ordinary entry";
     anira_contract* contract = hard_contract(static_cast<double>(k_block));
     check_status(anira_contract_hard_set_driver_ratio(contract, 1.0),
                  nullptr,
                  "anira_contract_hard_set_driver_ratio");
-    check_status(anira_contract_hard_set_driver_wait(contract, ANIRA_WAIT_BLOCKING),
+    check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_WORKER),
                  nullptr,
-                 "anira_contract_hard_set_driver_wait");
+                 "anira_contract_hard_set_execution");
+    if (twin) {
+        check_status(anira_contract_hard_set_driver_wait(contract, ANIRA_WAIT_BLOCKING),
+                     nullptr,
+                     "anira_contract_hard_set_driver_wait");
+    }
     anira_handler* handler = handler_on(context, k_held_id, held);
-    check_prepare(handler, contract, 1, "the twin's handler resolves BLOCKING with one record");
+    check_prepare(handler,
+                  contract,
+                  twin ? 1 : 0,
+                  twin ? "the twin's handler resolves BLOCKING with one record"
+                       : "the ordinary entry's handler resolves the default without a record");
     check(anira_handler_get_latency(handler, 0) == 0, "the latency counts on the wait");
 
     std::array<float, k_block> in{};
@@ -296,38 +315,45 @@ void check_twin_spins(anira_context* context) {
     anira_tensor out_tensor;
     anira_tensor_init_host(&in_tensor, in.data(), ANIRA_DTYPE_F32, 2, shape.data());
     anira_tensor_init_host(&out_tensor, out.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    s_released_by_poll.store(0);
+    s_released_by_bound.store(0);
     const uint32_t polls = anira::CompletionWord::polls();
     uint32_t delivered_blocks = 0;
     for (uint32_t block = 0; block < k_blocks; ++block) {
         in.fill(static_cast<float>(block + 1));
         out.fill(-1.0F);
         size_t delivered = 0;
-        const anira_status status = anira_handler_process_wait(handler,
-                                                               &in_tensor,
-                                                               0,
-                                                               &out_tensor,
-                                                               0,
-                                                               &delivered,
-                                                               k_twin_timeout_ms);
+        const anira_status status =
+            twin ? anira_handler_process_wait(handler,
+                                              &in_tensor,
+                                              0,
+                                              &out_tensor,
+                                              0,
+                                              &delivered,
+                                              k_twin_timeout_ms)
+                 : anira_handler_process(handler, &in_tensor, 0, &out_tensor, 0, &delivered);
         if (status == ANIRA_OK && delivered == k_block && out[0] == static_cast<float>(block + 1) &&
             out[k_block - 1] == static_cast<float>(block + 1)) {
             ++delivered_blocks;
         } else {
-            check_status(status, nullptr, "anira_handler_process_wait");
+            check_status(status,
+                         nullptr,
+                         twin ? "anira_handler_process_wait" : "anira_handler_process");
         }
     }
     const uint32_t by_poll = s_released_by_poll.load();
     const uint32_t by_bound = s_released_by_bound.load();
     printf(
-        "blocks the twin delivered: %u of %u; inferences released by a poll %u, by the bound "
-        "%u; polls %u\n",
+        "blocks %s delivered: %u of %u; inferences released by a poll %u, by the bound %u; "
+        "polls %u\n",
+        name,
         delivered_blocks,
         k_blocks,
         by_poll,
         by_bound,
         anira::CompletionWord::polls() - polls);
-    check(delivered_blocks == k_blocks, "the twin delivered every block, its own inference");
-    check(anira::CompletionWord::polls() != polls, "the twin's wait polled the words: it spun");
+    check(delivered_blocks == k_blocks, "the entry delivered every block, its own inference");
+    check(anira::CompletionWord::polls() != polls, "the entry's wait polled the words: it spun");
     check(by_poll == k_blocks && by_bound == 0,
           "every inference was released by the driver thread's poll, none by the bound");
     anira_handler_destroy(handler);
@@ -356,7 +382,8 @@ int main() {
     check_status(anira_context_create(config, &context, &err), &err, "anira_context_create");
 
     check_defaults(context);
-    check_twin_spins(context);
+    check_entry_spins(context, Entry::Twin);
+    check_entry_spins(context, Entry::Ordinary);
 
     anira_context_destroy(context);
     anira_context_config_destroy(config);

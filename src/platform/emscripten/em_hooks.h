@@ -8,7 +8,15 @@
 #ifndef ANIRA_PLATFORM_EMSCRIPTEN_EM_HOOKS_H
 #define ANIRA_PLATFORM_EMSCRIPTEN_EM_HOOKS_H
 
+#include <anira/abi/engine.h>
+
 namespace anira::em {
+
+/// Whether an engine's descriptor is a JavaScript engine's (anira_em_pipeline_add_js_engine's
+/// trampolines): its calls cross into the registry of the thread that runs them, which only an
+/// inference thread's Worker has. ANIRA_EXECUTION_AUTO never chooses inline for a handler with a
+/// plan on one, whatever flags it declared (#259).
+bool is_javascript_engine(const anira_engine_desc& desc) noexcept;
 
 /// Releases what the calling thread's JavaScript engines built for every model that was
 /// unloaded since the thread's last call: one atomic load when no unload happened since; else

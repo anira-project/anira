@@ -63,14 +63,18 @@ export type PlanInfo = {
   warmupIterations: number
   /**
    * The maximum of the pass's last four inference times in milliseconds, each timed on the
-   * Worker that ran it; 0 without a pass.
+   * Worker that ran it (under inline execution on the page's main thread, which runs the pass
+   * inside `prepare`: its figure stands in for the audio worklet's); 0 without a pass.
    */
   measuredMs: number
   /** The median of the same times; 0 without a pass. */
   medianMs: number
   /** `anira_warmup_outcome`: how the pass ended (`ANIRA_WARMUP_OUTCOME_NONE` without one). */
   warmupOutcome: number
-  /** The inferences of the session that run at once (1 for an exclusive session). */
+  /**
+   * The inferences of the session that run at once (1 for an exclusive session and under inline
+   * execution).
+   */
   rtParallel: number
   /**
    * The real-time factor: the plan's inference time (`measuredMs`, else `budgetMs`) over the
@@ -79,8 +83,11 @@ export type PlanInfo = {
   rtFactor: number
   /**
    * `anira_rt_verdict`: comfortable below a load of 0.75, marginal below 1, else not real-time;
-   * `ANIRA_RT_UNMEASURED` without a measurement. An estimate at prepare; an offline render is
-   * never gated by it.
+   * under inline execution the inline load, the largest share of a host block's period the
+   * inferences that block completes take on the driver thread, comfortable below the resolved
+   * driver ratio (`InferenceHandler.getDriverRatio`), marginal below 1, else not real-time (the
+   * audio thread's render overruns); `ANIRA_RT_UNMEASURED` without a measurement. An estimate at
+   * prepare; an offline render is never gated by it.
    */
   rtVerdict: number
   /**
@@ -111,6 +118,15 @@ export type PlanInfo = {
    * has none (no processor, a processor that fills neither hook, or no measurement).
    */
   hookSource: number
+  /**
+   * `anira_execution`: where this plan's inferences run since the last prepare,
+   * `ANIRA_EXECUTION_WORKER` (on the pool's Wasm Workers) or `ANIRA_EXECUTION_INLINE` (on the
+   * driver thread, inside the process call that completes the hop), never `ANIRA_EXECUTION_AUTO`,
+   * which the prepare resolved (`HardContractOptions.execution`). The handler's, the same in
+   * every row of a report and what `InferenceHandler.getExecution` answers; a plan
+   * `InferenceHandler.addVariant` adds carries it, and a removed plan's row keeps what it said.
+   */
+  execution: number
 }
 
 /** One slot of a plan (`anira_plan_slot`): the edge its tensor takes into the engine. */
@@ -180,7 +196,7 @@ export type PlanExtension = {
 // double of anira_plan_info at 24, its memory_kind in the tail at 44, the warm-up and
 // real-time fields behind it (the doubles at 56, 64 and 80), the state at 96 (behind
 // reserved2 at 92, with reserved3 at 100) and the hook fields behind that (the two doubles at
-// 104 and 112, their source at 120; reserved4 at 124 ends the record), the two int64_t of
+// 104 and 112, their source at 120; the execution at 124 ends the record), the two int64_t of
 // anira_plan_slot's tail at 64 and 72. The rows are enumerated at these strides (the entries take
 // the caller's element size and write the fields the stride covers).
 const PLAN_INFO = {
@@ -206,6 +222,7 @@ const PLAN_INFO_TAIL = {
   beforeInferenceMs: 104,
   afterInferenceMs: 112,
   hookSource: 120,
+  execution: 124,
 }
 const PLAN_SLOT = {
   size: 80,
@@ -315,6 +332,7 @@ export class PlanReport {
           heap(m).HEAPF64[(row + PLAN_INFO_TAIL.beforeInferenceMs) >>> 3],
         afterInferenceMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.afterInferenceMs) >>> 3],
         hookSource: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.hookSource) >>> 2],
+        execution: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.execution) >>> 2],
       })
     )
   }

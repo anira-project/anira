@@ -895,7 +895,10 @@ TEST(AbiHandlerBlockRule, ACallWhoseStreamsAreAllInAnotherDtypeWaitsForItsOwnChu
     const size_t* counts = manager.process_wait(&in_tensor,
                                                 &out_tensor,
                                                 std::chrono::seconds(anira_test::k_wait_s),
-                                                outcome);
+                                                outcome,
+                                                nullptr,
+                                                anira::Core::Waiter::Explicit,
+                                                manager.shares_call());
     EXPECT_TRUE(opener.saw_waiter()) << "it waited for the chunk it formed";
     EXPECT_EQ(outcome, anira::Core::WaitOutcome::Done);
     EXPECT_EQ(counts[0], 0U) << "an output in another dtype delivers nothing";

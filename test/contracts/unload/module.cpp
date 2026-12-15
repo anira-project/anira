@@ -22,6 +22,7 @@
 #include <thread>
 
 #if defined(__linux__)
+#include <dirent.h>
 #include <dlfcn.h>
 #endif
 
@@ -134,6 +135,47 @@ std::atomic<bool> s_exit_started{false};
 void release_held_inference() {
     s_exit_started.store(true);
 }
+
+#if defined(__linux__)
+// Whether a thread of this process has the name (/proc/self/task/<tid>/comm, newline-ended).
+bool has_thread_named(const char* name) {
+    DIR* tasks = opendir("/proc/self/task");
+    if (tasks == nullptr) { return false; }
+    bool found = false;
+    while (const dirent* task = readdir(tasks)) {
+        if (task->d_name[0] == '.') { continue; }
+        std::array<char, 64> path{};
+        static_cast<void>(
+            std::snprintf(path.data(), path.size(), "/proc/self/task/%s/comm", task->d_name));
+        FILE* comm = std::fopen(path.data(), "r");
+        if (comm == nullptr) { continue; }  // the thread ended meanwhile
+        std::array<char, 32> thread_name{};
+        const bool read = std::fgets(thread_name.data(), thread_name.size(), comm) != nullptr;
+        static_cast<void>(std::fclose(comm));
+        thread_name[std::strcspn(thread_name.data(), "\n")] = '\0';
+        if (read && std::strcmp(thread_name.data(), name) == 0) {
+            found = true;
+            break;
+        }
+    }
+    static_cast<void>(closedir(tasks));
+    return found;
+}
+
+// The exit handler of unloadtest_check_log_drain_at_exit. A thread that was joined can stay
+// listed for a moment while the kernel ends it, hence the second.
+void check_log_drain_gone() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (has_thread_named("anira-log")) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            std::fputs(UNLOADTEST_LOG_DRAIN_AT_EXIT_MARKER, stderr);
+            std::fflush(stderr);
+            std::_Exit(UNLOADTEST_LOG_DRAIN_AT_EXIT_CODE);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+#endif
 
 // The pass-through over the runtime's static state, after s_slow_ms of sleep or, held, once the
 // process started exiting: an inference that finds the state torn down exits the process with
@@ -426,6 +468,12 @@ void* unloadtest_create_engine(int behaviour, int slow_ms) {
 void unloadtest_hold_until_exit(void) {
     s_hold_until_exit.store(true);
     static_cast<void>(std::atexit(release_held_inference));
+}
+
+void unloadtest_check_log_drain_at_exit(void) {
+#if defined(__linux__)
+    static_cast<void>(std::atexit(check_log_drain_gone));
+#endif
 }
 
 int unloadtest_engine_entered(void) {

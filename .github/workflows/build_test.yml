@@ -36,9 +36,13 @@ concurrency:
 jobs:
   build_test:
     name: build_test
-    uses: tanh-lab/ci-actions/.github/workflows/build-test.yml@v0.3.16
+    uses: tanh-lab/ci-actions/.github/workflows/build-test.yml@v0.4.4
     with:
       tier: ${{ inputs.tier || '' }}
+      # On a pull request a macOS leg that GitHub never gave a runner ("not acquired
+      # ... after multiple attempts") does not fail the result; the merge queue, a
+      # dispatch and on_tag's call tolerate nothing.
+      tolerate_unstarted_labels: ${{ github.event_name == 'pull_request' && 'macos' || '' }}
       # PRs run the full test suite; the tiers differ only in WHICH LEGS run
       # (the pr flags in .github/build_test_matrix.json), not in which tests.
       models_cache_prefix: anira-models-v1
@@ -58,6 +62,12 @@ jobs:
     needs: build_test
     if: always()
     runs-on: ubuntu-24.04
+    # aggregate-result reads the run's jobs and a cancelled job's annotations when a
+    # needed job did not succeed.
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
       - uses: actions/checkout@v4
       # The PR tier's backend coverage lives or dies with these two rows staying
@@ -75,7 +85,12 @@ jobs:
       - name: one ci-actions version repo-wide
         run: |
           test "$(grep -rho 'tanh-lab/ci-actions[^@]*@v[0-9.]*' .github/workflows/ | grep -o 'v[0-9.]*$' | sort -u | wc -l)" -eq 1
+      # The called workflow does not end as success when one of its legs was cancelled,
+      # tolerated or not, so this looks at the legs themselves, with the same tolerance
+      # as the reusable workflow's own result: every job of the run must have
+      # succeeded, except, on a pull request, a macOS leg that never got a runner.
       - name: aggregate
-        run: |
-          echo "workflow result: ${{ needs.build_test.result }}"
-          [ "${{ needs.build_test.result }}" = "success" ] || exit 1
+        uses: tanh-lab/ci-actions/aggregate-result@v0.4.4
+        with:
+          NEEDS: ${{ toJSON(needs) }}
+          TOLERATE_UNSTARTED_LABELS: ${{ github.event_name == 'pull_request' && 'macos' || '' }}

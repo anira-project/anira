@@ -231,6 +231,27 @@ TEST(AbiPrepare, MissingHostBlocksAreConfig) {
     EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
 }
 
+// A step stored beside unset host blocks, which the host then patches into a range narrower than
+// the step, is refused at prepare, naming both; the step within the range prepares.
+TEST(AbiPrepare, AStepWiderThanTheRangeIsConfig) {
+    const Context context;
+    const ModelConfig model = gain_with_custom();
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates);
+    anira_error err = ANIRA_ERROR_INIT;
+
+    Hard hard{.budget = std::chrono::milliseconds(5)};
+    hard.warmup = ANIRA_WARMUP_FIXED;
+    ContractHandle contract(hard);
+    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 64.0), ANIRA_OK);
+    contract.hard_host_blocks(32, 64, 48000.0);
+    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_ERROR_CONFIG);
+    expect_contains(err.message,
+                    "contract: host_block_step 64 exceeds the width of the range 32 to 64");
+    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 32.0), ANIRA_OK);
+    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
+}
+
 TEST(AbiPrepare, RingDtypeRulesAreConfigAtPrepare) {
     const Context context;
     const ModelConfig model = gain_with_custom();
@@ -1240,7 +1261,7 @@ TEST(AbiPrepare, ThePlanReportIsLoggedAtInfo) {
     // The custom row is the selected plan of gain_with_custom(), under the contract's budget.
     const std::string custom = "plan " + std::to_string(anira_handler_get_plan(h)) +
                                ": variant 0, engine " + k_custom +
-                               ", provider cpu, budget 5.000 ms";
+                               ", provider cpu, execution worker, budget 5.000 ms";
     EXPECT_EQ(count_records(collector, custom.c_str(), "native"), 1U);
 #endif
 
@@ -1997,7 +2018,7 @@ void expect_no_hook_times(const anira_plan_info& row, const char* what) {
     EXPECT_EQ(row.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_NONE)) << what;
     EXPECT_DOUBLE_EQ(row.before_inference_ms, 0.0) << what;
     EXPECT_DOUBLE_EQ(row.after_inference_ms, 0.0) << what;
-    EXPECT_EQ(row.reserved4, 0U) << what;
+    EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER)) << what;
 }
 
 }  // namespace
@@ -2034,7 +2055,7 @@ TEST(AbiWarmup, ThePassTimesTheProcessorsInferenceHooksOnTheirOwn) {
     EXPECT_GE(row.measured_ms, row.before_inference_ms);
     EXPECT_GE(row.measured_ms, row.after_inference_ms);
     EXPECT_DOUBLE_EQ(row.budget_ms, row.measured_ms) << "a measured budget is the whole figure";
-    EXPECT_EQ(row.reserved4, 0U);
+    EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER));
     expect_rows_follow_the_thresholds(handler);
 #ifdef ENABLE_LOGGING
     const char* at_prepare = " on the inference threads; real-time factor ";
@@ -2049,12 +2070,16 @@ TEST(AbiWarmup, ThePassTimesTheProcessorsInferenceHooksOnTheirOwn) {
 // A row has hook times only where a filled inference hook was timed: none without a processor,
 // none under a processor that fills a phase of the driving thread alone (pre_process is no
 // part of the inference time), and none under a contract without a warm-up, whatever the
-// processor fills. The record of such a plan names no hook.
+// processor fills. The record of such a plan names no hook. Worker execution, set: the records
+// of the inference threads' pass (auto would name an unpromised hook as its reason for worker).
 TEST(AbiWarmup, ARowWithoutATimedInferenceHookHasNoHookTimes) {
     ASSERT_TRUE(anira_test::fresh_core());
     const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
     RecordCollector collector;
-    const ContractHandle warmed = explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, 5.0, 2);
+    ContractHandle warmed = explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, 5.0, 2);
+    warmed.hard_execution(ANIRA_EXECUTION_WORKER);
+    ContractHandle unwarmed = explicit_contract();
+    unwarmed.hard_execution(ANIRA_EXECUTION_WORKER);
     {
         Handler handler(context, anira_test::mono_stream_model());
         ASSERT_EQ(handler.prepare(warmed), ANIRA_OK) << handler.m_err.message;
@@ -2072,7 +2097,7 @@ TEST(AbiWarmup, ARowWithoutATimedInferenceHookHasNoHookTimes) {
         const std::array<anira_processor_desc, 1> processors{
             anira_test::spinning_processor(k_spinning_hooks)};
         Handler handler(context, anira_test::mono_stream_model(), {}, processors);
-        ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
+        ASSERT_EQ(handler.prepare(unwarmed), ANIRA_OK) << handler.m_err.message;
         EXPECT_EQ(plan_row(handler).rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
         expect_no_hook_times(plan_row(handler), "no warm-up");
     }

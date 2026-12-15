@@ -243,6 +243,15 @@ export const anira_variant_state = {
 /** @internal */
 export type anira_variant_state = (typeof anira_variant_state)[keyof typeof anira_variant_state]
 
+export const anira_execution = {
+  ANIRA_EXECUTION_WORKER: 0,
+  ANIRA_EXECUTION_INLINE: 1,
+  ANIRA_EXECUTION_AUTO: 2,
+  ANIRA_EXECUTION_HYBRID: 3,
+} as const
+/** @internal */
+export type anira_execution = (typeof anira_execution)[keyof typeof anira_execution]
+
 export const anira_late_policy = {
   ANIRA_LATE_FINISH: 0,
   ANIRA_LATE_DROP: 1,
