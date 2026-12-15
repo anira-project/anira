@@ -23,13 +23,26 @@
 namespace {
 
 using anira::detail::Backoff;
+using anira::detail::k_backoff_schedule;
 
 constexpr int k_last_phase_pauses = 16;
 constexpr unsigned k_stack_bytes = 1024u * 1024u;
 constexpr double k_worker_bound_ms = 10000.0;
-// A pause of the last phase waits Backoff::k_sleep (100 us). The bound is half of that per
-// pause: a wait may end late, by as much as the machine likes, and never early.
-constexpr double k_least_ms = k_last_phase_pauses * 0.05;
+
+// A pause of the last phase waits the schedule's sleep: the first one, each next one the factor
+// times the one before, none longer than the cap. The bound is half of what the pauses below
+// ask for: a wait may end late, by as much as the machine likes, and never early.
+double least_ms() {
+    double sleep_ms = static_cast<double>(k_backoff_schedule.m_first_sleep.count()) / 1e6;
+    const double cap_ms = static_cast<double>(k_backoff_schedule.m_cap.count()) / 1e6;
+    double asked_ms = 0.0;
+    for (int i = 0; i < k_last_phase_pauses; ++i) {
+        sleep_ms = sleep_ms < cap_ms ? sleep_ms : cap_ms;
+        asked_ms += sleep_ms;
+        sleep_ms *= k_backoff_schedule.m_factor;
+    }
+    return asked_ms * 0.5;
+}
 
 int s_failures = 0;
 // The Worker's result, written before the flag.
@@ -47,7 +60,9 @@ void check(bool ok, const char* what) {
 // pauses took, or a negative number when the spin phases did not end in the last phase.
 double last_phase_ms() {
     Backoff backoff;
-    for (int i = 0; i < Backoff::k_immediate + Backoff::k_paused; ++i) { backoff.pause(); }
+    for (int i = 0; i < k_backoff_schedule.m_immediate + k_backoff_schedule.m_paused; ++i) {
+        backoff.pause();
+    }
     if (!backoff.in_last_phase()) { return -1.0; }
     const double start = emscripten_get_now();
     for (int i = 0; i < k_last_phase_pauses; ++i) { backoff.pause(); }
@@ -75,7 +90,7 @@ int main() {
         printf("a Wasm Worker: %d pauses of the last phase took %.3f ms\n",
                k_last_phase_pauses,
                s_worker_ms);
-        check(s_worker_ms >= k_least_ms, "a Wasm Worker's pause of the last phase waits");
+        check(s_worker_ms >= least_ms(), "a Wasm Worker's pause of the last phase waits");
     }
     emscripten_terminate_wasm_worker(worker);
 
@@ -83,7 +98,7 @@ int main() {
     printf("the main thread: %d pauses of the last phase took %.3f ms\n",
            k_last_phase_pauses,
            main_ms);
-    check(main_ms >= k_least_ms, "the main thread's pause of the last phase waits");
+    check(main_ms >= least_ms(), "the main thread's pause of the last phase waits");
 
     printf("%s: %d failed check(s)\n", s_failures == 0 ? "PASSED" : "FAILED", s_failures);
     return s_failures == 0 ? 0 : 1;

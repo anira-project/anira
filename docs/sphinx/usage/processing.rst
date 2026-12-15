@@ -291,14 +291,14 @@ call's block when the call requests a Streamed output:
   or ``anira_inference_thread_execute``) every block waits to its deadline and misses.
 
 The entries keep ``ANIRA_NONBLOCKING``: setting a ratio above 0 is the host's decision to accept a
-wait of that share of every block on its thread. The wait sleeps on the inference's semaphore (on
-WebAssembly it spins on the pause hint: the audio worklet and the main thread may not block), and
-the wait itself runs outside RealtimeSanitizer's scope; everything else of the call stays checked.
-The non-real-time mode (``set_non_realtime``) is not this wait: there every collection waits for
-every inference, and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio
-is its own: several handlers on one driver thread may each spend their share of every block, and
-together more than one period. The 2.x ``blocking_ratio`` is this ratio: the 2.x class's blocking
-``process`` is the ordinary entry.
+wait of that share of every block on its thread. The wait follows the contract's ``driver_wait``
+(:ref:`usage-driver-wait`; on WebAssembly it spins on the pause hint: the audio worklet and the
+main thread may not block), and the wait itself runs outside RealtimeSanitizer's scope; everything
+else of the call stays checked. The non-real-time mode (``set_non_realtime``) is not this wait:
+there every collection waits for every inference, and RealtimeSanitizer reports it inside a
+nonblocking entry. Each handler's ratio is its own: several handlers on one driver thread may each
+spend their share of every block, and together more than one period. The 2.x ``blocking_ratio`` is
+this ratio: the 2.x class's blocking ``process`` is the ordinary entry.
 
 .. _usage-wait:
 
@@ -328,10 +328,9 @@ What a twin waits for depends on its timeout:
 - **ANIRA_WAIT_FOREVER** collects every inference in flight, the call's own included, and returns
   with all of them: a deterministic stream for an offline render.
 
-A twin waits for each inference on its completion word: it sleeps on the inference's semaphore when
-``driver_ratio`` is above 0, else it polls the word with a short backoff whose every sleep ends at the
-deadline at the latest; on WebAssembly every wait spins on the pause hint instead. A collection that does not wait reads the words alone and never touches a
-semaphore.
+A twin waits for each inference on its completion word, by the contract's ``driver_wait``
+(:ref:`usage-driver-wait`). A collection that does not wait reads the words alone and never touches
+a semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is
 the host's decision, trading
@@ -341,6 +340,52 @@ block. Without an inference thread inside its loop (the pool, or a host
 thread in ``anira_inference_thread_run_loop``; a host pumping ``execute`` does not count) a twin
 does what the nonblocking entry does and returns ``ANIRA_ERROR_INVALID_STATE`` with the counts that
 delivered. A push never waits.
+
+.. _usage-driver-wait:
+
+How the driver thread waits
+---------------------------
+
+Every wait of the driver thread for an inference follows the contract's ``driver_wait``
+(``Hard::driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file,
+:ref:`usage-contract-options`): the ordinary entries under a driver ratio above 0, the ``_wait``
+twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the warm-up pass of a
+``prepare`` and of an ``add_variant``, which wait on the thread that calls them.
+
+- ``ANIRA_WAIT_BLOCKING``, the default natively: the thread registers as the inference's waiter and
+  sleeps on its semaphore, which the inference thread releases when it completes the inference;
+  the wait ends at the completion or at the deadline. A semaphore is released only for a
+  registered waiter.
+- ``ANIRA_WAIT_SPIN_BACKOFF``: the thread polls the inference's completion word with the backoff
+  the idle inference threads use (:ref:`usage-backoff`), every sleep no longer than the time left
+  to the deadline. No system call while the inference is about to complete, CPU instead.
+
+A call that does not wait (a driver ratio of 0, a push, a call that requests no Streamed output)
+reads the completion words alone and touches no semaphore, under either. ``driver_wait`` and the
+context's strategy are independent: the context's (``threads(n, wait)``, :doc:`context`) is how an
+idle inference thread waits for work, and nothing else, so all four combinations work. Each slot
+row of the plan report (``wait_strategy``, the plan line's ``wait``) says the handler's
+``driver_wait`` as the prepare resolved it.
+
+On WebAssembly the driver thread is the audio worklet or the page's main thread, and neither may
+block: ``driver_wait`` defaults to ``ANIRA_WAIT_SPIN_BACKOFF`` there (a new contract and a contract
+file without the key read it back, and TypeScript's ``driverWait`` left out sets nothing), a
+``ANIRA_WAIT_BLOCKING`` the host sets resolves to it at prepare with an Info record, and a wait
+spins on the CPU's pause hint without a sleep.
+
+What the waits cost where, as the backoff probe measured them (:ref:`usage-backoff`):
+
+- **Linux arm64:** a ``BLOCKING`` wait ends late, up to about half the wait past a completion
+  and past its deadline alike (0.6 ms on a 1 ms wait, 4.8 ms on a 10 ms one): the C++ library's
+  timed semaphore wait sleeps in steps of half the time left there. A timed ``BLOCKING`` wait keeps its deadline once #281 lands.
+- **libc++ (macOS, iOS, Android):** the C++ library's timed semaphore wait polls with sleeps, which
+  a release does not cut short; #281 replaces it as well.
+- **Windows:** every sleep, and a timed wait on a semaphore, ends at the next tick of the system's
+  timer (15.6 ms): a ``SPIN_BACKOFF`` wait that reaches its sleeps, and a ``BLOCKING`` wait that
+  runs to its deadline, end up to a tick late, until #282 puts them on a high-resolution timer. A
+  release wakes a ``BLOCKING`` waiter at once.
+- **CPU:** a ``SPIN_BACKOFF`` wait spins through the schedule's first microseconds before it
+  sleeps, so a wait of a few tens of microseconds is mostly spinning.
 
 .. _usage-reset:
 

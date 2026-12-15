@@ -814,6 +814,9 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
                 fail_json(key_path, R"(driver_ratio is "auto" or a number from 0 to 1)");
             }
             hard.m_driver_ratio = ratio;
+        } else if (key == "driver_wait") {
+            // The context's "wait_strategy" vocabulary; absent keeps the platform's default.
+            hard.m_driver_wait = vocabulary(value, key_path, k_waits);
         } else if (key == "ring_dtypes") {
             require_object(value, key_path);
             for (const auto& [tensor, word] : value.items()) {

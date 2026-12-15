@@ -611,14 +611,6 @@ void Core::unregister_user(State& state, unsigned int& counter) {
     }
 }
 
-anira_wait_strategy Core::get_wait_strategy() {
-    void* existing = s_state.load(std::memory_order_acquire);
-    if (existing == nullptr) { return ANIRA_WAIT_SPIN_BACKOFF; }
-    State& state = *static_cast<State*>(existing);
-    const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
-    return has_users_locked(state) ? state.m_core_config.m_wait : ANIRA_WAIT_SPIN_BACKOFF;
-}
-
 size_t Core::get_thread_pool_size() {
     void* existing = s_state.load(std::memory_order_acquire);
     if (existing == nullptr) { return 0; }
@@ -1582,7 +1574,8 @@ Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
 Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& session,
                                        SessionElement::ThreadSafeStruct& chunk,
                                        Deadline deadline,
-                                       Waiter waiter) {
+                                       Waiter waiter,
+                                       const detail::BackoffSchedule& schedule) {
     CompletionWord& word = chunk.m_completion;
     // The word alone: a step that does not wait, and a chunk already done, end here.
     if (word.done()) { return WaitOutcome::Done; }
@@ -1601,20 +1594,23 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     std::optional<detail::RtsanExempt> exempt;
     if (waiter == Waiter::DriverRatio) { exempt.emplace(); }
     const bool forever = deadline == k_forever;
-#ifdef __EMSCRIPTEN__
-    // WebAssembly: the driver thread is the audio worklet or the page's main thread, and
-    // neither may block or sleep (detail::Backoff's file comment): the wait spins on the pause
-    // hint until the chunk is done or the deadline passes, whatever the session's primitive.
-    while (!word.done()) {
-        if (no_thread()) { return WaitOutcome::NoThread; }
-        if (!forever && std::chrono::steady_clock::now() >= deadline) {
-            return WaitOutcome::Deadline;
+    if constexpr (!capi::k_driver_may_block) {
+        // WebAssembly: the driver thread is the audio worklet or the page's main thread, and
+        // neither may block or sleep (detail::Backoff's file comment). The prepare resolved the
+        // handler's driver_wait to SPIN_BACKOFF, and the spin stays on the pause hint until the
+        // chunk is done or the deadline passes.
+        while (!word.poll()) {
+            if (no_thread()) { return WaitOutcome::NoThread; }
+            if (!forever && std::chrono::steady_clock::now() >= deadline) {
+                return WaitOutcome::Deadline;
+            }
+            detail::cpu_pause();
         }
-        detail::cpu_pause();
+        return WaitOutcome::Done;
     }
-    return WaitOutcome::Done;
-#else
-    if (session->uses_semaphore()) {
+    // The one place the driver thread's primitive is chosen: the handler's driver_wait, resolved
+    // into the session's contract by the prepare.
+    if (session->m_hard.m_driver_wait == ANIRA_WAIT_BLOCKING) {
         // On the chunk's semaphore, in slices, so that a pool that stopped is noticed. The word
         // decides at every wake (CompletionWord::wait_until).
         while (true) {
@@ -1627,10 +1623,10 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
             if (no_thread()) { return WaitOutcome::NoThread; }
         }
     }
-    // Polling the word with the backoff: nothing for a few retries, then the pause hint, then
-    // a sleep per retry, every sleep no longer than the time the deadline leaves.
-    detail::Backoff backoff;
-    while (!word.done()) {
+    // SPIN_BACKOFF: polling the word with the backoff, nothing for a few retries, then the pause
+    // hint, then a sleep per retry, every sleep no longer than the time the deadline leaves.
+    detail::Backoff backoff(schedule);
+    while (!word.poll()) {
         if (no_thread()) { return WaitOutcome::NoThread; }
         if (forever) {
             backoff.pause();
@@ -1641,7 +1637,6 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
         backoff.pause(deadline - now);
     }
     return WaitOutcome::Done;
-#endif
 }
 
 std::vector<std::shared_ptr<SessionElement>> Core::get_sessions() {
