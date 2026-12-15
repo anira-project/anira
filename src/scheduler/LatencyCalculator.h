@@ -413,15 +413,20 @@ public:
      * inference time in hop periods) and collected @f$d(b) = \max(0, \lceil \lceil c/k \rceil
      * \kappa R / b - \beta \rceil)@f$ calls later (batch_delay()), the batch's own call's block
      * deciding. 0: every batch fits the driver ratio's share of its call, the latency is
-     * inline's. Over a range the two ends count as the blocks they are, and between them every
-     * block of the declared step (block_grid()) or, without a step, every whole block; a fixed
-     * contract is its one block. What the measurement
+     * inline's. Over a range the blocks are those inline_load_factor() and the worker's latency
+     * count: the two ends as the blocks they are and between them every block of the declared
+     * step (block_grid()) or, without a step, every whole sample of the finest stream (the
+     * largest hop @f$H@f$, a step of @f$1/H@f$ hops). The delay falls as the block grows at a
+     * fixed @f$\lceil c/k \rceil@f$, so between the ends only the first block past a multiple of
+     * @f$k@f$ hops can decide, the one the walk of inline_load_factor() finds over stretches of
+     * @f$k@f$ hops, in a few steps rather than one per block; a fixed contract is its one block.
+     * What the measurement
      * record of a hybrid plan prints; the latency itself is the calculator's worker term at
      * @f$n = k@f$ (the constructor), for the same @f$T@f$: a hybrid session's sizing time, the
      * inference time plus an idle inference thread's worst pickup
      * (SessionElement::sizing_ms()).
      *
-     * @param derived What the validator derived (the anchor and its hop)
+     * @param derived What the validator derived (the anchor and its hop, the finest stream)
      * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)
      * @param parallel k, the hybrid session's parallel inferences
      * @param time_ms The inference time @f$T@f$ in ms, the pickup margin included
@@ -448,7 +453,7 @@ public:
      * driver ratio beside the worker's verdict of its @f$k@f$ parallel inferences (the C
      * handler's set_real_time). Over the blocks hybrid_delay() takes.
      *
-     * @param derived What the validator derived (the anchor and its hop)
+     * @param derived What the validator derived (the anchor and its hop, the finest stream)
      * @param hard The contract's Hard half (its host blocks)
      * @param parallel k, the hybrid session's parallel inferences
      * @return The factor; 1 for an anchor without a stream

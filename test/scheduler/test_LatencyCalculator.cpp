@@ -840,6 +840,105 @@ TEST(LatencyCalculatorInline, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
         << "the reference stream is the finest: one sample of it";
 }
 
+namespace {
+/// Hybrid execution's two figures over a range by brute force, for a reference stream beside a
+/// finest stream of hop `finest`, every block counted in units of 1 / (2 finest) hops (an end may
+/// lie half a finest sample off the grid): the two ends and every whole sample of the finest stream
+/// (an even count of units) between them. A block of b hops completes c = ceil(b) hops in
+/// ceil(c / k) batches: the driver thread's share ceil(c / k) / b, and the delay
+/// max(0, ceil(ceil(c / k) kappa / b - beta)) calls (batch_delay's tolerance of 1e-6).
+struct HybridBrute {
+    double m_factor = 0.0;
+    int64_t m_delay = 0;
+};
+
+HybridBrute brute_hybrid(int64_t finest,
+                         int64_t min_units,
+                         int64_t max_units,
+                         int64_t parallel,
+                         double kappa,
+                         double beta) {
+    const int64_t per_hop = 2 * finest;
+    HybridBrute brute;
+    const auto visit = [&](int64_t units) {
+        const int64_t chunks = (units + per_hop - 1) / per_hop;
+        const int64_t batches = (chunks + parallel - 1) / parallel;  // ceil(c / k)
+        const double block_hops = static_cast<double>(units) / static_cast<double>(per_hop);
+        const double share = static_cast<double>(batches) / block_hops;
+        brute.m_factor = std::max(brute.m_factor, share);
+        const double remaining = (share * kappa) - beta;
+        const int64_t delay =
+            remaining <= 1e-6 ? 0 : static_cast<int64_t>(std::ceil(remaining - 1e-6));
+        brute.m_delay = std::max(brute.m_delay, delay);
+    };
+    visit(min_units);
+    visit(max_units);
+    for (int64_t units = min_units; units <= max_units; ++units) {
+        if (units % 2 == 0) { visit(units); }
+    }
+    return brute;
+}
+}  // namespace
+
+// Hybrid's block walk counts a range's blocks as the inline load does: the two ends as they are
+// and every whole sample of the finest stream between them (the largest hop), so a reference
+// stream of few samples per hop beside a finest one of many is not undercounted. The share
+// (hybrid_load_factor) and the delay (hybrid_delay) equal the brute force over that grid for
+// reference hops 1, 2 and 3 beside finest hops from the reference's own to 9, ends on the grid and
+// half a finest sample off it, ranges up to four hops, k = 2 and 4, two inference times. Through
+// the contract: a latent input of hop 1 beside an audio output of hop 2048, a range from 2 to 3
+// latent samples, k = 2. The first block past two hops is one audio sample more, 2 + 1/2048 hops,
+// three hops in two batches: a share of 2 * 2048 / 4097, and at an inference time of 0.7 hop
+// periods a delay of one call. Whole latent samples alone (2 and 3) give 2/3 and none.
+TEST(LatencyCalculatorHybrid, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
+    constexpr double k_rate = 1000.0;  // a time of kappa * hop ms is kappa hop periods
+    constexpr double k_beta = 0.5;
+    for (const int64_t hop : {1, 2, 3}) {
+        for (int64_t finest = hop; finest <= 9; ++finest) {
+            const capi::Derived derived = streams({hop}, {finest});
+            const int64_t per_hop = 2 * finest;
+            const double unit = static_cast<double>(hop) / static_cast<double>(per_hop);
+            for (int64_t min_units = 1; min_units <= 4 * per_hop; ++min_units) {
+                for (int64_t max_units = min_units; max_units <= 4 * per_hop; ++max_units) {
+                    capi::HardContract hard =
+                        hard_contract(static_cast<double>(max_units) * unit, k_rate, 5.0, k_beta);
+                    hard.m_host_block_min = static_cast<double>(min_units) * unit;
+                    for (const uint32_t parallel : {2U, 4U}) {
+                        for (const double kappa : {0.7, 1.9}) {
+                            const HybridBrute brute =
+                                brute_hybrid(finest, min_units, max_units, parallel, kappa, k_beta);
+                            ASSERT_DOUBLE_EQ(
+                                LatencyCalculator::hybrid_load_factor(derived, hard, parallel),
+                                brute.m_factor)
+                                << "hop " << hop << ", finest " << finest << ", " << min_units
+                                << " to " << max_units << " half samples, k " << parallel;
+                            ASSERT_EQ(
+                                LatencyCalculator::hybrid_delay(derived,
+                                                                hard,
+                                                                parallel,
+                                                                kappa * static_cast<double>(hop)),
+                                brute.m_delay)
+                                << "hop " << hop << ", finest " << finest << ", " << min_units
+                                << " to " << max_units << " half samples, k " << parallel
+                                << ", kappa " << kappa;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const capi::Derived latent_audio = streams({1}, {2048});
+    const double latent_rate = 48000.0 / 2048.0;
+    capi::HardContract hard = hard_contract(3.0, latent_rate, 5.0, k_beta);
+    hard.m_host_block_min = 2.0;
+    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_load_factor(latent_audio, hard, 2),
+                     2.0 * 2048.0 / 4097.0)
+        << "the block one audio sample past two hops, not 2/3 from whole latent samples";
+    const double kappa_ms = 0.7 * 1000.0 / latent_rate;
+    EXPECT_EQ(LatencyCalculator::hybrid_delay(latent_audio, hard, 2, kappa_ms), 1)
+        << "0.70 * 2048 / 4097 * 2 - 0.5 above 0; whole latent samples give none";
+}
+
 // The contract's forms: a fixed block of rho hops gives ceil(rho) / rho, a fractional one
 // included; a range counts its every block, a fractional smallest or largest one as the block it
 // is, so a range from a fractional block is never below that block fixed; a range from one sample
