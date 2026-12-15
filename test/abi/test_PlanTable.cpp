@@ -93,9 +93,13 @@ private:
 /// engine and the variant pre_process was told. pre_process runs inside the real-time process
 /// call, so the room is fixed and made up front; a chunk past it is not recorded. The arrays
 /// are the driving thread's (read once it is parked); the marker counts are atomics, read by
-/// the test while the stream runs.
+/// the test while the stream runs. The room is also the most blocks a free-running driver
+/// (BackgroundDriver::run_free) runs: 2^20, as test_VariantSet.cpp's free runs. A driver that
+/// waits for its blocks without a sleep (ProcessWaitBounded) ran out of 2^17 on Windows before
+/// the test's 120 cycles were done (#282's CI: its inference threads no longer sleep on the
+/// 15.6 ms tick, while the test thread's polls still do).
 struct StampRecorder {
-    static constexpr size_t k_capacity = size_t{1} << 17;
+    static constexpr size_t k_capacity = size_t{1} << 20;
     static constexpr size_t k_markers = 4096;
 
     std::vector<uint8_t> m_engine = std::vector<uint8_t>(k_capacity, 0);     ///< 0: A, 1: B, 2: ?
