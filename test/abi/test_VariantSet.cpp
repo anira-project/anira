@@ -47,7 +47,7 @@
 //                       the hooks' estimate, and, where auto chose inline, names in one record
 //                       every plan auto would not have chosen (none under a forced inline);
 //                       selections apply from the next block; a removal waits for the one call
-//                       that runs; a stateful stream's state is left alone;
+//                       that runs; a stateful stream's state is left alone through a live call;
 //                       a control entry from inside a call is refused; the stream never misses;
 //   real models         the bundled variant gain models on every built-in engine of the build:
 //                       one joins a playing handler, is switched to, and the first one leaves.
@@ -2866,11 +2866,13 @@ TEST(VariantSet, AnInlineAddTakesTheHookTimesOfTheLastPrepare) {
 #endif
 }
 
-// A stateful handler's add beside its inline stream: the build's own buffers carry the pass's
-// state, so the playing variant's state grows by its factor per inference through the call, as
-// the closed form says; the build's prepare is a live one of a stateful handler with an executor
-// of its own. The new variant starts from its initial state, and its engine is reset ahead of its
-// first inference of the stream, on the driver thread.
+// A stateful handler's add beside its inline stream, while a call of the stream is live: the
+// driver thread is held inside an inference of the playing variant (inside its call, holding the
+// plan table's slot) through the whole add, pass and commit included. The build's own buffers
+// carry the pass's state, so the playing variant's state grows by its factor per inference
+// through the call, as the closed form says; the build's prepare is a live one of a stateful
+// handler with an executor of its own. The new variant starts from its initial state, and its
+// engine is reset ahead of its first inference of the stream, on the driver thread.
 TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
     // No figure of an earlier case: both passes run, which the reset counts below count.
     ASSERT_TRUE(anira_test::fresh_core());
@@ -2884,11 +2886,18 @@ TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
     BackgroundDriver driver(rig.h(), k_hop);
     driver.step(k_blocks);
     ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 8; }));
+    rig.m_engine.close(1.0F);
+    ASSERT_TRUE(wait_for([&] { return rig.m_engine.held_of(1.0F) == 1 && driver.inside_call(); }));
+    const size_t held_at = driver.done();
     uint32_t variant = 0;
     ASSERT_EQ(rig.add(three, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(rig.m_engine.held_of(1.0F), 1) << "the stream's call ended during the add";
+    EXPECT_TRUE(driver.inside_call());
+    EXPECT_EQ(driver.done(), held_at) << "a call of the stream ran during the add";
     EXPECT_EQ(rig.m_engine.m_prepare_flags.load(), ANIRA_PREPARE_EXCLUSIVE | ANIRA_PREPARE_LIVE);
     EXPECT_EQ(rig.m_engine.m_prepare_own_executors.load(), 1U);
     EXPECT_EQ(rig.m_engine.resets_of(3.0F), 1) << "the first inference of the build's pass";
+    rig.m_engine.open(1.0F);
     ASSERT_TRUE(driver.wait());
     expect_stream(driver, [](size_t chunk) { return static_cast<float>(chunk + 1); });
 
