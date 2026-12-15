@@ -23,6 +23,7 @@
 #include "../scheduler/InferenceManager.h"
 #include "../utils/RcuReaderSlot.h"
 #include "../utils/RtLatch.h"
+#include "../utils/ThreadIdentity.h"
 #include "engine.h"
 #include "handles.h"
 #include "port.h"
@@ -342,6 +343,10 @@ struct anira_handler {
     /// prepare before m_prepared: anira_handler_get_driver_ratio loads it, and answers
     /// ANIRA_DRIVER_RATIO_AUTO while the handler is unprepared.
     std::atomic<double> m_driver_ratio{ANIRA_DRIVER_RATIO_AUTO};
+    /// The execution the last prepare resolved (the snapshot's m_execution), stored by prepare
+    /// before m_prepared: anira_handler_get_execution loads it, and answers
+    /// ANIRA_EXECUTION_WORKER while the handler is unprepared.
+    std::atomic<anira_execution> m_execution{ANIRA_EXECUTION_WORKER};
     /// The latency of every output slot in samples, 0 for a tensor without a ring (Static,
     /// State): stored by prepare from the session's vector at every sizing of the session, so
     /// anira_handler_get_latency and anira_handler_get_latencies answer with plain loads and
@@ -356,13 +361,24 @@ struct anira_handler {
      * real-time entry takes it, and
      * none waits for it: the getters answer from the atomics above, the Hard entries are the
      * driver thread's. m_control_holder is the thread inside the locked region
-     * (std::thread::id() while nobody is): a callback of that region (an engine's or a
-     * processor's prepare, a load) runs on the holding thread, so a control entry called from
-     * it finds itself there and is refused (ANIRA_ERROR_INVALID_STATE; a destroy does
-     * nothing): it neither locks again nor runs inside the entry that called it.
+     * (anira::detail::ThreadIdentity; the value-initialised one while nobody is): a callback of
+     * that region (an engine's or a processor's prepare, a load) runs on the holding thread, so
+     * a control entry called from it finds itself there and is refused
+     * (ANIRA_ERROR_INVALID_STATE; a destroy does nothing): it neither locks again nor runs
+     * inside the entry that called it.
      */
     std::mutex m_control;
-    std::atomic<std::thread::id> m_control_holder{};
+    std::atomic<anira::detail::ThreadIdentity> m_control_holder{};
+    /// The thread inside a driver-thread entry of this handler (a Hard entry, a _wait twin,
+    /// anira_handler_get_available_samples; anira_handler_reset calls no callback and is not
+    /// marked), the value-initialised identity while none is: stored by that entry behind its
+    /// claim of the plan table's reader slot and cleared before it gives the slot back
+    /// (DriverEntry in handler.cpp), so one entry at a time writes it. A control entry called
+    /// from inside such an entry (from a processor's phase or hook, or the miss callback, which
+    /// run on the driver thread) finds itself there and is refused with
+    /// ANIRA_ERROR_INVALID_STATE: it would wait for the slot this very thread holds (a removal),
+    /// or tear down what the entry runs on (a prepare, a destroy).
+    std::atomic<anira::detail::ThreadIdentity> m_driver_entry_thread{};
     /// A white-box seam of the allocation test (test/abi/test_VariantSetAllocation.cpp), NULL
     /// everywhere else: called on the control thread when a part of a control entry that the
     /// test treats on its own starts (true) and when it is done (false), with which part it is

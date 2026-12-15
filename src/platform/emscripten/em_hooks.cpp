@@ -638,6 +638,11 @@ void anira::em::release_all_js_models() noexcept {
     anira_em_js_unload_models(ANIRA_PHASE_UNLOAD, 0, 0);
 }
 
+bool anira::em::is_javascript_engine(const anira_engine_desc& desc) noexcept {
+    // fill_engine_desc's trampoline is every JavaScript engine's process, and nobody else's.
+    return desc.process == &engine_process;
+}
+
 uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     return anira::scheduler::InferenceThread::get_num_loop_active();
 }

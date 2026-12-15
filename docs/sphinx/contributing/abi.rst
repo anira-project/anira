@@ -110,8 +110,11 @@ Writing a registry entry
     ``driver-thread`` does, but no attribute on the callback typedef ``anira_processor_fn``: whether
     a processor body is real-time is its own promise (``anira_processor_desc.realtime_phases``,
     per phase, checked at prepare).
-  - The ``inference-thread`` typedef ``anira_engine_process_fn`` carries no ``nonblocking`` for the
-    same reason: the engine's promise is ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``.
+  - The engine's callbacks ``anira_engine_process_fn`` and ``anira_engine_reset_fn`` carry the
+    dual tag too, since an inline handler runs them on the driver thread
+    (``ANIRA_EXECUTION_INLINE``), and no ``nonblocking`` for the same reason: the engine's promise is
+    ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``. ``gen.py --diff-against`` lists the change of a callback's
+    tag as a break (the host may be called on more threads).
 
 - **A status the TypeScript binding returns:** ``ts_returns_status: true`` on a function makes its
   method of :js:class:`AniraBindings` return the ``anira_status`` as the C entry does, where every

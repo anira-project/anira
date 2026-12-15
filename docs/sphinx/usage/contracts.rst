@@ -156,7 +156,8 @@ four inferences; under an explicit budget the timings are only reported.
   reproducible one. A model too slow for the stream is not refused: the session is sized for one
   host block's burst, the stream misses blocks under the miss policy, and the plan's real-time
   verdict says so (:ref:`usage-plan-report`).
-- The pass needs an inference thread in its loop: a context without a pool needs a host thread in
+- The pass needs an inference thread in its loop, unless the handler runs inline (its pass runs
+  on the preparing thread, :ref:`usage-execution`): a context without a pool needs a host thread in
   ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()`` first), else
   ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10 s (a hang
   guard). An inference of the pass that fails fails the prepare with ``ANIRA_ERROR_ENGINE`` naming
@@ -190,6 +191,199 @@ registration).
   siblings); a marginal verdict's headroom is the margin for that, not a guarantee. Give a processor
   with inference hooks an id, so that identical plugins share the figure; registered engines of one
   id share it, however many objects the instances create (``anira.v2.custom`` excepted).
+
+.. _usage-execution:
+
+Where inference runs
+--------------------
+
+.. code-block:: cpp
+
+    anira::Hard forced{.host_block_min = 512, .host_block_max = 512, .host_rate = 48000};
+    forced.execution = ANIRA_EXECUTION_INLINE;  // the inferences inside the process call
+
+    anira::Hard pinned{.host_block_min = 512, .host_block_max = 512, .host_rate = 48000};
+    pinned.execution = ANIRA_EXECUTION_WORKER;  // on the inference threads, whatever is promised
+
+    anira::Hard shared{.host_block_min = 2048, .host_block_max = 2048, .host_rate = 48000};
+    shared.execution = ANIRA_EXECUTION_HYBRID;  // inline, a call's hops shared with the inference threads
+
+The **execution** (``execution``, ``hard_execution``; ``"execution"`` in the file,
+``anira_contract_hard_set_execution``) says where a handler's inferences run. It is the handler's,
+for every plan of its table, read at ``prepare`` and fixed until the next one. The default is
+``ANIRA_EXECUTION_AUTO``, which takes inline only where the engines and hooks promised it and the
+figures fit, and worker everywhere else: with the built-in engines, none of which promises
+real-time safety, a handler that says nothing runs worker.
+
+- ``ANIRA_EXECUTION_WORKER`` (``"worker"``): on the inference threads. A call forms its
+  chunks and hands them over; the call whose block needs a chunk's samples collects it. The
+  latency carries the queue term, one host block or more (:doc:`../latency`).
+- ``ANIRA_EXECUTION_INLINE`` (``"inline"``): on the **driver thread**, inside the Hard entry that
+  completes the hop. The call forms its chunks (every ``pre_process`` first, as under worker), runs
+  their inferences one after the other on an executor of the handler's own, then collects them
+  and pops its block. The latency drops the queue term: a block of whole hops has none at all
+  (block 512 over hop 512 at 48 kHz: 512 samples under worker at a 5 ms budget, 0 inline), a block
+  of a fraction of a hop only the buffer adaptation's ``(q - 1) / q`` hops (128 over 512: 384
+  samples). A block is delivered by the call that asks for it, so a varying block sequence never
+  misses. The success path never waits and reads no clock; an inference that takes too long is the
+  host's overrun, which anira does not see.
+- ``ANIRA_EXECUTION_HYBRID`` (``"hybrid"``): inline, with a call that completes several hops
+  sharing its inferences with the inference threads (below). Never chosen by ``auto``; natively
+  only.
+- ``ANIRA_EXECUTION_AUTO`` (``"auto"``, the default): the prepare chooses inline where every engine
+  and hook promised real-time safety and every plan fits the host's callback, else worker
+  (below). Set ``ANIRA_EXECUTION_WORKER`` to keep a handler on the inference threads whatever its
+  engines promise (the 2.x class and the bundled benchmarks do).
+
+What inline needs and changes:
+
+- **No inference thread.** A context without a pool streams an inline handler; its prepare runs
+  the warm-up pass on the thread that calls ``prepare``, on the handler's own executor, the
+  processor's hooks included, and that figure stands in for the driver thread's. A prepare of
+  inline handlers alone starts no inference thread. The ``_wait`` twins of an inline handler wait for
+  nothing: they deliver the call's block at once, with or without an inference thread.
+- **The promises.** The processor's ``before_inference`` and ``after_inference`` run on the driver
+  thread, so a filled one needs its bit in ``realtime_phases`` (``ANIRA_ERROR_CONFIG`` naming the
+  phase otherwise). The engine runs on the host's thread: one that does not set
+  ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does) still runs inline when the
+  contract forces it, with one Warning naming its plans at ``prepare`` and when an added variant
+  brings such plans (``anira_handler_add_variant``), and its calls run outside RealtimeSanitizer's
+  scope (:ref:`engines-flags`).
+- **An executor of the handler's own.** The engine builds one for the handler
+  (``anira_prepare_info.own_executors`` 1) over a load without shared slots, so a worker and an
+  inline handler of one stateless model load it twice. A stateless inline handler's engine is never
+  reset; a stateful one's is reset at every stream start, as under worker.
+- **The floating-point environment** is the host's: inline, the engine and the hooks run on the
+  host's thread with its rounding and denormal mode (a host that sets flush-to-zero and
+  denormals-are-zero keeps them set for the inference), where an inference thread runs with the
+  default one. An output may therefore differ between the two executions in the denormal range;
+  anira does not set or restore the mode on the driver thread.
+- **The driver ratio** left to the execution resolves to 0.5 under inline (below), and the plan's
+  verdict reads the **inline load** against it: the largest share of a host block's period the
+  inferences that block completes take, over every block the contract allows. A range from 1
+  sample makes that the inference time over one sample's period: at 48 kHz an inline plan is
+  comfortable below 10.4 µs at the default ratio and not real-time from 20.8 µs, whatever the hop
+  (:ref:`usage-plan-report`). ``get_execution()`` (``anira_handler_get_execution``), every plan
+  row's ``execution`` and the plan line of the prepare's log say the mode.
+- **Variants** work beside an inline stream as beside a worker one (:ref:`usage-variants`).
+  ``set_plan``, ``set_variant`` and ``set_backend`` apply from the next chunk the driver thread
+  forms, which the same call runs. ``add_variant`` loads, prepares and measures the new plans on
+  the calling thread, needs no inference thread, and keeps the execution: its plans run inline
+  too, and where ``auto`` chose inline, one Warning names a plan it would not have chosen inline
+  for. ``remove_variant``
+  waits for the one call that runs, and finds nothing in flight behind it
+  (:ref:`usage-variant-set`).
+
+When inline is the wrong choice: the inference does not fit the host's callback (an overrun hits
+the host's whole graph, and no miss policy fills it); the block is shorter than the hop (worker
+spreads one hop's inference over several callbacks, inline puts all of it into the one that
+completes the hop); the engine allocates or locks (most runtimes do, as built); the model needs
+inferences in parallel (hybrid, below, answers that); the provider is a device (a GPU round trip
+on the host's callback).
+
+.. _usage-hybrid:
+
+**Hybrid execution.** ``ANIRA_EXECUTION_HYBRID`` is inline for a call that completes one hop, and
+shares a call that completes several (a block of 2048 over a hop of 512 completes four) between the
+driver thread and the inference threads:
+
+- **The call.** Every ``pre_process`` of the call runs first, as under inline. Then every chunk but
+  the first is offered to the inference threads, in the queue's order behind other handlers' jobs
+  (no precedence), and the driver thread claims the call's chunks in order and runs each one no
+  inference thread has taken on the handler's own executor. An inference thread takes an offered
+  chunk only if it can start at once: a shared slot of the plan's model is free and no job waits
+  for one; otherwise it leaves the chunk to the driver thread. With every inference thread busy, a
+  call is inline's work, and the driver thread runs all of it without a look at the clock: a
+  model that fits the host's callback only with the inference threads' help then overruns it, as a
+  forced inline handler of that model would (the price of a busy pool; nothing caps the call at the
+  driver ratio's share).
+- **The pooled model.** The plan runs on the model's ordinary load, a worker handler's, with its
+  shared slots, and the engine builds one executor of its own beside them for the driver thread
+  (``anira_prepare_info.own_executors`` 1): a worker and a hybrid handler of one stateless model load
+  it once. The engine's calls on its own executor and on the shared slots of one handler run at once
+  (:ref:`engines-flags`).
+- **The latency** is sized as a worker's (:doc:`../latency`) from the plan's figure, with the
+  driver thread as one more parallel inference, ``k = 1 + min(shared slots, pool threads)``
+  (``rt_parallel``), and the driver ratio as its wait share (0.5 when left to the execution). Each
+  inference counts the figure plus an idle inference thread's worst pickup: the backoff
+  schedule's longest sleep (0.1 ms) under the context's ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from
+  the queue's semaphore (0.2 ms) under ``ANIRA_WAIT_BLOCKING``; a platform's own lateness of a sleep
+  (Windows' timer tick, macOS's) is not in it. Where a call's batch fits the ratio's share of the
+  call, the latency is inline's and every chunk is collected in its own call; otherwise it is
+  larger by the whole calls the batch needs, and a chunk is collected that many calls later. A slow
+  model costs latency, not misses. Over a block range the reported latency is the worst case; each
+  call's delay comes from its own block. The figure is one inference at a time, as every pass
+  measures it: ``k`` inferences at once on a machine with fewer free cores take longer each.
+- **The wait.** After its own share, a call whose block is not deliverable waits for the oldest
+  chunk in flight by the contract's ``driver_wait``, until its start plus ``driver_ratio`` times its
+  block's period, and only until the block is deliverable; chunks it does not need are collected by
+  later calls. A chunk not done by then is a miss (``on_miss``, ``ANIRA_MISSED``, not recorded in
+  ``rt_error``), which with the latency sized as above only contention makes: an inference thread
+  preempted, every slot busy. A hybrid call may read the clock (an inline one never does): at its
+  start when a wait can come (it requests a Streamed output, and a chunk of an earlier call is in
+  flight or the call shares its chunks), and in its wait, which runs outside RealtimeSanitizer's
+  scope. At a driver ratio of 0 it never waits. A call that requests no Streamed output never waits
+  in an ordinary entry; the chunks the inference threads took are collected by later calls, with
+  the Static outputs they capture. The ``_wait`` twins wait by the host's timeout instead of the
+  ratio's deadline (a finite one by the block rule, ``ANIRA_WAIT_FOREVER`` for every chunk in
+  flight).
+- **The threads.** Offering chunks wakes an inference thread asleep on the queue's semaphore under
+  ``ANIRA_WAIT_BLOCKING``: the call then posts that semaphore, a system call on the host's thread,
+  as every worker submission does. The inference threads run at real-time priority (Linux: FIFO
+  50): where ``k`` exceeds the cores the host's audio thread does not need, they can preempt the
+  driver thread inside its own call.
+- **The verdict** is the worse of two: a worker's of ``k`` parallel inferences, ``rt_factor / k``
+  against 0.75 and 1 (``NOT_REALTIME``: even ``k`` executors cannot keep up, the stream misses), and
+  the inline verdict of the driver thread's share against the driver ratio: the largest share of a
+  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops take, each at the
+  latency's inference time (the figure and the pickup margin), over every block the contract allows
+  (comfortable below the ratio, marginal below 1, else the host's callback overruns). Over hop 512 at 48 kHz, blocks of 2048 and ``k = 4`` at the default ratio: a 5 ms
+  inference is comfortable (share 0.12), a 30 ms one marginal (share 0.71, above the ratio, though
+  its four parallel inferences keep up). The measurement record prints both loads, the largest
+  delay of a call's batch in calls and the inline load, what the driver thread takes when no
+  inference thread is free.
+- **The promises** are inline's: a filled ``before_inference`` or ``after_inference`` needs its bit
+  (they run on the driver thread, and on the inference threads at the same time), and an engine
+  without ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` runs with the Warning.
+- **The resolution.** A stateful model (``ANIRA_MODEL_STATEFUL`` or a declared State pair), a host
+  block range in which no call completes two hops (``host_block_max`` at most one hop), and a context
+  that starts no inference threads of its own resolve a forced hybrid to inline, with an Info
+  record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
+- **A removal** (``anira_handler_remove_variant``) waits, as for the variant's chunks in flight,
+  for every chunk of the variant still offered in the inference queue: with every inference thread
+  busy it returns once they take the offers, which they let go at once.
+
+**What auto chooses.** ``ANIRA_EXECUTION_AUTO`` takes inline where it is safe on the host's thread
+and fits its callback, worker everywhere else; it never refuses, and one Info record says what it
+chose and why (:doc:`../logging`).
+
+- **The promises,** read before anything loads: every plan's engine, the plans of every variant
+  included, sets ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does, so a handler with a
+  plan on one runs worker; on the web a JavaScript engine never counts, whatever flags it
+  declared), and every filled inference hook has its bit in ``realtime_phases``
+  (under auto a hook without it is no error). Without one the handler runs worker, and nothing is
+  built inline.
+- **The time rule:** every plan's inline load is below the driver ratio as inline resolves it
+  (0.5 when left to the execution, so at an explicit 0 auto never takes inline). The figure is the
+  plan's warm-up figure, the hooks included, or the explicit budget of a contract without a
+  warm-up. Before anything is built every figure already known decides: the explicit budget, or a
+  plan's inline figure in the core's figure index (any earlier inline prepare of the model and
+  hooks); one that does not fit is worker, with nothing built inline, whatever the other plans'
+  figures. Where every known figure fits and the index lacks some, the handler is built inline,
+  its pass measures the missing figures on the preparing thread, and a plan that does not fit
+  makes the prepare give that build back and build the handler once more, as worker, within the
+  same call (pin worker, or give an explicit budget with ``ANIRA_WARMUP_NONE``, to spare the
+  second build).
+- **The whole block range counts,** ``host_block_min`` included: the inline load is the largest
+  share of a block's period the inferences that block completes take, over every block from
+  ``host_block_min`` to ``host_block_max``. The blocks of a range are whole samples, of the stream
+  with the largest hop where the streams differ, as the worker's latency counts them; the two ends
+  count as the blocks they are, a fractional one included. A range from 1 sample makes it the
+  inference time over one sample's period, the inference time times the host rate, whatever the hop:
+  at 48 kHz auto takes inline for a model below 10.4 µs at the default ratio, and an inline plan of
+  20.8 µs or more is not real-time. Over hop 512 at 48 kHz and a 5 ms budget a fixed block of 512 is
+  an inline load of 0.47 (inline), a range from 256 twice that (worker), a range from 1 sample 240
+  (worker).
 
 .. _usage-miss-policy:
 
@@ -282,11 +476,14 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
     contract.host_domain("audio_in", ANIRA_DOMAIN_HOST);   // where the host end lives (both kinds)
 
 - **Driver ratio** (``driver_ratio``, ``hard_driver_ratio``; ``"driver_ratio"`` in the file): the
-  share of each host block's period the driver thread may spend on inference, waiting for it, from
-  0 to 1. ``ANIRA_DRIVER_RATIO_AUTO``, the default (``"auto"`` in the file, or no key), is resolved
-  by the prepare: to 0 under worker execution. ``get_driver_ratio()``
+  share of each host block's period the driver thread may spend on inference, running it or
+  waiting for it, from 0 to 1. ``ANIRA_DRIVER_RATIO_AUTO``, the default (``"auto"`` in the file, or
+  no key), is resolved by the prepare: to 0 under worker execution, to 0.5 under inline execution
+  (:ref:`usage-execution`), where nothing waits and the ratio is the share of a block's period the
+  inferences may take, and to 0.5 under hybrid execution, where it is the driver thread's wait and
+  the latency's wait share (:ref:`usage-hybrid`). ``get_driver_ratio()``
   (``anira_handler_get_driver_ratio``) answers what the prepare resolved, the contract's getter what
-  was set. Above 0 the ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
+  was set. Above 0 a worker handler's ordinary ``process`` and ``pop_data`` wait for a requested Streamed block up
   to that share of the call's own block's period, and the latency counts on that wait
   (:ref:`usage-ratio-wait`, :doc:`../latency`); a push, and a call that requests no Streamed output,
   never waits. The ratio is each handler's own: handlers that share a driver thread add up. A

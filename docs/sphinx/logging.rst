@@ -237,11 +237,67 @@ cannot keep up), then the report at Info:
     anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans): not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
     anira_handler_prepare: budget 1.842 ms, measured (the slowest of 1 plan): comfortable; latency 512 samples, 4 entries
     anira_handler_prepare: plan report: plans 1, input slots 1, output slots 1, selected plan 0
-    anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, budget 1.842 ms (measured), memory unified
+    anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, execution worker, budget 1.842 ms (measured), memory unified
 
 These lines come from different prepares; one prepare writes one measurement record per plan, then
-its Warnings, the session record and the report. Set the context's
+its Warnings, the session record and the report. The plan line names the handler's execution
+(:ref:`usage-execution`).
+
+**An inline handler.** Under ``ANIRA_EXECUTION_INLINE`` a plan's record names the mode and the
+inline load against the resolved driver ratio, which its verdict reads (:ref:`usage-plan-report`),
+in place of the load of parallel inferences; its pass ran on the preparing thread. The session's
+record names the execution, the ratio and the largest inline load of its plans instead of a
+budget, since the session is sized for no inference time; an explicit budget below a plan's
+measurement is no Warning there (the verdict says what fits). Over a block range from 1 sample a
+model of 0.05 ms is not real-time at 48 kHz, one sample's period being 20.8 µs:
+
+.. code-block:: text
+
+    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): warm-up until_stable, 6 inferences, stable; measured 0.050 ms (median 0.048 ms) on the preparing thread; real-time factor 0.00, execution inline (inline load 2.40 against the driver ratio 0.50): NOT real-time on this machine; the host's callback will overrun, which no miss policy fills
+    anira_handler_prepare: execution inline, driver ratio 0.50, inline load 2.40 at most, budget measured (the slowest of 1 plan): not real-time; latency 511 samples, 2 entries
+    anira_handler_prepare: plan 0: variant 0, engine anira.v2.custom, provider cpu, execution inline, budget 0.050 ms (measured), memory unified
+
+A forced inline prepare whose engines do not set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` writes one
+Warning naming those plans (``execution inline on an engine without
+ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``), and so does an
+``anira_handler_add_variant`` of an inline handler for the plans it adds, its record opened by the
+entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
+
+**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`usage-hybrid`) a plan's record reads
+the two loads its verdict takes the worse of: the load of its ``k`` parallel inferences, as a
+worker plan's, and the driver thread's share of a block against the driver ratio. Beside them it
+prints the largest delay of a call's batch in calls, with the pickup of an idle inference thread
+it counts per inference, and the inline load, what the driver thread takes when no inference
+thread is free; its pass ran on the preparing thread. The session's record is a worker's with the
+execution, the ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes
+one Info record of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan
+needs more calls than the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of
+2048, a pool of 3 (``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
+
+.. code-block:: text
+
+    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, an inference thread's pickup of 0.100 ms included; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
+    anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later (an inference thread's pickup of 0.100 ms in its time), budget 30.000 ms, explicit: unmeasured; latency 2048 samples, 16 entries
+    anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range completes two hops (host_block_max 512 samples of the anchor: 1 at most)
+
+**What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the
+execution it resolved and why, ahead of the build's records: inline, where every promise is there
+and every plan's inline load is below the ratio, or worker, naming the first promise or plan that
+kept it from inline (a plan by its entry, its variant in a pipeline of several and its backend)
+and whether anything was built inline first. A figure known before the build (the explicit
+budget, or the model's figure from an earlier prepare) that does not fit decides worker with
+nothing built inline. Where the figure index lacked a plan's inline figure, the inline build's
+pass measured it; a plan whose pass figure did not fit made the prepare build the handler again
+as worker, and the one record, worker's, says so:
+
+.. code-block:: text
+
+    anira_handler_prepare: execution auto resolves to worker: models[0] on onnxruntime runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; nothing is built inline
+    anira_handler_prepare: execution auto resolves to worker: every plan: inline load 240.00, not below the driver ratio 0.50 (the explicit budget, 5.000 ms per inference); nothing is built inline
+    anira_handler_prepare: execution auto resolves to worker: models[0] on anira.v2.custom: inline load 2.40, not below the driver ratio 0.50 (the model's figure, 0.050 ms per inference); nothing is built inline
+    anira_handler_prepare: execution auto resolves to worker: models[1] of variants[1] on my.engine: inline load 2.40, not below the driver ratio 0.50 (the inline pass's figure, 0.050 ms per inference); built again as worker
+    anira_handler_prepare: execution auto resolves to inline: every plan's engine and every filled inference hook promise real-time safety, and every plan's inline load is below the driver ratio 0.50 (0.47 at most)
 
 **The hooks' times.** A plan whose row has hook times (``anira_plan_info.hook_source`` other than
 ``ANIRA_HOOK_SOURCE_NONE``: the pipeline's processor fills ``before_inference`` or
@@ -267,8 +323,14 @@ processor: the record names the two times it added and says that they are an est
 (``ANIRA_HOOK_SOURCE_ESTIMATED``, :ref:`usage-variant-set`). An added plan that reuses a figure an
 earlier prepare measured with the hooks reads as a prepare's reused line, without that mark.
 
+Beside an inline stream the record of an added plan reads as an inline prepare's, its pass "on the
+calling thread, beside the playing stream". Behind the records the add writes the Warning above for
+the plans it adds whose engines do not set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``, and, where
+``ANIRA_EXECUTION_AUTO`` chose inline at the last prepare, one Warning that names every plan it
+adds that auto would not have chosen inline for, with what it lacks (:ref:`usage-variant-cost`).
+
 An add writes no session record (the stream's budget, latency and entries do not move in it), and
-its own two Warnings are in :ref:`usage-variant-cost`.
+its own Warnings are in :ref:`usage-variant-cost`.
 
 Delivery
 --------

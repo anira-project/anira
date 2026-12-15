@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "../scheduler/SessionElement.h"
 #include "../scheduler/TensorRun.h"
 #include "../utils/Logger.h"
+#include "../utils/RealtimeSanitizer.h"
 #include "../utils/RingBuffer.h"
 #include "../utils/RtLatch.h"
 #include "ext_registry.h"
@@ -687,9 +689,25 @@ void ProcessorRunner::fail([[maybe_unused]] const char* who,
                        anira_status_string(status));
 }
 
+bool ProcessorRunner::promised(uint32_t phase) const noexcept ANIRA_NONBLOCKING {
+    return (m_processor->desc().realtime_phases & ANIRA_PHASE_BIT(phase)) != 0U;
+}
+
 anira_status ProcessorRunner::run_phase(const anira_processor_ctx& ctx) noexcept ANIRA_NONBLOCKING {
     const anira_processor_fn callback = phase_slot(m_processor->desc(), ctx.phase);
-    const anira_status status = callback(&ctx, m_prepared, m_processor->desc().user_data);
+    anira_status status = ANIRA_OK;
+    {
+        // A phase the processor did not promise real-time runs outside RealtimeSanitizer's scope
+        // on whichever thread runs it, as an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE does
+        // (Core::call_engine): what it does there is its own. Prepare refuses an unpromised
+        // phase the driver thread would run (pre_process, post_process and reset always, the
+        // inference hooks under inline execution), so the phases that reach here unpromised are
+        // before_inference and after_inference under worker execution, on an inference thread.
+        // A promised phase, and anira's code around every phase, stay checked.
+        std::optional<detail::RtsanExempt> exempt;
+        if (!promised(ctx.phase)) { exempt.emplace(); }
+        status = callback(&ctx, m_prepared, m_processor->desc().user_data);
+    }
     if (status != ANIRA_OK) { fail(k_the_processor, ctx.phase, status); }
     return status;
 }

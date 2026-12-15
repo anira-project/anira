@@ -26,6 +26,20 @@ double anchor_hop(const capi::Derived& derived) noexcept {
                : 0.0;
 }
 
+/// The largest hop of the streams, the stream whose samples are the finest grid of time (every
+/// stream covers one inference's time per hop): the grid a range's smaller blocks lie on, as the
+/// worker's latency counts them (smaller_buffers_worst_case); 0 without a stream.
+double finest_hop(const capi::Derived& derived) noexcept {
+    double hop = 0.0;
+    for (const capi::DerivedSpec& spec : derived.m_inputs) {
+        hop = std::max(hop, static_cast<double>(spec.m_hop));
+    }
+    for (const capi::DerivedSpec& spec : derived.m_outputs) {
+        hop = std::max(hop, static_cast<double>(spec.m_hop));
+    }
+    return hop;
+}
+
 // Absolute tolerance for the ceilings of times measured in host blocks or hops. The
 // inputs are float milliseconds and sample rates, so anything closer to an integer than
 // this is that integer; it also keeps a value that is exactly one host block from being
@@ -42,6 +56,51 @@ int64_t ceil_div(int64_t numerator, int64_t denominator) {
 
 int64_t ceil_with_epsilon(double value) {
     return static_cast<int64_t>(std::ceil(value - k_ceil_epsilon));
+}
+
+/// The hops a call of `block` samples completes at most (hop `hop`): its samples on top of a
+/// leftover of at most hop - 1, ceil(block / hop).
+int64_t hops_of_call(double block, double hop) {
+    return static_cast<int64_t>(std::ceil(block / hop - k_ceil_epsilon));
+}
+
+/// Calls `visit(c, b)` for the blocks of a hybrid contract that can decide its two figures, `c`
+/// the hops a call of the block completes at most and `b` the block in hops of the reference
+/// stream (hop `hop`). A range's blocks are those the inline load and the worker's latency count:
+/// its two ends as the blocks they are, and between them every whole sample of the finest stream
+/// (the largest hop, `finest`: a step of 1 / finest hops). Both figures fall as the block grows at
+/// a fixed c, so of the grid's blocks only the smallest that completes each c can decide: the
+/// first block past c - 1 hops, (c - 1) + 1 / finest hops, or the grid's first block where that
+/// lies below the range. In integers of the grid (a rationalised double would lose the step once
+/// c * finest nears 1e6). A fixed contract is its one block. What hybrid execution's two figures
+/// take the worst of (LatencyCalculator::hybrid_delay, LatencyCalculator::hybrid_load_factor).
+template <typename Visit>
+void for_each_hybrid_block(const capi::HardContract& hard, double hop, double finest, Visit visit) {
+    const double block_max = hard.m_host_block_max;
+    const double block_min = hard.m_host_block_min > 0.0 && hard.m_host_block_min < block_max
+                                 ? hard.m_host_block_min
+                                 : block_max;
+    const auto visit_end = [&](double block) {
+        const int64_t chunks = hops_of_call(block, hop);
+        if (chunks > 0) { visit(chunks, block / hop); }
+    };
+    visit_end(block_min);
+    visit_end(block_max);
+    // The grid's blocks j / grid hops, from the first at or above the smallest block to the last
+    // at or below the largest.
+    const auto grid = std::max<int64_t>(std::llround(std::max(finest, hop)), 1);
+    const auto per_hop = static_cast<double>(grid);
+    const auto first = std::max<int64_t>(
+        static_cast<int64_t>(std::ceil((block_min / hop * per_hop) - (k_ceil_epsilon * per_hop))),
+        1);
+    const auto last =
+        static_cast<int64_t>(std::floor((block_max / hop * per_hop) + (k_ceil_epsilon * per_hop)));
+    if (first > last) { return; }
+    for (int64_t chunks = ceil_div(first, grid);; ++chunks) {
+        const int64_t step = std::max(first, ((chunks - 1) * grid) + 1);
+        if (step > last) { break; }
+        visit(chunks, static_cast<double>(step) / per_hop);
+    }
 }
 
 }  // namespace
@@ -445,6 +504,103 @@ double LatencyCalculator::pass_sizing_ms(const capi::HardContract& hard) {
     if (!(hard.m_host_rate > 0.0)) { return clock_step_ms; }
     const double instant_ms = k_ceil_epsilon * 1000.0 * hard.m_host_block_max / hard.m_host_rate;
     return std::max(clock_step_ms, 2.0 * instant_ms);
+}
+
+double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
+                                             const capi::HardContract& hard) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
+    // A range from host_block_min; a fixed block (or an unset minimum) is its largest block alone.
+    const double block_min =
+        hard.m_host_block_min > 0.0 && hard.m_host_block_min < hard.m_host_block_max
+            ? hard.m_host_block_min
+            : hard.m_host_block_max;
+    // The blocks of a range are whole samples of the finest stream, as the worker's latency
+    // counts them; the reference stream's own where every stream has the anchor's hop.
+    return inline_load_factor(hop,
+                              block_min,
+                              hard.m_host_block_max,
+                              std::max(finest_hop(derived), hop));
+}
+
+double LatencyCalculator::inline_load_factor(double hop,
+                                             double block_min,
+                                             double block_max,
+                                             double finest_hop) {
+    if (!(hop >= 1.0) || !(block_min > 0.0)) { return 1.0; }
+    block_max = std::max(block_max, block_min);
+    // The share of one block: the hops it completes over the block in hops, ceil(rho) / rho, in
+    // exact integers over the rational the block in hops is (a fractional block included).
+    const auto share_of = [](const Rational& rho) {
+        if (rho.m_numerator <= 0) { return 1.0; }
+        return static_cast<double>(ceil_div(rho.m_numerator, rho.m_denominator) *
+                                   rho.m_denominator) /
+               static_cast<double>(rho.m_numerator);
+    };
+    // The two ends count as the blocks they are, a fractional one included.
+    const Rational rho_min = rationalize(block_min / hop);
+    const Rational rho_max = rationalize(block_max / hop);
+    double factor = share_of(rho_min);
+    // The hops the smallest block completes: every block of the range up to c hops completes as
+    // many, and its share falls as it grows.
+    const int64_t hops_min = ceil_div(rho_min.m_numerator, rho_min.m_denominator);
+    if (rho_max.m_numerator <= hops_min * rho_max.m_denominator) { return factor; }
+    // Past that edge: the largest block, and the first block of the grid, c hops and one sample of
+    // the finest stream (hop H), c + 1/H hops, whose share (c + 1) H / (c H + 1) is computed in
+    // integers (a rationalised double would lose the 1/H step once c H nears 1e6). It lies in the
+    // range when c + 1/H is at most the largest block; every later block of the grid has a smaller
+    // share, from one stretch of blocks that complete as many hops to the next.
+    factor = std::max(factor, share_of(rho_max));
+    const auto finest = std::max<int64_t>(std::llround(finest_hop), 1);
+    const int64_t first_numerator = (hops_min * finest) + 1;  // over the denominator `finest`
+    if (first_numerator * rho_max.m_denominator <= rho_max.m_numerator * finest) {
+        factor = std::max(
+            factor,
+            static_cast<double>((hops_min + 1) * finest) / static_cast<double>(first_numerator));
+    }
+    return factor;
+}
+
+int64_t LatencyCalculator::most_hops_per_call(const capi::Derived& derived,
+                                              const capi::HardContract& hard) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 0; }
+    const auto samples = static_cast<int64_t>(std::ceil(hard.m_host_block_max - k_ceil_epsilon));
+    return ceil_div(samples, static_cast<int64_t>(hop));
+}
+
+int64_t LatencyCalculator::hybrid_delay(const capi::Derived& derived,
+                                        const capi::HardContract& hard,
+                                        uint32_t parallel,
+                                        double time_ms) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 0; }
+    const double kappa = hop_periods(derived, hard, time_ms);
+    const double beta = std::max(hard.m_driver_ratio, 0.0);
+    const auto k = static_cast<int64_t>(std::max<uint32_t>(parallel, 1));
+    // The delay of a call of c hops over a block of b hops: its last batch, ceil(c / k) inference
+    // times after the call, in blocks of its own size.
+    int64_t delay = 0;
+    for_each_hybrid_block(hard, hop, finest_hop(derived), [&](int64_t chunks, double block_hops) {
+        const auto batches = static_cast<double>(ceil_div(chunks, k));
+        delay = std::max(delay, batch_delay(batches * kappa / block_hops, beta));
+    });
+    return delay;
+}
+
+double LatencyCalculator::hybrid_load_factor(const capi::Derived& derived,
+                                             const capi::HardContract& hard,
+                                             uint32_t parallel) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
+    const auto k = static_cast<int64_t>(std::max<uint32_t>(parallel, 1));
+    // The driver thread's share of a call of c hops over a block of b hops: its ceil(c / k)
+    // inferences over the block.
+    double factor = 0.0;
+    for_each_hybrid_block(hard, hop, finest_hop(derived), [&](int64_t chunks, double block_hops) {
+        factor = std::max(factor, static_cast<double>(ceil_div(chunks, k)) / block_hops);
+    });
+    return factor > 0.0 ? factor : 1.0;
 }
 
 bool LatencyCalculator::is_feasible() const {
