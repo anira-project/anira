@@ -22,7 +22,9 @@ unknown for a device provider, since a browser exposes no device's memory kind, 
 took of the plan's measured inference time (``beforeInferenceMs``, ``afterInferenceMs``, with
 ``hookSource``, an ``anira_hook_source``, saying where the two come from: this prepare's pass, the
 model's reused figure, an estimate for a variant added at run time, or none;
-:ref:`usage-plan-report`).
+:ref:`usage-plan-report`), and where the plan's inferences run (``execution``, an
+``anira_execution``: worker or inline, the handler's, as
+:js:meth:`InferenceHandler.getExecution` answers it; :ref:`web-inline`).
 
 .. js:autoclass:: PlanReport.PlanReport
    :short-name:

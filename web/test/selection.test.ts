@@ -7,13 +7,16 @@
 // has no plan, ANIRA_ERROR_INVALID_ARGUMENT for a backend against the pair rule,
 // ANIRA_ERROR_CONCURRENT_CALL beside another call. rtError returns the recorded status the same
 // way. getDriverRatio answers what anira_handler_get_driver_ratio answers, as
-// anira::InferenceHandler::get_driver_ratio does. A stand-in module.
+// anira::InferenceHandler::get_driver_ratio does, and getExecution what
+// anira_handler_get_execution answers, as anira::InferenceHandler::get_execution does. A
+// stand-in module.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
 import {
   ANIRA_DRIVER_RATIO_AUTO,
   anira_engine,
+  anira_execution,
   anira_provider,
   anira_status,
 } from '../src/abi/enums'
@@ -48,6 +51,8 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
   const backends: Backend[] = []
   const ratioReads: number[] = []
   let driverRatio: number = ANIRA_DRIVER_RATIO_AUTO
+  const executionReads: number[] = []
+  let execution: number = anira_execution.ANIRA_EXECUTION_WORKER
   const module = {
     HEAPU8: u8,
     HEAPU32: u32,
@@ -90,6 +95,10 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
       ratioReads.push(handler)
       return driverRatio
     },
+    _anira_handler_get_execution: (handler: number) => {
+      executionReads.push(handler)
+      return execution
+    },
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
   const handler = InferenceHandler.create(
@@ -102,8 +111,12 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
     variants,
     backends,
     ratioReads,
+    executionReads,
     resolve: (ratio: number) => {
       driverRatio = ratio
+    },
+    resolveExecution: (resolved: number) => {
+      execution = resolved
     },
     stack: () => sp,
   }
@@ -115,6 +128,22 @@ test('getDriverRatio answers what anira_handler_get_driver_ratio answers', () =>
   resolve(0.5)
   assert.equal(handler.getDriverRatio(), 0.5, 'what the prepare resolved')
   assert.deepEqual(ratioReads, [55, 55], 'the handler is the C one')
+})
+
+test('getExecution answers what anira_handler_get_execution answers', () => {
+  const { handler, executionReads, resolveExecution } = fakes()
+  assert.equal(
+    handler.getExecution(),
+    anira_execution.ANIRA_EXECUTION_WORKER,
+    'unprepared: WORKER'
+  )
+  resolveExecution(anira_execution.ANIRA_EXECUTION_INLINE)
+  assert.equal(
+    handler.getExecution(),
+    anira_execution.ANIRA_EXECUTION_INLINE,
+    'what the prepare resolved'
+  )
+  assert.deepEqual(executionReads, [55, 55], 'the handler is the C one')
 })
 
 test('setPlan and setVariant hand their index to the C entry; setBackend writes the backend record it reads; each returns ANIRA_OK', () => {

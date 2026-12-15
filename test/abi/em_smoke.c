@@ -4,11 +4,13 @@
  * processor (pre_process, post_process, reset, init, prepare, unprepare, release) and a JavaScript
  * engine (process, query, and the crossing behind a model's unload) on one Hard handler, driving
  * the inference queue itself with anira_inference_thread_execute, catches a throwing hook in the
- * trampoline, and receives a log record through the JavaScript log hook. Beside a stream whose
- * inline execution ANIRA_EXECUTION_AUTO chose (a C engine of the module with the real-time
- * promise), an added variant on the JavaScript engine is named among the plans auto would not have
- * chosen inline, whatever flags that engine declared. A forced hybrid execution is refused at
- * prepare (#260). Exit code 0 on success; every failed check prints one line.
+ * trampoline, and receives a log record through the JavaScript log hook; a forced hybrid
+ * execution is refused at prepare (#260), and so is a forced inline over the JavaScript engine
+ * (#259), which auto runs on the inference threads. Beside a stream whose inline execution
+ * ANIRA_EXECUTION_AUTO chose (a C engine of the module with the real-time promise), an added
+ * variant on the JavaScript engine is refused too, whatever flags that engine declared: it could
+ * only run inline, on the driver thread. Exit code 0 on success; every failed check
+ * prints one line.
  */
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
@@ -459,6 +461,20 @@ static void check_pipeline(void) {
     check(anira_handler_prepare(handler, contract, &err) == ANIRA_ERROR_NOT_SUPPORTED,
           "a forced hybrid is refused on WebAssembly");
     check(strstr(err.message, "hybrid") != NULL, "the refusal names hybrid");
+    /* Nor a forced inline over a JavaScript engine (#259): its calls cross into the registry of
+       an inference thread's realm, which the driver thread does not have. */
+    check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE),
+                 NULL,
+                 "anira_contract_hard_set_execution");
+    err = ANIRA_ERROR_INIT;
+    check(anira_handler_prepare(handler, contract, &err) == ANIRA_ERROR_NOT_SUPPORTED,
+          "a forced inline over a JavaScript engine is refused on WebAssembly");
+    check(strstr(err.message, SMOKE_ENGINE_ID) != NULL && strstr(err.message, "inline") != NULL,
+          "the refusal names inline and the JavaScript engine");
+    check(strstr(err.message, "use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO") != NULL,
+          "the forced inline's refusal names worker or auto as the remedy");
+    check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_WORKER,
+          "a refused prepare leaves the handler unprepared");
     check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_AUTO),
                  NULL,
                  "anira_contract_hard_set_execution");
@@ -542,11 +558,12 @@ static anira_status ANIRA_CALL promised_copy_engine(const anira_engine_ctx* ctx,
 }
 
 /* ANIRA_EXECUTION_AUTO takes inline over the C engine (its promise, and an explicit budget far
-   below the block's period), and an add of a variant on the JavaScript engine, which declares
-   ANIRA_ENGINE_FLAG_REALTIME_SAFE too, keeps that execution and names the plan among those auto
-   would not have chosen inline: auto's one rule (a JavaScript engine promises nothing) at the
-   prepare's choice and at the add's record. The record reaches the log hook. */
-static void check_auto_inline_add_of_a_javascript_engine(void) {
+   below the block's period). An add keeps the execution, so a variant on the JavaScript engine,
+   which declares ANIRA_ENGINE_FLAG_REALTIME_SAFE too, would run inline on the driver thread,
+   which the JavaScript engine's registry does not reach (#259): the add is refused with
+   ANIRA_ERROR_NOT_SUPPORTED naming the engine, the handler keeps its one plan and its execution,
+   and no record is written. */
+static void check_auto_inline_refuses_a_javascript_variant(void) {
     static const char k_c_json[] = SMOKE_MODEL_JSON_ON(SMOKE_C_ENGINE_ID, "never-opened.bin");
     anira_error err = ANIRA_ERROR_INIT;
     anira_context_config* config = NULL;
@@ -610,16 +627,23 @@ static void check_auto_inline_add_of_a_javascript_engine(void) {
           "auto takes inline over a C engine of the module that promises it");
 
     anira_em_set_log_hook(1u);
-    uint32_t variant = 0u;
-    check_status(anira_handler_add_variant(handler, on_js, &variant, &err),
-                 &err,
-                 "anira_handler_add_variant of a JavaScript engine's variant");
+    uint32_t variant = 77u;
+    err = ANIRA_ERROR_INIT;
+    check(anira_handler_add_variant(handler, on_js, &variant, &err) == ANIRA_ERROR_NOT_SUPPORTED,
+          "the add of a JavaScript engine's variant beside an auto-chosen inline stream is "
+          "refused");
     anira_em_set_log_hook(0u);
-    check(variant == 1u, "the added variant's index");
+    check(strstr(err.message, SMOKE_ENGINE_ID) != NULL && strstr(err.message, "inline") != NULL,
+          "the refusal names inline and the JavaScript engine");
+    check(strstr(err.message, "as ANIRA_EXECUTION_AUTO chose") != NULL &&
+              strstr(err.message, "ANIRA_EXECUTION_WORKER") != NULL,
+          "the refusal says auto chose inline and names the worker prepare as a remedy");
+    check(variant == 77u, "a refused add hands out no index");
     check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_INLINE,
-          "an add keeps the execution");
-    check(smoke_count("autoJavaScript") == 1u,
-          "the add names the JavaScript engine's plan among those auto would not choose inline");
+          "the handler keeps its execution");
+    check(anira_plan_report_num_plans(anira_handler_plan_report(handler)) == 1u,
+          "the handler keeps its one plan");
+    check(smoke_count("autoJavaScript") == 0u, "a refused add writes no record of its plans");
 
     anira_handler_destroy(handler);
     anira_contract_destroy(contract);
@@ -649,7 +673,7 @@ int main(void) {
                      (uint32_t)offsetof(anira_log_record, message));
     check_throwing_hook();
     check_pipeline();
-    check_auto_inline_add_of_a_javascript_engine();
+    check_auto_inline_refuses_a_javascript_variant();
     check_log_hook();
     printf("%s: %d failed check(s)\n", s_failures == 0 ? "PASSED" : "FAILED", s_failures);
     return s_failures == 0 ? 0 : 1;

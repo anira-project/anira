@@ -17,7 +17,9 @@ The node's render callback is C, on the browser's audio thread, once per render 
 * the call is one ``anira_handler_process_multi`` over every slot (with ``waitMs``,
   ``anira_handler_process_multi_wait``: an offline render whose every quantum waits for its own
   block, at most ``waitMs`` from the start of the call), an empty tensor at each position the
-  node does not serve;
+  node does not serve; under inline execution that call runs the inferences of the hops the
+  quantum completes, on the audio thread, and delivers the quantum's own block
+  (:ref:`web-inline`);
 * the miss rule: ``ANIRA_MISSED`` keeps the miss policy's fill (bypass, hold the last, the
   callback), a failure is silence, a success silences the samples an output was not delivered;
 * a quantum other than the one the handler is prepared for is silence (the creation refuses a
@@ -227,7 +229,9 @@ Options
    must run, so ``await context.ready()`` first (a prepare that warms up awaited it already). The
    worklet may not block: every such wait spins, as every wait of the driver thread on the web
    (the contract's ``driverWait``, always ``ANIRA_WAIT_SPIN_BACKOFF`` here,
-   :ref:`usage-driver-wait`).
+   :ref:`usage-driver-wait`). A handler under inline execution never waits, whatever ``waitMs``
+   and the ratio say: every quantum, live or offline, runs its own inferences and delivers its
+   block, and no Worker needs to run (:ref:`web-inline`).
 ``workletModules``
    Modules the context's ``audioWorklet`` loads before the node: the worklet side of the
    handler's JavaScript processor (:doc:`custom_pre_post_processing`), bundled into one file each.
