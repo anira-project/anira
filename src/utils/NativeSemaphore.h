@@ -7,19 +7,20 @@
  * Why not std::counting_semaphore there (#281; the docs, the CHANGELOG and the backoff probe
  * point here): neither standard library's timed wait keeps its deadline, and neither wakes for a
  * release once it backs off.
- * - libstdc++ (bits/atomic_timed_wait.h, __timed_waiter::_M_do_wait_until, GCC 11 to 15) first
- *   spins 16 rounds (12 CPU pause hints and 4 sched_yield on x86_64, 16 sched_yield on every
- *   other architecture) and then asks its backoff policy (__timed_backoff_spin_policy), which
- *   hands the wait to the futex only when those rounds took 4 us or less. Otherwise it yields
- *   until 64 us have passed and from there sleeps half the time waited so far per round (64 ms
- *   per round past 128 ms), looking at the deadline only between two sleeps: the last sleep
- *   ends up to half the wait past the deadline, and a release's futex wake reaches no thread in
- *   nanosleep, so it is seen only when the sleep it falls into ends. Sixteen sched_yield take
- *   longer than 4 us on the CI's Linux arm64 image, so there every timed wait took that path:
- *   0.6 ms late on a 1 ms wait and 7 ms on a 10 ms one (p99, the backoff probe), for a release
- *   and for a missed deadline alike. On x86_64 the rounds mostly fit; a yield that lets another
- *   thread run sends a wait down the same path there too. The probe's std_spin metric times the
- *   16 rounds.
+ * - libstdc++ (bits/atomic_timed_wait.h, GCC 11 to 15: __atomic_semaphore's timed wait calls
+ *   __atomic_wait_address_until_bare, whose __timed_waiter::_M_do_wait_until runs it; a DSP
+ *   review of #287 read it the same way) first spins 16 rounds (12 CPU pause hints and 4
+ *   sched_yield on x86_64, 16 sched_yield on every other architecture) and then asks its backoff
+ *   policy (__timed_backoff_spin_policy), which hands the wait to the futex only when those
+ *   rounds took 4 us or less. Otherwise it yields until 64 us have passed and from there sleeps
+ *   half the time waited so far per round (64 ms per round past 128 ms), looking at the deadline
+ *   only between two sleeps: the last sleep ends up to half the wait past the deadline, and a
+ *   release's futex wake reaches no thread in nanosleep, so it is seen only when the sleep it
+ *   falls into ends. Sixteen sched_yield took 6.0 us on the CI's Linux arm64 image (p50, the
+ *   probe's std_spin metric; 0.9 us on x86_64), so there every timed wait took that path: 0.6 ms
+ *   late on a 1 ms wait and 7 ms on a 10 ms one (p99, the backoff probe), for a release and for a
+ *   missed deadline alike. On x86_64 the rounds mostly fit; a yield that lets another thread run
+ *   sends a wait down the same path there too.
  * - libc++ (<semaphore>, __thread/poll_with_backoff.h, __thread/timed_backoff_policy.h; LLVM 19,
  *   which Apple's and the NDK's follow) never waits in the kernel at all: try_acquire_until
  *   polls the count, yields from 4 us on, sleeps half the time waited so far from 64 us on
