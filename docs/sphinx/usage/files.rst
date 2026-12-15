@@ -124,6 +124,11 @@ decoder files add ``"on_miss": "zeros"``):
      - A number from 0 to 1, or ``"auto"`` (the default, also without the key): the share of a
        host block the driver thread may spend on inference (:ref:`usage-contract-options`); the
        alpha's ``"wait_ratio"`` is refused, naming this key
+   * - ``driver_wait``
+     - ``"blocking"`` or ``"spin_backoff"`` (the words of the context's ``wait_strategy``): how the
+       driver thread waits for a result (:ref:`usage-driver-wait`, which lists the limits of a
+       timed ``"blocking"`` wait until #281 and #282); without the key the platform's default,
+       ``"blocking"`` natively and ``"spin_backoff"`` on WebAssembly
    * - ``ring_dtypes``, ``latencies``
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``

@@ -47,6 +47,16 @@ export type HardContractOptions = {
    */
   driverRatio?: number
   /**
+   * How the driver thread waits for a result (`anira::Hard::driver_wait`,
+   * `anira_contract_hard_set_driver_wait`; an `anira_wait_strategy` value): under a driver ratio
+   * above 0, in the `_wait` entries and in the warm-up pass. Left out (the default): the
+   * module's default, `ANIRA_WAIT_SPIN_BACKOFF`, and no setter is called. On the web the driver
+   * thread (the audio worklet, the page's main thread) may not block, so every such wait spins:
+   * an `ANIRA_WAIT_BLOCKING` set here resolves to `ANIRA_WAIT_SPIN_BACKOFF` at prepare, with an
+   * Info record. The inference threads' wait for work is the context's.
+   */
+  driverWait?: number
+  /**
    * The ring dtype per Streamed tensor by canonical name (`anira::Hard::ring_dtypes`,
    * `anira_contract_hard_set_ring_dtype`; the spec's dtype for every tensor not named): the
    * element type of the host's samples, set only where it differs from the model's, and then a
@@ -139,6 +149,7 @@ export class ContractHandle {
         options.warmupIterations ?? 0
       )
       if (options.driverRatio !== undefined) contract.hardDriverRatio(options.driverRatio)
+      if (options.driverWait !== undefined) contract.hardDriverWait(options.driverWait)
       for (const [canonical, dtype] of Object.entries(options.ringDtypes ?? {})) {
         contract.hardRingDtype(canonical, dtype)
       }
@@ -195,6 +206,16 @@ export class ContractHandle {
    */
   hardDriverRatio(ratio: number): this {
     this.abi.anira_contract_hard_set_driver_ratio(this.contract, ratio)
+    return this
+  }
+
+  /**
+   * How the driver thread of this Hard contract waits (`anira_contract_hard_set_driver_wait`,
+   * `anira::ContractHandle::hard_driver_wait`): an `anira_wait_strategy`; see
+   * `HardContractOptions.driverWait`.
+   */
+  hardDriverWait(wait: number): this {
+    this.abi.anira_contract_hard_set_driver_wait(this.contract, wait)
     return this
   }
 

@@ -12,6 +12,7 @@
 #include <optional>
 #include <vector>
 
+#include "../utils/Backoff.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
@@ -460,18 +461,6 @@ public:
     static unsigned int get_num_handlers();
 
     /**
-     * @brief The wait strategy the pool runs: the first user's
-     *
-     * Read under the lifecycle lock, from a control thread. ANIRA_WAIT_SPIN_BACKOFF without
-     * a core or without users (the configuration in effect is meaningful only while a
-     * user exists). What anira_plan_slot.wait_strategy reports: the strategy in effect,
-     * not the one a later context or session requested.
-     *
-     * @return The wait strategy of the configuration in effect
-     */
-    static anira_wait_strategy get_wait_strategy();
-
-    /**
      * @brief Size of the inference thread pool right now (0 without a core, before the
      * first prepared session and for a configuration that brings its own threads);
      * what anira_num_inference_threads reports.
@@ -751,15 +740,18 @@ public:
      *
      * Reads the chunk's completion word first: a chunk already done, and every chunk under
      * k_no_wait, costs one load and nothing else. Otherwise it kicks a gated session's
-     * dispatch chain (no submission comes while this thread waits) and waits by the session's
-     * primitive: on the chunk's semaphore when the contract's driver ratio is above 0
-     * (SessionElement::uses_semaphore; CompletionWord::wait_until, which touches the semaphore
-     * only as the chunk's registered waiter), in slices of at most k_wait_slice; else polling
-     * the word with the backoff, every sleep no longer than the time the deadline leaves
-     * (detail::Backoff::pause(limit)). On WebAssembly the wait spins on the pause hint and
-     * never sleeps or blocks (the audio worklet and the main thread may not), whatever the
-     * primitive. Between two slices or polls an Explicit wait checks
-     * InferenceThread::any_loop_active(); a DriverRatio wait waits on to its deadline.
+     * dispatch chain (no submission comes while this thread waits) and waits by the handler's
+     * driver_wait as the prepare resolved it (the session's contract): the one place the driver
+     * thread's primitive is chosen. ANIRA_WAIT_BLOCKING sleeps on the chunk's semaphore
+     * (CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
+     * waiter), in slices of at most k_wait_slice; ANIRA_WAIT_SPIN_BACKOFF polls the word with
+     * the backoff, every sleep no longer than the time the deadline leaves
+     * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for). On WebAssembly
+     * the resolved strategy is always SPIN_BACKOFF, and the wait spins on the pause hint and
+     * never sleeps or blocks (the audio worklet and the main thread may not). Between two
+     * slices or polls an Explicit wait checks InferenceThread::any_loop_active(); a DriverRatio
+     * wait waits on to its deadline. The context's strategy, the inference threads' wait for
+     * work, plays no part.
      *
      * @param session The session the chunk belongs to
      * @param chunk The chunk, formed and in flight
@@ -767,6 +759,8 @@ public:
      * any other point waits until it passes (one in the past reads the word once more)
      * @param waiter Whose wait (Waiter): what no inference thread in a loop means, and whether
      * the wait is outside RealtimeSanitizer's scope
+     * @param schedule The backoff of a SPIN_BACKOFF wait: the library's (every caller in the
+     * library); another one is the seam of anira_backoff_probe, which measures this wait
      * @return Done, Deadline (not done at the deadline), or NoThread (an Explicit wait only)
      *
      * @note Not real-time safe for as long as it waits. A DriverRatio wait runs outside
@@ -774,10 +768,12 @@ public:
      * nothing before it: an ordinary Hard entry, ANIRA_NONBLOCKING, waits here under a driver
      * ratio above 0. Under k_no_wait one acquire load.
      */
-    static WaitOutcome wait_for_chunk(const std::shared_ptr<SessionElement>& session,
-                                      SessionElement::ThreadSafeStruct& chunk,
-                                      Deadline deadline,
-                                      Waiter waiter = Waiter::Explicit);
+    static WaitOutcome wait_for_chunk(
+        const std::shared_ptr<SessionElement>& session,
+        SessionElement::ThreadSafeStruct& chunk,
+        Deadline deadline,
+        Waiter waiter = Waiter::Explicit,
+        const detail::BackoffSchedule& schedule = detail::k_backoff_schedule);
 
     /**
      * @brief How one collection step ended (collect_next())

@@ -416,6 +416,7 @@ target_sources(anira_objects
         # Scheduler
         src/scheduler/InferenceManager.cpp
         src/scheduler/InferenceThread.cpp
+        src/scheduler/CompletionWord.cpp
         src/scheduler/Core.cpp
         src/scheduler/SessionElement.cpp
         src/scheduler/LatencyCalculator.cpp
@@ -520,6 +521,12 @@ set(ANIRA_COMPILE_DEFINITIONS
 )
 
 target_compile_definitions(anira_objects PUBLIC ${ANIRA_COMPILE_DEFINITIONS})
+# The library's test seams that cost something on a hot path (CompletionWord::poll's count, on
+# every spin of a waiting driver thread): compiled into a build with tests alone, never into the
+# library a host links.
+if(ANIRA_WITH_TESTS OR ANIRA_WITH_ABI_TESTS)
+    target_compile_definitions(anira_objects PRIVATE ANIRA_TEST_SEAMS)
+endif()
 foreach(_anira_definition IN LISTS ANIRA_COMPILE_DEFINITIONS)
     target_compile_definitions(${PROJECT_NAME} PUBLIC $<BUILD_INTERFACE:${_anira_definition}>)
 endforeach()
