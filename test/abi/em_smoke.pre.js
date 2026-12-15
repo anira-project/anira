@@ -23,6 +23,8 @@ Module.smoke = {
     lastRunListed: 0,
     query: 0,
     log: 0,
+    // The add's record of plans auto would not have chosen inline, naming a JavaScript engine.
+    autoJavaScript: 0,
     thrown: 0,
     reported: 0,
   },
@@ -133,6 +135,12 @@ globalThis[Symbol.for('anira.registry')] = {
     const message = UTF8ToString(HEAPU32[(record + layout.recordMessage) >>> 2]);
     if (message.startsWith('smoke: ')) {
       Module.smoke.counts.log += 1;
+    }
+    if (
+      message.includes('the execution ANIRA_EXECUTION_AUTO chose at the last prepare') &&
+      message.includes('runs on a JavaScript engine, which runs on the inference threads alone')
+    ) {
+      Module.smoke.counts.autoJavaScript += 1;
     }
   },
 };
