@@ -34,6 +34,7 @@
 #include "../../extras/models/hybrid-nn/HybridNNProcessor.h"
 #include "../../extras/models/model_files.h"
 #include "capi/validate.h"
+#include "engines/Adapters.h"
 #include "handler_support.h"
 #include "scheduler/SessionElement.h"
 
@@ -48,7 +49,9 @@ using anira_test::engine_word;
 /// run clean under RealtimeSanitizer. None, as measured (ONNX Runtime 1.26.0, LibTorch 2.12.0,
 /// LiteRT 2.1.5, TensorFlow Lite 2.17.0, ExecuTorch 1.3.1): each one's call allocates inside the
 /// runtime it wraps, and all but TensorFlow Lite's lock a mutex there on some bundled model
-/// (docs/sphinx/custom_engines.rst, "Which engines promise real-time safety").
+/// (docs/sphinx/custom_engines.rst, "Which engines promise real-time safety"). The flag itself
+/// is engine::builtin_flags (src/engines/Adapters.cpp), which a loaded model answers and
+/// ANIRA_EXECUTION_AUTO reads before anything loads: an engine added here gets it there.
 constexpr std::array<anira_engine, 0> k_promising_built_in_engines{};
 
 bool promises(anira_engine engine) {
@@ -389,12 +392,16 @@ std::vector<ShippedEngine> shipped_engines() {
 
 }  // namespace
 
-// The flag of a built-in engine's loaded model, and the engine_flags of its plan row, is the
+// The flag of a built-in engine on the CPU path (engine::builtin_flags, what ANIRA_EXECUTION_AUTO
+// reads before it builds), of its loaded model and the engine_flags of its plan row, is the
 // measured verdict: set exactly for the engines of k_promising_built_in_engines, on every engine of
 // this build.
 TEST(EngineRealtime, ABuiltInEngineCarriesTheFlagItEarned) {
     for (const anira_engine engine : built_in_engines()) {
         SCOPED_TRACE(engine_word(engine));
+        EXPECT_EQ((anira::engine::builtin_flags(engine, ANIRA_PROVIDER_CPU) &
+                   static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) != 0U,
+                  promises(engine));
         const std::unique_ptr<PlanRig> rig = gain_rig(engine);
         ASSERT_TRUE(rig->ready());
         ASSERT_EQ(rig->plan().m_engine, engine);
