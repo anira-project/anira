@@ -699,9 +699,11 @@ anira_status ProcessorRunner::run_phase(const anira_processor_ctx& ctx) noexcept
     {
         // A phase the processor did not promise real-time runs outside RealtimeSanitizer's scope
         // on whichever thread runs it, as an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE does
-        // (Core::call_engine): what it does there is its own. Prepare lets such a phase run only
-        // off the driver thread (an inference hook under worker execution; any phase under an
-        // Async contract). A promised phase, and anira's code around every phase, stay checked.
+        // (Core::call_engine): what it does there is its own. Prepare refuses an unpromised
+        // phase the driver thread would run (pre_process, post_process and reset always, the
+        // inference hooks under inline execution), so the phases that reach here unpromised are
+        // before_inference and after_inference under worker execution, on an inference thread.
+        // A promised phase, and anira's code around every phase, stay checked.
         std::optional<detail::RtsanExempt> exempt;
         if (!promised(ctx.phase)) { exempt.emplace(); }
         status = callback(&ctx, m_prepared, m_processor->desc().user_data);
@@ -734,10 +736,6 @@ void ProcessorRunner::reset_if_new_stream(const Chunk& chunk) noexcept ANIRA_NON
     // a ring or a model tensor is refused and recorded, the processor's bug.
     const ProcessorFrame frame = make_frame();
     const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_RESET, chunk, frame);
-    // An unpromised reset runs outside RealtimeSanitizer's scope, as run_phase() runs every
-    // unpromised phase (prepare refuses one where the driver thread runs it).
-    std::optional<detail::RtsanExempt> exempt;
-    if (!promised(ANIRA_PHASE_RESET)) { exempt.emplace(); }
     m_processor->desc().reset(&ctx, m_prepared, m_processor->desc().user_data);
 }
 
