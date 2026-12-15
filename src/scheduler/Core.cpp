@@ -38,6 +38,10 @@
 #include "SessionElement.h"
 #include "Warmup.h"
 
+#if defined(_WIN32)
+#include "../utils/HighResolutionTimer.h"
+#endif
+
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <unistd.h>
 #endif
@@ -1625,6 +1629,12 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     }
     // SPIN_BACKOFF: polling the word with the backoff, nothing for a few retries, then the pause
     // hint, then a sleep per retry, every sleep no longer than the time the deadline leaves.
+#if defined(_WIN32)
+    // Windows: the sleeps (detail::sleep_for) end on the session's high-resolution timer, made
+    // with the session, instead of on the system's 15.6 ms tick: it is this thread's for the
+    // wait (two thread-local writes; the one before it comes back at the end).
+    const detail::HighResolutionTimer::ThreadScope timer_scope(session->m_driver_timer);
+#endif
     detail::Backoff backoff(schedule);
     while (!word.poll()) {
         if (no_thread()) { return WaitOutcome::NoThread; }
