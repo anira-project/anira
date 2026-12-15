@@ -690,32 +690,15 @@ double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
 }
 
 double LatencyCalculator::inline_load_factor(const BlockGrid& grid) {
+    // The largest block counts as the block it is; the progression's walk finds the rest, its
+    // smallest block included.
     const int64_t hop = grid.m_hop;
-    // The share of a block: the hops it completes over the block in hops, ceil(b / G) G / b.
-    const auto share_of = [hop](int64_t block) {
-        return static_cast<double>(ceil_div(block, hop) * hop) / static_cast<double>(block);
-    };
-    double factor = std::max(share_of(grid.m_first), share_of(grid.m_last));
-    // r: the nearest a block of the progression comes past a hop edge, M mod gcd(S, G) or the gcd.
-    const int64_t common = greatest_common_divisor(grid.m_step, hop);
-    const int64_t nearest = grid.m_first % common != 0 ? grid.m_first % common : common;
-    const int64_t last = grid.last_of_progression();
-    // The stretch of the block visited last, in the hops it completes: first the smallest block's.
-    int64_t hops = ceil_div(grid.m_first, hop);
-    while (hops * hop < last) {
-        // The first block of the progression past the edge of `hops` hops, the largest share of
-        // its stretch.
-        const int64_t edge = hops * hop;
-        const int64_t block =
-            grid.m_first + (((edge - grid.m_first) / grid.m_step + 1) * grid.m_step);
-        factor = std::max(factor, share_of(block));
-        hops = ceil_div(block, hop);
-        // Every later stretch's first block lies at least r past its edge.
-        const double bound =
-            static_cast<double>((hops + 1) * hop) / static_cast<double>((hops * hop) + nearest);
-        if (factor >= bound) { break; }
-    }
-    return factor;
+    const double last_share =
+        static_cast<double>(ceil_div(grid.m_last, hop) * hop) / static_cast<double>(grid.m_last);
+    return std::max(
+        last_share,
+        largest_share(grid.m_first, grid.m_step, grid.last_of_progression(), hop, hop, last_share)
+            .m_share);
 }
 
 double LatencyCalculator::inline_load_factor(double hop,
@@ -746,12 +729,13 @@ double LatencyCalculator::inline_load_factor(double hop,
     // range when c + 1/H is at most the largest block; every later block of the grid has a smaller
     // share, from one stretch of blocks that complete as many hops to the next.
     factor = std::max(factor, share_of(rho_max));
+    // The grid's blocks from the first past that edge to the last at or below the largest block, in
+    // units of 1/H hops: largest_share's walk, which stops at its first block here.
     const auto finest = std::max<int64_t>(std::llround(finest_hop), 1);
-    const int64_t first_numerator = (hops_min * finest) + 1;  // over the denominator `finest`
-    if (first_numerator * rho_max.m_denominator <= rho_max.m_numerator * finest) {
-        factor = std::max(
-            factor,
-            static_cast<double>((hops_min + 1) * finest) / static_cast<double>(first_numerator));
+    const int64_t first = (hops_min * finest) + 1;
+    const int64_t last = rho_max.m_numerator * finest / rho_max.m_denominator;
+    if (first <= last) {
+        factor = std::max(factor, largest_share(first, 1, last, finest, finest, factor).m_share);
     }
     return factor;
 }

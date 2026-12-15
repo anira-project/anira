@@ -351,7 +351,9 @@ public:
      * stretch after the @f$c@f$-th has a share of at most @f$(c + 1) G / (c G + r)@f$; the walk
      * over the stretches stops once the maximum found reaches that bound, which is no later than
      * one period of the distances, at most @f$\max(S, G) / \gcd(S, G)@f$ visited stretches. Every
-     * share is a quotient of exact integers.
+     * share is a quotient of exact integers. One walk serves every range: the grid of whole
+     * samples without a step (@f$S = 1@f$, which stops at its first block), and hybrid's figures
+     * over stretches of @f$k@f$ hops (hybrid_delay(), hybrid_load_factor()).
      *
      * @param grid The blocks (block_grid())
      * @return The factor, at least 1
