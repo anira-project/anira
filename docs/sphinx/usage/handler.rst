@@ -536,7 +536,8 @@ the call, in order:
 4. appends the plans to the plan table behind the existing ones and publishes a new plan report.
 
 - **It waits for** the model loads, the engines' prepares and the warm-up pass: as long as a
-  prepare takes for those plans. A warm-up needs an inference thread in its loop, as at prepare.
+  prepare takes for those plans. A warm-up needs an inference thread in its loop, as at prepare,
+  except beside an inline stream, where the pass runs on the calling thread (below).
 - **It never touches** the playing stream: not its chunks, not its rings, not its declared state.
   The selection, the latency and the entry count do not change, and the build's session is dropped
   when the call returns.
@@ -579,6 +580,22 @@ the call, in order:
   inference not complete within 10 s.
 - The load and the warm-up share the inference threads with the playing stream, so misses during
   the call are possible.
+- **It keeps the execution** (:ref:`usage-execution`). An add never resolves the execution again:
+  the plans it adds run where every plan of the handler runs, until the next prepare, and their
+  rows' ``execution`` says so.
+
+  - **Beside an inline stream** the call loads each model without a shared slot and prepares
+    each plan with an executor of its own (``own_executors`` 1, as the handler's other plans), and
+    the warm-up pass runs on the calling thread, one inference at a time on that executor: no
+    inference thread takes part, and none is needed. The pass shares nothing with the stream but
+    the machine; the stream's inferences go on running on the driver thread inside its calls.
+  - The row's verdict reads the inline load of its figure, the hooks' estimate included, against
+    the resolved driver ratio, as a prepared plan's does.
+  - A plan that ``ANIRA_EXECUTION_AUTO`` would not have chosen inline for, because its engine
+    does not set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` or its inline load is not below the driver
+    ratio, still runs inline, with one Warning per add naming each such plan and what it lacks
+    (:ref:`usage-variant-cost`), whether the contract forced inline or ``auto`` chose it. A
+    prepare resolves the execution again over every variant the handler has then.
 
 **Removing.** ``remove_variant`` refuses an index that names no variant, or one removed before
 (``ANIRA_ERROR_NOT_FOUND``), the last variant the handler has (``ANIRA_ERROR_INVALID_STATE``: a
@@ -591,10 +608,12 @@ the pipeline. On a prepared handler the call, in order:
    those rows, and ``set_plan`` on one is ``ANIRA_ERROR_NOT_FOUND``. A selection of such a plan
    that raced the call is moved to the first ready plan, with one Warning record;
 2. waits until no entry of the driver thread that could still form a chunk on one of the plans is
-   running. A ``_wait`` twin inside its wait is waited for, for its timeout;
+   running. A ``_wait`` twin inside its wait is waited for, for its timeout; beside an inline
+   stream, the one call that runs, its inferences included;
 3. waits until every chunk formed on one of the plans has left the inference threads. A running
    inference of the variant is waited for, without a timeout. Those chunks are delivered as every
-   chunk is;
+   chunk is. An inline call leaves no inference behind it, so beside an inline stream there is
+   nothing to wait for here;
 4. gives the engines' prepared handles back (a registered engine's ``unprepare``) and releases
    the loaded models, on the calling thread. A model that no other plan of any handler runs is
    unloaded (the engine's ``unload``); one that another handler, or another variant of this one,
@@ -652,12 +671,20 @@ Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
   added plan whose inference time (its row's ``measured_ms``, the hooks' estimate included) is
   above that budget can miss blocks while it is selected, until a prepare sizes the stream again;
   its row carries its own figure and verdict.
+- **An added variant that auto would not run inline.** An inline stream is sized for no inference
+  time, so it has no budget to exceed: what fits is the verdict of each row. An add beside it
+  names, in one record, every plan it brings that ``ANIRA_EXECUTION_AUTO`` would not have chosen
+  inline for, with what the plan lacks: the engine's real-time promise (its ``reset`` and
+  ``process`` then run on the driver thread outside RealtimeSanitizer's scope) and an inline
+  load below the driver ratio. The plans run inline all the same, and a forced inline contract
+  prepares them so too.
 
 .. code-block:: text
 
     anira_handler_prepare: the variants differ in their internal latency (output slot 0 'out': variants[0] 0, variants[1] 64 samples, reported 64 samples); the handler reports the largest, and a variant with less plays that many samples early
     anira_handler_add_variant: variants[1] differs from the handler in its internal latency (output slot 0 'out': 16 samples, the handler reports 0, so the variant plays 16 samples late against the reported latency); the latency does not change in this call, and a prepare computes it again
     anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime) needs 4.210 ms per inference, the stream is sized for 1.842 ms; expect misses on it until the next prepare
+    anira_handler_add_variant: variants[3] runs inline, the handler's execution, which ANIRA_EXECUTION_AUTO would not choose for its plan: plan 3 (models[0] on onnxruntime): no ANIRA_ENGINE_FLAG_REALTIME_SAFE, so its engine's reset and process run on the driver thread outside RealtimeSanitizer's scope, and an inline load of 0.62, not below the driver ratio 0.50; only a prepare resolves the execution again
 
 **Every variant stays loaded** for as long as the handler is prepared, until it is removed:
 

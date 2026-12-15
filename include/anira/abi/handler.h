@@ -1306,11 +1306,25 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * the entry count and the processor's prepared pointer do not change;
  * anira_handler_set_variant or anira_handler_set_plan selects the new variant, and what
  * the switch does to the model's state is the contract's
- * (anira_contract_hard_set_variant_state). Differences that only warn (one Warning
- * record each, group anira.capi): an internal latency other than the one the handler
- * reports (the added variant plays that many samples early or late against the reported
- * latency, which a prepare computes again), and a measured inference time above the
- * budget the stream is sized for (expect misses on that plan until the next prepare). A
+ * (anira_contract_hard_set_variant_state). The new plans run in the handler's execution
+ * (anira_handler_get_execution), which the call never resolves again; only a prepare
+ * does. Beside an inline stream (ANIRA_EXECUTION_INLINE) each model loads without a
+ * shared slot (anira_engine_load_info.instances 0), each plan's engine builds an
+ * executor of its own (anira_prepare_info.own_executors 1), and the warm-up pass runs on
+ * the calling thread, on that executor, one inference at a time: it needs no inference
+ * thread and shares nothing with the stream, whose inferences go on running on the
+ * driver thread inside its calls. The new rows say execution ANIRA_EXECUTION_INLINE and
+ * rt_parallel 1, and their verdict reads the inline load of the figure, the hooks'
+ * estimate included, against the resolved driver ratio. Differences that only warn (one
+ * Warning record each, group anira.capi): an internal latency other than the one the
+ * handler reports (the added variant plays that many samples early or late against the
+ * reported latency, which a prepare computes again); beside a worker stream, a measured
+ * inference time above the budget the stream is sized for (expect misses on that plan
+ * until the next prepare); and beside an inline stream, plans that ANIRA_EXECUTION_AUTO
+ * would not have chosen inline for, each named with what it lacks: its engine's
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE (its reset and process then run on the driver thread
+ * outside RealtimeSanitizer's scope), and an inline load below the driver ratio. Those
+ * plans run inline all the same, whether the contract forced inline or auto chose it. A
  * plan whose engine binds a chunk's buffers on a coarser boundary than the chunks of the
  * playing stream start on is refused (ANIRA_ERROR_CONFIG naming both figures): only a
  * prepare builds the chunks. On a failure nothing is published and everything the call
@@ -1321,9 +1335,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * fail. The callbacks of the call (an engine's init, load, prepare, unprepare and
  * unload) run on the calling thread beside the playing stream: from inside one, every
  * control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the getters
- * answer and the two Static entries work. The load and the warm-up share the inference
- * threads and the core with the playing stream, so misses during the call are possible.
- * A model of another form is another handler.
+ * answer and the two Static entries work. Beside a worker stream the load and the
+ * warm-up share the inference threads and the core with the playing stream, so misses
+ * during the call are possible. A model of another form is another handler.
  * @param handler The handler; prepared or not.
  * @param model The variant: a model of the form the handler's variants have
  *        (anira_pipeline_add_inference). Copied; the handle may be destroyed when the
@@ -1340,11 +1354,12 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  *         not have; ANIRA_ERROR_NOT_SUPPORTED, ANIRA_ERROR_EXTENSION_UNKNOWN and
  *         ANIRA_ERROR_EXTENSION_UNCONSUMED as anira_handler_create. On a prepared handler also
  *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
- *         does not load, the status a registered engine's prepare returned,
+ *         does not load, the status a registered engine's prepare returned (an engine that
+ *         builds no executor of its own refuses own_executors 1 beside an inline stream),
  *         ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's
  *         edge cost, ANIRA_ERROR_ENGINE when an inference of the warm-up fails, and
  *         ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its loop
- *         or an inference of it does not complete within 10 s.
+ *         (beside a worker stream) or an inference of it does not complete within 10 s.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.4
@@ -1374,11 +1389,13 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handl
  * every chunk stamped with one of them has left the inference threads: a running
  * inference of the variant is waited for, without a timeout. Chunks of the variant that
  * were in flight are delivered normally, and a driver thread that is not running holds
- * nothing back. Then, on the calling thread, the engines' prepared handles are given
- * back (a registered engine's unprepare) and the loaded models are released: a model
- * that no other plan of any handler runs is unloaded (the engine's unload), one that
- * another handler, or another variant of this one, still runs stays loaded. The call
- * returns when the memory is released. The variant's index is not given out again:
+ * nothing back. Beside an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for is
+ * the one call that runs, its inferences included, and nothing is in flight behind it.
+ * Then, on the calling thread, the engines' prepared handles are given back (a
+ * registered engine's unprepare) and the loaded models are released: a model that no
+ * other plan of any handler runs is unloaded (the engine's unload), one that another
+ * handler, or another variant of this one, still runs stays loaded. The call returns
+ * when the memory is released. The variant's index is not given out again:
  * anira_handler_add_variant continues behind the highest index the stage has had, and a
  * later anira_handler_prepare keeps the indices of the variants that remain and numbers
  * the plans anew, without the removed rows. The selection (unless it raced), the entry

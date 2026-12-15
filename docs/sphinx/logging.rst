@@ -286,8 +286,13 @@ processor: the record names the two times it added and says that they are an est
 (``ANIRA_HOOK_SOURCE_ESTIMATED``, :ref:`usage-variant-set`). An added plan that reuses a figure an
 earlier prepare measured with the hooks reads as a prepare's reused line, without that mark.
 
+Beside an inline stream the record of an added plan reads as an inline prepare's, its pass "on the
+calling thread, beside the playing stream". A forced inline prepare's Warning about engines without
+``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` has no twin at an add: the add names such a plan in its own
+Warning, beside a plan whose inline load is not below the driver ratio.
+
 An add writes no session record (the stream's budget, latency and entries do not move in it), and
-its own two Warnings are in :ref:`usage-variant-cost`.
+its own Warnings are in :ref:`usage-variant-cost`.
 
 Delivery
 --------

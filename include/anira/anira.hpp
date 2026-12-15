@@ -4310,6 +4310,16 @@ public:
      * the next prepare measures the whole. An internal latency other than the reported one and an
      * inference time above the budget the stream is sized for are one Warning each, never a
      * refusal. The model is copied: `model` may die when the call returns.
+     *
+     * The new plans run in the handler's execution (get_execution), which only a prepare
+     * resolves. Beside an inline stream (ANIRA_EXECUTION_INLINE) each model loads without a
+     * shared slot, each plan's engine builds an executor of its own (PrepareInfo::own_executors
+     * 1), and the warm-up pass runs on the calling thread on that executor: no inference thread
+     * is needed, and the stream's inferences go on running on the driver thread. The rows say
+     * the execution and carry the inline verdict of the figure, the hooks' estimate included. A
+     * plan that ANIRA_EXECUTION_AUTO would not have chosen inline for (an engine without
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE, or an inline load not below the driver ratio) runs inline
+     * all the same, with one Warning per call naming each such plan and what it lacks.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -4319,8 +4329,8 @@ public:
      * (ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD, ANIRA_ERROR_ENGINE),
      * ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's edge
      * cost, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its
-     * loop. ANIRA_ERROR_INVALID_STATE too when called from inside a callback of a control entry
-     * of this handler.
+     * loop (beside a worker stream). ANIRA_ERROR_INVALID_STATE too when called from inside a
+     * callback of a control entry of this handler.
      */
     uint32_t add_variant(const ModelConfig& model) {
         anira_error err{};
@@ -4339,9 +4349,10 @@ public:
      * ANIRA_ERROR_NOT_FOUND. The call then waits until the entry the driver thread is inside
      * has returned (a _wait twin for its timeout) and until the variant's inferences in flight
      * have ended, without a timeout (their chunks are delivered; a driver thread that is not
-     * running holds nothing back), and gives the engines' prepared handles back and releases
-     * the models on the calling thread: a model no other plan of any handler runs is unloaded.
-     * It returns when the memory is released.
+     * running holds nothing back; beside an inline stream that entry is the one call that runs,
+     * its inferences included, and nothing is in flight behind it), and gives the engines'
+     * prepared handles back and releases the models on the calling thread: a model no other
+     * plan of any handler runs is unloaded. It returns when the memory is released.
      *
      * The variant's index is never given out again (add_variant continues behind the highest
      * index the stage has had); a later prepare keeps the indices of the variants that remain
