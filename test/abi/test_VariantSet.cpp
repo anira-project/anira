@@ -44,10 +44,11 @@
 //                       (ANIRA_EXECUTION_INLINE): an add needs no inference thread (its pass runs
 //                       on the calling thread, on an executor of the plan's own, over a load
 //                       without shared slots), keeps the handler's execution in its rows with
-//                       the hooks' estimate, and warns once for a plan that auto would not run
-//                       inline; selections apply from the next block; a removal waits for the
-//                       one call that runs; a stateful stream's state is left alone; the stream
-//                       never misses;
+//                       the hooks' estimate, and, where auto chose inline, names in one record
+//                       every plan auto would not have chosen (none under a forced inline);
+//                       selections apply from the next block; a removal waits for the one call
+//                       that runs; a stateful stream's state is left alone;
+//                       the stream never misses;
 //   real models         the bundled variant gain models on every built-in engine of the build:
 //                       one joins a playing handler, is switched to, and the first one leaves.
 //
@@ -2568,10 +2569,48 @@ anira::ModelConfig two_backend_model(const char* factor, const char* second_fact
     return model;
 }
 
-/// What the add of an inline handler warns about a plan auto would not have run inline.
+/// What the add of a handler whose inline execution auto chose warns about a plan auto would not
+/// have chosen inline for.
 constexpr const char* k_auto_would_not =
-    "runs inline, the handler's execution, which ANIRA_EXECUTION_AUTO would not choose for its "
-    "plan";
+    "runs inline, the execution ANIRA_EXECUTION_AUTO chose at the last prepare, which it would not "
+    "choose for its plan";
+
+/// set_contract() under ANIRA_EXECUTION_AUTO with the driver ratio `driver_ratio` (unset: 0.5
+/// once auto takes inline).
+anira::ContractHandle auto_contract(double driver_ratio = ANIRA_DRIVER_RATIO_AUTO) {
+    anira::ContractHandle contract = set_contract();
+    contract.hard_execution(ANIRA_EXECUTION_AUTO);
+    contract.hard_driver_ratio(driver_ratio);
+    return contract;
+}
+
+/// The Warning records of one add, read behind it: the add's record of the plans auto would not
+/// have chosen inline for (empty when there is none), and how many records about engines without
+/// ANIRA_ENGINE_FLAG_REALTIME_SAFE it wrote.
+struct AddRecords {
+    std::string m_auto;
+    size_t m_unpromised = 0;
+};
+
+AddRecords add_records(SetRig& rig, RecordCollector& collector, const anira::ModelConfig& model) {
+    const size_t auto_before = anira_test::count_records(collector, k_auto_would_not, "native");
+    const char* unpromised = "anira_handler_add_variant: execution inline on ";
+    const size_t unpromised_before = anira_test::count_records(collector, unpromised, "native");
+    uint32_t variant = 0;
+    EXPECT_EQ(rig.add(model, &variant), ANIRA_OK) << rig.m_message;
+    anira_drain_log();
+    AddRecords records;
+    records.m_unpromised =
+        anira_test::count_records(collector, unpromised, "native") - unpromised_before;
+    const size_t auto_now = anira_test::count_records(collector, k_auto_would_not, "native");
+    EXPECT_LE(auto_now - auto_before, 1U) << "one record per add";
+    if (auto_now > auto_before) {
+        const std::string head = "anira_handler_add_variant: variants[" + std::to_string(variant) +
+                                 "] " + k_auto_would_not;
+        records.m_auto = anira_test::find_record(collector, head.c_str(), "native").m_message;
+    }
+    return records;
+}
 
 }  // namespace
 
@@ -2882,20 +2921,22 @@ TEST(VariantSet, ARemovalBesideAnInlineStreamWaitsForTheRunningCallAlone) {
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
-// An added variant keeps the handler's execution: beside an inline stream an add never resolves
-// the execution again, and every plan it adds runs inline. A plan that ANIRA_EXECUTION_AUTO
-// would not have run inline is one Warning per add, naming the plan and what it lacks: the real-
-// time promise of its engine (the second engine sets no flag; the add also writes the prepare's
-// record for an unpromised engine, for that plan alone), and an inline load below the driver
-// ratio (a model that sleeps longer than a hop's period). A plan with both gets none, and
-// neither does an add beside a worker stream.
-TEST(VariantSet, AnInlineAddKeepsTheExecutionAndWarnsWhereAutoWouldNot) {
+// An add beside a stream whose inline execution ANIRA_EXECUTION_AUTO chose keeps the execution,
+// and names in one record per add every plan it brings that auto would not have chosen inline
+// for, with what it lacks: the real-time promise of its engine (the second engine sets no flag;
+// the add also writes #266's record of where such a plan's calls run), an inline load not below
+// the driver ratio (a model that sleeps 1.2 hop periods: above 1 whatever the machine), both at
+// once, and two plans of one variant in one record. A promised plan that fits is named nowhere.
+// The stream plays through every add.
+TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
     ASSERT_TRUE(anira_test::fresh_core());
+    const auto hop = static_cast<int64_t>(k_hop);
     const anira::ModelConfig one = gain_model("1");
-    const anira::ModelConfig two = gain_model("2");
-    const anira::ModelConfig unpromised =
-        gain_model("4", static_cast<int64_t>(k_hop), k_second_engine);
+    const anira::ModelConfig fast = gain_model("2");
+    const anira::ModelConfig unpromised = gain_model("4", hop, k_second_engine);
     const anira::ModelConfig slow = gain_model("8");
+    const anira::ModelConfig both = gain_model("16", hop, k_second_engine);
+    const anira::ModelConfig two_plans = two_backend_model("32", "64");
     anira_drain_log();
     RecordCollector collector;
     SetRig rig({&one},
@@ -2903,77 +2944,131 @@ TEST(VariantSet, AnInlineAddKeepsTheExecutionAndWarnsWhereAutoWouldNot) {
                ANIRA_LOG_WARNING,
                {},
                {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
-    // The slow model sleeps 1.2 hop periods: its inline load is above 1 whatever the machine.
     rig.m_engine.m_sleep_us.at(8).store(12'000);
-    ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
+    rig.m_second.m_sleep_us.at(16).store(12'000);
+    rig.m_engine.m_sleep_us.at(32).store(12'000);
+    ASSERT_EQ(rig.prepare(auto_contract()), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
+    EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.5);
     BackgroundDriver driver(rig.h(), k_hop);
     driver.run_free(1U << 20);
 
-    uint32_t variant = 0;
-    ASSERT_EQ(rig.add(two, &variant), ANIRA_OK) << rig.m_message;
-    anira_drain_log();
-    EXPECT_EQ(anira_test::count_records(collector, k_auto_would_not, "native"), 0U)
-        << "a promised plan that fits";
-    ASSERT_EQ(rig.add(unpromised, &variant), ANIRA_OK) << rig.m_message;
-    ASSERT_EQ(variant, 2U);
-    ASSERT_EQ(rig.add(slow, &variant), ANIRA_OK) << rig.m_message;
-    ASSERT_EQ(variant, 3U);
-    anira_drain_log();
-    ASSERT_TRUE(wait_for([&driver] { return driver.done() >= 4; }));
+    const AddRecords fits = add_records(rig, collector, fast);
+    EXPECT_EQ(fits.m_auto, "") << "a promised plan that fits";
+    EXPECT_EQ(fits.m_unpromised, 0U);
+
+    const std::string second(k_second_engine);
+    const std::string first(k_engine);
+    const AddRecords promise = add_records(rig, collector, unpromised);
+    expect_contains(promise.m_auto,
+                    "for its plan: plan 2 (" + second +
+                        "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next prepare resolves the "
+                        "execution again");
+    EXPECT_EQ(promise.m_unpromised, 1U) << "where its calls run, #266's record";
+
+    const AddRecords load = add_records(rig, collector, slow);
+    expect_contains(load.m_auto, "for its plan: plan 3 (" + first + "): an inline load of ");
+    expect_contains(load.m_auto, ", not below the driver ratio 0.50; the next prepare resolves");
+    EXPECT_EQ(load.m_auto.find("ANIRA_ENGINE_FLAG_REALTIME_SAFE"), std::string::npos)
+        << load.m_auto;
+    EXPECT_EQ(load.m_unpromised, 0U);
+
+    const AddRecords combined = add_records(rig, collector, both);
+    expect_contains(combined.m_auto,
+                    "for its plan: plan 4 (" + second +
+                        "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load of ");
+    EXPECT_EQ(combined.m_unpromised, 1U);
+
+    const AddRecords two = add_records(rig, collector, two_plans);
+    expect_contains(two.m_auto, "for its plans: plan 5 (" + first + "): an inline load of ");
+    expect_contains(
+        two.m_auto,
+        "; plan 6 (" + second + "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next prepare resolves");
+    EXPECT_EQ(two.m_unpromised, 1U);
+
     driver.stop();
     ASSERT_TRUE(driver.wait());
     driver.expect_continuous();
-
     EXPECT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
     const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
-    ASSERT_EQ(rows.size(), 4U);
+    ASSERT_EQ(rows.size(), 7U);
     for (const anira_plan_info& row : rows) {
         EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
     }
-    EXPECT_EQ(rows[1].engine_flags, static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE));
-    EXPECT_EQ(rows[2].engine_flags, 0U);
     EXPECT_EQ(rows[3].rt_verdict, static_cast<uint32_t>(ANIRA_RT_NOT_REALTIME));
-#ifdef ENABLE_LOGGING
-    EXPECT_EQ(anira_test::count_records(collector, k_auto_would_not, "native"), 2U);
-    const std::string promise =
-        anira_test::find_record(collector,
-                                "anira_handler_add_variant: variants[2] runs inline",
-                                "native")
-            .m_message;
-    expect_contains(promise, k_auto_would_not);
-    expect_contains(promise,
-                    ": plan 2 (" + std::string(k_second_engine) +
-                        "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE; only a prepare resolves the "
-                        "execution again");
-    // Where such a plan's calls run is the prepare's record for an unpromised engine, which the
-    // add writes beside this one for that plan alone.
-    EXPECT_EQ(anira_test::count_records(collector,
-                                        "anira_handler_add_variant: execution inline on an engine "
-                                        "without ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 2 (",
-                                        "native"),
-              1U);
-    EXPECT_EQ(
-        anira_test::count_records(collector, "execution inline on an engine without", "native"),
-        1U);
-    const std::string load =
-        anira_test::find_record(collector,
-                                "anira_handler_add_variant: variants[3] runs inline",
-                                "native")
-            .m_message;
-    expect_contains(load, ": plan 3 (" + std::string(k_engine) + "): an inline load of ");
-    expect_contains(load, ", not below the driver ratio 0.50; only a prepare resolves");
-    EXPECT_EQ(load.find("ANIRA_ENGINE_FLAG_REALTIME_SAFE"), std::string::npos) << load;
-#endif
+}
 
-    // Beside a worker stream no add resolves anything either, and nothing is said. (Without a
-    // warm-up: the core's pool is the size the first context above asked for, none.)
-    SetRig worker({&one}, nullptr, ANIRA_LOG_WARNING);
-    ASSERT_EQ(worker.prepare(set_contract(0)), ANIRA_OK) << worker.m_message;
-    ASSERT_EQ(worker.add(unpromised, &variant), ANIRA_OK) << worker.m_message;
+// Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load lies
+// between it and 1 (a model that sleeps 0.3 hop periods against a ratio of 0.2) is named, and its
+// verdict is marginal, not real-time.
+TEST(VariantSet, AnAutoInlineAddReadsAnExplicitDriverRatio) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig slower = gain_model("8");
     anira_drain_log();
-#ifdef ENABLE_LOGGING
-    EXPECT_EQ(anira_test::count_records(collector, k_auto_would_not, "native"), 2U);
-#endif
+    RecordCollector collector;
+    SetRig rig({&one},
+               nullptr,
+               ANIRA_LOG_WARNING,
+               {},
+               {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
+    rig.m_engine.m_sleep_us.at(8).store(3'000);
+    ASSERT_EQ(rig.prepare(auto_contract(0.2)), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
+    EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.2);
+    const AddRecords between = add_records(rig, collector, slower);
+    expect_contains(between.m_auto,
+                    "for its plan: plan 1 (" + std::string(k_engine) + "): an inline load of 0.");
+    expect_contains(between.m_auto, ", not below the driver ratio 0.20; the next prepare");
+    const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[1].rt_verdict, static_cast<uint32_t>(ANIRA_RT_MARGINAL));
+    EXPECT_EQ(rows[1].execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+}
+
+// Where nothing would resolve otherwise there is no such record: beside a forced inline stream the
+// same adds (an engine without the promise, a model slower than a hop) write #266's record for
+// the first and the measurement's not-real-time Warning for the second, and keep the execution;
+// beside a stream auto ran on the inference threads (an engine without the promise), an add
+// writes neither record.
+TEST(VariantSet, AnAddBesideAForcedInlineOrAWorkerStreamNamesNoPlanForAuto) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig unpromised =
+        gain_model("4", static_cast<int64_t>(k_hop), k_second_engine);
+    const anira::ModelConfig slow = gain_model("8");
+    anira_drain_log();
+    RecordCollector collector;
+    const char* not_realtime = "NOT real-time on this machine; the host's callback will overrun";
+    {
+        SetRig rig({&one},
+                   nullptr,
+                   ANIRA_LOG_WARNING,
+                   {},
+                   {.m_threads = 0, .m_engine_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE});
+        rig.m_engine.m_sleep_us.at(8).store(12'000);
+        ASSERT_EQ(rig.prepare(inline_contract()), ANIRA_OK) << rig.m_message;
+        const AddRecords promise = add_records(rig, collector, unpromised);
+        EXPECT_EQ(promise.m_auto, "") << "forced inline: nothing resolves otherwise";
+        EXPECT_EQ(promise.m_unpromised, 1U);
+        const size_t verdicts = anira_test::count_records(collector, not_realtime, "native");
+        const AddRecords load = add_records(rig, collector, slow);
+        EXPECT_EQ(load.m_auto, "");
+        EXPECT_EQ(anira_test::count_records(collector, not_realtime, "native"), verdicts + 1)
+            << "the measurement's own Warning names the slow plan";
+        EXPECT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
+    }
+    {
+        // The core's pool follows the first context of a generation: a rig of its own, after the
+        // one above is gone.
+        SetRig worker({&one}, nullptr, ANIRA_LOG_WARNING);
+        ASSERT_EQ(worker.prepare(auto_contract()), ANIRA_OK) << worker.m_message;
+        ASSERT_EQ(anira_handler_get_execution(worker.h()), ANIRA_EXECUTION_WORKER)
+            << "auto without the engine's promise";
+        const AddRecords none = add_records(worker, collector, unpromised);
+        EXPECT_EQ(none.m_auto, "");
+        EXPECT_EQ(none.m_unpromised, 0U);
+    }
 }
 
 // ==== real models =============================================================================

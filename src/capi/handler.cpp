@@ -2322,18 +2322,22 @@ anira_rt_verdict inline_verdict_of(double inline_load, double driver_ratio) noex
 //   (ANIRA_ENGINE_FLAG_REALTIME_SAFE in the loaded model's flags, SessionElement::PlanSlot::
 //   m_realtime_safe): the execution is inline, so it runs, and its reset and process run on the
 //   driver thread with nothing promised, outside RealtimeSanitizer's scope (Core::call_engine);
-// - with `auto_rule` (the plans of one variant an add brings), one record names every plan that
-//   ANIRA_EXECUTION_AUTO would not have chosen inline for, with what it lacks of auto's two
-//   conditions: the engine's promise, and an inline load below the resolved driver ratio (from
-//   the row's real-time factor, the hooks' estimate included). An add never resolves the
-//   execution again (D9): those plans run inline all the same, until the next prepare.
+// - with `auto_chose_inline` (the plans of one variant an add brings beside a stream whose
+//   inline execution ANIRA_EXECUTION_AUTO chose, HardContract::m_requested_execution), one
+//   record names every plan that auto would not have chosen inline for, with what it lacks of
+//   auto's two conditions: the engine's promise (named here as auto's reason; where such a
+//   plan's calls run is the record above), and an inline load below the resolved driver ratio
+//   (inline_load_fits, from the row's real-time factor, the hooks' estimate included). An add
+//   never resolves the execution again (D9): those plans run inline all the same, until the next
+//   prepare resolves it over every variant. Under a forced inline nothing would resolve
+//   otherwise, and there is no such record.
 // No record without a plan to name.
 void warn_inline_plans([[maybe_unused]] const char* entry,
                        [[maybe_unused]] const anira_handler& handler,
                        [[maybe_unused]] const anira::SessionElement& session,
                        [[maybe_unused]] const std::vector<anira::capi::Plan>& rows,
                        [[maybe_unused]] size_t first,
-                       [[maybe_unused]] bool auto_rule) {
+                       [[maybe_unused]] bool auto_chose_inline) {
 #ifdef ENABLE_LOGGING
     const anira::capi::HardContract& hard = *handler.m_contract.hard();
     std::string unpromised;
@@ -2353,9 +2357,9 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
             ")";
         const bool promised = slot->m_realtime_safe;
         if (!promised) { unpromised += (num_unpromised++ == 0 ? "" : ", ") + label; }
-        if (!auto_rule) { continue; }
+        if (!auto_chose_inline) { continue; }
         const double load = inline_load_of(info.rt_factor, handler.m_derived, hard);
-        const bool fits = load < hard.m_driver_ratio;
+        const bool fits = inline_load_fits(load, hard.m_driver_ratio);
         if (promised && fits) { continue; }
         unchosen += (num_unchosen++ == 0 ? "plan " : "; plan ") + label + ": ";
         if (!promised) { unchosen += "no ANIRA_ENGINE_FLAG_REALTIME_SAFE"; }
@@ -2384,9 +2388,9 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
     }
     if (num_unchosen > 0) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                          "%s: variants[%u] runs inline, the handler's execution, which "
-                          "ANIRA_EXECUTION_AUTO would not choose for its plan%s: %s; only a "
-                          "prepare resolves the execution again",
+                          "%s: variants[%u] runs inline, the execution ANIRA_EXECUTION_AUTO "
+                          "chose at the last prepare, which it would not choose for its plan%s: "
+                          "%s; the next prepare resolves the execution again",
                           entry,
                           rows.front().m_info.variant,
                           num_unchosen == 1 ? "" : "s",
@@ -3184,9 +3188,11 @@ void prepare_registered_plans(anira::SessionElement& session, const anira_prepar
 
 // A contract snapshot's Hard half resolved for a build in `execution` (WORKER or INLINE): the
 // execution, and the driver ratio as it resolves under it (resolved_driver_ratio: the host's
-// share as it is, ANIRA_DRIVER_RATIO_AUTO 0 under worker and 0.5 under inline).
+// share as it is, ANIRA_DRIVER_RATIO_AUTO 0 under worker and 0.5 under inline). The execution the
+// host asked for stays beside it (HardContract::m_requested_execution). Once per snapshot.
 void resolve_execution(anira_contract& snapshot, anira_execution execution) noexcept {
     anira::capi::HardContract& hard = *snapshot.hard();
+    hard.m_requested_execution = hard.m_execution;
     hard.m_execution = execution;
     hard.m_driver_ratio = anira::capi::resolved_driver_ratio(hard.m_driver_ratio, execution);
 }
@@ -3631,7 +3637,7 @@ std::optional<std::string> build_handler(anira_handler& handler,
                           handler.m_manager->session(),
                           handler.m_plans,
                           0,
-                          /*auto_rule=*/false);
+                          /*auto_chose_inline=*/false);
     }
 
     // The session sized for an inference time: the session's prepare (its structs, its rings in
@@ -4481,15 +4487,15 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     warn_added_latency(handler, live, variant);
     log_added_plans(handler, live, plans, figures.m_measurements, first_index);
     // The added plans run in the handler's execution, which an add never resolves again: inline,
-    // an engine without the promise is named as at the prepare, and a plan that auto would not
-    // have chosen inline for is named with what it lacks.
+    // an engine without the promise is named as at the prepare, and where ANIRA_EXECUTION_AUTO
+    // chose inline, a plan it would not have chosen inline for is named with what it lacks.
     if (anira::capi::runs_on_driver_thread(hard)) {
         warn_inline_plans("anira_handler_add_variant",
                           handler,
                           built,
                           plans,
                           first_index,
-                          /*auto_rule=*/true);
+                          /*auto_chose_inline=*/hard.m_requested_execution == ANIRA_EXECUTION_AUTO);
     }
 
     // The last thing that can fail: what the commit publishes and the room it writes into.
