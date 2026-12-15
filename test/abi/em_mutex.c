@@ -8,7 +8,12 @@
  * the context registry under capi's (after one round alone, which creates the core's state).
  * With stub mutexes (the no-pthread libraries of emsdk 4,
  * which lock nothing) the two edit those vectors at once. Every call must succeed, and the core
- * must be empty again afterwards. Exit code 0 on success; every failed check prints one line.
+ * must be empty again afterwards. Then one round on a Wasm Worker, the kind of thread AniraWeb's
+ * inference threads and its audio worklet are: pthread_self() is 0 there, so the thread's
+ * std::thread::id is the id of no thread, the value an owner check stores for "nobody holds it".
+ * Its prepare and destroy must not take it for the holder of the handler's control lock or of
+ * the core's lifecycle lock (anira::detail::ThreadIdentity): they go through like the main
+ * thread's. Exit code 0 on success; every failed check prints one line.
  */
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
@@ -18,6 +23,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 #include <anira/abi/thread.h>
+#include <emscripten/wasm_worker.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -30,6 +36,8 @@
 static atomic_int s_failures = 0;
 /* Both threads start their rounds together. */
 static atomic_int s_ready = 0;
+/* The Wasm Worker's round is done. */
+static atomic_int s_worker_done = 0;
 
 static void fail(const char* what, anira_status status, const anira_error* err) {
     printf("FAILED: %s: %s (%s)\n", what, anira_status_string(status), err ? err->message : "");
@@ -127,6 +135,12 @@ static void* second_thread(void* arg) {
     return NULL;
 }
 
+/* One round on a Wasm Worker, its prepare and destroy among them. */
+static void worker_round(void) {
+    round_trip();
+    atomic_store(&s_worker_done, 1);
+}
+
 int main(void) {
     /* The core's state first, alone: it is created once per process, at the first context, and
        two threads that race to create it each build one (the loser's is dropped), which this
@@ -145,6 +159,15 @@ int main(void) {
     }
     /* A round alone afterwards: the registries the two edited are intact. */
     round_trip();
+    /* A round on a Wasm Worker, while nobody holds a lock: not refused as a call from inside a
+       control entry, and the core's lifecycle lock taken as on any thread. */
+    const emscripten_wasm_worker_t worker = emscripten_malloc_wasm_worker(1u << 20);
+    if (worker == 0) {
+        printf("FAILED: emscripten_malloc_wasm_worker\n");
+        return 1;
+    }
+    emscripten_wasm_worker_post_function_v(worker, worker_round);
+    while (atomic_load(&s_worker_done) == 0) {}
     const int failures = atomic_load(&s_failures);
     printf("%s: %d rounds on each of two threads, %d failed check(s)\n",
            failures == 0 ? "PASSED" : "FAILED",

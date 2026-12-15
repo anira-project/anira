@@ -89,6 +89,7 @@
 #include "../scheduler/Warmup.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "../utils/ThreadIdentity.h"
 #include "capi_internal.h"
 #include "context.h"
 #include "engine.h"
@@ -103,9 +104,6 @@
 #include "words.h"
 
 #ifdef __EMSCRIPTEN__
-#include <emscripten/wasm_worker.h>
-#include <pthread.h>
-
 #include "../platform/emscripten/em_hooks.h"
 #endif
 
@@ -255,32 +253,19 @@ bool has_arguments(anira_handler& handler, bool ok, const char* entry) noexcept 
 
 // Whether the calling thread is inside a control entry of the handler: the holder of its
 // control lock, which the calling thread is when it runs a callback of that entry (an engine's
-// or a processor's prepare, a load). One load and a compare of two thread ids: no lock.
+// or a processor's prepare, a load). One load and a compare of two thread identities
+// (anira::detail::ThreadIdentity, which tells a Wasm Worker from nobody too): no lock.
 bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
-    return handler.m_control_holder.load(std::memory_order_acquire) == std::this_thread::get_id();
-}
-
-// The calling thread as anira_handler::m_driver_entry_thread names it (ThreadIdentity), never
-// the value-initialised identity: natively its id; on WebAssembly the Wasm Worker's id (which
-// the audio worklet has too, emsdk 4.0.23: libwebaudio.js gives it one) in the high half and the
-// pthread's in the low half, since pthread_self() is 0 on every Wasm Worker and on the worklet,
-// while the main thread and the pthreads have a pthread and Worker id 0. No system call, no
-// lock, no allocation: legal on the driver thread.
-anira::capi::ThreadIdentity this_thread_identity() noexcept ANIRA_NONBLOCKING {
-#ifdef __EMSCRIPTEN__
-    const auto worker = static_cast<uint64_t>(emscripten_wasm_worker_self_id());
-    const auto thread = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pthread_self()));
-    return (worker << 32U) | thread;
-#else
-    return std::this_thread::get_id();
-#endif
+    return handler.m_control_holder.load(std::memory_order_acquire) ==
+           anira::detail::this_thread_identity();
 }
 
 // Whether the calling thread is inside a driver-thread entry of the handler (DriverEntryScope),
 // which it is when it runs a processor's phase or hook, or the miss callback, of such an entry.
 // One load and a compare: no lock.
 bool inside_driver_entry(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
-    return handler.m_driver_entry_thread.load(std::memory_order_acquire) == this_thread_identity();
+    return handler.m_driver_entry_thread.load(std::memory_order_acquire) ==
+           anira::detail::this_thread_identity();
 }
 
 // The mark of a driver-thread entry on its handler for the length of its call, made behind the
@@ -291,10 +276,11 @@ class DriverEntryScope {
 public:
     explicit DriverEntryScope(anira_handler& handler) noexcept ANIRA_NONBLOCKING
         : m_handler(handler) {
-        handler.m_driver_entry_thread.store(this_thread_identity(), std::memory_order_release);
+        handler.m_driver_entry_thread.store(anira::detail::this_thread_identity(),
+                                            std::memory_order_release);
     }
     ~DriverEntryScope() {
-        m_handler.m_driver_entry_thread.store(anira::capi::ThreadIdentity{},
+        m_handler.m_driver_entry_thread.store(anira::detail::ThreadIdentity{},
                                               std::memory_order_release);
     }
     DriverEntryScope(const DriverEntryScope&) = delete;
@@ -4026,10 +4012,12 @@ class ControlScope {
 public:
     explicit ControlScope(anira_handler& handler) : m_handler(handler) {
         handler.m_control.lock();
-        handler.m_control_holder.store(std::this_thread::get_id(), std::memory_order_release);
+        handler.m_control_holder.store(anira::detail::this_thread_identity(),
+                                       std::memory_order_release);
     }
     ~ControlScope() {
-        m_handler.m_control_holder.store(std::thread::id(), std::memory_order_release);
+        m_handler.m_control_holder.store(anira::detail::ThreadIdentity{},
+                                         std::memory_order_release);
         m_handler.m_control.unlock();
     }
     ControlScope(const ControlScope&) = delete;
