@@ -179,13 +179,13 @@ bool valid_driver_ratio(double ratio) noexcept {
 double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
     if (ratio != ANIRA_DRIVER_RATIO_AUTO) { return ratio; }
     // The share left to the execution: none under worker (its ordinary entries never wait),
-    // half a block's period under inline (Fares, 2026-09-21: the host's to tweak).
-    return execution == ANIRA_EXECUTION_INLINE ? 0.5 : 0.0;
+    // half a block's period under inline and hybrid (Fares, 2026-09-21: the host's to tweak).
+    return execution == ANIRA_EXECUTION_INLINE || execution == ANIRA_EXECUTION_HYBRID ? 0.5 : 0.0;
 }
 
 bool valid_execution(anira_execution execution) noexcept {
     return execution == ANIRA_EXECUTION_WORKER || execution == ANIRA_EXECUTION_INLINE ||
-           execution == ANIRA_EXECUTION_AUTO;
+           execution == ANIRA_EXECUTION_HYBRID || execution == ANIRA_EXECUTION_AUTO;
 }
 
 bool valid_wait_strategy(anira_wait_strategy wait) noexcept {

@@ -544,14 +544,16 @@ TEST(AbiExecution, TheContractSaysAutoUntilSet) {
     anira_execution execution = ANIRA_EXECUTION_FORCE32;
     ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
     EXPECT_EQ(execution, ANIRA_EXECUTION_AUTO) << "never set: the default";
-    for (const anira_execution value :
-         {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_AUTO}) {
+    for (const anira_execution value : {ANIRA_EXECUTION_INLINE,
+                                        ANIRA_EXECUTION_WORKER,
+                                        ANIRA_EXECUTION_HYBRID,
+                                        ANIRA_EXECUTION_AUTO}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, value), ANIRA_OK);
         ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
         EXPECT_EQ(execution, value) << "the getter returns what was stored";
     }
     ASSERT_EQ(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE), ANIRA_OK);
-    for (const auto value : {3, 7, 0x7ffffffe}) {
+    for (const auto value : {4, 7, 0x7ffffffe}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, static_cast<anira_execution>(value)),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
@@ -592,6 +594,7 @@ TEST(AbiExecution, AContractFileSpellsItAsAWord) {
     EXPECT_EQ(execution_of(""), ANIRA_EXECUTION_AUTO) << "an absent key is the default";
     EXPECT_EQ(execution_of(R"("execution": "worker")"), ANIRA_EXECUTION_WORKER);
     EXPECT_EQ(execution_of(R"("execution": "inline")"), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(execution_of(R"("execution": "hybrid")"), ANIRA_EXECUTION_HYBRID);
     EXPECT_EQ(execution_of(R"("execution": "auto")"), ANIRA_EXECUTION_AUTO);
     for (const char* refused :
          {R"("execution": "Auto")", R"("execution": "Inline")", R"("execution": 1)"}) {
@@ -1263,6 +1266,43 @@ TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
             {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5, .m_driver_wait = wait});
     }
     EXPECT_GT(engine.m_calls.load(), 0);
+}
+
+// Hybrid execution (#260) is inside the scope up to its wait: the run without the State pair (a
+// stateful model resolves to inline) on a context of three inference threads, whose calls of four
+// hops hand their chunks to the inference threads as tickets and run the rest on the driver
+// thread's own executor, the promising engine's calls inside the scope; the wait for the helpers'
+// chunks is outside it, under either driver_wait. With every batch inside half a call (5 ms, d = 0)
+// and with one call later (30 ms, d = 1). The twins are driven at a timeout of 0, whose wait ends
+// at its start and never sleeps: the twin's body, its chunks offered to the inference threads
+// included, is inside the scope in full (a longer twin's wait is the host's choice to block, which
+// the library does not exempt).
+TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
+    const Context context(3);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context,
+                                   pipeline,
+                                   anira_test::k_realtime_engine_id,
+                                   counts,
+                                   /*with_state=*/false);
+    const uint64_t served = anira::scheduler::InferenceThread::num_tickets_served();
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
+        for (const double budget_ms : {5.0, 30.0}) {
+            SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
+            SCOPED_TRACE(budget_ms);
+            take_the_run(handler,
+                         {.m_execution = ANIRA_EXECUTION_HYBRID,
+                          .m_driver_wait = wait,
+                          .m_budget_ms = budget_ms});
+        }
+    }
+    EXPECT_GT(engine.m_calls.load(), 0);
+    EXPECT_GT(counts.m_before_inference.load(), 0);
+    EXPECT_GT(anira::scheduler::InferenceThread::num_tickets_served(), served)
+        << "the inference threads took chunks of the driver thread's calls";
 }
 
 // ---- failures --------------------------------------------------------------------------------

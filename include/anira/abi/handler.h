@@ -369,13 +369,15 @@ typedef struct anira_plan_info {
     uint32_t warmup_outcome;
     /**
      * The inferences of this plan that run at once, n: 1 for an exclusive session (a stateful
-     * model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), else the
-     * shared instances of the plan's model: the max_instances its variant declares,
-     * ANIRA_INSTANCES_AUTO resolved to the inference pool's thread count and a count clamped to
-     * it. The variants of a stage declare one value (anira_pipeline_add_inference), so in the
-     * rows of a prepare it is the count the session is sized for and the latency is computed
-     * with; a row anira_handler_add_variant appends is resolved against the pool as it is at
-     * that call. A tail field: a caller whose header ends before it gets its rows without it.
+     * model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), k for a
+     * hybrid one (ANIRA_EXECUTION_HYBRID: 1 + the shared instances below, the driver thread's
+     * executor beside them), else the shared instances of the plan's model: the max_instances
+     * its variant declares, ANIRA_INSTANCES_AUTO resolved to the inference pool's thread count
+     * and a count clamped to it. The variants of a stage declare one value
+     * (anira_pipeline_add_inference), so in the rows of a prepare it is the count the session
+     * is sized for and the latency is computed with; a row anira_handler_add_variant appends is
+     * resolved against the pool as it is at that call. A tail field: a caller whose header ends
+     * before it gets its rows without it.
      */
     uint32_t rt_parallel;
     /**
@@ -388,8 +390,10 @@ typedef struct anira_plan_info {
     double rt_factor;
     /**
      * anira_rt_verdict: the thresholds applied to rt_factor / rt_parallel (below 0.75
-     * comfortable, below 1 marginal, else not real-time), under inline execution to the inline
-     * load (below the resolved driver_ratio comfortable, below 1 marginal, else not real-time:
+     * comfortable, below 1 marginal, else not real-time; hybrid execution's too, of its k
+     * parallel inferences, unless the driver thread's share against the resolved driver_ratio
+     * is worse: the worse of the two), under inline execution to the inline load (below the
+     * resolved driver_ratio comfortable, below 1 marginal, else not real-time:
      * anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. A host that plays live
      * holds a NOT_REALTIME plan until its user agrees, and never gates an offline render. A
      * tail field: a caller whose header ends before it gets its rows without it.
@@ -433,12 +437,14 @@ typedef struct anira_plan_info {
     uint32_t hook_source;
     /**
      * anira_execution: where this plan's inferences run since the last prepare:
-     * ANIRA_EXECUTION_WORKER (on an inference thread) or ANIRA_EXECUTION_INLINE (on the driver
-     * thread, inside the Hard entry that completes the hop), never ANIRA_EXECUTION_AUTO, which
-     * the prepare resolved to one of the two. The handler's, the same in every row of a report
-     * and what anira_handler_get_execution answers; a plan anira_handler_add_variant adds
-     * carries it, and a removed plan's row keeps what it said. A tail field: a caller whose
-     * header ends before it gets its rows without it.
+     * ANIRA_EXECUTION_WORKER (on an inference thread), ANIRA_EXECUTION_INLINE (on the driver
+     * thread, inside the Hard entry that completes the hop) or ANIRA_EXECUTION_HYBRID (as
+     * inline, a call's inferences shared with the inference threads, collected the calls later
+     * the latency allows), never ANIRA_EXECUTION_AUTO, which the prepare resolved to worker or
+     * inline. The handler's, the same in every row of a report and what
+     * anira_handler_get_execution answers; a plan anira_handler_add_variant adds carries it,
+     * and a removed plan's row keeps what it said. A tail field: a caller whose header ends
+     * before it gets its rows without it.
      */
     uint32_t execution;
 } anira_plan_info;
@@ -1189,8 +1195,9 @@ ANIRA_API double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* 
 /**
  * @brief Where the last prepare runs the handler's inferences
  * (anira_contract_hard_set_execution): ANIRA_EXECUTION_WORKER on the inference threads,
- * ANIRA_EXECUTION_INLINE on the driver thread, never ANIRA_EXECUTION_AUTO, which the
- * prepare resolved to one of the two; what every row of the plan report says
+ * ANIRA_EXECUTION_INLINE on the driver thread, ANIRA_EXECUTION_HYBRID on the driver
+ * thread and the inference threads, never ANIRA_EXECUTION_AUTO, which the prepare
+ * resolved to worker or inline; what every row of the plan report says
  * (anira_plan_info.execution) until the next prepare. One relaxed load. Not while
  * anira_handler_prepare runs.
  * @param handler The handler.
@@ -1407,25 +1414,27 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handl
  * then waits until no entry of the driver thread that could still stamp one of the plans
  * is running (a _wait twin inside its wait is waited for, for its timeout) and until
  * every chunk stamped with one of them has left the inference threads: a running
- * inference of the variant is waited for, without a timeout. Chunks of the variant that
- * were in flight are delivered normally, and a driver thread that is not running holds
- * nothing back. Beside an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for is
- * the one call that runs, its inferences included, and nothing is in flight behind it.
- * Then, on the calling thread, the engines' prepared handles are given back (a
- * registered engine's unprepare) and the loaded models are released: a model that no
- * other plan of any handler runs is unloaded (the engine's unload), one that another
- * handler, or another variant of this one, still runs stays loaded. The call returns
- * when the memory is released. The variant's index is not given out again:
- * anira_handler_add_variant continues behind the highest index the stage has had, and a
- * later anira_handler_prepare keeps the indices of the variants that remain and numbers
- * the plans anew, without the removed rows. The selection (unless it raced), the entry
- * count and the processor's prepared pointer do not change, and neither does the
- * latency: the handler keeps reporting what its last prepare computed, also when the
- * removed variant had the largest internal latency, until a prepare computes it again.
- * The callbacks of the call (an engine's unprepare and unload) run on the calling thread
- * beside the playing stream: from inside one, every control entry of the handler is
- * refused with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries
- * work.
+ * inference of the variant is waited for, without a timeout, and so, under
+ * ANIRA_EXECUTION_HYBRID, is every chunk of the variant still offered to the inference
+ * threads in the queue (with every inference thread busy the call returns once they take
+ * the offers, which they let go at once). Chunks of the variant that were in flight are
+ * delivered normally, and a driver thread that is not running holds nothing back. Beside
+ * an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for is the one call that
+ * runs, its inferences included, and nothing is in flight behind it. Then, on the
+ * calling thread, the engines' prepared handles are given back (a registered engine's
+ * unprepare) and the loaded models are released: a model that no other plan of any
+ * handler runs is unloaded (the engine's unload), one that another handler, or another
+ * variant of this one, still runs stays loaded. The call returns when the memory is
+ * released. The variant's index is not given out again: anira_handler_add_variant
+ * continues behind the highest index the stage has had, and a later
+ * anira_handler_prepare keeps the indices of the variants that remain and numbers the
+ * plans anew, without the removed rows. The selection (unless it raced), the entry count
+ * and the processor's prepared pointer do not change, and neither does the latency: the
+ * handler keeps reporting what its last prepare computed, also when the removed variant
+ * had the largest internal latency, until a prepare computes it again. The callbacks of
+ * the call (an engine's unprepare and unload) run on the calling thread beside the
+ * playing stream: from inside one, every control entry of the handler is refused with
+ * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
  * @param handler The handler; prepared or not.
  * @param variant The variant to remove: its index in the inference stage
  *        (anira_plan_info.variant).
@@ -1504,7 +1513,14 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * call runs the inferences it completes on the handler's own executor, after every
  * pre_process of the call and before it collects, so the block it pops is its own
  * inferences' and nothing it does reads a clock on success; it takes their time on the
- * host's thread instead (the plan's verdict, anira_rt_verdict).
+ * host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler
+ * (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks
+ * to the inference threads; at a driver_ratio above 0 a call whose block is not
+ * deliverable then waits for the chunks it needs, from its start, at most the ratio's
+ * share of its block's period, by the block rule and the contract's driver_wait, outside
+ * RealtimeSanitizer's scope, and only where a wait can come (a chunk of an earlier call
+ * in flight, or chunks this call shared): a call that runs everything itself reads no
+ * clock.
  * @param handler The handler.
  * @param in The input block of in_slot: a host tensor of the logical shape [channels, samples]
  *        in the slot's dtype, planar, read by strides or packed; shape[1] is the number of
@@ -1933,17 +1949,21 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  * @brief anira_handler_process that waits for the block's inference, by the host's timeout
  * instead of the driver_ratio; an inline handler's (ANIRA_EXECUTION_INLINE) runs the
  * call's inferences itself and waits for nothing, with or without an inference thread,
- * as its ANIRA_NONBLOCKING entry does. A finite timeout counts from the start of the
- * call and waits only until the call's block is deliverable, at most to the timeout:
- * every requested Streamed output's ring holds the block, and the late samples of a
- * missed block before it, which the call discards first. Later inferences in flight are
- * not waited for: one done by the time the block is ready is collected by this call, one
- * not done yet by a later call, and a Static output it captures arrives with the call
- * that collects it. A call that requests no Streamed output (a _multi form that pops
- * nothing, a model without a Streamed output) waits until the inferences it submitted
- * itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this
- * call's included. Each inference is waited for on its completion word by the contract's
- * driver_wait (anira_contract_hard_set_driver_wait): asleep on its semaphore under
+ * as its ANIRA_NONBLOCKING entry does. A hybrid handler's (ANIRA_EXECUTION_HYBRID) runs
+ * its share itself and waits by the timeout, by the rules below, for the chunks the
+ * inference threads took; it is not refused for want of an inference thread (its call is
+ * inline's work then), only when a chunk an inference thread holds finds none inside its
+ * loop. A finite timeout counts from the start of the call and waits only until the
+ * call's block is deliverable, at most to the timeout: every requested Streamed output's
+ * ring holds the block, and the late samples of a missed block before it, which the call
+ * discards first. Later inferences in flight are not waited for: one done by the time
+ * the block is ready is collected by this call, one not done yet by a later call, and a
+ * Static output it captures arrives with the call that collects it. A call that requests
+ * no Streamed output (a _multi form that pops nothing, a model without a Streamed
+ * output) waits until the inferences it submitted itself are collected.
+ * ANIRA_WAIT_FOREVER waits for every inference in flight, this call's included. Each
+ * inference is waited for on its completion word by the contract's driver_wait
+ * (anira_contract_hard_set_driver_wait): asleep on its semaphore under
  * ANIRA_WAIT_BLOCKING, the native default, or polling the word with a backoff whose
  * every sleep ends at the deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block
  * not completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry,

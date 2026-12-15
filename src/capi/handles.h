@@ -152,9 +152,10 @@ struct HardContract {
     /// calculation and an added variant read a share from 0 to 1.
     double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
     /// Where the handler's inferences run (anira_contract_hard_set_execution, the JSON key
-    /// "execution"): WORKER, INLINE or AUTO, the default (valid_execution). The handler's
-    /// snapshot holds what its prepare resolved, WORKER or INLINE, which the session reads
-    /// (SessionElement::on_driver_thread) and an added variant keeps.
+    /// "execution"): WORKER, INLINE, HYBRID or AUTO, the default (valid_execution). The handler's
+    /// snapshot holds what its prepare resolved, WORKER, INLINE or HYBRID (a HYBRID that can gain
+    /// nothing resolves to INLINE), which the session reads (SessionElement::on_driver_thread,
+    /// SessionElement::hybrid) and an added variant keeps.
     anira_execution m_execution = ANIRA_EXECUTION_AUTO;
     /// The execution the host asked for, WORKER, INLINE or AUTO: what m_execution held before
     /// the handler's prepare resolved it (resolve_execution), kept beside the resolved one in the
@@ -209,17 +210,34 @@ bool valid_driver_ratio(double ratio) noexcept;
 
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
 /// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
-/// execution, where the ordinary entries then wait for nothing, and 0.5 under inline execution,
-/// the share of a block's period a plan's inferences may take for a comfortable verdict.
+/// execution, where the ordinary entries then wait for nothing, and 0.5 under inline and hybrid
+/// execution, the share of a block's period a plan's inferences may take for a comfortable
+/// inline verdict, and hybrid's wait.
 double resolved_driver_ratio(double ratio, anira_execution execution) noexcept;
 
 /// The execution rule of anira_contract_hard_set_execution, shared by the C setter and the
-/// validator: ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE or ANIRA_EXECUTION_AUTO.
+/// validator: ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID or
+/// ANIRA_EXECUTION_AUTO.
 bool valid_execution(anira_execution execution) noexcept;
 
-/// Whether a contract's Hard half runs its handler's inferences on the driver thread (inline
-/// execution): what the session's on_driver_thread() and the handler's prepare read.
+/// Whether a contract's Hard half runs its handler's inferences on the driver thread (inline or
+/// hybrid execution): what the session's on_driver_thread() and the handler's prepare read.
 inline bool runs_on_driver_thread(const HardContract& hard) noexcept {
+    return hard.m_execution == ANIRA_EXECUTION_INLINE || hard.m_execution == ANIRA_EXECUTION_HYBRID;
+}
+
+/// Whether a contract's Hard half shares a call's inferences between the driver thread and the
+/// inference threads (hybrid execution): what the session's hybrid() reads. A hybrid handler
+/// runs on the driver thread too (runs_on_driver_thread).
+inline bool runs_hybrid(const HardContract& hard) noexcept {
+    return hard.m_execution == ANIRA_EXECUTION_HYBRID;
+}
+
+/// Whether a contract's Hard half runs every inference of its handler on the driver thread
+/// alone (inline execution): on the driver thread (runs_on_driver_thread) and not hybrid. What
+/// the session's runs_inline() reads: such a handler's call collects every chunk it forms, so it
+/// never waits, its verdict is the inline load's and its record and sizing have no queue term.
+inline bool runs_inline(const HardContract& hard) noexcept {
     return hard.m_execution == ANIRA_EXECUTION_INLINE;
 }
 

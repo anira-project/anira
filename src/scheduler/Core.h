@@ -296,7 +296,10 @@ public:
      * The slot left the published table and SessionElement::synchronize_plans() returned, so
      * no chunk is stamped with it any more: its count (PlanSlot::active_chunks) only falls. It
      * reaches 0 without the driver thread: an inference thread ends every chunk that is
-     * queued, waiting for an instance or running. For a gated session a pending chunk
+     * queued, waiting for an instance or running, and every hybrid ticket that counts on the slot
+     * from the queue (it lets one go whose chunk the driver thread claimed or collected), so
+     * with every inference thread busy the wait lasts until they take the queue again. For a
+     * gated session a pending chunk
      * whose dispatch passed the gate's release is otherwise kicked by the driver thread's next
      * call alone, so this call kicks the dispatch chain itself while it waits, and a stopped
      * transport does not pin it. Blocks for as long as an inference of the plan runs (an engine
@@ -645,6 +648,21 @@ public:
                               engine::StopSignal stop) noexcept;
 
     /**
+     * @brief The end of a hybrid ticket that was served or dropped: its counts back
+     *
+     * Empties `ticket` (its session reference dropped), then gives back its count on its plan
+     * slot and last its count on its session's active inferences, the order of a job's end
+     * (InferenceThread::process_job): the slot stays alive until its count is back, and the
+     * session until its count is (a release's drain waits for it), never past it. What every
+     * path that ends a ticket calls: the inference thread that served or dropped it, a drain
+     * that takes it as a placeholder (drain_inference_queue()), a dropped requeue
+     * (drop_taken_job()). Wait-free.
+     *
+     * @param ticket A ticket (InferenceData::is_ticket), emptied
+     */
+    static void release_ticket(InferenceData& ticket) noexcept;
+
+    /**
      * @brief The figure the index holds for a key, when it answers a warm-up
      *
      * A figure answers UNTIL_STABLE when UNTIL_STABLE measured it, and FIXED n when UNTIL_STABLE
@@ -696,15 +714,18 @@ public:
      * submits one inference per full hop of every streamable input; a generator
      * session (no streamable input) submits one inference per hop of demanded
      * reference-output samples (SessionElement::m_pending_pull_samples). A session on the driver
-     * thread (inline execution) runs the inferences of the chunks it formed behind the
-     * formation loop, on this thread, before the call collects (run_batch).
+     * thread (inline or hybrid execution) runs the inferences of the chunks it formed behind
+     * the formation loop, on this thread, before the call collects (run_batch).
      *
      * @param session Shared pointer to the session that has new data available
      * @param plans The published plan table every chunk of this call is stamped from: the
      * version of the read lease the caller holds (SessionElement::claim_plans)
+     * @param share Whether the call shares its chunks with the inference threads, as its entry
+     * decided once for the whole call (InferenceManager::shares_call): run_batch's tickets
      */
     static void new_data_submitted(const std::shared_ptr<SessionElement>& session,
-                                   const SessionElement::PlanTable& plans);
+                                   const SessionElement::PlanTable& plans,
+                                   bool share);
 
     /// A deadline of a wait for a chunk: a point of steady_clock, or one of the two below.
     using Deadline = std::chrono::steady_clock::time_point;
@@ -1218,25 +1239,62 @@ private:
      * thread, inside the call
      *
      * What new_data_submitted() runs behind its formation loop for a session on the driver
-     * thread (SessionElement::on_driver_thread, inline execution), so that every pre_process of
-     * a call runs before its inferences, as under worker execution. The chunks the call formed
-     * are the first `formed` entries of SessionElement::m_batch, in the order they were formed;
-     * the driver thread claims each one (CompletionWord::claim_for_driver: a chunk completed as
-     * zeros at its formation is not UNCLAIMED and is left alone) and runs it
-     * (run_on_own_executor()). A chunk a reset inside the call made stale (a processor's hook
-     * that calls anira_handler_reset) is not run: it completes as zeros at once, its plan slot's
-     * count given back, and the next call's reclaim frees its struct (reclaim_stale_structs()).
-     * No chunk the call formed is left UNCLAIMED. Nothing is left in flight for an inference
-     * thread, nothing waits and nothing reads the clock (a stream chunk is never timed): the
-     * call's collection finds every chunk done.
+     * thread (SessionElement::on_driver_thread, inline or hybrid execution), so that every
+     * pre_process of a call runs before its inferences, as under worker execution. The chunks the
+     * call formed are the first `formed` entries of SessionElement::m_batch, in the order they
+     * were formed.
+     *
+     * 1. A call that shares its chunks (`share`: hybrid execution with an inference thread
+     *    inside its loop, InferenceManager::shares_call) and formed two or more: a ticket for
+     *    every chunk but the first (enqueue_tickets()).
+     * 2. The driver thread claims each chunk in order (CompletionWord::claim_for_driver: a chunk
+     *    completed as zeros at its formation, or claimed by an inference thread through its
+     *    ticket, is not UNCLAIMED and is left alone) and runs it (run_on_own_executor()). A chunk
+     *    a reset inside the call made stale (a processor's hook that calls anira_handler_reset)
+     *    is not run: it completes as zeros at once, its plan slot's count given back, and the
+     *    next call's reclaim frees its struct (reclaim_stale_structs()).
+     *
+     * No chunk the call formed is left UNCLAIMED. Inline (and a hybrid call no inference thread
+     * helped): nothing is left in flight, nothing waits and nothing reads the clock (a stream
+     * chunk is never timed), and the call's collection finds every chunk done. A chunk an
+     * inference thread claimed is in flight until that thread completes it; the call's wait for
+     * its block, if any, is the caller's (InferenceManager::process).
      *
      * Driver thread, inside the entry's lease on the plan table. No allocation, no lock: the
-     * list is the session's, sized at prepare.
+     * list is the session's, sized at prepare, and the tickets go into the session's reservation
+     * of the inference queue.
      *
      * @param session The session, on the driver thread
      * @param formed How many chunks the call formed (pre_process() formed)
+     * @param share Whether the call shares its chunks (new_data_submitted's)
      */
-    static void run_batch(const std::shared_ptr<SessionElement>& session, size_t formed) noexcept;
+    static void run_batch(const std::shared_ptr<SessionElement>& session,
+                          size_t formed,
+                          bool share) noexcept;
+
+    /**
+     * @brief A hybrid call's tickets: the chunks of the call but the first, shared with the
+     * inference threads
+     *
+     * For each of the call's chunks 1 to count - 1 that is UNCLAIMED, a ticket
+     * (InferenceData::Ticket: the chunk's plan slot, entry and claim sequence) into the inference
+     * queue through the session's producer token, counted on the slot and on the session's
+     * active inferences before the enqueue, as a job is; one notify_work behind them. No
+     * precedence: a ticket waits in the queue's order behind other handlers' jobs. A ticket the
+     * reservation has no room for is not enqueued (its counts go back), and its chunk and every
+     * later one stay the driver thread's. An inference thread serves a ticket only when it can
+     * start at once (InferenceThread, on a free shared slot with nobody waiting), else drops it.
+     *
+     * Driver thread, before its claims (run_batch()). Wait-free: the counts, a try_enqueue that
+     * never allocates, and a semaphore signal, which may enter the kernel when an inference
+     * thread is parked on the queue under the context's ANIRA_WAIT_BLOCKING, as every worker
+     * submit does.
+     *
+     * @param session The hybrid session, on the driver thread
+     * @param count The chunks the call formed (SessionElement::m_batch's first entries)
+     */
+    static void enqueue_tickets(const std::shared_ptr<SessionElement>& session,
+                                size_t count) noexcept;
 
     /**
      * @brief One inference of a chunk on the calling thread, on the session's own executor

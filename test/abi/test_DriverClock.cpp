@@ -4,7 +4,8 @@
 // inline's success path reads no clock across the run of realtime_run.h (every block shape, the
 // six Hard entries and the four twins, resets, a variant switch and Static stores beside it);
 // worker's reads none at a driver ratio of 0; and under a ratio above 0 a call that requests no
-// Streamed output reads none, where one that requests a block reads the clock for its wait. Only
+// Streamed output reads none, where one that requests a block reads the clock for its wait; a
+// hybrid call (#260) that shares nothing and has nothing in flight reads none either. Only
 // what the entries read counts: a meter around each call, which sees nothing of the test's own
 // code. Each case first counts what a measuring prepare reads on the same thread, the control,
 // and skips where the probe saw nothing (an interposition that did not take), never passing on
@@ -194,4 +195,54 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
     }
     EXPECT_EQ(sinks.m_count, 0U) << "a sink's process read the clock";
     anira_handler_destroy(sink_handler);
+}
+
+// A hybrid call reads the clock only where a wait can come (#260): over a range up to two hops,
+// calls of exactly one hop share nothing (no ticket) and leave nothing in flight, and read no
+// clock, as inline's; calls of two hops share their second chunk with the inference threads and
+// read the clock at their start (and in a wait, if one comes).
+TEST(DriverClock, AHybridCallReadsTheClockOnlyWhereAWaitCanCome) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(3);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    RunHandler handler(context,
+                       pipeline,
+                       anira_test::k_realtime_engine_id,
+                       counts,
+                       /*with_state=*/false);
+    const RunExecution run{.m_execution = ANIRA_EXECUTION_HYBRID};
+    if (reads_of_a_measuring_prepare(handler, run) == 0) {
+        GTEST_SKIP() << "the probe saw no clock read of a measuring prepare";
+    }
+    const BlockShape range{.m_name = "a range up to two hops",
+                           .m_min = 1,
+                           .m_max = 2 * anira_test::k_block,
+                           .m_blocks = {anira_test::k_block}};
+    ASSERT_EQ(handler.prepare(anira_test::run_contract(range, run)), ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+    std::vector<float> block(2 * anira_test::k_block, 0.25F);
+    const std::array<float*, 1> planes{block.data()};
+    const auto call = [&](size_t samples, CountingMeter& meter) {
+        const anira_tensor io = anira_test::planar_f32(planes.data(), 1, samples);
+        size_t delivered = 0;
+        meter.enter();
+        const anira_status status =
+            anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+        meter.leave();
+        return status;
+    };
+    CountingMeter one_hop = clock_meter();
+    for (int index = 0; index < 32; ++index) {
+        EXPECT_FALSE(ANIRA_FAILED(call(anira_test::k_block, one_hop))) << index;
+    }
+    EXPECT_EQ(one_hop.m_count, 0U) << "a call that shares nothing read the clock";
+    CountingMeter two_hops = clock_meter();
+    for (int index = 0; index < 8; ++index) {
+        EXPECT_FALSE(ANIRA_FAILED(call(2 * anira_test::k_block, two_hops))) << index;
+    }
+    EXPECT_GE(two_hops.m_count, 8U) << "a call that shares its chunks reads the clock at its start";
 }

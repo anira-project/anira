@@ -21,6 +21,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "Core.h"
+#include "InferenceThread.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
@@ -344,9 +345,9 @@ void InferenceManager::load_counts(const anira_tensor* tensors,
     }
 }
 
-void InferenceManager::submit(const SessionElement::PlanTable* plans) {
+void InferenceManager::submit(const SessionElement::PlanTable* plans, bool share) {
     if (plans != nullptr) {
-        Core::new_data_submitted(m_session, *plans);
+        Core::new_data_submitted(m_session, *plans, share);
         return;
     }
     // A caller without a lease: one for this submission.
@@ -354,17 +355,18 @@ void InferenceManager::submit(const SessionElement::PlanTable* plans) {
     // The reader slot is held: nothing is stamped in this call. What the call made ready stays
     // in the send rings, and the next call submits it.
     if (!lease.has_value()) { return; }
-    Core::new_data_submitted(m_session, lease->data());
+    Core::new_data_submitted(m_session, lease->data(), share);
 }
 
 const size_t* InferenceManager::process_nowait(const anira_tensor* inputs,
                                                const anira_tensor* outputs,
-                                               const SessionElement::PlanTable* plans) {
+                                               const SessionElement::PlanTable* plans,
+                                               bool share) {
     load_counts(inputs, m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     process_input(inputs, m_input_counts.data());
     request_output(m_output_counts.data());
-    submit(plans);
+    submit(plans, share);
     Core::new_data_request(m_session);
     return process_output(outputs, m_output_counts.data(), inputs, m_input_counts.data());
 }
@@ -374,7 +376,8 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
                                              std::chrono::steady_clock::duration budget,
                                              Core::WaitOutcome& outcome,
                                              const SessionElement::PlanTable* plans,
-                                             Core::Waiter waiter) {
+                                             Core::Waiter waiter,
+                                             bool share) {
     // A finite budget counts from the call's start: the clock is read before anything moves.
     const bool forever = budget == std::chrono::steady_clock::duration::max();
     const Core::Deadline start = forever ? Core::Deadline{} : std::chrono::steady_clock::now();
@@ -383,7 +386,7 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
     process_input(inputs, m_input_counts.data());
     request_output(m_output_counts.data());
     const size_t in_flight = m_session->m_time_stamps.size();
-    submit(plans);
+    submit(plans, share);
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
     outcome = forever ? Core::wait_for_every_chunk(m_session)
                       : wait_for_block(outputs, start + budget, formed, waiter);
@@ -394,14 +397,15 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
                                               std::chrono::steady_clock::duration budget,
                                               Core::WaitOutcome& outcome,
                                               const SessionElement::PlanTable* plans,
-                                              Core::Waiter waiter) {
+                                              Core::Waiter waiter,
+                                              bool share) {
     const bool forever = budget == std::chrono::steady_clock::duration::max();
     const Core::Deadline start = forever ? Core::Deadline{} : std::chrono::steady_clock::now();
     load_counts(m_empty_inputs.data(), m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     request_output(m_output_counts.data());
     const size_t in_flight = m_session->m_time_stamps.size();
-    if (!m_session->m_input_driven) { submit(plans); }
+    if (!m_session->m_input_driven) { submit(plans, share); }
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
     outcome = forever ? Core::wait_for_every_chunk(m_session)
                       : wait_for_block(outputs, start + budget, formed, waiter);
@@ -416,8 +420,12 @@ const size_t* InferenceManager::process(const anira_tensor* inputs,
                                         const SessionElement::PlanTable* plans) {
     // The ordinary entry: under a driver ratio above 0 it waits for the call's block up to the
     // ratio's share of the block's period, the wait the latency was sized for. Every other
-    // call is the wait-free stem, which reads no clock.
-    if (!waits_by_ratio(outputs)) { return process_nowait(inputs, outputs, plans); }
+    // call is the wait-free stem, which reads no clock. Whether a hybrid call shares its chunks
+    // is decided here, once, for the wait and the batch runner alike.
+    const bool share = shares_call();
+    if (!waits_by_ratio(inputs, outputs, share)) {
+        return process_nowait(inputs, outputs, plans, share);
+    }
     ++m_ratio_waits;
     Core::WaitOutcome ignored = Core::WaitOutcome::Done;
     return process_wait(inputs,
@@ -425,21 +433,24 @@ const size_t* InferenceManager::process(const anira_tensor* inputs,
                         ratio_budget(inputs, outputs),
                         ignored,
                         plans,
-                        Core::Waiter::DriverRatio);
+                        Core::Waiter::DriverRatio,
+                        share);
 }
 
 const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                                          const SessionElement::PlanTable* plans) {
     // The ordinary pop, as process(): of an input-driven session it carries no reference
     // block, and the wait is the ratio's share of the block the last push or process carried.
-    if (!waits_by_ratio(outputs)) { return pop_data_nowait(outputs, plans); }
+    const bool share = shares_call();
+    if (!waits_by_ratio(nullptr, outputs, share)) { return pop_data_nowait(outputs, plans, share); }
     ++m_ratio_waits;
     Core::WaitOutcome ignored = Core::WaitOutcome::Done;
     return pop_data_wait(outputs,
                          ratio_budget(nullptr, outputs),
                          ignored,
                          plans,
-                         Core::Waiter::DriverRatio);
+                         Core::Waiter::DriverRatio,
+                         share);
 }
 
 const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
@@ -449,7 +460,7 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
     load_counts(outputs, m_output_slots, m_output_counts);
     request_output(m_output_counts.data());
     const size_t in_flight = m_session->m_time_stamps.size();
-    if (!m_session->m_input_driven) { submit(nullptr); }
+    if (!m_session->m_input_driven) { submit(nullptr, shares_call()); }
     const size_t formed = m_session->m_time_stamps.size() - in_flight;
     // 2.x waited only under a blocking ratio, the driver ratio; the primitive is driver_wait's.
     if (m_session->m_hard.m_driver_ratio > 0.0) {
@@ -471,15 +482,50 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                           m_input_counts.data());
 }
 
-bool InferenceManager::waits_by_ratio(const anira_tensor* outputs) noexcept {
-    // A session on the driver thread runs its call's inferences itself (Core::run_batch): its
-    // block is deliverable when the call collects, and the ratio is the share its inferences may
-    // take, not a wait.
-    if (m_session->on_driver_thread()) { return false; }
-    // The ratio first: at 0, the default under worker, nothing else is read.
+bool InferenceManager::shares_call() const noexcept {
+    return m_session->hybrid() && scheduler::InferenceThread::any_loop_active();
+}
+
+bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
+                                      const anira_tensor* outputs,
+                                      bool share) {
+    // An inline session runs its call's inferences itself (Core::run_batch): its block is
+    // deliverable when the call collects, and the ratio is the share its inferences may take,
+    // not a wait.
+    if (m_session->runs_inline()) { return false; }
+    // The ratio first: at 0, the default under worker, nothing else is read; at 0 a hybrid call
+    // never waits either, and its helpers' chunks are collected by later calls.
     if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
     load_counts(outputs, m_output_slots, m_output_counts);
-    return requests_stream(outputs, m_output_counts.data());
+    if (!requests_stream(outputs, m_output_counts.data())) { return false; }
+    if (!m_session->hybrid()) { return true; }
+    // Hybrid: a wait can come only for a chunk of an earlier call still in flight, or for one of
+    // this call's an inference thread takes (Core::run_batch shares a call of two chunks or more
+    // when the call shares). Anything else runs on this thread and reads no clock.
+    if (!m_session->m_time_stamps.empty()) { return true; }
+    if (!share) { return false; }
+    if (inputs != nullptr) { load_counts(inputs, m_input_slots, m_input_counts); }
+    return hops_formable(inputs) >= 2;
+}
+
+size_t InferenceManager::hops_formable(const anira_tensor* inputs) const {
+    if (!m_session->m_input_driven) {
+        // A generator: the demand and this call's request on the reference output.
+        const size_t slot = m_session->reference_slot();
+        const size_t hop = m_session->output_hop(slot);
+        if (hop == 0) { return 0; }
+        return (m_session->m_pending_pull_samples + m_output_counts[slot]) / hop;
+    }
+    // A pop of an input-driven session pushes nothing and forms nothing.
+    if (inputs == nullptr) { return 0; }
+    size_t hops = SIZE_MAX;
+    for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
+        const size_t hop = m_session->input_hop(slot);
+        if (hop == 0) { continue; }
+        const size_t held = m_session->send_ring(slot).available(0) + m_input_counts[slot];
+        hops = std::min(hops, held / hop);
+    }
+    return hops == SIZE_MAX ? 0 : hops;
 }
 
 std::chrono::steady_clock::duration InferenceManager::ratio_budget(
@@ -571,7 +617,7 @@ void InferenceManager::push_data(const anira_tensor* inputs,
                                   "stream.",
                                   m_session->m_session_id);
     }
-    submit(plans);
+    submit(plans, shares_call());
 }
 
 void InferenceManager::request_output(const size_t* num_output_samples) {
@@ -595,11 +641,12 @@ void InferenceManager::collect_nonblocking() {
 }
 
 const size_t* InferenceManager::pop_data_nowait(const anira_tensor* outputs,
-                                                const SessionElement::PlanTable* plans) {
+                                                const SessionElement::PlanTable* plans,
+                                                bool share) {
     load_counts(m_empty_inputs.data(), m_input_slots, m_input_counts);
     load_counts(outputs, m_output_slots, m_output_counts);
     request_output(m_output_counts.data());
-    if (!m_session->m_input_driven) { submit(plans); }
+    if (!m_session->m_input_driven) { submit(plans, share); }
     collect_nonblocking();
 
     return process_output(outputs,

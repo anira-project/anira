@@ -48,8 +48,9 @@ directory decides the binary (``test/CMakeLists.txt``).
   binary of its own because it replaces the global ``operator new`` and ``operator delete``
   (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
   request fail, so that a suite fails each allocation of a control entry in turn, or the one a
-  drain grows its stack with, and checks that the Hard entries of an inline handler, and of a
-  worker handler under a driver ratio above 0, ask for nothing on the driver thread. It is built
+  drain grows its stack with, and checks that the Hard entries of an inline handler, of a
+  worker handler under a driver ratio above 0 and of a hybrid handler, ask for nothing on the
+  driver thread. It is built
   on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
   operators themselves (``test/CMakeLists.txt`` has the reasons).
 - ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
@@ -57,7 +58,9 @@ directory decides the binary (``test/CMakeLists.txt``).
   binds every clock read of the process to them, the C++ runtime's included, and they count the
   reads per thread before they forward to the C library. It checks that the driver thread reads no
   clock inside the Hard entries of an inline handler, of a worker handler at a driver ratio of 0,
-  and of a call that requests no Streamed output under a ratio above 0. Each case first counts
+  of a call that requests no Streamed output under a ratio above 0, and of a hybrid call that
+  shares nothing and has nothing in flight (one that shares its chunks reads it at its start, as a
+  wait can come). Each case first counts
   what a measuring prepare reads on the same thread and skips, never passes, where the probe saw
   nothing. It is built on Linux alone, and not under AddressSanitizer or ThreadSanitizer, whose
   runtimes define ``clock_gettime`` themselves, nor under LeakSanitizer; elsewhere the inline
@@ -150,8 +153,9 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    twins called from an ``ANIRA_NONBLOCKING`` function, resets, and a variant switch and Static
    stores on two more threads. ``AbiExecution.TheInlineRunIsRealtimeSafe``,
    ``TheRegisteredEnginesThatPromiseTakeTheInlineRun`` (the repository's registered engines that
-   set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``) and ``AWorkerRunWaitsOutsideTheScopeUnderARatio`` run it
-   clean; ``OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope`` and
+   set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``), ``AWorkerRunWaitsOutsideTheScopeUnderARatio`` and
+   ``TheHybridRunIsRealtimeSafeUpToItsWait`` (the run without the State pair, its calls of several
+   hops shared with the inference threads, without the twins) run it clean; ``OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope`` and
    ``ABrokenRealtimePromiseIsCaught`` are death tests: an engine that promises and allocates in
    ``process`` or locks in ``reset``, and hooks that promise and allocate, must end the process,
    while ``AnUnpromisedHookRunsOutsideTheScope`` runs allocating hooks that promise nothing clean

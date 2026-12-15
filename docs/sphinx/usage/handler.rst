@@ -110,8 +110,8 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
   ``budget_ms``, the device's ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured and
   what the processor's inference hooks took of it (below), ``state`` (``ANIRA_PLAN_READY``, or
   ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant) and ``execution`` (``anira_execution``:
-  where the handler's inferences run, the same in every row, :ref:`usage-execution`; worker or
-  inline, never auto, which the prepare resolved), which ``get_execution()``
+  where the handler's inferences run, the same in every row, :ref:`usage-execution`; worker,
+  inline or hybrid, never auto, which the prepare resolved), which ``get_execution()``
   (``anira_handler_get_execution``) answers too.
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
@@ -140,9 +140,11 @@ four inference times) and ``median_ms``. Beside it the **real-time factor** ``rt
 inference time (``measured_ms``, or ``budget_ms`` without a measurement) over the anchor's hop
 period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0 is an inference as long as the
 audio it produces. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
-and for an inline one, else the model's ``max_instances`` as the pool resolves it, one value for
-every variant of the
-stage), and the **load** ``rt_factor / rt_parallel`` the share of that capacity one hop takes.
+and for an inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared
+slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the pool resolves it, one value
+for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
+capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and takes the worse
+of that and the driver thread's share of a block against the driver ratio (:ref:`usage-hybrid`).
 ``rt_verdict`` (``anira_rt_verdict``) applies anira's thresholds:
 
 .. list-table::

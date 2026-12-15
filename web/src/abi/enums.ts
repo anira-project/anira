@@ -247,6 +247,7 @@ export const anira_execution = {
   ANIRA_EXECUTION_WORKER: 0,
   ANIRA_EXECUTION_INLINE: 1,
   ANIRA_EXECUTION_AUTO: 2,
+  ANIRA_EXECUTION_HYBRID: 3,
 } as const
 /** @internal */
 export type anira_execution = (typeof anira_execution)[keyof typeof anira_execution]

@@ -372,6 +372,14 @@ bool SessionElement::on_driver_thread() const noexcept {
     return capi::runs_on_driver_thread(m_hard);
 }
 
+bool SessionElement::hybrid() const noexcept {
+    return capi::runs_hybrid(m_hard);
+}
+
+bool SessionElement::runs_inline() const noexcept {
+    return capi::runs_inline(m_hard);
+}
+
 bool SessionElement::has_dispatch_gate() const noexcept {
     return stateful() && !on_driver_thread();
 }
@@ -648,11 +656,22 @@ void SessionElement::complete_with_zeros(
     // of the dispatch gate that follows a drop therefore always runs.
     thread_safe_struct->zero_outputs();
     thread_safe_struct->m_completed_as_zeros = true;  // before the done signal
-    // No inference thread gets a chunk dropped here: its count on its plan slot goes back
-    // while the chunk is still the caller's. Nothing for a chunk an inference thread's job
-    // completes this way: the job took the slot and gives the count back at its end.
+    // The chunk's count on its plan slot goes back here while the chunk is the caller's: the
+    // driver thread's, or an inference thread's that claimed it through a hybrid ticket and drops
+    // it (InferenceThread::serve_ticket, a sequence that wrapped onto another plan). Nothing for a
+    // chunk an inference thread's job completes this way: the job took the slot and gives the
+    // count back at its end.
     thread_safe_struct->leave_slot();
     thread_safe_struct->m_completion.complete();
+}
+
+SessionElement::ThreadSafeStruct* SessionElement::ticket_chunk(uint32_t entry,
+                                                               uint32_t sequence) const noexcept {
+    if (!m_initialized.load(std::memory_order::seq_cst) || entry >= m_struct_pool.size()) {
+        return nullptr;
+    }
+    ThreadSafeStruct& chunk = *m_struct_pool[entry];
+    return chunk.m_completion.unclaimed(sequence) ? &chunk : nullptr;
 }
 
 void SessionElement::prepare(const CustomLatencies& custom_latencies,
@@ -662,7 +681,7 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
     // buffer-adaptation delay of Rath & Geier, the inference-queue term and, when the
     // contract allows smaller blocks, the worst case over every smaller block size. Host
     // blocks that cannot size the session throw here, before any session state is touched.
-    LatencyCalculator const latency_calculator(m_derived, m_hard, m_num_instances, m_budget_ms);
+    LatencyCalculator const latency_calculator(m_derived, m_hard, m_num_instances, sizing_ms());
     m_block_hops = latency_calculator.get_block_hops();
     m_input_driven = has_streamable_input();
     m_latency = latency_calculator.get_synced_output_latencies();

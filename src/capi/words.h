@@ -233,9 +233,10 @@ inline constexpr bool known_edge_class(anira_edge_class edge_class) noexcept {
 
 /// anira_execution, as the contract file spells it ("execution") and the plan line of a
 /// prepare's log prints it (a prepared handler's is never "auto": its prepare resolved it).
-inline constexpr std::array<std::pair<const char*, anira_execution>, 3> k_execution_words{{
+inline constexpr std::array<std::pair<const char*, anira_execution>, 4> k_execution_words{{
     {"worker", ANIRA_EXECUTION_WORKER},
     {"inline", ANIRA_EXECUTION_INLINE},
+    {"hybrid", ANIRA_EXECUTION_HYBRID},
     {"auto", ANIRA_EXECUTION_AUTO},
 }};
 

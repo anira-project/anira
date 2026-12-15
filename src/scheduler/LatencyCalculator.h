@@ -314,6 +314,79 @@ public:
                                      double finest_hop);
 
     /**
+     * @brief The most hops one call of the contract completes: @f$\lceil \lceil b_{max} \rceil /
+     * R \rceil@f$
+     *
+     * A call carries at most @f$\lceil b_{max} \rceil@f$ samples of the reference stream (hop
+     * @f$R@f$) on top of a leftover of at most @f$R - 1@f$, so it completes at most that many
+     * hops. Below 2, no call shares anything under hybrid execution: prepare resolves a forced
+     * hybrid to inline.
+     *
+     * @param derived What the validator derived (the anchor and its hop)
+     * @param hard The contract's Hard half (its host_block_max)
+     * @return The hops; 0 for an anchor without a stream or no host block
+     */
+    static int64_t most_hops_per_call(const capi::Derived& derived, const capi::HardContract& hard);
+
+    /**
+     * @brief Hybrid execution's largest delay: the calls after its own that a call's last batch
+     * is collected, over every block of the contract's range, @f$\max_b d(b)@f$
+     *
+     * The latency model of a worker session with the driver thread as one more parallel
+     * inference (@f$n = k@f$) and the driver ratio as the wait (@f$\beta@f$): a call of a block
+     * of @f$b@f$ samples completes at most @f$c = \lceil b/R \rceil@f$ hops, which @f$k@f$
+     * executors run in @f$\lceil c/k \rceil@f$ batches of one inference time @f$T@f$ each, done
+     * @f$\lceil c/k \rceil \kappa R / b@f$ blocks of @f$b@f$ after the call (@f$\kappa@f$ the
+     * inference time in hop periods) and collected @f$d(b) = \max(0, \lceil \lceil c/k \rceil
+     * \kappa R / b - \beta \rceil)@f$ calls later (batch_delay()), the batch's own call's block
+     * deciding. 0: every batch fits the driver ratio's share of its call, the latency is
+     * inline's. Over a range the blocks are those inline_load_factor() and the worker's latency
+     * count: the two ends as the blocks they are and every whole sample of the finest stream (the
+     * largest hop @f$H@f$, a step of @f$1/H@f$ hops) between them, of which the smallest that
+     * completes each @f$c@f$ decides (the delay falls as the block grows at a fixed @f$c@f$); a
+     * fixed contract is its one block. What the measurement
+     * record of a hybrid plan prints; the latency itself is the calculator's worker term at
+     * @f$n = k@f$ (the constructor), for the same @f$T@f$: a hybrid session's sizing time, the
+     * inference time plus an idle inference thread's worst pickup
+     * (SessionElement::sizing_ms()).
+     *
+     * @param derived What the validator derived (the anchor and its hop, the finest stream)
+     * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)
+     * @param parallel k, the hybrid session's parallel inferences
+     * @param time_ms The inference time @f$T@f$ in ms, the pickup margin included
+     * @return The calls; 0 for an anchor without a stream
+     */
+    static int64_t hybrid_delay(const capi::Derived& derived,
+                                const capi::HardContract& hard,
+                                uint32_t parallel,
+                                double time_ms);
+
+    /**
+     * @brief The factor that turns a hybrid plan's real-time factor into the driver thread's
+     * share of a block, the worst over the contract's range: @f$\max_b \lceil c/k \rceil R /
+     * b@f$
+     *
+     * A call of a block of @f$b@f$ samples completes at most @f$c = \lceil b/R \rceil@f$ hops,
+     * which @f$k@f$ executors run in @f$\lceil c/k \rceil@f$ batches: when every inference
+     * thread takes its chunk, the driver thread runs one chunk of each batch,
+     * @f$\lceil c/k \rceil@f$ inference times @f$T@f$ inside its call, whose period is @f$b/R@f$
+     * hop periods (an inference thread that takes none leaves it more). Times @f$\kappa = T@f$ in
+     * hop periods, the session's sizing time (the plan's figure and the pickup margin,
+     * SessionElement::sizing_ms(), as hybrid_delay() counts it), it is the share of the block's
+     * period the driver thread spends on inferences: what hybrid's verdict holds against the
+     * driver ratio beside the worker's verdict of its @f$k@f$ parallel inferences (the C
+     * handler's set_real_time). Over the blocks hybrid_delay() takes.
+     *
+     * @param derived What the validator derived (the anchor and its hop, the finest stream)
+     * @param hard The contract's Hard half (its host blocks)
+     * @param parallel k, the hybrid session's parallel inferences
+     * @return The factor; 1 for an anchor without a stream
+     */
+    static double hybrid_load_factor(const capi::Derived& derived,
+                                     const capi::HardContract& hard,
+                                     uint32_t parallel);
+
+    /**
      * @brief The host block in hops, @f$\rho = B/R@f$ as a reduced fraction
      */
     Rational get_block_hops() const;

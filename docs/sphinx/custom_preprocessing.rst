@@ -89,7 +89,9 @@ A chunk is one inference's worth of data, one hop of every Streamed tensor. In o
 3. on an inference thread, or under inline execution (:ref:`usage-execution`) on the driver
    thread once every chunk of the call is formed: bind the State pairs, ``before_inference``, the
    edge into the engine's domain, the engine, the edge back, ``after_inference``, flip the State
-   pairs;
+   pairs. Under hybrid execution (:ref:`usage-hybrid`) both: the driver thread runs this step for
+   some chunks of a call while the inference threads run it for others, at the same time, so the
+   two hooks of one handler may run concurrently on different chunks;
 4. ``post_process``, on the thread that consumes the host end: every output slot's model tensor to
    its ring; then capture the Static outputs.
 
@@ -192,8 +194,9 @@ every control entry of its handler (``ANIRA_ERROR_INVALID_STATE``; ``destroy`` d
 thread must carry its bit, else prepare is ``ANIRA_ERROR_CONFIG``, naming the phase and
 ``realtime_phases``. Under a Hard contract those are ``pre_process``, ``post_process`` and
 ``reset``, so a processor of ``before_inference`` and ``after_inference`` alone needs no promise,
-unless the contract runs the handler inline (``ANIRA_EXECUTION_INLINE``), which puts the two hooks
-on the driver thread and needs their bits too; under ``ANIRA_EXECUTION_AUTO`` a filled hook without
+unless the contract runs the handler inline or hybrid (``ANIRA_EXECUTION_INLINE``,
+``ANIRA_EXECUTION_HYBRID``), which puts the two hooks on the driver thread and needs their bits
+too; under ``ANIRA_EXECUTION_AUTO`` a filled hook without
 its bit is no error but keeps the handler on worker (:ref:`usage-execution`); under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
 all real-time says so in one line, ``realtime_phases()`` returning ``phases()``. The bit of any
 other phase (the engine call's, a lifecycle phase's) is ``ANIRA_ERROR_INVALID_ARGUMENT`` at

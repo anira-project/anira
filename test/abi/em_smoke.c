@@ -7,8 +7,8 @@
  * trampoline, and receives a log record through the JavaScript log hook. Beside a stream whose
  * inline execution ANIRA_EXECUTION_AUTO chose (a C engine of the module with the real-time
  * promise), an added variant on the JavaScript engine is named among the plans auto would not have
- * chosen inline, whatever flags that engine declared. Exit code 0 on success; every failed check
- * prints one line.
+ * chosen inline, whatever flags that engine declared. A forced hybrid execution is refused at
+ * prepare (#260). Exit code 0 on success; every failed check prints one line.
  */
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
@@ -450,6 +450,18 @@ static void check_pipeline(void) {
     check_status(anira_contract_hard_set_warmup(contract, ANIRA_WARMUP_FIXED, 0),
                  NULL,
                  "anira_contract_hard_set_warmup");
+    /* No hybrid execution on WebAssembly (#260): the prepare refuses a forced hybrid first, before
+       it loads or calls anything, and the handler prepares as before once the contract is back to
+       its default. */
+    check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_HYBRID),
+                 NULL,
+                 "anira_contract_hard_set_execution");
+    check(anira_handler_prepare(handler, contract, &err) == ANIRA_ERROR_NOT_SUPPORTED,
+          "a forced hybrid is refused on WebAssembly");
+    check(strstr(err.message, "hybrid") != NULL, "the refusal names hybrid");
+    check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_AUTO),
+                 NULL,
+                 "anira_contract_hard_set_execution");
     check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
     /* The contract leaves the execution to its default, ANIRA_EXECUTION_AUTO, and the engine
        declares ANIRA_ENGINE_FLAG_REALTIME_SAFE: a JavaScript engine never counts for auto, so the
