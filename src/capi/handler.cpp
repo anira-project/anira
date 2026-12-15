@@ -3610,24 +3610,28 @@ void refuse_javascript_engines_inline(const anira_handler& handler,
     for (const anira::capi::PlanKey& key : derived.m_plans) {
         const anira::capi::ModelEntry& row = model.m_models[key.m_row];
         if (!runs_on_javascript_engine(handler, row)) { continue; }
-        const std::string plan = plan_key_label(handler, variant, key);
-        const std::string engine = "the JavaScript engine " + row.m_engine_id +
-                                   " runs on the inference threads alone (#259)";
-        if (requested == ANIRA_EXECUTION_AUTO) {
-            throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                              std::string(subject) +
-                                  ": the handler runs inline, as ANIRA_EXECUTION_AUTO chose at "
-                                  "the last prepare, and an add keeps the execution, so " +
-                                  plan + " would run on the driver thread, and " + engine +
-                                  "; add the model without a plan on that engine, or prepare "
-                                  "the handler under ANIRA_EXECUTION_WORKER first");
+        const bool auto_chose = requested == ANIRA_EXECUTION_AUTO;
+        std::string message(subject);
+        if (auto_chose) {
+            message
+                .append(
+                    ": the handler runs inline, as ANIRA_EXECUTION_AUTO chose at the last prepare, "
+                    "and an add keeps the execution, so ")
+                .append(plan_key_label(handler, variant, key))
+                .append(" would run");
+        } else {
+            message.append(": execution inline (ANIRA_EXECUTION_INLINE) would run ")
+                .append(plan_key_label(handler, variant, key));
         }
-        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                          std::string(subject) +
-                              ": execution inline (ANIRA_EXECUTION_INLINE) would run " + plan +
-                              " on the driver thread, and " + engine +
-                              "; use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO, which runs "
-                              "a handler with such a plan on the inference threads");
+        message.append(" on the driver thread, and the JavaScript engine ")
+            .append(row.m_engine_id)
+            .append(" runs on the inference threads alone (#259); ")
+            .append(auto_chose
+                        ? "add the model without a plan on that engine, or prepare the "
+                          "handler under ANIRA_EXECUTION_WORKER first"
+                        : "use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO, which runs a "
+                          "handler with such a plan on the inference threads");
+        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED, message);
     }
 }
 
