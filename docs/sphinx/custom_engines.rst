@@ -419,7 +419,8 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
   ``reset`` and ``process`` run outside RealtimeSanitizer's scope; an engine with it runs inside
   the scope, as every call of anira around it does. The flag is what ``ANIRA_EXECUTION_AUTO``
   asks of every plan's engine before it chooses inline (where the plan's figure fits too,
-  :ref:`usage-execution`); a handler with a plan on an engine without it runs worker.
+  :ref:`usage-execution`); a handler with a plan on an engine without it runs worker. Which
+  engines anira ships promise it: :ref:`engines-realtime`.
 - ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: ``process`` accepts a Time extent that varies per call at or
   below the template's. Reported.
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
@@ -434,6 +435,68 @@ with ``provider_id`` for a custom one): ``anira_plan_info.engine`` / ``engine_id
 the pipeline's edges (``to_engine_id`` from the host, ``from_engine_id`` back) and the candidates'
 ``anira_backend_id``. Its slot rows read ``ANIRA_BINDING_ENGINE``, and its extension rows name it by
 its id.
+
+.. _engines-realtime:
+
+Which engines promise real-time safety
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A built-in engine sets ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` per engine and on the CPU path, never per
+model, when its adapter's own per-call code allocates and locks nothing and 10 000 calls of each
+bundled model it serves, at host blocks of a quarter, one and four hops and across a reset, run
+clean under RealtimeSanitizer, on a thread that never ran the engine before.
+``test/abi/test_EngineRealtime.cpp`` makes those calls through an inline handler (a contract that
+forces ``ANIRA_EXECUTION_INLINE``, the engine treated as promising so that its calls are inside
+RealtimeSanitizer's scope), whose driver thread runs ``anira_handler_process_multi`` block after
+block, in the ``desktop-tests-rtsan`` tree; it also checks that every built-in engine without the
+flag is reported in its first calls, so that a runtime of another version that runs them clean is
+noticed.
+As measured, no built-in engine qualifies: each one's call allocates inside the runtime it wraps.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 6 62 12
+
+   * - Engine (version)
+     - Flag
+     - What the call allocates or locks
+     - Follow-up
+   * - ONNX Runtime 1.26.0
+     - no
+     - ``Ort::Value::CreateTensor`` per slot and call (an ``OrtValue`` over the chunk's memory);
+       ``Session::Run`` allocates its execution frame and its feed names, and locks the session's
+       memory-pattern mutex and the CPU arena's.
+     - `#273 <https://github.com/anira-project/anira/issues/273>`_
+   * - LibTorch 2.12.0
+     - no
+     - ``torch::from_blob`` per input; the TorchScript method's call (a copy of the argument list,
+       the interpreter's frames, every intermediate and result tensor through c10's CPU allocator,
+       and mutexes); a thread's first call initialises the thread's intra-op settings
+       (``at::init_num_threads``).
+     - `#274 <https://github.com/anira-project/anira/issues/274>`_
+   * - LiteRT 2.1.5
+     - no
+     - ``LiteRtRunCompiledModel`` (the buffer lists, each buffer's registration with a formatted
+       string, the XNNPACK delegate's mutex); ``LiteRtCreateTensorBufferFromHostMemory`` for a chunk
+       memory the executor has not seen yet.
+     - `#275 <https://github.com/anira-project/anira/issues/275>`_
+   * - TensorFlow Lite 2.17.0
+     - no
+     - The invoke's kernels resize their temporaries on every call (the reductions and the
+       concatenation of the bundled models), so it depends on the model, and the flag is never per
+       model.
+     - `#276 <https://github.com/anira-project/anira/issues/276>`_
+   * - ExecuTorch 1.3.1
+     - no
+     - ``Module::execute`` returns the outputs in a new ``std::vector``; a kernel outside the
+       XNNPACK delegate (the CNN's ``where`` and ``slice_copy``) reaches ``parallel_for``, which
+       locks the thread pool's mutex though the pool has no worker. The rest of the method's
+       execution (XNNPACK, one workspace per executor) ran clean.
+     - `#277 <https://github.com/anira-project/anira/issues/277>`_
+
+The registered engines anira ships with the flag, ``BypassEngine`` (``extras/models/BypassEngine.h``),
+the benchmark's ``ClearEngine`` and the 2.x ``PassthroughEngine`` (``anira/compat/v2.hpp``), run the
+same 10 000 calls clean: the descriptor adapter, the C++ trampoline and the engine's body.
 
 .. _engines-cpp:
 
