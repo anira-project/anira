@@ -2795,6 +2795,8 @@ TEST(VariantSet, AnInlineAddTakesTheHookTimesOfTheLastPrepare) {
 // of its own. The new variant starts from its initial state, and its engine is reset ahead of its
 // first inference of the stream, on the driver thread.
 TEST(VariantSet, AnAddBesideAStatefulInlineStreamLeavesItsStateAlone) {
+    // No figure of an earlier case: both passes run, which the reset counts below count.
+    ASSERT_TRUE(anira_test::fresh_core());
     constexpr size_t k_blocks = 200;
     const anira::ModelConfig one = state_model("1");
     const anira::ModelConfig three = state_model("3");
