@@ -123,7 +123,7 @@ TEST(HardEntryAllocation, TheMeterCountsAnAllocationInsideAnEntry) {
         << handler.m_err.message;
     CountingMeter meter = allocation_meter();
     const anira_test::DriveTally tally =
-        anira_test::drive(handler.m_handler, one_hop, /*twins=*/true, nullptr, meter);
+        anira_test::drive(handler.m_handler, one_hop, anira_test::Twins::Inline, nullptr, meter);
     EXPECT_EQ(tally.m_failed, 0U) << "the first failure: " << tally.m_first_failure;
     EXPECT_GT(engine.m_calls.load(), 0);
     EXPECT_GE(meter.m_count, static_cast<uint64_t>(engine.m_calls.load()))

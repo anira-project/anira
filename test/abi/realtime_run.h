@@ -11,13 +11,13 @@
 //                  an engine the caller adds to the pipeline, and realtime_processor(), which
 //                  fills all five per-chunk phases and promises each. A hybrid handler (#260)
 //                  runs the model without the State pair, which would make it inline, and drives
-//                  no twins (their wait is inside the scope of a nonblocking caller).
+//                  its twins at a timeout of 0 (Twins::Immediate).
 //   the drive      k_run_blocks blocks of one BlockShape (1/4, 1, 3/2 and 4 hops, and #228's
 //                  sequence over a range from 1 sample to a hop) through the six Hard entries in
 //                  turn (process, process_multi, push_data with pop_data, push_data_multi with
-//                  pop_data_multi) and, for an inline handler, the four _wait twins, each called
-//                  from a function declared ANIRA_NONBLOCKING; anira_handler_reset every
-//                  k_reset_every blocks.
+//                  pop_data_multi) and, for an inline or a hybrid handler, the four _wait twins,
+//                  each called from a function declared ANIRA_NONBLOCKING; anira_handler_reset
+//                  every k_reset_every blocks.
 //   the bystanders meanwhile a second thread switches the variant back and forth (the contract's
 //                  default ANIRA_VARIANT_STATE_FRESH) and a third stores the Static input.
 //
@@ -381,8 +381,10 @@ private:
 
 /// The _wait twins, each called from a function declared ANIRA_NONBLOCKING: under
 /// RealtimeSanitizer the twin's body runs in a real-time context, as when a host calls it from
-/// its audio callback. For an inline handler alone, whose twins never wait (a twin that waits
-/// sleeps or enters the kernel, which RealtimeSanitizer reports).
+/// its audio callback. For a twin that never sleeps: an inline handler's, and a hybrid handler's
+/// at a timeout of 0 (a twin that waits sleeps or enters the kernel, which RealtimeSanitizer
+/// reports; the library exempts the ordinary entries' wait under the driver ratio alone, not a
+/// twin's, whose wait is the host's choice).
 inline anira_status process_wait_nonblocking(anira_handler* handler,
                                              const anira_tensor* in,
                                              const anira_tensor* out,
@@ -440,6 +442,12 @@ struct CountingMeter {
     void leave() noexcept { m_count += m_read() - m_entered; }
 };
 
+/// The _wait twins a drive calls: none; an inline handler's (5 ms and ANIRA_WAIT_FOREVER, which
+/// never wait: the call collects what it ran); a hybrid handler's at a timeout of 0, whose wait
+/// ends at its start (each chunk's word read once, never a sleep), so that the whole twin, the
+/// call's chunks offered to the inference threads included, stays inside RealtimeSanitizer's scope.
+enum class Twins : uint8_t { None, Inline, Immediate };
+
 /// What a drive's Hard calls returned: their number, the misses (a success), the failures
 /// (ANIRA_FAILED) and the first failure's status.
 struct DriveTally {
@@ -452,23 +460,26 @@ struct DriveTally {
 /// Drives a prepared handler of run_model() through k_run_blocks blocks of `shape` on the
 /// calling thread, its driver thread: block b takes form b % 4 of the six Hard entries (process;
 /// process_multi; push_data then pop_data; push_data_multi then pop_data_multi), and with
-/// `twins` form b % 8, whose last four are the twins from a nonblocking function (process_wait
-/// with a 5 ms timeout; process_multi_wait with ANIRA_WAIT_FOREVER; push_data then pop_data_wait,
-/// 5 ms; push_data_multi then pop_data_multi_wait, forever). The multi forms leave the Static
-/// input out (the bystanders store it), read the Static output and carry the empty tensor at
-/// the State positions. anira_handler_reset every k_reset_every blocks. Halfway it waits for
-/// the bystanders' progress, when there are bystanders. `meter` is told around every entry.
-/// `slots` is the handler's slots of either side (RunHandler::m_slots): the multi forms carry
-/// that many tensors, the State positions last.
+/// `twins` other than Twins::None form b % 8, whose last four are the twins from a nonblocking
+/// function (Twins::Inline: process_wait with a 5 ms timeout; process_multi_wait with
+/// ANIRA_WAIT_FOREVER; push_data then pop_data_wait, 5 ms; push_data_multi then
+/// pop_data_multi_wait, forever. Twins::Immediate: the same four at a timeout of 0). The multi
+/// forms leave the Static input out (the bystanders store it), read the Static output and carry the
+/// empty tensor at the State positions. anira_handler_reset every k_reset_every blocks. Halfway it
+/// waits for the bystanders' progress, when there are bystanders. `meter` is told around every
+/// entry. `slots` is the handler's slots of either side (RunHandler::m_slots): the multi forms
+/// carry that many tensors, the State positions last.
 template <class Meter>
 DriveTally drive(anira_handler* handler,
                  const BlockShape& shape,
-                 bool twins,
+                 Twins twins,
                  const Bystanders* bystanders,
                  Meter& meter,
                  uint32_t slots = 3) {
     constexpr uint32_t k_slots = 3;
-    constexpr double k_timeout_ms = 5.0;
+    const bool immediate = twins == Twins::Immediate;
+    const double timeout_ms = immediate ? 0.0 : 5.0;
+    const double forever_ms = immediate ? 0.0 : ANIRA_WAIT_FOREVER;
     std::vector<float> input(shape.m_max);
     std::vector<float> output(shape.m_max);
     float peak = 0.0F;
@@ -484,7 +495,7 @@ DriveTally drive(anira_handler* handler,
         if (status == ANIRA_MISSED) { ++tally.m_missed; }
         if (ANIRA_FAILED(status) && tally.m_failed++ == 0) { tally.m_first_failure = status; }
     };
-    const size_t forms = twins ? 8 : 4;
+    const size_t forms = twins == Twins::None ? 4 : 8;
     size_t position = 0;
     for (size_t b = 0; b < k_run_blocks; ++b) {
         if (bystanders != nullptr && b == k_run_blocks / 2) { bystanders->await_progress(); }
@@ -535,7 +546,7 @@ DriveTally drive(anira_handler* handler,
                 break;
             case 4:
                 metered([&] {
-                    return process_wait_nonblocking(handler, &in, &out, &delivered, k_timeout_ms);
+                    return process_wait_nonblocking(handler, &in, &out, &delivered, timeout_ms);
                 });
                 break;
             case 5:
@@ -545,13 +556,13 @@ DriveTally drive(anira_handler* handler,
                                                           outputs.data(),
                                                           slots,
                                                           counts.data(),
-                                                          ANIRA_WAIT_FOREVER);
+                                                          forever_ms);
                 });
                 break;
             case 6:
                 metered([&] { return anira_handler_push_data(handler, &in, 0); });
                 metered([&] {
-                    return pop_data_wait_nonblocking(handler, &out, &delivered, k_timeout_ms);
+                    return pop_data_wait_nonblocking(handler, &out, &delivered, timeout_ms);
                 });
                 break;
             default:
@@ -562,7 +573,7 @@ DriveTally drive(anira_handler* handler,
                                                            outputs.data(),
                                                            slots,
                                                            counts.data(),
-                                                           ANIRA_WAIT_FOREVER);
+                                                           forever_ms);
                 });
                 break;
         }
@@ -581,7 +592,7 @@ inline uint32_t semaphore_waits(const anira::SessionElement& session) {
 }
 
 /// The run under `run` through every block shape, each prepared with the explicit budget and
-/// driven with the bystanders beside it (the twins under inline execution alone); `meter` sums
+/// driven with the bystanders beside it (the twins under inline and hybrid execution); `meter` sums
 /// over every shape. Per shape: every plan row has the run's execution and an engine that
 /// promises real-time safety; no call fails; under inline execution none misses; both
 /// bystanders landed calls; and under worker execution at a driver ratio above 0 calls took the
@@ -623,7 +634,9 @@ void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& mete
             const Bystanders bystanders(handler.m_handler);
             tally = drive(handler.m_handler,
                           shape,
-                          inline_execution,
+                          inline_execution                            ? Twins::Inline
+                          : run.m_execution == ANIRA_EXECUTION_HYBRID ? Twins::Immediate
+                                                                      : Twins::None,
                           &bystanders,
                           meter,
                           handler.m_slots);
