@@ -461,12 +461,17 @@ typedef enum anira_hook_source {
 
 /**
  * @brief Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict),
- * from its real-time factor over the inferences that run at once: the load, rt_factor /
- * rt_parallel, the share of the session's parallel capacity one hop's inference takes.
- * An estimate at prepare, measured under that moment's load: below the limit a
- * likelihood, above it a certainty. anira owns the thresholds, so every host applies the
- * same rule; an offline render, which does not run against the clock, is never gated by
- * it.
+ * from its real-time factor over the inferences that run at once: under worker execution
+ * the load, rt_factor / rt_parallel, the share of the session's parallel capacity one
+ * hop's inference takes; under inline execution the inline load, the largest share of a
+ * host block's period the inferences that block completes take on the driver thread,
+ * over every block of the contract's range (rt_factor * max over the blocks b of P *
+ * ceil(b / P) / b, P the anchor's hop: rt_factor * ceil(rho) / rho for a fixed block of
+ * rho hops, and for a range from 1 sample the inference time over one sample's period),
+ * against the resolved driver_ratio. An estimate at prepare, measured under that
+ * moment's load: below the limit a likelihood, above it a certainty. anira owns the
+ * thresholds, so every host applies the same rule; an offline render, which does not run
+ * against the clock, is never gated by it.
  */
 typedef enum anira_rt_verdict {
     /**
@@ -475,19 +480,22 @@ typedef enum anira_rt_verdict {
      */
     ANIRA_RT_UNMEASURED = 0,
     /**
-     * Load below 0.75: misses are unlikely while the machine stays as it was at the prepare.
+     * Load below 0.75 (inline: below the driver_ratio): misses are unlikely while the machine
+     * stays as it was at the prepare.
      */
     ANIRA_RT_COMFORTABLE = 1,
     /**
-     * Load from 0.75 to below 1: the stream keeps up on average, but load the measurement could
-     * not see (other handlers, other applications, the clock speed) can push it over: misses
-     * are likely under load.
+     * Load from 0.75 (inline: from the driver_ratio) to below 1: the stream keeps up on
+     * average, but load the measurement could not see (other handlers, other applications, the
+     * clock speed) can push it over: misses are likely under load; inline, the host's callback
+     * may overrun.
      */
     ANIRA_RT_MARGINAL = 2,
     /**
      * Load 1 or more: the pool cannot finish the inferences the stream submits, so misses are
      * certain; the miss policy fills them. The session is sized for one host block's burst; the
-     * prepare does not fail.
+     * prepare does not fail. Inline: a block's inferences take longer than its period, so the
+     * host's callback will overrun (an xrun of its whole graph, which no miss policy fills).
      */
     ANIRA_RT_NOT_REALTIME = 3,
     ANIRA_RT_VERDICT_FORCE32 = 0x7fffffff
@@ -563,6 +571,35 @@ typedef enum anira_variant_state {
 } anira_variant_state;
 
 /**
+ * @brief Where a Hard handler's inferences run (anira_contract_hard_set_execution; the JSON key
+ * "execution" of the hard object). The handler's, decided by anira_handler_prepare and
+ * fixed until the next prepare: every plan of its table, the plans of every variant
+ * included, runs in one execution, since the execution decides the latency and a handler
+ * has one (anira_handler_get_execution, anira_plan_info.execution).
+ */
+typedef enum anira_execution {
+    /**
+     * On the inference threads (default): the driver thread forms a call's chunks and hands
+     * them to the inference threads, and the call that needs a chunk's samples collects it. The
+     * latency carries the queue term (docs/sphinx/latency.rst).
+     */
+    ANIRA_EXECUTION_WORKER = 0,
+    /**
+     * On the driver thread, inside the Hard entry that completes the hop: the call forms its
+     * chunks (every pre_process first), runs each chunk's inference in order on an executor of
+     * the handler's own (anira_prepare_info.own_executors 1), then collects them, so the block
+     * it pops is the one its own inferences produced. No inference thread runs, nothing waits
+     * and the call's success path reads no clock; the latency drops the queue term. The call
+     * takes its inferences' time on the host's thread, which the plan's verdict measures
+     * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
+     * anira_handler_add_variant that adds such plans.
+     */
+    ANIRA_EXECUTION_INLINE = 1,
+    ANIRA_EXECUTION_FORCE32 = 0x7fffffff
+} anira_execution;
+
+/**
  * @brief What an Async contract does with a job past its deadline.
  */
 typedef enum anira_late_policy {
@@ -599,7 +636,7 @@ typedef enum anira_delivery {
 /**
  * @brief driver_ratio sentinel and default (anira_contract_hard_set_driver_ratio): the share
  * left to the handler's execution, resolved when the handler is prepared: 0, no wait,
- * under worker execution.
+ * under worker execution; 0.5 under inline execution.
  */
 #define ANIRA_DRIVER_RATIO_AUTO (-1.0)
 
@@ -1052,9 +1089,14 @@ typedef enum anira_phase {
 #define ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL 1u
 
 /**
- * @brief anira_engine_desc.flags bit: the engine promises that its process allocates nothing,
- * takes no lock and makes no system call after prepare. Reported in
- * anira_plan_info.engine_flags and consumed by a later contract option; no built-in
+ * @brief anira_engine_desc.flags bit: the engine promises that every call of its process, and
+ * of its reset for a stateful handler, that returns ANIRA_OK after prepare allocates
+ * nothing, takes no lock and makes no system call; a failing call is outside the
+ * promise, and the promise says nothing about how long a call takes. Reported in
+ * anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its
+ * engine's calls on the driver thread: one without the flag runs there all the same when
+ * the contract forces it, with a Warning at prepare and at an anira_handler_add_variant
+ * that adds such plans, and its calls outside RealtimeSanitizer's scope. No built-in
  * engine sets it.
  */
 #define ANIRA_ENGINE_FLAG_REALTIME_SAFE 2u

@@ -472,6 +472,10 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
 }
 
 bool InferenceManager::waits_by_ratio(const anira_tensor* outputs) noexcept {
+    // A session on the driver thread runs its call's inferences itself (Core::run_batch): its
+    // block is deliverable when the call collects, and the ratio is the share its inferences may
+    // take, not a wait.
+    if (m_session->on_driver_thread()) { return false; }
     // The ratio first: at 0, the default under worker, nothing else is read.
     if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
     load_counts(outputs, m_output_slots, m_output_counts);

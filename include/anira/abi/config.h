@@ -471,17 +471,17 @@ ANIRA_API void ANIRA_CALL anira_tensor_spec_destroy(anira_tensor_spec* spec) ANI
  * @brief Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns
  * the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on miss,
  * driver_ratio ANIRA_DRIVER_RATIO_AUTO, driver_wait ANIRA_WAIT_BLOCKING
- * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), no edge-cost limit (ANIRA_EDGE_UNKNOWN). The
- * blocks are both 0 (the host blocks left unset, completed by hard_set_host_blocks or
- * refused at prepare: 0, 0, 0 is legal here) or both finite and > 0 with host_block_min
- * <= host_block_max; host_block_min < host_block_max allows every smaller block. A block
- * need not be whole: a fractional block (for a model with no stream at the host rate,
- * e.g. a control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the
- * latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and
- * the host moves an element of a stream only once a whole one has accumulated: after its
- * k-th call it has pushed and popped floor(k * b) elements of a stream whose block is b,
- * so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every
- * fourth call).
+ * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), worker execution (ANIRA_EXECUTION_WORKER),
+ * no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
+ * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here)
+ * or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
+ * host_block_max allows every smaller block. A block need not be whole: a fractional
+ * block (for a model with no stream at the host rate, e.g. a control-rate decoder at
+ * samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers
+ * from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a
+ * stream only once a whole one has accumulated: after its k-th call it has pushed and
+ * popped floor(k * b) elements of a stream whose block is b, so one call carries
+ * floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call).
  * @param host_block_min Smallest block the host callback delivers, in Time-axis elements of the
  *        anchor tensor; may be fractional (0.25: one element every fourth
  *        callback).
@@ -667,14 +667,17 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
 
 /**
  * @brief The share of each host block's period the driver thread may spend on inference,
- * waiting for it: under worker execution the ordinary Hard entries that request a
- * Streamed output (anira_handler_process, anira_handler_pop_data and their multi forms)
- * wait for their block up to that share of the call's own block (one that does not carry
- * the anchored slot, a pop of an input-driven model among them: the block the last call
- * that carried it moved, at most host_block_max), and the latency is sized for that
- * wait; a call that requests no Streamed output never waits in an ordinary entry.
- * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
- * wait, under worker execution; an explicit value from 0 to 1 applies as it is;
+ * running it or waiting for it: under worker execution the ordinary Hard entries that
+ * request a Streamed output (anira_handler_process, anira_handler_pop_data and their
+ * multi forms) wait for their block up to that share of the call's own block (one that
+ * does not carry the anchored slot, a pop of an input-driven model among them: the block
+ * the last call that carried it moved, at most host_block_max), and the latency is sized
+ * for that wait; a call that requests no Streamed output never waits in an ordinary
+ * entry. Under inline execution (anira_contract_hard_set_execution) nothing waits: a
+ * plan's verdict is ANIRA_RT_COMFORTABLE while the share of a block's period its
+ * inferences take stays below the ratio (anira_rt_verdict). ANIRA_DRIVER_RATIO_AUTO (the
+ * default) resolves when the handler is prepared: 0, no wait, under worker execution,
+ * 0.5 under inline execution; an explicit value from 0 to 1 applies to either as it is;
  * anira_handler_get_driver_ratio answers the resolved value. Replaces 3.0.0-alpha's
  * wait_ratio; the 2.x blocking_ratio.
  * @param contract A Hard contract.
@@ -805,6 +808,31 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_latency(anira_contract
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_contract* contract,
                                                                         anira_variant_state state) ANIRA_NOEXCEPT;
+
+/**
+ * @brief Where the handler's inferences run (anira_execution; the JSON key "execution":
+ * "worker" or "inline" of the hard object). WORKER, the default: on the inference
+ * threads. INLINE: on the driver thread, inside the Hard entry that completes the hop,
+ * on an executor of the handler's own, with the latency's queue term dropped
+ * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
+ * runs the warm-up pass on the calling thread, and a context without a pool streams it.
+ * A processor that fills before_inference or after_inference must promise them in
+ * realtime_phases, since they run on the driver thread then (ANIRA_ERROR_CONFIG at
+ * prepare otherwise); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs
+ * with a Warning, outside RealtimeSanitizer's scope. Read at anira_handler_prepare with
+ * the rest of the contract; the handler's, for every plan of its table
+ * (anira_handler_get_execution, anira_plan_info.execution).
+ * @param contract A Hard contract.
+ * @param execution ANIRA_EXECUTION_WORKER (default) or ANIRA_EXECUTION_INLINE.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
+ *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a value anira_execution does not
+ *         name.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.4
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_execution(anira_contract* contract,
+                                                                    anira_execution execution) ANIRA_NOEXCEPT;
 
 /**
  * @brief The per-job deadline of an Async contract; an absolute per-job override is the
@@ -2422,6 +2450,20 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_latency(const anira_contra
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_hard_variant_state(const anira_contract* contract,
                                                                     anira_variant_state* state) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The execution as anira_contract_hard_set_execution or the JSON key "execution" stored
+ * it; ANIRA_EXECUTION_WORKER when never set. What a prepared handler runs is
+ * anira_handler_get_execution's to say.
+ * @param contract A Hard contract.
+ * @param execution Receives the execution.
+ * @return As anira_contract_hard_host_blocks.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.4
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_execution(const anira_contract* contract,
+                                                                anira_execution* execution) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may

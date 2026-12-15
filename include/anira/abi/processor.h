@@ -98,7 +98,8 @@
  * after_inference or reset) says that phase allocates nothing, locks nothing and blocks on
  * nothing. anira_handler_prepare checks the promise against the placement: every filled phase
  * the contract runs on the driver thread must carry its bit, else ANIRA_ERROR_CONFIG naming the
- * phase. Under a Hard contract those are pre_process, post_process and reset; under an Async
+ * phase. Under a Hard contract those are pre_process, post_process and reset, and under inline
+ * execution (ANIRA_EXECUTION_INLINE) before_inference and after_inference too; under an Async
  * contract none. A promised phase that is not filled is no error. anira's own side is real-time
  * whatever the bits say: the ring accessors, the eight context accessors and the two default
  * bodies are ANIRA_NONBLOCKING, so a real-time processor body is composed of nonblocking calls,
@@ -639,17 +640,18 @@ typedef anira_status (ANIRA_CALL* anira_processor_prepare_fn)(const anira_prepar
  * post_process run on the thread where the host end is produced and consumed: under a
  * Hard contract the thread that drives the Hard entries (the driver thread, or the
  * thread inside a _wait twin), under an Async contract an inference thread;
- * before_inference and after_inference run on an inference thread, around the engine
- * call and its edges. The typedef carries no real-time attribute: whether a body is
- * real-time is the processor's own promise, stated per phase in
- * anira_processor_desc.realtime_phases (ANIRA_PHASE_BIT of the phase) and checked
- * against the placement at anira_handler_prepare. A body that promises it allocates
- * nothing, locks nothing, blocks on nothing and calls of anira only the [callback-safe]
- * entries, which are ANIRA_NONBLOCKING; an author who wants the compiler's check
- * declares the function ANIRA_NONBLOCKING itself. Return ANIRA_OK, or any other status
- * to fail the chunk: the status goes into anira_handler_rt_error with one latched record
- * naming the phase, and the chunk delivers zeros at its stream position (the file
- * comment has the rule per phase).
+ * before_inference and after_inference run on the thread that runs the inference, around
+ * the engine call and its edges: an inference thread, or under inline execution
+ * (ANIRA_EXECUTION_INLINE) the driver thread. The typedef carries no real-time
+ * attribute: whether a body is real-time is the processor's own promise, stated per
+ * phase in anira_processor_desc.realtime_phases (ANIRA_PHASE_BIT of the phase) and
+ * checked against the placement at anira_handler_prepare. A body that promises it
+ * allocates nothing, locks nothing, blocks on nothing and calls of anira only the
+ * [callback-safe] entries, which are ANIRA_NONBLOCKING; an author who wants the
+ * compiler's check declares the function ANIRA_NONBLOCKING itself. Return ANIRA_OK, or
+ * any other status to fail the chunk: the status goes into anira_handler_rt_error with
+ * one latched record naming the phase, and the chunk delivers zeros at its stream
+ * position (the file comment has the rule per phase).
  * @param ctx The context of this call; valid until the callback returns.
  * @param prepared What this handler's prepare handed back; NULL when the processor has no
  *        prepare or it handed back NULL.
@@ -753,9 +755,10 @@ typedef struct anira_processor_desc {
      * anira_handler_prepare checks the promise against the placement: every filled phase that
      * the contract runs on the driver thread must carry its bit, else prepare fails with
      * ANIRA_ERROR_CONFIG naming the phase and realtime_phases. Under a Hard contract those are
-     * pre_process, post_process and reset; under an Async contract none. A promised phase that
-     * is not filled is no error, and a NULL slot needs no bit (the default bodies are real-time
-     * by construction). The bit of any other phase is ANIRA_ERROR_INVALID_ARGUMENT at
+     * pre_process, post_process and reset, and under inline execution (ANIRA_EXECUTION_INLINE)
+     * before_inference and after_inference too; under an Async contract none. A promised phase
+     * that is not filled is no error, and a NULL slot needs no bit (the default bodies are
+     * real-time by construction). The bit of any other phase is ANIRA_ERROR_INVALID_ARGUMENT at
      * anira_pipeline_add_processor.
      */
     uint32_t realtime_phases;
@@ -774,13 +777,14 @@ typedef struct anira_processor_desc {
      */
     anira_processor_fn post_process;
     /**
-     * ANIRA_PHASE_BEFORE_INFERENCE, on the inference thread behind the State feed and ahead of
-     * the edge into the backend's domain. NULL: not taking part.
+     * ANIRA_PHASE_BEFORE_INFERENCE, on the thread that runs the inference (an inference thread;
+     * the driver thread under inline execution) behind the State feed and ahead of the edge
+     * into the backend's domain. NULL: not taking part.
      */
     anira_processor_fn before_inference;
     /**
-     * ANIRA_PHASE_AFTER_INFERENCE, on the inference thread behind the edge out of the backend's
-     * domain and ahead of the State capture. NULL: not taking part.
+     * ANIRA_PHASE_AFTER_INFERENCE, on the thread that runs the inference behind the edge out of
+     * the backend's domain and ahead of the State capture. NULL: not taking part.
      */
     anira_processor_fn after_inference;
     /**

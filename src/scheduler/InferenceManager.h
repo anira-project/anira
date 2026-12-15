@@ -407,13 +407,14 @@ public:
     /**
      * @brief Whether an ordinary call waits for its block (process(), pop_data())
      *
-     * The session's resolved driver ratio is above 0 and the call requests a Streamed output
-     * (requests_stream(): a Streamed output slot with `shape[1]` above 0, in its ring dtype). A
-     * call that requests none (a push, a sink's process, a multi form that pops nothing) never
-     * waits in an ordinary entry; its chunks are collected by later calls. Whether an
-     * inference thread is inside its loop does not matter: the wait is bounded by its deadline,
-     * and a host thread that pumps anira_inference_thread_execute may complete the chunks
-     * meanwhile. Loads the output counts of the call.
+     * The session runs on the inference threads (a session on the driver thread runs the call's
+     * inferences inside the call and never waits), its resolved driver ratio is above 0 and the
+     * call requests a Streamed output (requests_stream(): a Streamed output slot with `shape[1]`
+     * above 0, in its ring dtype). A call that requests none (a push, a sink's process, a multi
+     * form that pops nothing) never waits in an ordinary entry; its chunks are collected by later
+     * calls. Whether an inference thread is inside its loop does not matter: the wait is bounded
+     * by its deadline, and a host thread that pumps anira_inference_thread_execute may complete
+     * the chunks meanwhile. Loads the output counts of the call.
      *
      * @param outputs One tensor per output slot
      * @return Whether the call waits

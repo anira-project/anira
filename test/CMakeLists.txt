@@ -239,6 +239,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_HandlerTensor.cpp
 	abi/test_HandlerWait.cpp
 	abi/test_DriverRatio.cpp
+	abi/test_Execution.cpp
 	abi/test_DriverWait.cpp
 	abi/test_InstanceDispatch.cpp
 	abi/test_PlanTable.cpp

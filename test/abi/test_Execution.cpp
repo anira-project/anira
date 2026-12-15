@@ -1,0 +1,1438 @@
+// The execution of a Hard contract (#266): ANIRA_EXECUTION_WORKER, the default, runs a handler's
+// inferences on the inference threads; ANIRA_EXECUTION_INLINE runs them on the driver thread,
+// inside the Hard entry that completes the hop, on an executor of the handler's own, without the
+// latency's queue term. Its surface (the C setter and getter, the contract file's key,
+// anira::Hard), what an inline prepare builds (own_executors, a load without shared slots, the
+// pass on the preparing thread, the resolved driver_ratio, the hooks' bits, the Warning for an
+// engine without the real-time promise), and the stream: every inference inside its call, in
+// order, every pre_process of a call before its inferences, the same samples as worker's at a
+// latency without the queue term, no miss under any block sequence of the range, no clock read
+// and no wait on the success path. Counts, orders, exact streams and thread identities; never a
+// time.
+#include <anira/abi/config.h>
+#include <anira/abi/context.h>
+#include <anira/abi/engine.h>
+#include <anira/abi/enums.h>
+#include <anira/abi/export.h>
+#include <anira/abi/handler.h>
+#include <anira/abi/lifecycle.h>
+#include <anira/abi/processor.h>
+#include <anira/abi/status.h>
+#include <anira/abi/tensor.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <anira/anira.hpp>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../../extras/models/model_files.h"
+#include "../support/log_record_collector.h"
+#include "float_face.h"
+#include "handler_support.h"
+#include "scheduler/InferenceThread.h"
+#include "scheduler/SessionElement.h"
+
+namespace {
+
+using anira_test::Context;
+using anira_test::explicit_contract;
+using anira_test::Handler;
+using anira_test::k_block;
+using anira_test::k_custom;
+using anira_test::k_rate;
+using anira_test::mono_stream_model;
+
+/// A C engine under anira.v2.custom: the pass-through (output i a copy of input i) that records
+/// what anira tells it. The load's shared slots and the prepares' own_executors and flags (control
+/// thread); per call whether it ran on the thread the test names as its driver thread, on the
+/// handler's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR, instance 0), and the resets. Its
+/// descriptor's flags are the constructor's (ANIRA_ENGINE_FLAG_REALTIME_SAFE by default: the
+/// body allocates, locks and blocks on nothing). Declared before the Handler that runs it.
+class RecordingEngine {
+public:
+    explicit RecordingEngine(uint32_t flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE) : m_flags(flags) {}
+    ~RecordingEngine() { anira_custom_engine_destroy(m_engine); }
+    RecordingEngine(const RecordingEngine&) = delete;
+    RecordingEngine& operator=(const RecordingEngine&) = delete;
+    RecordingEngine(RecordingEngine&&) = delete;
+    RecordingEngine& operator=(RecordingEngine&&) = delete;
+
+    /// The engine object, created under anira.v2.custom on the first call.
+    anira_custom_engine* engine() {
+        if (m_engine == nullptr) {
+            anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+            desc.user_data = this;
+            desc.flags = m_flags;
+            desc.process = process_slot;
+            desc.reset = reset_slot;
+            desc.load = load_slot;
+            desc.prepare = prepare_slot;
+            anira_error err = ANIRA_ERROR_INIT;
+            EXPECT_EQ(anira_custom_engine_create(k_custom, &desc, &m_engine, &err), ANIRA_OK)
+                << err.message;
+        }
+        return m_engine;
+    }
+
+    /// The calls of the stream run from here on: the thread the test drives from.
+    void expect_driver(std::thread::id driver) noexcept { m_driver = driver; }
+
+    bool m_refuse_own_executor = false;  ///< prepare refuses own_executors 1 (NOT_SUPPORTED)
+
+    std::mutex m_book;                           ///< the control thread's records below
+    std::vector<uint32_t> m_instances_seen;      ///< anira_engine_load_info.instances per load
+    std::vector<uint32_t> m_own_executors_seen;  ///< anira_prepare_info.own_executors per prepare
+    std::vector<uint32_t> m_flags_seen;          ///< anira_prepare_info.flags per prepare
+
+    std::atomic<int> m_calls{0};             ///< process calls
+    std::atomic<int> m_own_calls{0};         ///< with ANIRA_ENGINE_CALL_OWN_EXECUTOR, instance 0
+    std::atomic<int> m_off_driver_calls{0};  ///< on another thread than expect_driver's
+    std::atomic<int> m_resets{0};
+
+private:
+    static anira_status ANIRA_CALL process_slot(const anira_engine_ctx* ctx,
+                                                void* /*prepared*/,
+                                                void* user_data) noexcept {
+        auto* self = static_cast<RecordingEngine*>(user_data);
+        self->m_calls.fetch_add(1);
+        if ((ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) != 0U && ctx->instance == 0) {
+            self->m_own_calls.fetch_add(1);
+        }
+        if (std::this_thread::get_id() != self->m_driver) { self->m_off_driver_calls.fetch_add(1); }
+        return anira_test::passthrough(*ctx);
+    }
+
+    static void ANIRA_CALL reset_slot(const anira_engine_ctx* /*ctx*/,
+                                      void* /*prepared*/,
+                                      void* user_data) noexcept {
+        static_cast<RecordingEngine*>(user_data)->m_resets.fetch_add(1);
+    }
+
+    static anira_status ANIRA_CALL load_slot(const anira_engine_load_info* info,
+                                             void* user_data,
+                                             void** /*out_loaded*/) noexcept {
+        auto* self = static_cast<RecordingEngine*>(user_data);
+        const std::scoped_lock lock(self->m_book);
+        self->m_instances_seen.push_back(info->instances);
+        return ANIRA_OK;
+    }
+
+    static anira_status ANIRA_CALL prepare_slot(const anira_prepare_info* info,
+                                                void* /*loaded*/,
+                                                void* user_data,
+                                                void** /*out_prepared*/) noexcept {
+        auto* self = static_cast<RecordingEngine*>(user_data);
+        const std::scoped_lock lock(self->m_book);
+        self->m_own_executors_seen.push_back(info->own_executors);
+        self->m_flags_seen.push_back(info->flags);
+        if (self->m_refuse_own_executor && info->own_executors != 0U) {
+            return ANIRA_ERROR_NOT_SUPPORTED;
+        }
+        return ANIRA_OK;
+    }
+
+    uint32_t m_flags;
+    std::thread::id m_driver = std::this_thread::get_id();
+    anira_custom_engine* m_engine = nullptr;
+};
+
+/// A Hard contract over `block`-sample host blocks of the mono stream at k_rate, an explicit 5 ms
+/// budget without a warm-up, in `execution`.
+anira::ContractHandle contract_of(anira_execution execution,
+                                  uint32_t block = k_block,
+                                  double driver_ratio = ANIRA_DRIVER_RATIO_AUTO) {
+    anira::ContractHandle contract = explicit_contract(block, k_rate, ANIRA_MISS_ZEROS);
+    contract.hard_execution(execution);
+    contract.hard_driver_ratio(driver_ratio);
+    return contract;
+}
+
+/// The plan rows of a prepared handler.
+std::vector<anira_plan_info> rows_of(const anira_handler* handler) {
+    const anira_plan_report* report = anira_handler_plan_report(handler);
+    EXPECT_NE(report, nullptr);
+    uint32_t count = anira_plan_report_num_plans(report);
+    std::vector<anira_plan_info> rows(count);
+    EXPECT_EQ(anira_plan_report_plans(report, sizeof(anira_plan_info), &count, rows.data()),
+              ANIRA_OK);
+    return rows;
+}
+
+/// One block through anira_handler_process, in place, on the mono stream; the status.
+anira_status process_inplace(anira_handler* handler, std::vector<float>& block) {
+    const std::array<float*, 1> planes{block.data()};
+    const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+    size_t delivered = 0;
+    return anira_handler_process(handler, &io, 0, &io, 0, &delivered);
+}
+
+/// The samples `count` after `first` of a ramp that never repeats a value in a test's length.
+std::vector<float> ramp_from(size_t first, size_t count) {
+    std::vector<float> out(count);
+    for (size_t i = 0; i < count; ++i) { out[i] = static_cast<float>(first + i + 1) / 65536.0F; }
+    return out;
+}
+
+/// Streams `blocks` (sample counts, in order) through an inline handler's ordinary process call
+/// and checks every call: ANIRA_OK (never a miss), every output sample the input delayed by the
+/// handler's reported latency. Returns the engine calls each process call made.
+std::vector<int> stream_inline(anira_handler* handler,
+                               RecordingEngine& engine,
+                               std::span<const size_t> blocks) {
+    anira_test::DelayLine line(anira_handler_get_latency(handler, 0));
+    std::vector<int> calls;
+    calls.reserve(blocks.size());
+    size_t position = 0;
+    for (size_t call = 0; call < blocks.size(); ++call) {
+        std::vector<float> block = ramp_from(position, blocks[call]);
+        position += blocks[call];
+        const std::vector<float> expected = line.next(block);
+        const int before = engine.m_calls.load();
+        EXPECT_EQ(process_inplace(handler, block), ANIRA_OK) << "call " << call;
+        calls.push_back(engine.m_calls.load() - before);
+        for (size_t i = 0; i < block.size(); ++i) {
+            if (block[i] != expected[i]) {
+                ADD_FAILURE() << "call " << call << " of " << blocks.size() << ", sample " << i
+                              << ": " << block[i] << ", expected " << expected[i];
+                return calls;
+            }
+        }
+    }
+    return calls;
+}
+
+/// A record of the order of a processor's phases across the calls of one stream: 'P' for a
+/// pre_process, 'I' for a before_inference. Written on the driver thread alone under inline.
+struct PhaseLog {
+    std::array<char, 4096> m_events{};
+    std::atomic<size_t> m_size{0};
+
+    void add(char event) noexcept {
+        const size_t at = m_size.fetch_add(1);
+        if (at < m_events.size()) { m_events[at] = event; }
+    }
+    std::string str() const { return {m_events.data(), std::min(m_size.load(), m_events.size())}; }
+};
+
+anira_status ANIRA_CALL logged_pre_process(const anira_processor_ctx* ctx,
+                                           void* /*prepared*/,
+                                           void* user_data) noexcept {
+    static_cast<PhaseLog*>(user_data)->add('P');
+    return anira_processor_default_pre_process(ctx);
+}
+
+anira_status ANIRA_CALL logged_before_inference(const anira_processor_ctx* /*ctx*/,
+                                                void* /*prepared*/,
+                                                void* user_data) noexcept {
+    static_cast<PhaseLog*>(user_data)->add('I');
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL quiet_hook(const anira_processor_ctx* /*ctx*/,
+                                   void* /*prepared*/,
+                                   void* /*user_data*/) noexcept {
+    return ANIRA_OK;
+}
+
+/// A processor whose pre_process (the default fill) and before_inference log into `log`, every
+/// phase promised real-time.
+anira_processor_desc logging_processor(PhaseLog& log) {
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &log;
+    processor.pre_process = logged_pre_process;
+    processor.before_inference = logged_before_inference;
+    processor.realtime_phases =
+        ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS) | ANIRA_PHASE_BIT(ANIRA_PHASE_POST_PROCESS) |
+        ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE) |
+        ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE) | ANIRA_PHASE_BIT(ANIRA_PHASE_RESET);
+    return processor;
+}
+
+/// A processor that fills both inference hooks (doing nothing) with the bits `realtime_phases`.
+anira_processor_desc hook_processor(uint32_t realtime_phases) {
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.before_inference = quiet_hook;
+    processor.after_inference = quiet_hook;
+    processor.realtime_phases = realtime_phases;
+    return processor;
+}
+
+constexpr uint32_t k_hook_bits =
+    ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE) | ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE);
+
+/// A pass-through whose process allocates (and frees) on every call: real-time unsafe on purpose.
+class AllocatingEngine : public anira_test::GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        auto* volatile scratch = new (std::nothrow) int(1);
+        delete scratch;
+        return anira_test::passthrough(ctx);
+    }
+};
+
+/// Output 0 a copy of input 0; output 1 (Static, one element) the block's peak, max |x|.
+class PeakEngine : public anira_test::GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* in = anira_tensor_data_f32(&ctx.inputs[0]);
+        float* out = anira_tensor_data_f32(&ctx.outputs[0]);
+        float* peak = anira_tensor_data_f32(&ctx.outputs[1]);
+        if (in == nullptr || out == nullptr || peak == nullptr) {
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        float largest = 0.0F;
+        for (size_t i = 0; i < anira_test::elements_of(ctx.inputs[0]); ++i) {
+            out[i] = in[i];
+            largest = std::max(largest, std::abs(in[i]));
+        }
+        peak[0] = largest;
+        return ANIRA_OK;
+    }
+};
+
+/// Input 0 the stream, input 1 the State pair's input half; output 0 the stream plus the
+/// state's first value, output 1 the State output half: that value plus one. The state counts the
+/// inferences of the stream since it started.
+class CountingStateEngine : public anira_test::GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* in = anira_tensor_data_f32(&ctx.inputs[0]);
+        const float* state_in = anira_tensor_data_f32(&ctx.inputs[1]);
+        float* out = anira_tensor_data_f32(&ctx.outputs[0]);
+        float* state_out = anira_tensor_data_f32(&ctx.outputs[1]);
+        if (in == nullptr || state_in == nullptr || out == nullptr || state_out == nullptr) {
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t i = 0; i < anira_test::elements_of(ctx.inputs[0]); ++i) {
+            out[i] = in[i] + state_in[0];
+        }
+        state_out[0] = state_in[0] + 1.0F;
+        return ANIRA_OK;
+    }
+};
+
+/// Output 0 a copy of input 0 (hop 512); output 1 (hop 256) every second sample of it.
+class DecimatingEngine : public anira_test::GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const float* in = anira_tensor_data_f32(&ctx.inputs[0]);
+        float* out = anira_tensor_data_f32(&ctx.outputs[0]);
+        float* half = anira_tensor_data_f32(&ctx.outputs[1]);
+        if (in == nullptr || out == nullptr || half == nullptr) {
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t i = 0; i < anira_test::elements_of(ctx.inputs[0]); ++i) { out[i] = in[i]; }
+        for (size_t i = 0; i < anira_test::elements_of(ctx.outputs[1]); ++i) {
+            half[i] = in[2 * i];
+        }
+        return ANIRA_OK;
+    }
+};
+
+/// mono_stream_model() with a Static output "peak" of one element.
+anira::ModelConfig peak_model() {
+    anira::ModelConfig model = mono_stream_model();
+    model.output(anira_test::static_tensor("peak", {1}));
+    return model;
+}
+
+/// mono_stream_model() with a declared State pair of two elements, inputs [in, state_in] and
+/// outputs [out, state_out].
+anira::ModelConfig counting_state_model() {
+    anira::ModelConfig model = mono_stream_model();
+    anira::TensorSpec state_in("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_in.axis(0, ANIRA_AXIS_ANY, 2);
+    EXPECT_EQ(anira_tensor_spec_set_state_source(state_in.native(), "state_out"), ANIRA_OK);
+    anira::TensorSpec state_out("state_out", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
+    state_out.axis(0, ANIRA_AXIS_ANY, 2);
+    model.input(state_in);
+    model.output(state_out);
+    return model;
+}
+
+/// mono_stream_model() with a second Streamed output "half" of a fixed window of 256: one hop of
+/// input gives 512 samples of "out" and 256 of "half".
+anira::ModelConfig two_hops_model() {
+    anira::ModelConfig model = mono_stream_model();
+    model.output(anira_test::stream_tensor("half", 1, k_block / 2, k_block / 2));
+    return model;
+}
+
+/// A processor whose pre_process fails (ANIRA_ERROR_ENGINE) at its call `m_at` (0 the first),
+/// the default fill run first so the input rings stay aligned.
+struct FailingPreProcess {
+    int m_at = -1;
+    std::atomic<int> m_seen{0};
+};
+
+anira_status ANIRA_CALL failing_pre_process(const anira_processor_ctx* ctx,
+                                            void* /*prepared*/,
+                                            void* user_data) noexcept {
+    auto* failing = static_cast<FailingPreProcess*>(user_data);
+    const anira_status filled = anira_processor_default_pre_process(ctx);
+    if (failing->m_seen.fetch_add(1) == failing->m_at) { return ANIRA_ERROR_ENGINE; }
+    return filled;
+}
+/// A before_inference that calls anira_handler_reset on `m_handler` at its inference `m_at` (0
+/// the first), on the driver thread inside the call: a reset from a hook.
+struct ResettingHook {
+    anira_handler* m_handler = nullptr;
+    int m_at = -1;
+    std::atomic<int> m_seen{0};
+};
+
+anira_status ANIRA_CALL resetting_before_inference(const anira_processor_ctx* /*ctx*/,
+                                                   void* /*prepared*/,
+                                                   void* user_data) noexcept {
+    auto* hook = static_cast<ResettingHook*>(user_data);
+    if (hook->m_seen.fetch_add(1) == hook->m_at) { anira_handler_reset(hook->m_handler); }
+    return ANIRA_OK;
+}
+
+/// The death-test style for one scope, the one before restored at its end: a later death test of
+/// the binary runs in the style it was given.
+class DeathTestStyle {
+public:
+    explicit DeathTestStyle(const char* style) : m_before(GTEST_FLAG_GET(death_test_style)) {
+        GTEST_FLAG_SET(death_test_style, style);
+    }
+    ~DeathTestStyle() { GTEST_FLAG_SET(death_test_style, m_before); }
+    DeathTestStyle(const DeathTestStyle&) = delete;
+    DeathTestStyle& operator=(const DeathTestStyle&) = delete;
+    DeathTestStyle(DeathTestStyle&&) = delete;
+    DeathTestStyle& operator=(DeathTestStyle&&) = delete;
+
+private:
+    std::string m_before;
+};
+
+/// A processor of that before_inference alone, promised real-time.
+anira_processor_desc resetting_processor(ResettingHook& hook) {
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    processor.user_data = &hook;
+    processor.before_inference = resetting_before_inference;
+    processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE);
+    return processor;
+}
+
+}  // namespace
+
+// ---- the surface -------------------------------------------------------------------------------
+
+TEST(AbiExecution, TheContractSaysWorkerUntilSetInline) {
+    anira_contract* contract = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_contract_create_hard(k_block, k_block, k_rate, &contract, &err), ANIRA_OK)
+        << err.message;
+    anira_execution execution = ANIRA_EXECUTION_FORCE32;
+    ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
+    EXPECT_EQ(execution, ANIRA_EXECUTION_WORKER) << "never set: the default";
+    for (const anira_execution value : {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_WORKER}) {
+        EXPECT_EQ(anira_contract_hard_set_execution(contract, value), ANIRA_OK);
+        ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
+        EXPECT_EQ(execution, value) << "the getter returns what was stored";
+    }
+    ASSERT_EQ(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE), ANIRA_OK);
+    for (const auto value : {2, 3, 7, -1}) {
+        EXPECT_EQ(anira_contract_hard_set_execution(contract, static_cast<anira_execution>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
+        EXPECT_EQ(execution, ANIRA_EXECUTION_INLINE) << "a refusal stores nothing";
+    }
+    EXPECT_EQ(anira_contract_hard_set_execution(nullptr, ANIRA_EXECUTION_INLINE),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_execution(contract, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_execution(nullptr, &execution), ANIRA_ERROR_INVALID_ARGUMENT);
+    anira_contract_destroy(contract);
+
+    anira_contract* async = nullptr;
+    ASSERT_EQ(anira_contract_create_async(&async, &err), ANIRA_OK) << err.message;
+    EXPECT_EQ(anira_contract_hard_set_execution(async, ANIRA_EXECUTION_INLINE),
+              ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_hard_execution(async, &execution), ANIRA_ERROR_WRONG_CONTRACT);
+    anira_contract_destroy(async);
+}
+
+TEST(AbiExecution, AContractFileSpellsItAsAWord) {
+    const auto execution_of = [](const std::string& entry, anira_status expected = ANIRA_OK) {
+        std::string text = R"({"hard": {"budget": {"ms": 5}, "warmup": "none")";
+        if (!entry.empty()) { text += ", " + entry; }
+        text += "}}";
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        const anira_status status =
+            anira_contract_from_json(text.c_str(), text.size(), &contract, &err);
+        EXPECT_EQ(status, expected) << entry << ": " << err.message;
+        anira_execution execution = ANIRA_EXECUTION_FORCE32;
+        if (contract != nullptr) {
+            EXPECT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
+        }
+        anira_contract_destroy(contract);
+        return execution;
+    };
+    EXPECT_EQ(execution_of(""), ANIRA_EXECUTION_WORKER) << "an absent key is the default";
+    EXPECT_EQ(execution_of(R"("execution": "worker")"), ANIRA_EXECUTION_WORKER);
+    EXPECT_EQ(execution_of(R"("execution": "inline")"), ANIRA_EXECUTION_INLINE);
+    for (const char* refused :
+         {R"("execution": "auto")", R"("execution": "Inline")", R"("execution": 1)"}) {
+        EXPECT_EQ(execution_of(refused, ANIRA_ERROR_JSON), ANIRA_EXECUTION_FORCE32) << refused;
+    }
+}
+
+TEST(AbiExecution, TheCppContractCarriesIt) {
+    EXPECT_EQ(anira::Hard{}.execution, ANIRA_EXECUTION_WORKER);
+    const anira::ContractHandle worker(
+        anira::Hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate});
+    EXPECT_EQ(worker.hard().execution, ANIRA_EXECUTION_WORKER);
+    anira::Hard hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate};
+    hard.execution = ANIRA_EXECUTION_INLINE;
+    const anira::ContractHandle forced(hard);
+    EXPECT_EQ(forced.hard().execution, ANIRA_EXECUTION_INLINE) << "the read-back";
+    anira::ContractHandle set(
+        anira::Hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate});
+    set.hard_execution(ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(set.hard().execution, ANIRA_EXECUTION_INLINE);
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange) an unknown value on purpose
+    EXPECT_THROW(set.hard_execution(static_cast<anira_execution>(7)), anira::Error);
+}
+
+// ---- what an inline prepare builds -------------------------------------------------------------
+
+// The driver ratio left to the execution resolves to 0.5 under inline and to 0 under worker; an
+// explicit share is kept as it is, under either.
+TEST(AbiExecution, TheDriverRatioResolvesWithTheExecution) {
+    const Context context(0);
+    const auto resolved = [&context](anira_execution execution, double ratio) {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        EXPECT_EQ(handler.prepare(contract_of(execution, k_block, ratio)), ANIRA_OK)
+            << handler.m_err.message;
+        return anira_handler_get_driver_ratio(handler.m_handler);
+    };
+    EXPECT_EQ(resolved(ANIRA_EXECUTION_INLINE, ANIRA_DRIVER_RATIO_AUTO), 0.5);
+    EXPECT_EQ(resolved(ANIRA_EXECUTION_WORKER, ANIRA_DRIVER_RATIO_AUTO), 0.0);
+    EXPECT_EQ(resolved(ANIRA_EXECUTION_INLINE, 0.25), 0.25);
+    EXPECT_EQ(resolved(ANIRA_EXECUTION_INLINE, 0.0), 0.0);
+    EXPECT_EQ(resolved(ANIRA_EXECUTION_INLINE, 1.0), 1.0);
+}
+
+// The engine of a stateless inline handler builds one executor of its own over a load without a
+// shared slot (anira_prepare_info.own_executors 1, no ANIRA_PREPARE_EXCLUSIVE, instances 0), and
+// is never reset; a stateful one's prepare carries ANIRA_PREPARE_EXCLUSIVE beside it, and its
+// engine is reset once per stream, at the stream's first inference. A worker handler of a
+// stateless model runs on the shared slots (own_executors 0).
+TEST(AbiExecution, AnInlineHandlerBuildsOneExecutorOfItsOwn) {
+    const Context context(0);
+    {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0}))
+            << "no shared slot an inline handler would never use";
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
+        EXPECT_EQ(engine.m_flags_seen, (std::vector<uint32_t>{0})) << "stateless: no EXCLUSIVE";
+        const std::array<size_t, 8>
+            blocks{k_block, k_block, k_block, k_block, k_block, k_block, k_block, k_block};
+        stream_inline(handler.m_handler, engine, blocks);
+        anira_handler_reset(handler.m_handler);
+        stream_inline(handler.m_handler, engine, blocks);
+        EXPECT_EQ(engine.m_calls.load(), 16);
+        EXPECT_EQ(engine.m_own_calls.load(), 16) << "every call on the own executor, instance 0";
+        EXPECT_EQ(engine.m_resets.load(), 0) << "a stateless model's engine is never reset";
+    }
+    {
+        RecordingEngine engine;
+        anira::ModelConfig model = mono_stream_model();
+        model.state(ANIRA_MODEL_STATEFUL);
+        Handler handler(context, model, {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{0}));
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{1}));
+        EXPECT_EQ(engine.m_flags_seen, (std::vector<uint32_t>{ANIRA_PREPARE_EXCLUSIVE}));
+        const std::array<size_t, 4> blocks{k_block, k_block, k_block, k_block};
+        stream_inline(handler.m_handler, engine, blocks);
+        EXPECT_EQ(engine.m_resets.load(), 1) << "the stream's first inference";
+        anira_handler_reset(handler.m_handler);
+        stream_inline(handler.m_handler, engine, blocks);
+        EXPECT_EQ(engine.m_resets.load(), 2) << "the new stream's first inference";
+        EXPECT_EQ(engine.m_own_calls.load(), 8);
+    }
+    {
+        const Context pool(2);
+        RecordingEngine engine;
+        Handler handler(pool, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(engine.m_own_executors_seen, (std::vector<uint32_t>{0}));
+        EXPECT_EQ(engine.m_instances_seen, (std::vector<uint32_t>{2})) << "the model's two slots";
+    }
+}
+
+// An engine that builds no executor of its own refuses own_executors 1, and the inline prepare
+// fails with its status; a worker handler of the same stateless model prepares.
+TEST(AbiExecution, AnEngineThatBuildsNoOwnExecutorFailsTheInlinePrepare) {
+    const Context context(2);
+    RecordingEngine engine;
+    engine.m_refuse_own_executor = true;
+    Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+    EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_ERROR_NOT_SUPPORTED)
+        << handler.m_err.message;
+    EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << handler.m_err.message;
+}
+
+// A filled inference hook runs on the driver thread under inline, so it needs its bit in
+// realtime_phases there (ANIRA_ERROR_CONFIG naming the phase); under worker it needs none.
+TEST(AbiExecution, AnInlineHookNeedsItsRealtimeBit) {
+    const Context context(2);
+    RecordingEngine engine;
+    const std::array<anira_processor_desc, 1> unpromised{hook_processor(0)};
+    Handler handler(context, mono_stream_model(), {}, unpromised, engine.engine());
+    EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_ERROR_CONFIG);
+    const std::string message = handler.m_err.message;
+    EXPECT_NE(message.find("before_inference"), std::string::npos) << message;
+    EXPECT_NE(message.find("ANIRA_EXECUTION_INLINE"), std::string::npos) << message;
+    EXPECT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << handler.m_err.message;
+
+    RecordingEngine promising;
+    const std::array<anira_processor_desc, 1> promised{hook_processor(k_hook_bits)};
+    Handler kept(context, mono_stream_model(), {}, promised, promising.engine());
+    EXPECT_EQ(kept.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK) << kept.m_err.message;
+}
+
+// Forced inline runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, with one Warning that
+// names the plan; an engine with the promise gets none.
+TEST(AbiExecution, AnUnpromisedEngineRunsInlineWithAWarning) {
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
+    {
+        RecordingEngine engine(/*flags=*/0);
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "without ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0",
+                                            "native"),
+                  1U);
+#endif
+        const std::array<size_t, 4> blocks{k_block, k_block, k_block, k_block};
+        stream_inline(handler.m_handler, engine, blocks);
+        EXPECT_EQ(engine.m_own_calls.load(), 4) << "it runs all the same";
+    }
+    {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "without ANIRA_ENGINE_FLAG_REALTIME_SAFE",
+                                            "native"),
+                  0U);
+    }
+}
+
+// An inline handler's add_variant names the added plans whose engine does not promise
+// ANIRA_ENGINE_FLAG_REALTIME_SAFE, in the prepare's record opened by the entry's name; a promising
+// engine's add, and a worker handler's, write none.
+TEST(AbiExecution, AnAddedVariantNamesItsUnpromisedEngines) {
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
+    const anira::ModelConfig variant = mono_stream_model();
+    const auto added_records = [&context, &variant](uint32_t flags,
+                                                    anira_execution execution) -> size_t {
+        RecordingEngine engine(flags);
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        EXPECT_EQ(handler.prepare(contract_of(execution)), ANIRA_OK) << handler.m_err.message;
+        anira_test::RecordCollector collector;
+        uint32_t index = 0;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_handler_add_variant(handler.m_handler, variant.native(), &index, &err),
+                  ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(index, 1U);
+        return anira_test::count_records(collector,
+                                         "anira_handler_add_variant: execution inline on an engine "
+                                         "without ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 1 (",
+                                         "native");
+    };
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(added_records(0, ANIRA_EXECUTION_INLINE), 1U);
+#endif
+    EXPECT_EQ(added_records(ANIRA_ENGINE_FLAG_REALTIME_SAFE, ANIRA_EXECUTION_INLINE), 0U);
+    EXPECT_EQ(added_records(0, ANIRA_EXECUTION_WORKER), 0U);
+}
+
+// An inline handler needs no inference thread: on a context without a pool its measured prepare
+// runs the warm-up pass on the preparing thread (every engine call there), and the plan's row has
+// the figure; a context with a pool starts no inference thread for it.
+TEST(AbiExecution, AnInlinePrepareMeasuresOnThePreparingThread) {
+    {
+        const Context context(0);
+        RecordingEngine engine;
+        engine.expect_driver(std::this_thread::get_id());
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        anira::Hard hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate};
+        hard.execution = ANIRA_EXECUTION_INLINE;
+        ASSERT_EQ(handler.prepare(anira::ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
+        EXPECT_GT(engine.m_calls.load(), 0) << "the pass ran";
+        EXPECT_EQ(engine.m_off_driver_calls.load(), 0) << "every pass inference on this thread";
+        EXPECT_EQ(engine.m_own_calls.load(), engine.m_calls.load());
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        ASSERT_EQ(rows.size(), 1U);
+        const anira_plan_info& row = rows[0];
+        EXPECT_NE(row.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_NONE));
+        EXPECT_GT(row.measured_ms, 0.0);
+        EXPECT_EQ(row.rt_parallel, 1U);
+        const std::array<size_t, 4> blocks{k_block, k_block, k_block, k_block};
+        stream_inline(handler.m_handler, engine, blocks);
+        EXPECT_EQ(engine.m_off_driver_calls.load(), 0);
+    }
+    {
+        // The pool of this context, natively, would be started by a worker prepare. The core is
+        // freed first, so no inference thread of an earlier test of the binary runs.
+        ASSERT_TRUE(anira_test::fresh_core());
+        ASSERT_EQ(anira::scheduler::InferenceThread::get_num_loop_active(), 0U);
+        const Context context(2);
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira::scheduler::InferenceThread::get_num_loop_active(), 0U)
+            << "no inference thread was started for an inline handler";
+    }
+}
+
+// ---- the stream --------------------------------------------------------------------------------
+
+// The differential: the same input through a worker handler and a forced-inline one gives the
+// same samples, each at its own latency, and the two latencies differ by the queue term (one
+// host block at this budget: 5 ms of a 10.7 ms block). Inline returns ANIRA_OK from the first
+// call on, never ANIRA_MISSED, and every engine call ran on the driver thread, on the own executor.
+TEST(AbiExecution, InlineGivesWorkersStreamWithoutTheQueueTerm) {
+    constexpr size_t k_blocks = 32;
+    std::vector<float> input;
+    for (size_t call = 0; call < k_blocks; ++call) {
+        const std::vector<float> block = ramp_from(call * k_block, k_block);
+        input.insert(input.end(), block.begin(), block.end());
+    }
+    const auto run = [&input](anira_execution execution, size_t& latency) {
+        // A worker stream waits for each block's inference (ANIRA_WAIT_FOREVER) so that no block
+        // misses; an inline one calls the ordinary entry on a context without a pool.
+        const bool worker = execution == ANIRA_EXECUTION_WORKER;
+        const Context context(worker ? 2 : 0);
+        RecordingEngine engine;
+        engine.expect_driver(std::this_thread::get_id());
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        EXPECT_EQ(handler.prepare(contract_of(execution)), ANIRA_OK) << handler.m_err.message;
+        latency = anira_handler_get_latency(handler.m_handler, 0);
+        std::vector<float> output;
+        for (size_t call = 0; call < k_blocks; ++call) {
+            std::vector<float> block(
+                input.begin() + static_cast<std::ptrdiff_t>(call * k_block),
+                input.begin() + static_cast<std::ptrdiff_t>((call + 1) * k_block));
+            const std::array<float*, 1> planes{block.data()};
+            const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+            size_t delivered = 0;
+            const anira_status status =
+                worker ? anira_handler_process_wait(handler.m_handler,
+                                                    &io,
+                                                    0,
+                                                    &io,
+                                                    0,
+                                                    &delivered,
+                                                    ANIRA_WAIT_FOREVER)
+                       : anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+            EXPECT_EQ(status, ANIRA_OK) << "call " << call;
+            output.insert(output.end(), block.begin(), block.end());
+        }
+        if (!worker) {
+            EXPECT_EQ(engine.m_calls.load(), static_cast<int>(k_blocks));
+            EXPECT_EQ(engine.m_off_driver_calls.load(), 0) << "every call on the driver thread";
+            EXPECT_EQ(engine.m_own_calls.load(), static_cast<int>(k_blocks));
+        }
+        return output;
+    };
+    size_t worker_latency = 0;
+    size_t inline_latency = 0;
+    const std::vector<float> by_worker = run(ANIRA_EXECUTION_WORKER, worker_latency);
+    const std::vector<float> by_inline = run(ANIRA_EXECUTION_INLINE, inline_latency);
+    EXPECT_EQ(inline_latency, 0U) << "a block of one hop: no buffer-adaptation delay either";
+    EXPECT_EQ(worker_latency - inline_latency, k_block) << "the queue term, one host block";
+    ASSERT_EQ(by_worker.size(), input.size());
+    ASSERT_EQ(by_inline.size(), input.size());
+    for (size_t n = 0; n < input.size(); ++n) {
+        const float worker_expected = n >= worker_latency ? input[n - worker_latency] : 0.0F;
+        const float inline_expected = n >= inline_latency ? input[n - inline_latency] : 0.0F;
+        ASSERT_EQ(by_worker[n], worker_expected) << "worker, sample " << n;
+        ASSERT_EQ(by_inline[n], inline_expected) << "inline, sample " << n;
+    }
+}
+
+// Through the ordinary entry, for host blocks of 1/4, 1, 3/2 and 4 hops: the engine runs every
+// inference the call completes, inside the call (one call in four; one; one or two; four), the
+// latency is the buffer adaptation's alone, (q - 1) / q hops, and every block is delivered.
+TEST(AbiExecution, ACallRunsTheInferencesItCompletes) {
+    struct Case {
+        size_t m_block;
+        size_t m_latency;
+        std::vector<int> m_calls;  ///< engine calls per process call, the pattern repeating
+    };
+    const std::array<Case, 4> cases{{
+        {.m_block = k_block / 4, .m_latency = 3 * k_block / 4, .m_calls = {0, 0, 0, 1}},
+        {.m_block = k_block, .m_latency = 0, .m_calls = {1}},
+        {.m_block = 3 * k_block / 2, .m_latency = k_block / 2, .m_calls = {1, 2}},
+        {.m_block = 4 * k_block, .m_latency = 0, .m_calls = {4}},
+    }};
+    const Context context(0);
+    for (const Case& c : cases) {
+        RecordingEngine engine;
+        engine.expect_driver(std::this_thread::get_id());
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(
+            handler.prepare(contract_of(ANIRA_EXECUTION_INLINE, static_cast<uint32_t>(c.m_block))),
+            ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), c.m_latency)
+            << "block " << c.m_block;
+        const std::vector<size_t> blocks(16, c.m_block);
+        const std::vector<int> calls = stream_inline(handler.m_handler, engine, blocks);
+        for (size_t call = 0; call < calls.size(); ++call) {
+            EXPECT_EQ(calls[call], c.m_calls[call % c.m_calls.size()])
+                << "block " << c.m_block << ", call " << call;
+        }
+        EXPECT_EQ(engine.m_off_driver_calls.load(), 0) << "block " << c.m_block;
+    }
+}
+
+// Every pre_process of a call runs before its inferences (as under worker): a block of four hops
+// forms four chunks, then runs four inferences.
+TEST(AbiExecution, ACallFormsEveryChunkBeforeItsInferences) {
+    const Context context(0);
+    RecordingEngine engine;
+    PhaseLog log;
+    const std::array<anira_processor_desc, 1> processors{logging_processor(log)};
+    Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE, 4 * k_block)), ANIRA_OK)
+        << handler.m_err.message;
+    const std::array<size_t, 3> blocks{4 * k_block, 4 * k_block, 4 * k_block};
+    stream_inline(handler.m_handler, engine, blocks);
+    EXPECT_EQ(log.str(), "PPPPIIIIPPPPIIIIPPPPIIII");
+}
+
+// #228's pattern over a range from 1 sample to a hop: no block misses under inline, and every
+// sample is the input at the latency the range reports (P - 1 samples).
+TEST(AbiExecution, AVaryingBlockSequenceNeverMisses) {
+    const Context context(0);
+    RecordingEngine engine;
+    Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+    anira::Hard hard{.host_block_min = 1,
+                     .host_block_max = k_block,
+                     .host_rate = k_rate,
+                     .budget = std::chrono::milliseconds(5)};
+    hard.warmup = ANIRA_WARMUP_NONE;
+    hard.on_miss = ANIRA_MISS_ZEROS;
+    hard.execution = ANIRA_EXECUTION_INLINE;
+    ASSERT_EQ(handler.prepare(anira::ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
+    EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), k_block - 1);
+    const std::array<size_t, 12> pattern{512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3};
+    std::vector<size_t> blocks;
+    for (int round = 0; round < 40; ++round) {
+        blocks.insert(blocks.end(), pattern.begin(), pattern.end());
+    }
+    stream_inline(handler.m_handler, engine, blocks);
+}
+
+// The _wait twins of an inline handler never wait, and need no inference thread: a finite timeout
+// and ANIRA_WAIT_FOREVER deliver the block the call's own inference produced.
+TEST(AbiExecution, TheTwinsOfAnInlineHandlerNeverWait) {
+    const Context context(0);
+    RecordingEngine engine;
+    Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+        << handler.m_err.message;
+    for (const double timeout_ms : {0.0, 5.0, ANIRA_WAIT_FOREVER}) {
+        std::vector<float> block = ramp_from(0, k_block);
+        const std::vector<float> expected = block;
+        const std::array<float*, 1> planes{block.data()};
+        const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+        size_t delivered = 0;
+        EXPECT_EQ(
+            anira_handler_process_wait(handler.m_handler, &io, 0, &io, 0, &delivered, timeout_ms),
+            ANIRA_OK)
+            << timeout_ms;
+        EXPECT_EQ(delivered, k_block);
+        EXPECT_EQ(block, expected) << "latency 0: the call's own inference, " << timeout_ms;
+    }
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK) << "nothing recorded";
+}
+
+// No clock and no wait on inline's success path, by construction and through two seams: a stream
+// chunk is never timed, so the three times of every struct (which a timed inference and a filled
+// hook would write) keep a sentinel across a stream whose processor fills both inference hooks;
+// and no chunk's semaphore is ever called (nobody waited, nobody released).
+TEST(AbiExecution, AnInlineStreamReadsNoClockAndWaitsForNothing) {
+    const Context context(0);
+    RecordingEngine engine;
+    const std::array<anira_processor_desc, 1> processors{hook_processor(k_hook_bits)};
+    Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE, 2 * k_block)), ANIRA_OK)
+        << handler.m_err.message;
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    constexpr int64_t k_sentinel = -7;
+    for (const auto& chunk : session->m_struct_pool) {
+        chunk->m_inference_ns = k_sentinel;
+        chunk->m_before_inference_ns = k_sentinel;
+        chunk->m_after_inference_ns = k_sentinel;
+    }
+    const std::vector<size_t> blocks(16, 2 * k_block);
+    stream_inline(handler.m_handler, engine, blocks);
+    EXPECT_EQ(engine.m_calls.load(), 32);
+    for (const auto& chunk : session->m_struct_pool) {
+        EXPECT_FALSE(chunk->m_timed);
+        EXPECT_EQ(chunk->m_inference_ns, k_sentinel) << "entry " << chunk->m_entry;
+        EXPECT_EQ(chunk->m_before_inference_ns, k_sentinel) << "entry " << chunk->m_entry;
+        EXPECT_EQ(chunk->m_after_inference_ns, k_sentinel) << "entry " << chunk->m_entry;
+        EXPECT_EQ(chunk->m_completion.semaphore().waits(), 0U) << "entry " << chunk->m_entry;
+        EXPECT_EQ(chunk->m_completion.semaphore().releases(), 0U) << "entry " << chunk->m_entry;
+        EXPECT_TRUE(chunk->m_free.load()) << "every chunk collected in its own call";
+    }
+}
+
+// A reset inside a call: a before_inference that calls anira_handler_reset at the second
+// inference of the second call of four hops (outside the thread contract, which allows a hook the
+// [callback-safe] entries alone, but a hook can do it). The rest of that call's chunks are stale:
+// the batch runner does not run them but completes them as zeros at once, so their plan slot's
+// count is back when the call returns (a removal never waits for a next call) and the next call's
+// reclaim frees their structs: no struct of the pool stays taken and nothing is ever dropped, call
+// after call. The call whose block the
+// reset emptied owes the stream that block (the catch-up), which the host's own reset between two
+// calls clears: from there the stream is exact again.
+TEST(AbiExecution, AResetFromAHookLeavesNoChunkBehind) {
+    const Context context(0);
+    RecordingEngine engine;
+    ResettingHook hook;
+    hook.m_at = 5;
+    const std::array<anira_processor_desc, 1> processors{resetting_processor(hook)};
+    Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+    hook.m_handler = handler.m_handler;
+    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE, 4 * k_block)), ANIRA_OK)
+        << handler.m_err.message;
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    const auto all_free = [&session] {
+        return std::ranges::all_of(session->m_struct_pool,
+                                   [](const auto& chunk) { return chunk->m_free.load(); });
+    };
+    std::vector<float> block = ramp_from(0, 4 * k_block);
+    EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+    EXPECT_TRUE(all_free());
+    block = ramp_from(4 * k_block, 4 * k_block);
+    EXPECT_FALSE(ANIRA_FAILED(process_inplace(handler.m_handler, block))) << "the reset's call";
+    EXPECT_EQ(engine.m_calls.load(), 6) << "the reset's chunk ran; the two behind it did not";
+    for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : session->m_plans) {
+        ASSERT_NE(slot, nullptr);
+        EXPECT_EQ(slot->active_chunks(), 0U) << "a stale chunk holds its plan slot past its call";
+    }
+    EXPECT_FALSE(all_free()) << "the call's four chunks are freed by the next call's reclaim";
+    for (size_t call = 0; call < 8; ++call) {
+        block = ramp_from((call + 2) * 4 * k_block, 4 * k_block);
+        EXPECT_FALSE(ANIRA_FAILED(process_inplace(handler.m_handler, block))) << "call " << call;
+        EXPECT_TRUE(all_free()) << "call " << call << ": a struct stayed taken";
+    }
+    EXPECT_EQ(engine.m_calls.load(), 6 + 32) << "every later call ran its four inferences";
+    EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK) << "nothing was dropped";
+    anira_handler_reset(handler.m_handler);
+    const std::vector<size_t> blocks(8, 4 * k_block);
+    stream_inline(handler.m_handler, engine, blocks);
+    EXPECT_TRUE(all_free());
+}
+
+// ---- RealtimeSanitizer's scope ------------------------------------------------------------------
+
+// The engine exemption: an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE that allocates in its
+// process runs clean inline (its call is outside RealtimeSanitizer's scope, the Warning's case);
+// the same engine with the flag is inside the scope, and on an RTSan build the ordinary entry dies
+// at its first inference.
+TEST(AbiExecution, OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope) {
+    const Context context(0);
+    {
+        AllocatingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        const int pass = engine.m_calls.load();
+        for (size_t call = 0; call < 4; ++call) {
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            const std::vector<float> input = block;
+            EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK) << "call " << call;
+            EXPECT_EQ(block, input) << "call " << call;
+        }
+        EXPECT_EQ(engine.m_calls.load(), pass + 4);
+    }
+#ifdef ANIRA_WITH_RTSAN
+    const DeathTestStyle threadsafe("threadsafe");
+    EXPECT_DEATH(
+        {
+            AllocatingEngine engine;
+            engine.m_flags = ANIRA_ENGINE_FLAG_REALTIME_SAFE;
+            Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+            static_cast<void>(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)));
+            std::vector<float> block = ramp_from(0, k_block);
+            static_cast<void>(process_inplace(handler.m_handler, block));
+        },
+        "RealtimeSanitizer");
+#endif
+}
+
+// ---- failures --------------------------------------------------------------------------------
+
+// A failure keeps the stream's contract inline: an engine that fails a call on the driver thread
+// delivers zeros at that chunk's position with ANIRA_ERROR_ENGINE in rt_error; a pre_process that
+// fails completes its chunk as zeros, unrun; a host that pushes and never pops fills the receive
+// ring and the hops behind it are dropped (ANIRA_ERROR_CAPACITY). The stream is exact again behind
+// each.
+TEST(AbiExecution, InlineFailuresKeepTheStreamsContract) {
+    const Context context(0);
+    {
+        anira_test::GateEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        std::vector<float> block = ramp_from(0, k_block);
+        EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+        engine.m_fail_next.store(ANIRA_ERROR_ENGINE);
+        block = ramp_from(k_block, k_block);
+        EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+        anira_test::expect_all(block, 0.0F, "the failed chunk");
+        EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_ERROR_ENGINE);
+        block = ramp_from(2 * k_block, k_block);
+        const std::vector<float> input = block;
+        EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+        EXPECT_EQ(block, input) << "exact behind the failure";
+    }
+    {
+        RecordingEngine engine;
+        FailingPreProcess failing;
+        failing.m_at = 1;
+        anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+        processor.user_data = &failing;
+        processor.pre_process = failing_pre_process;
+        processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS);
+        const std::array<anira_processor_desc, 1> processors{processor};
+        Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        std::vector<float> block = ramp_from(0, k_block);
+        EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+        block = ramp_from(k_block, k_block);
+        EXPECT_FALSE(ANIRA_FAILED(process_inplace(handler.m_handler, block)));
+        anira_test::expect_all(block, 0.0F, "the chunk whose pre_process failed");
+        EXPECT_EQ(engine.m_calls.load(), 1) << "the failed chunk never reached the engine";
+        EXPECT_NE(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
+        block = ramp_from(2 * k_block, k_block);
+        const std::vector<float> input = block;
+        EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+        EXPECT_EQ(block, input) << "exact behind the failure";
+    }
+    {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        // The receive ring holds the pool's two hops: two pushes are collected, two more run and
+        // keep their structs, and the fifth finds no free struct.
+        for (size_t call = 0; call < 5; ++call) {
+            const std::vector<float> block = ramp_from(call * k_block, k_block);
+            const std::array<const float*, 1> planes{block.data()};
+            const anira_tensor in = anira_test::planar_f32(planes.data(), 1, block.size());
+            EXPECT_FALSE(ANIRA_FAILED(anira_handler_push_data(handler.m_handler, &in, 0)));
+        }
+        EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_ERROR_CAPACITY);
+        EXPECT_EQ(engine.m_calls.load(), 4) << "every chunk formed ran in its call";
+    }
+}
+
+// ---- the other entries
+// ---------------------------------------------------------------------------
+
+// Every Hard entry of an inline handler serves its block at once, without an inference thread: a
+// push and the ordinary pop behind it, the pop twin, and a generator's pop, which forms and runs
+// its chunk in the call.
+TEST(AbiExecution, EveryEntryOfAnInlineHandlerServesItsBlock) {
+    const Context context(0);
+    {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        for (size_t call = 0; call < 6; ++call) {
+            const std::vector<float> input = ramp_from(call * k_block, k_block);
+            const std::array<const float*, 1> in_planes{input.data()};
+            const anira_tensor in = anira_test::planar_f32(in_planes.data(), 1, input.size());
+            ASSERT_EQ(anira_handler_push_data(handler.m_handler, &in, 0), ANIRA_OK);
+            std::vector<float> output(k_block, -1.0F);
+            const std::array<float*, 1> out_planes{output.data()};
+            const anira_tensor out = anira_test::planar_f32(out_planes.data(), 1, output.size());
+            size_t delivered = 0;
+            const anira_status status =
+                call % 2 == 0
+                    ? anira_handler_pop_data(handler.m_handler, &out, 0, &delivered)
+                    : anira_handler_pop_data_wait(handler.m_handler, &out, 0, &delivered, 5.0);
+            EXPECT_EQ(status, ANIRA_OK) << "call " << call;
+            EXPECT_EQ(delivered, k_block);
+            EXPECT_EQ(output, input) << "call " << call;
+        }
+    }
+    {
+        anira_test::SleepingParamFillEngine generator;
+        const std::vector<anira_backend_id> none;
+        Handler handler(context, anira_test::generator_model(), none, {}, generator.engine());
+        anira::ContractHandle contract = explicit_contract(2048, k_rate, ANIRA_MISS_ZEROS);
+        contract.hard_execution(ANIRA_EXECUTION_INLINE);
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        for (int call = 0; call < 4; ++call) {
+            const std::array<float, 4> param{1.0F + static_cast<float>(call), 0.0F, 0.0F, 0.0F};
+            const anira_tensor value = anira_test::whole_f32(param.data(), {1, 4});
+            ASSERT_EQ(anira_handler_set_static_input(handler.m_handler, 0, &value), ANIRA_OK);
+            std::vector<float> output(2048, -1.0F);
+            const std::array<float*, 1> planes{output.data()};
+            const anira_tensor out = anira_test::planar_f32(planes.data(), 1, output.size());
+            size_t delivered = 0;
+            EXPECT_EQ(anira_handler_pop_data(handler.m_handler, &out, 0, &delivered), ANIRA_OK);
+            anira_test::expect_all(output, param[0], "the generator's block of this call");
+        }
+    }
+}
+
+// ---- state, Static outputs, a switch, two streams
+// ------------------------------------------------
+
+// What a stream carries besides its samples comes with the call that forms it: a Static output is
+// the peak of the call's own block, a declared State pair counts the inferences of the stream (a
+// reset starts it over), and a switch to another variant under ANIRA_VARIANT_STATE_FRESH, selected
+// on the driver thread between two calls, starts the state over at the switch's block.
+TEST(AbiExecution, InlineCarriesStateStaticOutputsAndSwitches) {
+    const Context context(0);
+    {
+        PeakEngine engine;
+        Handler handler(context, peak_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        for (size_t call = 0; call < 4; ++call) {
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            const float peak = anira_test::gain_peak(block, 1.0F);
+            const std::array<float*, 1> planes{block.data()};
+            const std::array<anira_tensor, 1> inputs{
+                anira_test::planar_f32(planes.data(), 1, block.size())};
+            float captured = -1.0F;
+            const std::array<anira_tensor, 2> outputs{
+                anira_test::planar_f32(planes.data(), 1, block.size()),
+                anira_test::whole_f32(&captured, {1})};
+            std::array<size_t, 2> delivered{};
+            EXPECT_EQ(anira_handler_process_multi(handler.m_handler,
+                                                  inputs.data(),
+                                                  1,
+                                                  outputs.data(),
+                                                  2,
+                                                  delivered.data()),
+                      ANIRA_OK);
+            EXPECT_EQ(captured, peak) << "call " << call << ": the peak of its own block";
+        }
+    }
+    {
+        CountingStateEngine engine;
+        Handler handler(context, counting_state_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        const auto expect_count = [&handler](size_t call, float count) {
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            const std::vector<float> input = block;
+            EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK) << "call " << call;
+            for (size_t i = 0; i < block.size(); ++i) {
+                ASSERT_EQ(block[i], input[i] + count) << "call " << call << ", sample " << i;
+            }
+        };
+        for (size_t call = 0; call < 4; ++call) { expect_count(call, static_cast<float>(call)); }
+        anira_handler_reset(handler.m_handler);
+        expect_count(4, 0.0F);
+        expect_count(5, 1.0F);
+    }
+    {
+        CountingStateEngine engine;
+        const anira::ModelConfig model = counting_state_model();
+        const std::array<const anira_model_config*, 2> variants{model.native(), model.native()};
+        Handler handler(context, variants, {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        for (size_t call = 0; call < 3; ++call) {
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            const std::vector<float> input = block;
+            EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+            EXPECT_EQ(block[0], input[0] + static_cast<float>(call));
+        }
+        ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
+        for (size_t call = 3; call < 5; ++call) {
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            const std::vector<float> input = block;
+            EXPECT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK);
+            EXPECT_EQ(block[0], input[0] + static_cast<float>(call - 3))
+                << "call " << call << ": the switch's block starts the state over";
+        }
+    }
+}
+
+// Two Streamed outputs of different hops (512 and 256 per inference) under a host range from 1
+// sample to a hop: every call of a varying sequence delivers both outputs without a miss, each
+// the input (every second sample of it on the second) at the latency the handler reports for it.
+TEST(AbiExecution, TwoStreamsOfDifferentHopsNeverRunDry) {
+    const Context context(0);
+    DecimatingEngine engine;
+    Handler handler(context, two_hops_model(), {}, {}, engine.engine());
+    anira::Hard hard{.host_block_min = 1,
+                     .host_block_max = k_block,
+                     .host_rate = k_rate,
+                     .budget = std::chrono::milliseconds(5)};
+    hard.warmup = ANIRA_WARMUP_NONE;
+    hard.on_miss = ANIRA_MISS_ZEROS;
+    hard.execution = ANIRA_EXECUTION_INLINE;
+    ASSERT_EQ(handler.prepare(anira::ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
+    const size_t latency_out = anira_handler_get_latency(handler.m_handler, 0);
+    const size_t latency_half = anira_handler_get_latency(handler.m_handler, 1);
+    std::vector<float> input;
+    std::vector<float> by_out;
+    std::vector<float> by_half;
+    const std::array<size_t, 12> pattern{512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3};
+    for (int round = 0; round < 20; ++round) {
+        for (const size_t size : pattern) {
+            std::vector<float> block = ramp_from(input.size(), size);
+            const size_t before = input.size();
+            input.insert(input.end(), block.begin(), block.end());
+            // The second output moves half a sample per input sample: what the input's total
+            // has added to floor(total / 2).
+            const size_t half_size = (input.size() / 2) - (before / 2);
+            std::vector<float> out(size, -1.0F);
+            std::vector<float> half(std::max<size_t>(half_size, 1), -1.0F);
+            const std::array<float*, 1> in_planes{block.data()};
+            const std::array<float*, 1> out_planes{out.data()};
+            const std::array<float*, 1> half_planes{half.data()};
+            const std::array<anira_tensor, 1> inputs{
+                anira_test::planar_f32(in_planes.data(), 1, size)};
+            const std::array<anira_tensor, 2> outputs{
+                anira_test::planar_f32(out_planes.data(), 1, size),
+                anira_test::planar_f32(half_planes.data(), 1, half_size)};
+            std::array<size_t, 2> delivered{};
+            ASSERT_EQ(anira_handler_process_multi(handler.m_handler,
+                                                  inputs.data(),
+                                                  1,
+                                                  outputs.data(),
+                                                  2,
+                                                  delivered.data()),
+                      ANIRA_OK)
+                << "round " << round << ", block of " << size;
+            by_out.insert(by_out.end(), out.begin(), out.end());
+            by_half.insert(by_half.end(),
+                           half.begin(),
+                           half.begin() + static_cast<std::ptrdiff_t>(half_size));
+        }
+    }
+    for (size_t n = 0; n < by_out.size(); ++n) {
+        ASSERT_EQ(by_out[n], n >= latency_out ? input[n - latency_out] : 0.0F) << "out " << n;
+    }
+    for (size_t n = 0; n < by_half.size(); ++n) {
+        ASSERT_EQ(by_half[n], n >= latency_half ? input[2 * (n - latency_half)] : 0.0F)
+            << "half " << n;
+    }
+}
+
+// ---- the C++ handler and the figure index ------------------------------------------------------
+
+TEST(AbiExecution, TheCxxHandlerAnswersTheExecution) {
+    anira::Context context(anira::ContextConfig{}.threads(0).log_level(ANIRA_LOG_ERROR));
+    const anira::ModelConfig model = mono_stream_model();
+    anira::Pipeline pipe;
+    anira_test::add_passthrough(pipe.native());
+    pipe.add_inference(model, {});
+    anira::InferenceHandler handler(context, pipe);
+    EXPECT_EQ(handler.get_execution(), ANIRA_EXECUTION_WORKER) << "unprepared";
+    anira::Hard hard{.host_block_min = static_cast<double>(k_block),
+                     .host_block_max = static_cast<double>(k_block),
+                     .host_rate = k_rate,
+                     .budget = std::chrono::milliseconds(5)};
+    hard.warmup = ANIRA_WARMUP_NONE;
+    hard.execution = ANIRA_EXECUTION_INLINE;
+    ASSERT_NO_THROW(static_cast<void>(handler.prepare(hard)));
+    EXPECT_EQ(handler.get_execution(), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(handler.get_driver_ratio(), 0.5);
+}
+
+// An inline handler's figure is its own: its load has no shared slot, so the model's record is
+// another key than a worker handler's of the same stateless model. A worker prepare measures, an
+// inline prepare of the same model measures again, and a second worker prepare reuses the first's.
+TEST(AbiExecution, InlineAndWorkerFiguresHaveTheirOwnKeys) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(2);
+    RecordingEngine engine;
+    const auto outcome_of = [&context, &engine](anira_execution execution) {
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        anira::Hard hard{.host_block_min = k_block, .host_block_max = k_block, .host_rate = k_rate};
+        hard.execution = execution;
+        EXPECT_EQ(handler.prepare(anira::ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        return rows.empty() ? ANIRA_WARMUP_OUTCOME_FORCE32
+                            : static_cast<anira_warmup_outcome>(rows[0].warmup_outcome);
+    };
+    EXPECT_NE(outcome_of(ANIRA_EXECUTION_WORKER), ANIRA_WARMUP_OUTCOME_REUSED);
+    EXPECT_NE(outcome_of(ANIRA_EXECUTION_INLINE), ANIRA_WARMUP_OUTCOME_REUSED)
+        << "the inline figure is measured, not the worker's reused";
+    EXPECT_EQ(outcome_of(ANIRA_EXECUTION_WORKER), ANIRA_WARMUP_OUTCOME_REUSED);
+    EXPECT_EQ(outcome_of(ANIRA_EXECUTION_INLINE), ANIRA_WARMUP_OUTCOME_REUSED);
+}
+
+// ---- the report --------------------------------------------------------------------------------
+
+// What the last prepare resolved: anira_handler_get_execution, every row's execution and the
+// plan line of the report's log say the mode; WORKER while unprepared and for a NULL handler. A
+// row's engine_flags are the plan's engine's as its loaded model answers them.
+TEST(AbiExecution, TheReportSaysTheExecution) {
+    EXPECT_EQ(anira_handler_get_execution(nullptr), ANIRA_EXECUTION_WORKER);
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    RecordingEngine engine;
+    Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+    EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_WORKER)
+        << "unprepared";
+    {
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_INLINE);
+        for (const anira_plan_info& row : rows_of(handler.m_handler)) {
+            EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+            EXPECT_EQ(row.engine_flags, static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE));
+            EXPECT_EQ(row.rt_parallel, 1U);
+        }
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "plan 0: variant 0, engine anira.v2.custom, provider "
+                                            "cpu, execution inline, budget 5.000 ms",
+                                            "native"),
+                  1U);
+        EXPECT_EQ(anira_test::count_records(collector,
+                                            "anira_handler_prepare: execution inline, driver "
+                                            "ratio 0.50, inline load ",
+                                            "native"),
+                  1U);
+#endif
+    }
+    {
+        const Context pool(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+        anira_test::RecordCollector collector;
+        RecordingEngine other;
+        Handler worker(pool, mono_stream_model(), {}, {}, other.engine());
+        ASSERT_EQ(worker.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+            << worker.m_err.message;
+        EXPECT_EQ(anira_handler_get_execution(worker.m_handler), ANIRA_EXECUTION_WORKER);
+        for (const anira_plan_info& row : rows_of(worker.m_handler)) {
+            EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER));
+        }
+#ifdef ENABLE_LOGGING
+        EXPECT_EQ(
+            anira_test::count_records(collector, ", provider cpu, execution worker, ", "native"),
+            1U);
+#endif
+    }
+}
+
+// The inline verdict reads the inline load against the resolved driver ratio: a measured plan
+// whose block period is ages long is comfortable at the default ratio (0.5) and only marginal at
+// a ratio of 0; at a host rate of 1e12 one block's period is below a nanosecond, so every figure
+// is not real-time. The record names the pass's place and the load against the ratio.
+TEST(AbiExecution, TheInlineVerdictReadsTheLoadAgainstTheRatio) {
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+    const auto verdict_of = [&context](double host_rate, double driver_ratio) {
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        anira::Hard hard{.host_block_min = k_block,
+                         .host_block_max = k_block,
+                         .host_rate = host_rate};
+        hard.execution = ANIRA_EXECUTION_INLINE;
+        hard.driver_ratio = driver_ratio;
+        hard.warmup = ANIRA_WARMUP_FIXED;
+        hard.warmup_iterations = 4;
+        EXPECT_EQ(handler.prepare(anira::ContractHandle(hard)), ANIRA_OK) << handler.m_err.message;
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        return rows.empty() ? ANIRA_RT_VERDICT_FORCE32
+                            : static_cast<anira_rt_verdict>(rows[0].rt_verdict);
+    };
+    anira_test::RecordCollector collector;
+    EXPECT_EQ(verdict_of(1e-3, ANIRA_DRIVER_RATIO_AUTO), ANIRA_RT_COMFORTABLE);
+    EXPECT_EQ(verdict_of(1e-3, 0.0), ANIRA_RT_MARGINAL) << "at a ratio of 0 at best marginal";
+    EXPECT_EQ(verdict_of(1e12, ANIRA_DRIVER_RATIO_AUTO), ANIRA_RT_NOT_REALTIME);
+#ifdef ENABLE_LOGGING
+    EXPECT_GE(anira_test::count_records(collector,
+                                        " on the preparing thread; real-time factor ",
+                                        "native"),
+              3U);
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "against the driver ratio 0.50): NOT real-time on this "
+                                        "machine; the host's callback will overrun",
+                                        "native"),
+              1U);
+#endif
+}
+
+// ---- the built-in engines -----------------------------------------------------------------------
+
+// Forced inline runs on every built-in engine of the build, none of which promises real-time
+// safety (a Warning, and the calls outside RealtimeSanitizer's scope): the bundled model of
+// y = 0.5 x on a 512-sample mono stream, its pass on the preparing thread over a context without
+// a pool, then a stream through the ordinary entry, every block the input times 0.5 at latency 0,
+// every call ANIRA_OK.
+TEST(AbiExecution, EveryBuiltInEngineRunsInlineWhenForced) {
+    const std::vector<anira_engine> engines = anira_test::built_in_engines();
+    if (engines.empty()) { GTEST_SKIP() << "no built-in engine in this build"; }
+    const anira::ModelConfig half = anira::ModelConfig::from_file(k_variant_gain_half_model_json);
+    const Context context(0);
+    for (const anira_engine engine : engines) {
+        SCOPED_TRACE(anira_test::engine_word(engine));
+        const std::array<anira_backend_id, 1> candidates{anira_test::cpu_backend(engine)};
+        Handler handler(context, half, candidates);
+        anira::ContractHandle contract =
+            anira_test::file_contract(k_variant_gain_contract_json, k_block);
+        contract.hard_execution(ANIRA_EXECUTION_INLINE);
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        ASSERT_EQ(rows.size(), 1U);
+        EXPECT_EQ(rows[0].engine, static_cast<uint32_t>(engine));
+        EXPECT_EQ(rows[0].execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
+        EXPECT_EQ(rows[0].engine_flags & ANIRA_ENGINE_FLAG_REALTIME_SAFE, 0U);
+        ASSERT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U);
+        for (size_t call = 0; call < 16; ++call) {
+            std::vector<float> block = ramp_from(call * k_block, k_block);
+            const std::vector<float> input = block;
+            ASSERT_EQ(process_inplace(handler.m_handler, block), ANIRA_OK) << "call " << call;
+            for (size_t i = 0; i < block.size(); ++i) {
+                ASSERT_EQ(block[i], 0.5F * input[i]) << "call " << call << ", sample " << i;
+            }
+        }
+    }
+}

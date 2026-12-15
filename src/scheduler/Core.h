@@ -496,9 +496,11 @@ public:
      * Configures the specified session for the host blocks, budget and driver ratio of its
      * contract, with optional custom latency values. This method handles buffer allocation, latency
      * calculation, and session state updates, and starts the inference thread pool if it is
-     * not running yet. Every prepare of every session also re-arms the process-wide latches
-     * of the scheduler's real-time sites (anira::RtSite; the only place they are re-armed),
-     * logging one Warning per site with the count it suppressed since the last prepare.
+     * not running yet; a session on the driver thread (inline execution) reserves no room in the
+     * inference queue and starts no inference thread. Every prepare of every session also
+     * re-arms the process-wide latches of the scheduler's real-time sites (anira::RtSite; the only
+     * place they are re-armed), logging one Warning per site with the count it suppressed since the
+     * last prepare.
      *
      * @param session Shared pointer to the session to prepare
      * @param custom_latencies A caller's latency per output tensor (see CustomLatencies;
@@ -516,7 +518,13 @@ public:
 
     /**
      * @brief One plan's warm-up pass: ordinary inferences of the plan through the session, on the
-     * inference threads
+     * inference threads, or on the calling thread for a session on the driver thread
+     *
+     * A session on the driver thread (SessionElement::on_driver_thread, inline execution) runs
+     * each inference of its pass on the calling thread, on its own executor, the processor's
+     * hooks and the declared state included, as its driver thread runs a stream's chunk
+     * (run_batch): no inference thread is needed, and the figure stands in for the driver
+     * thread's. Every other session's pass runs as follows.
      *
      * The contract's warm-up (the session's HardContract: UNTIL_STABLE or FIXED n) decides how
      * many, WarmupEstimator when to stop. Each inference is one job: a free struct of the
@@ -541,7 +549,8 @@ public:
      * @return What the pass measured
      * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread is inside its loop
      * (a context without a pool whose host threads do not run; on WebAssembly a pool whose Workers
-     * have not started yet), at once when every inference thread left its loop while the pass
+     * have not started yet; never for a session on the driver thread), at once when every
+     * inference thread left its loop while the pass
      * waits, or when an inference has not completed within k_warm_up_timeout;
      * ANIRA_ERROR_ENGINE when an inference failed (its hook or its engine; the inference thread
      * logged why)
@@ -574,8 +583,9 @@ public:
     /// (Prepared::run_own), the plan's reset boundary first: the caller names the executor, and
     /// only the one it belongs to passes this. An inference thread passes it for a gated
     /// session's job (the dispatch gate makes it the executor's one caller); the driver thread
-    /// of a session that runs its inferences there will pass it for its own calls. A session
-    /// without an own executor refuses it (ANIRA_ERROR_INTERNAL, no engine call).
+    /// of a session on the driver thread passes it for its own calls (run_batch), and prepare's
+    /// thread for that session's warm-up pass. A session without an own executor refuses it
+    /// (ANIRA_ERROR_INTERNAL, no engine call).
     static constexpr uint32_t k_own = UINT32_MAX - 2;
 
     /**
@@ -685,7 +695,9 @@ public:
      * processing the submitted data: an input-driven session (any streamable input)
      * submits one inference per full hop of every streamable input; a generator
      * session (no streamable input) submits one inference per hop of demanded
-     * reference-output samples (SessionElement::m_pending_pull_samples).
+     * reference-output samples (SessionElement::m_pending_pull_samples). A session on the driver
+     * thread (inline execution) runs the inferences of the chunks it formed behind the
+     * formation loop, on this thread, before the call collects (run_batch).
      *
      * @param session Shared pointer to the session that has new data available
      * @param plans The published plan table every chunk of this call is stamped from: the
@@ -739,7 +751,9 @@ public:
      * driver thread and of prepare's thread for a chunk an inference thread runs
      *
      * Reads the chunk's completion word first: a chunk already done, and every chunk under
-     * k_no_wait, costs one load and nothing else. Otherwise it kicks a gated session's
+     * k_no_wait, costs one load and nothing else; so does a chunk only the driver thread
+     * completes (CompletionWord::awaits_driver, a session on the driver thread whose call has
+     * not run it), for which no wait starts (Deadline). Otherwise it kicks a gated session's
      * dispatch chain (no submission comes while this thread waits) and waits by the handler's
      * driver_wait as the prepare resolved it (the session's contract): the one place the driver
      * thread's primitive is chosen. ANIRA_WAIT_BLOCKING sleeps on the chunk's semaphore
@@ -1192,14 +1206,58 @@ private:
      *
      * @param session Shared pointer to the session to preprocess
      * @param plans The published plan table the chunk is stamped from (new_data_submitted's)
-     * @return True if preprocessing was successful, false otherwise
+     * @return The chunk formed (completed as zeros already when its pre_process failed), or
+     * nullptr when no struct of the pool is free
      */
-    static bool pre_process(const std::shared_ptr<SessionElement>& session,
-                            const SessionElement::PlanTable& plans);
+    static SessionElement::ThreadSafeStruct* pre_process(
+        const std::shared_ptr<SessionElement>& session,
+        const SessionElement::PlanTable& plans);
+
+    /**
+     * @brief The batch runner: the inferences of the chunks one call formed, on the driver
+     * thread, inside the call
+     *
+     * What new_data_submitted() runs behind its formation loop for a session on the driver
+     * thread (SessionElement::on_driver_thread, inline execution), so that every pre_process of
+     * a call runs before its inferences, as under worker execution. The chunks the call formed
+     * are the first `formed` entries of SessionElement::m_batch, in the order they were formed;
+     * the driver thread claims each one (CompletionWord::claim_for_driver: a chunk completed as
+     * zeros at its formation is not UNCLAIMED and is left alone) and runs it
+     * (run_on_own_executor()). A chunk a reset inside the call made stale (a processor's hook
+     * that calls anira_handler_reset) is not run: it completes as zeros at once, its plan slot's
+     * count given back, and the next call's reclaim frees its struct (reclaim_stale_structs()).
+     * No chunk the call formed is left UNCLAIMED. Nothing is left in flight for an inference
+     * thread, nothing waits and nothing reads the clock (a stream chunk is never timed): the
+     * call's collection finds every chunk done.
+     *
+     * Driver thread, inside the entry's lease on the plan table. No allocation, no lock: the
+     * list is the session's, sized at prepare.
+     *
+     * @param session The session, on the driver thread
+     * @param formed How many chunks the call formed (pre_process() formed)
+     */
+    static void run_batch(const std::shared_ptr<SessionElement>& session, size_t formed) noexcept;
+
+    /**
+     * @brief One inference of a chunk on the calling thread, on the session's own executor
+     *
+     * The step a session on the driver thread takes for each chunk: the chunk's plan slot taken
+     * off the chunk, the body run on the own executor (run_inference() with k_own), the slot's
+     * count given back behind it, and the chunk's DONE stored by this thread (nobody waits for
+     * such a chunk, so the semaphore is never touched). The batch runner's step on the driver
+     * thread and the warm-up pass's on prepare's thread (warm_up_inference()). The caller holds
+     * the chunk.
+     *
+     * @param session The session, on the driver thread
+     * @param chunk The chunk, formed or stamped for a pass
+     */
+    static void run_on_own_executor(const std::shared_ptr<SessionElement>& session,
+                                    SessionElement::ThreadSafeStruct& chunk) noexcept;
 
     /**
      * @brief One inference of warm_up_plan(): a free struct stamped with the plan, submitted as
-     * pre_process() submits one, waited for and given back to the free pool
+     * pre_process() submits one, waited for and given back to the free pool; for a session on
+     * the driver thread run on the calling thread instead
      *
      * @param session The session, prepared, with no chunk in flight
      * @param plan The plan's index into the session's table
