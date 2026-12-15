@@ -3009,7 +3009,8 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
     const AddRecords promise = add_records(rig, collector, unpromised);
     expect_contains(promise.m_auto,
                     "for its plan: plan 2 (" + second +
-                        "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next prepare resolves the "
+                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next "
+                        "prepare resolves the "
                         "execution again");
     EXPECT_EQ(promise.m_unpromised, 1U) << "where its calls run, #266's record";
 
@@ -3023,14 +3024,16 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
     const AddRecords combined = add_records(rig, collector, both);
     expect_contains(combined.m_auto,
                     "for its plan: plan 4 (" + second +
-                        "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load of ");
+                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an "
+                        "inline load of ");
     EXPECT_EQ(combined.m_unpromised, 1U);
 
     const AddRecords two = add_records(rig, collector, two_plans);
     expect_contains(two.m_auto, "for its plans: plan 5 (" + first + "): an inline load of ");
-    expect_contains(
-        two.m_auto,
-        "; plan 6 (" + second + "): no ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next prepare resolves");
+    expect_contains(two.m_auto,
+                    "; plan 6 (" + second +
+                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next "
+                        "prepare resolves");
     EXPECT_EQ(two.m_unpromised, 1U);
 
     driver.stop();

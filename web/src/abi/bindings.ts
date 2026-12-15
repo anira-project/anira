@@ -6424,27 +6424,29 @@ export class AniraBindings {
    * process run on the driver thread outside RealtimeSanitizer's scope (the Warning a
    * forced inline prepare writes for them); and beside an inline stream that
    * ANIRA_EXECUTION_AUTO chose, the plans auto would not have chosen inline for, each
-   * named with what it lacks: its engine's ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline
-   * load below the driver ratio. Those plans run inline all the same until the next
-   * prepare, which resolves the execution again over every variant; under a forced inline
-   * nothing would resolve otherwise, and that last record is not written. A first
-   * inference of an added plan in the stream may make its engine bind memory: the pass
-   * reached one chunk of the build's own, and a built-in engine binds a chunk's buffers
-   * at its first inference on each (LiteRT keeps a buffer per chunk memory); no built-in
-   * engine promises real-time safety, so that runs outside RealtimeSanitizer's scope. A
-   * plan whose engine binds a chunk's buffers on a coarser boundary than the chunks of
-   * the playing stream start on is refused (ANIRA_ERROR_CONFIG naming both figures): only
-   * a prepare builds the chunks. On a failure nothing is published and everything the
-   * call built is released: the report, the plan count, the latency, the entry count and
-   * anira_handler_rt_error are as before the call. So it is when the call runs out of
-   * memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it allocates, the tables it publishes
-   * included, exists before the first new plan is visible, and nothing behind that can
-   * fail. The callbacks of the call (an engine's init, load, prepare, unprepare and
-   * unload) run on the calling thread beside the playing stream: from inside one, every
-   * control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the getters
-   * answer and the two Static entries work. Beside a worker stream the load and the
-   * warm-up share the inference threads and the core with the playing stream, so misses
-   * during the call are possible. A model of another form is another handler.
+   * named with what it lacks of auto's own rule: its engine's
+   * ANIRA_ENGINE_FLAG_REALTIME_SAFE (on WebAssembly a JavaScript engine never counts,
+   * whatever flags it declared), and an inline load below the driver ratio. Those plans
+   * run inline all the same until the next prepare, which resolves the execution again
+   * over every variant; under a forced inline nothing would resolve otherwise, and that
+   * last record is not written. A first inference of an added plan in the stream may make
+   * its engine bind memory: the pass reached one chunk of the build's own, and a built-in
+   * engine binds a chunk's buffers at its first inference on each (LiteRT keeps a buffer
+   * per chunk memory); no built-in engine promises real-time safety, so that runs outside
+   * RealtimeSanitizer's scope. A plan whose engine binds a chunk's buffers on a coarser
+   * boundary than the chunks of the playing stream start on is refused
+   * (ANIRA_ERROR_CONFIG naming both figures): only a prepare builds the chunks. On a
+   * failure nothing is published and everything the call built is released: the report,
+   * the plan count, the latency, the entry count and anira_handler_rt_error are as before
+   * the call. So it is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY):
+   * everything it allocates, the tables it publishes included, exists before the first
+   * new plan is visible, and nothing behind that can fail. The callbacks of the call (an
+   * engine's init, load, prepare, unprepare and unload) run on the calling thread beside
+   * the playing stream: from inside one, every control entry of the handler is refused
+   * with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
+   * Beside a worker stream the load and the warm-up share the inference threads and the
+   * core with the playing stream, so misses during the call are possible. A model of
+   * another form is another handler.
    *
    * @param handler The handler; prepared or not.
    * @param model The variant: a model of the form the handler's variants have

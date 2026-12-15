@@ -1332,8 +1332,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * ANIRA_ENGINE_FLAG_REALTIME_SAFE, whose reset and process run on the driver thread
  * outside RealtimeSanitizer's scope (the Warning a forced inline prepare writes for
  * them); and beside an inline stream that ANIRA_EXECUTION_AUTO chose, the plans auto
- * would not have chosen inline for, each named with what it lacks: its engine's
- * ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load below the driver ratio. Those
+ * would not have chosen inline for, each named with what it lacks of auto's own rule:
+ * its engine's ANIRA_ENGINE_FLAG_REALTIME_SAFE (on WebAssembly a JavaScript engine never
+ * counts, whatever flags it declared), and an inline load below the driver ratio. Those
  * plans run inline all the same until the next prepare, which resolves the execution
  * again over every variant; under a forced inline nothing would resolve otherwise, and
  * that last record is not written. A first inference of an added plan in the stream may

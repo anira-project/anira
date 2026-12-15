@@ -599,8 +599,9 @@ the call, in order:
     the resolved driver ratio, as a prepared plan's does. A plan on an engine without
     ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` gets the Warning a forced inline prepare writes for it.
   - Where ``ANIRA_EXECUTION_AUTO`` chose inline at the last prepare, a plan it would not have
-    chosen inline for, because its engine does not set the flag or its inline load is not below
-    the driver ratio, still runs inline, with one Warning per add naming each such plan and what
+    chosen inline for, because its engine does not set the flag (on WebAssembly a JavaScript
+    engine never counts, whatever flags it declared: auto's own rule) or its inline load is not
+    below the driver ratio, still runs inline, with one Warning per add naming each such plan and what
     it lacks (:ref:`usage-variant-cost`); the next prepare resolves the execution again over every
     variant the handler has then. Under a forced inline nothing would resolve otherwise, and there
     is no such Warning.
@@ -702,7 +703,7 @@ Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
     anira_handler_prepare: the variants differ in their internal latency (output slot 0 'out': variants[0] 0, variants[1] 64 samples, reported 64 samples); the handler reports the largest, and a variant with less plays that many samples early
     anira_handler_add_variant: variants[1] differs from the handler in its internal latency (output slot 0 'out': 16 samples, the handler reports 0, so the variant plays 16 samples late against the reported latency); the latency does not change in this call, and a prepare computes it again
     anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime) needs 4.210 ms per inference, the stream is sized for 1.842 ms; expect misses on it until the next prepare
-    anira_handler_add_variant: variants[3] runs inline, the execution ANIRA_EXECUTION_AUTO chose at the last prepare, which it would not choose for its plan: plan 3 (onnxruntime): no ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load of 0.62, not below the driver ratio 0.50; the next prepare resolves the execution again
+    anira_handler_add_variant: variants[3] runs inline, the execution ANIRA_EXECUTION_AUTO chose at the last prepare, which it would not choose for its plan: plan 3 (onnxruntime): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load of 0.62, not below the driver ratio 0.50; the next prepare resolves the execution again
 
 **Every variant stays loaded** for as long as the handler is prepared, until it is removed:
 

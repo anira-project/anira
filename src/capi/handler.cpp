@@ -2363,6 +2363,33 @@ anira_rt_verdict inline_verdict_of(double inline_load, double driver_ratio) noex
     return ANIRA_RT_MARGINAL;
 }
 
+// What a plan lacks of the engine's promise ANIRA_EXECUTION_AUTO needs to run it inline (D5),
+// as the words that follow "runs on", or NULL when the engine gives it: the plan's engine sets
+// ANIRA_ENGINE_FLAG_REALTIME_SAFE, a registered engine by its descriptor, a built-in one by its
+// adapter on the plan's provider (engine::builtin_flags), never by the model; what the plan's
+// loaded model answers (engine::Loaded::flags). On the web a JavaScript engine promises nothing
+// here, whatever flags it declared: its calls cross into a registry only an inference thread's
+// Worker has (#259). `row` is the plan's model entry, `provider` its provider. Known before
+// anything loads; the one rule of auto's choice at prepare (missing_inline_promise) and of the
+// record an add writes for the plans auto would not have chosen (warn_inline_plans).
+const char* missing_engine_promise(const anira_handler& handler,
+                                   const anira::capi::ModelEntry& row,
+                                   anira_provider provider) {
+    const std::shared_ptr<const anira::capi::EngineCarrier> engine =
+        registered_engine(handler.m_pipeline, row);
+#ifdef __EMSCRIPTEN__
+    if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
+        return "a JavaScript engine, which runs on the inference threads alone";
+    }
+#endif
+    const uint32_t flags = engine != nullptr ? engine->desc().flags
+                                             : anira::engine::builtin_flags(row.m_engine, provider);
+    if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
+        return "an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE";
+    }
+    return nullptr;
+}
+
 // The Warnings about the plans of an inline handler that one entry built (`entry`: a prepare, or
 // an add beside the playing stream), from one walk over their slots in `session`, in the order of
 // `rows`; `first` is the dense index of the first row, and a plan is named by its index and its
@@ -2374,9 +2401,10 @@ anira_rt_verdict inline_verdict_of(double inline_load, double driver_ratio) noex
 // - with `auto_chose_inline` (the plans of one variant an add brings beside a stream whose
 //   inline execution ANIRA_EXECUTION_AUTO chose, HardContract::m_requested_execution), one
 //   record names every plan that auto would not have chosen inline for, with what it lacks of
-//   auto's two conditions: the engine's promise (named here as auto's reason; where such a
-//   plan's calls run is the record above), and an inline load below the resolved driver ratio
-//   (inline_load_fits, from the row's real-time factor, the hooks' estimate included). An add
+//   auto's two conditions: the engine's promise (missing_engine_promise, auto's own rule, which
+//   counts a JavaScript engine out whatever its flags; where such a plan's calls run is the
+//   record above), and an inline load below the resolved driver ratio (inline_load_fits, from
+//   the row's real-time factor, the hooks' estimate included). An add
 //   never resolves the execution again (D9): those plans run inline all the same, until the next
 //   prepare resolves it over every variant. Under a forced inline nothing would resolve
 //   otherwise, and there is no such record.
@@ -2396,7 +2424,22 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
     for (size_t plan = 0; plan < session.m_plans.size() && plan < rows.size(); ++plan) {
         const std::shared_ptr<anira::SessionElement::PlanSlot>& slot = session.m_plans[plan];
         if (slot == nullptr) { continue; }
-        const anira_plan_info& info = rows[plan].m_info;
+        const anira::capi::Plan& row = rows[plan];
+        const anira_plan_info& info = row.m_info;
+        const bool promised = slot->m_realtime_safe;
+        const char* missing = nullptr;
+        double load = 0.0;
+        bool fits = true;
+        if (auto_chose_inline) {
+            missing = missing_engine_promise(
+                handler,
+                handler.m_pipeline.m_variants[row.m_variant].m_models[row.m_row],
+                static_cast<anira_provider>(info.provider));
+            load = inline_load_of(info.rt_factor, handler.m_derived, hard);
+            fits = inline_load_fits(load, hard.m_driver_ratio);
+        }
+        const bool unchosen_plan = missing != nullptr || !fits;
+        if (promised && !unchosen_plan) { continue; }
         const std::string label =
             std::to_string(first + plan) + " (" +
             anira::capi::backend_label(static_cast<anira_engine>(info.engine),
@@ -2404,21 +2447,17 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
                                        static_cast<anira_provider>(info.provider),
                                        info.provider_id != nullptr ? info.provider_id : "") +
             ")";
-        const bool promised = slot->m_realtime_safe;
         if (!promised) { unpromised += (num_unpromised++ == 0 ? "" : ", ") + label; }
-        if (!auto_chose_inline) { continue; }
-        const double load = inline_load_of(info.rt_factor, handler.m_derived, hard);
-        const bool fits = inline_load_fits(load, hard.m_driver_ratio);
-        if (promised && fits) { continue; }
+        if (!unchosen_plan) { continue; }
         unchosen += (num_unchosen++ == 0 ? "plan " : "; plan ") + label + ": ";
-        if (!promised) { unchosen += "no ANIRA_ENGINE_FLAG_REALTIME_SAFE"; }
+        if (missing != nullptr) { unchosen += std::string("runs on ") + missing; }
         if (!fits) {
             std::array<char, 96> rule{};
             static_cast<void>(std::snprintf(rule.data(),
                                             rule.size(),
                                             "%san inline load of %.2f, not below the driver ratio "
                                             "%.2f",
-                                            promised ? "" : ", and ",
+                                            missing == nullptr ? "" : ", and ",
                                             load,
                                             hard.m_driver_ratio));
             unchosen += rule.data();
@@ -3332,11 +3371,7 @@ std::string auto_fit_words(double largest_load, double driver_ratio) {
 // realtime_phases, since inline runs it on the driver thread (the phases every Hard execution
 // runs there were checked already, check_realtime_phases). The engines: every plan of the table,
 // the plans of every variant included (`variants`, this prepare's derivations, in the table's
-// order), runs on an engine that sets ANIRA_ENGINE_FLAG_REALTIME_SAFE: a registered engine by its
-// descriptor, a built-in one by its adapter on the plan's provider (engine::builtin_flags), never
-// by the model; what the plan's loaded model will answer (engine::Loaded::flags). On the web a
-// JavaScript engine promises nothing here, whatever flags it declared: its calls cross into a
-// registry only an inference thread's Worker has (#259).
+// order), has its engine's promise (missing_engine_promise, the rule an add's record reads too).
 std::string missing_inline_promise(const anira_handler& handler,
                                    const std::vector<anira::capi::Derived>& variants) {
     if (const anira::capi::ProcessorCarrier* processor = handler.m_pipeline.m_processor.get()) {
@@ -3357,26 +3392,14 @@ std::string missing_inline_promise(const anira_handler& handler,
         const anira_model_config& model = handler.m_pipeline.m_variants[variant];
         for (const anira::capi::PlanKey& key : variants[variant].m_plans) {
             const anira::capi::ModelEntry& row = model.m_models[key.m_row];
-            const std::shared_ptr<const anira::capi::EngineCarrier> engine =
-                registered_engine(handler.m_pipeline, row);
-            const std::string label = auto_plan_label(handler,
-                                                      plan,
-                                                      variant,
-                                                      key.m_row,
-                                                      key.m_provider,
-                                                      key.m_provider_id);
-#ifdef __EMSCRIPTEN__
-            if (engine != nullptr && anira::em::is_javascript_engine(engine->desc())) {
-                return label +
-                       " runs on a JavaScript engine, which runs on the inference threads "
-                       "alone";
-            }
-#endif
-            const uint32_t flags = engine != nullptr
-                                       ? engine->desc().flags
-                                       : anira::engine::builtin_flags(row.m_engine, key.m_provider);
-            if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
-                return label + " runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE";
+            if (const char* missing = missing_engine_promise(handler, row, key.m_provider)) {
+                return auto_plan_label(handler,
+                                       plan,
+                                       variant,
+                                       key.m_row,
+                                       key.m_provider,
+                                       key.m_provider_id) +
+                       " runs on " + missing;
             }
             ++plan;
         }
