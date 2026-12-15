@@ -4089,7 +4089,9 @@ private:
  * get_execution nonblocking); the _wait twins ([any-thread, blocking]). prepare, add_variant,
  * remove_variant and the destructor are the handler's control entries: each blocks its caller, they
  * take turns on one handler, and none is called from the driver thread or from inside a callback of
- * another (an engine's load or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). prepare
+ * another (an engine's load or prepare, a processor's prepare: ANIRA_ERROR_INVALID_STATE). One
+ * called from inside a driver-thread entry of the handler (a processor's phase or hook, the miss
+ * callback) is refused the same way (the destructor cannot be, so do not destroy there). prepare
  * and the destructor need the driver thread to have stopped calling; add_variant and remove_variant
  * are made to run beside it.
  */
@@ -4355,9 +4357,10 @@ public:
      * is needed, and the stream's inferences go on running on the driver thread. The rows say
      * the execution and carry the inline verdict of the figure, the hooks' estimate included; a
      * plan whose engine does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE gets the Warning an inline
-     * prepare writes for it. A plan that ANIRA_EXECUTION_AUTO would not have chosen inline for
-     * (an engine without the flag, or an inline load not below the driver ratio) runs inline all
-     * the same, with one Warning per call naming each such plan and what it lacks.
+     * prepare writes for it. Where ANIRA_EXECUTION_AUTO chose inline at the last prepare, a plan
+     * it would not have chosen inline for (an engine without the flag, or an inline load not
+     * below the driver ratio) runs inline all the same until the next prepare, with one Warning
+     * per call naming each such plan and what it lacks; under a forced inline there is none.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
@@ -4368,7 +4371,8 @@ public:
      * ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's edge
      * cost, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its
      * loop (beside a worker stream). ANIRA_ERROR_INVALID_STATE too when called from inside a
-     * callback of a control entry of this handler.
+     * callback of a control entry of this handler, or from inside one of its driver-thread
+     * entries (a processor's phase or hook, the miss callback).
      */
     uint32_t add_variant(const ModelConfig& model) {
         anira_error err{};
@@ -4402,7 +4406,8 @@ public:
      * no variant of the handler, or one that was removed; ANIRA_ERROR_INVALID_STATE for the
      * last variant the handler has, for the variant of the selected plan (select a plan of
      * another variant first: set_variant), and when called from inside a callback of a control
-     * entry of this handler.
+     * entry of this handler or from inside one of its driver-thread entries (a processor's phase
+     * or hook, the miss callback: the removal would wait for that very entry).
      */
     void remove_variant(uint32_t variant) {
         anira_error err{};

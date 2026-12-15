@@ -261,7 +261,8 @@ What inline needs and changes:
   ``set_plan``, ``set_variant`` and ``set_backend`` apply from the next chunk the driver thread
   forms, which the same call runs. ``add_variant`` loads, prepares and measures the new plans on
   the calling thread, needs no inference thread, and keeps the execution: its plans run inline
-  too, with one Warning for a plan ``auto`` would not have chosen inline for. ``remove_variant``
+  too, and where ``auto`` chose inline, one Warning names a plan it would not have chosen inline
+  for. ``remove_variant``
   waits for the one call that runs, and finds nothing in flight behind it
   (:ref:`usage-variant-set`).
 

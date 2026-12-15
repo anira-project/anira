@@ -854,8 +854,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_create(anira_context* context,
  * thread (anira_handler_prepare, anira_handler_add_variant,
  * anira_handler_remove_variant) is waited for; called from inside a callback of one, on
  * its thread, the destroy does nothing and logs one Error record (the handler stays
- * alive). A plugin must destroy its handlers, then its contexts, before its host unloads
- * it (its instance teardown or module-exit entry point), and never from its own static
+ * alive); so it does from inside a driver-thread entry of the handler (a processor's
+ * phase or hook, or the miss callback, which that entry runs on the driver thread). A
+ * plugin must destroy its handlers, then its contexts, before its host unloads it (its
+ * instance teardown or module-exit entry point), and never from its own static
  * destructors or DllMain, which run inside the unload under the loader lock.
  * @param handler The handle; NULL is a no-op.
  * @par Thread contract
@@ -969,7 +971,10 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  *         ANIRA_ERROR_INVALID_STATE while an audio node streams through the handler
  *         (WebAssembly: its render callback may be inside a process call; re-prepare through
  *         anira_em_audio_node_prepare), and when called from inside a callback of a control
- *         entry of the same handler (the handler as that entry leaves it).
+ *         entry of the same handler, or from inside a driver-thread entry of it (a processor's
+ *         phase or hook, or the miss callback, which that entry runs on the driver thread: the
+ *         call would wait for the entry it runs in, or tear down what that entry runs on) (the
+ *         handler as that entry leaves it).
  * @par Thread contract
  * [main-thread & !processing]
  * @since ABI 0.2
@@ -1323,25 +1328,32 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * handler reports (the added variant plays that many samples early or late against the
  * reported latency, which a prepare computes again); beside a worker stream, a measured
  * inference time above the budget the stream is sized for (expect misses on that plan
- * until the next prepare); and beside an inline stream, plans that ANIRA_EXECUTION_AUTO
+ * until the next prepare); beside an inline stream, the plans on engines without
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE, whose reset and process run on the driver thread
+ * outside RealtimeSanitizer's scope (the Warning a forced inline prepare writes for
+ * them); and beside an inline stream that ANIRA_EXECUTION_AUTO chose, the plans auto
  * would not have chosen inline for, each named with what it lacks: its engine's
- * ANIRA_ENGINE_FLAG_REALTIME_SAFE (for such a plan the call also writes the Warning an
- * inline prepare writes for an engine without the flag, whose reset and process run on
- * the driver thread outside RealtimeSanitizer's scope), and an inline load below the
- * driver ratio. Those plans run inline all the same, whether the contract forced inline
- * or auto chose it. A plan whose engine binds a chunk's buffers on a coarser boundary
- * than the chunks of the playing stream start on is refused (ANIRA_ERROR_CONFIG naming
- * both figures): only a prepare builds the chunks. On a failure nothing is published and
- * everything the call built is released: the report, the plan count, the latency, the
- * entry count and anira_handler_rt_error are as before the call. So it is when the call
- * runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it allocates, the tables it
- * publishes included, exists before the first new plan is visible, and nothing behind
- * that can fail. The callbacks of the call (an engine's init, load, prepare, unprepare
- * and unload) run on the calling thread beside the playing stream: from inside one,
- * every control entry of the handler is refused with ANIRA_ERROR_INVALID_STATE; the
- * getters answer and the two Static entries work. Beside a worker stream the load and
- * the warm-up share the inference threads and the core with the playing stream, so
- * misses during the call are possible. A model of another form is another handler.
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load below the driver ratio. Those
+ * plans run inline all the same until the next prepare, which resolves the execution
+ * again over every variant; under a forced inline nothing would resolve otherwise, and
+ * that last record is not written. A first inference of an added plan in the stream may
+ * make its engine bind memory: the pass reached one chunk of the build's own, and a
+ * built-in engine binds a chunk's buffers at its first inference on each (LiteRT keeps a
+ * buffer per chunk memory); no built-in engine promises real-time safety, so that runs
+ * outside RealtimeSanitizer's scope. A plan whose engine binds a chunk's buffers on a
+ * coarser boundary than the chunks of the playing stream start on is refused
+ * (ANIRA_ERROR_CONFIG naming both figures): only a prepare builds the chunks. On a
+ * failure nothing is published and everything the call built is released: the report,
+ * the plan count, the latency, the entry count and anira_handler_rt_error are as before
+ * the call. So it is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY):
+ * everything it allocates, the tables it publishes included, exists before the first new
+ * plan is visible, and nothing behind that can fail. The callbacks of the call (an
+ * engine's init, load, prepare, unprepare and unload) run on the calling thread beside
+ * the playing stream: from inside one, every control entry of the handler is refused
+ * with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
+ * Beside a worker stream the load and the warm-up share the inference threads and the
+ * core with the playing stream, so misses during the call are possible. A model of
+ * another form is another handler.
  * @param handler The handler; prepared or not.
  * @param model The variant: a model of the form the handler's variants have
  *        (anira_pipeline_add_inference). Copied; the handle may be destroyed when the
@@ -1352,10 +1364,13 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * @param err Nullable.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler, model or variant;
  *         ANIRA_ERROR_INVALID_STATE when called from inside a callback of a control entry of
- *         the same handler; ANIRA_ERROR_CONFIG for a rule the model breaks, a form other than
- *         the handler's (the message names the variant, the slot and the property), a variant
- *         without a plan, or a plan whose buffer alignment the chunks of the playing stream do
- *         not have; ANIRA_ERROR_NOT_SUPPORTED, ANIRA_ERROR_EXTENSION_UNKNOWN and
+ *         the same handler, or from inside a driver-thread entry of it (a processor's phase or
+ *         hook, or the miss callback, which that entry runs on the driver thread: the call
+ *         would wait for the entry it runs in, or tear down what that entry runs on);
+ *         ANIRA_ERROR_CONFIG for a rule the model breaks, a form other than the handler's (the
+ *         message names the variant, the slot and the property), a variant without a plan, or a
+ *         plan whose buffer alignment the chunks of the playing stream do not have;
+ *         ANIRA_ERROR_NOT_SUPPORTED, ANIRA_ERROR_EXTENSION_UNKNOWN and
  *         ANIRA_ERROR_EXTENSION_UNCONSUMED as anira_handler_create. On a prepared handler also
  *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
  *         does not load, the status a registered engine's prepare returned (an engine that
@@ -1418,9 +1433,12 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handl
  *         an index that names no variant of the handler, or one that was removed;
  *         ANIRA_ERROR_INVALID_STATE for the last variant the handler has, for the variant of
  *         the selected plan, and when called from inside a callback of a control entry of the
- *         same handler. A refused call changes nothing, and neither does one that runs out of
- *         memory (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates exists before
- *         the first row is marked, so the variant is still there and still runs.
+ *         same handler, or from inside a driver-thread entry of it (a processor's phase or
+ *         hook, or the miss callback, which that entry runs on the driver thread: the call
+ *         would wait for the entry it runs in, or tear down what that entry runs on). A refused
+ *         call changes nothing, and neither does one that runs out of memory
+ *         (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates exists before the first
+ *         row is marked, so the variant is still there and still runs.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.4
