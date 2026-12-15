@@ -4339,19 +4339,20 @@ public:
      * ANIRA_HOOK_SOURCE_ESTIMATED. Every variant runs the same hooks, so the estimate is exact
      * unless a hook takes longer for one variant or backend than for another (it branches on
      * ProcessorContext::variant() or the backend, or its time depends on the tensors' values);
-     * the next prepare measures the whole. An internal latency other than the reported one and an
-     * inference time above the budget the stream is sized for are one Warning each, never a
-     * refusal. The model is copied: `model` may die when the call returns.
+     * the next prepare measures the whole. An internal latency other than the reported one, and
+     * beside a worker stream an inference time above the budget the stream is sized for, are one
+     * Warning each, never a refusal. The model is copied: `model` may die when the call returns.
      *
      * The new plans run in the handler's execution (get_execution), which only a prepare
      * resolves. Beside an inline stream (ANIRA_EXECUTION_INLINE) each model loads without a
      * shared slot, each plan's engine builds an executor of its own (PrepareInfo::own_executors
      * 1), and the warm-up pass runs on the calling thread on that executor: no inference thread
      * is needed, and the stream's inferences go on running on the driver thread. The rows say
-     * the execution and carry the inline verdict of the figure, the hooks' estimate included. A
-     * plan that ANIRA_EXECUTION_AUTO would not have chosen inline for (an engine without
-     * ANIRA_ENGINE_FLAG_REALTIME_SAFE, or an inline load not below the driver ratio) runs inline
-     * all the same, with one Warning per call naming each such plan and what it lacks.
+     * the execution and carry the inline verdict of the figure, the hooks' estimate included; a
+     * plan whose engine does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE gets the Warning an inline
+     * prepare writes for it. A plan that ANIRA_EXECUTION_AUTO would not have chosen inline for
+     * (an engine without the flag, or an inline load not below the driver ratio) runs inline all
+     * the same, with one Warning per call naming each such plan and what it lacks.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
