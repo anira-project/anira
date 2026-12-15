@@ -483,6 +483,45 @@ double LatencyCalculator::inline_load_factor(double hop, double block_min, doubl
     return factor;
 }
 
+int64_t LatencyCalculator::most_hops_per_call(const capi::Derived& derived,
+                                              const capi::HardContract& hard) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 0; }
+    const auto samples = static_cast<int64_t>(std::ceil(hard.m_host_block_max - k_ceil_epsilon));
+    return ceil_div(samples, static_cast<int64_t>(hop));
+}
+
+int64_t LatencyCalculator::hybrid_delay(const capi::Derived& derived,
+                                        const capi::HardContract& hard,
+                                        uint32_t parallel,
+                                        double time_ms) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 0; }
+    const double kappa = hop_periods(derived, hard, time_ms);
+    const double beta = std::max(hard.m_driver_ratio, 0.0);
+    const auto k = static_cast<int64_t>(std::max<uint32_t>(parallel, 1));
+    // The delay of a call of `block` samples: its last batch, ceil(c / k) inference times after
+    // the call, in blocks of its own size.
+    const auto delay_of = [hop, kappa, beta, k](double block) -> int64_t {
+        const auto chunks = static_cast<int64_t>(std::ceil(block / hop - k_ceil_epsilon));
+        if (chunks <= 0) { return 0; }
+        const auto batches = static_cast<double>(ceil_div(chunks, k));
+        return batch_delay(batches * kappa * hop / block, beta);
+    };
+    const double block_max = hard.m_host_block_max;
+    const double block_min = hard.m_host_block_min > 0.0 && hard.m_host_block_min < block_max
+                                 ? hard.m_host_block_min
+                                 : block_max;
+    int64_t delay = std::max(delay_of(block_min), delay_of(block_max));
+    // The whole blocks between the two ends: the blocks a call of a range carries.
+    const auto first = static_cast<int64_t>(std::ceil(block_min));
+    const auto last = static_cast<int64_t>(std::floor(block_max));
+    for (int64_t block = std::max<int64_t>(first, 1); block <= last; ++block) {
+        delay = std::max(delay, delay_of(static_cast<double>(block)));
+    }
+    return delay;
+}
+
 bool LatencyCalculator::is_feasible() const {
     return m_feasible;
 }

@@ -530,14 +530,16 @@ TEST(AbiExecution, TheContractSaysAutoUntilSet) {
     anira_execution execution = ANIRA_EXECUTION_FORCE32;
     ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
     EXPECT_EQ(execution, ANIRA_EXECUTION_AUTO) << "never set: the default";
-    for (const anira_execution value :
-         {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_AUTO}) {
+    for (const anira_execution value : {ANIRA_EXECUTION_INLINE,
+                                        ANIRA_EXECUTION_WORKER,
+                                        ANIRA_EXECUTION_HYBRID,
+                                        ANIRA_EXECUTION_AUTO}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, value), ANIRA_OK);
         ASSERT_EQ(anira_contract_hard_execution(contract, &execution), ANIRA_OK);
         EXPECT_EQ(execution, value) << "the getter returns what was stored";
     }
     ASSERT_EQ(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_INLINE), ANIRA_OK);
-    for (const auto value : {3, 7, -1}) {
+    for (const auto value : {4, 7, -1}) {
         EXPECT_EQ(anira_contract_hard_set_execution(contract, static_cast<anira_execution>(value)),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
@@ -578,6 +580,7 @@ TEST(AbiExecution, AContractFileSpellsItAsAWord) {
     EXPECT_EQ(execution_of(""), ANIRA_EXECUTION_AUTO) << "an absent key is the default";
     EXPECT_EQ(execution_of(R"("execution": "worker")"), ANIRA_EXECUTION_WORKER);
     EXPECT_EQ(execution_of(R"("execution": "inline")"), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(execution_of(R"("execution": "hybrid")"), ANIRA_EXECUTION_HYBRID);
     EXPECT_EQ(execution_of(R"("execution": "auto")"), ANIRA_EXECUTION_AUTO);
     for (const char* refused :
          {R"("execution": "Auto")", R"("execution": "Inline")", R"("execution": 1)"}) {

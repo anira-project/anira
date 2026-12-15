@@ -238,6 +238,18 @@ public:
     static uint64_t num_spin_waits() noexcept;
 
     /**
+     * @brief The hybrid tickets the process's inference threads served and dropped (test seams)
+     *
+     * num_tickets_served() counts the tickets whose chunk an inference thread claimed and ran;
+     * num_tickets_dropped() those it dropped (the chunk claimed already or of another formation
+     * by then, its session not initialised, no shared slot free at once, or jobs of the model
+     * waiting for one). A dropped ticket's chunk is the driver thread's to run. A ticket never
+     * goes on a wait list; a drain's ticket counts in neither. One relaxed increment per ticket.
+     */
+    static uint64_t num_tickets_served() noexcept;
+    static uint64_t num_tickets_dropped() noexcept;
+
+    /**
      * @brief Number of inferences in flight in the process right now.
      *
      * A thread holds one from the moment it dequeued a job until it is done with it and with
@@ -365,6 +377,45 @@ private:
         InferenceData m_next;     ///< the next waiting request, when m_taken
         bool m_taken = false;     ///< whether m_next holds a request and m_instance is still held
     };
+
+    /**
+     * @brief Runs a request this thread holds an instance for, then the model's waiting
+     * requests one after the other, until none waits and the instance is given back
+     *
+     * The loop behind a claimed instance (process_dequeued_inference(), serve_ticket()): each
+     * request through process_job() on the held instance, which takes the next waiting request
+     * into @p hold before its request stops counting; a request taken from the wait list after
+     * should_exit() turned true is given up (Core::k_given_up) instead of run.
+     *
+     * @param job The request; empty on return
+     * @param hold The instance held for it
+     * @param from_wait_list Whether @p job was taken from the model's wait list
+     */
+    void run_held(InferenceData& job, InstanceHold& hold, bool from_wait_list);
+
+    /**
+     * @brief Serves a hybrid session's ticket, or drops it: the inference thread's side of a
+     * call the driver thread shares (Core::run_batch)
+     *
+     * Serves it only if it can start at once (D20): the session is initialised, the chunk the
+     * ticket names still holds the ticket's formation and is UNCLAIMED, and the plan's pooled
+     * model has a shared slot free (engine::Loaded::try_claim) with no job waiting for one
+     * (InstanceWaitList::has_waiting). Then it claims the chunk (CompletionWord::claim_for_pool:
+     * UNCLAIMED to POOL, one compare-and-swap; the driver thread may have claimed it first), runs
+     * its inference on the claimed slot (Core::run_inference; not for a chunk a reset made stale
+     * meanwhile), completes its word (DONE, the semaphore released for a registered driver-thread
+     * waiter), and ends as a worker job's holder ends: it takes the model's next waiting job
+     * into @p hold before it gives the slot back (take_waiting(), #197's release-then-look). A
+     * slot it claimed for a ticket it then drops (jobs waiting, or the chunk claimed by the
+     * driver thread) goes back the same way. Otherwise the ticket is dropped and its chunk is the
+     * driver thread's. A ticket never goes on a wait list. The ticket's counts go back on every
+     * path (Core::release_ticket), behind the chunk's own.
+     *
+     * @param ticket The ticket (InferenceData::is_ticket); empty on return
+     * @param hold Receives the held instance and the waiting job taken (InstanceHold::m_taken)
+     * @return Whether a waiting job was taken into @p hold, for run_held()
+     */
+    bool serve_ticket(InferenceData& ticket, InstanceHold& hold);
 
     /**
      * @brief Processes one request

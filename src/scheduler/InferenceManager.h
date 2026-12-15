@@ -407,19 +407,42 @@ public:
     /**
      * @brief Whether an ordinary call waits for its block (process(), pop_data())
      *
-     * The session runs on the inference threads (a session on the driver thread runs the call's
-     * inferences inside the call and never waits), its resolved driver ratio is above 0 and the
-     * call requests a Streamed output (requests_stream(): a Streamed output slot with `shape[1]`
-     * above 0, in its ring dtype). A call that requests none (a push, a sink's process, a multi
-     * form that pops nothing) never waits in an ordinary entry; its chunks are collected by later
-     * calls. Whether an inference thread is inside its loop does not matter: the wait is bounded
-     * by its deadline, and a host thread that pumps anira_inference_thread_execute may complete
-     * the chunks meanwhile. Loads the output counts of the call.
+     * Its resolved driver ratio is above 0, the call requests a Streamed output
+     * (requests_stream(): a Streamed output slot with `shape[1]` above 0, in its ring dtype),
+     * and the session is not inline (an inline session runs the call's inferences inside the
+     * call and never waits). A call that requests none (a push, a sink's process, a multi form
+     * that pops nothing) never waits in an ordinary entry; its chunks are collected by later
+     * calls.
+     * - Worker: whether an inference thread is inside its loop does not matter: the wait is
+     *   bounded by its deadline, and a host thread that pumps anira_inference_thread_execute may
+     *   complete the chunks meanwhile.
+     * - Hybrid: only when a wait can come, so that a call that runs everything itself reads no
+     *   clock: a chunk of an earlier call is still in flight (the inference threads hold it, or
+     *   it is done and not collected yet), or this call shares its chunks (an inference thread is
+     *   inside its loop and the call completes two hops or more, hops_formed()).
      *
+     * Loads the output counts of the call, and for a hybrid session the input counts.
+     *
+     * @param inputs One tensor per input slot, or NULL for a pop
      * @param outputs One tensor per output slot
      * @return Whether the call waits
      */
-    bool waits_by_ratio(const anira_tensor* outputs) noexcept;
+    bool waits_by_ratio(const anira_tensor* inputs, const anira_tensor* outputs);
+
+    /**
+     * @brief How many hops the call can form, at most: what decides whether a hybrid call
+     * shares its chunks
+     *
+     * An input-driven session: per Streamed input the samples its send ring holds and the call
+     * pushes, in whole hops, the smallest count over the inputs (a pop pushes nothing and forms
+     * nothing). A generator: the demand and the call's request on the reference output, in whole
+     * hops. An upper bound (a call forms fewer when the struct pool runs out). Reads the counts
+     * waits_by_ratio() loaded; no clock.
+     *
+     * @param inputs One tensor per input slot, or NULL for a pop
+     * @return The hops
+     */
+    size_t hops_formed(const anira_tensor* inputs) const;
 
     /**
      * @brief The wait of one ordinary call under the driver ratio: the ratio's share of the

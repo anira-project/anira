@@ -372,6 +372,10 @@ bool SessionElement::on_driver_thread() const noexcept {
     return capi::runs_on_driver_thread(m_hard);
 }
 
+bool SessionElement::hybrid() const noexcept {
+    return capi::runs_hybrid(m_hard);
+}
+
 bool SessionElement::has_dispatch_gate() const noexcept {
     return stateful() && !on_driver_thread();
 }

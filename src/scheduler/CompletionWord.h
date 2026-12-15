@@ -14,15 +14,21 @@ namespace anira {
  * sleeps for it
  *
  * One atomic word per chunk (SessionElement::ThreadSafeStruct::m_completion) and the semaphore
- * a blocked waiter sleeps on. The word holds four bits:
+ * a blocked waiter sleeps on. The word holds five bits and a sequence:
  * - DONE (k_done): the chunk's inference is over (run, failed, or completed as zeros) and its
  *   outputs are written. Set once per chunk, by whoever completes it.
  * - WAITER (k_waiter): a waiter registered for the chunk and may be asleep on the semaphore.
- * - The claim state of a chunk of a session on the driver thread (inline execution), whose
- *   inference no inference thread runs: UNCLAIMED (k_state_unclaimed) from its formation until the
- *   driver thread claims it, DRIVER (k_state_driver) from that claim (claim_for_driver()) until its
- *   DONE, which the driver thread sets itself behind the inference, in the same call
- *   (Core::run_batch). Nobody waits for such a chunk (awaits_driver()).
+ * - The claim state of a chunk of a session on the driver thread (inline and hybrid execution):
+ *   UNCLAIMED (k_state_unclaimed) from its formation until somebody claims it to run it; DRIVER
+ *   (k_state_driver) from the driver thread's claim (claim_for_driver()), which sets DONE itself
+ *   behind the inference in the same call (Core::run_batch); POOL (k_state_pool) from the claim
+ *   of an inference thread that took the chunk's ticket under hybrid execution
+ *   (claim_for_pool()), which sets DONE at the end of its job. Nobody waits for an UNCLAIMED or a
+ *   DRIVER chunk (awaits_driver()); the driver thread waits for a POOL one as for a worker chunk.
+ * - The claim sequence (bits k_sequence_shift and up): which formation of the struct the claim
+ *   state belongs to, the session's count of the chunks it formed (form_unclaimed()). A hybrid
+ *   ticket carries it, so a ticket that outlived its chunk (the struct collected and formed again
+ *   meanwhile) finds another sequence and claims nothing.
  * No bit: a worker chunk formed and in flight (queued, or running on an inference thread), or a
  * free struct.
  *
@@ -31,6 +37,10 @@ namespace anira {
  *   collecting the chunk or reclaiming it as stale, and a reset of the session clears every
  *   free struct's. A formed chunk therefore starts with neither bit; the dispatch's hand-off
  *   (the inference queue, the dispatch gate) publishes that to the completer.
+ * - The driver thread forms a driver-thread session's chunk UNCLAIMED with its sequence (a
+ *   release store: what the chunk's formation wrote is the claimer's to read once its claim
+ *   acquired the word). Each claim is one compare-and-swap from that exact value, the driver
+ *   thread's and an inference thread's alike, so exactly one of them runs the chunk.
  * - The completer (an inference thread at the end of its job, a drain, the driver thread for a
  *   chunk it drops) sets DONE with one fetch_or (acq_rel: the chunk's outputs are published by
  *   it) and calls the semaphore's release only when WAITER was set before it. The fetch_or is
@@ -72,6 +82,14 @@ public:
     static constexpr uint32_t k_state_unclaimed = 1U << 2U;
     /// A driver-thread session's chunk the driver thread claimed and runs.
     static constexpr uint32_t k_state_driver = 1U << 3U;
+    /// A hybrid session's chunk an inference thread claimed through its ticket and runs.
+    static constexpr uint32_t k_state_pool = 1U << 4U;
+    /// The claim states together.
+    static constexpr uint32_t k_states = k_state_unclaimed | k_state_driver | k_state_pool;
+    /// Where the claim sequence starts in the word.
+    static constexpr uint32_t k_sequence_shift = 8U;
+    /// The claim sequence's values: 24 bits, wrapping.
+    static constexpr uint32_t k_sequence_mask = (1U << (32U - k_sequence_shift)) - 1U;
 
     CompletionWord() = default;
     ~CompletionWord() = default;
@@ -98,23 +116,65 @@ public:
         return (m_word.load(std::memory_order::acquire) & k_done) != 0;
     }
 
-    /// The chunk is formed for the driver thread to run: UNCLAIMED. The driver thread, while it
-    /// forms the chunk in a free struct (its word cleared, nobody else holds it).
-    void form_unclaimed() noexcept { m_word.store(k_state_unclaimed, std::memory_order::relaxed); }
+    /// The word of an UNCLAIMED chunk of claim sequence `sequence` (taken modulo the mask).
+    [[nodiscard]] static constexpr uint32_t unclaimed_word(uint32_t sequence) noexcept {
+        return k_state_unclaimed | ((sequence & k_sequence_mask) << k_sequence_shift);
+    }
+
+    /// The chunk is formed for the driver thread to run, or for an inference thread to claim
+    /// through its ticket: UNCLAIMED, with the claim sequence of this formation. The driver
+    /// thread, while it forms the chunk in a free struct (its word cleared, nobody else holds
+    /// it); a release store, so that a claim that acquires the word reads the chunk as formed.
+    void form_unclaimed(uint32_t sequence) noexcept {
+        m_word.store(unclaimed_word(sequence), std::memory_order::release);
+    }
+
+    /// The claim sequence the word carries (0 for a worker chunk, which has none).
+    [[nodiscard]] uint32_t sequence() const noexcept {
+        return (m_word.load(std::memory_order::relaxed) >> k_sequence_shift) & k_sequence_mask;
+    }
+
+    /// Whether the chunk is UNCLAIMED: formed, nobody claimed it, not done.
+    [[nodiscard]] bool unclaimed() const noexcept {
+        return (m_word.load(std::memory_order::acquire) & (k_done | k_states)) == k_state_unclaimed;
+    }
+
+    /// Whether the chunk is UNCLAIMED in the formation of claim sequence `sequence`: what a
+    /// ticket's inference thread looks at before it claims a slot for the chunk. One relaxed
+    /// load: it decides nothing on its own (claim_for_pool() does), so it reads none of the
+    /// chunk's formation.
+    [[nodiscard]] bool unclaimed(uint32_t sequence) const noexcept {
+        return m_word.load(std::memory_order::relaxed) == unclaimed_word(sequence);
+    }
 
     /// The driver thread claims an UNCLAIMED chunk to run it: UNCLAIMED -> DRIVER, one
-    /// compare-and-swap. False for a chunk that is not UNCLAIMED any more (completed as zeros at
-    /// its formation), which the driver thread leaves alone.
+    /// compare-and-swap from the exact word it read (its sequence kept). False for a chunk that
+    /// is not UNCLAIMED any more (completed as zeros at its formation, or claimed by an inference
+    /// thread through its ticket), which the driver thread leaves alone.
     [[nodiscard]] bool claim_for_driver() noexcept {
-        uint32_t expected = k_state_unclaimed;
+        uint32_t expected = m_word.load(std::memory_order::relaxed);
+        if ((expected & (k_done | k_states)) != k_state_unclaimed) { return false; }
         return m_word.compare_exchange_strong(expected,
-                                              k_state_driver,
+                                              (expected & ~k_state_unclaimed) | k_state_driver,
+                                              std::memory_order::acq_rel,
+                                              std::memory_order::relaxed);
+    }
+
+    /// An inference thread claims the chunk its ticket names to run it: UNCLAIMED -> POOL, one
+    /// compare-and-swap from the exact word of the ticket's formation (unclaimed_word(sequence)).
+    /// False when the chunk is claimed already (the driver thread ran it, or runs it), or when the
+    /// struct holds another formation now: the ticket outlived its chunk.
+    [[nodiscard]] bool claim_for_pool(uint32_t sequence) noexcept {
+        uint32_t expected = unclaimed_word(sequence);
+        return m_word.compare_exchange_strong(expected,
+                                              (expected & ~k_state_unclaimed) | k_state_pool,
                                               std::memory_order::acq_rel,
                                               std::memory_order::relaxed);
     }
 
     /// Whether only the driver thread can complete the chunk: UNCLAIMED or DRIVER, not done. A
-    /// wait for it would never end by a completion (Core::wait_for_chunk does not start one).
+    /// wait for it would never end by a completion (Core::wait_for_chunk does not start one). A
+    /// POOL chunk is an inference thread's to complete, and waited for as a worker chunk is.
     [[nodiscard]] bool awaits_driver() const noexcept {
         const uint32_t word = m_word.load(std::memory_order::acquire);
         return (word & k_done) == 0 && (word & (k_state_unclaimed | k_state_driver)) != 0;

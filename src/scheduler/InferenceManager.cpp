@@ -21,6 +21,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "Core.h"
+#include "InferenceThread.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
 #include "TensorRun.h"
@@ -417,7 +418,7 @@ const size_t* InferenceManager::process(const anira_tensor* inputs,
     // The ordinary entry: under a driver ratio above 0 it waits for the call's block up to the
     // ratio's share of the block's period, the wait the latency was sized for. Every other
     // call is the wait-free stem, which reads no clock.
-    if (!waits_by_ratio(outputs)) { return process_nowait(inputs, outputs, plans); }
+    if (!waits_by_ratio(inputs, outputs)) { return process_nowait(inputs, outputs, plans); }
     ++m_ratio_waits;
     Core::WaitOutcome ignored = Core::WaitOutcome::Done;
     return process_wait(inputs,
@@ -432,7 +433,7 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                                          const SessionElement::PlanTable* plans) {
     // The ordinary pop, as process(): of an input-driven session it carries no reference
     // block, and the wait is the ratio's share of the block the last push or process carried.
-    if (!waits_by_ratio(outputs)) { return pop_data_nowait(outputs, plans); }
+    if (!waits_by_ratio(nullptr, outputs)) { return pop_data_nowait(outputs, plans); }
     ++m_ratio_waits;
     Core::WaitOutcome ignored = Core::WaitOutcome::Done;
     return pop_data_wait(outputs,
@@ -471,15 +472,44 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
                           m_input_counts.data());
 }
 
-bool InferenceManager::waits_by_ratio(const anira_tensor* outputs) noexcept {
-    // A session on the driver thread runs its call's inferences itself (Core::run_batch): its
-    // block is deliverable when the call collects, and the ratio is the share its inferences may
-    // take, not a wait.
-    if (m_session->on_driver_thread()) { return false; }
-    // The ratio first: at 0, the default under worker, nothing else is read.
+bool InferenceManager::waits_by_ratio(const anira_tensor* inputs, const anira_tensor* outputs) {
+    // An inline session runs its call's inferences itself (Core::run_batch): its block is
+    // deliverable when the call collects, and the ratio is the share its inferences may take,
+    // not a wait.
+    if (m_session->on_driver_thread() && !m_session->hybrid()) { return false; }
+    // The ratio first: at 0, the default under worker, nothing else is read; at 0 a hybrid call
+    // never waits either, and its helpers' chunks are collected by later calls.
     if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
     load_counts(outputs, m_output_slots, m_output_counts);
-    return requests_stream(outputs, m_output_counts.data());
+    if (!requests_stream(outputs, m_output_counts.data())) { return false; }
+    if (!m_session->hybrid()) { return true; }
+    // Hybrid: a wait can come only for a chunk of an earlier call still in flight, or for one of
+    // this call's an inference thread takes (Core::run_batch shares a call of two chunks or more
+    // while one is inside its loop). Anything else runs on this thread and reads no clock.
+    if (!m_session->m_time_stamps.empty()) { return true; }
+    if (!scheduler::InferenceThread::any_loop_active()) { return false; }
+    if (inputs != nullptr) { load_counts(inputs, m_input_slots, m_input_counts); }
+    return hops_formed(inputs) >= 2;
+}
+
+size_t InferenceManager::hops_formed(const anira_tensor* inputs) const {
+    if (!m_session->m_input_driven) {
+        // A generator: the demand and this call's request on the reference output.
+        const size_t slot = m_session->reference_slot();
+        const size_t hop = m_session->output_hop(slot);
+        if (hop == 0) { return 0; }
+        return (m_session->m_pending_pull_samples + m_output_counts[slot]) / hop;
+    }
+    // A pop of an input-driven session pushes nothing and forms nothing.
+    if (inputs == nullptr) { return 0; }
+    size_t hops = SIZE_MAX;
+    for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
+        const size_t hop = m_session->input_hop(slot);
+        if (hop == 0) { continue; }
+        const size_t held = m_session->send_ring(slot).available(0) + m_input_counts[slot];
+        hops = std::min(hops, held / hop);
+    }
+    return hops == SIZE_MAX ? 0 : hops;
 }
 
 std::chrono::steady_clock::duration InferenceManager::ratio_budget(

@@ -46,6 +46,10 @@ std::atomic<unsigned int> s_num_in_flight{0};
 // semaphore, one per backoff whose first look found no job.
 std::atomic<uint64_t> s_num_blocking_waits{0};
 std::atomic<uint64_t> s_num_spin_waits{0};
+// Process-wide counts of the hybrid tickets served and dropped (test seams,
+// InferenceThread::num_tickets_served / num_tickets_dropped).
+std::atomic<uint64_t> s_num_tickets_served{0};
+std::atomic<uint64_t> s_num_tickets_dropped{0};
 #ifdef __EMSCRIPTEN__
 // The active count on WebAssembly: threads between start() and stop(), maintained on the
 // main instance, since the Worker enters run_loop() asynchronously (see
@@ -219,6 +223,14 @@ uint64_t InferenceThread::num_blocking_waits() noexcept {
 
 uint64_t InferenceThread::num_spin_waits() noexcept {
     return s_num_spin_waits.load(std::memory_order::relaxed);
+}
+
+uint64_t InferenceThread::num_tickets_served() noexcept {
+    return s_num_tickets_served.load(std::memory_order::relaxed);
+}
+
+uint64_t InferenceThread::num_tickets_dropped() noexcept {
+    return s_num_tickets_dropped.load(std::memory_order::relaxed);
 }
 
 bool InferenceThread::any_loop_active() noexcept {
@@ -402,6 +414,18 @@ void InferenceThread::process_dequeued_inference() {
     } const in_flight;
     InferenceData job = std::move(m_inference_data);
 
+    // A hybrid session's ticket (Core::run_batch): served at once on a free shared slot, or
+    // dropped for the driver thread to run its chunk; never put on a wait list. A slot it held
+    // serves the model's waiting jobs before it goes back.
+    if (job.is_ticket()) {
+        InstanceHold hold{};
+        if (!serve_ticket(job, hold)) { return; }
+        InferenceData waiting = std::move(hold.m_next);
+        hold.m_taken = false;
+        run_held(waiting, hold, /*from_wait_list=*/true);
+        return;
+    }
+
     // A placeholder of a session's reservation (a job without a chunk,
     // Core::reserve_inference_capacity): nothing to run. Its count goes back once the job's
     // references are dropped, as process_job's guard does it, so the session never dies here;
@@ -465,6 +489,10 @@ void InferenceThread::process_dequeued_inference() {
         if (!taken) { return; }
         from_wait_list = true;
     }
+    run_held(job, hold, from_wait_list);
+}
+
+void InferenceThread::run_held(InferenceData& job, InstanceHold& hold, bool from_wait_list) {
     while (true) {
         // process_job takes the next waiting job into the hold (or gives the instance back)
         // before its job stops counting, on every path out of it, a throw included.
@@ -488,6 +516,87 @@ void InferenceThread::process_dequeued_inference() {
         hold.m_taken = false;
         from_wait_list = true;
     }
+}
+
+bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
+    // The ticket's counts (on its plan slot, on its session) go back on every path, last, as a
+    // job's do: the slot, its model and its wait list stay alive until then, and a release's
+    // drain waits for it (Core::release_ticket).
+    struct TicketGuard {
+        explicit TicketGuard(InferenceData& data) noexcept : m_data(data) {}
+        ~TicketGuard() { Core::release_ticket(m_data); }
+        TicketGuard(const TicketGuard&) = delete;
+        TicketGuard& operator=(const TicketGuard&) = delete;
+        TicketGuard(TicketGuard&&) = delete;
+        TicketGuard& operator=(TicketGuard&&) = delete;
+        InferenceData& m_data;
+    } const guard(ticket);
+    const std::shared_ptr<SessionElement>& session = ticket.m_session;
+    const InferenceData::Ticket named = ticket.m_ticket;
+    const auto drop = [] {
+        s_num_tickets_dropped.fetch_add(1, std::memory_order::relaxed);
+        return false;
+    };
+    // The session runs: its struct pool stays as it is while this ticket counts on it (a
+    // prepare rebuilds the pool only behind a drain, which waits for the count). A ticket of a
+    // session a prepare or a release is draining has nothing to share any more.
+    if (!session->m_initialized.load(std::memory_order::seq_cst) ||
+        named.m_entry >= session->m_struct_pool.size()) {
+        return drop();
+    }
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool[named.m_entry];
+    // A look at the word alone before anything is claimed: a chunk the driver thread claimed
+    // already (it runs every chunk of its call no inference thread took), or a struct that holds
+    // another formation now (the ticket outlived its chunk), has nothing for this thread.
+    // Nothing of the chunk is read before the claim below: it may be the driver thread's.
+    if (!chunk.m_completion.unclaimed(named.m_sequence)) { return drop(); }
+    // The plan's pooled model, through the ticket's slot (which its count keeps): a hybrid
+    // plan's handle claims a shared slot of it, as a worker job does.
+    SessionElement::PlanSlot& slot = *named.m_slot;
+    if (slot.m_waiting == nullptr || slot.m_prepared == nullptr ||
+        !slot.m_prepared->claims_instance()) {
+        return drop();
+    }
+    engine::Loaded& loaded = slot.m_prepared->loaded();
+    uint32_t instance = 0;
+    // Only at once: no free slot, and the ticket is dropped, never put on the wait list.
+    if (!loaded.try_claim(instance)) { return drop(); }
+    hold.m_waiting = slot.m_waiting.get();
+    hold.m_loaded = &loaded;
+    hold.m_instance = instance;
+    // Jobs of the model that wait for a slot go first (no precedence for a ticket), and a chunk
+    // the driver thread claimed meanwhile is its own: either way the slot this thread holds now
+    // goes back as a holder's does, the waiting jobs taken first (#197's release-then-look), so
+    // a job pushed while it was held is never stranded.
+    if (slot.m_waiting->has_waiting() || !chunk.m_completion.claim_for_pool(named.m_sequence)) {
+        static_cast<void>(drop());
+        hold.m_taken = take_waiting(*hold.m_waiting, *hold.m_loaded, hold.m_instance, hold.m_next);
+        return hold.m_taken;
+    }
+    s_num_tickets_served.fetch_add(1, std::memory_order::relaxed);
+    // The chunk is this thread's from the claim, and with it its plan slot (the chunk counts on
+    // it from its formation): the inference on the claimed slot, unless a reset made the chunk
+    // stale meanwhile (its result would be discarded), then DONE, which releases the
+    // semaphore for a driver thread asleep on it. Behind it the chunk is the driver thread's
+    // again, to collect and form anew: nothing of it is touched any more.
+    SessionElement::PlanSlot* const chunk_slot = chunk.take_slot();
+    const bool stale =
+        chunk.m_dispatch_generation != session->m_generation.load(std::memory_order::seq_cst);
+    if (!stale) {
+        const engine::StopSignal stop{
+            .m_stopping =
+                [](const void* thread) noexcept {
+                    return static_cast<const InferenceThread*>(thread)->should_exit();
+                },
+            .m_context = this};
+        Core::run_inference(session, chunk, chunk_slot, instance, stop);
+    }
+    chunk.m_completion.complete();
+    // As a worker job's holder ends: the model's next waiting job taken before the slot goes
+    // back, then the chunk's count on its plan slot, then (the guard) the ticket's counts.
+    hold.m_taken = take_waiting(*hold.m_waiting, *hold.m_loaded, hold.m_instance, hold.m_next);
+    if (chunk_slot != nullptr) { chunk_slot->release_chunk(); }
+    return hold.m_taken;
 }
 
 InstanceWaitList* InferenceThread::wait_list_of(const InferenceData& job, engine::Loaded*& loaded) {

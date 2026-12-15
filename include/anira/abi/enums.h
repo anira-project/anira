@@ -618,6 +618,29 @@ typedef enum anira_execution {
      * AUTO.
      */
     ANIRA_EXECUTION_AUTO = 2,
+    /**
+     * As inline, a call's inferences shared with the inference threads: a call that completes
+     * several hops hands every chunk but its first to the inference threads as a ticket, and
+     * the driver thread claims and runs the chunks no inference thread has taken, on the
+     * handler's own executor (anira_prepare_info.own_executors 1, beside the shared slots of
+     * the model's ordinary pooled load, which the inference threads claim as a worker's jobs
+     * do; a ticket that finds no free slot, or jobs waiting for one, is dropped, and the driver
+     * thread runs its chunk). A call that completes one hop, or finds every inference thread
+     * busy, runs exactly inline's work. The latency is sized as a worker's from the plan's
+     * figure, with the driver thread as one more parallel inference (k = 1 + the model's shared
+     * slots, at most the pool's threads) and the driver_ratio as its wait share: inline's
+     * latency where a call's batch fits that share of the call, more by the whole calls it
+     * needs otherwise, so a slow model costs latency, not misses. A call whose block is not
+     * deliverable after its own share waits for the oldest chunk in flight by the contract's
+     * driver_wait, until its start plus driver_ratio times its block's period (outside
+     * RealtimeSanitizer's scope, and it may read the clock); a chunk not done by then is a miss
+     * (on_miss, ANIRA_MISSED), which only contention makes. The verdict is a worker's of k
+     * parallel inferences. A stateful handler, a host block range in which no call completes
+     * two hops, and a context without a pool resolve to ANIRA_EXECUTION_INLINE with an Info
+     * record; a WebAssembly build refuses it at prepare (ANIRA_ERROR_NOT_SUPPORTED). Never
+     * chosen by anira on its own (ANIRA_EXECUTION_AUTO never resolves to it).
+     */
+    ANIRA_EXECUTION_HYBRID = 3,
     ANIRA_EXECUTION_FORCE32 = 0x7fffffff
 } anira_execution;
 
