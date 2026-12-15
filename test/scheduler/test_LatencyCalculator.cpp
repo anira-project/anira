@@ -1062,6 +1062,7 @@ TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
         {.m_hop = 64, .m_units = 1, .m_first = 33, .m_step = 7, .m_last = 200},
         {.m_hop = 64, .m_units = 2, .m_first = 1, .m_step = 3, .m_last = 129}};
     size_t checked = 0;
+    size_t short_without_step = 0;
     for (const StepRange& range : ranges) {
         const int64_t units_per_hop = range.units_per_hop();
         const std::vector<int64_t> blocks = range.blocks();
@@ -1098,6 +1099,8 @@ TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
                         structs = std::max(structs, fixed.get_num_structs());
                     }
                     const int64_t latency_numerator = (units_per_hop - finest) + inference;
+                    capi::HardContract unset = range.contract(8000.0, budget_ms, beta);
+                    unset.m_host_block_step = 0.0;
                     for (const int64_t output_hop :
                          {range.m_hop, int64_t{1}, 2 * range.m_hop, int64_t{3}}) {
                         const capi::Derived derived = streams({range.m_hop}, {output_hop});
@@ -1105,9 +1108,15 @@ TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
                                                         range.contract(8000.0, budget_ms, beta),
                                                         n);
                         ASSERT_TRUE(stepped.is_feasible());
-                        EXPECT_EQ(stepped.get_synced_output_latencies()[0],
-                                  static_cast<unsigned int>(output_hop * latency_numerator /
-                                                            units_per_hop))
+                        const auto expected = static_cast<unsigned int>(
+                            output_hop * latency_numerator / units_per_hop);
+                        // Without the step the range counts its whole samples of the finest
+                        // stream alone: short where a block of the step needs more.
+                        if (LatencyCalculator(derived, unset, n).get_synced_output_latencies()[0] <
+                            expected) {
+                            ++short_without_step;
+                        }
+                        EXPECT_EQ(stepped.get_synced_output_latencies()[0], expected)
                             << range.describe() << ", kappa " << sixteenths << "/16, beta "
                             << beta_quarters << "/4, n " << n << ", output hop " << output_hop;
                         EXPECT_EQ(stepped.get_num_structs(), structs)
@@ -1125,6 +1134,8 @@ TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
         }
     }
     EXPECT_GT(checked, 2000u);
+    EXPECT_GT(short_without_step, 100u)
+        << "a range of fractional blocks without its step undercounts the blocks between its ends";
 }
 
 // The inline load under a step against the brute force over every block of the step, in exact
