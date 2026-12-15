@@ -408,6 +408,23 @@ anira_status ANIRA_CALL resetting_before_inference(const anira_processor_ctx* /*
     return ANIRA_OK;
 }
 
+/// The death-test style for one scope, the one before restored at its end: a later death test of
+/// the binary runs in the style it was given.
+class DeathTestStyle {
+public:
+    explicit DeathTestStyle(const char* style) : m_before(GTEST_FLAG_GET(death_test_style)) {
+        GTEST_FLAG_SET(death_test_style, style);
+    }
+    ~DeathTestStyle() { GTEST_FLAG_SET(death_test_style, m_before); }
+    DeathTestStyle(const DeathTestStyle&) = delete;
+    DeathTestStyle& operator=(const DeathTestStyle&) = delete;
+    DeathTestStyle(DeathTestStyle&&) = delete;
+    DeathTestStyle& operator=(DeathTestStyle&&) = delete;
+
+private:
+    std::string m_before;
+};
+
 /// A processor of that before_inference alone, promised real-time.
 anira_processor_desc resetting_processor(ResettingHook& hook) {
     anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
@@ -720,6 +737,36 @@ TEST(AbiExecution, AnUnpromisedEngineRunsInlineWithAWarning) {
     }
 }
 
+// An inline handler's add_variant names the added plans whose engine does not promise
+// ANIRA_ENGINE_FLAG_REALTIME_SAFE, in the prepare's record opened by the entry's name; a promising
+// engine's add, and a worker handler's, write none.
+TEST(AbiExecution, AnAddedVariantNamesItsUnpromisedEngines) {
+    const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
+    const anira::ModelConfig variant = mono_stream_model();
+    const auto added_records = [&context, &variant](uint32_t flags,
+                                                    anira_execution execution) -> size_t {
+        RecordingEngine engine(flags);
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        EXPECT_EQ(handler.prepare(contract_of(execution)), ANIRA_OK) << handler.m_err.message;
+        anira_test::RecordCollector collector;
+        uint32_t index = 0;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_handler_add_variant(handler.m_handler, variant.native(), &index, &err),
+                  ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(index, 1U);
+        return anira_test::count_records(collector,
+                                         "anira_handler_add_variant: execution inline on an engine "
+                                         "without ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 1 (",
+                                         "native");
+    };
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(added_records(0, ANIRA_EXECUTION_INLINE), 1U);
+#endif
+    EXPECT_EQ(added_records(ANIRA_ENGINE_FLAG_REALTIME_SAFE, ANIRA_EXECUTION_INLINE), 0U);
+    EXPECT_EQ(added_records(0, ANIRA_EXECUTION_WORKER), 0U);
+}
+
 // An inline handler needs no inference thread: on a context without a pool its measured prepare
 // runs the warm-up pass on the preparing thread (every engine call there), and the plan's row has
 // the figure; a context with a pool starts no inference thread for it.
@@ -961,8 +1008,10 @@ TEST(AbiExecution, AnInlineStreamReadsNoClockAndWaitsForNothing) {
 // A reset inside a call: a before_inference that calls anira_handler_reset at the second
 // inference of the second call of four hops (outside the thread contract, which allows a hook the
 // [callback-safe] entries alone, but a hook can do it). The rest of that call's chunks are stale:
-// the batch runner does not run them, and the next call's reclaim completes them, so no struct of
-// the pool stays taken and nothing is ever dropped, call after call. The call whose block the
+// the batch runner does not run them but completes them as zeros at once, so their plan slot's
+// count is back when the call returns (a removal never waits for a next call) and the next call's
+// reclaim frees their structs: no struct of the pool stays taken and nothing is ever dropped, call
+// after call. The call whose block the
 // reset emptied owes the stream that block (the catch-up), which the host's own reset between two
 // calls clears: from there the stream is exact again.
 TEST(AbiExecution, AResetFromAHookLeavesNoChunkBehind) {
@@ -988,7 +1037,11 @@ TEST(AbiExecution, AResetFromAHookLeavesNoChunkBehind) {
     block = ramp_from(4 * k_block, 4 * k_block);
     EXPECT_FALSE(ANIRA_FAILED(process_inplace(handler.m_handler, block))) << "the reset's call";
     EXPECT_EQ(engine.m_calls.load(), 6) << "the reset's chunk ran; the two behind it did not";
-    EXPECT_FALSE(all_free()) << "the call's four chunks wait for the next call's reclaim";
+    for (const std::shared_ptr<anira::SessionElement::PlanSlot>& slot : session->m_plans) {
+        ASSERT_NE(slot, nullptr);
+        EXPECT_EQ(slot->active_chunks(), 0U) << "a stale chunk holds its plan slot past its call";
+    }
+    EXPECT_FALSE(all_free()) << "the call's four chunks are freed by the next call's reclaim";
     for (size_t call = 0; call < 8; ++call) {
         block = ramp_from((call + 2) * 4 * k_block, 4 * k_block);
         EXPECT_FALSE(ANIRA_FAILED(process_inplace(handler.m_handler, block))) << "call " << call;
@@ -1025,7 +1078,7 @@ TEST(AbiExecution, OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope) {
         EXPECT_EQ(engine.m_calls.load(), pass + 4);
     }
 #ifdef ANIRA_WITH_RTSAN
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const DeathTestStyle threadsafe("threadsafe");
     EXPECT_DEATH(
         {
             AllocatingEngine engine;
@@ -1423,7 +1476,7 @@ TEST(AbiExecution, TheCxxHandlerAnswersTheExecution) {
                      .budget = std::chrono::milliseconds(5)};
     hard.warmup = ANIRA_WARMUP_NONE;
     hard.execution = ANIRA_EXECUTION_INLINE;
-    static_cast<void>(handler.prepare(hard));
+    ASSERT_NO_THROW(static_cast<void>(handler.prepare(hard)));
     EXPECT_EQ(handler.get_execution(), ANIRA_EXECUTION_INLINE);
     EXPECT_EQ(handler.get_driver_ratio(), 0.5);
 }

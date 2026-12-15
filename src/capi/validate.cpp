@@ -289,6 +289,12 @@ void check_contract(const anira_contract& contract,
             "(got " +
             std::to_string(static_cast<int>(hard->m_execution)) + ")");
     }
+    if (!valid_wait_strategy(hard->m_driver_wait)) {
+        config_error(
+            "contract: driver_wait must be ANIRA_WAIT_SPIN_BACKOFF or ANIRA_WAIT_BLOCKING "
+            "(got " +
+            std::to_string(static_cast<int>(hard->m_driver_wait)) + ")");
+    }
     // The ring dtype rules: a ring exists on a Streamed tensor only, and it holds the
     // spec's dtype as is (nothing in anira converts), unless a processor of the pipeline fills the
     // phase that moves that ring (pre_process pops the input rings, post_process pushes the

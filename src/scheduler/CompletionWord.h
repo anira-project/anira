@@ -120,6 +120,23 @@ public:
         return (word & k_done) == 0 && (word & (k_state_unclaimed | k_state_driver)) != 0;
     }
 
+    /// done() for a waiter that polls the word (a SPIN_BACKOFF wait of the driver thread, and
+    /// every wait on WebAssembly). In a build with tests (ANIRA_TEST_SEAMS, which the library gets
+    /// with ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS) it also counts the poll (polls()); in any
+    /// other build it is done() and nothing else, so spinning waiters share no counter. A step that
+    /// does not wait reads done() and is not counted.
+    [[nodiscard]] bool poll() noexcept {
+#ifdef ANIRA_TEST_SEAMS
+        count_poll();
+#endif
+        return done();
+    }
+
+    /// The polls of every completion word of the process so far (a test seam: a waiter that
+    /// polls counts, one asleep on the semaphore does not; 0 in a build without tests). Relaxed,
+    /// wrapping.
+    [[nodiscard]] static uint32_t polls() noexcept;
+
     /**
      * @brief Sleeps on the semaphore until the chunk is done or `until` passes
      *
@@ -154,6 +171,10 @@ public:
     [[nodiscard]] const Semaphore& semaphore() const noexcept { return m_semaphore; }
 
 private:
+    /// One more poll (CompletionWord.cpp: a counter of static storage duration, not an inline
+    /// static member, as InferenceThread's counters are).
+    static void count_poll() noexcept;
+
     std::atomic<uint32_t> m_word{0};
     Semaphore m_semaphore{0};
 };

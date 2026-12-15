@@ -170,6 +170,21 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 # The C handler's body (src/capi/handler.h: the session a handler prepared, its ports) and the
 # engine room (src/engines/Adapter.h) the suites read white-box.
 
+# The backoff probe (scheduler/backoff_probe.cpp): what a schedule of src/utils/Backoff.h gives
+# and costs on the machine it runs on, as a CSV. A measurement, not a test, so no ctest entry:
+# contributing/testing.rst says how to run it, and the dispatch of build_benchmark.yml runs it on
+# the CI's images. White-box like test_scheduler (the library's objects, the private headers).
+# Desktop only: the mobile and WebAssembly runners start the test binaries alone.
+if(NOT TANH_OPERATING_SYSTEM MATCHES "^(Android|iOS|Emscripten)$")
+    add_executable(anira_backoff_probe scheduler/backoff_probe.cpp)
+    target_link_libraries(anira_backoff_probe anira_objects)
+    target_compile_definitions(anira_backoff_probe PRIVATE ANIRA_STATIC)
+    target_include_directories(anira_backoff_probe PRIVATE "${anira_SOURCE_DIR}/src")
+    if (TARGET anira_test_runtime_dlls)
+        add_dependencies(anira_backoff_probe anira_test_runtime_dlls)
+    endif ()
+endif()
+
 anira_add_test_binary(test_platform WHITE_BOX
 	platform/test_MemoryProbe.cpp
 )
@@ -225,6 +240,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_HandlerWait.cpp
 	abi/test_DriverRatio.cpp
 	abi/test_Execution.cpp
+	abi/test_DriverWait.cpp
 	abi/test_InstanceDispatch.cpp
 	abi/test_PlanTable.cpp
 	abi/test_Prepare.cpp

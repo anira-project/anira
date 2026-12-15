@@ -326,11 +326,6 @@ public:
     /// stream the contract's host blocks count in.
     bool reference_is_input() const noexcept;
     size_t reference_slot() const noexcept;
-    /// Whether a wait for a chunk sleeps on the chunk's semaphore (CompletionWord::wait_until):
-    /// the contract's resolved driver ratio is above 0. Without one a wait polls the chunk's
-    /// completion word with the backoff (Core::wait_for_chunk). Every path that does not wait reads
-    /// the word alone, whatever this says.
-    bool uses_semaphore() const noexcept;
     /// Whether the model carries state from one inference to the next (capi::Derived::
     /// m_stateful: a stateful model or a declared State pair): the session runs one inference
     /// at a time and in order, and its plans' engines reset at the first inference of every
