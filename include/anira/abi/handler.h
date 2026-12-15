@@ -44,56 +44,58 @@
  * anchor at most, scaled by its hop to the hop of every other stream. A block b may be
  * fractional on a stream (a fractional host block, or a time ratio): the host then moves a
  * sample only once a whole one has accumulated, floor(k * b) samples by its k-th call, so one
- * call carries floor(b) or ceil(b) of them (0 or 1 under 0.25, the 1 on every fourth call).
- * ceil(b) is an enforced upper bound: a Streamed tensor whose shape[1] is above it, on the push
- * side or the pop side of any Hard entry, is refused with ANIRA_ERROR_INVALID_ARGUMENT before
- * anything moves (no ring is touched, nothing is submitted), recorded in
- * anira_handler_rt_error, never cut to its tail; a host declares the largest block it passes as
- * host_block_max. A count within the bound that the stream cannot cover is a miss
- * (ANIRA_MISSED). A Buffer spec under a Hard contract is ANIRA_ERROR_NOT_SUPPORTED at
- * anira_handler_prepare: a Buffer tensor is a per-job payload and arrives with the Async
- * contract; a persistent side input under a Hard contract is the Static role. A Static tensor
- * has one description everywhere: the whole tensor in the spec's shape and dtype, any dtype, a
- * Channel axis of any extent included. The handler holds its value in a store of its own,
- * zeroed at anira_handler_create and untouched by prepare and by reset:
- * anira_handler_set_static_input writes an input, which every inference submitted afterwards
- * sees whole (it is materialised into the model's input tensor ahead of the processor's
- * pre_process); anira_handler_get_static_output reads the value the latest collected inference
- * produced (captured from the model's output tensor behind the processor's post_process; a
- * chunk that completed as zeros, dropped or failed, captures nothing). Both work from create
- * on, prepared or not, and a processor's prepare may call them. The _multi forms accept such a
- * tensor as the element of its slot, the whole tensor or an empty one, and are defined as the
- * sequence they abbreviate: set_static_input for every non-empty Static input element, the
- * streamed call over the Streamed elements, get_static_output for every non-empty Static output
- * element. A single form names a Streamed slot only. A slot number is the spec's position in
- * its list. Real-time refusals carry no anira_error: the entry returns the failure status,
- * records it in anira_handler_rt_error and logs once through the real-time queue. The variants
- * of a handler's inference stage may change while its stream runs: anira_handler_add_variant
- * builds and measures the plans of one more model of the stage's form beside the stream and
- * appends them to the plan table, and anira_handler_remove_variant takes a variant's plans out
- * and frees its models. They are control entries, like anira_handler_prepare and
- * anira_handler_destroy: one of them runs on a handler at a time (a second one on another
- * thread waits for the first), none is real-time, and one called from inside a callback of
- * another (an engine's or a processor's init, load, prepare, unprepare or unload, on the thread
- * of the running entry) is refused with ANIRA_ERROR_INVALID_STATE (anira_handler_destroy then
- * does nothing). The indices a host holds stay what they were between two prepares: plans are
- * only appended, a removed plan keeps its row, marked ANIRA_PLAN_REMOVED
- * (anira_plan_info.state), and a variant's index is never given to another variant. A handler
- * counts as a user of the core: anira_shutdown is refused while one lives. In this pre-release
- * every handler is Host-only (every backend's domain is the host's), its plans are one per
- * variant, model entry of that variant and candidate naming that entry's engine and a provider
- * it accepts (anira_pipeline_add_inference: the variants of an inference stage are models of
- * one form, which one stream runs and anira_handler_set_plan switches between), an Async
- * contract is refused at prepare, and a ring dtype that differs from its spec's dtype is
- * refused at prepare unless the pipeline's processor fills the phase that moves that ring
- * (pre_process for an input, post_process for an output), since nothing in anira converts.
- * Every tensor of either side has one declared host-end domain (anira_contract_set_host_domain,
- * default ANIRA_DOMAIN_HOST): the domain anira allocates the ring, the model tensor, the Static
- * store and, overriding the backend's domain of the plans that run the pair (host memory for
- * every backend of this pre-release), the state buffers of the slot in, and the domain all four
- * processor phases work in; the plan report's slot rows carry it as from_domain of an input and
- * to_domain of an output, against the backend's domain on the other side. Anything but
- * ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.
+ * call carries floor(b) or ceil(b) of them (0 or 1 under 0.25, the 1 on every fourth call);
+ * under a block range the floor of the blocks so far, floor(b_1 + ... + b_k), the same rule for
+ * a varying block (anira_contract_hard_set_host_block_step). ceil(b) of host_block_max is an
+ * enforced upper bound: a Streamed tensor whose shape[1] is above it, on the push side or the
+ * pop side of any Hard entry, is refused with ANIRA_ERROR_INVALID_ARGUMENT before anything
+ * moves (no ring is touched, nothing is submitted), recorded in anira_handler_rt_error, never
+ * cut to its tail; a host declares the largest block it passes as host_block_max. A count
+ * within the bound that the stream cannot cover is a miss (ANIRA_MISSED). A Buffer spec under a
+ * Hard contract is ANIRA_ERROR_NOT_SUPPORTED at anira_handler_prepare: a Buffer tensor is a
+ * per-job payload and arrives with the Async contract; a persistent side input under a Hard
+ * contract is the Static role. A Static tensor has one description everywhere: the whole tensor
+ * in the spec's shape and dtype, any dtype, a Channel axis of any extent included. The handler
+ * holds its value in a store of its own, zeroed at anira_handler_create and untouched by
+ * prepare and by reset: anira_handler_set_static_input writes an input, which every inference
+ * submitted afterwards sees whole (it is materialised into the model's input tensor ahead of
+ * the processor's pre_process); anira_handler_get_static_output reads the value the latest
+ * collected inference produced (captured from the model's output tensor behind the processor's
+ * post_process; a chunk that completed as zeros, dropped or failed, captures nothing). Both
+ * work from create on, prepared or not, and a processor's prepare may call them. The _multi
+ * forms accept such a tensor as the element of its slot, the whole tensor or an empty one, and
+ * are defined as the sequence they abbreviate: set_static_input for every non-empty Static
+ * input element, the streamed call over the Streamed elements, get_static_output for every
+ * non-empty Static output element. A single form names a Streamed slot only. A slot number is
+ * the spec's position in its list. Real-time refusals carry no anira_error: the entry returns
+ * the failure status, records it in anira_handler_rt_error and logs once through the real-time
+ * queue. The variants of a handler's inference stage may change while its stream runs:
+ * anira_handler_add_variant builds and measures the plans of one more model of the stage's form
+ * beside the stream and appends them to the plan table, and anira_handler_remove_variant takes
+ * a variant's plans out and frees its models. They are control entries, like
+ * anira_handler_prepare and anira_handler_destroy: one of them runs on a handler at a time (a
+ * second one on another thread waits for the first), none is real-time, and one called from
+ * inside a callback of another (an engine's or a processor's init, load, prepare, unprepare or
+ * unload, on the thread of the running entry) is refused with ANIRA_ERROR_INVALID_STATE
+ * (anira_handler_destroy then does nothing). The indices a host holds stay what they were
+ * between two prepares: plans are only appended, a removed plan keeps its row, marked
+ * ANIRA_PLAN_REMOVED (anira_plan_info.state), and a variant's index is never given to another
+ * variant. A handler counts as a user of the core: anira_shutdown is refused while one lives.
+ * In this pre-release every handler is Host-only (every backend's domain is the host's), its
+ * plans are one per variant, model entry of that variant and candidate naming that entry's
+ * engine and a provider it accepts (anira_pipeline_add_inference: the variants of an inference
+ * stage are models of one form, which one stream runs and anira_handler_set_plan switches
+ * between), an Async contract is refused at prepare, and a ring dtype that differs from its
+ * spec's dtype is refused at prepare unless the pipeline's processor fills the phase that moves
+ * that ring (pre_process for an input, post_process for an output), since nothing in anira
+ * converts. Every tensor of either side has one declared host-end domain
+ * (anira_contract_set_host_domain, default ANIRA_DOMAIN_HOST): the domain anira allocates the
+ * ring, the model tensor, the Static store and, overriding the backend's domain of the plans
+ * that run the pair (host memory for every backend of this pre-release), the state buffers of
+ * the slot in, and the domain all four processor phases work in; the plan report's slot rows
+ * carry it as from_domain of an input and to_domain of an output, against the backend's domain
+ * on the other side. Anything but ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in
+ * this pre-release.
  */
 
 #include <stddef.h>

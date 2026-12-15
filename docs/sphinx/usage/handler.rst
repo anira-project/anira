@@ -176,9 +176,10 @@ the call that completes a hop runs its inference in its own callback, so what co
 of a block's period the inferences that block completes take, over every block the contract
 allows: the **inline load** :math:`\lambda = \kappa \cdot \max_b P \lceil b/P \rceil / b`
 (:math:`\kappa` the real-time factor, :math:`P` the anchor's hop, :math:`b` in samples of the
-anchor). The blocks :math:`b` of a range are its two ends, as they are, and every whole sample of
-the finest stream between them (the stream of the largest hop :math:`H`, a step of :math:`P/H`
-anchor samples), as the worker's latency counts a range's blocks. A fixed block of whole hops
+anchor). The blocks :math:`b` of a range are its two ends, as they are, and the blocks between
+them the worker's latency counts: every ``host_block_min + k * host_block_step`` under a declared
+step (:ref:`usage-fractional-blocks`), else every whole sample of the finest stream (the stream of
+the largest hop :math:`H`, a step of :math:`P/H` anchor samples). A fixed block of whole hops
 gives :math:`\lambda` = ``rt_factor``; a block range from 256 to 512 over a hop of 512 twice that;
 a range from 1 sample
 :math:`\lambda = T \cdot f_s`, the inference time over one sample's period (20.8 µs at 48 kHz),

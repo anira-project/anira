@@ -231,6 +231,27 @@ TEST(AbiPrepare, MissingHostBlocksAreConfig) {
     EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
 }
 
+// A step stored beside unset host blocks, which the host then patches into a range narrower than
+// the step, is refused at prepare, naming both; the step within the range prepares.
+TEST(AbiPrepare, AStepWiderThanTheRangeIsConfig) {
+    const Context context;
+    const ModelConfig model = gain_with_custom();
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates);
+    anira_error err = ANIRA_ERROR_INIT;
+
+    Hard hard{.budget = std::chrono::milliseconds(5)};
+    hard.warmup = ANIRA_WARMUP_FIXED;
+    ContractHandle contract(hard);
+    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 64.0), ANIRA_OK);
+    contract.hard_host_blocks(32, 64, 48000.0);
+    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_ERROR_CONFIG);
+    expect_contains(err.message,
+                    "contract: host_block_step 64 exceeds the width of the range 32 to 64");
+    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 32.0), ANIRA_OK);
+    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
+}
+
 TEST(AbiPrepare, RingDtypeRulesAreConfigAtPrepare) {
     const Context context;
     const ModelConfig model = gain_with_custom();

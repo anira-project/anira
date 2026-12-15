@@ -763,6 +763,36 @@ TEST(AbiJsonContract, FractionalHostBlocks) {
     anira_contract_destroy(contract);
 }
 
+// "host_block_step": the step between two blocks of the range, read back as stored; absent, none
+// (0). Without host blocks in the file only its own rule applies (finite and > 0): the host patches
+// the blocks in later, and prepare checks the pair.
+TEST(AbiJsonContract, TheHostBlockStepKey) {
+    const auto step_of = [](const char* text) {
+        anira_contract* contract = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err), ANIRA_OK)
+            << err.message;
+        double step = -1.0;
+        EXPECT_EQ(anira_contract_hard_host_block_step(contract, &step), ANIRA_OK);
+        anira_contract_destroy(contract);
+        return step;
+    };
+    EXPECT_EQ(step_of(R"({"hard": {}})"), 0.0);
+    EXPECT_EQ(
+        step_of(
+            R"({"hard": {"host_block_min": 0.00048828125, "host_block_max": 0.25, "host_block_step": 0.00048828125}})"),
+        1.0 / 2048.0);
+    EXPECT_EQ(step_of(R"({"hard": {"host_block_step": 4}})"), 4.0) << "the blocks come later";
+    EXPECT_EQ(
+        step_of(R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_step": 0}})"),
+        0.0)
+        << "0 declares none";
+    EXPECT_EQ(
+        step_of(R"({"hard": {"host_block_min": 2, "host_block_max": 2, "host_block_step": 64}})"),
+        64.0)
+        << "a fixed contract's one block takes any step";
+}
+
 TEST(AbiJsonContract, Rejections) {
     const std::vector<std::pair<const char*, const char*>> cases = {
         {R"({"hard": {}, "async": {}})", "exactly one root"},
@@ -782,6 +812,10 @@ TEST(AbiJsonContract, Rejections) {
          "host_block_min -1 must be finite and > 0"},
         {R"({"hard": {"host_block_max": 0.25}})", "host_block_min 0 must be finite and > 0"},
         {R"({"hard": {"host_block_min": "1/4", "host_block_max": 1}})", "hard.host_block_min"},
+        {R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_step": 512}})",
+         "host_block_step 512 exceeds the width of the range 1 to 512"},
+        {R"({"hard": {"host_block_step": -1}})", "host_block_step -1 must be finite and > 0"},
+        {R"({"hard": {"host_block_step": "1/2048"}})", "hard.host_block_step"},
         {R"({"async": {"lanes": "two"}})", "async.lanes"},
         {R"({"async": {"deadline_ms": 1, "colour": 2}})", "async.colour"},
     };

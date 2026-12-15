@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace anira {
@@ -98,6 +99,19 @@ struct HardContract;
  * and the remaining intervals are bounded by @f$(m+1)\kappa\, c / (c - 1 + \beta)@f$.
  * This replaces the former countdown over every block size.
  *
+ * @par A declared step
+ * A contract that declares host_block_step @f$s@f$ (in samples of the reference stream) names
+ * the blocks of its range: the two ends as they are and every block
+ * @f$b_{min} + k s@f$ between them (block_grid()). Those blocks take the place of the grid above,
+ * the largest included: in units of @f$1/G@f$ hops, @f$G@f$ the least common denominator of the
+ * three in hops, the same breakpoint evaluation runs over the progression @f$M + kS@f$ up to the
+ * largest block @f$X@f$, which counts as well, and the adaptation is @f$(G - 1)/G@f$: sums of
+ * those blocks reach every position @f$1/G@f$ apart within a hop (@f$\gcd(M, S, X, G) = 1@f$ for
+ * a least common denominator; @f$(H - 1)/H@f$ above is the case @f$M = S = 1@f$). Without a
+ * step (0, the default) the grid above applies, as before the step existed. The inline load and
+ * hybrid execution's figures count the same blocks (inline_load_factor(), hybrid_delay(),
+ * hybrid_load_factor()).
+ *
  * All of this is computed once, in the constructor; the getters are trivial. The class
  * is public so that the formulas can be unit-tested against a brute-force simulation.
  */
@@ -112,6 +126,25 @@ public:
     };
 
     /**
+     * @brief The blocks of a host block range under a declared step, in exact integers
+     *
+     * In units of @f$1/G@f$ hops of the reference stream: the progression @f$M + kS@f$ from the
+     * smallest block up to the largest, @f$X@f$, which counts as the block it is whether or not
+     * the progression reaches it.
+     */
+    struct BlockGrid {
+        int64_t m_first = 1;  ///< The smallest block, host_block_min, @f$M@f$
+        int64_t m_step = 1;   ///< The step, host_block_step, @f$S@f$
+        int64_t m_last = 1;   ///< The largest block, host_block_max, @f$X@f$
+        int64_t m_hop = 1;    ///< Units per hop, @f$G@f$
+
+        /// The largest block of the progression, @f$M + \lfloor (X - M)/S \rfloor S@f$.
+        int64_t last_of_progression() const noexcept {
+            return m_first + ((m_last - m_first) / m_step * m_step);
+        }
+    };
+
+    /**
      * @brief Computes every quantity for one Hard contract
      *
      * The host blocks are the contract's own, in double precision: a fractional host_block_max
@@ -120,11 +153,12 @@ public:
      * @param derived What the validator derived for the model config: the hop and channel
      * count of every tensor, its extents (the history an input peeks at), the anchor
      * @param hard The contract's Hard half: host_block_max and host_rate (samples of the anchor's
-     * stream), host_block_min (below host_block_max: the smaller-block grid applies), the budget in
-     * ms and the resolved driver ratio
+     * stream), host_block_min (below host_block_max: the smaller-block grid applies, or the blocks
+     * of host_block_step where it is declared), the budget in ms and the resolved driver ratio
      * @param num_instances The session's instance count, @f$n@f$ (at least 1 is used)
-     * @throws std::invalid_argument if the anchor has no stream, or if host_block_max or host_rate
-     * is not positive or the block too small to represent
+     * @throws std::invalid_argument if the anchor has no stream, if host_block_max or host_rate
+     * is not positive or the block too small to represent, or if a declared step's blocks share
+     * no grid block_grid() can represent
      */
     LatencyCalculator(const capi::Derived& derived,
                       const capi::HardContract& hard,
@@ -260,6 +294,26 @@ public:
     static double pass_sizing_ms(const capi::HardContract& hard);
 
     /**
+     * @brief The blocks of the contract's range under its declared step, or none
+     *
+     * host_block_min, host_block_step and host_block_max over the reference stream's hop
+     * @f$R@f$, each the rational rationalize() recovers from it in hops, on their least common
+     * denominator @f$G@f$: the progression from the smallest block by the step and the largest
+     * block (BlockGrid). None for a contract without a step (host_block_step 0, the default:
+     * the blocks are whole samples of the finest stream, as before the step existed), for a fixed
+     * contract (host_block_min equal to host_block_max, whose one block the step does not
+     * change) and for an anchor without a stream.
+     *
+     * @param derived What the validator derived (the anchor and its hop)
+     * @param hard The contract's Hard half (its host blocks and step)
+     * @return The grid, or std::nullopt
+     * @throws std::invalid_argument when @f$G@f$ would exceed @f$2^{31}@f$ units per hop, or a
+     * figure is too small to represent (the validator refuses such a contract at prepare)
+     */
+    static std::optional<BlockGrid> block_grid(const capi::Derived& derived,
+                                               const capi::HardContract& hard);
+
+    /**
      * @brief The inline load of an inference time of one hop period: the largest share of a host
      * block's period the inferences that block completes take, @f$\lambda / \kappa@f$
      *
@@ -273,17 +327,39 @@ public:
      * equal to host_block_max) or the blocks of a range from host_block_min to host_block_max.
      * A fixed block and the two ends of a range count as the blocks they are, a fractional one
      * included (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$ the block in hops as rationalize()
-     * recovers it); the blocks between the ends count as whole samples of the finest stream (the
-     * stream of the largest hop; the reference stream where every stream has its hop), the
-     * blocks a call of a range carries, which is the grid the worker's latency counts a range's
-     * smaller blocks on (a fractional block is a fixed contract's, contracts.rst "Fractional
-     * blocks").
+     * recovers it). Between the ends, a declared step's blocks @f$b_{min} + k s@f$ count
+     * (block_grid(), inline_load_factor(const BlockGrid&)); without a step the blocks count as
+     * whole samples of the finest stream (the stream of the largest hop; the reference stream
+     * where every stream has its hop), the grid the worker's latency counts a range's smaller
+     * blocks on then.
      *
      * @param derived What the validator derived (the anchor and its hop)
-     * @param hard The contract's Hard half (its host blocks)
+     * @param hard The contract's Hard half (its host blocks and step)
      * @return The factor, at least 1; 1 for an anchor without a stream
      */
     static double inline_load_factor(const capi::Derived& derived, const capi::HardContract& hard);
+
+    /**
+     * @brief inline_load_factor() over the blocks of a declared step: @f$\max_b G \lceil b/G
+     * \rceil / b@f$ over the progression and the largest block of @p grid
+     *
+     * On each stretch of blocks that complete the same number of hops the share falls as the
+     * block grows, so only the first block of a stretch can be the maximum: the smallest block,
+     * the largest, and the first block of the progression past each hop edge. That first block
+     * lies at least @f$r@f$ past its edge, @f$r@f$ the smallest positive distance the progression
+     * keeps from a multiple of @f$G@f$ (@f$M \bmod \gcd(S, G)@f$, or the gcd itself), so every
+     * stretch after the @f$c@f$-th has a share of at most @f$(c + 1) G / (c G + r)@f$; the walk
+     * over the stretches stops once the maximum found reaches that bound, which is no later than
+     * one period of the distances: about @f$\min(S, E) / \gcd(S, E)@f$ visited stretches, never
+     * more than the range has (@f$E = G@f$ here, @f$E = kG@f$ for hybrid's figures). Every share
+     * is a quotient of exact integers. One walk serves every range: the grid of whole
+     * samples without a step (@f$S = 1@f$, which stops at its first block), and hybrid's figures
+     * over stretches of @f$k@f$ hops (hybrid_delay(), hybrid_load_factor()).
+     *
+     * @param grid The blocks (block_grid())
+     * @return The factor, at least 1
+     */
+    static double inline_load_factor(const BlockGrid& grid);
 
     /**
      * @brief inline_load_factor() over the blocks from @p block_min to @p block_max of a stream
@@ -341,10 +417,13 @@ public:
      * \kappa R / b - \beta \rceil)@f$ calls later (batch_delay()), the batch's own call's block
      * deciding. 0: every batch fits the driver ratio's share of its call, the latency is
      * inline's. Over a range the blocks are those inline_load_factor() and the worker's latency
-     * count: the two ends as the blocks they are and every whole sample of the finest stream (the
-     * largest hop @f$H@f$, a step of @f$1/H@f$ hops) between them, of which the smallest that
-     * completes each @f$c@f$ decides (the delay falls as the block grows at a fixed @f$c@f$); a
-     * fixed contract is its one block. What the measurement
+     * count: the two ends as the blocks they are and between them every block of the declared
+     * step (block_grid()) or, without a step, every whole sample of the finest stream (the
+     * largest hop @f$H@f$, a step of @f$1/H@f$ hops). The delay falls as the block grows at a
+     * fixed @f$\lceil c/k \rceil@f$, so between the ends only the first block past a multiple of
+     * @f$k@f$ hops can decide, the one the walk of inline_load_factor() finds over stretches of
+     * @f$k@f$ hops, in a few steps rather than one per block; a fixed contract is its one block.
+     * What the measurement
      * record of a hybrid plan prints; the latency itself is the calculator's worker term at
      * @f$n = k@f$ (the constructor), for the same @f$T@f$: a hybrid session's sizing time, the
      * inference time plus an idle inference thread's worst pickup
@@ -385,6 +464,17 @@ public:
     static double hybrid_load_factor(const capi::Derived& derived,
                                      const capi::HardContract& hard,
                                      uint32_t parallel);
+
+    /**
+     * @brief The blocks whose figures the walks over a range (inline_load_factor(), hybrid_delay(),
+     * hybrid_load_factor()) have evaluated in the process so far
+     *
+     * A test seam: counted in a build with tests (ANIRA_TEST_SEAMS, which the library gets with
+     * ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS), 0 in any other build. Relaxed.
+     *
+     * @return The visits so far
+     */
+    static uint64_t walk_visits() noexcept;
 
     /**
      * @brief The host block in hops, @f$\rho = B/R@f$ as a reduced fraction
@@ -531,39 +621,49 @@ private:
     static int64_t num_structs(const Timing& timing);
 
     /**
-     * @brief Worst case over the smaller-block grid @f$j / H@f$, @f$1 \le j \le J@f$
+     * @brief Worst case over the blocks @f$j / H@f$ hops of the progression
+     * @f$j = M, M + S, \ldots \le J@f$
      *
-     * @param max_block Largest block on the grid, @f$J@f$
+     * The grid of whole samples of the finest stream is @f$M = S = 1@f$; a declared step's blocks
+     * are its BlockGrid's progression (@f$H = G@f$).
+     *
+     * @param first_block Smallest block of the progression, @f$M \ge 1@f$
+     * @param block_step Its step, @f$S \ge 1@f$
+     * @param max_block Largest block on the progression, @f$J@f$
      * @param grid_hop The grid unit, @f$H@f$
      * @param kappa Inference time in hop periods
      * @param beta Driver ratio
      * @param n Parallel processors
-     * @param feasible Whether @f$\kappa < n@f$
+     * @param batch_cap Batches to consider: 0 while @f$\kappa < n@f$ (until the bound closes),
+     * else the batches of the largest block's burst
      * @param latency_numerator Out: @f$\max_{m, j} [j\, d_m - m n H]@f$ (over @f$H@f$)
      * @param structs Out: the maximum slot count over the grid
      */
-    static void smaller_buffers_worst_case(int64_t max_block,
+    static void smaller_buffers_worst_case(int64_t first_block,
+                                           int64_t block_step,
+                                           int64_t max_block,
                                            int64_t grid_hop,
                                            double kappa,
                                            double beta,
                                            int64_t n,
-                                           bool feasible,
+                                           int64_t batch_cap,
                                            int64_t& latency_numerator,
                                            int64_t& structs);
 
-    std::vector<size_t> m_input_sizes;     ///< Preprocess input sizes (hops), 0 = non-streamable
-    std::vector<size_t> m_output_sizes;    ///< Postprocess output sizes (hops), 0 = non-streamable
-    std::vector<size_t> m_input_history;   ///< Past samples a receptive-field input peeks at
-    Rational m_rho;                        ///< Host block in hops
-    double m_kappa = 0.0;                  ///< Inference time in hop periods
-    double m_beta = 0.0;                   ///< Driver ratio
-    int64_t m_n = 1;                       ///< Parallel processors
-    int64_t m_max_hop = 1;                 ///< Largest streamable hop, @f$H@f$
-    bool m_feasible = true;                ///< @f$\kappa < n@f$
-    bool m_allow_smaller_buffers = false;  ///< Whether the smaller-block grid applies
-    int64_t m_latency_numerator = 0;       ///< Fixed block: @f$\Lambda = numerator / q@f$
-    int64_t m_smaller_numerator = 0;       ///< Grid: @f$\Lambda' = numerator / H@f$
-    size_t m_num_structs = 0;              ///< Slots, max over fixed block and grid
+    std::vector<size_t> m_input_sizes;    ///< Preprocess input sizes (hops), 0 = non-streamable
+    std::vector<size_t> m_output_sizes;   ///< Postprocess output sizes (hops), 0 = non-streamable
+    std::vector<size_t> m_input_history;  ///< Past samples a receptive-field input peeks at
+    Rational m_rho;                       ///< Host block in hops
+    double m_kappa = 0.0;                 ///< Inference time in hop periods
+    double m_beta = 0.0;                  ///< Driver ratio
+    int64_t m_n = 1;                      ///< Parallel processors
+    int64_t m_max_hop = 1;                ///< Largest streamable hop, @f$H@f$
+    int64_t m_grid_hop = 1;  ///< Units per hop of the grid: @f$H@f$, or a step's @f$G@f$
+    bool m_feasible = true;  ///< @f$\kappa < n@f$
+    bool m_allow_smaller_buffers = false;     ///< Whether the smaller-block grid applies
+    int64_t m_latency_numerator = 0;          ///< Fixed block: @f$\Lambda = numerator / q@f$
+    int64_t m_smaller_numerator = 0;          ///< Grid: @f$\Lambda' = numerator / m\_grid\_hop@f$
+    size_t m_num_structs = 0;                 ///< Slots, max over fixed block and grid
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };
 

@@ -2428,47 +2428,6 @@ bool is_javascript_carrier([[maybe_unused]] const anira::capi::EngineCarrier* en
 #endif
 }
 
-// How much worse a verdict is: unmeasured below comfortable below marginal below not real-time.
-int verdict_rank(uint32_t verdict) {
-    switch (verdict) {
-        case ANIRA_RT_COMFORTABLE: return 1;
-        case ANIRA_RT_MARGINAL: return 2;
-        case ANIRA_RT_NOT_REALTIME: return 3;
-        default: return 0;
-    }
-}
-
-// The driver thread's share of a block under hybrid execution for a plan of real-time factor
-// `rt_factor`: the largest share of a host block's period its ceil(c / k) inferences of a call
-// take on the driver thread when every inference thread takes its chunk, over every block of the
-// contract's range (LatencyCalculator::hybrid_load_factor), each inference counted with the
-// pickup margin `pickup_ms` as the session's sizing counts it (SessionElement::sizing_ms): an
-// inference thread that is slow to wake leaves the driver thread more chunks meanwhile.
-double hybrid_share_of(double rt_factor,
-                       const anira::capi::Derived& form,
-                       const anira::capi::HardContract& hard,
-                       uint32_t parallel,
-                       double pickup_ms) {
-    const double sized = rt_factor + anira::LatencyCalculator::hop_periods(form, hard, pickup_ms);
-    return sized * anira::LatencyCalculator::hybrid_load_factor(form, hard, parallel);
-}
-
-// The verdict of a measured hybrid plan: the worse of a worker's verdict of its k parallel
-// inferences (rt_verdict_of: the stream keeps up) and the inline verdict of the driver thread's
-// share against the resolved driver ratio (inline_verdict_of over hybrid_share_of, the pickup
-// margin `pickup_ms` in it: the host's callback keeps up).
-anira_rt_verdict hybrid_verdict_of(double rt_factor,
-                                   const anira::capi::Derived& form,
-                                   const anira::capi::HardContract& hard,
-                                   uint32_t parallel,
-                                   double pickup_ms) {
-    const anira_rt_verdict worker = rt_verdict_of(rt_factor, parallel);
-    const anira_rt_verdict driver =
-        inline_verdict_of(hybrid_share_of(rt_factor, form, hard, parallel, pickup_ms),
-                          hard.m_driver_ratio);
-    return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
-}
-
 // What a plan lacks of the engine's promise ANIRA_EXECUTION_AUTO needs to run it inline (D5),
 // as the words that follow "runs on", or NULL when the engine gives it: the plan's engine sets
 // ANIRA_ENGINE_FLAG_REALTIME_SAFE, a registered engine by its descriptor, a built-in one by its
@@ -2500,9 +2459,9 @@ const char* missing_engine_promise(const anira_handler& handler,
 // index and its backend in both records:
 // - one record names every plan whose engine does not promise real-time safety
 //   (ANIRA_ENGINE_FLAG_REALTIME_SAFE in the loaded model's flags, SessionElement::PlanSlot::
-//   m_realtime_safe), with the session's execution (inline, or hybrid, which only a contract
-//   forces): it runs, and its reset and process run on the driver thread with nothing promised,
-//   outside RealtimeSanitizer's scope (Core::call_engine);
+//   m_realtime_safe), the session's execution named: the execution runs it on the driver thread
+//   (under hybrid on the inference threads too), so it runs, and its reset and process run on the
+//   driver thread with nothing promised, outside RealtimeSanitizer's scope (Core::call_engine);
 // - with `auto_chose_inline` (the plans of one variant an add brings beside a stream whose
 //   inline execution ANIRA_EXECUTION_AUTO chose, HardContract::m_requested_execution), one
 //   record names every plan that auto would not have chosen inline for, with what it lacks of
@@ -2592,6 +2551,47 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
                           unchosen.c_str());
     }
 #endif
+}
+
+// How much worse a verdict is: unmeasured below comfortable below marginal below not real-time.
+int verdict_rank(uint32_t verdict) {
+    switch (verdict) {
+        case ANIRA_RT_COMFORTABLE: return 1;
+        case ANIRA_RT_MARGINAL: return 2;
+        case ANIRA_RT_NOT_REALTIME: return 3;
+        default: return 0;
+    }
+}
+
+// The driver thread's share of a block under hybrid execution for a plan of real-time factor
+// `rt_factor`: the largest share of a host block's period its ceil(c / k) inferences of a call
+// take on the driver thread when every inference thread takes its chunk, over every block of the
+// contract's range (LatencyCalculator::hybrid_load_factor), each inference counted with the
+// pickup margin `pickup_ms` as the session's sizing counts it (SessionElement::sizing_ms): an
+// inference thread that is slow to wake leaves the driver thread more chunks meanwhile.
+double hybrid_share_of(double rt_factor,
+                       const anira::capi::Derived& form,
+                       const anira::capi::HardContract& hard,
+                       uint32_t parallel,
+                       double pickup_ms) {
+    const double sized = rt_factor + anira::LatencyCalculator::hop_periods(form, hard, pickup_ms);
+    return sized * anira::LatencyCalculator::hybrid_load_factor(form, hard, parallel);
+}
+
+// The verdict of a measured hybrid plan: the worse of a worker's verdict of its k parallel
+// inferences (rt_verdict_of: the stream keeps up) and the inline verdict of the driver thread's
+// share against the resolved driver ratio (inline_verdict_of over hybrid_share_of, the pickup
+// margin `pickup_ms` in it: the host's callback keeps up).
+anira_rt_verdict hybrid_verdict_of(double rt_factor,
+                                   const anira::capi::Derived& form,
+                                   const anira::capi::HardContract& hard,
+                                   uint32_t parallel,
+                                   double pickup_ms) {
+    const anira_rt_verdict worker = rt_verdict_of(rt_factor, parallel);
+    const anira_rt_verdict driver =
+        inline_verdict_of(hybrid_share_of(rt_factor, form, hard, parallel, pickup_ms),
+                          hard.m_driver_ratio);
+    return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
 }
 
 // The warm-up, hook and real-time fields of one plan row: what the pass measured, or the model's
