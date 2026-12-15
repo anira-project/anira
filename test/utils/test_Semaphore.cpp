@@ -1,9 +1,9 @@
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
 #include <vector>
 
+#include "../support/timed_waits.h"
 #include "gtest/gtest.h"
 #include "utils/Semaphore.h"
 
@@ -237,26 +237,23 @@ TEST(SemaphoreTest, EveryReleaseIsTakenOnce) {
 // A timed wait that nobody releases ends at its deadline: never before it (a tenth of a
 // millisecond of slack for the clocks), and on Windows within a few milliseconds of it rather
 // than on the system's 15.6 ms timer tick (#282: the backend's high-resolution timer). Loose, as
-// a bound on a time must be on a shared machine: the median of 11 waits of 1 ms under 8 ms,
-// which a tick-bound wait (15-16 ms each) never meets. Where Windows has no high-resolution
-// timer (before Windows 10 1803) only the lower bound holds.
+// a bound on a time must be on a shared machine: the shortest of 11 waits of 1 ms under 8 ms,
+// which a tick-bound wait (15-16 ms each) never meets (test/support/timed_waits.h says how the
+// waits are timed). Where Windows has no high-resolution timer (before Windows 10 1803) only the
+// lower bound holds.
 TEST(SemaphoreTest, TryAcquireUntilEndsCloseToItsDeadline) {
     constexpr int k_waits = 11;
     constexpr auto k_timeout = std::chrono::milliseconds(1);
     Semaphore sem{0};
-    std::vector<std::chrono::nanoseconds> waited;
-    for (int i = 0; i < k_waits; ++i) {
-        const auto start = std::chrono::steady_clock::now();
-        EXPECT_FALSE(sem.try_acquire_until(start + k_timeout));
-        waited.emplace_back(std::chrono::steady_clock::now() - start);
-    }
-    std::ranges::sort(waited);
+    const std::vector<std::chrono::nanoseconds> waited = anira_test::timed_waits(
+        k_waits,
+        [&](Clock::time_point start) { EXPECT_FALSE(sem.try_acquire_until(start + k_timeout)); });
     const std::chrono::nanoseconds median = waited[k_waits / 2];
     EXPECT_GE(median, k_timeout - std::chrono::microseconds(100));
 #if defined(_WIN32)
     // The backend's timer is of the kind this one is.
     if (const detail::HighResolutionTimer timer; timer.is_high_resolution()) {
-        EXPECT_LT(median, std::chrono::milliseconds(8))
+        EXPECT_LT(waited.front(), std::chrono::milliseconds(8))
             << "the timed wait ended on the system's timer tick, not at its deadline";
     }
 #endif

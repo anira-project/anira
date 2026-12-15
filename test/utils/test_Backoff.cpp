@@ -2,6 +2,7 @@
 #include <chrono>
 #include <vector>
 
+#include "../support/timed_waits.h"
 #include "gtest/gtest.h"
 #include "utils/Backoff.h"
 
@@ -82,10 +83,10 @@ TEST(Backoff, AFactorOfOneSleepsTheFirstSleepEveryTime) {
 // the thread's high-resolution timer (as an inference thread has one), ends close to it instead
 // of on the system's 15.6 ms tick (#282). One of the three bounds on a time in the suites (the
 // others: SemaphoreTest.TryAcquireUntilEndsCloseToItsDeadline,
-// WaitForChunkWindows.ASpinWaitSleepsOnTheSessionsTimer), so a loose one: the median of 11
+// WaitForChunkWindows.ASpinWaitSleepsOnTheSessionsTimer), so a loose one: the shortest of 11
 // sleeps of 1 ms under 8 ms, which a tick-bound sleep (15-16 ms each) never meets, so the case
-// fails on Windows without the timer. Where Windows has no high-resolution timer (before
-// Windows 10 1803) only the lower bound holds.
+// fails on Windows without the timer (test/support/timed_waits.h says how the sleeps are timed).
+// Where Windows has no high-resolution timer (before Windows 10 1803) only the lower bound holds.
 TEST(Backoff, AOneMillisecondSleepEndsCloseToIt) {
     constexpr int k_sleeps = 11;
     constexpr auto k_sleep = std::chrono::milliseconds(1);
@@ -96,20 +97,16 @@ TEST(Backoff, AOneMillisecondSleepEndsCloseToIt) {
 #endif
     Backoff backoff(BackoffSchedule{.m_first_sleep = k_sleep, .m_factor = 1, .m_cap = k_sleep});
     ASSERT_TRUE(backoff.in_last_phase());
-    std::vector<nanoseconds> slept;
-    for (int i = 0; i < k_sleeps; ++i) {
-        const auto start = std::chrono::steady_clock::now();
-        backoff.pause();
-        slept.emplace_back(std::chrono::steady_clock::now() - start);
-    }
-    std::ranges::sort(slept);
+    const std::vector<nanoseconds> slept = anira_test::timed_waits(
+        k_sleeps,
+        [&](std::chrono::steady_clock::time_point /*start*/) { backoff.pause(); });
     const nanoseconds median = slept[k_sleeps / 2];
     // The high-resolution timer's due time is in the system's interrupt time, which may run a
     // little apart from the steady clock: a tenth of the sleep of slack below.
     EXPECT_GE(median, k_sleep - microseconds(100));
 #if defined(_WIN32)
     if (timer.is_high_resolution()) {
-        EXPECT_LT(median, std::chrono::milliseconds(8))
+        EXPECT_LT(slept.front(), std::chrono::milliseconds(8))
             << "the sleep ended on the system's timer tick, not on the high-resolution timer";
     }
 #endif

@@ -203,10 +203,11 @@ The backoff probe
 measurement: three cases bound a time, loosely, where Windows would otherwise end it on its
 15.6 ms timer tick (``Backoff.AOneMillisecondSleepEndsCloseToIt``,
 ``SemaphoreTest.TryAcquireUntilEndsCloseToItsDeadline`` and
-``WaitForChunkWindows.ASpinWaitSleepsOnTheSessionsTimer``, the median of 11 sleeps or waits of
-1 ms under 8 ms on Windows), and nothing ranks one schedule against another. So the probe is no test
-and has no ctest entry; it is built with every desktop test tree. A shape
-is spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
+``WaitForChunkWindows.ASpinWaitSleepsOnTheSessionsTimer``, the shortest of 11 sleeps or waits of
+1 ms under 8 ms on Windows, timed on a time-critical thread behind one untimed wait;
+``test/support/timed_waits.h`` says why), and nothing ranks one schedule against another. So the
+probe is no test and has no ctest entry; it is built with every desktop test tree. A shape is
+spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
 driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``, asleep on the chunk's semaphore,
 ``anira::Semaphore``). ``std`` is the driver-thread wait on ``std::binary_semaphore`` instead,

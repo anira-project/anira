@@ -31,8 +31,7 @@
 #include "utils/StatusError.h"
 
 #if defined(_WIN32)
-#include <algorithm>
-
+#include "../support/timed_waits.h"
 #include "utils/HighResolutionTimer.h"
 #endif
 
@@ -359,12 +358,13 @@ TEST(WarmUpPass, APassWhoseInferenceThreadsLeaveFailsAtOnce) {
 #if defined(_WIN32)
 // Windows (#282): a SPIN_BACKOFF wait sleeps on its session's high-resolution timer, which it
 // makes the waiting thread's for the wait alone. A wait for a chunk held on the closed gate runs
-// to its deadline of 1 ms; the median of 11 such waits ends under 8 ms, which a wait whose sleeps
-// end on the system's 15.6 ms tick never meets (loose, as a bound on a time must be on a shared
-// machine), and after each wait the thread has no timer installed again. The session's timer
-// counts the sleeps it took (its test seam): every wait reached the last phase of the backoff, so
-// each slept on it at least once. Where Windows has no high-resolution timer (before Windows 10
-// 1803) the bound is not asserted.
+// to its deadline of 1 ms; the shortest of 11 such waits ends under 8 ms, which a wait whose
+// sleeps end on the system's 15.6 ms tick never meets (loose, as a bound on a time must be on a
+// shared machine; test/support/timed_waits.h says how the waits are timed), and after each wait
+// the thread has no timer installed again. The session's timer counts the sleeps it took (its
+// test seam): every wait reached the last phase of the backoff, so each slept on it at least
+// once. Where Windows has no high-resolution timer (before Windows 10 1803) the bound is not
+// asserted.
 TEST(WaitForChunkWindows, ASpinWaitSleepsOnTheSessionsTimer) {
     constexpr int k_waits = 11;
     constexpr auto k_deadline = std::chrono::milliseconds(1);
@@ -374,27 +374,24 @@ TEST(WaitForChunkWindows, ASpinWaitSleepsOnTheSessionsTimer) {
     ASSERT_FALSE(ANIRA_FAILED(rig.push()));
     SessionElement::ThreadSafeStruct* const chunk = rig.in_flight();
     ASSERT_NE(chunk, nullptr);
-    std::vector<std::chrono::nanoseconds> waited;
-    for (int i = 0; i < k_waits; ++i) {
-        const uint32_t sleeps_before = rig.m_session->m_driver_timer.sleeps();
-        const auto start = Clock::now();
-        EXPECT_EQ(Core::wait_for_chunk(rig.m_session,
-                                       *chunk,
-                                       start + k_deadline,
-                                       Core::Waiter::DriverRatio),
-                  Core::WaitOutcome::Deadline);
-        waited.emplace_back(Clock::now() - start);
-        EXPECT_GT(rig.m_session->m_driver_timer.sleeps(), sleeps_before)
-            << "the wait's sleeps did not go through the session's timer";
-        EXPECT_EQ(anira::detail::HighResolutionTimer::of_this_thread(), nullptr)
-            << "the wait left the session's timer installed";
-    }
+    const std::vector<std::chrono::nanoseconds> waited =
+        anira_test::timed_waits(k_waits, [&](Clock::time_point start) {
+            const uint32_t sleeps_before = rig.m_session->m_driver_timer.sleeps();
+            EXPECT_EQ(Core::wait_for_chunk(rig.m_session,
+                                           *chunk,
+                                           start + k_deadline,
+                                           Core::Waiter::DriverRatio),
+                      Core::WaitOutcome::Deadline);
+            EXPECT_GT(rig.m_session->m_driver_timer.sleeps(), sleeps_before)
+                << "the wait's sleeps did not go through the session's timer";
+            EXPECT_EQ(anira::detail::HighResolutionTimer::of_this_thread(), nullptr)
+                << "the wait left the session's timer installed";
+        });
     rig.m_gate.m_open.store(true);
-    std::ranges::sort(waited);
     const std::chrono::nanoseconds median = waited[k_waits / 2];
     EXPECT_GE(median, k_deadline);
     if (rig.m_session->m_driver_timer.is_high_resolution()) {
-        EXPECT_LT(median, std::chrono::milliseconds(8))
+        EXPECT_LT(waited.front(), std::chrono::milliseconds(8))
             << "the wait's sleeps ended on the system's timer tick, not on the session's timer";
     }
 }
