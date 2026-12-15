@@ -233,6 +233,14 @@ inline bool runs_hybrid(const HardContract& hard) noexcept {
     return hard.m_execution == ANIRA_EXECUTION_HYBRID;
 }
 
+/// Whether a contract's Hard half runs every inference of its handler on the driver thread
+/// alone (inline execution): on the driver thread (runs_on_driver_thread) and not hybrid. What
+/// the session's runs_inline() reads: such a handler's call collects every chunk it forms, so it
+/// never waits, its verdict is the inline load's and its record and sizing have no queue term.
+inline bool runs_inline(const HardContract& hard) noexcept {
+    return hard.m_execution == ANIRA_EXECUTION_INLINE;
+}
+
 /// The rule of an anira_wait_strategy, shared by the two setters that take one (the context's,
 /// anira_context_config_set_threads, and anira_contract_hard_set_driver_wait) and the validator:
 /// SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two strategies by

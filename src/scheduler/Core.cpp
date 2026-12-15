@@ -22,6 +22,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <ratio>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -938,8 +939,7 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // them (the form rule, capi::check_same_form); each request brings its own variant's count,
     // the same value, and is resolved and clamped as the session is. A hybrid session is a shared
     // one plus the driver thread's executor (below).
-    const bool one_at_a_time =
-        derived.m_stateful || (capi::runs_on_driver_thread(hard) && !capi::runs_hybrid(hard));
+    const bool one_at_a_time = derived.m_stateful || capi::runs_inline(hard);
     uint32_t num_instances = one_at_a_time ? 1U : bounds.m_max_instances;
     if (num_instances == ANIRA_INSTANCES_AUTO) { num_instances = resolved_auto; }
     for (engine::PlanRequest& request : requests) {
@@ -980,6 +980,17 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
                                          moodycamel::ProducerToken(state.m_next_inference),
                                          rt_latch,
                                          selection);
+    // Hybrid: a chunk an inference thread runs is sized to be done an idle thread's worst pickup
+    // after its call besides its inference time (SessionElement::m_pickup_margin_ms), by the
+    // wait strategy the pool's threads run: the core's, or this context's for the core's first
+    // user.
+    if (capi::runs_hybrid(hard) && !derived.m_stateful) {
+        const anira_wait_strategy pool_wait =
+            has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait;
+        session->m_pickup_margin_ms = std::chrono::duration<double, std::milli>(
+                                          scheduler::InferenceThread::worst_pickup(pool_wait))
+                                          .count();
+    }
 
     // Everything that can fail — an engine that cannot load its model, a custom
     // backend's prepare(), the pool build — happens before the session is registered.
@@ -1448,7 +1459,8 @@ bool Core::inputs_ready(const std::shared_ptr<SessionElement>& session) {
 }
 
 void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
-                              const SessionElement::PlanTable& plans) {
+                              const SessionElement::PlanTable& plans,
+                              bool share) {
     // Return any structs orphaned by a prior wait-free reset to the free pool before
     // trying to claim one below. Cheap (O(num_structs)) and a no-op when no reset is
     // pending; keeps the free pool from draining across repeated onset re-anchors.
@@ -1517,19 +1529,20 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     }
     // Inline execution: every pre_process of the call ran above, and now its inferences run, in
     // the order the chunks were formed, on this thread, before the call collects anything.
-    if (session->on_driver_thread()) { run_batch(session, formed); }
+    if (session->on_driver_thread()) { run_batch(session, formed, share); }
 }
 
-void Core::run_batch(const std::shared_ptr<SessionElement>& session, size_t formed) noexcept {
+void Core::run_batch(const std::shared_ptr<SessionElement>& session,
+                     size_t formed,
+                     bool share) noexcept {
     // The call's chunks, in the order they were formed: a stateful model carries its state from
     // one to the next.
     const size_t count = std::min(formed, session->m_batch.size());
     // Hybrid execution: a call of two chunks or more shares them with the inference threads, one
-    // ticket per chunk but the first, which this thread runs at once. Only while an inference
-    // thread is inside its loop: a ticket nobody takes would only count on the session.
-    if (session->hybrid() && count >= 2 && scheduler::InferenceThread::any_loop_active()) {
-        enqueue_tickets(session, count);
-    }
+    // ticket per chunk but the first, which this thread runs at once. Only where the call's entry
+    // decided to share (an inference thread inside its loop: a ticket nobody takes would only
+    // count on the session), the one decision its wait read too (InferenceManager::shares_call).
+    if (share && count >= 2) { enqueue_tickets(session, count); }
     for (size_t i = 0; i < count; ++i) {
         SessionElement::ThreadSafeStruct* const chunk = session->m_batch[i];
         // A chunk whose pre_process failed completed as zeros at its formation: nothing to run.
@@ -1571,7 +1584,8 @@ void Core::enqueue_tickets(const std::shared_ptr<SessionElement>& session, size_
                               .m_thread_safe_struct = nullptr,
                               .m_ticket = {.m_slot = chunk.m_slot,
                                            .m_entry = chunk.m_entry,
-                                           .m_sequence = chunk.m_completion.sequence()}})) {
+                                           .m_sequence = chunk.m_completion.sequence()},
+                              .m_kind = InferenceData::Kind::Ticket})) {
             session->m_active_inferences->fetch_sub(1, std::memory_order::release);
             chunk.m_slot->release_chunk();
             break;
@@ -1881,7 +1895,8 @@ bool Core::enqueue_inference_or_drop(
     const std::shared_ptr<SessionElement>& session,
     const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct) {
     InferenceData const inference_data = {.m_session = session,
-                                          .m_thread_safe_struct = thread_safe_struct};
+                                          .m_thread_safe_struct = thread_safe_struct,
+                                          .m_kind = InferenceData::Kind::Job};
     // The session's own producer token keeps this allocation-free and safe:
     // per-session enqueues are serialized (single driver thread, and the
     // stateful path additionally holds the dispatch gate), and the token's producer holds the
@@ -2381,11 +2396,11 @@ void Core::drain_inference_queue(const std::shared_ptr<SessionElement>& session)
                 // placeholder too: its chunk is the driver thread's or an inference thread's
                 // already (the call that formed it claimed every chunk no inference thread took),
                 // and it gives its counts back.
-                if (inference_data.is_ticket()) {
+                if (inference_data.m_kind == InferenceData::Kind::Ticket) {
                     release_ticket(inference_data);
                     continue;
                 }
-                if (inference_data.m_thread_safe_struct != nullptr) {
+                if (inference_data.m_kind == InferenceData::Kind::Job) {
                     // The gate's token, ahead of the chunk's done signal.
                     const uint64_t gate_token =
                         inference_data.m_thread_safe_struct->m_dispatch_epoch;
@@ -2432,7 +2447,7 @@ void Core::drain_inference_queue(const std::shared_ptr<SessionElement>& session)
 void Core::drop_taken_job(InferenceData& job) noexcept {
     // A hybrid ticket of the other handler loses nothing: its driver thread runs every chunk of
     // its call that no inference thread claimed, so only the ticket's counts go back, unlogged.
-    if (job.is_ticket()) {
+    if (job.m_kind == InferenceData::Kind::Ticket) {
         release_ticket(job);
         return;
     }
@@ -2440,7 +2455,7 @@ void Core::drop_taken_job(InferenceData& job) noexcept {
                             log_group::k_core,
                             "Could not set aside or requeue inference data! Dropping the "
                             "inference and zero-filling its output.");
-    if (job.m_thread_safe_struct != nullptr) {
+    if (job.m_kind == InferenceData::Kind::Job) {
         // A dropped hop of the other handler: its rt_error says so.
         static_cast<void>(job.m_session->m_rt->record_drop());
         // The gate's token, ahead of the chunk's done signal.
@@ -2548,11 +2563,13 @@ void Core::reserve_inference_capacity(const std::shared_ptr<SessionElement>& ses
     session->m_active_inferences->fetch_add(static_cast<int>(count), std::memory_order::seq_cst);
     bool reserved = false;
     try {
-        reserved = detail::reserve_capacity(
-            next_inference,
-            session->m_producer_token,
-            count,
-            InferenceData{.m_session = session, .m_thread_safe_struct = nullptr});
+        reserved =
+            detail::reserve_capacity(next_inference,
+                                     session->m_producer_token,
+                                     count,
+                                     InferenceData{.m_session = session,
+                                                   .m_thread_safe_struct = nullptr,
+                                                   .m_kind = InferenceData::Kind::Placeholder});
     } catch (...) {
         session->m_active_inferences->fetch_sub(static_cast<int>(count),
                                                 std::memory_order::release);

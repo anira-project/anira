@@ -6504,11 +6504,14 @@ export class AniraBindings {
    * call then waits until no entry of the driver thread that could still stamp one of the
    * plans is running (a _wait twin inside its wait is waited for, for its timeout) and
    * until every chunk stamped with one of them has left the inference threads: a running
-   * inference of the variant is waited for, without a timeout. Chunks of the variant that
-   * were in flight are delivered normally, and a driver thread that is not running holds
-   * nothing back. Beside an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for
-   * is the one call that runs, its inferences included, and nothing is in flight behind
-   * it. Then, on the calling thread, the engines' prepared handles are given back (a
+   * inference of the variant is waited for, without a timeout, and so, under
+   * ANIRA_EXECUTION_HYBRID, is every chunk of the variant still offered to the inference
+   * threads in the queue (with every inference thread busy the call returns once they
+   * take the offers, which they let go at once). Chunks of the variant that were in
+   * flight are delivered normally, and a driver thread that is not running holds nothing
+   * back. Beside an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for is the
+   * one call that runs, its inferences included, and nothing is in flight behind it.
+   * Then, on the calling thread, the engines' prepared handles are given back (a
    * registered engine's unprepare) and the loaded models are released: a model that no
    * other plan of any handler runs is unloaded (the engine's unload), one that another
    * handler, or another variant of this one, still runs stays loaded. The call returns

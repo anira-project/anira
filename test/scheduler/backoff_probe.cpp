@@ -455,7 +455,9 @@ public:
 
 private:
     InferenceData placeholder() const {
-        return InferenceData{.m_session = m_session, .m_thread_safe_struct = nullptr};
+        return InferenceData{.m_session = m_session,
+                             .m_thread_safe_struct = nullptr,
+                             .m_kind = InferenceData::Kind::Placeholder};
     }
 
     InferenceQueue& m_queue;

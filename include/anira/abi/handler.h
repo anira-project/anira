@@ -391,11 +391,12 @@ typedef struct anira_plan_info {
     /**
      * anira_rt_verdict: the thresholds applied to rt_factor / rt_parallel (below 0.75
      * comfortable, below 1 marginal, else not real-time; hybrid execution's too, of its k
-     * parallel inferences), under inline execution to the inline load (below the resolved
-     * driver_ratio comfortable, below 1 marginal, else not real-time: anira_rt_verdict), or
-     * ANIRA_RT_UNMEASURED without a measurement. A host that plays live holds a NOT_REALTIME
-     * plan until its user agrees, and never gates an offline render. A tail field: a caller
-     * whose header ends before it gets its rows without it.
+     * parallel inferences, unless the driver thread's share against the resolved driver_ratio
+     * is worse: the worse of the two), under inline execution to the inline load (below the
+     * resolved driver_ratio comfortable, below 1 marginal, else not real-time:
+     * anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. A host that plays live
+     * holds a NOT_REALTIME plan until its user agrees, and never gates an offline render. A
+     * tail field: a caller whose header ends before it gets its rows without it.
      */
     uint32_t rt_verdict;
     uint32_t reserved2;  /**< 0. */
@@ -1413,25 +1414,27 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handl
  * then waits until no entry of the driver thread that could still stamp one of the plans
  * is running (a _wait twin inside its wait is waited for, for its timeout) and until
  * every chunk stamped with one of them has left the inference threads: a running
- * inference of the variant is waited for, without a timeout. Chunks of the variant that
- * were in flight are delivered normally, and a driver thread that is not running holds
- * nothing back. Beside an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for is
- * the one call that runs, its inferences included, and nothing is in flight behind it.
- * Then, on the calling thread, the engines' prepared handles are given back (a
- * registered engine's unprepare) and the loaded models are released: a model that no
- * other plan of any handler runs is unloaded (the engine's unload), one that another
- * handler, or another variant of this one, still runs stays loaded. The call returns
- * when the memory is released. The variant's index is not given out again:
- * anira_handler_add_variant continues behind the highest index the stage has had, and a
- * later anira_handler_prepare keeps the indices of the variants that remain and numbers
- * the plans anew, without the removed rows. The selection (unless it raced), the entry
- * count and the processor's prepared pointer do not change, and neither does the
- * latency: the handler keeps reporting what its last prepare computed, also when the
- * removed variant had the largest internal latency, until a prepare computes it again.
- * The callbacks of the call (an engine's unprepare and unload) run on the calling thread
- * beside the playing stream: from inside one, every control entry of the handler is
- * refused with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries
- * work.
+ * inference of the variant is waited for, without a timeout, and so, under
+ * ANIRA_EXECUTION_HYBRID, is every chunk of the variant still offered to the inference
+ * threads in the queue (with every inference thread busy the call returns once they take
+ * the offers, which they let go at once). Chunks of the variant that were in flight are
+ * delivered normally, and a driver thread that is not running holds nothing back. Beside
+ * an inline stream (ANIRA_EXECUTION_INLINE) the entry waited for is the one call that
+ * runs, its inferences included, and nothing is in flight behind it. Then, on the
+ * calling thread, the engines' prepared handles are given back (a registered engine's
+ * unprepare) and the loaded models are released: a model that no other plan of any
+ * handler runs is unloaded (the engine's unload), one that another handler, or another
+ * variant of this one, still runs stays loaded. The call returns when the memory is
+ * released. The variant's index is not given out again: anira_handler_add_variant
+ * continues behind the highest index the stage has had, and a later
+ * anira_handler_prepare keeps the indices of the variants that remain and numbers the
+ * plans anew, without the removed rows. The selection (unless it raced), the entry count
+ * and the processor's prepared pointer do not change, and neither does the latency: the
+ * handler keeps reporting what its last prepare computed, also when the removed variant
+ * had the largest internal latency, until a prepare computes it again. The callbacks of
+ * the call (an engine's unprepare and unload) run on the calling thread beside the
+ * playing stream: from inside one, every control entry of the handler is refused with
+ * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
  * @param handler The handler; prepared or not.
  * @param variant The variant to remove: its index in the inference stage
  *        (anira_plan_info.variant).

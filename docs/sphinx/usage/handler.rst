@@ -143,7 +143,8 @@ audio it produces. ``rt_parallel`` is the plan's parallel inferences (1 for an e
 and for an inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared
 slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the pool resolves it, one value
 for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
-capacity one hop takes; a hybrid plan's verdict reads it as a worker's does.
+capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and takes the worse
+of that and the driver thread's share of a block against the driver ratio (:ref:`usage-hybrid`).
 ``rt_verdict`` (``anira_rt_verdict``) applies anira's thresholds:
 
 .. list-table::

@@ -1273,8 +1273,10 @@ TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
 // hops hand their chunks to the inference threads as tickets and run the rest on the driver
 // thread's own executor, the promising engine's calls inside the scope; the wait for the helpers'
 // chunks is outside it, under either driver_wait. With every batch inside half a call (5 ms, d = 0)
-// and with one call later (30 ms, d = 1). Without the twins, whose wait a nonblocking caller would
-// bring into the scope.
+// and with one call later (30 ms, d = 1). The twins are driven at a timeout of 0, whose wait ends
+// at its start and never sleeps: the twin's body, its chunks offered to the inference threads
+// included, is inside the scope in full (a longer twin's wait is the host's choice to block, which
+// the library does not exempt).
 TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
     const Context context(3);
     const anira_test::RealtimeEngine engine;
