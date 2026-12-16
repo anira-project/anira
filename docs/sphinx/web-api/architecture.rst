@@ -12,7 +12,8 @@ The main thread
    context, the configs, the pipeline, the handler, its prepare), and so do the main-thread
    phases of a JavaScript processor (``init``, ``prepare``, ``unprepare``, ``release``) and an
    engine's ``query``. A prepare whose contract warms up spins here while the Workers run the pass,
-   so it needs them in their loops first (:js:meth:`Context.ready`). The control entries that run
+   so it needs them in their loops first (:js:meth:`Context.ready`); under inline execution the
+   pass runs here itself, and no Worker is needed (:ref:`web-inline`). The control entries that run
    beside a playing stream, :js:meth:`InferenceHandler.addVariant` and
    :js:meth:`InferenceHandler.removeVariant`, run here too, while the audio thread renders: the
    main thread blocks for the call, the audio thread never waits for it. There is no log drain thread
@@ -44,7 +45,8 @@ The audio thread
    an audio context starts the context's worklet thread (Emscripten loads the glue into its
    AudioWorkletGlobalScope), a node of *n* AudioParams registers the processor
    ``anira-node-n`` once per context, and the render callback of every node is C
-   (:doc:`audio_nodes`).
+   (:doc:`audio_nodes`). It is the handler's driver thread: under inline execution it runs the
+   inferences itself (:ref:`web-inline`).
 
 The memory is shared, so a config, a handler, a ring or a tensor lives at one address in every
 thread and a pointer crosses as a number. ``std::mutex`` is a real futex mutex across the
@@ -82,12 +84,61 @@ Where Each Phase Runs
    * - processor ``beforeInference``, ``afterInference``; engine ``init``, ``load`` and a loaded
        model's ``process``, ``reset``, ``destroy``
      - the inference Workers (the context's ``workerModule``)
+   * - processor ``beforeInference``, ``afterInference`` under inline execution (a JavaScript
+       engine never runs inline)
+     - the audio worklet, and the main thread for the warm-up pass inside ``prepare``
    * - processor ``init``, ``prepare``, ``unprepare``, ``release``; engine ``query``
      - the main thread
 
 A processor whose phases span scopes is one module imported in each:
 ``web/examples/processor-and-engine/gain-processor.ts`` allocates its per-handler memory in ``prepare`` on the main
 thread and reads it in ``preProcess`` in the worklet, through the ``prepared`` pointer.
+
+.. _web-inline:
+
+Where the Inferences Run
+------------------------
+
+A Hard contract's ``execution`` (:ref:`usage-execution`) decides it on the web as natively, with
+one refusal and without hybrid:
+
+``ANIRA_EXECUTION_WORKER``
+   On the pool's Wasm Workers: the render callback hands each chunk to them and collects it in a
+   later quantum.
+``ANIRA_EXECUTION_INLINE``
+   In the audio node's render callback, on the audio thread: the quantum that completes a hop runs
+   its inferences inside its ``anira_handler_process_multi``, on an executor of the handler's own,
+   and delivers its own block, so the latency drops the queue term (hop 512 under a quantum of 128:
+   384 samples) and the node never waits, live or offline. No Worker takes part: a context
+   without a pool (``threads: 0``) streams it, and its prepare runs the warm-up pass on the main
+   thread inside ``prepare``, without :js:meth:`Context.ready` (the pass's figure stands in for
+   the audio thread's). Only an engine that is code of the module runs there: the built-in ONNX
+   Runtime engine, the module's only built-in engine, and a C engine compiled into the module. A
+   JavaScript engine lives in the Workers' realms alone (#259): a forced inline over one is
+   refused at prepare with ``ANIRA_ERROR_NOT_SUPPORTED`` naming the engine, and so is
+   :js:meth:`InferenceHandler.addVariant` of such a variant on an inline handler. A JavaScript
+   processor is allowed: its ``preProcess`` and ``postProcess`` run in the worklet as under
+   worker, and its ``beforeInference`` and ``afterInference`` run there too, and on the main
+   thread for the pass, so a processor that fills them is defined in a ``workletModules`` module
+   and on the main thread, and promises both phases (``realtimePhases``).
+``ANIRA_EXECUTION_AUTO`` (the default)
+   Inline where every plan's engine and every filled inference hook promise real-time safety
+   (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``, ``realtimePhases``) and every plan's inline load is below
+   the driver ratio, worker otherwise. A JavaScript engine never counts as promising, whatever
+   flags :js:meth:`Pipeline.addEngine` declared, and no built-in engine promises, so the default
+   runs worker on the web unless every plan runs on a C engine of the module that promises it.
+``ANIRA_EXECUTION_HYBRID``
+   Refused at prepare with ``ANIRA_ERROR_NOT_SUPPORTED``: its helpers would be Wasm Workers
+   sharing a quantum with the audio worklet.
+
+:js:meth:`InferenceHandler.getExecution` and every plan row's ``execution`` say what the prepare
+resolved. Every wait of the driver thread (the audio thread, or the main thread inside a prepare)
+spins, also under a ``driverWait`` of ``ANIRA_WAIT_BLOCKING`` (:ref:`usage-driver-wait`); an
+inline quantum never waits. The worklet's stack is 512 KiB, and what an engine of the module does
+on the audio thread beyond the browser test (``web/test/browser/inline.html``: the built-in ONNX
+Runtime engine on the bundled gain model, in Chromium and Firefox, through an
+``OfflineAudioContext``) is not measured: an inference that outlasts the quantum's period is the
+audio thread's overrun, which no miss policy fills.
 
 .. _web-realms:
 

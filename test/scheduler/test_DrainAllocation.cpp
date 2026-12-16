@@ -7,7 +7,8 @@
 // got a done signal, and its next drain never returned. Now the job in hand is dropped as a
 // requeue without memory is (silence at its stream position, a dropped hop in that handler's
 // rt_error, the gate freed and the chain continued, the count given back after the job's
-// references), and the pass goes on with the next one.
+// references), and the pass goes on with the next one. A hybrid session's ticket in hand is let
+// go: its counts back, nothing recorded, since its chunk is its driver thread's.
 //
 // On the thread that drains, the first request of a pass to operator new is the stack's growth
 // (the queue's blocks come from std::malloc, moodycamel's default), so the probe of the allocation
@@ -15,6 +16,7 @@
 // on a session that has nothing of its own queued, while the other session's jobs wait in the
 // queue of a context without a pool; a thread of the host's own runs them afterwards.
 
+#include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/status.h>
@@ -35,6 +37,7 @@
 
 #include "../abi/handler_support.h"
 #include "../support/allocation_probe.h"
+#include "../support/log_record_collector.h"
 #include "scheduler/Core.h"
 #include "scheduler/SessionElement.h"
 
@@ -174,7 +177,7 @@ TEST(DrainAllocation, AnExclusiveSessionsChainGoesOnBehindItsDroppedJob) {
     Rig rig(/*stateful=*/true, 3 * k_hop);
     ASSERT_NE(rig.m_other, nullptr);
     ASSERT_NE(rig.m_session, nullptr);
-    ASSERT_TRUE(rig.m_other->exclusive());
+    ASSERT_TRUE(rig.m_other->has_dispatch_gate());
     process_block(rig.m_busy.m_handler, 3 * k_hop);
     ASSERT_EQ(rig.other_jobs(), 1) << "one chunk in the queue, two parked behind the gate";
 
@@ -229,4 +232,91 @@ TEST(DrainAllocation, ADroppedJobLeavesTheDrainHoldingNothingOfItsSession) {
     EXPECT_EQ(left, 0) << "the dropped job's count did not come back";
     EXPECT_EQ(most, held) << "the drain held the other session past its last job";
     EXPECT_EQ(least, held);
+}
+
+// A hybrid session's ticket that the drain has no memory to set aside is let go
+// (Core::drop_taken_job): its counts come back at once and nothing is recorded or logged, since its
+// chunk is the driver thread's, which ran it in its call; the pass goes on with the next ticket,
+// set aside and requeued. The hybrid handler's tickets wait in the queue of a context whose three
+// inference threads a gate holds, behind a worker handler of its own; the drained session is a
+// third handler's.
+TEST(DrainAllocation, AHybridTicketItHasNoMemoryToSetAsideIsLetGo) {
+    // The gate the pool's threads wait in, counting them in.
+    class EnteringGate : public anira_test::GateEngine {
+    public:
+        anira_status process(const anira_engine_ctx& ctx) noexcept override {
+            m_entered.fetch_add(1);
+            return GateEngine::process(ctx);
+        }
+        std::atomic<int> m_entered{0};
+    };
+    constexpr uint32_t k_pool = 3;
+    const anira_test::Context context(k_pool);
+    EnteringGate busy_gate;
+    anira_test::GateEngine engine;
+    anira_test::Handler busy(context,
+                             anira_test::mono_stream_model(k_hop, k_pool),
+                             {},
+                             {},
+                             busy_gate.engine());
+    anira_test::Handler hybrid(context,
+                               anira_test::mono_stream_model(k_hop, 3),
+                               {},
+                               {},
+                               engine.engine());
+    anira_test::Handler drained(context, hop_model(false));
+    const anira_test::DestroyFirst destroy_busy(busy, &busy_gate);
+    ASSERT_EQ(busy.prepare(anira_test::explicit_contract(k_hop,
+                                                         anira_test::k_rate,
+                                                         ANIRA_MISS_ZEROS,
+                                                         0.0,
+                                                         /*budget_ms=*/0.05)),
+              ANIRA_OK)
+        << busy.m_err.message;
+    anira::ContractHandle contract =
+        anira_test::explicit_contract(4 * k_hop, 50.0, ANIRA_MISS_ZEROS, ANIRA_DRIVER_RATIO_AUTO);
+    contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+    ASSERT_EQ(hybrid.prepare(contract), ANIRA_OK) << hybrid.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(hybrid.m_handler), ANIRA_EXECUTION_HYBRID);
+    ASSERT_EQ(drained.prepare(anira_test::explicit_contract(k_hop)), ANIRA_OK)
+        << drained.m_err.message;
+    const std::shared_ptr<SessionElement> tickets = anira_test::session_of(hybrid.m_handler);
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(drained.m_handler);
+    ASSERT_NE(tickets, nullptr);
+    ASSERT_NE(session, nullptr);
+
+    busy_gate.m_open.store(false);
+    for (uint32_t block = 0; block < k_pool; ++block) { process_block(busy.m_handler, k_hop); }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (busy_gate.m_entered.load() < static_cast<int>(k_pool) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    ASSERT_EQ(busy_gate.m_entered.load(), static_cast<int>(k_pool)) << "the pool is held";
+    process_block(hybrid.m_handler, 4 * k_hop);
+    ASSERT_EQ(tickets->m_active_inferences->load(), 3) << "one ticket per chunk but the first";
+
+    session->m_initialized.store(false, std::memory_order::seq_cst);
+    anira_test::RecordCollector collector;
+    bool threw = false;
+    std::thread drainer([&session, &threw] {
+        anira_test::t_probe.m_fail_in = 1;
+        try {
+            Core::drain_inference_queue(session);
+        } catch (...) { threw = true; }
+        anira_test::t_probe.m_fail_in = 0;
+    });
+    drainer.join();
+    EXPECT_FALSE(threw) << "the stack's growth threw out of the drain";
+    EXPECT_EQ(tickets->m_active_inferences->load(), 2) << "the dropped ticket's count is back";
+    EXPECT_EQ(anira_handler_rt_error(hybrid.m_handler), ANIRA_OK) << "a ticket drops no hop";
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector, "Could not set aside or requeue", "native"), 0U);
+#endif
+    busy_gate.m_open.store(true);
+    const auto back = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (tickets->m_active_inferences->load() != 0 && std::chrono::steady_clock::now() < back) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    EXPECT_EQ(tickets->m_active_inferences->load(), 0) << "the requeued tickets were let go";
 }

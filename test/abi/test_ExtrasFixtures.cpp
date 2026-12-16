@@ -335,7 +335,7 @@ TEST(ExtrasFixtures, ThePrepareResolvesTheFilesInstanceCount) {
             EXPECT_NE(session, nullptr) << model_json;
             EXPECT_EQ(anira::Core::get_thread_pool_size(), k_threads);
             return session == nullptr ? std::pair{false, 0U}
-                                      : std::pair{session->exclusive(), session->m_num_instances};
+                                      : std::pair{session->stateful(), session->m_num_instances};
         };
     EXPECT_EQ(resolved(k_rnn_model_json, k_rnn_contract_json, 2048), std::pair(true, 1U))
         << "the stateful RNN: exclusive, one instance";

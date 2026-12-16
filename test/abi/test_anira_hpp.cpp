@@ -386,7 +386,7 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
         .warmup = ANIRA_WARMUP_FIXED,
         .warmup_iterations = 3,
         .on_miss = ANIRA_MISS_ZEROS,
-        .wait_ratio = 0.25,
+        .driver_ratio = 0.25,
         .ring_dtypes = {{"audio_in", ANIRA_DTYPE_I16}},
         .latencies = {{"audio_out", 1024}},
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
@@ -403,7 +403,7 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     EXPECT_EQ(minted.warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(minted.warmup_iterations, 3u);
     EXPECT_EQ(minted.on_miss, ANIRA_MISS_ZEROS);
-    EXPECT_DOUBLE_EQ(minted.wait_ratio, 0.25);
+    EXPECT_DOUBLE_EQ(minted.driver_ratio, 0.25);
     EXPECT_EQ(minted.ring_dtypes, hard.ring_dtypes);
     EXPECT_EQ(minted.latencies, hard.latencies);
     EXPECT_EQ(minted.edge_cost, ANIRA_EDGE_ZERO_COPY);
@@ -426,7 +426,7 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     EXPECT_EQ(zero.budget.kind(), ANIRA_BUDGET_MEASURED);
     EXPECT_EQ(zero.warmup, ANIRA_WARMUP_UNTIL_STABLE);
     EXPECT_EQ(zero.on_miss, ANIRA_MISS_BYPASS);
-    EXPECT_DOUBLE_EQ(zero.wait_ratio, 0.0);
+    EXPECT_DOUBLE_EQ(zero.driver_ratio, ANIRA_DRIVER_RATIO_AUTO);
     EXPECT_TRUE(zero.ring_dtypes.empty());
     EXPECT_TRUE(zero.latencies.empty());
     EXPECT_FALSE(zero.edge_cost.has_value()) << "no limit, the C ANIRA_EDGE_UNKNOWN";
@@ -452,6 +452,59 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     const ContractHandle from_file =
         ContractHandle::from_json(R"({"hard": {"budget": {"ms": 5}, "variant_state": "keep"}})");
     EXPECT_EQ(from_file.hard().variant_state, ANIRA_VARIANT_STATE_KEEP);
+}
+
+// The step between two blocks of the range: 0 (none) on the aggregate and read back so; the
+// aggregate's field, the four-argument hard_host_blocks and hard_host_block_step set it, and hard()
+// reads it back as stored; a step wider than the range throws INVALID_ARGUMENT and leaves the
+// stored one.
+TEST(AbiCxx, TheHostBlockStepRoundTrips) {
+    const double sample = 1.0 / 2048.0;
+    EXPECT_EQ(anira::Hard{}.host_block_step, 0.0);
+    EXPECT_EQ(ContractHandle(anira::Hard{}).hard().host_block_step, 0.0) << "none declared";
+    const anira::Hard control{.host_block_min = sample,
+                              .host_block_max = 512 * sample,
+                              .host_block_step = sample,
+                              .host_rate = 48000.0 / 2048.0};
+    ContractHandle handle(control);
+    EXPECT_EQ(handle.hard().host_block_step, sample);
+    EXPECT_EQ(&handle.hard_host_blocks(64 * sample, 256 * sample, 48000.0 / 2048.0, 2 * sample),
+              &handle)
+        << "the four-argument form chains";
+    const anira::Hard patched = handle.hard();
+    EXPECT_EQ(patched.host_block_min, 64 * sample);
+    EXPECT_EQ(patched.host_block_max, 256 * sample);
+    EXPECT_EQ(patched.host_block_step, 2 * sample);
+    const Thrown wide = thrown_by([&] { handle.hard_host_block_step(0.5); });
+    EXPECT_TRUE(wide.m_thrown);
+    EXPECT_EQ(wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(handle.hard().host_block_step, 2 * sample) << "the refused step left the stored one";
+    // The four-argument form is atomic: a step wider than the new range is refused and leaves
+    // the blocks and the step as they were, as a refused patch of the blocks does.
+    const Thrown wide_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, 4); });
+    EXPECT_TRUE(wide_patch.m_thrown);
+    EXPECT_EQ(wide_patch.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    const anira::Hard kept = handle.hard();
+    EXPECT_EQ(kept.host_block_min, 64 * sample);
+    EXPECT_EQ(kept.host_block_max, 256 * sample);
+    EXPECT_EQ(kept.host_rate, 48000.0 / 2048.0);
+    EXPECT_EQ(kept.host_block_step, 2 * sample);
+    const Thrown bad_blocks = thrown_by([&] { handle.hard_host_blocks(2, 1, 44100.0, 0.5); });
+    EXPECT_EQ(bad_blocks.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(handle.hard().host_block_min, 64 * sample) << "refused blocks change nothing";
+    EXPECT_EQ(handle.hard().host_block_step, 2 * sample);
+    EXPECT_EQ(handle.hard_host_block_step(0.0).hard().host_block_step, 0.0) << "none again";
+    const Thrown minted_wide = thrown_by([&] {
+        const ContractHandle refused(anira::Hard{.host_block_min = 1,
+                                                 .host_block_max = 2,
+                                                 .host_block_step = 4,
+                                                 .host_rate = 48000});
+    });
+    EXPECT_TRUE(minted_wide.m_thrown);
+    EXPECT_EQ(minted_wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        ContractHandle::from_json(R"({"hard": {"host_block_step": 0.25}})").hard().host_block_step,
+        0.25);
 }
 
 // The edge cost of anira.hpp is an optional: std::nullopt, the aggregates' default, is no limit
@@ -828,7 +881,7 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     hard.hard_budget(ANIRA_BUDGET_EXPLICIT, std::chrono::milliseconds(7))
         .hard_warmup(ANIRA_WARMUP_FIXED, 4)
         .hard_on_miss(ANIRA_MISS_ZEROS)
-        .hard_wait_ratio(0.5)
+        .hard_driver_ratio(0.5)
         .edge_cost(ANIRA_EDGE_ZERO_COPY);
     const anira::capi::HardContract* fields = hard.native()->hard();
     ASSERT_NE(fields, nullptr);
@@ -837,7 +890,7 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     EXPECT_EQ(fields->m_warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(fields->m_warmup_iterations, 4u);
     EXPECT_EQ(fields->m_on_miss, ANIRA_MISS_ZEROS);
-    EXPECT_DOUBLE_EQ(fields->m_wait_ratio, 0.5);
+    EXPECT_DOUBLE_EQ(fields->m_driver_ratio, 0.5);
     EXPECT_EQ(hard.native()->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
     hard.hard_budget(ANIRA_BUDGET_MEASURED);
     EXPECT_EQ(fields->m_budget, ANIRA_BUDGET_MEASURED);
@@ -1659,9 +1712,9 @@ TEST(AbiCxx, APostOnlyProcessorLeavesTheDefaultPreProcessRunning) {
     expect_scaled_passthrough(plain.m_handler, plain_in, plain_out, 1.0F);
 }
 
-// Under a Hard contract a processor of inference hooks alone runs nothing on the driving thread:
+// Under a Hard contract a processor of inference hooks alone runs nothing on the driver thread:
 // it prepares without promising anything and its reset slot stays empty. One that names k_reset
-// fills reset, which runs on the driving thread: refused without k_reset in realtime_phases (the
+// fills reset, which runs on the driver thread: refused without k_reset in realtime_phases (the
 // hooks' bits do not cover it), with it its reset runs for the first chunk. A Prepared that
 // overrides reset without k_reset in phases() is never reset, beside pre_process too: the slot
 // stays NULL.
@@ -2224,6 +2277,7 @@ struct EnginePreparedCounts {
     anira_handler* m_handler = nullptr;
     uint32_t m_num_entries = 0;
     bool m_exclusive = false;
+    bool m_own_executor = false;  ///< PrepareInfo::own_executor
     std::size_t m_num_inputs = 0;
     std::size_t m_num_outputs = 0;
     // What the inference threads saw.
@@ -2250,8 +2304,9 @@ bool same_shape(const anira_tensor& tensor, const anira_tensor& expected) {
 
 /// The Prepared of one handler: process multiplies the first input into the first output by
 /// `gain`, checking every call against the records its load and its prepare kept (the loaded
-/// pointer of the context is the Loaded, an exclusive handle's calls carry the flag and
-/// instance 0, a shared handle's an instance below the count); reset counts itself and notes
+/// pointer of the context is the Loaded, a call on the handle's own executor carries the flag
+/// and instance 0 and only where own_executor asked for one, any other call an instance below
+/// the count); reset counts itself and notes
 /// its context, so that the process behind it can say whether it ran on the same one.
 class GainPrepared final : public anira::Engine::Prepared {
 public:
@@ -2277,12 +2332,13 @@ public:
         }
         const std::span<const Tensor> inputs = ctx.inputs();
         const std::span<Tensor> outputs = ctx.outputs();
-        const bool exclusive = ctx.exclusive();
+        // A call on the handle's own executor only where its prepare asked for one.
+        const bool own = ctx.own_executor();
         const bool instance_as_promised =
-            exclusive ? ctx.instance() == 0 && ctx.flags() == ANIRA_ENGINE_CALL_EXCLUSIVE
-                      : ctx.instance() < m_load->m_instances && ctx.flags() == 0;
+            own ? ctx.instance() == 0 && ctx.flags() == ANIRA_ENGINE_CALL_OWN_EXECUTOR
+                : ctx.instance() < m_load->m_instances && ctx.flags() == 0;
         bool as_promised = ctx.native() != nullptr && ctx.loaded() == m_loaded &&
-                           exclusive == m_counts->m_exclusive && instance_as_promised &&
+                           (!own || m_counts->m_own_executor) && instance_as_promised &&
                            ctx.ticket() == ANIRA_TICKET_INVALID &&
                            inputs.size() == m_load->m_inputs.size() &&
                            outputs.size() == m_load->m_outputs.size();
@@ -2312,7 +2368,7 @@ public:
     void reset(anira::EngineContext& ctx) noexcept override {
         m_counts->m_resets.fetch_add(1);
         if (ctx.inputs().size() != m_load->m_inputs.size() || !m_counts->m_exclusive ||
-            !ctx.exclusive()) {
+            !ctx.own_executor()) {
             m_counts->m_broken.fetch_add(1);
         }
         m_counts->m_pending_reset.store(ctx.native());
@@ -2471,6 +2527,7 @@ std::unique_ptr<anira::Engine::Prepared> CountingLoaded::prepare(const anira::Pr
     counts->m_handler = info.handler();
     counts->m_num_entries = info.num_entries();
     counts->m_exclusive = info.exclusive();
+    counts->m_own_executor = info.own_executor();
     counts->m_num_inputs = info.inputs().size();
     counts->m_num_outputs = info.outputs().size();
     m_engine->m_counts.push_back(counts);
@@ -2625,6 +2682,7 @@ TEST(AbiCxx, AnEngineSubclassRunsThroughACHandler) {
     EXPECT_EQ(counts->m_handler, handler.m_handler);
     EXPECT_EQ(counts->m_num_entries, anira_handler_num_entries(handler.m_handler));
     EXPECT_FALSE(counts->m_exclusive) << "a stateless model's handler";
+    EXPECT_FALSE(counts->m_own_executor) << "its calls run on the shared instances";
     EXPECT_EQ(counts->m_num_inputs, 1U);
     EXPECT_EQ(counts->m_num_outputs, 1U);
     for (const Tensor* tensor : {&loaded->m_inputs[0], &loaded->m_outputs[0]}) {
@@ -3124,6 +3182,8 @@ TEST(AbiCxx, APreparedPerHandlerDiesWithItsUnprepareAndResetSeesEveryNewStream) 
         EXPECT_EQ(loaded->m_instances, 0U) << "no shared instance: each handler builds its own";
         EXPECT_TRUE(of_first->m_exclusive);
         EXPECT_TRUE(of_second->m_exclusive);
+        EXPECT_TRUE(of_first->m_own_executor) << "PrepareInfo::own_executor";
+        EXPECT_TRUE(of_second->m_own_executor);
 
         std::vector<float> in_first;
         std::vector<float> out_first;
@@ -3199,6 +3259,8 @@ TEST(AbiCxx, APreparedPerHandlerDiesWithItsUnprepareAndResetSeesEveryNewStream) 
         EXPECT_EQ(shared->m_instances, 2U) << "max_instances left to the pool: its two threads";
         EXPECT_FALSE(engine->m_counts[0]->m_exclusive);
         EXPECT_FALSE(engine->m_counts[1]->m_exclusive);
+        EXPECT_FALSE(engine->m_counts[0]->m_own_executor);
+        EXPECT_FALSE(engine->m_counts[1]->m_own_executor);
         std::vector<float> in;
         std::vector<float> out;
         drive(first.m_handler, 2, in, out);
@@ -3749,12 +3811,19 @@ TEST(AbiCxx, TheHardFormsAndTheirTwinsCarryTheStereoStream) {
     }
     stream.expect_delayed(latency, "push_data + pop_data_wait");
 
-    // The plain pop delivers what the ring holds and never waits.
+    // The plain pop delivers what the ring holds and never waits. The pop twin before it waited
+    // for its own block alone, so the last pushed block's inference may still be in flight:
+    // settle the stream first (every inference collected, the ring holding the latency), then the
+    // pop has its block whenever the latency is a block or more.
+    anira_test::wait_for_available(handler.native(), latency);
+    ASSERT_FALSE(HasFatalFailure());
     size_t waiting = 0;
     ASSERT_EQ(handler.get_available_samples(0, 0, &waiting), ANIRA_OK);
+    EXPECT_EQ(waiting, latency);
     size_t delivered = 0;
-    ASSERT_EQ(handler.pop_data(stream.m_sink, 0, &delivered), ANIRA_OK);
-    EXPECT_LE(delivered, k_hop);
+    EXPECT_EQ(handler.pop_data(stream.m_sink, 0, &delivered),
+              latency >= k_hop ? ANIRA_OK : ANIRA_MISSED);
+    EXPECT_EQ(delivered, latency >= k_hop ? k_hop : 0U);
     EXPECT_EQ(handler.rt_error(), ANIRA_OK);
 }
 

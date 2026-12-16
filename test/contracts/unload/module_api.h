@@ -61,6 +61,18 @@ ANIRA_TEST_EXPORT void* unloadtest_create_engine(int behaviour, int slow_ms);
 /// exiting: registers an exit handler that releases it, which runs ahead of every exit handler
 /// registered before this call (the core's, which its prepare registered, among them).
 ANIRA_TEST_EXPORT void unloadtest_hold_until_exit(void);
+/// Linux: registers an exit handler that looks for anira's log drain thread ("anira-log") among
+/// the process's threads (their names under /proc/self/task) and, when one is still there after
+/// a second, writes UNLOADTEST_LOG_DRAIN_AT_EXIT_MARKER to stderr and exits the process with
+/// UNLOADTEST_LOG_DRAIN_AT_EXIT_CODE. Called before the first instance is made, the handler runs
+/// after the core's exit handler, which the instance's prepare registers. Elsewhere it registers
+/// nothing.
+ANIRA_TEST_EXPORT void unloadtest_check_log_drain_at_exit(void);
+/// What the handler of unloadtest_check_log_drain_at_exit writes when the drain thread runs on.
+#define UNLOADTEST_LOG_DRAIN_AT_EXIT_MARKER \
+    "unloadtest: anira's log drain thread runs on into the exit's teardown\n"
+/// How that handler exits the process then.
+#define UNLOADTEST_LOG_DRAIN_AT_EXIT_CODE 10
 /// The inferences of the engines of unloadtest_create_engine that reached their process.
 ANIRA_TEST_EXPORT int unloadtest_engine_entered(void);
 /// anira_handler_prepare with a 512-sample / 48 kHz Hard contract — starts the pool threads.

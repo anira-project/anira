@@ -106,8 +106,8 @@ static_assert(std::is_same_v<decltype(std::declval<anira::Processor&>().init(
                              void>);
 // The two shared records (anira/abi/lifecycle.h) are views over the C records: trivially
 // copyable, no default. The init record: the level, the pool, the context, all noexcept. The
-// prepare record: the templates as a span of Tensor, the report as a PlanReport, the flags and
-// whether the handler is exclusive.
+// prepare record: the templates as a span of Tensor, the report as a PlanReport, the flags,
+// whether the handler is exclusive and whether its engine builds an executor of its own.
 static_assert(std::is_trivially_copyable_v<anira::InitInfo> &&
               !std::is_default_constructible_v<anira::InitInfo>);
 static_assert(
@@ -129,7 +129,12 @@ static_assert(
     noexcept(std::declval<const anira::PrepareInfo&>().num_entries()) &&
     noexcept(std::declval<const anira::PrepareInfo&>().input_names()) &&
     noexcept(std::declval<const anira::PrepareInfo&>().flags()) &&
-    noexcept(std::declval<const anira::PrepareInfo&>().exclusive()));
+    noexcept(std::declval<const anira::PrepareInfo&>().exclusive()) &&
+    noexcept(std::declval<const anira::PrepareInfo&>().own_executor()));
+// Whether the engine builds an executor of its own is a bool too: an assertion of its own (joined
+// with exclusive()'s, the two would read as the same expression).
+static_assert(
+    std::is_same_v<decltype(std::declval<const anira::PrepareInfo&>().own_executor()), bool>);
 static_assert(anira::Processor::k_pre_process == 1U && anira::Processor::k_post_process == 2U &&
               anira::Processor::k_before_inference == 4U &&
               anira::Processor::k_after_inference == 16U &&
@@ -266,13 +271,13 @@ static_assert(
                    std::span<anira::Tensor>> &&
     std::is_same_v<decltype(std::declval<const anira::EngineContext&>().ticket()), anira_ticket> &&
     std::is_same_v<decltype(std::declval<const anira::EngineContext&>().loaded()), void*> &&
-    std::is_same_v<decltype(std::declval<const anira::EngineContext&>().exclusive()), bool> &&
+    std::is_same_v<decltype(std::declval<const anira::EngineContext&>().own_executor()), bool> &&
     noexcept(std::declval<const anira::EngineContext&>().instance()) &&
     noexcept(std::declval<const anira::EngineContext&>().entry()) &&
     noexcept(std::declval<const anira::EngineContext&>().ticket()) &&
     noexcept(std::declval<const anira::EngineContext&>().flags()) &&
     noexcept(std::declval<const anira::EngineContext&>().loaded()) &&
-    noexcept(std::declval<const anira::EngineContext&>().exclusive()) &&
+    noexcept(std::declval<const anira::EngineContext&>().own_executor()) &&
     noexcept(std::declval<const anira::EngineContext&>().inputs()) &&
     noexcept(std::declval<const anira::EngineContext&>().outputs()));
 // Every per-inference virtual of the Prepared is noexcept; init and load of the registration
@@ -452,7 +457,7 @@ public:
     std::unique_ptr<anira::Processor::Prepared> prepare(const anira::PrepareInfo& info) override {
         if (info.handler() == nullptr || info.report().num_plans() == 0 ||
             info.inputs().size() != info.input_names().size() || info.exclusive() ||
-            info.flags() != 0) {
+            info.flags() != 0 || info.own_executor()) {
             throw anira::Error(ANIRA_ERROR_CONFIG, "nothing to prepare");
         }
         return std::make_unique<ProbePrepared>(info.num_entries());
@@ -472,7 +477,7 @@ public:
 
     anira_status process(anira::EngineContext& ctx) noexcept override {
         if (ctx.inputs().empty() || ctx.outputs().empty() || ctx.loaded() == nullptr ||
-            (ctx.exclusive() && ctx.instance() != 0)) {
+            (ctx.own_executor() && ctx.instance() != 0)) {
             return ANIRA_ERROR_INVALID_ARGUMENT;
         }
         const float* const in = ctx.inputs()[0].data_f32();
@@ -650,11 +655,12 @@ int anira_header_cxx20_probe() {
     // The aggregates as a consumer spells them; the defaults stand for what is not named.
     const anira::Hard hard{.host_block_min = 64,
                            .host_block_max = 2048,
+                           .host_block_step = 64,
                            .host_rate = 48000.0,
                            .budget = std::chrono::milliseconds(5)};
-    // The two maps in their place between wait_ratio and edge_cost.
+    // The two maps in their place between driver_ratio and edge_cost.
     const anira::Hard typed{.budget = anira::Budget::measured(),
-                            .wait_ratio = 0.5,
+                            .driver_ratio = 0.5,
                             .ring_dtypes = {{"audio_in", ANIRA_DTYPE_I16}},
                             .latencies = {{"audio_out", 4096}},
                             .edge_cost = ANIRA_EDGE_ZERO_COPY};
@@ -769,9 +775,7 @@ int anira_header_cxx20_probe() {
                     ANIRA_OK
                 ? 1
                 : 0;
-        checks += handler.process_wait(waited_slots, waited_slots, ANIRA_WAIT_CONTRACT) == ANIRA_OK
-                      ? 1
-                      : 0;
+        checks += handler.process_wait(waited_slots, waited_slots, 10.0) == ANIRA_OK ? 1 : 0;
         checks += handler.pop_data_wait(waited_block, 0, 10.0) == ANIRA_OK ? 1 : 0;
         checks += handler.pop_data_wait(waited_slots, 10.0, &waited) == ANIRA_OK ? 1 : 0;
         checks += handler.native() != nullptr ? 1 : 0;

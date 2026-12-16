@@ -243,6 +243,15 @@ export const anira_variant_state = {
 /** @internal */
 export type anira_variant_state = (typeof anira_variant_state)[keyof typeof anira_variant_state]
 
+export const anira_execution = {
+  ANIRA_EXECUTION_WORKER: 0,
+  ANIRA_EXECUTION_INLINE: 1,
+  ANIRA_EXECUTION_AUTO: 2,
+  ANIRA_EXECUTION_HYBRID: 3,
+} as const
+/** @internal */
+export type anira_execution = (typeof anira_execution)[keyof typeof anira_execution]
+
 export const anira_late_policy = {
   ANIRA_LATE_FINISH: 0,
   ANIRA_LATE_DROP: 1,
@@ -450,6 +459,7 @@ export const ANIRA_MAX_RANK = 8
 export const ANIRA_DYNAMIC: bigint = -1n
 export const ANIRA_UNBOUNDED: bigint = -1n
 export const ANIRA_FOURCC = (a: number, b: number, c: number, d: number): number => (a | (b << 8) | (c << 16) | (d << 24)) >>> 0
+export const ANIRA_DRIVER_RATIO_AUTO = -1
 export const ANIRA_THREADS_AUTO = 4294967295
 export const ANIRA_INSTANCES_AUTO = 4294967295
 export const ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK = 1
@@ -463,7 +473,8 @@ export const ANIRA_ENGINE_FLAG_DYNAMIC_TIME = 4
 export const ANIRA_ENGINE_FLAG_STATE_ALIAS = 8
 export const ANIRA_PREPARE_EXCLUSIVE = 1
 export const ANIRA_PREPARE_LIVE = 2
-export const ANIRA_ENGINE_CALL_EXCLUSIVE = 1
+export const ANIRA_PREPARE_OWN_EXECUTOR = 4
+export const ANIRA_ENGINE_CALL_OWN_EXECUTOR = 1
 export const ANIRA_LOG_RECORD_REALTIME = 1
 export const ANIRA_LOG_RECORD_CONTRACT_VIOLATION = 2
 export const ANIRA_VARIANT_ANY = 4294967295

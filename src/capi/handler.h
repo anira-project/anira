@@ -11,7 +11,6 @@
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -24,6 +23,7 @@
 #include "../scheduler/InferenceManager.h"
 #include "../utils/RcuReaderSlot.h"
 #include "../utils/RtLatch.h"
+#include "../utils/ThreadIdentity.h"
 #include "engine.h"
 #include "handles.h"
 #include "port.h"
@@ -248,15 +248,12 @@ struct anira_handler {
     /// writes them: destroyed after.
     anira::capi::Ports m_input_ports;
     anira::capi::Ports m_output_ports;
-    std::unique_ptr<anira::capi::ProcessorRunner> m_pp;      ///< the processor runner over
-                                                             ///< m_pipeline.m_processor, rebuilt by
-                                                             ///< every prepare
-    std::unique_ptr<anira::InferenceManager> m_manager;      ///< the session; null while
-                                                             ///< unprepared (declared after m_pp:
-                                                             ///< destroyed first)
-    std::chrono::steady_clock::duration m_contract_wait{0};  ///< ANIRA_WAIT_CONTRACT of the pop
-                                                             ///< twins: wait_ratio x host_block_max
-                                                             ///< / host_rate
+    std::unique_ptr<anira::capi::ProcessorRunner> m_pp;  ///< the processor runner over
+                                                         ///< m_pipeline.m_processor, rebuilt by
+                                                         ///< every prepare
+    std::unique_ptr<anira::InferenceManager> m_manager;  ///< the session; null while
+                                                         ///< unprepared (declared after m_pp:
+                                                         ///< destroyed first)
     /// dense index -> variant/row/backend, over every variant in variant order; rebuilt at
     /// prepare, in the order the session's plan table is built in from the same derivations
     /// (plan_requests), and extended by anira_handler_add_variant, which appends the plans of
@@ -278,7 +275,7 @@ struct anira_handler {
     /// The reader slot of m_plan_rows, the selection entries', added once, with the handler: a
     /// selection entry claims it for its call, and one that finds another selection entry
     /// inside answers ANIRA_ERROR_CONCURRENT_CALL (its calls are short: the caller calls
-    /// again). The driving thread's entries read another RCU through a slot of their own
+    /// again). The driver thread's entries read another RCU through a slot of their own
     /// (SessionElement::claim_plans), so neither group holds the other up. Declared behind the
     /// rows it reads.
     anira::RcuReaderSlot<anira::capi::PlanRows> m_plan_row_reader{m_plan_rows};
@@ -331,7 +328,7 @@ struct anira_handler {
     // slots copies the caller's descriptor into its slot of the array, hands the array to the
     // manager, which takes one tensor per slot, and sets that entry back to the signature's
     // empty tensor before it returns. The entry of a Static or a State slot stays empty: a
-    // single form never names one. Indexed by slot, like the ports. Driving thread only.
+    // single form never names one. Indexed by slot, like the ports. Driver thread only.
     std::vector<anira_tensor> m_staged_inputs;
     std::vector<anira_tensor> m_staged_outputs;
     /// The lengths of the model config's two tensor lists, set by anira_handler_create (the
@@ -342,6 +339,14 @@ struct anira_handler {
     /// reports as the chunk's entry): stored by prepare from the processor's table at every
     /// sizing of the session, 0 while unprepared. anira_handler_num_entries loads it.
     std::atomic<uint32_t> m_num_entries{0};
+    /// The driver ratio the last prepare resolved (the snapshot's m_driver_ratio), stored by
+    /// prepare before m_prepared: anira_handler_get_driver_ratio loads it, and answers
+    /// ANIRA_DRIVER_RATIO_AUTO while the handler is unprepared.
+    std::atomic<double> m_driver_ratio{ANIRA_DRIVER_RATIO_AUTO};
+    /// The execution the last prepare resolved (the snapshot's m_execution), stored by prepare
+    /// before m_prepared: anira_handler_get_execution loads it, and answers
+    /// ANIRA_EXECUTION_WORKER while the handler is unprepared.
+    std::atomic<anira_execution> m_execution{ANIRA_EXECUTION_WORKER};
     /// The latency of every output slot in samples, 0 for a tensor without a ring (Static,
     /// State): stored by prepare from the session's vector at every sizing of the session, so
     /// anira_handler_get_latency and anira_handler_get_latencies answer with plain loads and
@@ -356,13 +361,24 @@ struct anira_handler {
      * real-time entry takes it, and
      * none waits for it: the getters answer from the atomics above, the Hard entries are the
      * driver thread's. m_control_holder is the thread inside the locked region
-     * (std::thread::id() while nobody is): a callback of that region (an engine's or a
-     * processor's prepare, a load) runs on the holding thread, so a control entry called from
-     * it finds itself there and is refused (ANIRA_ERROR_INVALID_STATE; a destroy does
-     * nothing): it neither locks again nor runs inside the entry that called it.
+     * (anira::detail::ThreadIdentity; the value-initialised one while nobody is): a callback of
+     * that region (an engine's or a processor's prepare, a load) runs on the holding thread, so
+     * a control entry called from it finds itself there and is refused
+     * (ANIRA_ERROR_INVALID_STATE; a destroy does nothing): it neither locks again nor runs
+     * inside the entry that called it.
      */
     std::mutex m_control;
-    std::atomic<std::thread::id> m_control_holder{};
+    std::atomic<anira::detail::ThreadIdentity> m_control_holder{};
+    /// The thread inside a driver-thread entry of this handler (a Hard entry, a _wait twin,
+    /// anira_handler_get_available_samples; anira_handler_reset calls no callback and is not
+    /// marked), the value-initialised identity while none is: stored by that entry behind its
+    /// claim of the plan table's reader slot and cleared before it gives the slot back
+    /// (DriverEntry in handler.cpp), so one entry at a time writes it. A control entry called
+    /// from inside such an entry (from a processor's phase or hook, or the miss callback, which
+    /// run on the driver thread) finds itself there and is refused with
+    /// ANIRA_ERROR_INVALID_STATE: it would wait for the slot this very thread holds (a removal),
+    /// or tear down what the entry runs on (a prepare, a destroy).
+    std::atomic<anira::detail::ThreadIdentity> m_driver_entry_thread{};
     /// A white-box seam of the allocation test (test/abi/test_VariantSetAllocation.cpp), NULL
     /// everywhere else: called on the control thread when a part of a control entry that the
     /// test treats on its own starts (true) and when it is done (false), with which part it is
@@ -383,7 +399,7 @@ struct anira_handler {
     /// Set by the trampoline of ANIRA_MISS_CALLBACK when it ran for the block of the running
     /// call: it filled the Static output elements ahead of the host's function, which may have
     /// overwritten them, so the entry skips its own get step for that block. Cleared by every
-    /// multi form before its stem. Driving thread only.
+    /// multi form before its stem. Driver thread only.
     bool m_miss_fn_ran = false;
 };
 

@@ -166,7 +166,7 @@ enum class RtSite : uint8_t {
     EnqueueDropped,            // S2  Core: the global job queue refused the inference
     RequeueDropped,            // S3  Core: the requeue of the inference data failed
     OutputNotConsumed,         // S4  InferenceManager: a receive buffer is full
-    WaitWithoutSemaphore,      // S5  InferenceManager: a wait on a session without semaphores
+    DeadlinePopWithoutRatio,   // S5  InferenceManager: a 2.x deadline pop without a ratio
     CatchUpMissingSamples,     // S6  InferenceManager: missing samples caught up
     MissingSamples,            // S7  InferenceManager: a block missed
     PendingDispatchDropped,    // S8  SessionElement: the pending stateful dispatch queue is full
@@ -182,7 +182,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(RtSite::Count)> k_r
     "inference dropped (core queue full)",
     "inference dropped (requeue failed)",
     "output stream not consumed",
-    "wait without a semaphore",
+    "deadline pop without a driver ratio",
     "catch-up of missing samples",
     "missing samples",
     "stateful dispatch dropped (pending queue full)",

@@ -29,6 +29,7 @@ read but not opened, since this engine has no file to load:
     typedef struct gain_prepared {                                  /* one handler on it */
         const gain_loaded* loaded;
         int exclusive;                                              /* ANIRA_PREPARE_EXCLUSIVE */
+        int own_executor;                                           /* ANIRA_PREPARE_OWN_EXECUTOR */
     } gain_prepared;
 
     /* Once per engine object, before its first load: the facts of the core; nothing to build. */
@@ -71,7 +72,10 @@ read but not opened, since this engine has no file to load:
         if (p == NULL) { return ANIRA_ERROR_OUT_OF_MEMORY; }
         p->loaded = (const gain_loaded*)loaded;
         p->exclusive = (info->flags & ANIRA_PREPARE_EXCLUSIVE) != 0;
-        /* An engine with state per stream builds it here when exclusive, its own executor too. */
+        p->own_executor = (info->flags & ANIRA_PREPARE_OWN_EXECUTOR) != 0;
+        /* An engine with an executor builds it here under ANIRA_PREPARE_OWN_EXECUTOR (the calls
+           with ANIRA_ENGINE_CALL_OWN_EXECUTOR run on it), and its state per stream when
+           exclusive. */
         *out_prepared = p;                       /* every process, reset and unprepare gets it */
         return ANIRA_OK;
     }
@@ -91,9 +95,11 @@ read but not opened, since this engine has no file to load:
         if (anira_tensor_num_elements(&ctx->outputs[0]) < l->elements) {
             return ANIRA_ERROR_CONFIG;
         }
-        /* A shared call runs on slot ctx->instance (below l->instances) of the loaded model, an
-           exclusive call (ANIRA_ENGINE_CALL_EXCLUSIVE, instance 0) on what p holds: this engine
-           keeps nothing per slot, so both do the same work. */
+        /* A shared call runs on slot ctx->instance (below l->instances) of the loaded model, a
+           call with ANIRA_ENGINE_CALL_OWN_EXECUTOR (instance 0) on the executor of the handler's own
+           that p holds, possibly at the same time: an engine with per-slot state checks the
+           flag before it indexes by instance. This one keeps nothing per slot, so both do the
+           same work. */
         for (n = 0; n < l->elements; ++n) { out[n] = in[n] * gain; }
         return ANIRA_OK;
     }
@@ -145,8 +151,8 @@ The same in C++
 ---------------
 
 The ``Loaded`` holds what every handler of the model shares, immutable after load; the ``Prepared``
-is one handler on it, where ``process`` runs (a shared call on the slot the context names, an
-exclusive call on what it built at prepare: nothing, since the gain keeps no state).
+is one handler on it, where ``process`` runs (a shared call on the slot the context names, a call
+with ``ctx.own_executor()`` on what it built at prepare: nothing, since the gain keeps no state).
 
 .. code-block:: cpp
 
@@ -183,8 +189,8 @@ exclusive call on what it built at prepare: nothing, since the gain keeps no sta
         std::size_t m_elements;
     };
 
-    // One handler on it: process runs here, a shared call on the slot the context names, an
-    // exclusive call on what this object built at prepare (nothing: the gain keeps no state).
+    // One handler on it: process runs here, a shared call on the slot the context names, a call
+    // with ctx.own_executor() on what this object built at prepare (nothing: no state).
     class Gain::Run : public anira::Engine::Prepared {
     public:
         Run(float gain, std::size_t elements) : m_gain(gain), m_elements(elements) {}
@@ -214,7 +220,9 @@ exclusive call on what it built at prepare: nothing, since the gain keeps no sta
 
     std::unique_ptr<anira::Engine::Prepared>
     Gain::Shared::prepare(const anira::PrepareInfo& info) {
-        // An engine with state per stream builds its own executor here when info.exclusive().
+        // An engine with an executor builds one more here when info.own_executor() (the calls
+        // with ctx.own_executor() run on it), and its state per stream when info.exclusive().
+        // This one keeps neither: every call does the same work.
         static_cast<void>(info);
         return std::make_unique<Run>(m_gain, m_elements);   // anira owns it
     }
@@ -253,8 +261,9 @@ static archive (linked on demand and hidden) in a static one, so the process hol
 of the engine. Never link an engine by any other path next to anira.
 
 **Keep the engine out of your header.** What one load shares (the environment, the options) and the
-executors of the shared slots belong in the ``Engine::Loaded``, an exclusive handler's own executor
-in its ``Engine::Prepared`` (:doc:`../architecture` shows how the built-in engines draw the line).
+executors of the shared slots belong in the ``Engine::Loaded``, the executor of a handler's own
+(``PrepareInfo::own_executor()``) in its ``Engine::Prepared`` (:doc:`../architecture` shows how the
+built-in engines draw the line).
 Declare both subclasses in the ``.cpp`` alone, so the header a plugin includes names no engine type:
 
 .. code-block:: cpp
@@ -299,17 +308,17 @@ Declare both subclasses in the ``.cpp`` alone, so the header a plugin includes n
             : m_model(model), m_own(std::move(own)) {}
         anira_status process(anira::EngineContext& ctx) noexcept override {
             // Ort::Value over ctx.inputs()[i] and ctx.outputs()[i] of THIS call, run on m_own
-            // when ctx.exclusive(), else on m_model.session(ctx.instance())
+            // when ctx.own_executor(), else on m_model.session(ctx.instance())
             return ANIRA_OK;
         }
     private:
         Model& m_model;
-        std::unique_ptr<Ort::Session> m_own;   // an exclusive handler's own; null for a shared one
+        std::unique_ptr<Ort::Session> m_own;   // the handler's own; null without one
     };
 
     std::unique_ptr<anira::Engine::Prepared> Model::prepare(const anira::PrepareInfo& info) {
         std::unique_ptr<Ort::Session> own;
-        if (info.exclusive()) { own = make_session(); }   // its calls claim no shared slot
+        if (info.own_executor()) { own = make_session(); }   // its calls claim no slot
         return std::make_unique<Run>(*this, std::move(own));
     }
 

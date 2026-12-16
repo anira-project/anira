@@ -11,6 +11,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -267,6 +268,12 @@ void check_contract(const anira_contract& contract,
     const std::string refusal =
         host_blocks_refusal(hard->m_host_block_min, hard->m_host_block_max, hard->m_host_rate);
     if (!refusal.empty()) { config_error("contract: " + refusal); }
+    // The setter checked the step against the blocks of its time; a range patched since may be
+    // narrower than it.
+    const std::string step_refusal = host_block_step_refusal(hard->m_host_block_min,
+                                                             hard->m_host_block_max,
+                                                             hard->m_host_block_step);
+    if (!step_refusal.empty()) { config_error("contract: " + step_refusal); }
     if (hard->m_budget == ANIRA_BUDGET_EXPLICIT && !(hard->m_budget_ms > 0.0)) {
         config_error("contract: an explicit budget must be positive (got " +
                      std::to_string(hard->m_budget_ms) + " ms)");
@@ -279,9 +286,21 @@ void check_contract(const anira_contract& contract,
             "it; set the warmup to ANIRA_WARMUP_UNTIL_STABLE (the default) or ANIRA_WARMUP_FIXED "
             "with iterations > 0, or set an explicit budget (ANIRA_BUDGET_EXPLICIT)");
     }
-    if (hard->m_wait_ratio < 0.0) {
-        config_error("contract: wait_ratio must not be negative (got " +
-                     std::to_string(hard->m_wait_ratio) + ")");
+    if (!valid_driver_ratio(hard->m_driver_ratio)) {
+        config_error("contract: driver_ratio must be ANIRA_DRIVER_RATIO_AUTO or from 0 to 1 (got " +
+                     std::to_string(hard->m_driver_ratio) + ")");
+    }
+    if (!valid_execution(hard->m_execution)) {
+        config_error(
+            "contract: execution must be ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, "
+            "ANIRA_EXECUTION_HYBRID or ANIRA_EXECUTION_AUTO (got " +
+            std::to_string(static_cast<int>(hard->m_execution)) + ")");
+    }
+    if (!valid_wait_strategy(hard->m_driver_wait)) {
+        config_error(
+            "contract: driver_wait must be ANIRA_WAIT_SPIN_BACKOFF or ANIRA_WAIT_BLOCKING "
+            "(got " +
+            std::to_string(static_cast<int>(hard->m_driver_wait)) + ")");
     }
     // The ring dtype rules: a ring exists on a Streamed tensor only, and it holds the
     // spec's dtype as is (nothing in anira converts), unless a processor of the pipeline fills the
@@ -1011,10 +1030,17 @@ void validate(const anira_model_config& model,
     }
     resolve_anchor(model, out);
     pin_anchor_hop(model, hard, out);
-    out.m_exclusive = model.m_state == ANIRA_MODEL_STATEFUL ||
-                      std::ranges::any_of(model.m_inputs, [](const anira_tensor_spec& spec) {
-                          return spec.m_role == ANIRA_ROLE_STATE;
-                      });
+    // A declared step's blocks in hops of the anchor need a common denominator the latency can
+    // count on (LatencyCalculator::block_grid).
+    if (hard != nullptr) {
+        try {
+            static_cast<void>(anira::LatencyCalculator::block_grid(out, *hard));
+        } catch (const std::invalid_argument& error) { config_error(error.what()); }
+    }
+    out.m_stateful = model.m_state == ANIRA_MODEL_STATEFUL ||
+                     std::ranges::any_of(model.m_inputs, [](const anira_tensor_spec& spec) {
+                         return spec.m_role == ANIRA_ROLE_STATE;
+                     });
     check_rows(model, candidates, num_candidates, engines, out, default_set);
     check_layouts(model, out);
     const std::vector<ExtConsumer> consumers = pipeline_consumers(processors, engines);
@@ -1200,23 +1226,23 @@ void check_same_form(const anira_model_config& first,
                              first_links[i].m_output,
                              first.m_outputs[first_links[i].m_output].m_name));
     }
-    if (other_derived.m_exclusive != first_derived.m_exclusive) {
+    if (other_derived.m_stateful != first_derived.m_stateful) {
         // The roles are equal, so the State pairs are: what differs is the model's own state.
-        const auto exclusivity = [](bool exclusive) {
-            return exclusive ? std::string("stateful (an exclusive handler)")
-                             : std::string("stateless (a shared handler)");
+        const auto state_text = [](bool stateful) {
+            return stateful ? std::string("stateful (an exclusive handler)")
+                            : std::string("stateless (a shared handler)");
         };
         form_error(variant,
                    {},
                    "model state",
-                   exclusivity(other_derived.m_exclusive),
-                   exclusivity(first_derived.m_exclusive));
+                   state_text(other_derived.m_stateful),
+                   state_text(first_derived.m_stateful));
     }
-    // The shared instances, as declared: the latency is computed for one count, so a shared
-    // handler has one (ANIRA_INSTANCES_AUTO equals itself alone, whatever count the pool would
-    // resolve it to). An exclusive handler runs one inference at a time whatever its variants
-    // declare, and both are of one kind here.
-    if (!first_derived.m_exclusive && other.m_max_instances != first.m_max_instances) {
+    // The shared instances, as declared: the latency is computed for one count, so a stateless
+    // model's handler has one (ANIRA_INSTANCES_AUTO equals itself alone, whatever count the pool
+    // would resolve it to). A stateful model's handler runs one inference at a time whatever its
+    // variants declare, and both are of one kind here.
+    if (!first_derived.m_stateful && other.m_max_instances != first.m_max_instances) {
         const auto instances_text = [](uint32_t max_instances) {
             return max_instances == ANIRA_INSTANCES_AUTO ? std::string("ANIRA_INSTANCES_AUTO")
                                                          : std::to_string(max_instances);

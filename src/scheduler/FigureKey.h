@@ -26,7 +26,7 @@ namespace anira {
  * share the figure and report the same latency: an id names one implementation. The 2.x catch-all
  * id anira.v2.custom, under which compat/v2.hpp registers every 2.x custom backend, names none, so
  * such an engine is keyed by its registration (its carrier). What decides the inference time is in
- * the key; the host rate, the block range and the wait ratio, which decide the latency and the
+ * the key; the host rate, the block range and the driver ratio, which decide the latency and the
  * real-time factor, are not. A registration is held weakly and compared by owner, so an entry never
  * matches an object that replaced a destroyed one at its address.
  */

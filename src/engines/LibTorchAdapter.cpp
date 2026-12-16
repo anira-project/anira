@@ -548,8 +548,8 @@ protected:
 
 /// The loaded model: the binding read off a probe module (every module loads the same file),
 /// the probe the executor of shared slot 0 or, for a record without a shared slot, the spare of
-/// the first exclusive session; every executor loads its own module (its own functions and
-/// graph executors, and its own copy of the weights).
+/// the first session with an executor of its own; every executor loads its own module (its own
+/// functions and graph executors, and its own copy of the weights).
 class LibTorchLoaded final : public ExecutorLoaded {
 public:
     explicit LibTorchLoaded(std::shared_ptr<LibTorchEngine> engine)

@@ -6,7 +6,8 @@ Real-time processing
 In the host's audio callback every value crosses as an :cpp:class:`anira::Tensor`, a plain
 descriptor of your memory: the audio blocks as planar tensors over the host's channel pointers,
 built once at prepare, the Static values whole. The entries are ``noexcept`` and
-``ANIRA_NONBLOCKING``: they never wait, allocate or throw.
+``ANIRA_NONBLOCKING``: they never allocate or throw, and they wait only where the contract's
+driver ratio asks for it (:ref:`usage-ratio-wait`).
 
 .. code-block:: cpp
 
@@ -113,7 +114,8 @@ The entries
     inference_handler.pop_data(output, 0, &received);            // ... and pop, at most shape[1]
     inference_handler.process(inputs, outputs, delivered.data()); // one tensor per slot of each side
 
-The block entries are ``[driver-thread]`` and ``ANIRA_NONBLOCKING``.
+The block entries are ``[driver-thread]`` and ``ANIRA_NONBLOCKING``; ``process`` and ``pop_data``
+wait for their block only under a driver ratio above 0 (:ref:`usage-ratio-wait`).
 
 - ``process(in, in_slot, out, out_slot, &delivered)`` moves one block in and one out, of any size up
   to ``host_block_max``. The output tensor's ``shape[1]`` is the request.
@@ -259,26 +261,145 @@ Streams may sit on one side only, and the anchor resolves to that side.
   (``get_static_output``), which updates whenever results are collected (by any ``process``,
   ``push_data``, ``pop_data`` or ``get_available_samples``) and reads 0 before the first.
 
+.. _usage-ratio-wait:
+
+The driver ratio's wait
+-----------------------
+
+The contract's ``driver_ratio`` (:ref:`usage-contract-options`) is the share of each host block's
+period the driver thread may spend waiting for inference. At 0, what ``ANIRA_DRIVER_RATIO_AUTO``
+resolves to under worker execution, the block entries never wait and read no clock: a block whose
+inference is not done is a miss. An inline handler (``ANIRA_EXECUTION_INLINE``,
+:ref:`usage-execution`) never waits whatever its ratio: its call runs the inferences it completes
+itself, before it collects, so its block is never late, and its ``_wait`` twins wait for nothing
+either. A hybrid handler (``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) waits by the same rule
+for the chunks the inference threads took, and only when a wait can come (a chunk of an earlier
+call is in flight, or the call shared its chunks): a call that runs everything itself reads no
+clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a worker handler's
+``process`` and ``pop_data`` (both forms) wait for the call's block when the call requests a
+Streamed output:
+
+- the deadline counts from the call's start: the ratio times the period of the call's own block, the
+  ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot
+  (a pop of an input-driven model, a ``_multi`` form that leaves it out) takes the block the last call
+  that carried it moved, capped at ``host_block_max``. A host of 64-sample callbacks under a range up
+  to 1024 waits a share of 64 samples, as the latency counts it;
+- the wait ends as soon as the block is deliverable, by the rule of a ``_wait`` twin with a finite
+  timeout (:ref:`usage-wait`); a block not done at the deadline is ``ANIRA_MISSED``, not recorded,
+  and the next call discards its late samples;
+- the latency is sized for that wait (:doc:`../latency`), so a block the inference completes within
+  it is delivered, where at 0 the latency holds a block more;
+- a call that requests no Streamed output (a push, a sink's ``process``, a ``_multi`` form that pops
+  nothing) never waits; later calls collect its inferences, and only a ``_wait`` twin waits for it;
+- the wait is made whether or not an inference thread is inside its loop, bounded by its deadline:
+  a host thread that lends itself through ``anira_inference_thread_execute`` meanwhile can complete
+  the inference. On a context that starts no inference threads of its own ``prepare`` logs a Warning
+  for a ratio above 0; without a host thread that lends itself (``anira_inference_thread_run_loop``
+  or ``anira_inference_thread_execute``) every block waits to its deadline and misses.
+
+The entries keep ``ANIRA_NONBLOCKING``: setting a ratio above 0 is the host's decision to accept a
+wait of that share of every block on its thread. The wait follows the contract's ``driver_wait``
+(:ref:`usage-driver-wait`; on WebAssembly it spins on the pause hint: the audio worklet and the
+main thread may not block), and the wait itself runs outside RealtimeSanitizer's scope; everything
+else of the call stays checked. The non-real-time mode (``set_non_realtime``) is not this wait:
+there every collection waits for every inference, and RealtimeSanitizer reports it inside a
+nonblocking entry. Each handler's ratio is its own: several handlers on one driver thread may each
+spend their share of every block, and together more than one period. The 2.x ``blocking_ratio`` is
+this ratio: the 2.x class's blocking ``process`` is the ordinary entry.
+
 .. _usage-wait:
 
 The ``_wait`` twins
 -------------------
 
-``process_wait`` and ``pop_data_wait`` (each in both forms) wait for the block's inference:
-``timeout_ms >= 0`` explicitly, ``ANIRA_WAIT_CONTRACT`` for the contract's ``wait_ratio`` times the
-block duration (the call's block on the process forms, ``host_block_max`` on the pop forms), or
-``ANIRA_WAIT_FOREVER``. In C++ the timeout comes before the optional ``delivered``; the C twins
-(``anira_handler_process_wait``, ``_process_multi_wait``, ``_pop_data_wait``,
-``_pop_data_multi_wait``) append it as the last parameter. They wait on the completion semaphore
-when ``wait_ratio`` is above 0, else by polling every millisecond.
+``process_wait`` and ``pop_data_wait`` (each in both forms) wait for the block's inference by the
+host's timeout instead of the driver ratio: ``timeout_ms >= 0`` milliseconds, or
+``ANIRA_WAIT_FOREVER``. Any other negative value, and NaN, is ``ANIRA_ERROR_INVALID_ARGUMENT``,
+recorded (the alpha's ``ANIRA_WAIT_CONTRACT`` is gone: the ordinary entry waits by the ratio). In C++
+the timeout comes before the optional ``delivered``; the C twins (``anira_handler_process_wait``,
+``_process_multi_wait``, ``_pop_data_wait``, ``_pop_data_multi_wait``) append it as the last
+parameter.
+
+What a twin waits for depends on its timeout:
+
+- **A finite timeout** counts from the start of the call
+  and waits only until the call's block is deliverable: until every requested Streamed output's ring
+  holds the block, and the late samples a missed block before it left to discard. It does not wait
+  for later inferences in flight: one done by the time the block is ready is collected by this
+  call, one not done yet by a later call, and a Static output it captures arrives with the call
+  that collects it.
+- **A call that requests no Streamed output** (a sink's ``process``, a ``_multi`` form that pops
+  nothing) has no block: with a finite timeout its twin waits until the inferences the call itself
+  submitted are collected, so their Static outputs arrive with it. The ordinary entries never wait
+  for such a call, whatever the driver ratio; later calls collect its inferences.
+- **ANIRA_WAIT_FOREVER** collects every inference in flight, the call's own included, and returns
+  with all of them: a deterministic stream for an offline render.
+
+A twin waits for each inference on its completion word, by the contract's ``driver_wait``
+(:ref:`usage-driver-wait`). A collection that does not wait reads the words alone and never touches
+a semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is
 the host's decision, trading
 real-time safety for a smaller latency (on WebAssembly every wait spins). A block not completed at
-the timeout is ``ANIRA_MISSED``. Without an inference thread inside its loop (the pool, or a host
+the timeout is ``ANIRA_MISSED``; the next call discards its late samples before it delivers its own
+block. Without an inference thread inside its loop (the pool, or a host
 thread in ``anira_inference_thread_run_loop``; a host pumping ``execute`` does not count) a twin
 does what the nonblocking entry does and returns ``ANIRA_ERROR_INVALID_STATE`` with the counts that
 delivered. A push never waits.
+
+.. _usage-driver-wait:
+
+How the driver thread waits
+---------------------------
+
+Every wait of the driver thread for an inference follows the contract's ``driver_wait``
+(``Hard::driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file,
+:ref:`usage-contract-options`): the ordinary entries under a driver ratio above 0, the ``_wait``
+twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the warm-up pass of a
+``prepare`` and of an ``add_variant``, which wait on the thread that calls them.
+
+- ``ANIRA_WAIT_BLOCKING``, the default natively: the thread registers as the inference's waiter and
+  sleeps on its semaphore, which the inference thread releases when it completes the inference;
+  the wait ends at the completion or at the deadline. A semaphore is released only for a
+  registered waiter.
+- ``ANIRA_WAIT_SPIN_BACKOFF``: the thread polls the inference's completion word with the backoff
+  the idle inference threads use (:ref:`usage-backoff`), every sleep no longer than the time left
+  to the deadline. No system call while the inference is about to complete, CPU instead.
+
+A call that does not wait (a driver ratio of 0, a push, a call that requests no Streamed output)
+reads the completion words alone and touches no semaphore, under either. ``driver_wait`` and the
+context's strategy are independent: the context's (``threads(n, wait)``, :doc:`context`) is how an
+idle inference thread waits for work, and nothing else, so all four combinations work. Each slot
+row of the plan report (``wait_strategy``, the plan line's ``wait``) says the handler's
+``driver_wait`` as the prepare resolved it.
+
+On WebAssembly the driver thread is the audio worklet or the page's main thread, and neither may
+block: ``driver_wait`` defaults to ``ANIRA_WAIT_SPIN_BACKOFF`` there (a new contract and a contract
+file without the key read it back, and TypeScript's ``driverWait`` left out sets nothing), a
+``ANIRA_WAIT_BLOCKING`` the host sets resolves to it at prepare with an Info record, and a wait
+spins on the CPU's pause hint without a sleep.
+
+What the waits cost where, as the backoff probe measured them (:ref:`usage-backoff`):
+
+- **Linux, Android and Apple platforms:** a ``BLOCKING`` wait sleeps in the operating system's
+  own wait (a futex, a Mach semaphore), which a completion ends at once; it ends at its deadline
+  as late as the kernel's timer allows: about 50 µs on Linux outside the real-time class, and on
+  Apple platforms one short sleep late, about 0.4 ms on the CI's macOS image (it sleeps 100 µs
+  at a time, since the kernel stretches a longer Mach timeout far past its length, and wakes
+  once per sleep while the wait lasts). On Linux arm64 the C++ library's timed semaphore wait,
+  which anira used before #281, ended up to about half the wait late (0.6 ms on a 1 ms wait,
+  7 ms on a 10 ms one, p99), and libc++'s, on Apple platforms, slept through a release
+  (:ref:`the measurement <usage-semaphore-wait>`, ``src/utils/NativeSemaphore.h``).
+- **Windows:** a plain sleep and a timed wait end at the next tick of the system's timer
+  (15.6 ms), so anira's waits end on high-resolution waitable timers instead (#282): a
+  ``SPIN_BACKOFF`` wait sleeps on its session's timer, made at the prepare, and a ``BLOCKING``
+  wait's deadline is its semaphore's own timer, made with the chunk. Each ends about half a
+  millisecond past its time, the timer's resolution (0.5 to 0.9 ms p99 on the CI's images), and
+  a release wakes a ``BLOCKING`` waiter at once. Before Windows 10 1803 the timers are ordinary
+  ones and end on the tick.
+- **CPU:** a ``SPIN_BACKOFF`` wait spins through the schedule's first microseconds before it
+  sleeps, so a wait of a few tens of microseconds is mostly spinning.
 
 .. _usage-reset:
 

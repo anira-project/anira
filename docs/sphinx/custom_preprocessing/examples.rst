@@ -122,7 +122,7 @@ The input spec's window is longer than the hop (``window(2048, 2048, 1536)``: 51
 1536 of history), and the model tensor is the spectrum, so the default fill cannot be used:
 ``pre_process`` assembles the window (the history through ``peek_past_block``, the hop through
 ``pop_block``) and transforms it; ``post_process`` transforms back and pushes the hop. The transform
-runs on the driving thread, so it is real-time itself (preallocated plans). The windows live in a
+runs on the driver thread, so it is real-time itself (preallocated plans). The windows live in a
 per-entry scratch that ``reset`` clears, which ``phases()`` names with ``k_reset``.
 
 .. code-block:: cpp
@@ -259,7 +259,7 @@ them; ``user_data`` stays NULL, since nothing is shared.
         memset(s->windows, 0, (size_t)s->entries * WINDOW * sizeof(float));
     }
 
-    /* driving thread, real-time: the pop alone */
+    /* driver thread, real-time: the pop alone */
     static anira_status ANIRA_CALL spectral_pre_process(const anira_processor_ctx* ctx,
                                                         void* prepared,
                                                         void* user_data) ANIRA_NONBLOCKING {
@@ -309,7 +309,7 @@ them; ``user_data`` stays NULL, since nothing is shared.
         return ANIRA_OK;
     }
 
-    /* driving thread, real-time: the push alone */
+    /* driver thread, real-time: the push alone */
     static anira_status ANIRA_CALL spectral_post_process(const anira_processor_ctx* ctx,
                                                          void* prepared,
                                                          void* user_data) ANIRA_NONBLOCKING {

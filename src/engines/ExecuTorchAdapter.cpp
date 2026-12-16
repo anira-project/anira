@@ -804,8 +804,8 @@ protected:
 /// The loaded model: the program every executor shares (SharedProgram, parsed once), positional
 /// on both sides (the meta carries no names), checked against a probe's metas: the planned
 /// upper bound of every axis, an extent at or below it matching; the probe is the executor of
-/// shared slot 0 or, for a record without a shared slot, the spare of the first exclusive
-/// session.
+/// shared slot 0 or, for a record without a shared slot, the spare of the first session with
+/// an executor of its own.
 class ExecuTorchLoaded final : public ExecutorLoaded {
 public:
     explicit ExecuTorchLoaded(std::shared_ptr<ExecuTorchEngine> engine)

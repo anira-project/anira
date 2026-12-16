@@ -96,12 +96,12 @@ std::vector<anira_processor_desc> processors_for(anira_dtype ring_dtype) {
 /// The recording contract (oracle::recording_contract), BYPASS prepared as ZEROS (the rig sets
 /// it on the manager), the rings of the "in" and "out" tensors in `ring_dtype`.
 anira::ContractHandle contract_of(anira_miss_policy policy,
-                                  double wait_ratio,
+                                  double driver_ratio,
                                   anira_dtype ring_dtype) {
     anira::ContractHandle contract =
         oracle::recording_contract(policy == ANIRA_MISS_BYPASS ? ANIRA_MISS_ZEROS : policy,
                                    oracle::k_hop,
-                                   wait_ratio);
+                                   driver_ratio);
     if (ring_dtype != ANIRA_DTYPE_F32) {
         contract.hard_ring_dtype("in", ring_dtype).hard_ring_dtype("out", ring_dtype);
     }
@@ -355,10 +355,10 @@ public:
         Layouts layouts = {},
         Mode mode = Mode::Clocked,
         Model engine = Model::PassThrough,
-        double wait_ratio = 0.0,
+        double driver_ratio = 0.0,
         anira_dtype ring_dtype = ANIRA_DTYPE_F32)
         : m_handler(model,
-                    contract_of(policy, wait_ratio, ring_dtype),
+                    contract_of(policy, driver_ratio, ring_dtype),
                     engine,
                     processors_for(ring_dtype))
         , m_face(face)
@@ -841,10 +841,10 @@ void expect_recording(const anira::ModelConfig& model,
                       std::string_view golden,
                       Mode mode = Mode::Clocked,
                       Model engine = Model::PassThrough,
-                      double wait_ratio = 0.0) {
+                      double driver_ratio = 0.0) {
     const std::vector<std::string_view> expected = oracle::split_lines(golden);
     for (const Layouts& layouts : k_descriptions) {
-        Rig rig(model, policy, Face::Tensor, layouts, mode, engine, wait_ratio);
+        Rig rig(model, policy, Face::Tensor, layouts, mode, engine, driver_ratio);
         script(rig);
         expect_transcript(
             std::string(name_of(layouts.m_in)) + " in, " + name_of(layouts.m_out) + " out",
@@ -881,7 +881,7 @@ constexpr std::array<size_t, 4> k_channel_counts{1, 2, 3, 6};
 const size_t* process_on_the_driver_thread(InferenceManager& manager,
                                            const anira_tensor* inputs,
                                            const anira_tensor* outputs) ANIRA_NONBLOCKING {
-    return manager.process_nowait(inputs, outputs);
+    return manager.process_nowait(inputs, outputs, nullptr, manager.shares_call());
 }
 
 void push_on_the_driver_thread(InferenceManager& manager,
@@ -983,8 +983,9 @@ TEST(TensorStems, GeneratorReproducesTheRecording) {
                      Model::ParamRamp);
 }
 
-// process_wait and pop_data_wait over tensors, and the two 2.x forms: the dispatcher (process
-// with contract_wait_budget under the blocking ratio) and the deadline form of pop_data.
+// process_wait and pop_data_wait over tensors, the ordinary stems (process and pop_data, which
+// wait by ratio_budget / pop_ratio_budget under the driver ratio) and the 2.x deadline form of
+// pop_data. In non-real-time mode every collection waits for every chunk, whichever stem.
 TEST(TensorStems, WaitingStemsReproduceTheRecording) {
     expect_recording(oracle::stereo_model(),
                      ANIRA_MISS_BYPASS,
@@ -1097,7 +1098,10 @@ TEST(TensorStems, EveryChannelComesBackLateByTheLatency) {
                 HostBlock<float> out(layouts.m_out, channels, k_hop, oracle::k_untouched);
                 const anira_tensor input = in.tensor(k_hop, ANIRA_DTYPE_F32, true);
                 const anira_tensor output = out.tensor(k_hop, ANIRA_DTYPE_F32, false);
-                const size_t* delivered = rig.manager().process_nowait(&input, &output);
+                const size_t* delivered = rig.manager().process_nowait(&input,
+                                                                       &output,
+                                                                       nullptr,
+                                                                       rig.manager().shares_call());
                 ASSERT_NE(delivered, nullptr);
                 EXPECT_EQ(delivered[0], k_hop);
                 EXPECT_FALSE(rig.manager().last_block_missed());
@@ -1131,7 +1135,10 @@ TEST(TensorStems, TheSameTensorOnBothSidesIsInPlace) {
             const size_t position = block_index * k_hop;
             HostBlock<float> block = ramp_block(layout, 2, k_hop, position);
             const anira_tensor tensor = block.tensor(k_hop, ANIRA_DTYPE_F32, false);
-            const size_t* delivered = rig.manager().process_nowait(&tensor, &tensor);
+            const size_t* delivered = rig.manager().process_nowait(&tensor,
+                                                                   &tensor,
+                                                                   nullptr,
+                                                                   rig.manager().shares_call());
             ASSERT_NE(delivered, nullptr);
             const bool missed = block_index == 3;
             EXPECT_EQ(rig.manager().last_block_missed(), missed) << name_of(layout);
@@ -1216,7 +1223,10 @@ TEST(TensorStems, EmptyAndZeroedTensorsAreNotTouched) {
     ASSERT_TRUE(rig.ready());
     const std::array<anira_tensor, 2> nothing_in{anira_tensor{}, empty_tensor(1)};
     const std::array<anira_tensor, 2> nothing_out{empty_tensor(3), anira_tensor{}};
-    const size_t* delivered = rig.manager().process_nowait(nothing_in.data(), nothing_out.data());
+    const size_t* delivered = rig.manager().process_nowait(nothing_in.data(),
+                                                           nothing_out.data(),
+                                                           nullptr,
+                                                           rig.manager().shares_call());
     ASSERT_NE(delivered, nullptr);
     EXPECT_EQ(delivered[0], 0U);
     EXPECT_EQ(delivered[1], 0U);
@@ -1229,7 +1239,10 @@ TEST(TensorStems, EmptyAndZeroedTensorsAreNotTouched) {
     const std::array<anira_tensor, 2> inputs{in.tensor(5, ANIRA_DTYPE_F32, true), anira_tensor{}};
     const std::array<anira_tensor, 2> outputs{out.tensor(5, ANIRA_DTYPE_F32, false),
                                               anira_tensor{}};
-    delivered = rig.manager().process_nowait(inputs.data(), outputs.data());
+    delivered = rig.manager().process_nowait(inputs.data(),
+                                             outputs.data(),
+                                             nullptr,
+                                             rig.manager().shares_call());
     EXPECT_EQ(delivered[0], 5U);  // the latency's zeros
     EXPECT_EQ(delivered[1], 0U);
     for (size_t channel = 0; channel < 3; ++channel) {
@@ -1373,7 +1386,8 @@ TEST(TensorStems, Int16BypassCopiesAcrossDescriptions) {
     HostBlock<int16_t> out(Layout::Interleaved, 2, k_request, k_untouched_i16);
     const anira_tensor input = in.tensor(k_pushed, ANIRA_DTYPE_I16, true);
     const anira_tensor output = out.tensor(k_request, ANIRA_DTYPE_I16, false);
-    const size_t* delivered = rig.manager().process_nowait(&input, &output);
+    const size_t* delivered =
+        rig.manager().process_nowait(&input, &output, nullptr, rig.manager().shares_call());
     EXPECT_EQ(delivered[0], 0U);
     EXPECT_TRUE(rig.manager().last_block_missed());
     for (size_t channel = 0; channel < 2; ++channel) {
@@ -1401,7 +1415,8 @@ TEST(TensorStems, ATensorOfAnotherDtypeIsNotCopied) {
     const anira_tensor input = in.tensor(k_hop, ANIRA_DTYPE_I16, true);
     const anira_tensor output = out.tensor(k_hop, ANIRA_DTYPE_I16, false);
     const size_t available = rig.session().receive_ring(0).available(0);
-    const size_t* delivered = rig.manager().process_nowait(&input, &output);
+    const size_t* delivered =
+        rig.manager().process_nowait(&input, &output, nullptr, rig.manager().shares_call());
     EXPECT_EQ(delivered[0], 0U);
     EXPECT_FALSE(rig.manager().last_block_missed());
     EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
@@ -1440,8 +1455,9 @@ TEST(TensorStems, TheFloatAdapterOnAnInt16RingCopiesNothing) {
     const size_t available = rig.session().receive_ring(0).available(0);
     const anira_tensor* inputs = rig.adapter().present_inputs(in_planes.data(), num_in.data());
     const anira_tensor* outputs = rig.adapter().present_outputs(out_planes.data(), num_out.data());
-    const size_t* delivered =
-        rig.adapter().deliver_counts(rig.manager().process_nowait(inputs, outputs), num_out.data());
+    const size_t* delivered = rig.adapter().deliver_counts(
+        rig.manager().process_nowait(inputs, outputs, nullptr, rig.manager().shares_call()),
+        num_out.data());
     EXPECT_EQ(delivered, num_out.data());
     EXPECT_EQ(num_out[0], 0U);
     EXPECT_EQ(inputs[0].shape[1], static_cast<int64_t>(k_hop)) << "a descriptor is never written";

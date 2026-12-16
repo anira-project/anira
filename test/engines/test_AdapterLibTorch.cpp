@@ -91,15 +91,17 @@ public:
         info.log_level = static_cast<uint32_t>(anira::get_log_level());
         m_loaded->init(info);
         m_loaded->load(model);
-        m_prepared =
-            m_loaded->prepare(anira::engine::PrepareRequest{.m_exclusive = model.m_instances == 0,
-                                                            .m_info = nullptr});
+        m_prepared = m_loaded->prepare(
+            anira::engine::PrepareRequest{.m_exclusive = model.m_instances == 0,
+                                          .m_own_executor = model.m_instances == 0,
+                                          .m_info = nullptr});
     }
     bool prepared() const noexcept { return m_loaded->loaded() && m_prepared != nullptr; }
     const anira::engine::Model& model() const noexcept { return m_loaded->model(); }
     const anira::engine::Bindings& bindings() const noexcept { return m_loaded->bindings(); }
     anira_status run(const anira_engine_ctx& ctx, bool reset_first) noexcept {
-        return m_prepared->run(ctx, reset_first);
+        return m_prepared->own_executor() ? m_prepared->run_own(ctx, reset_first)
+                                          : m_prepared->run_shared(ctx);
     }
     /// The executor the session runs on: its own for an exclusive session, else shared slot 0.
     const anira::engine::Executor& executor() const {
@@ -221,6 +223,14 @@ TEST(AdapterLibTorch, ATypedModelBindsItsInputsAndCopiesItsOutputs) {
         }
         EXPECT_EQ(get(peak.data()), 16.0F);
     }
+}
+
+// A session with an executor of its own beside the gain module's two shared slots runs on that
+// executor (its own module), never on a slot's, and a claimed call still runs on its slot: the
+// output copies each executor counts land on the one that ran
+// (anira_test::expect_own_executor_beside_shared_slots).
+TEST(AdapterLibTorch, AnOwnExecutorRunsBesideTheSharedSlots) {
+    anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_LIBTORCH, gain_model());
 }
 
 // A model supplied as bytes must load through the in-memory branch.

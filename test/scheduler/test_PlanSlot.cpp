@@ -492,11 +492,14 @@ TEST(PlanSlot, AChunkWaitingForAnInstanceCountsUntilItRan) {
 
     rig.m_a.m_open.store(false);
     for (int block = 0; block < 3; ++block) { rig.process_block(); }
+    // The chunk that holds the instance enters the engine first: the thread that claimed the
+    // instance may reach process only after the two chunks behind it are parked on the list.
+    ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
     // Settled: one chunk inside the engine and two on the wait list. A thread that parks a chunk
     // counts once more until it is done with the list, so the count may read high for a moment.
     ASSERT_TRUE(
         eventually([&] { return waiting.num_waiting() == 2U && slot->active_chunks() == 3U; }));
-    EXPECT_EQ(rig.m_a.m_entered.load(), 1);
+    EXPECT_EQ(rig.m_a.m_entered.load(), 1) << "the closed gate let no second chunk in";
 
     rig.m_a.m_open.store(true);
     ASSERT_TRUE(eventually([&] { return slot->active_chunks() == 0U; }));
@@ -586,7 +589,7 @@ TEST(PlanSlot, PendingChunksFilteredAsStaleGiveTheirCountsBack) {
     SlotRig rig({.m_instances = 1, .m_stateful = true});
     const std::shared_ptr<SessionElement> session = rig.session();
     ASSERT_NE(session, nullptr);
-    ASSERT_TRUE(session->exclusive());
+    ASSERT_TRUE(session->has_dispatch_gate());
     ASSERT_GE(session->m_struct_pool.size(), 3U);
     const std::shared_ptr<Slot> slot = rig.slot(0);
 

@@ -109,8 +109,23 @@ struct ModelEntry {
     }
 };
 
+/// Whether the driver thread may block or sleep in a wait for a result: natively it may; on
+/// WebAssembly it is the audio worklet or the page's main thread, and neither may. The one place
+/// the platform decides it: driver_wait's default (k_default_driver_wait), the prepare's
+/// resolution (resolved_driver_wait) and the wait itself (Core::wait_for_chunk) read it.
+#ifdef __EMSCRIPTEN__
+inline constexpr bool k_driver_may_block = false;
+#else
+inline constexpr bool k_driver_may_block = true;
+#endif
+
+/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING where
+/// the driver thread may block, SPIN_BACKOFF where it may not (WebAssembly).
+inline constexpr anira_wait_strategy k_default_driver_wait =
+    k_driver_may_block ? ANIRA_WAIT_BLOCKING : ANIRA_WAIT_SPIN_BACKOFF;
+
 /// The Hard (real-time) half of a contract: the host blocks, the budget, the warmup, the miss
-/// policy and the wait ratio, which the session reads by reference.
+/// policy, the driver ratio and the driver's wait, which the session reads by reference.
 /// Namespace-level (not nested in anira_contract): clang parses a nested class's default
 /// member initializers only once the enclosing class is complete, which would leave
 /// std::variant without a default constructor.
@@ -119,6 +134,13 @@ struct HardContract {
     /// fractional ones included (host_blocks_refusal).
     double m_host_block_min = 0.0;
     double m_host_block_max = 0.0;
+    /// The step between two blocks of the host block range, in elements of the anchor tensor
+    /// (anira_contract_hard_set_host_block_step, the JSON key "host_block_step"): 0, the default,
+    /// declares none, and a range's blocks are whole samples of the finest stream as before the
+    /// step existed; above 0 they are the range's two ends and every block host_block_min +
+    /// k * step between them (LatencyCalculator::block_grid). A fixed contract's one block is
+    /// what it is, whatever the step (host_block_step_refusal).
+    double m_host_block_step = 0.0;
     double m_host_rate = 0.0;
     anira_budget_kind m_budget = ANIRA_BUDGET_MEASURED;
     double m_budget_ms = 0.0;
@@ -130,7 +152,28 @@ struct HardContract {
     /// from JSON has none; prepare refuses the policy without a function.
     anira_miss_fn m_miss_fn = nullptr;
     void* m_miss_user_data = nullptr;
-    double m_wait_ratio = 0.0;
+    /// The share of each host block's period the driver thread may spend on inference, running
+    /// it or waiting for it (anira_contract_hard_set_driver_ratio, the JSON key "driver_ratio"):
+    /// ANIRA_DRIVER_RATIO_AUTO, the default, or 0 to 1 (valid_driver_ratio). The handler's
+    /// snapshot holds it resolved (resolved_driver_ratio), so the session, the latency
+    /// calculation and an added variant read a share from 0 to 1.
+    double m_driver_ratio = ANIRA_DRIVER_RATIO_AUTO;
+    /// Where the handler's inferences run (anira_contract_hard_set_execution, the JSON key
+    /// "execution"): WORKER, INLINE, HYBRID or AUTO, the default (valid_execution). The handler's
+    /// snapshot holds what its prepare resolved, WORKER, INLINE or HYBRID (a HYBRID that can gain
+    /// nothing resolves to INLINE), which the session reads (SessionElement::on_driver_thread,
+    /// SessionElement::hybrid) and an added variant keeps.
+    anira_execution m_execution = ANIRA_EXECUTION_AUTO;
+    /// The execution the host asked for, WORKER, INLINE, HYBRID or AUTO: what m_execution held
+    /// before the handler's prepare resolved it (resolve_execution), kept beside the resolved one
+    /// in the snapshot so that an add beside an inline stream knows whether ANIRA_EXECUTION_AUTO
+    /// chose inline. Meaningful in a handler's snapshot alone; a contract's own is the default.
+    anira_execution m_requested_execution = ANIRA_EXECUTION_AUTO;
+    /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the JSON
+    /// key "driver_wait"): the platform's default (k_default_driver_wait) until a setter or a
+    /// contract file sets it. The handler's snapshot holds it resolved (resolved_driver_wait),
+    /// which Core::wait_for_chunk reads through the session and the plan slots report.
+    anira_wait_strategy m_driver_wait = k_default_driver_wait;
     /// What the model's state is when the stream moves to a plan of another variant
     /// (anira_contract_hard_set_variant_state, the JSON key "variant_state"): FRESH, the
     /// default, re-initialises the declared State pairs and resets the plan's exclusive engine
@@ -166,6 +209,65 @@ struct HardContract {
 /// naming the value (without a "contract: " prefix), or the empty string when the host blocks are
 /// legal.
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate);
+
+/// The host_block_step rule of anira_contract_hard_set_host_block_step, shared by the C setter,
+/// the JSON loader and the validator: 0 (no step declared), or finite and > 0 and, where the host
+/// blocks are set and form a range (host_block_min < host_block_max), at most its width,
+/// host_block_max - host_block_min. The broken rule as a message naming the values (without a
+/// "contract: " prefix), or the empty string when the step is legal beside those blocks.
+std::string host_block_step_refusal(double host_block_min,
+                                    double host_block_max,
+                                    double host_block_step);
+
+/// The driver_ratio rule of anira_contract_hard_set_driver_ratio, shared by the C setter, the
+/// JSON loader and the validator: ANIRA_DRIVER_RATIO_AUTO, or a share from 0 to 1 (NaN is
+/// neither).
+bool valid_driver_ratio(double ratio) noexcept;
+
+/// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
+/// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
+/// execution, where the ordinary entries then wait for nothing, and 0.5 under inline and hybrid
+/// execution, the share of a block's period a plan's inferences may take for a comfortable
+/// inline verdict, and hybrid's wait.
+double resolved_driver_ratio(double ratio, anira_execution execution) noexcept;
+
+/// The execution rule of anira_contract_hard_set_execution, shared by the C setter and the
+/// validator: ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID or
+/// ANIRA_EXECUTION_AUTO.
+bool valid_execution(anira_execution execution) noexcept;
+
+/// Whether a contract's Hard half runs its handler's inferences on the driver thread (inline or
+/// hybrid execution): what the session's on_driver_thread() and the handler's prepare read.
+inline bool runs_on_driver_thread(const HardContract& hard) noexcept {
+    return hard.m_execution == ANIRA_EXECUTION_INLINE || hard.m_execution == ANIRA_EXECUTION_HYBRID;
+}
+
+/// Whether a contract's Hard half shares a call's inferences between the driver thread and the
+/// inference threads (hybrid execution): what the session's hybrid() reads. A hybrid handler
+/// runs on the driver thread too (runs_on_driver_thread).
+inline bool runs_hybrid(const HardContract& hard) noexcept {
+    return hard.m_execution == ANIRA_EXECUTION_HYBRID;
+}
+
+/// Whether a contract's Hard half runs every inference of its handler on the driver thread
+/// alone (inline execution): on the driver thread (runs_on_driver_thread) and not hybrid. What
+/// the session's runs_inline() reads: such a handler's call collects every chunk it forms, so it
+/// never waits, its verdict is the inline load's and its record and sizing have no queue term.
+inline bool runs_inline(const HardContract& hard) noexcept {
+    return hard.m_execution == ANIRA_EXECUTION_INLINE;
+}
+
+/// The rule of an anira_wait_strategy, shared by the two setters that take one (the context's,
+/// anira_context_config_set_threads, and anira_contract_hard_set_driver_wait) and the validator:
+/// SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two strategies by
+/// word (json.cpp's k_waits), so a file holds nothing else.
+bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
+
+/// What a prepare resolves a contract's driver_wait to, the value its snapshot holds: the
+/// contract's strategy where the driver thread may block (k_driver_may_block); SPIN_BACKOFF where
+/// it may not (WebAssembly: a BLOCKING there is always one the host set, which the prepare logs
+/// as Info).
+anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
 /// The Async half of a contract.
 struct AsyncContract {

@@ -20,10 +20,11 @@
  * what the prepare slot receives, once per handler (and, for an engine, per loaded model the
  * handler runs on, beside the loaded pointer): the handler, its plan report, its entry count, a
  * template of the model end of every slot, the canonical names and the flags of the prepare,
- * ANIRA_PREPARE_EXCLUSIVE among them. Both records are Tier 2, struct_size first, no implicit
- * padding, filled by anira and valid for the duration of the call: the callee copies what it
- * keeps and never keeps the pointers (the handler and the report of a prepare record stay valid
- * while the handler stays prepared).
+ * ANIRA_PREPARE_EXCLUSIVE and ANIRA_PREPARE_OWN_EXECUTOR among them (whether the engine builds
+ * an executor of its own for the handler). Both records are Tier 2, struct_size first, no
+ * implicit padding, filled by anira and valid for the duration of the call: the callee copies
+ * what it keeps and never keeps the pointers (the handler and the report of a prepare record
+ * stay valid while the handler stays prepared).
  */
 
 #include <stddef.h>
@@ -118,7 +119,9 @@ typedef struct anira_prepare_info {
      * at a time and in order (a model declared ANIRA_MODEL_STATEFUL or with a declared State
      * pair), with a reset at every stream start; ANIRA_PREPARE_LIVE when the prepare runs
      * beside the handler's playing stream (anira_handler_add_variant; an engine's prepare
-     * alone). No other bit is defined in this pre-release.
+     * alone); ANIRA_PREPARE_OWN_EXECUTOR when the engine builds an executor of its own for the
+     * handler (a stateful, an inline or a hybrid handler; informational for a processor). No
+     * other bit is defined in this pre-release.
      */
     uint32_t flags;
     uint32_t reserved;  /**< 0. */

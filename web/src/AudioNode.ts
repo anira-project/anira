@@ -32,9 +32,13 @@ export type AudioNodeOptions = {
   /** Static inputs of any shape the main thread writes whole with `setStaticInput`, by slot. */
   staticInputs?: number[]
   /**
-   * 0 (the default): every quantum processes without waiting (a live context, misses take the
-   * miss policy); above 0, each quantum waits up to this many milliseconds for its inference
-   * (an offline render).
+   * 0 (the default): every quantum runs the ordinary process call (a live context, misses take
+   * the miss policy), which waits only under the handler's driver ratio: above 0 it spins up to
+   * that share of the quantum for the block's inference (`HardContractOptions.driverRatio`).
+   * Above 0, each quantum waits up to this many milliseconds for its inference instead (the
+   * `_wait` twin, an offline render). A handler under inline execution
+   * (`HardContractOptions.execution`) never waits: each quantum runs the inferences it
+   * completes itself, in the render callback, and delivers its own block, live and offline.
    */
   waitMs?: number
   /**

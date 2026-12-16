@@ -23,9 +23,9 @@ How does anira stay real-time safe?
 
 What latency can I get?
    The figure anira computes from the host blocks, the model, the contract's inference budget and
-   wait ratio, and the instance count (:doc:`latency`); a declared latency replaces it. A ``_wait``
-   entry with a wait ratio can collect a result in the callback that submitted it, at the price of
-   waiting on the audio thread.
+   driver ratio, and the instance count (:doc:`latency`); a declared latency replaces it. Under a
+   driver ratio above 0 the ordinary entries can collect a result in the callback that submitted it,
+   at the price of waiting on the audio thread (:ref:`usage-ratio-wait`).
 
 Can I run several models at once?
    Yes: one handler per model. All handlers of a process share the one inference pool.
@@ -117,7 +117,8 @@ on an engine without anira (:doc:`examples`).
 All handlers of a process share one pool, which waits with the strategy of the first context; a
 later context asking for another one is ignored with this warning. The results are the same, but
 the idle-CPU and pickup behaviour stays the first context's. Use one wait strategy in every
-context config and context file of the process.
+context config and context file of the process. How the driver thread waits is each handler's own
+(the contract's ``driver_wait``, :ref:`usage-driver-wait`) and is not part of this.
 
 Thread priority fails on Linux
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

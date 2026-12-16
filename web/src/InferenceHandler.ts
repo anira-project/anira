@@ -173,6 +173,27 @@ export class InferenceHandler {
   }
 
   /**
+   * The driver ratio the last prepare resolved from its contract (`anira_handler_get_driver_ratio`,
+   * as `anira::InferenceHandler::get_driver_ratio`): `HardContractOptions.driverRatio`, or what
+   * `ANIRA_DRIVER_RATIO_AUTO` resolved to; `ANIRA_DRIVER_RATIO_AUTO` while unprepared.
+   */
+  getDriverRatio(): number {
+    return this.abi.anira_handler_get_driver_ratio(this.handler)
+  }
+
+  /**
+   * Where the last prepare runs the handler's inferences (`anira_handler_get_execution`, as
+   * `anira::InferenceHandler::get_execution`): `ANIRA_EXECUTION_WORKER` on the pool's Wasm
+   * Workers or `ANIRA_EXECUTION_INLINE` in the process call on the driver thread (an audio
+   * node's render callback), never `ANIRA_EXECUTION_AUTO`, which the prepare resolved, and never
+   * `ANIRA_EXECUTION_HYBRID` on the web; what every row of the plan report says
+   * (`PlanInfo.execution`). `ANIRA_EXECUTION_WORKER` while unprepared.
+   */
+  getExecution(): number {
+    return this.abi.anira_handler_get_execution(this.handler)
+  }
+
+  /**
    * Select the variant the next chunk runs, on the backend that runs now
    * (`anira_handler_set_variant`, as `anira::InferenceHandler::set_variant`): the plan of `variant`
    * (its position in the list `Pipeline.addInference` took) on the selected plan's engine and
@@ -231,8 +252,12 @@ export class InferenceHandler {
    * JavaScript engine's `load` and `process` run there for the new model between the calls for
    * the playing one). The call blocks the main thread for all of it, as long as a prepare does
    * for those plans; a pass needs the Workers in their loops (`await context.ready()` first, as
-   * before a prepare). It then appends the plans behind the existing ones and publishes a new
-   * report: read `planReport()` again (a `PlanReport` taken earlier keeps the rows it had). A
+   * before a prepare). An add keeps the handler's execution: beside an inline stream
+   * (`getExecution()`) the new plans run inline too, their pass runs on the main thread itself
+   * and needs no Worker, and a variant with a plan on a JavaScript engine is refused (such an
+   * engine runs on the Workers alone). It then appends the plans behind the existing ones and
+   * publishes a new report: read `planReport()` again (a `PlanReport` taken earlier keeps the
+   * rows it had). A
    * plan keeps its index between two prepares; a prepare numbers the plans anew and keeps the
    * variants' indices. The selection, the latency (`getLatency`) and `numEntries()` do not
    * change: `setVariant` or `setPlan` selects the new variant, and what the switch does to the
@@ -256,7 +281,9 @@ export class InferenceHandler {
    * handler) or a variant without a plan; on a prepared handler also what a load failed with
    * (`ANIRA_ERROR_NO_SUCH_FILE`, `ANIRA_ERROR_MODEL_LOAD`, `ANIRA_ERROR_ENGINE`),
    * `ANIRA_ERROR_EDGE_UNREACHABLE` when no plan of the variant is within the contract's edge
-   * cost, and `ANIRA_ERROR_INVALID_STATE` when the warm-up finds no Worker inside its loop.
+   * cost, `ANIRA_ERROR_INVALID_STATE` when the warm-up finds no Worker inside its loop, and
+   * `ANIRA_ERROR_NOT_SUPPORTED` for a variant with a plan on a JavaScript engine beside an inline
+   * stream (the message names the plan, the engine and the remedy).
    * `ANIRA_ERROR_INVALID_STATE` too when called from inside a callback of a control entry of
    * this handler (a JavaScript processor's `prepare`).
    */

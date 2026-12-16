@@ -39,16 +39,33 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``src/platform/emscripten/`` does; a ``.cpp`` under ``test/abi/`` or ``test/platform/`` is
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
-  white-box ones (``test_utils``, ``test_scheduler``, ``test_engines``, ``test_abi``,
-  ``test_allocation``) link the library's objects with ``src/`` on the include path and
-  ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only what a consumer sees.
+  white-box ones (``test_utils``, ``test_scheduler``, ``test_platform``, ``test_engines``,
+  ``test_abi``, ``test_allocation``, ``test_clock``) link the library's objects with ``src/`` on
+  the include path and ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only
+  what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
-  ``test/scheduler/test_DrainAllocation.cpp``) is a binary of its own because it replaces the
-  global ``operator new`` and ``operator delete`` (``test/support/allocation_probe.h``): it counts
-  what a thread allocates and makes the n-th request fail, so that a suite fails each allocation
-  of a control entry in turn, or the one a drain grows its stack with. It is built on Linux and
-  macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these operators
-  themselves (``test/CMakeLists.txt`` has the reasons).
+  ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
+  binary of its own because it replaces the global ``operator new`` and ``operator delete``
+  (``test/support/allocation_probe.h``): it counts what a thread allocates and makes the n-th
+  request fail, so that a suite fails each allocation of a control entry in turn, or the one a
+  drain grows its stack with, and checks that the Hard entries of an inline handler, of a
+  worker handler under a driver ratio above 0 and of a hybrid handler, ask for nothing on the
+  driver thread. It is built
+  on Linux and macOS, and not under ThreadSanitizer or LeakSanitizer, whose runtimes define these
+  operators themselves (``test/CMakeLists.txt`` has the reasons).
+- ``test_clock`` (``test/abi/test_DriverClock.cpp``) is a binary of its own because it defines
+  ``clock_gettime`` and ``gettimeofday`` (``test/support/clock_probe.h``): ELF symbol interposition
+  binds every clock read of the process to them, the C++ runtime's included, and they count the
+  reads per thread before they forward to the C library. It checks that the driver thread reads no
+  clock inside the Hard entries of an inline handler, of a worker handler at a driver ratio of 0,
+  of a call that requests no Streamed output under a ratio above 0, and of a hybrid call that
+  shares nothing and has nothing in flight (one that shares its chunks reads it at its start, as a
+  wait can come). Each case first counts
+  what a measuring prepare reads on the same thread and skips, never passes, where the probe saw
+  nothing. It is built on Linux alone, and not under AddressSanitizer or ThreadSanitizer, whose
+  runtimes define ``clock_gettime`` themselves, nor under LeakSanitizer; elsewhere the inline
+  path's proof is that a stream chunk is never timed
+  (``AbiExecution.AnInlineStreamReadsNoClockAndWaitsForNothing``).
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.
@@ -111,10 +128,51 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
 ``desktop-tests-rtsan``
    RealtimeSanitizer over the full engine set (clang 20 or later), no suppressions: an allocation,
    lock, sleep, semaphore or stream syscall reached from an ``ANIRA_NONBLOCKING`` entry fails. The
+   library exempts three things on purpose (``detail::RtsanExempt`` in
+   ``src/utils/RealtimeSanitizer.h``): the wait of an ordinary Hard entry under a driver ratio above
+   0 (opened in ``Core::wait_for_chunk`` around the wait alone; the non-real-time mode's wait stays
+   checked); the ``reset`` and ``process`` of an engine without
+   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread (opened
+   in ``Core::call_engine`` around the engine call alone; a promising engine's calls and anira's own
+   code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
+   thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call alone; that
+   function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context on an
+   inference thread too, and a promised phase stays checked there). Prepare refuses an unpromised
+   phase the driver thread would run, so the phases that run unpromised are ``before_inference``
+   and ``after_inference`` under worker execution, on an inference thread; on the driver thread
+   every phase is checked. Everything else stays checked. The
    compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
    ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
    function converted to a nonblocking callback type (``anira_miss_fn``) is declared
    ``ANIRA_NONBLOCKING`` itself.
+
+   The inline path's proof runs here. ``test/abi/realtime_run.h`` is a pipeline with every
+   per-chunk piece (a Static input and output, a declared State pair, a processor that fills and
+   promises all five phases, an engine that promises real-time safety), driven through blocks of
+   1/4, 1, 3/2 and 4 hops and a range from 1 sample to a hop, the six Hard entries, the ``_wait``
+   twins called from an ``ANIRA_NONBLOCKING`` function, resets, and a variant switch and Static
+   stores on two more threads. ``AbiExecution.TheInlineRunIsRealtimeSafe``,
+   ``TheRegisteredEnginesThatPromiseTakeTheInlineRun`` (the repository's registered engines that
+   set ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``), ``AWorkerRunWaitsOutsideTheScopeUnderARatio`` and
+   ``TheHybridRunIsRealtimeSafeUpToItsWait`` (the run without the State pair, its calls of several
+   hops shared with the inference threads, without the twins) run it clean; ``OnlyAPromisingEngineRunsInsideRealtimeSanitizersScope`` and
+   ``ABrokenRealtimePromiseIsCaught`` are death tests: an engine that promises and allocates in
+   ``process`` or locks in ``reset``, and hooks that promise and allocate, must end the process,
+   while ``AnUnpromisedHookRunsOutsideTheScope`` runs allocating hooks that promise nothing clean
+   under worker execution. RealtimeSanitizer
+   intercepts no clock function and no ``sem_*`` call, so a green leg proves no allocation, lock,
+   sleep or intercepted system call; ``test_clock`` proves the clock, and ``test_allocation`` the
+   allocations, on every leg that builds them. Locally, without a clang 20 or later on the
+   ``PATH``, LLVM's release tarball unpacked anywhere serves:
+
+   .. code-block:: bash
+
+       cmake --preset desktop-tests-rtsan \
+           -DCMAKE_C_COMPILER=<llvm>/bin/clang -DCMAKE_CXX_COMPILER=<llvm>/bin/clang++
+       cmake --build --preset desktop-tests-rtsan
+       ctest --preset desktop-tests-rtsan -R '^AbiExecution\.'       # the inline path's cases
+       ctest --preset desktop-tests-rtsan -L 'test_clock|test_allocation'
+
 ``desktop-tests-asan``
    AddressSanitizer and UndefinedBehaviorSanitizer, including clang's function sanitizer (hence
    ``no_sanitize("function")`` on the DLPack trampoline of ``src/capi/tensor.cpp``). Set
@@ -134,6 +192,97 @@ with ASan or LSan.
    Use Homebrew LLVM with an explicit SDK
    (``-DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ -DCMAKE_OSX_SYSROOT=$(xcrun --show-sdk-path)``).
    LeakSanitizer does not exist on macOS.
+
+.. _contributing-backoff-probe:
+
+The backoff probe
+-----------------
+
+``anira_backoff_probe`` (``test/scheduler/backoff_probe.cpp``) measures what a backoff schedule
+(``src/utils/Backoff.h``) gives and costs on the machine it runs on. The suites hold no
+measurement: three cases bound a time, loosely, where Windows would otherwise end it on its
+15.6 ms timer tick (``Backoff.AOneMillisecondSleepEndsCloseToIt``,
+``SemaphoreTest.TryAcquireUntilEndsCloseToItsDeadline`` and
+``WaitForChunkWindows.ASpinWaitSleepsOnTheSessionsTimer``, the shortest of 11 sleeps or waits of
+1 ms under 8 ms on Windows, timed on a time-critical thread behind one untimed wait;
+``test/support/timed_waits.h`` says why), and nothing ranks one schedule against another. So the
+probe is no test and has no ctest entry; it is built with every desktop test tree. A shape is
+spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
+build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
+driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``, asleep on the chunk's semaphore,
+``anira::Semaphore``). ``std`` is the driver-thread wait on ``std::binary_semaphore`` instead,
+the backend ``anira::Semaphore`` had on Linux and Apple platforms before #281
+(``src/utils/NativeSemaphore.h`` says what its timed wait does): it runs the ``completion``,
+``driver_cpu`` and ``deadline`` metrics alone, and with libstdc++ ``std_spin``. Per shape it
+writes CSV rows of p50, p99 and max:
+
+- ``pickup``: an idle inference thread's latency from an enqueue to the job's dequeue, after idle
+  gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
+  the probe's own and a stand-in session's placeholder jobs);
+- ``gap_cpu``: the inference thread's CPU over each of those idle gaps;
+- ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.01 to
+  10 ms after its start, and the waiting thread's CPU;
+- ``deadline``: the overshoot past the deadline of a wait whose completion never comes;
+- ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread;
+- ``std_spin`` (``std``, libstdc++ only): how long libstdc++'s timed semaphore wait spins before it
+  first reads the clock (16 rounds of a load and a CPU pause hint or a ``sched_yield``), the time
+  that decides whether that wait reaches its futex (``src/utils/NativeSemaphore.h``).
+
+Each event's gap, delay or deadline is its condition's value times a factor drawn from
+[0.5, 1.5): a fixed time locks onto a schedule's grid of wake-ups (on Linux a 50 µs sleep takes
+about 100 µs with the kernel's timer slack, and ends right at a 0.1 ms gap every time).
+
+The CPU figures come from the thread's and the process's CPU clocks. Windows counts those at its
+timer's tick, to whichever thread the tick finds running, so there the probe counts the threads'
+cycles (``QueryThreadCycleTime``, ``QueryProcessCycleTime``) and turns them into time at the rate
+a busy thread shows when the probe starts; the CSV's first line names that rate and whether the
+probe thread's timer is a high-resolution one. Windows gives no clock for the cycle count, so its
+figures rank schedules on one machine and compare loosely with other machines'.
+
+The driver-thread wait is the scheduler's own, ``Core::wait_for_chunk``, over a chunk of a stand-in
+session whose ``driver_wait`` is the shape's (``ANIRA_WAIT_SPIN_BACKOFF`` with the shape's schedule,
+every sleep no longer than the time left to the deadline); an idle inference thread parked on
+``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile. The probe is built with the tests, and so
+against a library with its test seams (``ANIRA_TEST_SEAMS``): a spin there adds one relaxed
+increment of the process's poll count per look at the word, which the library a host links does
+not. On Windows the wait sleeps on the stand-in session's high-resolution timer, as a host's
+driver thread does on its session's. Build it optimised; the engines do not matter:
+
+.. code-block:: bash
+
+    cmake -S . -B build/probe -G Ninja -DCMAKE_BUILD_TYPE=Release -DANIRA_WITH_TESTS=ON \
+          -DANIRA_WITH_LIBTORCH=OFF -DANIRA_WITH_ONNXRUNTIME=OFF -DANIRA_WITH_LITERT=OFF \
+          -DANIRA_WITH_EXECUTORCH=OFF -DANIRA_WITH_TFLITE=OFF
+    cmake --build build/probe --target anira_backoff_probe
+    # the shipped schedule and the reference, the full metric set (about four minutes a shape),
+    # on two cores nothing else uses
+    taskset -c 2,3 build/probe/test/anira_backoff_probe --shape library --shape blocking --out backoff.csv
+    # the CI's comparison (the shapes of BACKOFF_SHAPES), interleaved
+    taskset -c 2,3 build/probe/test/anira_backoff_probe --shape blocking --shape 4:32:1:100:1:100 \
+          --shape 16:128:0:10:2:100 --rounds 5 --out compare.csv
+    # a quick look at one shape: fewer events, no condition longer than 3 s
+    build/probe/test/anira_backoff_probe --shape 4:32:1:10:2:100 --events 200 --budget 3 --idle-seconds 2
+
+``--help`` lists the options (the metrics, the gaps, delays and deadlines, the events per condition
+and the time budget that shortens the long ones). ``--rounds N`` splits every condition into N
+rounds, each running every shape in turn, so that a load that comes and goes falls on every shape
+alike; use it to rank shapes on a machine others use. Pin it to cores nothing else uses, and give
+the inference threads real-time rights where the numbers should be an audio machine's: without
+them (``ulimit -r`` 0 on Linux) they run in the scheduler's normal class, and a loaded machine
+delays every wake-up by milliseconds.
+
+On CI the probe runs on a dispatch of ``build_benchmark`` alone (job ``backoff_probe``), never on a
+pull request or in the queue: on ``ubuntu-24.04``, ``ubuntu-24.04-arm``, ``macOS-latest``,
+``windows-latest`` and ``windows-11-arm``, each leg measuring the shapes of the job's
+``BACKOFF_SHAPES`` and uploading its CSV as the artifact ``backoff-probe-<leg>``. Each Linux image
+has a second leg, ``-rt``, which runs the probe under ``sudo``, where its threads get
+``SCHED_FIFO``. Each leg interleaves the shapes in five rounds. To measure other shapes, change
+``BACKOFF_SHAPES`` on a branch and dispatch the workflow on that branch's ref (the Actions tab's
+"Run workflow", or ``gh workflow run build_benchmark.yml --ref <branch>``); the benchmark legs run
+too. A second dispatch on the same ref cancels a run still in progress, its probe legs included
+(the workflow's concurrency group): wait for a run's artifacts before dispatching again. The
+runners are shared virtual machines: their numbers rank shapes and promise no latency.
+:ref:`usage-backoff` has the table of the measurement behind the shipped schedule.
 
 The web package
 ---------------

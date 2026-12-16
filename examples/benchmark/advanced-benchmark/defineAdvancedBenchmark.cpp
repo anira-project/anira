@@ -110,6 +110,9 @@ BENCHMARK_DEFINE_F(ProcessBlockFixture, BM_ADVANCED)(::benchmark::State& state) 
     auto [model_config, contract] = model_and_contract(model, get_buffer_size());
     const auto block = static_cast<double>(get_buffer_size());
     contract.hard_host_blocks(block, block, SAMPLE_RATE);
+    // The benchmark measures the inference threads' path: the default, auto, could run the
+    // ClearEngine plan inline.
+    contract.hard_execution(ANIRA_EXECUTION_WORKER);
 
     // Only report errors, so the log output of the engines does not pollute the benchmark
     // results.

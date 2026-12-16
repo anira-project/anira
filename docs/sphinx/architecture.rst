@@ -96,14 +96,19 @@ Threads
   ``anira_drain_log`` instead (:doc:`logging`).
 
 How an idle inference thread waits is the context's wait strategy (``context.threads(n, wait)``,
-``anira_context_config_set_threads``):
+``anira_context_config_set_threads``), and only that: how the driver thread waits for a result is
+the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
 
 - ``ANIRA_WAIT_SPIN_BACKOFF`` (the default) polls the job queue with an exponential backoff, a
-  short hot spin, then a yield and sleep loop of about 100 µs: the lowest pickup latency when work
-  arrives within microseconds of the thread going idle, at the cost of wake-ups while idle.
+  spin of a few microseconds, then sleeps from 10 µs doubling to 100 µs (the measured schedule of
+  :ref:`usage-backoff`): the lowest pickup latency when work arrives within microseconds of the
+  thread going idle, at the cost of wake-ups while idle. On Windows, where a sleep would end at
+  the next tick of the system's timer (15.6 ms), each inference thread sleeps on a
+  high-resolution timer of its own (Windows 10 1803 and later), which ends within about half a
+  millisecond of the sleep's time.
 - ``ANIRA_WAIT_BLOCKING`` blocks on the queue's semaphore, which an enqueue signals when a thread
   sleeps (one bounded, non-blocking signal on the submitting thread, the kind audio servers issue
-  every cycle): no idle CPU.
+  every cycle): almost no idle CPU (a wake-up every 5 ms that looks for a stop).
 
 For models whose inference dominates the round trip the two have the same throughput: choose
 ``BLOCKING`` to remove the idle CPU and power, ``SPIN_BACKOFF`` when sub-microsecond pickup
@@ -163,7 +168,11 @@ with run-time state; a load shares only what is immutable during a run:
        process-wide weight cache (a workspace and an unpacked copy of the weights per executor), and
        every call runs inline on the inference thread
 
-Each engine makes the executors of the shared instances at load and one more for an exclusive
-handler at its prepare, and runs one inference over its own scratch on every executor it makes, so
-none is handed out cold. A registered engine should draw the same line between its ``Loaded`` and
-its ``Prepared`` (:doc:`custom_engines`).
+Each engine makes the executors of the shared instances at load and one more for a handler whose
+prepare asks for an executor of its own (``ANIRA_PREPARE_OWN_EXECUTOR``: a stateful handler
+in this release, beside ``ANIRA_PREPARE_EXCLUSIVE``, which says only that its inferences run one at
+a time and in order with a reset at every stream start), never one of the shared instances; a call
+carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` runs on it, every other call on the shared instance it
+names. Each runs one inference over its own scratch on every executor it makes, so none is handed
+out cold. A registered engine should draw the same line between its ``Loaded`` and its
+``Prepared`` (:doc:`custom_engines`).

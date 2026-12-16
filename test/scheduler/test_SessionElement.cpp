@@ -7,6 +7,7 @@
 
 #include "capi/validate.h"
 #include "scheduler/ChunkStorage.h"
+#include "scheduler/CompletionWord.h"
 #include "scheduler/SessionElement.h"
 
 #if defined(ANIRA_WITH_ASAN) || defined(ANIRA_WITH_LSAN)
@@ -50,7 +51,7 @@ struct SessionElementTestParams {
     std::vector<SizingSlot> m_inputs;
     std::vector<SizingSlot> m_outputs;
     double m_budget_ms = 0.0;
-    double m_wait_ratio = 0.0;
+    double m_driver_ratio = 0.0;
     std::vector<unsigned int> m_expected_latency;
     size_t m_expected_num_structs = 0;
     std::vector<size_t> m_expected_send_buffer_sizes;
@@ -69,7 +70,7 @@ std::ostream& operator<<(std::ostream& stream, const SessionElementTestParams& p
     stream << "{ block = " << params.m_host_blocks.m_block
            << ", host_rate = " << params.m_host_blocks.m_host_rate
            << ", smaller = " << params.m_host_blocks.m_allow_smaller
-           << ", budget = " << params.m_budget_ms << " ms, wait ratio = " << params.m_wait_ratio
+           << ", budget = " << params.m_budget_ms << " ms, driver ratio = " << params.m_driver_ratio
            << ", expected latency = " << params.m_expected_latency
            << ", expected num_structs = " << params.m_expected_num_structs
            << ", expected send buffer sizes = " << params.m_expected_send_buffer_sizes
@@ -84,8 +85,9 @@ class SessionElementTest : public ::testing::TestWithParam<SessionElementTestPar
 SizingResult prepare_and_measure(const anira::ModelConfig& model,
                                  const SizingHostBlocks& blocks,
                                  double budget_ms = 10.0,
-                                 double wait_ratio = 0.0) {
-    const SizingSession session(model, anira_test::sizing_contract(blocks, budget_ms, wait_ratio));
+                                 double driver_ratio = 0.0) {
+    const SizingSession session(model,
+                                anira_test::sizing_contract(blocks, budget_ms, driver_ratio));
     EXPECT_EQ(session.prepared(), ANIRA_OK) << session.message();
     return session.measure();
 }
@@ -100,7 +102,7 @@ TEST_P(SessionElementTest, LatencyStructAndRingbuffers) {
                                                      params.m_host_blocks.m_anchor),
                             params.m_host_blocks,
                             params.m_budget_ms,
-                            params.m_wait_ratio);
+                            params.m_driver_ratio);
     ASSERT_EQ(result.m_latency.size(), params.m_expected_latency.size());
     for (size_t i = 0; i < params.m_expected_latency.size(); ++i) {
         ASSERT_EQ(result.m_latency[i], params.m_expected_latency[i])
@@ -299,7 +301,7 @@ SessionElementTestParams row(SizingHostBlocks blocks,
                              std::vector<SizingSlot> inputs,
                              std::vector<SizingSlot> outputs,
                              double budget_ms,
-                             double wait_ratio,
+                             double driver_ratio,
                              std::vector<unsigned int> latency,
                              size_t num_structs,
                              std::vector<size_t> send,
@@ -308,7 +310,7 @@ SessionElementTestParams row(SizingHostBlocks blocks,
                                     .m_inputs = std::move(inputs),
                                     .m_outputs = std::move(outputs),
                                     .m_budget_ms = budget_ms,
-                                    .m_wait_ratio = wait_ratio,
+                                    .m_driver_ratio = driver_ratio,
                                     .m_expected_latency = std::move(latency),
                                     .m_expected_num_structs = num_structs,
                                     .m_expected_send_buffer_sizes = std::move(send),
@@ -444,7 +446,7 @@ T* leak_intentionally(T* p) {
 }  // namespace
 
 // =============================================================================
-// Regression: clear() must drain the done-semaphores without blocking
+// Regression: clear() must never block on a done-semaphore
 // =============================================================================
 
 namespace {
@@ -452,7 +454,7 @@ namespace {
 // deadlocks (the bug under test), the thread stays blocked inside it forever and must not
 // reference destroyed objects while the remaining tests run, so a failing test leaks the
 // fixture (process teardown reclaims it); a passing one destroys it. A C handler over a
-// 2048-sample stream with a wait ratio, so that clear() takes the semaphore branch.
+// 2048-sample stream with a driver ratio, whose waits sleep on the chunks' semaphores.
 struct ClearDeadlockFixture {
     anira_test::SizingSession m_handler{
         anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2),
@@ -467,12 +469,19 @@ TEST(SessionElementClearTest, ClearWithBlockingRatioDoesNotFreeze) {
     SessionElement* const session = anira_test::session_of(fixture->m_handler.handler()).get();
     ASSERT_NE(session, nullptr);
 
-    // Mixed signal state: one struct carries a stale unconsumed completion
-    // signal, the others none. clear() must consume what is there and never
-    // wait — a blind acquire() on a count-0 semaphore blocks forever, since
-    // the callers' drain_inference_queue() guarantees no inference thread will
+    // Mixed signal state: one struct carries a completion and a count a withdrawn waiter left
+    // on its semaphore, the others neither. clear() reads and clears the completion words
+    // alone and never touches a semaphore — a blind acquire() on a count-0 semaphore blocks
+    // forever, since the callers' drain_inference_queue() guarantees no inference thread will
     // signal this session again.
-    session->m_struct_pool[0]->m_done_semaphore.release();
+    CompletionWord& word = session->m_struct_pool[0]->m_completion;
+    word.complete();
+    word.semaphore().release();
+    std::vector<uint32_t> waits_before;
+    waits_before.reserve(session->m_struct_pool.size());
+    for (const auto& chunk : session->m_struct_pool) {
+        waits_before.push_back(chunk->m_completion.semaphore().waits());
+    }
 
     ClearDeadlockFixture* const raw = fixture.get();
     std::thread([raw, session] {
@@ -490,6 +499,13 @@ TEST(SessionElementClearTest, ClearWithBlockingRatioDoesNotFreeze) {
         leak_intentionally(fixture.release());  // the thread may still be inside clear()
         FAIL() << "SessionElement::clear() deadlocked draining the done-semaphores "
                   "(blind acquire on a semaphore with count 0).";
+    }
+    // The free struct's word is clear, and no semaphore was called: the leftover count stays,
+    // a spurious wake for the struct's next waiter.
+    EXPECT_FALSE(word.done());
+    for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
+        EXPECT_EQ(session->m_struct_pool[i]->m_completion.semaphore().waits(), waits_before[i])
+            << "struct " << i;
     }
 }
 
