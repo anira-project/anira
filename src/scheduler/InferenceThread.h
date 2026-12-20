@@ -241,7 +241,9 @@ public:
      * num_blocking_waits() counts the waits on the job queue's semaphore (ANIRA_WAIT_BLOCKING,
      * natively), num_spin_waits() the backoffs whose first look found no job
      * (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test sees which strategy
-     * the context's pool runs. One relaxed increment per wait, none per job that was waiting.
+     * the context's pool runs. Counted in a build with tests (ANIRA_TEST_SEAMS, which the
+     * library gets with ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS), 0 in a build without tests:
+     * one relaxed increment per wait, none per job that was waiting.
      */
     static uint64_t num_blocking_waits() noexcept;
     static uint64_t num_spin_waits() noexcept;
@@ -253,7 +255,8 @@ public:
      * num_tickets_dropped() those it dropped (the chunk claimed already or of another formation
      * by then, its session not initialised, no shared slot free at once, or jobs of the model
      * waiting for one). A dropped ticket's chunk is the driver thread's to run. A ticket never
-     * goes on a wait list; a drain's ticket counts in neither. One relaxed increment per ticket.
+     * goes on a wait list; a drain's ticket counts in neither. Counted in a build with tests
+     * (ANIRA_TEST_SEAMS), 0 in a build without tests: one relaxed increment per ticket.
      */
     static uint64_t num_tickets_served() noexcept;
     static uint64_t num_tickets_dropped() noexcept;

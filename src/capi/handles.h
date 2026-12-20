@@ -109,20 +109,14 @@ struct ModelEntry {
     }
 };
 
-/// Whether the driver thread may block or sleep in a wait for a result: natively it may; on
-/// WebAssembly it is the audio worklet or the page's main thread, and neither may. The one place
-/// the platform decides it: driver_wait's default (k_default_driver_wait), the prepare's
-/// resolution (resolved_driver_wait) and the wait itself (Core::wait_for_chunk) read it.
+/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING
+/// natively, SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's
+/// main thread) may not block.
 #ifdef __EMSCRIPTEN__
-inline constexpr bool k_driver_may_block = false;
+inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_SPIN_BACKOFF;
 #else
-inline constexpr bool k_driver_may_block = true;
+inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_BLOCKING;
 #endif
-
-/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING where
-/// the driver thread may block, SPIN_BACKOFF where it may not (WebAssembly).
-inline constexpr anira_wait_strategy k_default_driver_wait =
-    k_driver_may_block ? ANIRA_WAIT_BLOCKING : ANIRA_WAIT_SPIN_BACKOFF;
 
 /// The Hard (real-time) half of a contract: the host blocks, the budget, the warmup, the miss
 /// policy, the driver ratio and the driver's wait, which the session reads by reference.
@@ -264,9 +258,8 @@ inline bool runs_inline(const HardContract& hard) noexcept {
 bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
 
 /// What a prepare resolves a contract's driver_wait to, the value its snapshot holds: the
-/// contract's strategy where the driver thread may block (k_driver_may_block); SPIN_BACKOFF where
-/// it may not (WebAssembly: a BLOCKING there is always one the host set, which the prepare logs
-/// as Info).
+/// contract's strategy as it is natively; SPIN_BACKOFF on WebAssembly, where the driver thread
+/// may not block (a BLOCKING there is always one the host set: the prepare logs it as Info).
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
 /// The Async half of a contract.

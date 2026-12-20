@@ -45,13 +45,14 @@ std::atomic<unsigned int> s_num_loop_active{0};
 // to its end (process_dequeued_inference), idle threads none, and a job on a wait list one from
 // its push until a thread takes it (until it is run or given up). The unload hook waits on it.
 std::atomic<unsigned int> s_num_in_flight{0};
-// Process-wide counts of the waits of idle threads for work, by strategy (test seams,
-// InferenceThread::num_blocking_waits / num_spin_waits): one per wait on the job queue's
-// semaphore, one per backoff whose first look found no job.
+// Process-wide counts of the waits of idle threads for work, by strategy (test seams that count
+// only in a build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_blocking_waits /
+// num_spin_waits): one per wait on the job queue's semaphore, one per backoff whose first look
+// found no job.
 std::atomic<uint64_t> s_num_blocking_waits{0};
 std::atomic<uint64_t> s_num_spin_waits{0};
-// Process-wide counts of the hybrid tickets served and dropped (test seams,
-// InferenceThread::num_tickets_served / num_tickets_dropped).
+// Process-wide counts of the hybrid tickets served and dropped (test seams that count only in a
+// build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_tickets_served / num_tickets_dropped).
 std::atomic<uint64_t> s_num_tickets_served{0};
 std::atomic<uint64_t> s_num_tickets_dropped{0};
 // The seam InferenceThread::set_ticket_claimed_seam sets, and its context (called in a build with
@@ -356,7 +357,9 @@ void InferenceThread::run_loop_blocking() {
     while (!should_exit()) {
         // The same last resort as run_loop()'s polling loop.
         try {
+#ifdef ANIRA_TEST_SEAMS
             s_num_blocking_waits.fetch_add(1, std::memory_order::relaxed);
+#endif
             if (m_next_inference.wait_dequeue_timed(m_inference_data, k_exit_check_interval_us)) {
                 process_dequeued_inference();
             }
@@ -379,7 +382,9 @@ void InferenceThread::exponential_backoff() {
     // The thread's schedule (src/utils/Backoff.h; the library's is the one the engine room's
     // claim loop waits with too): immediate retries, paused ones, then a sleep per retry.
     detail::Backoff backoff(m_backoff);
+#ifdef ANIRA_TEST_SEAMS
     bool counted = false;
+#endif
     while (!should_exit()) {
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // Read before the dequeue: an enqueue after it bumps the word, so the park below
@@ -387,10 +392,12 @@ void InferenceThread::exponential_backoff() {
         const uint32_t seen = s_wake.load(std::memory_order::acquire);
 #endif
         if (run_next_job()) { return; }
+#ifdef ANIRA_TEST_SEAMS
         if (!counted) {
             s_num_spin_waits.fetch_add(1, std::memory_order::relaxed);
             counted = true;
         }
+#endif
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // WebAssembly: the last phase parks on the wake word, bounded, instead of the Backoff's
         // own last phase (a wait nobody ends before its sleep): an enqueue or a stop ends this
@@ -572,7 +579,9 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
     const std::shared_ptr<SessionElement>& session = ticket.m_session;
     const InferenceData::Ticket named = ticket.m_ticket;
     const auto drop = [] {
+#ifdef ANIRA_TEST_SEAMS
         s_num_tickets_dropped.fetch_add(1, std::memory_order::relaxed);
+#endif
         return false;
     };
     // A look at the struct's word alone before anything is claimed: a session that does not run
@@ -627,7 +636,9 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
         session->complete_with_zeros(session->m_struct_pool[named.m_entry]);
         return give_back();
     }
+#ifdef ANIRA_TEST_SEAMS
     s_num_tickets_served.fetch_add(1, std::memory_order::relaxed);
+#endif
     // With the chunk its plan slot is this thread's (the chunk counts on it from its
     // formation): the inference on the claimed slot, unless a reset made the chunk
     // stale meanwhile (its result would be discarded), then DONE, which releases the

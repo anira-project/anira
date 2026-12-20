@@ -215,7 +215,12 @@ bool valid_wait_strategy(anira_wait_strategy wait) noexcept {
 }
 
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept {
-    return k_driver_may_block ? wait : ANIRA_WAIT_SPIN_BACKOFF;
+#ifdef __EMSCRIPTEN__
+    static_cast<void>(wait);
+    return ANIRA_WAIT_SPIN_BACKOFF;
+#else
+    return wait;
+#endif
 }
 
 }  // namespace anira::capi

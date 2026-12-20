@@ -67,6 +67,8 @@ inline void sleep_for(std::chrono::nanoseconds duration) noexcept {
 }
 
 /// A short busy-wait hint to the CPU: a few pause instructions where the architecture has one.
+/// Empty on WebAssembly, which has no branch below: there a call returns at once, so a spin
+/// "on the pause hint" is a bare busy loop and a paused retry of a Backoff an immediate one.
 inline void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
     _mm_pause();
@@ -121,7 +123,8 @@ struct BackoffSchedule {
 
 #if defined(__EMSCRIPTEN__)
 /// The library's schedule on WebAssembly, every polling loop's: 4 immediate retries, 32 paused
-/// ones, then a 100 us wait per retry (the schedule before the measurement). An idle inference
+/// ones (immediate ones too here: cpu_pause() is empty on WebAssembly), then a 100 us wait per
+/// retry (the schedule before the measurement). An idle inference
 /// thread there parks on the wake word instead (InferenceThread), so the schedule serves the spin
 /// locks and the engine room's claim loop alone, and no browser has measured another one yet.
 inline constexpr BackoffSchedule k_backoff_schedule{

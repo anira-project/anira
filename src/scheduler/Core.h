@@ -783,8 +783,9 @@ public:
      * the backoff, every sleep no longer than the time the deadline leaves
      * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for; on Windows on the
      * session's high-resolution timer, SessionElement::m_driver_timer). On WebAssembly
-     * the resolved strategy is always SPIN_BACKOFF, and the wait spins on the pause hint and
-     * never sleeps or blocks (the audio worklet and the main thread may not). Between two
+     * the resolved strategy is always SPIN_BACKOFF, and the wait polls the word in a busy loop
+     * (detail::cpu_pause() is empty there) and never sleeps or blocks (the audio worklet and the
+     * main thread may not). Between two
      * slices or polls an Explicit wait checks InferenceThread::any_loop_active(); a DriverRatio
      * wait waits on to its deadline. The context's strategy, the inference threads' wait for
      * work, plays no part.
