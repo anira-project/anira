@@ -11,8 +11,11 @@
  *
  * Every value is pinned independently of build options; every enum is a C enum with explicit
  * values and a _FORCE32 = 0x7fffffff terminator, appears as the enum type in parameters and as
- * uint32_t in struct fields, and is exactly four bytes. Engine and execution provider are two
- * independent axes. Reserved ranges are stated per enum.
+ * uint32_t in struct fields, and is exactly four bytes. In C++ every enum, anira_status
+ * (status.h) included, has the fixed underlying type int32_t (C keeps the plain enum, the same
+ * four bytes): every int32_t is a value of it, and an entry point refuses one it does not know
+ * as its documentation says. Engine and execution provider are two independent axes. Reserved
+ * ranges are stated per enum.
  */
 
 #include <stdint.h>
@@ -43,7 +46,11 @@ typedef uint32_t anira_ticket;
 /**
  * @brief The DLPack type codes carried in the low byte of an anira_dtype.
  */
+#ifdef __cplusplus
+typedef enum anira_dtype_code : int32_t {
+#else
 typedef enum anira_dtype_code {
+#endif
     ANIRA_DTYPE_INT = 0,  /**< Signed integer. */
     ANIRA_DTYPE_UINT = 1,  /**< Unsigned integer. */
     ANIRA_DTYPE_FLOAT = 2,  /**< IEEE floating point. */
@@ -146,7 +153,11 @@ typedef enum anira_dtype_code {
  * @brief Where a tensor's bytes live. Values 13..63 are reserved for later domains; every arm
  * named here is pinned now even where no engine reads it before M4.
  */
+#ifdef __cplusplus
+typedef enum anira_domain : int32_t {
+#else
 typedef enum anira_domain {
+#endif
     ANIRA_DOMAIN_HOST = 0,  /**< Pageable host memory. */
     ANIRA_DOMAIN_HOST_PINNED = 1,  /**< Page-locked host memory. */
     ANIRA_DOMAIN_CUDA = 2,  /**< CUDA device memory. */
@@ -170,7 +181,11 @@ typedef enum anira_domain {
 /**
  * @brief The kind of fence an anira_sync_token carries; NONE means the data is already visible.
  */
+#ifdef __cplusplus
+typedef enum anira_sync_kind : int32_t {
+#else
 typedef enum anira_sync_kind {
+#endif
     ANIRA_SYNC_NONE = 0,  /**< No fence: the data is visible. */
     /**
      * Complete when the producing queue reaches it; a same-queue consumer waits for nothing.
@@ -195,7 +210,11 @@ typedef enum anira_sync_kind {
 /**
  * @brief Bit flags of anira_tensor::flags.
  */
+#ifdef __cplusplus
+typedef enum anira_tensor_flags : int32_t {
+#else
 typedef enum anira_tensor_flags {
+#endif
     ANIRA_TENSOR_READ_ONLY = 1,  /**< The producer will not write; anira must not either. */
     ANIRA_TENSOR_DISCARD_CONTENTS = 2,  /**< The previous contents need not be preserved. */
     ANIRA_TENSOR_HOST_COHERENT = 4,  /**< Host writes are visible without an explicit flush. */
@@ -216,7 +235,11 @@ typedef enum anira_tensor_flags {
  * Emscripten-only structs. The document pins 1..3 and 7..11; 4..6 follow its Tier-1
  * table order, and 12 is the engine context that arrived with anira/abi/engine.h.
  */
+#ifdef __cplusplus
+typedef enum anira_struct_id : int32_t {
+#else
 typedef enum anira_struct_id {
+#endif
     ANIRA_STRUCT_TENSOR = 1,  /**< anira_tensor (216 bytes). */
     ANIRA_STRUCT_SYNC_TOKEN = 2,  /**< anira_sync_token (24 bytes). */
     ANIRA_STRUCT_MEMORY_HANDLE = 3,  /**< anira_memory_handle (24 bytes). */
@@ -237,7 +260,11 @@ typedef enum anira_struct_id {
  * @brief The container of a Frame (section 1a; values reserved at v3.0.0, consumed by
  * abi/draft/frame.h).
  */
+#ifdef __cplusplus
+typedef enum anira_container : int32_t {
+#else
 typedef enum anira_container {
+#endif
     ANIRA_CONTAINER_DMABUF = 0,  /**< dma-buf planes. */
     ANIRA_CONTAINER_AHARDWAREBUFFER = 1,  /**< AHardwareBuffer. */
     ANIRA_CONTAINER_IOSURFACE = 2,  /**< IOSurface / CVPixelBuffer. */
@@ -259,7 +286,11 @@ typedef enum anira_container {
  * @brief Pixel formats of a Frame; every value is the literal DRM fourcc constant of the format
  * the name abbreviates.
  */
+#ifdef __cplusplus
+typedef enum anira_pixel_format : int32_t {
+#else
 typedef enum anira_pixel_format {
+#endif
     ANIRA_PIXEL_NV12 = 0x3231564e,  /**< ANIRA_FOURCC('N','V','1','2'). */
     ANIRA_PIXEL_YUYV = 0x56595559,  /**< ANIRA_FOURCC('Y','U','Y','V'). */
     ANIRA_PIXEL_UYVY = 0x59565955,  /**< ANIRA_FOURCC('U','Y','V','Y'). */
@@ -273,7 +304,11 @@ typedef enum anira_pixel_format {
 /**
  * @brief YCbCr matrix of a Frame.
  */
+#ifdef __cplusplus
+typedef enum anira_color_matrix : int32_t {
+#else
 typedef enum anira_color_matrix {
+#endif
     ANIRA_COLOR_BT601 = 0,  /**< BT.601. */
     ANIRA_COLOR_BT709 = 1,  /**< BT.709. */
     ANIRA_COLOR_BT2020 = 2,  /**< BT.2020. */
@@ -283,7 +318,11 @@ typedef enum anira_color_matrix {
 /**
  * @brief Sample range of a Frame.
  */
+#ifdef __cplusplus
+typedef enum anira_color_range : int32_t {
+#else
 typedef enum anira_color_range {
+#endif
     ANIRA_RANGE_LIMITED = 0,  /**< Limited (video) range. */
     ANIRA_RANGE_FULL = 1,  /**< Full range. */
     ANIRA_COLOR_RANGE_FORCE32 = 0x7fffffff
@@ -293,7 +332,11 @@ typedef enum anira_color_range {
  * @brief The meaning of one axis of a tensor spec. Axis index order is model memory order (NCHW
  * vs NHWC is just axis order); chunkers find the Time axis by tag.
  */
+#ifdef __cplusplus
+typedef enum anira_axis_tag : int32_t {
+#else
 typedef enum anira_axis_tag {
+#endif
     ANIRA_AXIS_BATCH = 0,  /**< Batch. */
     ANIRA_AXIS_CHANNEL = 1,  /**< Channel. */
     ANIRA_AXIS_TIME = 2,  /**< Time: the axis a Streamed spec is consumed along. */
@@ -307,7 +350,11 @@ typedef enum anira_axis_tag {
 /**
  * @brief How a tensor spec is fed and drained.
  */
+#ifdef __cplusplus
+typedef enum anira_role : int32_t {
+#else
 typedef enum anira_role {
+#endif
     ANIRA_ROLE_STREAMED = 0,  /**< Has a Time axis consumed window-wise (inputs and outputs). */
     /**
      * The whole submitted buffer is one model tensor, no Time axis (frames, images): a per-job
@@ -342,7 +389,11 @@ typedef enum anira_role {
 /**
  * @brief The scheduling regime of a contract.
  */
+#ifdef __cplusplus
+typedef enum anira_contract_kind : int32_t {
+#else
 typedef enum anira_contract_kind {
+#endif
     /**
      * Real-time: the host callback drives fixed or ranged blocks; the v2 regime.
      */
@@ -354,7 +405,11 @@ typedef enum anira_contract_kind {
 /**
  * @brief How a Hard contract's per-inference budget is set.
  */
+#ifdef __cplusplus
+typedef enum anira_budget_kind : int32_t {
+#else
 typedef enum anira_budget_kind {
+#endif
     /**
      * What the warm-up pass measures at prepare (default): the slowest plan's figure, each
      * plan's the maximum of its last four inferences, without a margin. Needs a pass of at
@@ -381,7 +436,11 @@ typedef enum anira_budget_kind {
  * engine runs one inference over its own scratch when it is made (at load, or at an
  * exclusive handler's prepare).
  */
+#ifdef __cplusplus
+typedef enum anira_warmup_mode : int32_t {
+#else
 typedef enum anira_warmup_mode {
+#endif
     ANIRA_WARMUP_NONE = 0,  /**< No pass; legal only with an explicit budget. */
     /**
      * n inferences per plan at prepare (the v2 warm_up, which ran per instance at load). With
@@ -400,7 +459,11 @@ typedef enum anira_warmup_mode {
 /**
  * @brief How a plan's warm-up pass ended at the prepare (anira_plan_info.warmup_outcome).
  */
+#ifdef __cplusplus
+typedef enum anira_warmup_outcome : int32_t {
+#else
 typedef enum anira_warmup_outcome {
+#endif
     /**
      * No pass: ANIRA_WARMUP_NONE or FIXED 0 under an explicit budget. warmup_iterations,
      * measured_ms and median_ms are 0.
@@ -430,7 +493,11 @@ typedef enum anira_warmup_outcome {
  * also tells a hook the processor does not fill from a filled one that is faster than
  * one step of the clock: both read 0 ms.
  */
+#ifdef __cplusplus
+typedef enum anira_hook_source : int32_t {
+#else
 typedef enum anira_hook_source {
+#endif
     /**
      * No hook times; before_inference_ms and after_inference_ms are 0. The pipeline has no
      * processor, or its processor fills neither before_inference nor after_inference; or the
@@ -481,7 +548,11 @@ typedef enum anira_hook_source {
  * above it a certainty. anira owns the thresholds, so every host applies the same rule;
  * an offline render, which does not run against the clock, is never gated by it.
  */
+#ifdef __cplusplus
+typedef enum anira_rt_verdict : int32_t {
+#else
 typedef enum anira_rt_verdict {
+#endif
     /**
      * No pass and no measured figure (an explicit budget with ANIRA_WARMUP_NONE or FIXED 0):
      * rt_factor is the declared budget's, a statement about the contract, not the machine.
@@ -515,7 +586,11 @@ typedef enum anira_rt_verdict {
  * leaves the table keeps its row and its index, marked, so that no index a host holds
  * ever names another plan.
  */
+#ifdef __cplusplus
+typedef enum anira_plan_state : int32_t {
+#else
 typedef enum anira_plan_state {
+#endif
     /**
      * The plan is loaded and prepared: anira_handler_set_plan, anira_handler_set_variant and
      * anira_handler_set_backend select it.
@@ -535,7 +610,11 @@ typedef enum anira_plan_state {
 /**
  * @brief What a Hard contract delivers when an inference misses its deadline.
  */
+#ifdef __cplusplus
+typedef enum anira_miss_policy : int32_t {
+#else
 typedef enum anira_miss_policy {
+#endif
     /**
      * Pass the input through (default); requires shape-compatible I/O along the anchored Time
      * axis.
@@ -560,7 +639,11 @@ typedef enum anira_miss_policy {
  * plan switch inside one variant (another backend of the same model) always keeps the
  * state.
  */
+#ifdef __cplusplus
+typedef enum anira_variant_state : int32_t {
+#else
 typedef enum anira_variant_state {
+#endif
     /**
      * The new variant starts from its initial state (default): ahead of the inference of the
      * first chunk formed on it, every declared State pair is re-initialised to zeros and the
@@ -585,7 +668,11 @@ typedef enum anira_variant_state {
  * included, runs in one execution, since the execution decides the latency and a handler
  * has one (anira_handler_get_execution, anira_plan_info.execution).
  */
+#ifdef __cplusplus
+typedef enum anira_execution : int32_t {
+#else
 typedef enum anira_execution {
+#endif
     /**
      * On the inference threads: the driver thread forms a call's chunks and hands them to the
      * inference threads, and the call that needs a chunk's samples collects it. The latency
@@ -667,7 +754,11 @@ typedef enum anira_execution {
 /**
  * @brief What an Async contract does with a job past its deadline.
  */
+#ifdef __cplusplus
+typedef enum anira_late_policy : int32_t {
+#else
 typedef enum anira_late_policy {
+#endif
     ANIRA_LATE_FINISH = 0,  /**< Finish it anyway (default). */
     ANIRA_LATE_DROP = 1,  /**< Cancel at chunk boundaries; enables admission control at dispatch. */
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff
@@ -676,7 +767,11 @@ typedef enum anira_late_policy {
 /**
  * @brief Scheduling priority of Async jobs.
  */
+#ifdef __cplusplus
+typedef enum anira_priority : int32_t {
+#else
 typedef enum anira_priority {
+#endif
     ANIRA_PRIORITY_AUTO = 0,  /**< INTERACTIVE iff a deadline is set, else BATCH (default). */
     ANIRA_PRIORITY_INTERACTIVE = 1,  /**< Interactive. */
     ANIRA_PRIORITY_BATCH = 2,  /**< Batch. */
@@ -686,7 +781,11 @@ typedef enum anira_priority {
 /**
  * @brief Where an Async completion callback runs.
  */
+#ifdef __cplusplus
+typedef enum anira_delivery : int32_t {
+#else
 typedef enum anira_delivery {
+#endif
     ANIRA_DELIVERY_POLLED = 0,  /**< In the caller of anira_handler_poll / ticket_wait (default). */
     ANIRA_DELIVERY_IMMEDIATE = 1,  /**< On the inference thread. */
     ANIRA_DELIVERY_FORCE32 = 0x7fffffff
@@ -709,7 +808,11 @@ typedef enum anira_delivery {
 /**
  * @brief Who owns the device a descriptor names.
  */
+#ifdef __cplusplus
+typedef enum anira_ownership : int32_t {
+#else
 typedef enum anira_ownership {
+#endif
     ANIRA_OWNERSHIP_BORROWED = 0,  /**< The user's handles; anira never destroys them. */
     ANIRA_OWNERSHIP_OWNED = 1,  /**< anira creates and destroys the device. */
     ANIRA_OWNERSHIP_FORCE32 = 0x7fffffff
@@ -718,7 +821,11 @@ typedef enum anira_ownership {
 /**
  * @brief Who pumps a WebGPU device (ProcessEvents / WaitAny).
  */
+#ifdef __cplusplus
+typedef enum anira_exec_policy : int32_t {
+#else
 typedef enum anira_exec_policy {
+#endif
     ANIRA_EXEC_WORKER = 0,  /**< anira's worker (default). */
     ANIRA_EXEC_USER_DRIVEN = 1,  /**< The user pumps. */
     ANIRA_EXEC_POLICY_FORCE32 = 0x7fffffff
@@ -727,7 +834,11 @@ typedef enum anira_exec_policy {
 /**
  * @brief How anira reaches a GL context.
  */
+#ifdef __cplusplus
+typedef enum anira_gl_threads : int32_t {
+#else
 typedef enum anira_gl_threads {
+#endif
     /**
      * Only inside allocate_*, submit and bind_output, on the calling thread where the user's
      * context is current (default).
@@ -746,7 +857,11 @@ typedef enum anira_gl_threads {
  * nothing else; the Hard contract's driver_wait (anira_contract_hard_set_driver_wait) is
  * how the driver thread waits for a result.
  */
+#ifdef __cplusplus
+typedef enum anira_wait_strategy : int32_t {
+#else
 typedef enum anira_wait_strategy {
+#endif
     /**
      * Polling with a backoff: a few retries at once, then retries behind a CPU pause hint, then
      * a sleep before every retry (the measured schedule of the usage guide); a driver thread's
@@ -767,7 +882,11 @@ typedef enum anira_wait_strategy {
 /**
  * @brief Log severity; the four v2 levels, numerically as the engines count them.
  */
+#ifdef __cplusplus
+typedef enum anira_log_level : int32_t {
+#else
 typedef enum anira_log_level {
+#endif
     ANIRA_LOG_DEBUG = 0,  /**< Debug. */
     ANIRA_LOG_INFO = 1,  /**< Info. */
     ANIRA_LOG_WARNING = 2,  /**< Warning (the default level). */
@@ -778,7 +897,11 @@ typedef enum anira_log_level {
 /**
  * @brief Who drains the real-time log queue.
  */
+#ifdef __cplusplus
+typedef enum anira_log_drain : int32_t {
+#else
 typedef enum anira_log_drain {
+#endif
     /**
      * anira's low-priority drain thread, every drain_interval_ms (default).
      */
@@ -798,7 +921,11 @@ typedef enum anira_log_drain {
  * inside a runtime's graph are not edges. Who executes the moves is the row's
  * anira_mover_flags bits, whether the edge exists its available flag (anira_edge_info).
  */
+#ifdef __cplusplus
+typedef enum anira_edge_class : int32_t {
+#else
 typedef enum anira_edge_class {
+#endif
     /**
      * Nothing moves: the engine computes on the slot's own memory, a device on unified memory
      * included where its runtime wraps the slot's buffer.
@@ -840,7 +967,11 @@ typedef enum anira_edge_class {
  * moves, both bits when anira and the runtime each move the bytes (the edge's class is
  * then the worse of the two moves).
  */
+#ifdef __cplusplus
+typedef enum anira_mover_flags : int32_t {
+#else
 typedef enum anira_mover_flags {
+#endif
     ANIRA_MOVER_NONE = 0,  /**< No bit: nothing moves (ANIRA_EDGE_ZERO_COPY). */
     /**
      * anira's own code moves the bytes: an engine adapter's copy. The slots with this bit are
@@ -859,7 +990,11 @@ typedef enum anira_mover_flags {
 /**
  * @brief The rung a context probe reached for an edge (section 4).
  */
+#ifdef __cplusplus
+typedef enum anira_probe_rung : int32_t {
+#else
 typedef enum anira_probe_rung {
+#endif
     ANIRA_RUNG_STATIC = 0,  /**< Compiled-in knowledge only. */
     ANIRA_RUNG_IDENTITY = 1,  /**< The device identified itself. */
     ANIRA_RUNG_FUNCTIONAL = 2,  /**< A round trip succeeded. */
@@ -874,7 +1009,11 @@ typedef enum anira_probe_rung {
  * driver's CU_DEVICE_ATTRIBUTE_INTEGRATED, HIP's hipDeviceAttributeIntegrated, OpenCL's
  * CL_DEVICE_HOST_UNIFIED_MEMORY, D3D12's ARCHITECTURE.UMA; a browser exposes none.
  */
+#ifdef __cplusplus
+typedef enum anira_memory_kind : int32_t {
+#else
 typedef enum anira_memory_kind {
+#endif
     /**
      * No probe established it: the device's API is missing or failed, the provider maps to no
      * API anira can ask (an NPU, a custom provider, the web), or the adapters a self-choosing
@@ -928,7 +1067,11 @@ typedef enum anira_memory_kind {
 /**
  * @brief Whether a model carries state across inferences.
  */
+#ifdef __cplusplus
+typedef enum anira_model_state : int32_t {
+#else
 typedef enum anira_model_state {
+#endif
     ANIRA_MODEL_STATELESS = 0,  /**< Stateless (default). */
     /**
      * Stateful: session-exclusive, lanes forced to 1; the v2 session_exclusive_processor. A
@@ -941,7 +1084,11 @@ typedef enum anira_model_state {
 /**
  * @brief Whether model bytes handed to a config are copied or borrowed.
  */
+#ifdef __cplusplus
+typedef enum anira_bytes_ownership : int32_t {
+#else
 typedef enum anira_bytes_ownership {
+#endif
     ANIRA_BYTES_COPY = 0,  /**< Copied into the config. */
     /**
      * Borrowed until the last carrier dies (the plugin default for embedded blobs); the release
@@ -961,7 +1108,11 @@ typedef enum anira_bytes_ownership {
 /**
  * @brief The state of an Async job.
  */
+#ifdef __cplusplus
+typedef enum anira_ticket_status : int32_t {
+#else
 typedef enum anira_ticket_status {
+#endif
     ANIRA_TICKET_PENDING = 0,  /**< Not yet terminal. */
     ANIRA_TICKET_MET = 1,  /**< Completed within the deadline. */
     ANIRA_TICKET_LATE = 2,  /**< Completed past the deadline. */
@@ -973,7 +1124,11 @@ typedef enum anira_ticket_status {
 /**
  * @brief What happens to a submitted buffer shorter than the window minimum.
  */
+#ifdef __cplusplus
+typedef enum anira_pad_policy : int32_t {
+#else
 typedef enum anira_pad_policy {
+#endif
     ANIRA_PAD_REJECT = 0,  /**< Refuse the job (default). */
     ANIRA_PAD_ZEROS = 1,  /**< Pad with zeros. */
     ANIRA_PAD_POLICY_FORCE32 = 0x7fffffff
@@ -997,7 +1152,11 @@ typedef enum anira_pad_policy {
  * names no engine and takes no id. A setter refuses any other combination with
  * ANIRA_ERROR_INVALID_ARGUMENT.
  */
+#ifdef __cplusplus
+typedef enum anira_engine : int32_t {
+#else
 typedef enum anira_engine {
+#endif
     /**
      * No engine; as a default engine it means plan 0 (the first plan of the table).
      */
@@ -1035,7 +1194,11 @@ typedef enum anira_engine {
  * ANIRA_PROVIDER_CPU is the engine's plain CPU path. A provider is part of the loaded
  * model: two providers of one model load twice (anira/abi/engine.h).
  */
+#ifdef __cplusplus
+typedef enum anira_provider : int32_t {
+#else
 typedef enum anira_provider {
+#endif
     /**
      * No provider, nothing chosen: the zero value, what an _INIT record and a zeroed record
      * hold. A neutral model entry (JSON: no "provider" key) and a model config without a
@@ -1084,7 +1247,11 @@ typedef enum anira_provider {
  * unprepare, then init, then the engine's two model-level phases, load and unload, then
  * the engine's query.
  */
+#ifdef __cplusplus
+typedef enum anira_phase : int32_t {
+#else
 typedef enum anira_phase {
+#endif
     ANIRA_PHASE_PRE_PROCESS = 0,  /**< Before the model inputs are formed. */
     ANIRA_PHASE_POST_PROCESS = 1,  /**< After the model outputs arrive. */
     ANIRA_PHASE_BEFORE_INFERENCE = 2,  /**< On the inference thread, before the engine call. */
@@ -1259,7 +1426,11 @@ typedef enum anira_phase {
  * shape and dtype at prepare either way; a custom engine received the names in its load
  * record and bound itself.
  */
+#ifdef __cplusplus
+typedef enum anira_binding : int32_t {
+#else
 typedef enum anira_binding {
+#endif
     /**
      * The slot's position: in the signature's order where the engine runs one, in the graph or
      * method order elsewhere.

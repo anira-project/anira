@@ -576,11 +576,13 @@ std::size_t nonblocking_probe(const anira_processor_ctx* record) noexcept ANIRA_
              in.pop_windows(0, std::span<float>(block), 2, 2, 0, 2) + in.discard(0, 1) +
              out.push_block(0, std::span<const float>(block)) + out.push_fill(0, fill, 1) +
              in.available(0) + in.available_past(0) + in.num_channels() + in.dtype();
-    moved += ctx.num_inputs() + ctx.num_outputs() + ctx.variant() + ctx.ticket() + ctx.phase() +
-             ctx.engine().kind + ctx.provider().kind + ctx.entry();
+    // The enums' underlying type is int32_t in C++: an unsigned sum takes them by a cast.
+    moved += ctx.num_inputs() + ctx.num_outputs() + ctx.variant() + ctx.ticket() +
+             static_cast<uint32_t>(ctx.phase()) + static_cast<uint32_t>(ctx.engine().kind) +
+             static_cast<uint32_t>(ctx.provider().kind) + ctx.entry();
     moved += ctx.input_role(0, role) == ANIRA_OK ? 1 : 0;
     moved += ctx.output_role(0, role) == ANIRA_OK ? 1 : 0;
-    moved += role;
+    moved += static_cast<std::size_t>(role);
     moved += ctx.input_tensor(0, tensor) == ANIRA_OK ? 1 : 0;
     moved += ctx.output_tensor(0, tensor) == ANIRA_OK ? 1 : 0;
     moved += static_cast<bool>(in) && out.native() != nullptr && ctx.native() != nullptr ? 1 : 0;

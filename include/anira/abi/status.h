@@ -28,7 +28,11 @@ extern "C" {
  * @brief Return status of every fallible entry point: 0 is success, positive values are
  * informational successes, negative values are failures.
  */
+#ifdef __cplusplus
+typedef enum anira_status : int32_t {
+#else
 typedef enum anira_status {
+#endif
     ANIRA_OK = 0,  /**< Success. */
     /**
      * Success; a version 2 JSON document was auto-upgraded (section 8.4).

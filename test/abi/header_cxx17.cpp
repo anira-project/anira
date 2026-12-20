@@ -19,6 +19,9 @@ void on_record(const anira_log_record* /*record*/, void* /*user_data*/) {}
 static_assert(sizeof(anira_error) == 520, "anira_error is frozen at 520 bytes");
 static_assert(sizeof(anira_log_record) == 56, "anira_log_record is frozen at 56 bytes");
 static_assert(sizeof(anira_status) == 4, "enums are 32-bit");
+// In C++ every enum has the fixed underlying type int32_t (a C caller's negative value or one of
+// 2^31 and up is one of its values, not undefined behaviour): one assertion per enum, generated.
+#include "generated/enum_bases.inc"
 static_assert(sizeof(anira_tensor) == 216 && alignof(anira_tensor) == 8, "anira_tensor is frozen");
 static_assert(sizeof(anira_sync_token) == 24 && sizeof(anira_memory_handle) == 24,
               "the token and the handle are frozen at 24 bytes");

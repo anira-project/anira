@@ -23,6 +23,8 @@ validates it against the header conventions of docs/anira-v3-architecture.md
   test/abi/generated/test_layout.c        gate 3: _Static_asserts and the layout printer
   test/abi/generated/link_probe.c         the presence gate anira_abi_link: the address of every
                                           promised and draft entry in one table
+  test/abi/generated/enum_bases.inc       gate 4's static_asserts that every enum's underlying
+                                          type in C++ is int32_t (header_cxx17.cpp includes it)
   docs/sphinx/api/enum/<enum>.rst         one Breathe page per enum
   abi/anira.json                          the registry as JSON, for tools without YAML
 
@@ -890,7 +892,16 @@ def emit_union(ent: dict) -> str:
 
 def emit_enum(ent: dict) -> str:
     out = [doc_block(ent.get("brief") or ent["doc"], ent.get("doc") if ent.get("brief") else None)]
+    # C++ gets the fixed underlying type int32_t: an unscoped enum without one admits only its
+    # values' range (GCC and Clang pick unsigned int for an enum without a negative value), so a
+    # negative value or one of 2^31 and up that a C caller passes would be undefined behaviour in
+    # the C++ implementation, where every int32_t is now a value an entry point can refuse. C
+    # keeps the plain enum, which _FORCE32 makes four bytes; Doxygen (no __cplusplus) sees it.
+    out.append("#ifdef __cplusplus")
+    out.append(f"typedef enum {ent['name']} : int32_t {{")
+    out.append("#else")
     out.append(f"typedef enum {ent['name']} {{")
+    out.append("#endif")
     values = ent["values"]
     for i, v in enumerate(values):
         last = i == len(values) - 1
@@ -1764,6 +1775,24 @@ def emit_status_strings(reg: dict) -> str:
     return "\n".join(out) + "\n"
 
 
+def emit_enum_base_test(reg: dict) -> str:
+    """Gate 4's static_asserts of every enum's fixed underlying type in C++ (emit_enum)."""
+    out = [
+        "/*",
+        " * test/abi/generated/enum_bases.inc -- gate 4, generated from abi/anira.yml by",
+        " * tools/abi/gen.py. In C++ every enum of the C ABI has the fixed underlying type int32_t,",
+        " * so every int32_t is one of its values. header_cxx17.cpp includes it after the headers and",
+        " * <cstdint> and <type_traits>. Do not edit.",
+        " */",
+    ]
+    for _, ent in entities(reg, "enum"):
+        name = ent["name"]
+        out.append(f"static_assert(std::is_same_v<std::underlying_type_t<{name}>, int32_t>,")
+        out.append(f'              "{name} has the underlying type int32_t");')
+    out.append("")
+    return "\n".join(out)
+
+
 def emit_enum_page(ent: dict) -> str:
     title = f"Enum {ent['name']}"
     return f"{title}\n{'=' * len(title)}\n\n.. doxygenenum:: {ent['name']}\n"
@@ -1795,6 +1824,7 @@ def generate(reg: dict) -> dict[str, str]:
     files["src/capi/generated/struct_sizes.inc"] = emit_struct_sizes(reg)
     files["test/abi/generated/test_layout.c"] = emit_layout_test(reg)
     files["test/abi/generated/link_probe.c"] = emit_link_probe(reg)
+    files["test/abi/generated/enum_bases.inc"] = emit_enum_base_test(reg)
     files[f"abi/layout-{major}.txt"] = emit_layout_table(reg)
     for _, ent in entities(reg, "enum"):
         files[f"docs/sphinx/api/enum/{ent['name']}.rst"] = emit_enum_page(ent)

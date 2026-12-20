@@ -445,7 +445,7 @@
       "file": "enums.h",
       "guard": "ANIRA_ABI_ENUMS_H",
       "brief": "Every enum and pinned sentinel of the C ABI.",
-      "doc": "Every value is pinned independently of build options; every enum is a C enum with explicit values and a _FORCE32 = 0x7fffffff terminator, appears as the enum type in parameters and as uint32_t in struct fields, and is exactly four bytes. Engine and execution provider are two independent axes. Reserved ranges are stated per enum.",
+      "doc": "Every value is pinned independently of build options; every enum is a C enum with explicit values and a _FORCE32 = 0x7fffffff terminator, appears as the enum type in parameters and as uint32_t in struct fields, and is exactly four bytes. In C++ every enum, anira_status (status.h) included, has the fixed underlying type int32_t (C keeps the plain enum, the same four bytes): every int32_t is a value of it, and an entry point refuses one it does not know as its documentation says. Engine and execution provider are two independent axes. Reserved ranges are stated per enum.",
       "includes": [
         "<stdint.h>"
       ],

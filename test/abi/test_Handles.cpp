@@ -1099,6 +1099,220 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     anira_job_options_destroy(nullptr);
 }
 
+// ---- enums at their full width --------------------------------------------------------------
+//
+// In C++ every ABI enum has the fixed underlying type int32_t, so every int32_t is one of its
+// values: a negative one, which an upper bound alone used to refuse by wrapping, must meet the
+// entry's refusal. One case per validator, each value of k_negative.
+
+namespace {
+constexpr std::array<int, 2> k_negative{-1, std::numeric_limits<int32_t>::min()};
+}  // namespace
+
+TEST(AbiEnums, TheFreeFunctionsAnswerANegativeValue) {
+    // -1 is ANIRA_ERROR_UNKNOWN: -25 is the first negative value anira_status does not name.
+    EXPECT_STREQ(anira_status_string(bad_enum<anira_status>(-25)), "unknown status");
+    EXPECT_STREQ(anira_status_string(bad_enum<anira_status>(std::numeric_limits<int32_t>::min())),
+                 "unknown status");
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_sizeof(bad_enum<anira_struct_id>(value)), 0u) << value;
+        // No refusal to observe: a level the enum does not name logs at ANIRA_LOG_ERROR.
+        anira_log(bad_enum<anira_log_level>(value), "test", "a negative level (expected)");
+        anira_log_rt(bad_enum<anira_log_level>(value), "test", "a negative level (expected)", 0, 0);
+    }
+}
+
+TEST(AbiEnums, TheTensorSpecRefusesANegativeValue) {
+    const Spec s("x");
+    for (const int value : k_negative) {
+        anira_tensor_spec* spec = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_tensor_spec_create("x",
+                                           ANIRA_DTYPE_F32,
+                                           bad_enum<anira_role>(value),
+                                           &spec,
+                                           &err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(spec, nullptr);
+        EXPECT_EQ(anira_tensor_spec_set_axis(s.m_spec, 0, bad_enum<anira_axis_tag>(value), 1),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+}
+
+TEST(AbiEnums, TheContractRefusesANegativeValue) {
+    anira_contract* hard = nullptr;
+    anira_contract* async_contract = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_contract_create_hard(0, 0, 0.0, &hard, &err), ANIRA_OK);
+    ASSERT_EQ(anira_contract_create_async(&async_contract, &err), ANIRA_OK);
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_contract_hard_set_budget(hard, bad_enum<anira_budget_kind>(value), 1.0),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_warmup(hard, bad_enum<anira_warmup_mode>(value), 1),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_on_miss(hard, bad_enum<anira_miss_policy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_driver_wait(hard, bad_enum<anira_wait_strategy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_variant_state(hard, bad_enum<anira_variant_state>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_execution(hard, bad_enum<anira_execution>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
+                                                  bad_enum<anira_late_policy>(value),
+                                                  ANIRA_PRIORITY_AUTO,
+                                                  0,
+                                                  0,
+                                                  ANIRA_DELIVERY_POLLED),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
+                                                  ANIRA_LATE_FINISH,
+                                                  bad_enum<anira_priority>(value),
+                                                  0,
+                                                  0,
+                                                  ANIRA_DELIVERY_POLLED),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
+                                                  ANIRA_LATE_FINISH,
+                                                  ANIRA_PRIORITY_AUTO,
+                                                  0,
+                                                  0,
+                                                  bad_enum<anira_delivery>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_set_edge_cost(hard, bad_enum<anira_edge_class>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_set_host_domain(hard, "host", bad_enum<anira_domain>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+    // A refusal stores nothing: the defaults stand.
+    EXPECT_EQ(hard->hard()->m_variant_state, ANIRA_VARIANT_STATE_FRESH);
+    EXPECT_EQ(hard->m_edge_cost, ANIRA_EDGE_UNKNOWN);
+    EXPECT_TRUE(hard->m_host_domains.empty());
+    anira_contract_destroy(hard);
+    anira_contract_destroy(async_contract);
+}
+
+TEST(AbiEnums, TheContextConfigRefusesANegativeValue) {
+    const Config c;
+    for (const int value : k_negative) {
+        EXPECT_EQ(
+            anira_context_config_set_threads(c.m_config, 2, bad_enum<anira_wait_strategy>(value)),
+            ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_context_config_set_log_level(c.m_config, bad_enum<anira_log_level>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(
+            anira_context_config_set_log_drain(c.m_config, bad_enum<anira_log_drain>(value), 0),
+            ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+}
+
+TEST(AbiEnums, TheModelConfigRefusesANegativeValue) {
+    Model m;
+    const std::array<std::byte, 4> bytes{};
+    ASSERT_EQ(anira_model_config_add_model_path(m.m_config,
+                                                ANIRA_ENGINE_ONNXRUNTIME,
+                                                nullptr,
+                                                "model.onnx",
+                                                nullptr,
+                                                &m.m_err),
+              ANIRA_OK)
+        << m.m_err.message;
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_model_config_add_model_path(m.m_config,
+                                                    bad_enum<anira_engine>(value),
+                                                    nullptr,
+                                                    "model.onnx",
+                                                    nullptr,
+                                                    &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_add_model_bytes(m.m_config,
+                                                     bad_enum<anira_engine>(value),
+                                                     nullptr,
+                                                     bytes.data(),
+                                                     bytes.size(),
+                                                     ANIRA_BYTES_COPY,
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_add_model_bytes(m.m_config,
+                                                     ANIRA_ENGINE_ONNXRUNTIME,
+                                                     nullptr,
+                                                     bytes.data(),
+                                                     bytes.size(),
+                                                     bad_enum<anira_bytes_ownership>(value),
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_model_bytes(m.m_config,
+                                                     0,
+                                                     bytes.data(),
+                                                     bytes.size(),
+                                                     bad_enum<anira_bytes_ownership>(value),
+                                                     nullptr,
+                                                     nullptr,
+                                                     &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_model_provider(m.m_config,
+                                                        0,
+                                                        bad_enum<anira_provider>(value),
+                                                        nullptr,
+                                                        &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_default_engine(m.m_config,
+                                                        bad_enum<anira_engine>(value),
+                                                        nullptr,
+                                                        &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_default_provider(m.m_config,
+                                                          bad_enum<anira_provider>(value),
+                                                          nullptr),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_state(m.m_config, bad_enum<anira_model_state>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+    EXPECT_EQ(anira_model_config_model_count(m.m_config), 1u) << "a refused entry adds nothing";
+}
+
+TEST(AbiEnums, TheJobOptionsRefuseANegativeValue) {
+    anira_job_options* options = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_job_options_create(&options, &err), ANIRA_OK);
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_job_options_set_below_min(options, bad_enum<anira_pad_policy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+    anira_job_options_destroy(options);
+}
+
 // ---- registry enumeration --------------------------------------------------------------------
 
 TEST(AbiExtKinds, ScalarEnumerationConvention) {

@@ -2554,7 +2554,7 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
 }
 
 // How much worse a verdict is: unmeasured below comfortable below marginal below not real-time.
-int verdict_rank(uint32_t verdict) {
+int verdict_rank(anira_rt_verdict verdict) {
     switch (verdict) {
         case ANIRA_RT_COMFORTABLE: return 1;
         case ANIRA_RT_MARGINAL: return 2;
@@ -3159,7 +3159,10 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
     uint32_t worst = ANIRA_RT_UNMEASURED;
     for (uint32_t i = 0; i < report.m_plans.size(); ++i) {
         const anira_plan_info& info = report.m_plans[i];
-        if (verdict_rank(info.rt_verdict) > verdict_rank(worst)) { worst = info.rt_verdict; }
+        if (verdict_rank(static_cast<anira_rt_verdict>(info.rt_verdict)) >
+            verdict_rank(static_cast<anira_rt_verdict>(worst))) {
+            worst = info.rt_verdict;
+        }
         const std::string engine =
             anira::capi::engine_label(static_cast<anira_engine>(info.engine),
                                       info.engine_id != nullptr ? info.engine_id : "");

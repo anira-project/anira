@@ -1272,7 +1272,8 @@ TEST(AbiCxx, PlanReportFindIsTheFirstRowWithTheQuerysProperties) {
                                            ANIRA_ENGINE_TFLITE,
                                            ANIRA_ENGINE_LITERT,
                                            ANIRA_ENGINE_EXECUTORCH}) {
-        EXPECT_EQ(report.find({.backend = {engine}}), first_on(engine, nullptr))
+        EXPECT_EQ(report.find({.backend = {engine}}),
+                  first_on(static_cast<uint32_t>(engine), nullptr))
             << "engine " << static_cast<int>(engine);
     }
     const std::optional<uint32_t> custom = first_on(ANIRA_ENGINE_CUSTOM, anira_test::k_custom);

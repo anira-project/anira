@@ -180,9 +180,11 @@ The gates
    * - ``anira_header_c11``, ``_cxx17``, ``_cxx20``, ``_compat``, ``_compat_with_hpp``,
        ``anira_header_isolation``
      - Every public header alone and the umbrellas together, as C11 and C++17 with no anira define
-       under strict flags, ``anira.hpp`` and the shim as C++20; isolation fails when anything
-       private resolves through ``anira::anira``'s usage requirements. A CTest on desktop, a member
-       of ALL on Android, iOS and WebAssembly.
+       under strict flags, ``anira.hpp`` and the shim as C++20; ``_cxx17`` also asserts every
+       enum's underlying type ``int32_t`` in C++ (``test/abi/generated/enum_bases.inc``, generated
+       from the registry); isolation fails when anything private resolves through
+       ``anira::anira``'s usage requirements. A CTest on desktop, a member of ALL on Android, iOS
+       and WebAssembly.
    * - ``InstallConsumer`` (``test/contracts/install``)
      - The installed package, shared and static: ``consumer`` (``anira.hpp``), ``consumer_c`` (pure
        C11 over a registered engine), ``consumer_compat`` (the 2.x shim), ``consumer_engine`` (an
