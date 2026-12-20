@@ -2491,7 +2491,7 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
         if (slot == nullptr) { continue; }
         const anira::capi::Plan& row = rows[plan];
         const anira_plan_info& info = row.m_info;
-        const bool promised = slot->m_realtime_safe;
+        const bool realtime_safe = slot->m_realtime_safe;
         const char* missing = nullptr;
         double load = 0.0;
         bool fits = true;
@@ -2504,7 +2504,7 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
             fits = inline_load_fits(load, hard.m_driver_ratio);
         }
         const bool unchosen_plan = missing != nullptr || !fits;
-        if (promised && !unchosen_plan) { continue; }
+        if (realtime_safe && !unchosen_plan) { continue; }
         const std::string label =
             std::to_string(first + plan) + " (" +
             anira::capi::backend_label(static_cast<anira_engine>(info.engine),
@@ -2512,7 +2512,7 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
                                        static_cast<anira_provider>(info.provider),
                                        info.provider_id != nullptr ? info.provider_id : "") +
             ")";
-        if (!promised) { unpromised += (num_unpromised++ == 0 ? "" : ", ") + label; }
+        if (!realtime_safe) { unpromised += (num_unpromised++ == 0 ? "" : ", ") + label; }
         if (!unchosen_plan) { continue; }
         unchosen += (num_unchosen++ == 0 ? "plan " : "; plan ") + label + ": ";
         if (missing != nullptr) { unchosen += std::string("runs on ") + missing; }

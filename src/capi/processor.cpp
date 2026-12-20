@@ -689,7 +689,7 @@ void ProcessorRunner::fail([[maybe_unused]] const char* who,
                        anira_status_string(status));
 }
 
-bool ProcessorRunner::promised(uint32_t phase) const noexcept ANIRA_NONBLOCKING {
+bool ProcessorRunner::promises_realtime(uint32_t phase) const noexcept ANIRA_NONBLOCKING {
     return (m_processor->desc().realtime_phases & ANIRA_PHASE_BIT(phase)) != 0U;
 }
 
@@ -705,7 +705,7 @@ anira_status ProcessorRunner::run_phase(const anira_processor_ctx& ctx) noexcept
         // before_inference and after_inference under worker execution, on an inference thread.
         // A promised phase, and anira's code around every phase, stay checked.
         std::optional<detail::RtsanExempt> exempt;
-        if (!promised(ctx.phase)) { exempt.emplace(); }
+        if (!promises_realtime(ctx.phase)) { exempt.emplace(); }
         status = callback(&ctx, m_prepared, m_processor->desc().user_data);
     }
     if (status != ANIRA_OK) { fail(k_the_processor, ctx.phase, status); }

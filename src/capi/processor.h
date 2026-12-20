@@ -218,12 +218,13 @@ private:
     anira_processor_ctx make_ctx(anira_phase phase,
                                  const Chunk& chunk,
                                  const ProcessorFrame& frame) const noexcept ANIRA_NONBLOCKING;
-    /// The processor promised `phase` real-time: its bit is in realtime_phases.
-    bool promised(uint32_t phase) const noexcept ANIRA_NONBLOCKING;
+    /// Whether the processor promises `phase` real-time: the phase's bit is in its
+    /// realtime_phases (the processor's promise alone, not an engine's ANIRA_ENGINE_FLAG_*).
+    bool promises_realtime(uint32_t phase) const noexcept ANIRA_NONBLOCKING;
     /// Runs the processor's slot of one phase (the caller checked that it is filled) with the
     /// prepared pointer; a status that is not ANIRA_OK is recorded and returned. A phase the
-    /// processor did not promise (promised()) runs outside RealtimeSanitizer's scope
-    /// (detail::RtsanExempt around the processor's call alone), on any thread.
+    /// processor does not promise real-time (promises_realtime()) runs outside RealtimeSanitizer's
+    /// scope (detail::RtsanExempt around the processor's call alone), on any thread.
     anira_status run_phase(const anira_processor_ctx& ctx) noexcept ANIRA_NONBLOCKING;
     /// run_phase() for one of the two inference hooks; for a `timed` chunk (Chunk::m_timed)
     /// between two readings of steady_clock: `hook_ns` gets the time between them, in ns
