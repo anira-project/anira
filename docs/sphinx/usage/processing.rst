@@ -299,13 +299,14 @@ Streamed output:
 
 The entries keep ``ANIRA_NONBLOCKING``: setting a ratio above 0 is the host's decision to accept a
 wait of that share of every block on its thread. The wait follows the contract's ``driver_wait``
-(:ref:`usage-driver-wait`; on WebAssembly it spins on the pause hint: the audio worklet and the
-main thread may not block), and the wait itself runs outside RealtimeSanitizer's scope; everything
-else of the call stays checked. The non-real-time mode (``set_non_realtime``) is not this wait:
-there every collection waits for every inference, and RealtimeSanitizer reports it inside a
-nonblocking entry. Each handler's ratio is its own: several handlers on one driver thread may each
-spend their share of every block, and together more than one period. The 2.x ``blocking_ratio`` is
-this ratio: the 2.x class's blocking ``process`` is the ordinary entry.
+(:ref:`usage-driver-wait`; on WebAssembly it polls the completion word in a busy loop, without a
+CPU pause hint: the audio worklet and the main thread may not block), and the wait itself runs
+outside RealtimeSanitizer's scope; everything else of the call stays checked. The non-real-time
+mode (``set_non_realtime``) is not this wait: there every collection waits for every inference,
+and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio is its own:
+several handlers on one driver thread may each spend their share of every block, and together
+more than one period. The 2.x ``blocking_ratio`` is this ratio: the 2.x class's blocking
+``process`` is the ordinary entry.
 
 .. _usage-wait:
 
@@ -378,7 +379,8 @@ On WebAssembly the driver thread is the audio worklet or the page's main thread,
 block: ``driver_wait`` defaults to ``ANIRA_WAIT_SPIN_BACKOFF`` there (a new contract and a contract
 file without the key read it back, and TypeScript's ``driverWait`` left out sets nothing), a
 ``ANIRA_WAIT_BLOCKING`` the host sets resolves to it at prepare with an Info record, and a wait
-spins on the CPU's pause hint without a sleep.
+polls the completion word in a busy loop, without a sleep and without a CPU pause hint (anira
+issues none on WebAssembly).
 
 What the waits cost where, as the backoff probe measured them (:ref:`usage-backoff`):
 
