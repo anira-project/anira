@@ -152,7 +152,8 @@ const contextOn = (
 
 // Context.create sets the pool with the wait strategy anira::ContextConfig::threads takes: the
 // caller's, or the web's default, ANIRA_WAIT_SPIN_BACKOFF; without threads it sets nothing, and
-// the config keeps its own.
+// the config keeps its own. A wait without threads is not read either: C++ has no setter for the
+// wait alone (anira_context_config_set_threads takes both), so neither has the web.
 test('Context.create sets the threads with the web default wait unless one is given', () => {
   const calls: Array<[number, number]> = []
   contextOn(2, () => 2, { threads: 2 }, calls)
@@ -163,6 +164,7 @@ test('Context.create sets the threads with the web default wait unless one is gi
     calls
   )
   contextOn(1, () => 1, {}, calls)
+  contextOn(1, () => 1, { wait: anira_wait_strategy.ANIRA_WAIT_BLOCKING }, calls)
   assert.deepEqual(calls, [
     [2, anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF],
     [3, anira_wait_strategy.ANIRA_WAIT_BLOCKING],

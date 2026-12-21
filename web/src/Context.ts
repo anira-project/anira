@@ -11,10 +11,12 @@ export type ContextOptions = {
    */
   threads?: number | 'auto'
   /**
-   * `anira_wait_strategy`, how an idle inference thread waits for work, set with `threads`
-   * (`anira_context_config_set_threads`, as `anira::ContextConfig::threads` takes it). Default
-   * the web's, `ANIRA_WAIT_SPIN_BACKOFF`; an `ANIRA_WAIT_BLOCKING` resolves to it at create
-   * (a Wasm Worker parks on a wake word either way). Ignored without `threads`.
+   * `anira_wait_strategy`, how an idle inference thread waits for work. Applies with `threads`
+   * only: it is the second argument of `anira_context_config_set_threads`, as of
+   * `anira::ContextConfig::threads(n, wait)`, and neither C nor C++ sets the wait alone. Without
+   * `threads` it is not read, and the config keeps its own strategy (the `json`'s, or the web's
+   * default). With `threads`, default the web's, `ANIRA_WAIT_SPIN_BACKOFF`; an
+   * `ANIRA_WAIT_BLOCKING` resolves to it at create (a Wasm Worker parks on a wake word either way).
    */
   wait?: anira_wait_strategy
   /**
