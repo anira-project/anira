@@ -902,23 +902,31 @@ TEST(AbiExecution, InlineGivesWorkersStreamWithoutTheQueueTerm) {
     }
 }
 
+namespace {
+
+// The pickup margin of a pool under `wait` in milliseconds, as Core::create_session sizes it.
+double pickup_margin_ms(anira_wait_strategy wait) {
+    return std::chrono::duration<double, std::milli>(
+               anira::scheduler::InferenceThread::worst_pickup(wait))
+        .count();
+}
+
+}  // namespace
+
 // Every session whose inferences the inference threads run is sized for an idle inference thread's
 // worst pickup under the pool's wait strategy (InferenceThread::worst_pickup), once per call, as a
 // delay of a job's start (#297): a worker's, a stateful worker's (one instance) and a worker's on
-// threads the host lends the pool (a context of 0 threads, whose sessions get the same margin);
-// an inline session, whose call runs its inferences itself, for none. Host blocks of one hop, no
-// driver
-// ratio: a budget half the margin below one hop period is done inside the next call alone, and a
-// call later with the pickup, so the latency is the calculator's at the budget and the margin,
-// one host block later than the budget's alone. Under both wait strategies, each on a fresh core
-// (the pool's strategy is its first user's).
+// threads the host lends the pool (a context of 0 threads, whose sessions get the same margin); an
+// inline session, whose call runs its inferences itself, for none. Host blocks of one hop, no
+// driver ratio: a budget half the margin below one hop period is done inside the next call alone,
+// and a call later with the pickup, so the latency is the calculator's at the budget and the
+// margin, one host block later than the budget's alone. Under both wait strategies, each on a fresh
+// core (the pool's strategy is its first user's).
 TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
     constexpr double k_hop_period_ms = 1000.0 * k_block / k_rate;
     for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
         SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
-        const double margin_ms = std::chrono::duration<double, std::milli>(
-                                     anira::scheduler::InferenceThread::worst_pickup(wait))
-                                     .count();
+        const double margin_ms = pickup_margin_ms(wait);
         ASSERT_GT(margin_ms, 0.0);
         const double budget_ms = k_hop_period_ms - (margin_ms / 2.0);
         for (const bool stateful : {false, true}) {
@@ -1001,12 +1009,7 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
 // context that asks for another one later (a Warning the core writes) gets the core's margin for
 // its sessions, both ways round.
 TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
-    const auto margin_of = [](anira_wait_strategy wait) {
-        return std::chrono::duration<double, std::milli>(
-                   anira::scheduler::InferenceThread::worst_pickup(wait))
-            .count();
-    };
-    ASSERT_NE(margin_of(ANIRA_WAIT_SPIN_BACKOFF), margin_of(ANIRA_WAIT_BLOCKING))
+    ASSERT_NE(pickup_margin_ms(ANIRA_WAIT_SPIN_BACKOFF), pickup_margin_ms(ANIRA_WAIT_BLOCKING))
         << "the case tells the two strategies apart by their margins";
     for (const auto& [first, later] : {std::pair{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING},
                                        std::pair{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}}) {
@@ -1021,7 +1024,8 @@ TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
         const std::shared_ptr<anira::SessionElement> session =
             anira_test::session_of(handler.m_handler);
         ASSERT_NE(session, nullptr);
-        EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_of(first)) << "the core's strategy";
+        EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, pickup_margin_ms(first))
+            << "the core's strategy";
     }
 }
 

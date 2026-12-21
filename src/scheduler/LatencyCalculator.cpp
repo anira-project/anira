@@ -100,12 +100,11 @@ struct LargestShare {
 /// be the largest: `first`, then the first block past each multiple of `edge`. That block lies at
 /// least r past its multiple, r the smallest positive distance the progression keeps from the
 /// multiples of `edge` (first mod gcd(step, edge), or the gcd), so every stretch after the c-th has
-/// a share of at most
-/// ((c + 1) per_stretch + per_call) hop / (c edge + r), which falls as c grows; the walk stops once
-/// the largest share found, or `known` (a share found elsewhere, the range's ends), reaches that
-/// bound, which is no later than one period of the distances: about min(step, edge) / gcd(step,
-/// edge) visited blocks, never more than the range has stretches. At a weight of 1 and nothing per
-/// call every share is a quotient of exact integers.
+/// a share of at most ((c + 1) per_stretch + per_call) hop / (c edge + r), which falls as c grows;
+/// the walk stops once the largest share found, or `known` (a share found elsewhere, the range's
+/// ends), reaches that bound, which is no later than one period of the distances: about min(step,
+/// edge) / gcd(step, edge) visited blocks, never more than the range has stretches. At a weight of
+/// 1 and nothing per call every share is a quotient of exact integers.
 LargestShare largest_share(int64_t first,
                            int64_t step,
                            int64_t last,
@@ -523,7 +522,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     m_kappa = hop_periods(derived, hard, budget_ms);
     // The pickup delays a job's start, not its inference: it enters every batch's delay once and
     // leaves kappa, and with it the feasibility below, as the budget alone makes them.
-    const double pickup = hop_periods(derived, hard, std::max(pickup_ms, 0.0));
+    const double pickup = hop_periods(derived, hard, pickup_ms);
     // The resolved driver ratio of the handler's snapshot; a contract no prepare resolved (a
     // scheduler test's) may still say ANIRA_DRIVER_RATIO_AUTO, worker's 0.
     m_beta = std::max(hard.m_driver_ratio, 0.0);
@@ -848,7 +847,7 @@ double LatencyCalculator::hybrid_driver_share(const capi::Derived& derived,
                                 finest_hop(derived),
                                 static_cast<int64_t>(std::max<uint32_t>(parallel, 1)),
                                 hop_periods(derived, hard, time_ms),
-                                hop_periods(derived, hard, std::max(pickup_ms, 0.0)));
+                                hop_periods(derived, hard, pickup_ms));
 }
 
 int64_t LatencyCalculator::hybrid_delay(const capi::Derived& derived,
