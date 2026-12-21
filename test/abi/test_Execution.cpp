@@ -1108,9 +1108,9 @@ TEST(AbiExecution, EveryRowSaysThePickupMarginItsPlanIsSizedWith) {
 
 // The records print the margin a row carries: the plan report's line of every plan ("pickup
 // margin 0.100 ms", 0 for an inline plan) and a worker plan's measurement record, at a prepare and
-// for a plan add_variant brings, beside its load ("an idle inference thread's pickup of 0.100 ms
-// counted once", as hybrid's record says it); an inline plan's record names none. Under both wait
-// strategies, each set explicitly on a fresh core; the expected text is formatted from
+// for a plan add_variant brings, beside its load ("pickup margin 0.100 ms, counted once per
+// call", as hybrid's record and the session's say it); an inline plan's record names none. Under
+// both wait strategies, each set explicitly on a fresh core; the expected text is formatted from
 // worst_pickup_ms (anira_test::pickup_text), since the margins differ per platform.
 TEST(AbiExecution, TheRecordsNameThePickupMarginOfEveryPlan) {
     for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
@@ -1143,9 +1143,9 @@ TEST(AbiExecution, TheRecordsNameThePickupMarginOfEveryPlan) {
             // The prepare's plan and the added one, the add's record under its own subject.
             const std::string record =
                 "no warm-up; real-time factor 0.47 of 2 parallel inferences "
-                "(load 0.23; an idle inference thread's pickup of " +
+                "(load 0.23; pickup margin " +
                 pickup +
-                " counted once) from the explicit budget 5.000 ms: "
+                ", counted once per call) from the explicit budget 5.000 ms: "
                 "unmeasured";
             EXPECT_EQ(anira_test::count_records(collector, record.c_str(), "native"), 2U) << record;
             const anira_test::RecordCollector::Record added =

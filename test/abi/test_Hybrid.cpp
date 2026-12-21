@@ -1149,11 +1149,10 @@ TEST(AbiHybrid, TheRecordsSayHybrid) {
     const anira_test::RecordCollector::Record plan =
         anira_test::find_record(collector, "execution hybrid (load", "native");
     EXPECT_NE(plan.m_message.find("of 4 parallel inferences"), std::string::npos) << plan.m_message;
-    EXPECT_NE(
-        plan.m_message.find("collected up to 1 calls later, an idle inference thread's "
-                            "pickup of " +
-                            anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) + " counted once;"),
-        std::string::npos)
+    EXPECT_NE(plan.m_message.find("collected up to 1 calls later, pickup margin " +
+                                  anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) +
+                                  ", counted once per call;"),
+              std::string::npos)
         << plan.m_message;
     EXPECT_NE(plan.m_message.find("inline load"), std::string::npos) << plan.m_message;
     EXPECT_EQ(anira_test::count_records(collector,

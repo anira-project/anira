@@ -3063,8 +3063,8 @@ void log_plan_measurement(const std::string& subject,
                 factor.size(),
                 "real-time factor %.2f of %u parallel inferences, execution hybrid (load %.2f; "
                 "the driver thread's share %.2f against the driver ratio %.2f; a call's batch "
-                "collected up to %lld calls later, an idle inference thread's pickup of %.3f ms "
-                "counted once; inline load %.2f, the driver thread alone)",
+                "collected up to %lld calls later, pickup margin %.3f ms, counted once per call; "
+                "inline load %.2f, the driver thread alone)",
                 info.rt_factor,
                 info.rt_parallel,
                 worker_load,
@@ -3089,8 +3089,8 @@ void log_plan_measurement(const std::string& subject,
             static_cast<void>(
                 std::snprintf(factor.data(),
                               factor.size(),
-                              "real-time factor %.2f of %u %s (load %.2f; an idle inference "
-                              "thread's pickup of %.3f ms counted once)",
+                              "real-time factor %.2f of %u %s (load %.2f; pickup margin "
+                              "%.3f ms, counted once per call)",
                               info.rt_factor,
                               info.rt_parallel,
                               info.rt_parallel == 1 ? "parallel inference" : "parallel inferences",
@@ -3318,11 +3318,11 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         anira::LatencyCalculator::hop_periods(handler.m_derived, hard, session.m_budget_ms);
     if (kappa >= static_cast<double>(std::max<uint32_t>(session.m_num_instances, 1))) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                          "anira_handler_prepare: %sbudget %.3f ms, %s, an idle inference "
-                          "thread's pickup of %.3f ms once per call: %s; the pool cannot keep "
-                          "up (every hop brings %.2f hop periods of inference for %u parallel "
-                          "inference%s): latency %s samples and %u entries are sized for one "
-                          "host block's burst, and the stream will miss blocks",
+                          "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, "
+                          "counted once per call: %s; the pool cannot keep up (every hop brings "
+                          "%.2f hop periods of inference for %u parallel inference%s): latency "
+                          "%s samples and %u entries are sized for one host block's burst, and "
+                          "the stream will miss blocks",
                           mode.c_str(),
                           session.m_budget_ms,
                           budget.c_str(),
@@ -3336,8 +3336,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         return;
     }
     ANIRA_LOG_INFO(anira::log_group::k_capi,
-                   "anira_handler_prepare: %sbudget %.3f ms, %s, an idle inference thread's "
-                   "pickup of %.3f ms once per call: %s; latency %s samples, %u entries",
+                   "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, counted "
+                   "once per call: %s; latency %s samples, %u entries",
                    mode.c_str(),
                    session.m_budget_ms,
                    budget.c_str(),

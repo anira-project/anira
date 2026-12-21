@@ -227,17 +227,17 @@ cannot keep up), then the report at Info:
 
 .. code-block:: text
 
-    anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads; real-time factor 0.17 of 4 parallel inferences (load 0.04; an idle inference thread's pickup of 0.100 ms counted once): comfortable (96 % headroom)
-    anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04; an idle inference thread's pickup of 0.100 ms counted once): comfortable (96 % headroom)
-    anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms) on the inference threads; real-time factor 0.45 of 4 parallel inferences (load 0.11; an idle inference thread's pickup of 0.100 ms counted once): comfortable (89 % headroom)
-    anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms); real-time factor 0.45 of 4 parallel inferences (load 0.11; an idle inference thread's pickup of 0.100 ms counted once): comfortable (89 % headroom)
-    anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 9.100 ms (median 8.870 ms) on the inference threads; real-time factor 0.85 of 1 parallel inference (load 0.85; an idle inference thread's pickup of 0.100 ms counted once): marginal (15 % headroom); the stream may miss blocks under load
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads; real-time factor 0.17 of 4 parallel inferences (load 0.04; pickup margin 0.100 ms, counted once per call): comfortable (96 % headroom)
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04; pickup margin 0.100 ms, counted once per call): comfortable (96 % headroom)
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms) on the inference threads; real-time factor 0.45 of 4 parallel inferences (load 0.11; pickup margin 0.100 ms, counted once per call): comfortable (89 % headroom)
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms); real-time factor 0.45 of 4 parallel inferences (load 0.11; pickup margin 0.100 ms, counted once per call): comfortable (89 % headroom)
+    anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 9.100 ms (median 8.870 ms) on the inference threads; real-time factor 0.85 of 1 parallel inference (load 0.85; pickup margin 0.100 ms, counted once per call): marginal (15 % headroom); the stream may miss blocks under load
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 32 inferences (the last four 1.701-2.380 ms); the budget is their maximum, 2.380 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
-    anira_handler_prepare: plan 0 (onnxruntime, cpu): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; an idle inference thread's pickup of 0.100 ms counted once) from the explicit budget 5.000 ms: unmeasured
-    anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13; an idle inference thread's pickup of 0.100 ms counted once): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
-    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), an idle inference thread's pickup of 0.100 ms once per call: not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
-    anira_handler_prepare: budget 1.842 ms, measured (the slowest of 1 plan), an idle inference thread's pickup of 0.100 ms once per call: comfortable; latency 512 samples, 4 entries
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; pickup margin 0.100 ms, counted once per call) from the explicit budget 5.000 ms: unmeasured
+    anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13; pickup margin 0.100 ms, counted once per call): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
+    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), pickup margin 0.100 ms, counted once per call: not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
+    anira_handler_prepare: budget 1.842 ms, measured (the slowest of 1 plan), pickup margin 0.100 ms, counted once per call: comfortable; latency 512 samples, 4 entries
     anira_handler_prepare: plan report: plans 1, input slots 1, output slots 1, selected plan 0
     anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, execution worker, budget 1.842 ms (measured), pickup margin 0.100 ms, memory unified
 
@@ -270,8 +270,8 @@ level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) sho
 **A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`usage-hybrid`) a plan's record reads
 the two loads its verdict takes the worse of: the load of its ``k`` parallel inferences, as a
 worker plan's, and the driver thread's share of a block against the driver ratio. Beside them it
-prints the largest delay of a call's batch in calls, with the pickup of an idle inference thread
-it counts once per call, and the inline load, what the driver thread takes when no inference
+prints the largest delay of a call's batch in calls, with the pickup margin it counts once per
+call, and the inline load, what the driver thread takes when no inference
 thread is free; its pass ran on the preparing thread. The session's record is a worker's with the
 execution, the ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes
 one Info record of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan
@@ -280,8 +280,8 @@ needs more calls than the stream is sized for writes a Warning. Over hop 512 at 
 
 .. code-block:: text
 
-    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, an idle inference thread's pickup of 0.100 ms counted once; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
-    anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later, budget 30.000 ms, explicit, an idle inference thread's pickup of 0.100 ms once per call: unmeasured; latency 2048 samples, 16 entries
+    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, pickup margin 0.100 ms, counted once per call; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
+    anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later, budget 30.000 ms, explicit, pickup margin 0.100 ms, counted once per call: unmeasured; latency 2048 samples, 16 entries
     anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range completes two hops (host_block_max 512 samples of the anchor: 1 at most)
 
 **What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the
@@ -314,11 +314,11 @@ index and the plan's entry, and a pass of its own says that it ran beside the pl
 
 .. code-block:: text
 
-    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads, beside the playing stream; real-time factor 0.17 of 4 parallel inferences (load 0.04; an idle inference thread's pickup of 0.100 ms counted once): comfortable (96 % headroom)
-    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04; an idle inference thread's pickup of 0.100 ms counted once): comfortable (96 % headroom)
-    anira_handler_add_variant: variants[3]: plan 3 (models[0] on onnxruntime): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; an idle inference thread's pickup of 0.100 ms counted once) from the explicit budget 5.000 ms: unmeasured
-    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare) on the inference threads, beside the playing stream; real-time factor 0.45 of 4 parallel inferences (load 0.11; an idle inference thread's pickup of 0.100 ms counted once): comfortable (89 % headroom)
-    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare); real-time factor 0.45 of 4 parallel inferences (load 0.11; an idle inference thread's pickup of 0.100 ms counted once): comfortable (89 % headroom)
+    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads, beside the playing stream; real-time factor 0.17 of 4 parallel inferences (load 0.04; pickup margin 0.100 ms, counted once per call): comfortable (96 % headroom)
+    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 1.842 ms (median 1.701 ms); real-time factor 0.17 of 4 parallel inferences (load 0.04; pickup margin 0.100 ms, counted once per call): comfortable (96 % headroom)
+    anira_handler_add_variant: variants[3]: plan 3 (models[0] on onnxruntime): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; pickup margin 0.100 ms, counted once per call) from the explicit budget 5.000 ms: unmeasured
+    anira_handler_add_variant: variants[1]: plan 1 (models[0] on onnxruntime): warm-up until_stable, 6 inferences, stable; measured 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare) on the inference threads, beside the playing stream; real-time factor 0.45 of 4 parallel inferences (load 0.11; pickup margin 0.100 ms, counted once per call): comfortable (89 % headroom)
+    anira_handler_add_variant: variants[2]: plan 2 (models[0] on onnxruntime): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms, estimated from the last prepare); real-time factor 0.45 of 4 parallel inferences (load 0.11; pickup margin 0.100 ms, counted once per call): comfortable (89 % headroom)
 
 Under a processor that fills an inference hook (the last two lines) an added plan's figure is the
 engine's pass plus the hooks' times of the last prepare, since an add's pass does not call the
