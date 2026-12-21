@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
@@ -44,6 +45,7 @@
 #include "capi/handler.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RtLatch.h"
 
@@ -54,6 +56,19 @@ constexpr double k_rate = 48000.0;
 constexpr int k_wait_s = 20;  // a passing test never waits this long; an ExecuTorch CNN block
                               // takes about 0.7 s here and several seconds under a loaded runner
 constexpr const char* k_custom = "anira.v2.custom";
+
+// ---- the pickup margin -------------------------------------------------------------------------
+
+/// The pickup margin under `wait` as the records print it ("0.100 ms"): worst_pickup_ms's value,
+/// three decimals.
+inline std::string pickup_text(anira_wait_strategy wait) {
+    std::array<char, 32> text{};
+    std::snprintf(text.data(),
+                  text.size(),
+                  "%.3f ms",
+                  anira::scheduler::InferenceThread::worst_pickup_ms(wait));
+    return text.data();
+}
 
 // ---- context and handler ---------------------------------------------------------------------
 

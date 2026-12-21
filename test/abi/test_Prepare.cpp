@@ -1806,7 +1806,8 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     // The Warning names the pickup margin the session is sized for beside the budget.
     const std::string warning =
         find_record(collector, "the pool cannot keep up", "native").m_message;
-    EXPECT_NE(warning.find(", an idle inference thread's pickup of 0.100 ms once per call: "),
+    EXPECT_NE(warning.find(", an idle inference thread's pickup of " +
+                           anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) + " once per call: "),
               std::string::npos)
         << warning;
 #endif
@@ -1889,11 +1890,10 @@ TEST(AbiWarmup, AnExplicitBudgetWithoutAWarmUpIsUnmeasured) {
     EXPECT_EQ(count_records(collector, unmeasured, "native"), 1U);
     EXPECT_EQ(find_record(collector, unmeasured, "native").m_level,
               static_cast<uint32_t>(ANIRA_LOG_INFO));
-    EXPECT_EQ(count_records(collector,
-                            "budget 5.000 ms, explicit, an idle inference thread's pickup of 0.100 "
-                            "ms once per call: unmeasured; latency ",
-                            "native"),
-              1U);
+    const std::string line = "budget 5.000 ms, explicit, an idle inference thread's pickup of " +
+                             anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) +
+                             " once per call: unmeasured; latency ";
+    EXPECT_EQ(count_records(collector, line.c_str(), "native"), 1U);
 #endif
 }
 

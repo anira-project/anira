@@ -823,19 +823,22 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
         EXPECT_EQ(rows[0].rt_parallel, k_parallel);
         EXPECT_EQ(rows[0].rt_verdict, static_cast<uint32_t>(c.m_verdict)) << "no warm-up";
     }
-    // Measured verdicts, at host rates that make them certain whatever the machine: at 1e8 a hop
-    // lasts 5.12 us, and the pickup margin the driver thread's share counts once per call (0.1 ms
-    // under SPIN_BACKOFF: 19.5 hop periods) alone makes that share, one inference and one pickup
-    // per block of four hops, 4.9 blocks at least, whatever the figure (NOT_REALTIME); at 1e-3
-    // every figure is far below a hop (COMFORTABLE). The warm-up's figure is reported (the pass on
-    // the preparing thread). The session is sized for the explicit budget of 1 ns and the margin
-    // once (SessionElement::m_pickup_margin_ms): a batch done 4.9 blocks after its call, collected
-    // five calls later, 48 entries and a latency of five calls at 1e8. The margin is a time, so
-    // the rate stays moderate: at 1e12 the same 0.1 ms is 1e8 samples, a session of 390,640
+    // Measured verdicts, at host rates that make them certain whatever the machine: at the rate
+    // where the pickup margin under SPIN_BACKOFF is 1e4 samples (1e8 at 0.1 ms, 2e7 at Windows'
+    // 0.5 ms) a hop lasts 5.12 us (25.6 us), and the margin the driver thread's share counts once
+    // per call (19.5 hop periods) alone makes that share, one inference and one pickup per block of
+    // four hops, 4.9 blocks at least, whatever the figure (NOT_REALTIME); at 1e-3 every figure is
+    // far below a hop (COMFORTABLE). The warm-up's figure is reported (the pass on the preparing
+    // thread). The session is sized for the explicit budget of 1 ns and the margin once
+    // (SessionElement::m_pickup_margin_ms): a batch done 4.9 blocks after its call, collected five
+    // calls later, 48 entries and a latency of five calls at the fast rate. The margin is a time,
+    // so the rate stays moderate: at 1e12 the 0.1 ms margin is 1e8 samples, a session of 390,640
     // entries and 4 GB, which the memory killer of the Android emulator and the iOS simulator ends
     // with SIGKILL. The bounds on the session keep a later margin, or a sizing that counts it more
     // often, from growing it unnoticed.
-    for (const double rate : {1e8, 1e-3}) {
+    const double fast_rate =
+        1e7 / anira::scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF);
+    for (const double rate : {fast_rate, 1e-3}) {
         SCOPED_TRACE(rate);
         HybridEngine engine;
         Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
@@ -1145,9 +1148,11 @@ TEST(AbiHybrid, TheRecordsSayHybrid) {
     const anira_test::RecordCollector::Record plan =
         anira_test::find_record(collector, "execution hybrid (load", "native");
     EXPECT_NE(plan.m_message.find("of 4 parallel inferences"), std::string::npos) << plan.m_message;
-    EXPECT_NE(plan.m_message.find("collected up to 1 calls later, an idle inference thread's "
-                                  "pickup of 0.100 ms counted once;"),
-              std::string::npos)
+    EXPECT_NE(
+        plan.m_message.find("collected up to 1 calls later, an idle inference thread's "
+                            "pickup of " +
+                            anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) + " counted once;"),
+        std::string::npos)
         << plan.m_message;
     EXPECT_NE(plan.m_message.find("inline load"), std::string::npos) << plan.m_message;
     EXPECT_EQ(anira_test::count_records(collector,
