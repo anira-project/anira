@@ -376,8 +376,9 @@ driver thread and the inference threads:
 - **The threads.** Offering chunks wakes an inference thread asleep on the queue's semaphore under
   ``ANIRA_WAIT_BLOCKING``: the call then posts that semaphore, a system call on the host's thread,
   as every worker submission does. The inference threads run at real-time priority (Linux: FIFO
-  50): where ``k`` exceeds the cores the host's audio thread does not need, they can preempt the
-  driver thread inside its own call.
+  50; macOS and iOS: the time-constraint policy, :ref:`usage-thread-scheduling`): where ``k``
+  exceeds the cores the host's audio thread does not need, they can preempt the driver thread
+  inside its own call.
 - **The verdict** is the worse of two: a worker's of ``k`` parallel inferences, ``rt_factor / k``
   against 0.75 and 1 (``NOT_REALTIME``: even ``k`` executors cannot keep up, the stream misses), and
   the inline verdict of the driver thread's share against the driver ratio: the largest share of a
