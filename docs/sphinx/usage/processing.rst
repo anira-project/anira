@@ -304,7 +304,8 @@ CPU pause hint: the audio worklet and the main thread may not block), and the wa
 outside RealtimeSanitizer's scope. So does one more step, at any ratio: under the context's
 ``ANIRA_WAIT_BLOCKING`` (the default natively, :ref:`usage-context`) a call that submits
 inferences to the inference threads wakes the threads asleep on the job queue once, a system call
-on the driver thread, outside the scope (the wake alone); under ``ANIRA_WAIT_SPIN_BACKOFF`` the
+on the driver thread (on Apple platforms one ``semaphore_signal`` per thread woken), outside the
+scope (the wake alone); under ``ANIRA_WAIT_SPIN_BACKOFF`` the
 submit makes no system call. Everything else of the call stays checked. The non-real-time
 mode (``set_non_realtime``) is not this wait: there every collection waits for every inference,
 and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio is its own:

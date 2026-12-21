@@ -1345,9 +1345,10 @@ struct InferenceData {
  * A moodycamel::ConcurrentQueue whose jobs a detail::NativeSemaphore counts natively
  * (detail::JobQueue, #302), so that an idle inference thread under ANIRA_WAIT_BLOCKING sleeps
  * on the semaphore until a job comes, after the backoff schedule's spin (detail::spin_then_block).
- * Every enqueue releases one unit per job: an atomic add and a load while no thread sleeps there,
- * which under ANIRA_WAIT_SPIN_BACKOFF none ever does; a wake, a system call on the producer's
- * thread, when one sleeps.
+ * Every enqueue adds one unit per job at once, and a call that enqueues wakes once for all of its
+ * jobs: an atomic add and a load while no thread sleeps there, which under
+ * ANIRA_WAIT_SPIN_BACKOFF none ever does; one wake, a system call on the producer's thread (on
+ * Apple platforms one semaphore_signal per thread woken), when one sleeps.
  *
  * On WebAssembly the queue has no count: the pool's threads are Wasm Workers on the module's
  * shared memory, and an idle Worker parks on the core's wake word (memory.atomic.wait32,

@@ -64,7 +64,7 @@
  * which on Windows is one for every waiter. Linux keeps either deadline alike.
  *
  * The wake is a system call on the releasing thread, inside RealtimeSanitizer's scope here: the
- * one release a real-time thread makes to a sleeper (the host's audio thread posting jobs for an
+ * one release a real-time thread makes to a sleeper (the driver thread posting jobs for an
  * inference thread asleep on the job queue, under the pool's ANIRA_WAIT_BLOCKING) leaves the
  * scope around that wake alone, in the job queue (JobQueue.h).
  *
@@ -372,7 +372,8 @@ public:
     BasicNativeSemaphore& operator=(BasicNativeSemaphore&&) = delete;
 
     /// Adds `count` to the count and wakes as many sleeping waiters, at most as many as are
-    /// registered, in one call into the kernel: add(), then wake(). Without a registered waiter
+    /// registered, in one call into the kernel (on Apple platforms one semaphore_signal per
+    /// sleeper woken): add(), then wake(). Without a registered waiter
     /// an atomic add and a load: no lock, no system call. The caller keeps the semaphore alive
     /// until this returns (see the file's comment).
     void release(uint32_t count = 1) noexcept {
@@ -385,8 +386,9 @@ public:
     void add(uint32_t count) noexcept { m_count.fetch_add(count, std::memory_order::seq_cst); }
 
     /// The wake owed for `count` units added (add()) since the caller's last wake: as many
-    /// sleeping waiters as that, at most as many as are registered, in one call into the kernel,
-    /// and none without a registered waiter (a load). Whether it called into the kernel.
+    /// sleeping waiters as that, at most as many as are registered, in one call into the kernel
+    /// (on Apple platforms one semaphore_signal per sleeper woken), and none without a
+    /// registered waiter (a load). Whether it called into the kernel.
     bool wake(uint32_t count) noexcept {
         if (count == 0) { return false; }
         const uint32_t waiters = m_waiters.load(std::memory_order::seq_cst);

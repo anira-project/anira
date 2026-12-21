@@ -1430,7 +1430,8 @@ private:
      * @param thread_safe_struct The prepared task to enqueue
      * @param unwoken Null: the enqueue wakes a thread asleep on the queue. Otherwise the jobs the
      * caller enqueued without a wake, which an enqueued task adds to: the caller wakes once for
-     * all of them (detail::JobQueue::wake), one system call per call of the driver thread
+     * all of them (detail::JobQueue::wake), one wake per call of the driver thread (one system
+     * call; on Apple platforms one semaphore_signal per thread woken)
      * @return True if the task was enqueued, false if it was dropped
      */
     static bool enqueue_inference_or_drop(

@@ -6699,9 +6699,10 @@ export class AniraBindings {
    * wakes the threads asleep on the context's job queue once, for all of them, under the
    * pool's ANIRA_WAIT_BLOCKING (the context's default natively,
    * anira_context_config_set_threads): a system call on the driver thread while an
-   * inference thread sleeps there, made outside RealtimeSanitizer's scope (the wake
-   * alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the
-   * submit makes no system call. The wait: at a resolved driver_ratio of 0
+   * inference thread sleeps there (on Apple platforms one semaphore_signal per thread
+   * woken), made outside RealtimeSanitizer's scope (the wake alone); under
+   * ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no
+   * system call. The wait: at a resolved driver_ratio of 0
    * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
    * worker execution) the call never waits and reads no clock. Above 0, a call that
    * requests a Streamed output (shape[1] of out above 0) waits for its block from the

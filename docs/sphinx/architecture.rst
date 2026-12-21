@@ -104,8 +104,9 @@ the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two comb
 - ``ANIRA_WAIT_BLOCKING`` (the default natively) spins through the backoff schedule's immediate
   and paused looks (:ref:`usage-backoff`; a few microseconds, no sleep), then sleeps on the job
   queue's semaphore, which counts the jobs: a call that submits jobs wakes the threads asleep there
-  once (one bounded, non-blocking signal, a system call on the submitting thread, the kind audio
-  servers issue every cycle, outside RealtimeSanitizer's scope), and a job that comes right behind
+  once (one bounded, non-blocking signal, a system call on the submitting thread, on Apple
+  platforms one ``semaphore_signal`` per thread woken, the kind audio servers issue every cycle,
+  outside RealtimeSanitizer's scope), and a job that comes right behind
   the last one is taken in the spin. Almost no idle CPU (a wake-up
   every 5 ms that looks for a stop). The driver thread's ``BLOCKING`` wait for a result is the same
   wait: the spin on the result's completion word, then its semaphore.

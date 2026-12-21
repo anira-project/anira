@@ -23,8 +23,9 @@ namespace anira::detail {
  * RealtimeSanitizer's scope: the wait of an ordinary Hard entry under a driver ratio above 0 for
  * its block (Core::wait_for_chunk); the wake of the inference threads asleep on the job queue
  * (detail::JobQueue::wake: a call of the driver thread that enqueued jobs while an inference
- * thread of an ANIRA_WAIT_BLOCKING pool sleeps, #302; one system call per call), whose adds to
- * the count before it stay checked; the reset and process of an engine without
+ * thread of an ANIRA_WAIT_BLOCKING pool sleeps, #302; one wake per call: one system call, on
+ * Apple platforms one semaphore_signal per thread woken), whose adds to the count before it stay
+ * checked; the reset and process of an engine without
  * ANIRA_ENGINE_FLAG_REALTIME_SAFE that a forced inline handler runs on the driver thread
  * (Core::call_engine); and a processor phase whose bit is not in the processor's realtime_phases,
  * on whichever thread runs it (capi::ProcessorRunner::run_phase, which is ANIRA_NONBLOCKING, so

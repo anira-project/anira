@@ -12,16 +12,17 @@
  * consumer claims one before it takes one:
  * - A producer enqueues first and then adds one unit per job: no unit stands for a job that is
  *   not in the queue yet. Then it wakes the threads asleep on the semaphore, as many as it added
- *   jobs at most, in one call into the kernel, and not at all while no thread sleeps there (an
- *   atomic add and a load). A producer of several jobs in a row (the driver thread's call that
- *   forms several chunks, Core::new_data_submitted; the tickets of a hybrid call,
- *   Core::enqueue_tickets; a bulk enqueue) adds each unit at once, so that a thread awake takes
- *   it at once, and wakes once for all of them (try_enqueue_unwoken, then wake()): one system
- *   call per call of the driver thread, not one per job, which would wake threads that the first
- *   wake woke already. That wake is the one system call of the driver thread's ordinary Hard
- *   entries under the pool's ANIRA_WAIT_BLOCKING, and the one place it leaves RealtimeSanitizer's
- *   scope (wake(); the semaphore itself does not). Under the pool's ANIRA_WAIT_SPIN_BACKOFF no
- *   thread ever sleeps there.
+ *   jobs at most, in one call into the kernel (on Apple platforms one semaphore_signal per thread
+ *   woken), and not at all while no thread sleeps there (an atomic add and a load). A producer of
+ *   several jobs in a row (the driver thread's call that forms several chunks,
+ *   Core::new_data_submitted; the tickets of a hybrid call, Core::enqueue_tickets; a bulk
+ *   enqueue) adds each unit at once, so that a thread awake takes it at once, and wakes once for
+ *   all of them (try_enqueue_unwoken, then wake()): one wake per call of the driver thread, not
+ *   one per job, which would wake threads that the first wake woke already. That wake is the one
+ *   place the driver thread's ordinary Hard entries call into the kernel under the pool's
+ *   ANIRA_WAIT_BLOCKING, and the one place they leave RealtimeSanitizer's scope (wake(); the
+ *   semaphore itself does not). Under the pool's ANIRA_WAIT_SPIN_BACKOFF no thread ever sleeps
+ *   there.
  * - A consumer takes a unit (try_acquire, or a wait on the semaphore) and then dequeues; holding
  *   a unit, it finds a job: every unit was added after its job was enqueued, and every other
  *   consumer took a unit of its own before its dequeue. The dequeue is retried until it succeeds
@@ -122,9 +123,9 @@ public:
     }
 
     /// The wake owed for `count` jobs enqueued by try_enqueue_unwoken(): as many threads asleep
-    /// on the queue as that at most, in one call into the kernel, outside RealtimeSanitizer's
-    /// scope (the call alone); none, and no system call, while no thread sleeps there. Nothing
-    /// on WebAssembly.
+    /// on the queue as that at most, in one call into the kernel (on Apple platforms one
+    /// semaphore_signal per thread woken), outside RealtimeSanitizer's scope (the call alone);
+    /// none, and no system call, while no thread sleeps there. Nothing on WebAssembly.
     void wake([[maybe_unused]] size_t count) noexcept {
 #if !defined(__EMSCRIPTEN__)
         if (count == 0 || m_jobs.waiters() == 0) { return; }
@@ -134,8 +135,8 @@ public:
     }
 
     /// Enqueues `item` into the calling thread's implicit producer, allocating its blocks as
-    /// needed (false without memory, `item` left as it was), and releases its unit. Control
-    /// threads only: the drain's requeue.
+    /// needed (false without memory, `item` left as it was), adds its unit and wakes a thread
+    /// asleep on the queue (one wake for the call). Control threads only: the drain's requeue.
     bool enqueue(T&& item) {
         if (!m_queue.enqueue(std::move(item))) { return false; }
         post(1);
@@ -143,9 +144,9 @@ public:
     }
 
     /// Enqueues `count` items from `first` through `token` in one step, allocating the blocks
-    /// they need (false without memory, nothing enqueued), and releases their `count` units at
-    /// once: one add, and one wake per unit for the threads asleep on the queue at most. Control
-    /// threads only: a session's reservation (detail::reserve_capacity).
+    /// they need (false without memory, nothing enqueued), adds their `count` units at once and
+    /// wakes once for all of them: as many threads asleep on the queue as it added units at most
+    /// (wake()). Control threads only: a session's reservation (detail::reserve_capacity).
     template <class It>
     bool enqueue_bulk(const moodycamel::ProducerToken& token, It first, size_t count) {
         if (!m_queue.enqueue_bulk(token, first, count)) { return false; }
