@@ -751,21 +751,22 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_con
  * @brief How the driver thread waits for a result: the ordinary Hard entries under a
  * driver_ratio above 0, the _wait twins, the non-real-time mode of the 2.x class, the
  * warm-up pass of a prepare and of anira_handler_add_variant (on the thread that calls
- * them). ANIRA_WAIT_BLOCKING: the backoff's retries without a sleep on the chunk's
- * completion word, then asleep on the chunk's semaphore, which a completion releases
- * only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling the chunk's completion
- * word with the backoff the inference threads use, no sleep past the deadline. A call
- * that does not wait reads the completion words alone under either. A completion ends a
- * BLOCKING wait at once; a timed one ends as late as the kernel's timer allows on Linux,
- * Android and Apple platforms (the operating system's own wait: a futex, a Mach
- * semaphore), and on Windows on a high-resolution timer of the semaphore's, about half a
- * millisecond past its deadline, where a SPIN_BACKOFF wait sleeps on its session's (the
- * usage guide lists the measured limits). Default BLOCKING; SPIN_BACKOFF on WebAssembly,
- * where the driver thread (the audio worklet, the page's main thread) may not block:
- * there a BLOCKING that is set resolves to SPIN_BACKOFF when the handler is prepared,
- * with an Info record, and a wait spins without a sleep. Read at prepare only; every
- * plan slot's wait_strategy reports what the prepare resolved. The inference threads'
- * wait for work is the context's (anira_context_config_set_threads).
+ * them). ANIRA_WAIT_BLOCKING: the backoff schedule's immediate and paused looks at the
+ * chunk's completion word (no sleep), then asleep on the chunk's semaphore, which a
+ * completion releases only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling the
+ * chunk's completion word with the backoff the inference threads use, no sleep past the
+ * deadline. A call that does not wait reads the completion words alone under either. A
+ * completion ends a BLOCKING wait at once; a timed one ends as late as the kernel's
+ * timer allows on Linux, Android and Apple platforms (the operating system's own wait: a
+ * futex, a Mach semaphore), and on Windows on a high-resolution timer of the
+ * semaphore's, about half a millisecond past its deadline, where a SPIN_BACKOFF wait
+ * sleeps on its session's (the usage guide lists the measured limits). Default BLOCKING;
+ * SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's
+ * main thread) may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when
+ * the handler is prepared, with an Info record, and a wait spins without a sleep. Read
+ * at prepare only; every plan slot's wait_strategy reports what the prepare resolved.
+ * The inference threads' wait for work is the context's
+ * (anira_context_config_set_threads).
  * @param contract A Hard contract.
  * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF (the
  *        default on WebAssembly).
@@ -1081,8 +1082,9 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_create(anira_context_conf
  * @param num_threads Pool size; ANIRA_THREADS_AUTO = the library default, 0 = bring your own
  *        threads.
  * @param wait How an idle inference thread waits for work: BLOCKING (the default natively; a
- *        submit signals a sleeping inference thread, a system call on the driver thread)
- *        or SPIN_BACKOFF (the default on WebAssembly; a submit signals nothing).
+ *        call that submits inferences wakes the threads asleep on the job queue once, a
+ *        system call on the driver thread) or SPIN_BACKOFF (the default on WebAssembly; a
+ *        submit signals nothing).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown wait strategy.
  * @par Thread contract
  * [main-thread]

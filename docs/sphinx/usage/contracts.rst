@@ -547,9 +547,9 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
 - **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:
   ``"blocking"`` or ``"spin_backoff"``): how the driver thread waits for a result, under a driver
   ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
-  ``ANIRA_WAIT_BLOCKING``, the default natively, spins a few microseconds on the inference's
-  completion word and then sleeps on its semaphore, in the operating system's own wait on Linux,
-  Android and Apple platforms (a completion ends it at
+  ``ANIRA_WAIT_BLOCKING``, the default natively, spins through the backoff schedule's immediate
+  and paused looks at the inference's completion word and then sleeps on its semaphore, in the
+  operating system's own wait on Linux, Android and Apple platforms (a completion ends it at
   once, the deadline as late as the kernel's timer allows), on Windows on a high-resolution
   timer of the semaphore's, about half a millisecond past its deadline.
   ``ANIRA_WAIT_SPIN_BACKOFF`` polls the inference's completion word: natively behind the measured

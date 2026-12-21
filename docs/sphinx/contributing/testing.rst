@@ -128,10 +128,14 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
 ``desktop-tests-rtsan``
    RealtimeSanitizer over the full engine set (clang 20 or later), no suppressions: an allocation,
    lock, sleep, semaphore or stream syscall reached from an ``ANIRA_NONBLOCKING`` entry fails. The
-   library exempts three things on purpose (``detail::RtsanExempt`` in
+   library exempts four things on purpose (``detail::RtsanExempt`` in
    ``src/utils/RealtimeSanitizer.h``): the wait of an ordinary Hard entry under a driver ratio above
    0 (opened in ``Core::wait_for_chunk`` around the wait alone; the non-real-time mode's wait stays
-   checked); the ``reset`` and ``process`` of an engine without
+   checked); the wake of the inference threads asleep on the job queue, once per call that submits
+   jobs to a pool of ``ANIRA_WAIT_BLOCKING`` (opened in ``detail::JobQueue::wake`` around the
+   kernel's wake alone, which only a sleeping thread calls for; the count's adds stay checked;
+   ``AbiExecution.ASubmitWakesASleepingInferenceThreadOutsideTheScope`` proves it, and without the
+   exemption it fails); the ``reset`` and ``process`` of an engine without
    ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread (opened
    in ``Core::call_engine`` around the engine call alone; a promising engine's calls and anira's own
    code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
@@ -210,7 +214,7 @@ probe is no test and has no ctest entry; it is built with every desktop test tre
 spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
 build ships and ``blocking`` the library's ``ANIRA_WAIT_BLOCKING`` (an inference thread waiting
 for work, a driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``: the one wait of
-#302, the library schedule's immediate and paused retries and then a sleep on the job queue's
+#302, the library schedule's immediate and paused looks and then a sleep on the job queue's
 semaphore or the chunk's, ``anira::Semaphore``). ``blocking:immediate:paused`` is that wait with
 another spin, ``blocking:0:0`` the semaphore alone. ``std`` is the driver-thread wait on
 ``std::binary_semaphore`` instead,

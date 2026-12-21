@@ -93,12 +93,14 @@ looks it backs off by one schedule (``src/utils/Backoff.h``), which the driver t
 ``driver_wait`` ``ANIRA_WAIT_SPIN_BACKOFF`` (every sleep no longer than the time left to its
 deadline), the engine room's wait for a free instance of a model and anira's short spin locks
 share. ``ANIRA_WAIT_BLOCKING``, an idle inference thread's and the driver thread's alike, spins
-through the schedule's first phase and then sleeps on a semaphore instead of the second:
+through the schedule's immediate and paused looks and then sleeps on a semaphore instead of the
+sleeps:
 
-1. 16 looks at once, then 128 with a CPU pause hint before each: a few microseconds of spinning,
-   which takes a job that comes right behind the last one;
-2. then a sleep before every look, without a yield: 10, 20, 40 and 80 µs, and 100 µs from there
-   on until a job comes.
+1. The immediate and paused looks: 16 looks at once, then 128 with a CPU pause hint before each,
+   a few microseconds of spinning, no sleep, which takes a job that comes right behind the last
+   one;
+2. the sleeps: a sleep before every look, without a yield: 10, 20, 40 and 80 µs, and 100 µs from
+   there on until a job comes.
 
 The thread starts the schedule over after every job. The schedule was chosen by measurement
 (``anira_backoff_probe``, :ref:`contributing-backoff-probe`, on the build server and on five CI
@@ -527,8 +529,9 @@ so it notices a completion up to one sleep, and the platform's overshoot, late. 
 host's callback time and never a miss: every sleep ends at the wait's deadline at the latest, and
 the wait looks at the chunk before it looks at the deadline, so a chunk done in time is collected
 by that call (:ref:`usage-driver-wait`). Under ``ANIRA_WAIT_BLOCKING``, the native default, the
-driver thread spins a few microseconds on the word and then sleeps on the chunk's semaphore, which
-wakes it at the completion; on WebAssembly it spins and has no such delay.
+driver thread spins through the schedule's immediate and paused looks at the word and then sleeps
+on the chunk's semaphore, which wakes it at the completion; on WebAssembly it spins and has no such
+delay.
 
 One core, many contexts
 -----------------------

@@ -1514,7 +1514,14 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * them (anira_handler_process_multi); separate single-slot calls per stream keep the
  * streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the anchored
  * slot fills zeros on a miss) and measure the driver ratio's wait of the other call by
- * the block the last anchored call moved. The wait: at a resolved driver_ratio of 0
+ * the block the last anchored call moved. The submit: a call that submits inferences to
+ * the inference threads (worker execution, a hybrid call's shared chunks) wakes the
+ * threads asleep on the context's job queue once, for all of them, under the pool's
+ * ANIRA_WAIT_BLOCKING (the context's default natively,
+ * anira_context_config_set_threads): a system call on the driver thread while an
+ * inference thread sleeps there, made outside RealtimeSanitizer's scope (the wake
+ * alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the
+ * submit makes no system call. The wait: at a resolved driver_ratio of 0
  * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
  * worker execution) the call never waits and reads no clock. Above 0, a call that
  * requests a Streamed output (shape[1] of out above 0) waits for its block from the
@@ -1526,18 +1533,18 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * that wait, so a block the inference completes within it is delivered and not missed.
  * The wait follows the chunks' completion words by the contract's driver_wait
  * (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the
- * wait alone; the non-real-time mode's wait is not exempt), and is bounded by its
- * deadline whether or not an inference thread is inside its loop: a host thread that
- * lends itself through anira_inference_thread_execute may complete the block meanwhile
- * (on a context that starts no inference threads of its own anira_handler_prepare logs a
- * Warning for a ratio above 0). Each handler's ratio is its own: several handlers on one
- * driver thread may each spend their share of every block. The entry stays
- * ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of that share of
- * each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE) never waits: the
- * call runs the inferences it completes on the handler's own executor, after every
- * pre_process of the call and before it collects, so the block it pops is its own
- * inferences' and nothing it does reads a clock on success; it takes their time on the
- * host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler
+ * wait alone, and the submit's wake below; the non-real-time mode's wait is not exempt),
+ * and is bounded by its deadline whether or not an inference thread is inside its loop:
+ * a host thread that lends itself through anira_inference_thread_execute may complete
+ * the block meanwhile (on a context that starts no inference threads of its own
+ * anira_handler_prepare logs a Warning for a ratio above 0). Each handler's ratio is its
+ * own: several handlers on one driver thread may each spend their share of every block.
+ * The entry stays ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of
+ * that share of each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE)
+ * never waits: the call runs the inferences it completes on the handler's own executor,
+ * after every pre_process of the call and before it collects, so the block it pops is
+ * its own inferences' and nothing it does reads a clock on success; it takes their time
+ * on the host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler
  * (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks
  * to the inference threads; at a driver_ratio above 0 a call whose block is not
  * deliverable then waits for the chunks it needs, from its start, at most the ratio's
@@ -1677,10 +1684,11 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_process_multi(anira_handler* han
 /**
  * @brief Pushes one block into the input ring of the slot and submits the inferences that are
  * due; nothing is popped (anira_handler_pop_data). Never waits, whatever the
- * driver_ratio: a later call collects the inferences. Accepts a planar tensor. A Static
- * slot is refused (its single form is anira_handler_set_static_input) and so is a State
- * slot, which no Hard entry carries, so a generator (no streamed input) has no slot this
- * entry takes.
+ * driver_ratio: a later call collects the inferences. The submit wakes a sleeping
+ * inference thread as anira_handler_process's does (a system call under the pool's
+ * ANIRA_WAIT_BLOCKING). Accepts a planar tensor. A Static slot is refused (its single
+ * form is anira_handler_set_static_input) and so is a State slot, which no Hard entry
+ * carries, so a generator (no streamed input) has no slot this entry takes.
  * @param handler The handler.
  * @param in The input block of the slot, as in anira_handler_process.
  * @param slot The slot: the tensor's position in the model config's input list; a Streamed
@@ -1715,7 +1723,8 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_push_data_multi(anira_handler* h
 
 /**
  * @brief Collects the completed inferences and pops one block from the output ring of the slot;
- * on a generator the request also pulls the next inference. At a resolved driver_ratio
+ * on a generator the request also pulls the next inference, whose submit wakes a
+ * sleeping inference thread as anira_handler_process's does. At a resolved driver_ratio
  * of 0 it never waits and reads no clock; above 0 a request (shape[1] above 0) waits for
  * its block as anira_handler_process does, at most the ratio's share of the call's
  * block's period from the call's start: the pop's own request on the anchored output of

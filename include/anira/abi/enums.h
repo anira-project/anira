@@ -877,13 +877,13 @@ typedef enum anira_wait_strategy {
      */
     ANIRA_WAIT_SPIN_BACKOFF = 0,
     /**
-     * The backoff's retries at once and behind a CPU pause hint (a few microseconds, no sleep),
-     * then asleep on a semaphore: an idle inference thread on the job queue's, which counts the
-     * jobs, so that a submit signals it with a system call on the submitting thread (the driver
-     * thread) while an inference thread sleeps there; the driver thread on the chunk's, which a
-     * completion releases only for a registered waiter. The default of both waits natively (the
-     * context's and driver_wait); on WebAssembly neither the driver thread nor an inference
-     * thread blocks.
+     * The backoff schedule's immediate and paused looks (a few microseconds, no sleep), then
+     * asleep on a semaphore: an idle inference thread on the job queue's, which counts the
+     * jobs, so that a call that submits inferences wakes the threads asleep there once, a
+     * system call on the submitting thread (the driver thread, outside RealtimeSanitizer's
+     * scope); the driver thread on the chunk's, which a completion releases only for a
+     * registered waiter. The default of both waits natively (the context's and driver_wait); on
+     * WebAssembly neither the driver thread nor an inference thread blocks.
      */
     ANIRA_WAIT_BLOCKING = 1,
     ANIRA_WAIT_STRATEGY_FORCE32 = 0x7fffffff

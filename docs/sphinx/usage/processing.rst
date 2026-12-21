@@ -301,7 +301,11 @@ The entries keep ``ANIRA_NONBLOCKING``: setting a ratio above 0 is the host's de
 wait of that share of every block on its thread. The wait follows the contract's ``driver_wait``
 (:ref:`usage-driver-wait`; on WebAssembly it polls the completion word in a busy loop, without a
 CPU pause hint: the audio worklet and the main thread may not block), and the wait itself runs
-outside RealtimeSanitizer's scope; everything else of the call stays checked. The non-real-time
+outside RealtimeSanitizer's scope. So does one more step, at any ratio: under the context's
+``ANIRA_WAIT_BLOCKING`` (the default natively, :ref:`usage-context`) a call that submits
+inferences to the inference threads wakes the threads asleep on the job queue once, a system call
+on the driver thread, outside the scope (the wake alone); under ``ANIRA_WAIT_SPIN_BACKOFF`` the
+submit makes no system call. Everything else of the call stays checked. The non-real-time
 mode (``set_non_realtime``) is not this wait: there every collection waits for every inference,
 and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio is its own:
 several handlers on one driver thread may each spend their share of every block, and together
@@ -360,12 +364,12 @@ Every wait of the driver thread for an inference follows the contract's ``driver
 twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the warm-up pass of a
 ``prepare`` and of an ``add_variant``, which wait on the thread that calls them.
 
-- ``ANIRA_WAIT_BLOCKING``, the default natively: the thread spins a few microseconds on the
-  inference's completion word (the first two phases of the backoff, the idle inference threads'
-  wait for work under ``ANIRA_WAIT_BLOCKING`` too), then registers as the inference's waiter and
-  sleeps on its semaphore, which the inference thread releases when it completes the inference;
-  the wait ends at the completion or at the deadline. A semaphore is released only for a
-  registered waiter.
+- ``ANIRA_WAIT_BLOCKING``, the default natively: the thread spins through the backoff schedule's
+  immediate and paused looks at the inference's completion word (:ref:`usage-backoff`; the idle
+  inference threads' wait for work under ``ANIRA_WAIT_BLOCKING`` too), then registers as the
+  inference's waiter and sleeps on its semaphore, which the inference thread releases when it
+  completes the inference; the wait ends at the completion or at the deadline. A semaphore is
+  released only for a registered waiter.
 - ``ANIRA_WAIT_SPIN_BACKOFF``: the thread polls the inference's completion word with the backoff
   the idle inference threads use (:ref:`usage-backoff`), every sleep no longer than the time left
   to the deadline. No system call while the inference is about to complete, CPU instead. It

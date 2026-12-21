@@ -1008,7 +1008,8 @@ struct Hard {
     /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the
     /// contract file's "driver_wait"): under a driver_ratio above 0, in the _wait entries, the
     /// non-real-time mode and the warm-up passes of prepare and add_variant (on the thread that
-    /// calls them). ANIRA_WAIT_BLOCKING asleep on the inference's semaphore (a completion ends
+    /// calls them). ANIRA_WAIT_BLOCKING the backoff schedule's immediate and paused looks at the
+    /// inference's completion word (no sleep), then asleep on its semaphore (a completion ends
     /// it at once; a timed wait ends as late as the kernel's timer allows on Linux, Android and
     /// Apple platforms, and on Windows on the system timer's tick past its deadline; the usage
     /// guide lists the limits), and
@@ -4151,13 +4152,17 @@ private:
  * (Hard::driver_ratio, get_driver_ratio()) when the call requests a Streamed output, up to that
  * share of the block's period, outside RealtimeSanitizer's scope; at 0, the default under worker
  * execution, and for a push or a call that requests no Streamed output they never wait and read
- * no clock. The _wait twins wait for the inference the call needs, up to timeout_ms (0 or more,
- * or ANIRA_WAIT_FOREVER; any other negative value or NaN is ANIRA_ERROR_INVALID_ARGUMENT); they
- * are not nonblocking. A finite timeout counts from the start of the call and ends once the
- * call's block is deliverable (a call without a Streamed output: once the inferences it
- * submitted are collected); ANIRA_WAIT_FOREVER collects every inference in flight. Every such
- * wait follows the contract's Hard::driver_wait: asleep on the inference's semaphore (BLOCKING,
- * the native default) or polling with the backoff (SPIN_BACKOFF, WebAssembly's).
+ * no clock. Under the context's ANIRA_WAIT_BLOCKING (the native default) a call that submits
+ * inferences to the inference threads wakes the threads asleep on the job queue once, a system
+ * call on the driver thread, outside RealtimeSanitizer's scope (the wake alone); under
+ * ANIRA_WAIT_SPIN_BACKOFF the submit makes none. The _wait twins wait for the inference the call
+ * needs, up to timeout_ms (0 or more, or ANIRA_WAIT_FOREVER; any other negative value or NaN is
+ * ANIRA_ERROR_INVALID_ARGUMENT); they are not nonblocking. A finite timeout counts from the start
+ * of the call and ends once the call's block is deliverable (a call without a Streamed output: once
+ * the inferences it submitted are collected); ANIRA_WAIT_FOREVER collects every inference in
+ * flight. Every such wait follows the contract's Hard::driver_wait: the backoff schedule's
+ * immediate and paused looks, then asleep on the inference's semaphore (BLOCKING, the native
+ * default), or polling with the backoff (SPIN_BACKOFF, WebAssembly's).
  *
  * Every member is [main-thread] except: the Hard entries, the Static pair, reset and
  * get_available_samples, which are the driver thread's ([driver-thread], nonblocking); rt_error,
