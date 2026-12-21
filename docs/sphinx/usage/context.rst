@@ -484,10 +484,11 @@ the budget (:doc:`../logging`).
 
 What the margin does not cover is a platform's own lateness of a sleep, measured above: Linux
 outside the real-time class (about 50 µs more; the inference threads run in it where the system
-allows), the macOS image's sleeps of about 1.1 to 1.4 ms, and Windows' high-resolution timers,
-about half a millisecond. A thread of your own (:ref:`usage-own-threads`) gets the same margin, and
-when it really looks for work is your loop's: a thread you pump with ``execute()`` takes a job
-when you call it.
+allows), the macOS image's sleeps of about 1.1 to 1.4 ms (measured at
+``QOS_CLASS_USER_INTERACTIVE``, before the time-constraint policy, :ref:`usage-thread-scheduling`),
+and Windows' high-resolution timers, about half a millisecond. A thread of your own
+(:ref:`usage-own-threads`) gets the same margin, and when it really looks for work is your loop's: a
+thread you pump with ``execute()`` takes a job when you call it.
 
 The driver thread has a delay of its own, which no figure counts: under ``driver_wait``
 ``ANIRA_WAIT_SPIN_BACKOFF`` its wait for a chunk polls the completion word with the same schedule,
