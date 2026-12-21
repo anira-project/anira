@@ -30,12 +30,12 @@ The configuration
 - **Threads:** ``threads(n, wait)``. ``ANIRA_THREADS_AUTO`` (the default) is half the hardware
   threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy is
   what an idle inference thread does, and nothing else: ``ANIRA_WAIT_BLOCKING``, the default
-  natively, spins a few microseconds and then sleeps on the job queue's semaphore, so that the
-  submit that hands a sleeping thread a job wakes it, a system call on the driver thread;
-  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, backs off (:ref:`usage-backoff`) and the
-  driver thread signals nothing. A host that keeps its audio callback free of system calls sets
-  ``ANIRA_WAIT_SPIN_BACKOFF``. ``threads(n)`` keeps the configuration's strategy;
-  :doc:`../architecture` compares the two. How the driver thread waits for a result
+  natively, spins through the backoff schedule's immediate and paused looks and then sleeps on the
+  job queue's semaphore, so that a call that hands sleeping threads jobs wakes them once, a system
+  call on the driver thread; ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, backs off
+  (:ref:`usage-backoff`) and the driver thread signals nothing. A host that keeps its audio
+  callback free of system calls sets ``ANIRA_WAIT_SPIN_BACKOFF``. ``threads(n)`` sets the
+  platform's default; :doc:`../architecture` compares the two. How the driver thread waits for a result
   is the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`). The threads run at real-time
   priority where the system grants it (:ref:`usage-thread-scheduling`).
 - **Logging:** ``log_level``, ``log_drain``, ``log_queue_capacity``, ``log_flags``,
