@@ -433,10 +433,11 @@ What the latency counts for the pickup
 A session whose inferences run on the inference threads (worker execution, a stateful handler's
 included, and hybrid) is sized for an idle inference thread's worst pickup under the pool's wait
 strategy, the **pickup margin**: the backoff schedule's longest sleep, 0.1 ms, under
-``ANIRA_WAIT_SPIN_BACKOFF`` (the same on WebAssembly, whose cap is also 100 µs), one wake from the
-queue's semaphore, 0.2 ms, under ``ANIRA_WAIT_BLOCKING``. The strategy is the pool's: the first
-context's, whatever a later one asks for (one core, many contexts, below). An inline session has
-none: its call runs its inferences itself.
+``ANIRA_WAIT_SPIN_BACKOFF`` (on WebAssembly too, where an idle Worker parks on the core's wake word
+and a notify ends the park at once), one wake from the queue's semaphore, 0.2 ms, under
+``ANIRA_WAIT_BLOCKING``. The strategy is the pool's: the first context's, whatever a later one asks
+for (one core, many contexts, below). An inline session has none: its call runs its inferences
+itself.
 
 The margin is a delay of a job's start, not part of its inference time: a thread that waits idle
 picks up a call's first job up to the margin late, and a thread that is busy takes its next job as
