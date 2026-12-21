@@ -246,6 +246,13 @@ LatencyCalculator calculator_of(const capi::Derived& derived,
     return {derived, hard, c.m_n, hard.m_budget_ms, pickup_ms_of(c)};
 }
 
+// The calculator at the contract's own budget and no pickup.
+LatencyCalculator at_contract(const capi::Derived& derived,
+                              const capi::HardContract& hard,
+                              uint32_t num_instances) {
+    return {derived, hard, num_instances, hard.m_budget_ms, 0.0};
+}
+
 // The timings of the oracle (block, reference hop, inference time, driver ratio, instances,
 // pickup), each without outputs. The pickups: none, one sample, and 27, which lifts an inference
 // of 37 samples to a whole hop of 64 (an edge) and 777 past 12 hops of 64.
@@ -446,11 +453,11 @@ TEST(LatencyCalculatorClosedForm, InfeasibleConfigIsFlagged) {
                        .m_output_sizes = {64},
                        .m_pickup_samples = 0};
     capi::Derived const derived = make_derived(c);
-    EXPECT_FALSE(LatencyCalculator(derived, make_hard(c), c.m_n).is_feasible());
+    EXPECT_FALSE(at_contract(derived, make_hard(c), c.m_n).is_feasible());
     OracleCase fine = c;
     fine.m_inference_samples = 127;
     capi::Derived const fine_derived = make_derived(fine);
-    EXPECT_TRUE(LatencyCalculator(fine_derived, make_hard(fine), fine.m_n).is_feasible());
+    EXPECT_TRUE(at_contract(fine_derived, make_hard(fine), fine.m_n).is_feasible());
     // The pickup delays a job's start and takes no processor time: any pickup leaves the
     // feasibility to the inference time.
     EXPECT_TRUE(LatencyCalculator(fine_derived, make_hard(fine), fine.m_n, 127.0 / 8.0, 1000.0)
@@ -564,7 +571,7 @@ TEST(LatencyCalculatorClosedForm, LargeSmallerBufferSweepIsImmediate) {
     capi::Derived const derived = streams({1}, {1});
     capi::HardContract const host =
         hard_contract(static_cast<double>(int64_t{1} << 25), 8000.0, 1.0, 0.0, true);
-    LatencyCalculator const calculator(derived, host, 2);
+    LatencyCalculator const calculator = at_contract(derived, host, 2);
     EXPECT_EQ(calculator.get_block_hops().m_numerator, int64_t{1} << 25);
     EXPECT_EQ(calculator.get_block_hops().m_denominator, 1);
     EXPECT_TRUE(std::isfinite(calculator.get_latency_hops_smaller_buffers()));
@@ -574,7 +581,8 @@ TEST(LatencyCalculatorClosedForm, LargeSmallerBufferSweepIsImmediate) {
 TEST(LatencyCalculatorClosedForm, LatencyIsUniformInHopsAcrossOutputs) {
     // Two outputs of different hop: the float latency is P_i * Lambda for both.
     capi::Derived const derived = streams({256}, {2048, 3});
-    LatencyCalculator const calculator(derived, hard_contract(600.0, 8000.0, 7.0, 0.0), 2);
+    LatencyCalculator const calculator =
+        at_contract(derived, hard_contract(600.0, 8000.0, 7.0, 0.0), 2);
     std::vector<float> const latencies = calculator.get_output_latencies();
     ASSERT_EQ(latencies.size(), 2u);
     double const hops = calculator.get_latency_hops();
@@ -694,14 +702,14 @@ TEST(LatencyCalculatorSync, TheResultIsTheLeastCoherentFigure) {
 // (test_SessionElement's AStateOutputBesideOneStreamedOutputKeepsItsLatency).
 TEST(LatencyCalculatorClosedForm, AStateOutputDoesNotRoundTheStreamedLatency) {
     capi::HardContract const host = hard_contract(512.0, 44100.0, 20.0, 0.0);
-    LatencyCalculator const stateful(streams({2048}, {2048, 0}), host, 1);
+    LatencyCalculator const stateful = at_contract(streams({2048}, {2048, 0}), host, 1);
     EXPECT_DOUBLE_EQ(stateful.get_latency_hops(), 1.25);
     EXPECT_EQ(stateful.get_synced_output_latencies(), (std::vector<unsigned int>{2560, 0}));
-    LatencyCalculator const state_first(streams({2048}, {0, 2048}), host, 1);
+    LatencyCalculator const state_first = at_contract(streams({2048}, {0, 2048}), host, 1);
     EXPECT_EQ(state_first.get_synced_output_latencies(), (std::vector<unsigned int>{0, 2560}));
     // Two Streamed outputs of the same hop are coherent at 1.25 hops already: the
     // synchronization keeps 2560 (whole hops raised both to 4096).
-    LatencyCalculator const two_streams(streams({2048}, {2048, 2048, 0}), host, 1);
+    LatencyCalculator const two_streams = at_contract(streams({2048}, {2048, 2048, 0}), host, 1);
     EXPECT_EQ(two_streams.get_synced_output_latencies(),
               (std::vector<unsigned int>{2560, 2560, 0}));
 }
@@ -730,15 +738,15 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationBesideAStateOutput) {
 
 TEST(LatencyCalculatorClosedForm, RejectsEmptyHostBlocks) {
     capi::Derived const derived = streams({2048}, {2048});
-    EXPECT_THROW(LatencyCalculator(derived, capi::HardContract{}, 2), std::invalid_argument);
-    EXPECT_THROW(LatencyCalculator(derived, hard_contract(2048.0, 0.0, 40.0, 0.0), 2),
+    EXPECT_THROW(at_contract(derived, capi::HardContract{}, 2), std::invalid_argument);
+    EXPECT_THROW(at_contract(derived, hard_contract(2048.0, 0.0, 40.0, 0.0), 2),
                  std::invalid_argument);
 }
 
 TEST(LatencyCalculatorClosedForm, RejectsAnAnchorWithoutAStream) {
     capi::Derived derived = streams({2048}, {2048});
     derived.m_inputs[0].m_hop = 0;  // the anchor as a Static tensor
-    EXPECT_THROW(LatencyCalculator(derived, hard_contract(2048.0, 48000.0, 40.0, 0.0), 2),
+    EXPECT_THROW(at_contract(derived, hard_contract(2048.0, 48000.0, 40.0, 0.0), 2),
                  std::invalid_argument);
 }
 
@@ -754,9 +762,9 @@ TEST(LatencyCalculatorClosedForm, ThePassSizingLiesAboveTheInstantTolerance) {
     double const tolerance_ms = 1e-6 * 1000.0 * 512.0 / 48000.0;
     double const sizing_ms = LatencyCalculator::pass_sizing_ms(hard);
     EXPECT_GT(sizing_ms, tolerance_ms);
-    LatencyCalculator const at_sizing(derived, hard, 4, sizing_ms);
-    LatencyCalculator const at_microsecond(derived, hard, 4, 1e-3);
-    LatencyCalculator const below_tolerance(derived, hard, 4, tolerance_ms / 2.0);
+    LatencyCalculator const at_sizing(derived, hard, 4, sizing_ms, 0.0);
+    LatencyCalculator const at_microsecond(derived, hard, 4, 1e-3, 0.0);
+    LatencyCalculator const below_tolerance(derived, hard, 4, tolerance_ms / 2.0, 0.0);
     EXPECT_EQ(at_sizing.get_num_structs(), at_microsecond.get_num_structs());
     EXPECT_NE(below_tolerance.get_num_structs(), at_microsecond.get_num_structs())
         << "the edge the pass sizing steps over is gone";
@@ -977,11 +985,12 @@ TEST(LatencyCalculatorHybrid, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
     capi::HardContract hard = hard_contract(3.0, latent_rate, 5.0, k_beta);
     hard.m_host_block_min = 2.0;
     const double hop_period_ms = 1000.0 / latent_rate;
-    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(latent_audio, hard, 2, hop_period_ms),
-                     2.0 * 2048.0 / 4097.0)
+    EXPECT_DOUBLE_EQ(
+        LatencyCalculator::hybrid_driver_share(latent_audio, hard, 2, hop_period_ms, 0.0),
+        2.0 * 2048.0 / 4097.0)
         << "the block one audio sample past two hops, not 2/3 from whole latent samples";
     const double kappa_ms = 0.7 * hop_period_ms;
-    EXPECT_EQ(LatencyCalculator::hybrid_delay(latent_audio, hard, 2, kappa_ms), 1)
+    EXPECT_EQ(LatencyCalculator::hybrid_delay(latent_audio, hard, 2, kappa_ms, 0.0), 1)
         << "0.70 * 2048 / 4097 * 2 - 0.5 above 0; whole latent samples give none";
 }
 
@@ -1438,8 +1447,8 @@ TEST(LatencyCalculatorStep, EndsOfOneBlockAreTheFixedContract) {
             step_contract(0.25, 0.25 * (1.0 + 1e-8), step, 93.75, 1.0, 0.5);
         EXPECT_FALSE(LatencyCalculator::block_grid(derived, close).has_value());
         for (const uint32_t n : {1U, 2U}) {
-            const LatencyCalculator a(derived, fixed, n);
-            const LatencyCalculator b(derived, close, n);
+            const LatencyCalculator a = at_contract(derived, fixed, n);
+            const LatencyCalculator b = at_contract(derived, close, n);
             EXPECT_EQ(b.get_synced_output_latencies(), a.get_synced_output_latencies());
             EXPECT_EQ(b.get_num_structs(), a.get_num_structs());
             EXPECT_EQ(b.get_latency_hops_smaller_buffers(), a.get_latency_hops_smaller_buffers());
@@ -1461,12 +1470,12 @@ TEST(LatencyCalculatorStep, EndsOfOneBlockAreTheFixedContract) {
     capi::HardContract whole_samples = close_far;
     whole_samples.m_host_block_step = 0.0;
     for (const uint32_t n : {1U, 2U}) {
-        const LatencyCalculator a(derived, fixed_far, n);
-        const LatencyCalculator b(derived, close_far, n);
+        const LatencyCalculator a = at_contract(derived, fixed_far, n);
+        const LatencyCalculator b = at_contract(derived, close_far, n);
         EXPECT_EQ(b.get_synced_output_latencies(), a.get_synced_output_latencies());
         EXPECT_EQ(b.get_num_structs(), a.get_num_structs());
         EXPECT_EQ(b.get_latency_hops_smaller_buffers(), a.get_latency_hops_smaller_buffers());
-        EXPECT_GT(LatencyCalculator(derived, whole_samples, n).get_synced_output_latencies()[0],
+        EXPECT_GT(at_contract(derived, whole_samples, n).get_synced_output_latencies()[0],
                   a.get_synced_output_latencies()[0])
             << "the whole-sample grid asks more here: the case tells the two apart";
         EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, close_far, n + 1, 30.0, 0.1),
@@ -1495,8 +1504,9 @@ TEST(LatencyCalculatorStep, TheWalkOverTheWidestGridTakesAFewVisits) {
     EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, widest), 2047.0);
     const double hop_period_ms = 1000.0 * 2048.0 / 48000.0;
     for (const uint32_t k : {1U, 2U, 3U, 4U}) {
-        EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(derived, widest, k, hop_period_ms),
-                         2047.0)
+        EXPECT_DOUBLE_EQ(
+            LatencyCalculator::hybrid_driver_share(derived, widest, k, hop_period_ms, 0.0),
+            2047.0)
             << k;
         for (const double pickup_ms : {0.0, 0.004}) {
             const double kappa = LatencyCalculator::hop_periods(derived, widest, 0.01);
@@ -1544,7 +1554,7 @@ TEST(LatencyCalculatorStep, AGridItCannotRepresentIsRefused) {
               std::string::npos);
     EXPECT_NE(refusal(1e-7, 1e-7).find("too small to represent"), std::string::npos);
     EXPECT_NE(refusal(0.5, 1e-9).find("too small to represent"), std::string::npos);
-    EXPECT_THROW(LatencyCalculator(derived, step_contract(1e-7, 1.0, 1e-7, 93.75, 1.0, 0.5), 1),
+    EXPECT_THROW(at_contract(derived, step_contract(1e-7, 1.0, 1e-7, 93.75, 1.0, 0.5), 1),
                  std::invalid_argument);
 }
 
@@ -1910,7 +1920,7 @@ TEST(LatencyCalculatorStep, VaryingBlocksOnTheStepAreCoveredInline) {
         std::uniform_int_distribution<size_t> pick(0, blocks.size() - 1);
         for (const int64_t output_hop : {range.m_hop, int64_t{1}, 2 * range.m_hop, int64_t{5}}) {
             const capi::Derived derived = streams({range.m_hop}, {output_hop});
-            const LatencyCalculator sized(derived, range.contract(48000.0, 0.0, 0.5), 1, 0.0);
+            const LatencyCalculator sized(derived, range.contract(48000.0, 0.0, 0.5), 1, 0.0, 0.0);
             const unsigned int latency = sized.get_synced_output_latencies()[0];
             int64_t worst = 0;
             for (int trial = 0; trial < 20; ++trial) {

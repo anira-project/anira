@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <ratio>
 #include <thread>
 #include <utility>
 
@@ -283,6 +284,10 @@ void InferenceThread::set_ticket_claimed_seam(void (*seam)(void* context), void*
 std::chrono::nanoseconds InferenceThread::worst_pickup(anira_wait_strategy wait) noexcept {
     if (wait == ANIRA_WAIT_BLOCKING) { return k_semaphore_wake; }
     return detail::k_backoff_schedule.m_cap;
+}
+
+double InferenceThread::worst_pickup_ms(anira_wait_strategy wait) noexcept {
+    return std::chrono::duration<double, std::milli>(worst_pickup(wait)).count();
 }
 
 bool InferenceThread::any_loop_active() noexcept {

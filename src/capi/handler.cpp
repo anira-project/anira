@@ -2589,23 +2589,26 @@ int verdict_rank(anira_rt_verdict verdict) {
     }
 }
 
-// The verdict of a measured hybrid plan of inference time `time_ms`: the worse of a worker's
-// verdict of its k parallel inferences (rt_verdict_of over the time's real-time factor: the
-// stream keeps up) and the inline verdict of the driver thread's share against the resolved
-// driver ratio (inline_verdict_of over LatencyCalculator::hybrid_driver_share: the share of a
-// host block's period from a call's start to its last batch's end, its ceil(c / k) inferences on
-// the driver thread when every inference thread takes its chunk and the pickup margin
-// `pickup_ms` once, over every block of the contract's range: the host's callback keeps up).
-anira_rt_verdict hybrid_verdict_of(double time_ms,
+// The verdict of a measured hybrid plan, its row's measured time, real-time factor and parallel
+// inferences set: the worse of a worker's verdict of its k parallel inferences (rt_verdict_of
+// over the row's real-time factor: the stream keeps up) and the inline verdict of the driver
+// thread's share against the resolved driver ratio (inline_verdict_of over
+// LatencyCalculator::hybrid_driver_share: the share of a host block's period from a call's start
+// to its last batch's end, its ceil(c / k) inferences on the driver thread when every inference
+// thread takes its chunk and the pickup margin `pickup_ms` once, over every block of the
+// contract's range: the host's callback keeps up).
+anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
                                    const anira::capi::Derived& form,
                                    const anira::capi::HardContract& hard,
-                                   uint32_t parallel,
                                    double pickup_ms) {
-    const anira_rt_verdict worker =
-        rt_verdict_of(anira::LatencyCalculator::hop_periods(form, hard, time_ms), parallel);
-    const anira_rt_verdict driver = inline_verdict_of(
-        anira::LatencyCalculator::hybrid_driver_share(form, hard, parallel, time_ms, pickup_ms),
-        hard.m_driver_ratio);
+    const anira_rt_verdict worker = rt_verdict_of(info.rt_factor, info.rt_parallel);
+    const anira_rt_verdict driver =
+        inline_verdict_of(anira::LatencyCalculator::hybrid_driver_share(form,
+                                                                        hard,
+                                                                        info.rt_parallel,
+                                                                        info.measured_ms,
+                                                                        pickup_ms),
+                          hard.m_driver_ratio);
     return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
 }
 
@@ -2661,11 +2664,8 @@ void set_real_time(anira_plan_info& info,
                                   hard.m_driver_ratio));
             break;
         case ANIRA_EXECUTION_HYBRID:
-            info.rt_verdict = static_cast<uint32_t>(hybrid_verdict_of(figure->m_measured_ms,
-                                                                      derived,
-                                                                      hard,
-                                                                      info.rt_parallel,
-                                                                      pickup_ms));
+            info.rt_verdict =
+                static_cast<uint32_t>(hybrid_verdict_of(info, derived, hard, pickup_ms));
             break;
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];

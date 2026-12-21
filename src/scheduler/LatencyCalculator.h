@@ -154,48 +154,36 @@ public:
     };
 
     /**
-     * @brief Computes every quantity for one Hard contract
+     * @brief Computes every quantity for one Hard contract at a resolved inference time and
+     * pickup
      *
      * The host blocks are the contract's own, in double precision: a fractional host_block_max
-     * reaches rationalize() as the host stated it.
+     * reaches rationalize() as the host stated it. The inference time @p budget_ms is what a
+     * session is sized for (SessionElement::m_budget_ms), the measured figure of a warm-up pass
+     * under a MEASURED budget, which the contract does not hold. The pickup @p pickup_ms is the
+     * session's margin (SessionElement::m_pickup_margin_ms), a delay of every job's start that the
+     * latency counts once (@f$\tau_\mu@f$ in @f$d_m@f$), not part of @f$T@f$: it moves no
+     * feasibility and no worker verdict (a hybrid verdict counts it in the driver thread's share,
+     * hybrid_driver_share()). Both are explicit: no caller sizes without the margin unawares.
      *
      * @param derived What the validator derived for the model config: the hop and channel
      * count of every tensor, its extents (the history an input peeks at), the anchor
      * @param hard The contract's Hard half: host_block_max and host_rate (samples of the anchor's
      * stream), host_block_min (below host_block_max: the smaller-block grid applies, or the blocks
-     * of host_block_step where it is declared), the budget in ms and the resolved driver ratio
+     * of host_block_step where it is declared) and the resolved driver ratio; its budget is not
+     * read
      * @param num_instances The session's instance count, @f$n@f$ (at least 1 is used)
+     * @param budget_ms The inference time @f$T@f$ in ms
+     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none (an inline session)
      * @throws std::invalid_argument if the anchor has no stream, if host_block_max or host_rate
      * is not positive or the block too small to represent, or if a declared step's blocks share
      * no grid block_grid() can represent
      */
     LatencyCalculator(const capi::Derived& derived,
                       const capi::HardContract& hard,
-                      uint32_t num_instances);
-
-    /**
-     * @brief Computes every quantity for one Hard contract at a resolved inference time and
-     * pickup
-     *
-     * The constructor above with @p budget_ms in place of the contract's own budget: what a
-     * session is sized for (SessionElement::m_budget_ms), the measured figure of a warm-up pass
-     * under a MEASURED budget, which the contract does not hold; and with the session's pickup
-     * margin @p pickup_ms (SessionElement::m_pickup_margin_ms), a delay of every job's start that
-     * the latency counts once (@f$\tau_\mu@f$ in @f$d_m@f$), not part of @f$T@f$: it moves no
-     * real-time verdict and no feasibility.
-     *
-     * @param derived As above
-     * @param hard As above; its budget is not read
-     * @param num_instances As above
-     * @param budget_ms The inference time @f$T@f$ in ms
-     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 (the default) for none
-     * @throws std::invalid_argument as above
-     */
-    LatencyCalculator(const capi::Derived& derived,
-                      const capi::HardContract& hard,
                       uint32_t num_instances,
                       double budget_ms,
-                      double pickup_ms = 0.0);
+                      double pickup_ms);
 
     /**
      * @brief The worst-case latency in hops, @f$\Lambda@f$ (fixed host block)
@@ -450,15 +438,15 @@ public:
      * @param parallel k, the hybrid session's parallel inferences
      * @param time_ms The inference time @f$T@f$ in ms: the plan's figure (a verdict), or the
      * budget the session is sized for (SessionElement::m_budget_ms)
-     * @param pickup_ms The pickup @f$\mu@f$ in ms (SessionElement::m_pickup_margin_ms), 0 (the
-     * default) for none
+     * @param pickup_ms The pickup @f$\mu@f$ in ms (SessionElement::m_pickup_margin_ms), 0 for
+     * none
      * @return The share; 0 for an anchor without a stream
      */
     static double hybrid_driver_share(const capi::Derived& derived,
                                       const capi::HardContract& hard,
                                       uint32_t parallel,
                                       double time_ms,
-                                      double pickup_ms = 0.0);
+                                      double pickup_ms);
 
     /**
      * @brief Hybrid execution's largest delay: the calls after its own that a call's last batch
@@ -484,14 +472,14 @@ public:
      * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)
      * @param parallel k, the hybrid session's parallel inferences
      * @param time_ms The inference time @f$T@f$ in ms
-     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 (the default) for none
+     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none
      * @return The calls; 0 for an anchor without a stream
      */
     static int64_t hybrid_delay(const capi::Derived& derived,
                                 const capi::HardContract& hard,
                                 uint32_t parallel,
                                 double time_ms,
-                                double pickup_ms = 0.0);
+                                double pickup_ms);
 
     /**
      * @brief The blocks whose figures the walks over a range (inline_load_factor(),
@@ -623,6 +611,19 @@ private:
         double m_beta = 0.0;      ///< Driver ratio
         int64_t m_n = 1;          ///< Parallel processors
         int64_t m_batch_cap = 0;  ///< Batches to consider; 0 = until the bound closes
+
+        /// A time in hop periods in host blocks: times q / p.
+        double in_host_blocks(double hop_periods) const noexcept {
+            return hop_periods * static_cast<double>(m_q) / static_cast<double>(m_p);
+        }
+        /// The inference time in host blocks, @f$\tau@f$.
+        double tau() const noexcept { return in_host_blocks(m_kappa); }
+        /// The pickup in host blocks, @f$\tau_\mu@f$.
+        double tau_pickup() const noexcept { return in_host_blocks(m_pickup); }
+        /// Batch @p m's end after its call in host blocks, @f$(m+1)\tau + \tau_\mu@f$.
+        double batch_end(int64_t m) const noexcept {
+            return (static_cast<double>(m + 1) * tau()) + tau_pickup();
+        }
     };
 
     /**

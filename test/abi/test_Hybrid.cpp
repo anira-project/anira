@@ -50,7 +50,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <ratio>
 #include <span>
 #include <string>
 #include <thread>
@@ -942,7 +941,8 @@ TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
     ASSERT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      short_block,
                                                      k_parallel,
-                                                     3.5 * k_hop_period_ms),
+                                                     3.5 * k_hop_period_ms,
+                                                     session->m_pickup_margin_ms),
               2)
         << "a stamp would name the call two later";
     anira_test::DelayLine line(latency);
@@ -1130,9 +1130,11 @@ TEST(AbiHybrid, ALateHelperChunkIsAMissNotAStall) {
 // ---- the report, the records, an added variant -------------------------------------------------
 
 // The measurement record of a hybrid plan prints the load of its k parallel inferences, the
-// largest delay of a call's batch in calls and the inline load (the driver thread alone); the
+// largest delay of a call's batch in calls with the pickup margin it counts once (the pool's
+// strategy, this context's on a fresh core) and the inline load (the driver thread alone); the
 // session's record names the execution, the ratio and k; the plan line says "execution hybrid".
 TEST(AbiHybrid, TheRecordsSayHybrid) {
+    ASSERT_TRUE(anira_test::fresh_core());
     const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
     HybridEngine engine;
     Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
@@ -1143,7 +1145,9 @@ TEST(AbiHybrid, TheRecordsSayHybrid) {
     const anira_test::RecordCollector::Record plan =
         anira_test::find_record(collector, "execution hybrid (load", "native");
     EXPECT_NE(plan.m_message.find("of 4 parallel inferences"), std::string::npos) << plan.m_message;
-    EXPECT_NE(plan.m_message.find("collected up to 1 calls later"), std::string::npos)
+    EXPECT_NE(plan.m_message.find("collected up to 1 calls later, an idle inference thread's "
+                                  "pickup of 0.100 ms counted once;"),
+              std::string::npos)
         << plan.m_message;
     EXPECT_NE(plan.m_message.find("inline load"), std::string::npos) << plan.m_message;
     EXPECT_EQ(anira_test::count_records(collector,
@@ -1439,8 +1443,7 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
         SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
         ASSERT_TRUE(anira_test::fresh_core());
         const Context context(k_pool, wait);
-        const double margin_ms =
-            std::chrono::duration<double, std::milli>(InferenceThread::worst_pickup(wait)).count();
+        const double margin_ms = InferenceThread::worst_pickup_ms(wait);
         ASSERT_GT(margin_ms, 0.0);
         const double time_ms = 2.0 * k_hop_period_ms - margin_ms / 2.0;
         HybridEngine engine;
@@ -1453,12 +1456,13 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
         EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
         const anira::capi::Derived& derived = session->m_derived;
         const anira::capi::HardContract& hard = session->m_hard;
-        const anira::LatencyCalculator alone(derived, hard, k_parallel, time_ms);
+        const anira::LatencyCalculator alone(derived, hard, k_parallel, time_ms, 0.0);
         const anira::LatencyCalculator with_margin(derived, hard, k_parallel, time_ms, margin_ms);
         EXPECT_EQ(alone.get_synced_output_latencies()[0], 0U) << "the time alone fits the share";
         EXPECT_EQ(with_margin.get_synced_output_latencies()[0], k_call);
         EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), k_call) << "the margin decides";
-        EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms), 0);
+        EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms, 0.0),
+                  0);
         EXPECT_EQ(
             anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms, margin_ms),
             1);

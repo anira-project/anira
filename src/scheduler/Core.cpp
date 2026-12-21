@@ -22,7 +22,6 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <ratio>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -973,8 +972,8 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // capi::check_same_form); each request brings its own variant's count, the same value, and is
     // resolved and clamped as the session is. A hybrid session is a shared one plus the driver
     // thread's executor (below).
-    const bool one_at_a_time =
-        derived.m_stateful || !capi::uses_inference_threads(hard.m_execution);
+    const bool on_inference_threads = capi::uses_inference_threads(hard.m_execution);
+    const bool one_at_a_time = derived.m_stateful || !on_inference_threads;
     uint32_t num_instances = one_at_a_time ? 1U : bounds.m_max_instances;
     if (num_instances == ANIRA_INSTANCES_AUTO) { num_instances = resolved_auto; }
     for (engine::PlanRequest& request : requests) {
@@ -1006,24 +1005,20 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // (num_threads 0, anira_inference_thread_execute) get the same margin; the host's loop
     // decides their real pickup. A worker session has no executor added; an inline session
     // neither, and no margin: its call runs its inferences itself.
-    const auto pool_pickup_ms = [&state, &config] {
-        const anira_wait_strategy pool_wait =
-            has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait;
-        return std::chrono::duration<double, std::milli>(
-                   scheduler::InferenceThread::worst_pickup(pool_wait))
-            .count();
-    };
-    double pickup_margin_ms = 0.0;
     switch (hard.m_execution) {
         case ANIRA_EXECUTION_HYBRID:
             if (!derived.m_stateful) { num_instances += 1; }
-            pickup_margin_ms = pool_pickup_ms();
             break;
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: capi::unresolved_execution(); [[fallthrough]];
-        case ANIRA_EXECUTION_WORKER: pickup_margin_ms = pool_pickup_ms(); break;
+        case ANIRA_EXECUTION_WORKER:
         case ANIRA_EXECUTION_INLINE: break;
     }
+    const double pickup_margin_ms =
+        on_inference_threads
+            ? scheduler::InferenceThread::worst_pickup_ms(
+                  has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait)
+            : 0.0;
 
     // Each session owns one explicit producer token for the global inference
     // queue (created here, off the audio thread; destroyed with the session,
