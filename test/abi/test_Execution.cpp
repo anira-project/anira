@@ -1106,6 +1106,78 @@ TEST(AbiExecution, EveryRowSaysThePickupMarginItsPlanIsSizedWith) {
     }
 }
 
+// The records print the margin a row carries: the plan report's line of every plan ("pickup
+// margin 0.100 ms", 0 for an inline plan) and a worker plan's measurement record, at a prepare and
+// for a plan add_variant brings, beside its load ("an idle inference thread's pickup of 0.100 ms
+// counted once", as hybrid's record says it); an inline plan's record names none. Under both wait
+// strategies, each set explicitly on a fresh core; the expected text is formatted from
+// worst_pickup_ms (anira_test::pickup_text), since the margins differ per platform.
+TEST(AbiExecution, TheRecordsNameThePickupMarginOfEveryPlan) {
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        const std::string pickup = anira_test::pickup_text(wait);
+        {
+            SCOPED_TRACE("worker");
+            ASSERT_TRUE(anira_test::fresh_core());
+            const Context context(2, wait, ANIRA_LOG_INFO);
+            anira_test::RecordCollector collector;
+            RecordingEngine engine;
+            Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+            ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+                << handler.m_err.message;
+            uint32_t index = 99;
+            anira_error err = ANIRA_ERROR_INIT;
+            ASSERT_EQ(anira_handler_add_variant(handler.m_handler,
+                                                mono_stream_model().native(),
+                                                &index,
+                                                &err),
+                      ANIRA_OK)
+                << err.message;
+#ifdef ENABLE_LOGGING
+            const std::string line = "anira_handler_prepare: plan 0: variant 0, engine " +
+                                     std::string(k_custom) +
+                                     ", provider cpu, execution worker, budget 5.000 ms "
+                                     "(explicit), pickup margin " +
+                                     pickup + ", memory ";
+            EXPECT_EQ(anira_test::count_records(collector, line.c_str(), "native"), 1U) << line;
+            // The prepare's plan and the added one, the add's record under its own subject.
+            const std::string record =
+                "no warm-up; real-time factor 0.47 of 2 parallel inferences "
+                "(load 0.23; an idle inference thread's pickup of " +
+                pickup +
+                " counted once) from the explicit budget 5.000 ms: "
+                "unmeasured";
+            EXPECT_EQ(anira_test::count_records(collector, record.c_str(), "native"), 2U) << record;
+            const anira_test::RecordCollector::Record added =
+                anira_test::find_record(collector,
+                                        "anira_handler_add_variant: variants[1]: plan 1 (",
+                                        "native");
+            EXPECT_NE(added.m_message.find(record), std::string::npos) << added.m_message;
+#endif
+        }
+        {
+            SCOPED_TRACE("inline");
+            ASSERT_TRUE(anira_test::fresh_core());
+            const Context context(2, wait, ANIRA_LOG_INFO);
+            anira_test::RecordCollector collector;
+            RecordingEngine engine;
+            Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+            ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
+                << handler.m_err.message;
+#ifdef ENABLE_LOGGING
+            const std::string line = "anira_handler_prepare: plan 0: variant 0, engine " +
+                                     std::string(k_custom) +
+                                     ", provider cpu, execution inline, budget 5.000 ms "
+                                     "(explicit), pickup margin 0.000 ms, memory ";
+            EXPECT_EQ(anira_test::count_records(collector, line.c_str(), "native"), 1U) << line;
+            const anira_test::RecordCollector::Record record =
+                anira_test::find_record(collector, "execution inline (inline load", "native");
+            EXPECT_EQ(record.m_message.find("pickup"), std::string::npos) << record.m_message;
+#endif
+        }
+    }
+}
+
 // Through the ordinary entry, for host blocks of 1/4, 1, 3/2 and 4 hops: the engine runs every
 // inference the call completes, inside the call (one call in four; one; one or two; four), the
 // latency is the buffer adaptation's alone, (q - 1) / q hops, and every block is delivered.

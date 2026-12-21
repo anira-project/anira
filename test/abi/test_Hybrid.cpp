@@ -1135,7 +1135,8 @@ TEST(AbiHybrid, ALateHelperChunkIsAMissNotAStall) {
 // The measurement record of a hybrid plan prints the load of its k parallel inferences, the
 // largest delay of a call's batch in calls with the pickup margin it counts once (the pool's
 // strategy, this context's on a fresh core) and the inline load (the driver thread alone); the
-// session's record names the execution, the ratio and k; the plan line says "execution hybrid".
+// session's record names the execution, the ratio and k; the plan line says "execution hybrid"
+// and the pickup margin.
 TEST(AbiHybrid, TheRecordsSayHybrid) {
     ASSERT_TRUE(anira_test::fresh_core());
     const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
@@ -1160,8 +1161,12 @@ TEST(AbiHybrid, TheRecordsSayHybrid) {
                                         "0.50, 4 parallel inferences",
                                         "native"),
               1U);
-    EXPECT_GE(anira_test::count_records(collector, "execution hybrid, budget", "native"), 1U)
-        << "the plan line";
+    // The plan line, one per plan, names the pickup margin the row carries.
+    const std::string line = "execution hybrid, budget 30.000 ms (explicit), pickup margin " +
+                             anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) + ", memory ";
+    EXPECT_EQ(anira_test::count_records(collector, line.c_str(), "native"),
+              anira_plan_report_num_plans(anira_handler_plan_report(handler.m_handler)))
+        << line;
 #endif
 }
 

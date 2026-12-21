@@ -2349,7 +2349,8 @@ void log_slots(uint32_t plan,
 
 // The plan report as Info records of the group anira.capi, on the control thread at the end
 // of a successful prepare: a head line (the counts and the selected plan), then per plan its
-// row, its slot rows and the extensions it consumes. One record per row: a line stays
+// row (its variant, backend, execution, budget, the pickup margin it is sized with and the
+// memory kind), its slot rows and the extensions it consumes. One record per row: a line stays
 // readable and well inside the synchronous logger's 1023 characters (these records do not go
 // through the real-time queue, whose records hold 255). Nothing is logged under a runtime level
 // above Info, and nothing is compiled under ANIRA_WITH_LOGGING=OFF.
@@ -2380,7 +2381,7 @@ void log_report([[maybe_unused]] const anira_handler& handler) {
         ANIRA_LOG_INFO(
             anira::log_group::k_capi,
             "anira_handler_prepare: plan %u: variant %u, engine %s, provider %s, execution %s, "
-            "budget %.3f ms (%s), memory %s",
+            "budget %.3f ms (%s), pickup margin %.3f ms, memory %s",
             i,
             info.variant,
             engine.c_str(),
@@ -2388,6 +2389,7 @@ void log_report([[maybe_unused]] const anira_handler& handler) {
             anira::capi::execution_word(static_cast<anira_execution>(info.execution)),
             info.budget_ms,
             handler.m_contract.hard()->m_budget == ANIRA_BUDGET_MEASURED ? "measured" : "explicit",
+            info.pickup_margin_ms,
             anira::platform::memory_kind_word(static_cast<anira_memory_kind>(info.memory_kind)));
         log_slots(i, report.m_inputs[i], model.m_inputs, derived.m_inputs, "input");
         log_slots(i, report.m_outputs[i], model.m_outputs, derived.m_outputs, "output");
@@ -3001,7 +3003,8 @@ const char* rt_verdict_word(uint32_t verdict) {
 // and its median, beside the median what the processor's two inference hooks took of it when
 // the row has hook times (both are named when the processor fills either, and an added plan's
 // are marked as the estimate they are; a row without them reads as it always did), the
-// real-time factor of the plan's parallel inferences, its load and the verdict; for an inline
+// real-time factor of the plan's parallel inferences, its load, the pickup margin the row
+// carries (counted once per call, it moves no load) and the verdict; for an inline
 // plan the real-time factor, the mode and the inline load against the resolved driver ratio
 // instead, which the verdict reads; for a hybrid plan the two loads its verdict reads (the load of
 // its k parallel inferences and the driver thread's share against the driver ratio,
@@ -3078,16 +3081,19 @@ void log_plan_measurement(const std::string& subject,
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
         case ANIRA_EXECUTION_WORKER:
-            // The load of the plan's parallel inferences, which the stream carries.
+            // The load of the plan's parallel inferences, which the stream carries, and the
+            // pickup margin the latency counts once per call, as hybrid's record names it.
             load = info.rt_factor / static_cast<double>(info.rt_parallel);
             static_cast<void>(
                 std::snprintf(factor.data(),
                               factor.size(),
-                              "real-time factor %.2f of %u %s (load %.2f)",
+                              "real-time factor %.2f of %u %s (load %.2f; an idle inference "
+                              "thread's pickup of %.3f ms counted once)",
                               info.rt_factor,
                               info.rt_parallel,
                               info.rt_parallel == 1 ? "parallel inference" : "parallel inferences",
-                              load));
+                              load,
+                              info.pickup_margin_ms));
             break;
     }
     if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
@@ -3130,7 +3136,9 @@ void log_plan_measurement(const std::string& subject,
                                             ? ", estimated from the last prepare"
                                             : ""));
     }
-    std::array<char, 512> line{};
+    // As long as the synchronous logger takes (1023 characters): an added hybrid plan's record
+    // with hook times and a long subject passes 512.
+    std::array<char, 1024> line{};
     if (reused) {
         const auto age = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - measurement.m_figure.m_when);
