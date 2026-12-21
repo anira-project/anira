@@ -1806,26 +1806,20 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     if (session->m_hard.m_driver_wait == ANIRA_WAIT_BLOCKING) {
         // The one blocking wait (detail::spin_then_block, the inference threads' for work too):
         // the schedule's spin on the word (done(), not poll(): the polls seam counts SPIN_BACKOFF's
-        // looks alone), then asleep on the chunk's semaphore, in slices, so that a pool that
-        // stopped is noticed. The word decides at every wake (CompletionWord::wait_until).
-        bool stranded = false;
-        const bool done = detail::spin_then_block(
-            [&word] { return word.done(); },
-            [&word, &no_thread, &stranded](Deadline until) {
-                while (true) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= until) { return false; }
-                    if (word.wait_until(std::min(until, now + k_wait_slice))) { return true; }
-                    if (no_thread()) {
-                        stranded = true;
-                        return false;
-                    }
-                }
-            },
-            deadline,
-            schedule);
-        if (done) { return WaitOutcome::Done; }
-        return stranded ? WaitOutcome::NoThread : WaitOutcome::Deadline;
+        // looks alone), then asleep on the chunk's semaphore, in slices of k_wait_slice, so that a
+        // pool that stopped is noticed. The word decides at every wake
+        // (CompletionWord::wait_until).
+        switch (detail::spin_then_block([&word] { return word.done(); },
+                                        [&word](Deadline until) { return word.wait_until(until); },
+                                        no_thread,
+                                        deadline,
+                                        k_wait_slice,
+                                        schedule)) {
+            case detail::WaitEnd::Done: return WaitOutcome::Done;
+            case detail::WaitEnd::Stopped: return WaitOutcome::NoThread;
+            case detail::WaitEnd::Deadline: return WaitOutcome::Deadline;
+        }
+        return WaitOutcome::Deadline;
     }
     // SPIN_BACKOFF: polling the word with the backoff, nothing for a few retries, then the pause
     // hint, then a sleep per retry, every sleep no longer than the time the deadline leaves.

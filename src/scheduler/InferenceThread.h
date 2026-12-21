@@ -89,7 +89,7 @@ public:
      *                      (ANIRA_WAIT_BLOCKING natively unless set). Ignored on WebAssembly
      *                      builds, where an idle Wasm Worker parks on the wake word.
      * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()),
-     *                and whose spin (its immediate and paused retries) the blocking wait spins
+     *                and whose spin (its immediate and paused looks) the blocking wait spins
      *                before it sleeps (wait_for_job()): the library's own for every thread anira
      *                makes; the backoff probe (test/scheduler/backoff_probe.cpp) passes the one
      *                it measures.
@@ -401,10 +401,10 @@ private:
      * @brief The ANIRA_WAIT_BLOCKING wait for one job, into m_inference_data
      *
      * detail::spin_then_block: the spin of the thread's schedule (m_backoff's immediate and
-     * paused retries, a dequeue each), then asleep on the job queue's semaphore
+     * paused looks, a dequeue each), then asleep on the job queue's semaphore
      * (detail::JobQueue::wait_dequeue_until) until a job comes, which wakes the thread at once,
-     * in slices of 5 ms (a loose deadline) that end to look at should_exit(): a stop is seen
-     * within a slice, as late as the kernel's own timeout allows.
+     * in slices of 5 ms (a loose deadline) after each of which it asks should_exit(): a stop is
+     * seen within a slice, as late as the kernel's own timeout allows.
      *
      * @return True with a job dequeued; false at a stop
      */

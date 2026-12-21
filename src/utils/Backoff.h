@@ -10,9 +10,10 @@
  * with it, and so does the driver thread's wait for a chunk under the handler's driver_wait
  * ANIRA_WAIT_SPIN_BACKOFF (Core::wait_for_chunk: the ordinary entries under a driver ratio above
  * 0, a _wait twin, the non-real-time mode, a warm-up pass), every sleep clamped to the time its
- * deadline leaves (pause(limit)). The last phase sleeps, so no nonblocking path of the driver
- * thread ever waits here; a ratio and a _wait twin are the host's choice to wait. Every sleep
- * of the last phase is detail::sleep_for().
+ * deadline leaves (pause(limit)). ANIRA_WAIT_BLOCKING's two waits spin through a schedule's
+ * immediate and paused looks alone and then sleep on a semaphore (spin_then_block). The last
+ * phase sleeps, so no nonblocking path of the driver thread ever waits here; a ratio and a _wait
+ * twin are the host's choice to wait. Every sleep of the last phase is detail::sleep_for().
  *
  * On WebAssembly the last phase of a Wasm Worker (every inference thread there is one) is a
  * wait on a word nobody notifies, with the sleep's time as its timeout, instead of the yield
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <thread>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
@@ -227,47 +229,68 @@ private:
         std::min(k_backoff_schedule.m_first_sleep, k_backoff_schedule.m_cap);
 };
 
+/// How a spin_then_block() wait ended.
+enum class WaitEnd : uint8_t {
+    Done,      ///< What the wait is for came: a look, or a sleep, found it (and took it).
+    Deadline,  ///< The deadline passed first.
+    Stopped,   ///< A slice ended without it and `stopped` said the wait has nothing to wait for.
+};
+
 /**
- * @brief The one wait of ANIRA_WAIT_BLOCKING (#302): `schedule`'s spin, then a sleep on a
- * semaphore in `block`
+ * @brief The one wait of ANIRA_WAIT_BLOCKING (#302): `schedule`'s spin, then sleeps on a
+ * semaphore, slice by slice, until what the wait is for comes, the deadline passes or the wait
+ * is stopped
  *
  * Both of anira's blocking waits run it: an idle inference thread's wait for work
- * (InferenceThread, `look` a dequeue, `block` asleep on the job queue's semaphore until a job or
- * its pool's stop) and the driver thread's wait for a chunk under driver_wait
- * ANIRA_WAIT_BLOCKING (Core::wait_for_chunk, `look` the chunk's completion word, `block` asleep on
- * its semaphore until the completion or the deadline). The spin is the schedule's immediate and
- * paused retries, a look before each and one after the last, and nothing else: hot spinning, no
- * sleep (the schedule's last phase never runs here), so its length is the schedule's alone (16
- * looks at once and 128 behind a CPU pause hint, a few microseconds, for the library's). A job or
- * a completion that comes within it is taken without a system call on either side; one that comes
- * later wakes the sleeper at once, where a thread asleep in a backoff's sleep would see it only
- * when that sleep ended. The semaphore never spins itself (NativeSemaphore.h, #281): its spin
- * is this one, in front of it.
+ * (InferenceThread::wait_for_job, `look` a dequeue, `sleep` asleep on the job queue's semaphore,
+ * `stopped` its pool's stop) and the driver thread's wait for a chunk under driver_wait
+ * ANIRA_WAIT_BLOCKING (Core::wait_for_chunk, `look` the chunk's completion word, `sleep` asleep on
+ * its semaphore, `stopped` no inference thread in its loop for an explicit wait). The spin is the
+ * schedule's immediate and paused looks, a look before each and one after the last, and nothing
+ * else: hot spinning, no sleep (the schedule's last phase never runs here), so its length is the
+ * schedule's alone (16 looks at once and 128 behind a CPU pause hint, a few microseconds, for the
+ * library's). A job or a completion that comes within it is taken without a system call on
+ * either side; one that comes later wakes the sleeper at once, where a thread asleep in a
+ * backoff's sleep would see it only when that sleep ended. The semaphore never spins itself
+ * (NativeSemaphore.h, #281): its spin is this one, in front of it.
  *
- * A bounded wait reads the clock between two looks of the spin and ends there at its deadline;
- * one without a deadline (`until` the latest time_point) reads no clock in the spin.
+ * The sleeps last a slice each, the deadline's rest at most: a slice that ends without what the
+ * wait is for asks `stopped`, since what stops a wait (a pool's stop, its threads gone) is not
+ * what the semaphore counts. A bounded wait reads the clock between two looks of the spin and
+ * ends there at its deadline; one without a deadline (`until` the latest time_point) reads no
+ * clock in the spin.
  *
  * @param look One look: true when what the wait is for is there (and taken)
- * @param block The sleep after the spin, called once with `until`: true when what the wait is
- *              for came before it ended
+ * @param sleep One sleep on the semaphore until the time it is given at most: true when what the
+ *              wait is for came before it ended
+ * @param stopped Asked after a sleep that ended without it: true ends the wait (Stopped)
  * @param until The deadline; the latest time_point for none
- * @param schedule The schedule whose immediate and paused retries are the spin
- * @return Whether what the wait is for came: a look or the sleep returned true
+ * @param slice The longest one sleep lasts, so how late `stopped` is asked
+ * @param schedule The schedule whose immediate and paused looks are the spin
+ * @return Done, Deadline or Stopped
  */
-template <class Look, class Block>
-bool spin_then_block(Look&& look,
-                     Block&& block,
-                     std::chrono::steady_clock::time_point until,
-                     const BackoffSchedule& schedule = k_backoff_schedule) {
+template <class Look, class Sleep, class Stopped>
+WaitEnd spin_then_block(Look&& look,
+                        Sleep&& sleep,
+                        Stopped&& stopped,
+                        std::chrono::steady_clock::time_point until,
+                        std::chrono::steady_clock::duration slice,
+                        const BackoffSchedule& schedule = k_backoff_schedule) {
     using Clock = std::chrono::steady_clock;
     const bool bounded = until != Clock::time_point::max();
     Backoff backoff(schedule);
     while (!backoff.in_last_phase()) {
-        if (look()) { return true; }
-        if (bounded && Clock::now() >= until) { return false; }
+        if (look()) { return WaitEnd::Done; }
+        if (bounded && Clock::now() >= until) { return WaitEnd::Deadline; }
         backoff.pause();
     }
-    return look() || block(until);
+    if (look()) { return WaitEnd::Done; }
+    while (true) {
+        const Clock::time_point now = Clock::now();
+        if (now >= until) { return WaitEnd::Deadline; }
+        if (sleep(std::min(until, now + slice))) { return WaitEnd::Done; }
+        if (stopped()) { return WaitEnd::Stopped; }
+    }
 }
 
 }  // namespace anira::detail

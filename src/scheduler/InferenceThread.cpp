@@ -437,23 +437,18 @@ bool InferenceThread::wait_for_job() {
     static constexpr std::chrono::milliseconds k_exit_check_interval{5};
     bool counted = false;
     return detail::spin_then_block(
-        [this, &counted] {
-            if (m_next_inference.try_dequeue(m_inference_data)) { return true; }
-            count_wait(s_num_blocking_waits, counted);
-            return false;
-        },
-        [this](std::chrono::steady_clock::time_point /*until: none*/) {
-            while (!should_exit()) {
-                if (m_next_inference.wait_dequeue_until(
-                        m_inference_data,
-                        std::chrono::steady_clock::now() + k_exit_check_interval)) {
-                    return true;
-                }
-            }
-            return false;
-        },
-        std::chrono::steady_clock::time_point::max(),
-        m_backoff);
+               [this, &counted] {
+                   if (m_next_inference.try_dequeue(m_inference_data)) { return true; }
+                   count_wait(s_num_blocking_waits, counted);
+                   return false;
+               },
+               [this](std::chrono::steady_clock::time_point until) {
+                   return m_next_inference.wait_dequeue_until(m_inference_data, until);
+               },
+               [this] { return should_exit(); },
+               std::chrono::steady_clock::time_point::max(),
+               k_exit_check_interval,
+               m_backoff) == detail::WaitEnd::Done;
 }
 #endif
 
