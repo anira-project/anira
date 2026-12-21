@@ -142,6 +142,10 @@ const run = async () => {
       `plan ${index}: the inline verdict ${plan.rtVerdict} from the inline load ` +
         `${load.toFixed(4)} against the driver ratio 0.5`
     )
+    check(
+      plan.pickupMarginMs === 0,
+      `plan ${index}: an inline plan is sized for no pickup (pickupMarginMs ${plan.pickupMarginMs})`
+    )
   }
 
   const audio = new OfflineAudioContext(1, QUANTUM * QUANTA, RATE)
@@ -285,6 +289,15 @@ const run = async () => {
         .plans()
         .every((plan) => plan.execution === anira_execution.ANIRA_EXECUTION_WORKER),
     'auto runs the JavaScript engine on worker, though it declared ANIRA_ENGINE_FLAG_REALTIME_SAFE'
+  )
+  // A worker plan carries the pickup margin of an idle Worker, 0.1 ms on the web.
+  const margins = jsHandler
+    .planReport()
+    .plans()
+    .map((plan) => plan.pickupMarginMs)
+  check(
+    margins.length >= 1 && margins.every((margin) => margin === 0.1),
+    `a worker plan is sized for an idle Worker's pickup of 0.1 ms (pickupMarginMs ${margins})`
   )
   jsHandler.destroy()
   jsPipeline.destroy()

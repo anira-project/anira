@@ -2387,7 +2387,9 @@ public:
     /// what the warm-up measured for the plan (measured_ms, median_ms) and what the processor's
     /// own before_inference and after_inference took of it (before_inference_ms,
     /// after_inference_ms, with hook_source, an anira_hook_source, saying where the two come
-    /// from).
+    /// from), where its inferences run (execution, an anira_execution) and the pickup margin its
+    /// latency is sized with (pickup_margin_ms: an idle inference thread's worst pickup under the
+    /// pool's wait strategy for a worker or hybrid plan, 0 for an inline one).
     std::vector<anira_plan_info> plans() const {
         return detail::enumerate<anira_plan_info>(
             [this](uint32_t* count, anira_plan_info* out) {

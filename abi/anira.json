@@ -9567,7 +9567,7 @@
           "name": "anira_plan_info",
           "tier": 2,
           "struct_id": "ANIRA_STRUCT_PLAN_INFO",
-          "doc": "One plan of the report, addressed by its dense index: the variant it runs, the backend it runs on and its budget. Tier 2, struct_size first; enumerated by anira_plan_report_plans at the caller's stride. budget_ms is the budget of this one plan: under a MEASURED budget what the warm-up pass measured for it, under an EXPLICIT one the contract's figure; the Hard promise is the worst case across every plan, the session sized for the largest. The warm-up fields (warmup_iterations, warmup_outcome, measured_ms, median_ms) say what the pass measured, the hook fields (before_inference_ms, after_inference_ms, hook_source) what the processor's two inference hooks took of it, and the real-time fields (rt_factor, rt_parallel, rt_verdict) whether the plan keeps up on this machine, an estimate at prepare; the rows are read at any time after the prepare.",
+          "doc": "One plan of the report, addressed by its dense index: the variant it runs, the backend it runs on and its budget. Tier 2, struct_size first; enumerated by anira_plan_report_plans at the caller's stride. budget_ms is the budget of this one plan: under a MEASURED budget what the warm-up pass measured for it, under an EXPLICIT one the contract's figure; the Hard promise is the worst case across every plan, the session sized for the largest. The warm-up fields (warmup_iterations, warmup_outcome, measured_ms, median_ms) say what the pass measured, the hook fields (before_inference_ms, after_inference_ms, hook_source) what the processor's two inference hooks took of it, and the real-time fields (rt_factor, rt_parallel, rt_verdict) whether the plan keeps up on this machine, an estimate at prepare; pickup_margin_ms is the pickup margin the latency is sized with beside the budget. The rows are read at any time after the prepare.",
           "fields": [
             {
               "name": "struct_size",
@@ -9688,11 +9688,16 @@
               "name": "execution",
               "type": "uint32_t",
               "doc": "anira_execution: where this plan's inferences run since the last prepare: ANIRA_EXECUTION_WORKER (on an inference thread), ANIRA_EXECUTION_INLINE (on the driver thread, inside the Hard entry that completes the hop) or ANIRA_EXECUTION_HYBRID (as inline, a call's inferences shared with the inference threads, collected the calls later the latency allows), never ANIRA_EXECUTION_AUTO, which the prepare resolved to worker or inline. The handler's, the same in every row of a report and what anira_handler_get_execution answers; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."
+            },
+            {
+              "name": "pickup_margin_ms",
+              "type": "double",
+              "doc": "The pickup margin the plan's latency is sized with, in milliseconds: under ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the plan's inferences, an idle inference thread's worst pickup under the pool's wait strategy (the core's first context's, anira_context_config_set_threads), which the latency counts once per call as a delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's share. The handler's, the same in every row of a report; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."
             }
           ],
           "init": {
             "name": "ANIRA_PLAN_INFO_INIT",
-            "value": "sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO",
+            "value": "sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0",
             "doc": "No plan."
           }
         },

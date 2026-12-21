@@ -127,6 +127,16 @@ export type PlanInfo = {
    * `InferenceHandler.addVariant` adds carries it, and a removed plan's row keeps what it said.
    */
   execution: number
+  /**
+   * The pickup margin the plan's latency is sized with, in milliseconds: under
+   * `ANIRA_EXECUTION_WORKER` an idle Worker's worst pickup under the pool's wait strategy
+   * (`ANIRA_WAIT_SPIN_BACKOFF` on the web), which the latency counts once per call as a delay of a
+   * job's start beside the inference time; 0 under `ANIRA_EXECUTION_INLINE`, whose process call
+   * runs its inferences itself. It costs no throughput: `rtFactor` and the verdict leave it out.
+   * The handler's, the same in every row of a report; a plan `InferenceHandler.addVariant` adds
+   * carries it, and a removed plan's row keeps what it said.
+   */
+  pickupMarginMs: number
 }
 
 /** One slot of a plan (`anira_plan_slot`): the edge its tensor takes into the engine. */
@@ -196,11 +206,12 @@ export type PlanExtension = {
 // double of anira_plan_info at 24, its memory_kind in the tail at 44, the warm-up and
 // real-time fields behind it (the doubles at 56, 64 and 80), the state at 96 (behind
 // reserved2 at 92, with reserved3 at 100) and the hook fields behind that (the two doubles at
-// 104 and 112, their source at 120; the execution at 124 ends the record), the two int64_t of
-// anira_plan_slot's tail at 64 and 72. The rows are enumerated at these strides (the entries take
-// the caller's element size and write the fields the stride covers).
+// 104 and 112, their source at 120, the execution at 124; the pickup margin's double at 128 ends
+// the record), the two int64_t of anira_plan_slot's tail at 64 and 72. The rows are enumerated
+// at these strides (the entries take the caller's element size and write the fields the stride
+// covers).
 const PLAN_INFO = {
-  size: 128,
+  size: 136,
   variant: 4,
   engine: 8,
   provider: 12,
@@ -223,6 +234,7 @@ const PLAN_INFO_TAIL = {
   afterInferenceMs: 112,
   hookSource: 120,
   execution: 124,
+  pickupMarginMs: 128,
 }
 const PLAN_SLOT = {
   size: 80,
@@ -333,6 +345,7 @@ export class PlanReport {
         afterInferenceMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.afterInferenceMs) >>> 3],
         hookSource: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.hookSource) >>> 2],
         execution: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.execution) >>> 2],
+        pickupMarginMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.pickupMarginMs) >>> 3],
       })
     )
   }

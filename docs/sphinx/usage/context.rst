@@ -497,7 +497,10 @@ the driver thread's share). It moves a latency only where the inference time lie
 below an edge, and there by at most as many host blocks as the margin spans, rounded up: one
 wherever the margin is no longer than a host block's period (blocks of 5 samples or more at 48 kHz,
 of 24 or more under ``ANIRA_WAIT_SPIN_BACKOFF`` on Windows), more for shorter blocks. The session
-record names it beside the budget (:doc:`../logging`).
+record names it beside the budget, and every plan row carries it
+(``anira_plan_info.pickup_margin_ms``, ``PlanInfo.pickupMarginMs`` on the web; 0 for an inline
+plan), which the plan report's line and a worker or hybrid plan's record print
+(:ref:`usage-plan-report`, :doc:`../logging`).
 
 What the margin does not cover is the rest of a platform's lateness of a sleep, measured above:
 Linux outside the real-time class at the kernel's default timer slack (about 50 µs more; the
