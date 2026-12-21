@@ -2601,19 +2601,18 @@ int verdict_rank(anira_rt_verdict verdict) {
 // thread's share against the resolved driver ratio (inline_verdict_of over
 // LatencyCalculator::hybrid_driver_share: the share of a host block's period from a call's start
 // to its last batch's end, its ceil(c / k) inferences on the driver thread when every inference
-// thread takes its chunk and the pickup margin `pickup_ms` once, over every block of the
-// contract's range: the host's callback keeps up).
+// thread takes its chunk and the pickup margin the row carries (pickup_margin_ms) once, over
+// every block of the contract's range: the host's callback keeps up).
 anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
                                    const anira::capi::Derived& form,
-                                   const anira::capi::HardContract& hard,
-                                   double pickup_ms) {
+                                   const anira::capi::HardContract& hard) {
     const anira_rt_verdict worker = rt_verdict_of(info.rt_factor, info.rt_parallel);
     const anira_rt_verdict driver =
         inline_verdict_of(anira::LatencyCalculator::hybrid_driver_share(form,
                                                                         hard,
                                                                         info.rt_parallel,
                                                                         info.measured_ms,
-                                                                        pickup_ms),
+                                                                        info.pickup_margin_ms),
                           hard.m_driver_ratio);
     return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
 }
@@ -2627,15 +2626,14 @@ anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
 // the anchor's hop period (LatencyCalculator::hop_periods, the latency model's kappa), the
 // session's parallel inferences and the verdict (UNMEASURED without a measurement; under inline
 // execution the inline load against the resolved driver ratio, inline_verdict_of; under hybrid
-// execution hybrid_verdict_of, with the session's pickup margin `pickup_ms`).
+// execution hybrid_verdict_of, with the pickup margin the row carries).
 void set_real_time(anira_plan_info& info,
                    const anira::WarmupFigure* figure,
                    bool reused,
                    anira_hook_source hook_source,
                    const anira::capi::Derived& derived,
                    const anira::capi::HardContract& hard,
-                   uint32_t parallel,
-                   double pickup_ms) noexcept {
+                   uint32_t parallel) noexcept {
     info.rt_parallel = std::max<uint32_t>(parallel, 1);
     if (figure == nullptr) {
         info.warmup_iterations = 0;
@@ -2670,8 +2668,7 @@ void set_real_time(anira_plan_info& info,
                                   hard.m_driver_ratio));
             break;
         case ANIRA_EXECUTION_HYBRID:
-            info.rt_verdict =
-                static_cast<uint32_t>(hybrid_verdict_of(info, derived, hard, pickup_ms));
+            info.rt_verdict = static_cast<uint32_t>(hybrid_verdict_of(info, derived, hard));
             break;
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
@@ -2965,17 +2962,16 @@ PlanMeasurement measure_plan(anira::InferenceManager& manager,
 // real-time factor of the declared budget and no verdict; with one the figure, its hook times
 // and their source, its real-time factor and its verdict, and under a MEASURED budget the
 // figure as the plan's budget.
-// `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of),
-// `pickup_ms` the session's pickup margin (SessionElement::m_pickup_margin_ms; 0 under inline
-// execution, and read under hybrid execution alone: a worker's verdict is its load's).
+// `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of). A
+// hybrid verdict reads the pickup margin the row carries (append_plans wrote it); a worker's
+// verdict is its load's, and an inline row's margin is 0.
 void set_measurement(anira_plan_info& row,
                      const PlanMeasurement& measurement,
                      const anira::capi::Derived& form,
                      const anira::capi::HardContract& hard,
-                     uint32_t parallel,
-                     double pickup_ms) noexcept {
+                     uint32_t parallel) noexcept {
     if (measurement.m_source == PlanMeasurement::Source::None) {
-        set_real_time(row, nullptr, false, ANIRA_HOOK_SOURCE_NONE, form, hard, parallel, pickup_ms);
+        set_real_time(row, nullptr, false, ANIRA_HOOK_SOURCE_NONE, form, hard, parallel);
         return;
     }
     const anira::WarmupFigure& figure = measurement.m_figure.m_figure;
@@ -2986,8 +2982,7 @@ void set_measurement(anira_plan_info& row,
                   measurement.m_hook_source,
                   form,
                   hard,
-                  parallel,
-                  pickup_ms);
+                  parallel);
 }
 
 #ifdef ENABLE_LOGGING
@@ -3011,7 +3006,7 @@ const char* rt_verdict_word(uint32_t verdict) {
 // instead, which the verdict reads; for a hybrid plan the two loads its verdict reads (the load of
 // its k parallel inferences and the driver thread's share against the driver ratio,
 // hybrid_verdict_of) beside the mode, the largest delay of a call's batch in calls
-// (LatencyCalculator::hybrid_delay, the pickup margin `pickup_ms` once per call) and the inline
+// (LatencyCalculator::hybrid_delay, the pickup margin the row carries once per call) and the inline
 // load, what the driver thread takes when no inference thread is free. Info, and Warning for a
 // marginal or not real-time plan, so that a default run (log level Warning) shows the problem
 // without reading the report. `subject` names the entry and the plan in front of the record,
@@ -3023,8 +3018,7 @@ void log_plan_measurement(const std::string& subject,
                           const PlanMeasurement& measurement,
                           const char* pass_ran,
                           const anira::capi::Derived& form,
-                          const anira::capi::HardContract& hard,
-                          double pickup_ms) {
+                          const anira::capi::HardContract& hard) {
     // Per execution: the load the headroom is of, whether the host's callback decides the
     // verdict (it, not the stream, is what overruns) and the figure the verdict reads.
     double load = 0.0;
@@ -3055,7 +3049,7 @@ void log_plan_measurement(const std::string& subject,
                                                               hard,
                                                               info.rt_parallel,
                                                               time_ms,
-                                                              pickup_ms);
+                                                              info.pickup_margin_ms);
             load = std::max(worker_load, driver_share);
             callback_decides = verdict_rank(inline_verdict_of(driver_share, hard.m_driver_ratio)) >=
                                verdict_rank(rt_verdict_of(info.rt_factor, info.rt_parallel));
@@ -3071,12 +3065,13 @@ void log_plan_measurement(const std::string& subject,
                 worker_load,
                 driver_share,
                 hard.m_driver_ratio,
-                static_cast<long long>(anira::LatencyCalculator::hybrid_delay(form,
-                                                                              hard,
-                                                                              info.rt_parallel,
-                                                                              time_ms,
-                                                                              pickup_ms)),
-                pickup_ms,
+                static_cast<long long>(
+                    anira::LatencyCalculator::hybrid_delay(form,
+                                                           hard,
+                                                           info.rt_parallel,
+                                                           time_ms,
+                                                           info.pickup_margin_ms)),
+                info.pickup_margin_ms,
                 inline_load_of(info.rt_factor, form, hard)));
             break;
         }
@@ -3226,8 +3221,7 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
             measurements[i],
             on_driver_thread ? "on the preparing thread" : "on the inference threads",
             handler.m_derived,
-            hard,
-            session.m_pickup_margin_ms);
+            hard);
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
         // A pass that did not settle said so at the prepare that ran it; a reuse does not.
         if (info.warmup_outcome == ANIRA_WARMUP_OUTCOME_CAPPED) {
@@ -4175,8 +4169,7 @@ BuildOutcome build_handler(anira_handler& handler,
                         figures.m_measurements[plan],
                         prepared,
                         prepared_hard,
-                        parallel_of(session, loaded_of(session, plan)),
-                        session.m_pickup_margin_ms);
+                        parallel_of(session, loaded_of(session, plan)));
     }
     // The report of this prepare: the handler's first report object, which unprepare emptied
     // (a handler's first prepare makes it).
@@ -4276,8 +4269,7 @@ BuildOutcome build_handler(anira_handler& handler,
                             measurement,
                             prepared,
                             prepared_hard,
-                            parallel_of(session, loaded_of(session, plan)),
-                            session.m_pickup_margin_ms);
+                            parallel_of(session, loaded_of(session, plan)));
             report.m_plans[plan] = row;
         }
         // The session again, sized for what the pass measured (an explicit budget sizes it as
@@ -4674,8 +4666,7 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                                  ? "on the calling thread, beside the playing stream"
                                  : "on the inference threads, beside the playing stream",
                              handler.m_derived,
-                             hard,
-                             live.m_pickup_margin_ms);
+                             hard);
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
         switch (hard.m_execution) {
             case ANIRA_EXECUTION_INLINE:
@@ -4921,8 +4912,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                         figures.m_measurements[plan],
                         handler.m_derived,
                         hard,
-                        parallel_of(built, loaded_of(built, plan)),
-                        built.m_pickup_margin_ms);
+                        parallel_of(built, loaded_of(built, plan)));
     };
     for (uint32_t plan = 0; plan < num_plans; ++plan) { set_row(plan); }
 
