@@ -634,7 +634,12 @@ inline uint32_t semaphore_waits(const anira::SessionElement& session) {
 /// bystanders landed calls; and under worker execution at a driver ratio above 0 calls took the
 /// ratio's wait and waited the way the resolved driver_wait says (unset: the platform's default;
 /// where the driver thread may not block, BLOCKING resolves to SPIN_BACKOFF): polling no word
-/// under BLOCKING, polling a chunk's word and asleep on none under SPIN_BACKOFF. A BLOCKING wait
+/// under BLOCKING, asleep on none under SPIN_BACKOFF. That a SPIN_BACKOFF wait polls a chunk's
+/// word is said of the whole run, not of each shape: a wait whose chunk is done when it starts
+/// polls nothing, and a quarter hop's waits mostly meet their chunks done (about a thousand polls
+/// in 4096 calls on an idle machine, none at all on a loaded one, where the woken inference thread
+/// of a BLOCKING pool can finish every chunk first), while a shape of a hop or more polls some
+/// hundred thousand times. A BLOCKING wait
 /// spins on the word before it sleeps (detail::spin_then_block, #302) and the pass-through takes
 /// no time, so whether one of the run's waits reaches the chunk's semaphore is timing alone and
 /// nothing is said of it (test_Wait sleeps there by construction). Under hybrid execution (#260) a
@@ -647,6 +652,7 @@ void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& mete
     const bool waits = run.m_execution == ANIRA_EXECUTION_WORKER && run.m_driver_ratio > 0.0;
     const bool spins = anira::capi::resolved_driver_wait(run.m_driver_wait.value_or(
                            anira::capi::k_default_wait)) == ANIRA_WAIT_SPIN_BACKOFF;
+    const uint32_t run_polls = anira::CompletionWord::polls();
     for (const BlockShape& shape : block_shapes()) {
         SCOPED_TRACE(shape.m_name);
         ASSERT_EQ(handler.prepare(run_contract(shape, run)), ANIRA_OK) << handler.m_err.message;
@@ -691,12 +697,14 @@ void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& mete
             EXPECT_GT(handler.m_handler->m_manager->ratio_waits(), ratio_waits)
                 << "no call took the ratio's wait";
             if (spins) {
-                EXPECT_NE(anira::CompletionWord::polls(), polls) << "no wait polled a word";
                 EXPECT_EQ(semaphore_waits(*session), sleeps) << "a spinning wait slept";
             } else {
                 EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polled";
             }
         }
+    }
+    if (waits && spins) {
+        EXPECT_NE(anira::CompletionWord::polls(), run_polls) << "no wait of the run polled a word";
     }
 }
 
