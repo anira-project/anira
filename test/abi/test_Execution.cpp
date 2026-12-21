@@ -1565,15 +1565,17 @@ TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
     }
 }
 
-// A BLOCKING ratio wait that outlasts its spin sleeps on the chunk's semaphore, outside the scope
-// (#302): worker execution at a ratio of 0.5 under driver_wait BLOCKING, one hop per call, and an
-// engine whose every inference takes 1 ms on the inference thread (a busy wait, far past the
-// backoff schedule's few microseconds of looks and well inside the wait's share of the 10.7 ms
-// block), so a call's wait for its chunk runs through the spin and sleeps. Calls took the ratio's
-// wait, at least half of them slept on a chunk's semaphore (every one does on an idle machine),
-// and none polled a word; under RealtimeSanitizer the whole entry but that wait is inside the
-// scope, and nothing is reported. drive_every_shape says nothing of
-// whether a run's BLOCKING waits sleep (the pass-through takes no time); this case does.
+// A BLOCKING ratio wait whose chunk is not done when its spin ends sleeps on the chunk's semaphore,
+// outside the scope (#302): worker execution at a ratio of 0.5 under driver_wait BLOCKING, four
+// hops per call (the wait's share is 21 ms), on an engine whose gate holds every inference (the
+// session's latency is 0: each call needs the chunks it forms itself). Before each call nothing is
+// in flight and the gate is closed; a second thread opens it once a chunk's semaphore counts a
+// wait, or once the call returned without one. No chunk of the call can be done before the gate
+// opens, so its wait cannot end in the spin, and every call slept on a chunk's semaphore (unless
+// the deadline passed inside the spin, 21 ms after the call began: not on a machine that runs the
+// suite). The calls took the ratio's wait and polled no word; under RealtimeSanitizer the whole
+// entry but that wait is inside the scope, and nothing is reported. drive_every_shape says nothing
+// of whether a run's BLOCKING waits sleep (the pass-through takes no time); this case does.
 TEST(AbiExecution, ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope) {
     ASSERT_TRUE(anira_test::fresh_core());
     const Context context(2);
@@ -1582,16 +1584,21 @@ TEST(AbiExecution, ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope) {
     anira::Pipeline pipeline;
     anira_test::add_engine(pipeline.native(), engine.engine());
     anira_test::RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
-    const anira_test::BlockShape one_hop{.m_name = "one hop",
-                                         .m_min = k_block,
-                                         .m_max = k_block,
-                                         .m_blocks = {k_block}};
-    ASSERT_EQ(handler.prepare(anira_test::run_contract(one_hop,
+    constexpr int k_hops = 4;
+    constexpr size_t k_call_block = k_hops * k_block;
+    const anira_test::BlockShape four_hops{.m_name = "four hops",
+                                           .m_min = k_call_block,
+                                           .m_max = k_call_block,
+                                           .m_blocks = {k_call_block}};
+    ASSERT_EQ(handler.prepare(anira_test::run_contract(four_hops,
                                                        {.m_execution = ANIRA_EXECUTION_WORKER,
                                                         .m_driver_ratio = 0.5,
-                                                        .m_driver_wait = ANIRA_WAIT_BLOCKING})),
+                                                        .m_driver_wait = ANIRA_WAIT_BLOCKING,
+                                                        .m_budget_ms = 1.0})),
               ANIRA_OK)
         << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U)
+        << "a call would need a chunk of an earlier call, done before it waits";
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
@@ -1599,27 +1606,45 @@ TEST(AbiExecution, ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope) {
         GTEST_SKIP() << "the prepare resolved BLOCKING to SPIN_BACKOFF: the driver thread may not "
                         "block here (WebAssembly)";
     }
-    engine.set_delay(std::chrono::milliseconds(1));
     const uint64_t ratio_waits = handler.m_handler->m_manager->ratio_waits();
-    const uint32_t sleeps = anira_test::semaphore_waits(*session);
     const uint32_t polls = anira::CompletionWord::polls();
-    std::vector<float> block(k_block, 0.25F);
+    std::vector<float> block(k_call_block, 0.25F);
     const std::array<float*, 1> planes{block.data()};
     const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
-    constexpr int k_calls = 64;
+    constexpr int k_calls = 32;
     for (int call = 0; call < k_calls; ++call) {
+        SCOPED_TRACE(call);
+        const int exits = engine.m_exits.load();
+        const uint32_t sleeps = anira_test::semaphore_waits(*session);
+        engine.close_gate();
+        std::atomic<bool> returned{false};
+        std::thread opener([&] {
+            while (!returned.load() && anira_test::semaphore_waits(*session) == sleeps) {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+            engine.open_gate();
+        });
         size_t delivered = 0;
         const anira_status status =
             anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+        returned.store(true);
+        opener.join();
         EXPECT_FALSE(ANIRA_FAILED(status)) << status;
+        EXPECT_GT(anira_test::semaphore_waits(*session), sleeps)
+            << "the call's BLOCKING wait did not sleep on a chunk's semaphore";
+        // Nothing in flight before the next call: its four inferences left the engine.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (engine.m_exits.load() < exits + k_hops &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        ASSERT_GE(engine.m_exits.load(), exits + k_hops) << "the call's inferences never ran";
     }
-    engine.set_delay(std::chrono::microseconds(0));
-    EXPECT_GT(handler.m_handler->m_manager->ratio_waits(), ratio_waits)
-        << "no call took the ratio's wait";
-    // Every call's wait outlasts its spin; half of them is the margin for a machine whose
-    // inference thread falls behind, which a wait that sleeps to its deadline still counts.
-    EXPECT_GE(anira_test::semaphore_waits(*session) - sleeps, static_cast<uint32_t>(k_calls / 2))
-        << "BLOCKING waits that outlasted their spin did not sleep on a chunk's semaphore";
+    EXPECT_EQ(engine.m_gate_timeouts.load(), 0);
+    EXPECT_EQ(handler.m_handler->m_manager->ratio_waits() - ratio_waits,
+              static_cast<uint64_t>(k_calls))
+        << "a call did not take the ratio's wait";
     EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polled";
 }
 

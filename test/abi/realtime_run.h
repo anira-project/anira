@@ -71,7 +71,7 @@ inline constexpr const char* k_realtime_engine_id = "org.anira.test.realtime";
 /// A C engine that keeps ANIRA_ENGINE_FLAG_REALTIME_SAFE: process is the pass-through
 /// (passthrough(): the stream, the Static input into the Static output, the State pair's input
 /// half into its output half) and reset does nothing; both count their calls, and nothing else
-/// but process's delay, when a case sets one (set_delay).
+/// but process's wait at a closed gate, when a case closes it (close_gate).
 /// ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL, so run_model() names it by an entry without a source.
 /// Declared before the handler that runs it.
 class RealtimeEngine {
@@ -106,19 +106,22 @@ public:
         m_own_waits.store(true);
     }
 
-    /// Every later call takes `delay` before its pass-through, a busy wait on the clock, so that
-    /// a wait of the driver thread for its chunk outlasts the backoff's spin: for a handler on
-    /// worker execution, whose calls run on the inference threads (on the session's own executor,
-    /// the State pair makes it stateful). 0, the default, takes none.
-    void set_delay(std::chrono::microseconds delay) const noexcept {
-        m_delay_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count());
-    }
+    /// While the gate is closed, every call waits in process, before its pass-through, until
+    /// open_gate(), at most k_wait_s (m_gate_timeouts counts a wait that ran out): no chunk can
+    /// be done before the case opens it, so a wait of the driver thread for one cannot end in its
+    /// spin. For a handler on worker execution, whose calls run on the inference threads (on the
+    /// session's own executor: the State pair makes it stateful). The wait sleeps outside
+    /// RealtimeSanitizer's scope. Open until closed.
+    void close_gate() const noexcept { m_gate_closed.store(true); }
+    void open_gate() const noexcept { m_gate_closed.store(false); }
 
     // What the callbacks count through their user data: mutable, so that a const engine counts.
     mutable std::atomic<int> m_calls{0};
     mutable std::atomic<int> m_resets{0};
     mutable std::atomic<int> m_shared_entered{0};  ///< calls on a shared slot
     mutable std::atomic<int> m_own_timeouts{0};    ///< armed waits that ran out at k_wait_s
+    mutable std::atomic<int> m_exits{0};           ///< calls that returned from process
+    mutable std::atomic<int> m_gate_timeouts{0};   ///< gate waits that ran out at k_wait_s
 
 private:
     static anira_status ANIRA_CALL process_slot(const anira_engine_ctx* ctx,
@@ -126,20 +129,28 @@ private:
                                                 void* user_data) noexcept {
         const auto* self = static_cast<const RealtimeEngine*>(user_data);
         self->m_calls.fetch_add(1);
-        self->take_the_delay();
+        self->wait_at_the_gate();
         if ((ctx->flags & ANIRA_ENGINE_CALL_OWN_EXECUTOR) == 0U) {
             self->m_shared_entered.fetch_add(1);
         } else if (self->m_own_waits.exchange(false)) {
             self->wait_for_a_shared_call();
         }
-        return passthrough(*ctx);
+        const anira_status status = passthrough(*ctx);
+        self->m_exits.fetch_add(1);
+        return status;
     }
 
-    void take_the_delay() const noexcept {
-        const int64_t delay = m_delay_ns.load();
-        if (delay <= 0) { return; }
-        const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(delay);
-        while (std::chrono::steady_clock::now() < until) {}
+    void wait_at_the_gate() const noexcept {
+        if (!m_gate_closed.load()) { return; }
+        const RtsanDisabled waiting_on_purpose;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(k_wait_s);
+        while (m_gate_closed.load()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                m_gate_timeouts.fetch_add(1);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
     }
 
     void wait_for_a_shared_call() const noexcept {
@@ -164,7 +175,7 @@ private:
     anira_custom_engine* m_engine = nullptr;
     mutable std::atomic<bool> m_own_waits{false};
     mutable std::atomic<int> m_shared_target{0};
-    mutable std::atomic<int64_t> m_delay_ns{0};
+    mutable std::atomic<bool> m_gate_closed{false};
 };
 
 /// The calls of each phase of realtime_processor(), on whichever thread ran it.
@@ -661,7 +672,7 @@ inline uint32_t semaphore_waits(const anira::SessionElement& session) {
 /// spins on the word before it sleeps (detail::spin_then_block, #302) and the pass-through takes
 /// no time, so whether one of the run's waits reaches the chunk's semaphore is timing alone and
 /// nothing is said of it here (AbiExecution.ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope
-/// sleeps there behind an engine that outlasts the spin, test_Wait by construction). Under hybrid
+/// sleeps there behind an engine's closed gate, test_Wait by construction). Under hybrid
 /// execution (#260) a shape of at most one hop a call resolves to inline; whether a hybrid call
 /// waits depends on the inference threads, so nothing is said of its waits. The multi forms carry
 /// the handler's slots (RunHandler::m_slots).
