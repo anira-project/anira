@@ -90,21 +90,22 @@ struct LargestShare {
     int64_t m_block = 0;
 };
 
-/// The largest share (ceil(b / edge) * per_stretch + once) * hop / b over the blocks b = first + k
-/// * step up to `last` (`last` on the progression), every figure in units of 1 / hop hops of the
-/// reference stream: with `edge` = hop, a weight of 1 and nothing once the inline load's ceil(b) /
-/// b per hop; with `edge` = k * hop, the inference time kappa per stretch and the pickup kappa_mu
-/// once hybrid's driver share, its ceil(ceil(b) / k) inferences and one pickup over the block
-/// (ceil(ceil(x) / k) = ceil(x / k)). On each stretch of blocks between two multiples of `edge`
-/// the share falls as the block grows, so only the first block of a stretch can be the largest:
-/// `first`, then the first block past each multiple of `edge`. That block lies at least r past its
-/// multiple, r the smallest positive distance the progression keeps from the multiples of `edge`
-/// (first mod gcd(step, edge), or the gcd), so every stretch after the c-th has a share of at most
-/// ((c + 1) per_stretch + once) hop / (c edge + r), which falls as c grows; the walk stops once the
-/// largest share found, or `known` (a share found elsewhere, the range's ends), reaches that bound,
-/// which is no later than one period of the distances: about min(step, edge) / gcd(step, edge)
-/// visited blocks, never more than the range has stretches. At a weight of 1 and nothing once every
-/// share is a quotient of exact integers.
+/// The largest share (ceil(b / edge) * per_stretch + per_call) * hop / b over the blocks b = first
+/// + k * step up to `last` (`last` on the progression), every figure in units of 1 / hop hops of
+/// the reference stream: with `edge` = hop, a weight of 1 per stretch and nothing per call the
+/// inline load's ceil(b) / b per hop; with `edge` = k * hop, the inference time kappa per stretch
+/// and the pickup kappa_mu per call hybrid's driver share, its ceil(ceil(b) / k) inferences and one
+/// pickup over the block (ceil(ceil(x) / k) = ceil(x / k)). On each stretch of blocks between two
+/// multiples of `edge` the share falls as the block grows, so only the first block of a stretch can
+/// be the largest: `first`, then the first block past each multiple of `edge`. That block lies at
+/// least r past its multiple, r the smallest positive distance the progression keeps from the
+/// multiples of `edge` (first mod gcd(step, edge), or the gcd), so every stretch after the c-th has
+/// a share of at most
+/// ((c + 1) per_stretch + per_call) hop / (c edge + r), which falls as c grows; the walk stops once
+/// the largest share found, or `known` (a share found elsewhere, the range's ends), reaches that
+/// bound, which is no later than one period of the distances: about min(step, edge) / gcd(step,
+/// edge) visited blocks, never more than the range has stretches. At a weight of 1 and nothing per
+/// call every share is a quotient of exact integers.
 LargestShare largest_share(int64_t first,
                            int64_t step,
                            int64_t last,
@@ -112,12 +113,12 @@ LargestShare largest_share(int64_t first,
                            int64_t edge,
                            double known,
                            double per_stretch,
-                           double once) {
-    const auto hop_units = static_cast<double>(hop);
-    const auto share_of = [hop, edge, hop_units, per_stretch, once](int64_t block) {
+                           double per_call) {
+    // The term every block carries once, whatever its stretches: the per-call weight over a hop.
+    const double call_term = per_call * static_cast<double>(hop);
+    const auto share_of = [hop, edge, per_stretch, call_term](int64_t block) {
         count_walk_visit();
-        return ((static_cast<double>(ceil_div(block, edge) * hop) * per_stretch) +
-                (once * hop_units)) /
+        return ((static_cast<double>(ceil_div(block, edge) * hop) * per_stretch) + call_term) /
                static_cast<double>(block);
     };
     LargestShare found{.m_share = share_of(first), .m_block = first};
@@ -128,7 +129,7 @@ LargestShare largest_share(int64_t first,
     int64_t stretch = ceil_div(first, edge);
     while (stretch * edge < last) {
         const double bound =
-            ((static_cast<double>((stretch + 1) * hop) * per_stretch) + (once * hop_units)) /
+            ((static_cast<double>((stretch + 1) * hop) * per_stretch) + call_term) /
             static_cast<double>((stretch * edge) + nearest);
         if (std::max(found.m_share, known) >= bound) { break; }
         const int64_t block = first + ((((stretch * edge) - first) / step + 1) * step);
@@ -149,8 +150,8 @@ LargestShare largest_share(int64_t first,
 /// or, without one, every whole sample of the finest stream (the largest hop `finest`, a step of
 /// 1 / finest hops). The share falls as the block grows at a fixed ceil(c / k), so of the blocks
 /// between the ends only the one largest_share() finds can decide, over stretches of k hops with
-/// kappa per stretch and kappa_mu once. In integers of the grid (a rationalised double would lose
-/// the step once c * finest nears 1e6). A fixed contract is its one block. What hybrid
+/// kappa per stretch and kappa_mu per call. In integers of the grid (a rationalised double would
+/// lose the step once c * finest nears 1e6). A fixed contract is its one block. What hybrid
 /// execution's two figures read (LatencyCalculator::hybrid_driver_share, LatencyCalculator::
 /// hybrid_delay).
 double largest_hybrid_share(const capi::Derived& derived,
@@ -771,8 +772,8 @@ double LatencyCalculator::inline_load_factor(const BlockGrid& grid) {
                                   hop,
                                   hop,
                                   last_share,
-                                  1.0,
-                                  0.0)
+                                  /*per_stretch=*/1.0,
+                                  /*per_call=*/0.0)
                         .m_share);
 }
 
@@ -811,7 +812,15 @@ double LatencyCalculator::inline_load_factor(double hop,
     const int64_t last = rho_max.m_numerator * finest / rho_max.m_denominator;
     if (first <= last) {
         factor = std::max(factor,
-                          largest_share(first, 1, last, finest, finest, factor, 1.0, 0.0).m_share);
+                          largest_share(first,
+                                        1,
+                                        last,
+                                        finest,
+                                        finest,
+                                        factor,
+                                        /*per_stretch=*/1.0,
+                                        /*per_call=*/0.0)
+                              .m_share);
     }
     return factor;
 }
