@@ -335,25 +335,28 @@ public:
     /// at a time and in order, and its plans' engines reset at the first inference of every
     /// stream. The model's fact, whatever the execution.
     bool stateful() const noexcept;
-    /// Whether the session runs its inferences on the driver thread (inline or hybrid execution,
-    /// GLOSSARY.md): the execution's fact, whatever the model, the one the handler's prepare
-    /// resolved into the contract it reads (capi::HardContract::m_execution). Such a session's
-    /// chunks never enter the inference queue: the call that forms them runs them
-    /// (Core::run_batch), and under hybrid execution an inference thread may claim one through
-    /// its ticket.
+    /// The session's execution (GLOSSARY.md): the one the handler's prepare resolved into the
+    /// contract it reads (capi::HardContract::m_execution), WORKER, INLINE or HYBRID, never
+    /// AUTO. The execution's fact, whatever the model. What a switch over the execution reads:
+    /// under worker execution the inference threads run every chunk; under inline execution the
+    /// call runs and collects every chunk it forms, so it never waits for one; under hybrid
+    /// execution its calls that complete two hops or more hand every chunk but the first to the
+    /// inference threads as tickets (Core::run_batch), which an inference thread serves on a
+    /// shared slot of the plan's pooled model when one is free at once, and its instance count is
+    /// k, the driver thread's executor plus the shared slots the pool can run
+    /// (Core::create_session), the latency's parallel inferences. A plain read, safe on the
+    /// driver thread.
+    anira_execution execution() const noexcept;
+    /// Whether the session runs its inferences on the driver thread: inline or hybrid execution
+    /// (capi::runs_on_driver_thread over execution()). Such a session's chunks never enter the
+    /// inference queue: the call that forms them runs them (Core::run_batch), and under hybrid
+    /// execution an inference thread may claim one through its ticket.
     bool on_driver_thread() const noexcept;
-    /// Whether the session shares a call's inferences with the inference threads (hybrid
-    /// execution, GLOSSARY.md): on the driver thread (on_driver_thread() is true too), its
-    /// calls that complete two hops or more hand every chunk but the first to the inference
-    /// threads as tickets (Core::run_batch), which an inference thread serves on a shared slot
-    /// of the plan's pooled model when one is free at once. Its instance count is k, the driver
-    /// thread's executor plus the shared slots the pool can run (Core::create_session), the
-    /// latency's parallel inferences.
-    bool hybrid() const noexcept;
-    /// Whether the session runs every inference on the driver thread alone (inline execution,
-    /// GLOSSARY.md): on_driver_thread() and not hybrid(). Its call runs and collects every chunk
-    /// it forms, so it never waits for one, and nothing of it enters the inference queue.
-    bool runs_inline() const noexcept;
+    /// Whether the session runs its inferences on the inference threads: worker or hybrid
+    /// execution (capi::uses_inference_threads over execution()). Such a session has room in the
+    /// inference queue and starts the pool (Core::prepare_session); an inline session's call
+    /// collects every chunk it forms, and nothing of it enters the inference queue.
+    bool uses_inference_threads() const noexcept;
     /// Whether the session's chunks pass the dispatch gate, which lets one job of the session be
     /// queued or running at a time (a gated session): a stateful session under worker execution,
     /// stateful() && !on_driver_thread(), the two facts together. The gate's pending queue, its

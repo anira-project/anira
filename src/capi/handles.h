@@ -14,6 +14,7 @@
 #include <anira/abi/log.h>
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -155,8 +156,8 @@ struct HardContract {
     /// Where the handler's inferences run (anira_contract_hard_set_execution, the JSON key
     /// "execution"): WORKER, INLINE, HYBRID or AUTO, the default (valid_execution). The handler's
     /// snapshot holds what its prepare resolved, WORKER, INLINE or HYBRID (a HYBRID that can gain
-    /// nothing resolves to INLINE), which the session reads (SessionElement::on_driver_thread,
-    /// SessionElement::hybrid) and an added variant keeps.
+    /// nothing resolves to INLINE), which the session reads (SessionElement::execution) and an
+    /// added variant keeps.
     anira_execution m_execution = ANIRA_EXECUTION_AUTO;
     /// The execution the host asked for, WORKER, INLINE, HYBRID or AUTO: what m_execution held
     /// before the handler's prepare resolved it (resolve_execution), kept beside the resolved one
@@ -230,25 +231,48 @@ double resolved_driver_ratio(double ratio, anira_execution execution) noexcept;
 /// ANIRA_EXECUTION_AUTO.
 bool valid_execution(anira_execution execution) noexcept;
 
-/// Whether a contract's Hard half runs its handler's inferences on the driver thread (inline or
-/// hybrid execution): what the session's on_driver_thread() and the handler's prepare read.
-inline bool runs_on_driver_thread(const HardContract& hard) noexcept {
-    return hard.m_execution == ANIRA_EXECUTION_INLINE || hard.m_execution == ANIRA_EXECUTION_HYBRID;
+/// The path of the two enumerators no resolved execution holds, in every switch over one (a
+/// prepared handler's HardContract::m_execution, SessionElement::execution()):
+/// ANIRA_EXECUTION_AUTO, which the handler's prepare resolves before anything reads the execution,
+/// and ANIRA_EXECUTION_FORCE32, the enum's width, which the validator refuses (valid_execution). An
+/// assertion in a debug build; in every other build the switch carries on as worker execution.
+/// A plain read, safe on the driver thread.
+inline void unresolved_execution() noexcept {
+    assert(false && "an execution its handler's prepare did not resolve");
 }
 
-/// Whether a contract's Hard half shares a call's inferences between the driver thread and the
-/// inference threads (hybrid execution): what the session's hybrid() reads. A hybrid handler
-/// runs on the driver thread too (runs_on_driver_thread).
-inline bool runs_hybrid(const HardContract& hard) noexcept {
-    return hard.m_execution == ANIRA_EXECUTION_HYBRID;
+/// Whether a resolved execution runs its handler's inferences on the driver thread: inline
+/// execution, all of them, and hybrid execution, a share (GLOSSARY.md). What the session's
+/// on_driver_thread() and the handler's prepare read. A plain read, safe on the driver thread.
+inline bool runs_on_driver_thread(anira_execution execution) noexcept {
+    switch (execution) {
+        case ANIRA_EXECUTION_WORKER: return false;
+        case ANIRA_EXECUTION_INLINE:
+        case ANIRA_EXECUTION_HYBRID: return true;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: break;
+    }
+    unresolved_execution();
+    return false;
 }
 
-/// Whether a contract's Hard half runs every inference of its handler on the driver thread
-/// alone (inline execution): on the driver thread (runs_on_driver_thread) and not hybrid. What
-/// the session's runs_inline() reads: such a handler's call collects every chunk it forms, so it
-/// never waits, its verdict is the inline load's and its record and sizing have no queue term.
-inline bool runs_inline(const HardContract& hard) noexcept {
-    return hard.m_execution == ANIRA_EXECUTION_INLINE;
+/// Whether a resolved execution runs its handler's inferences on the inference threads: worker
+/// execution, all of them, and hybrid execution, the chunks of a call they take (GLOSSARY.md).
+/// What the session's uses_inference_threads() and the handler's prepare read: such a session
+/// has room in the inference queue and starts the pool (Core::prepare_session), its latency is
+/// sized for an inference time (a queue term), and a stateless one's plans' loaded models have
+/// shared slots. An inline session has none of it: its call collects every chunk it forms. A
+/// plain read, safe on the driver thread.
+inline bool uses_inference_threads(anira_execution execution) noexcept {
+    switch (execution) {
+        case ANIRA_EXECUTION_WORKER:
+        case ANIRA_EXECUTION_HYBRID: return true;
+        case ANIRA_EXECUTION_INLINE: return false;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: break;
+    }
+    unresolved_execution();
+    return true;
 }
 
 /// The rule of an anira_wait_strategy, shared by the two setters that take one (the context's,

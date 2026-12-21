@@ -202,7 +202,7 @@ double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
     if (ratio != ANIRA_DRIVER_RATIO_AUTO) { return ratio; }
     // The share left to the execution: none under worker (its ordinary entries never wait),
     // half a block's period under inline and hybrid (Fares, 2026-09-21: the host's to tweak).
-    return execution == ANIRA_EXECUTION_INLINE || execution == ANIRA_EXECUTION_HYBRID ? 0.5 : 0.0;
+    return runs_on_driver_thread(execution) ? 0.5 : 0.0;
 }
 
 bool valid_execution(anira_execution execution) noexcept {

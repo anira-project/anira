@@ -1062,6 +1062,68 @@ TEST(AbiContract, TheHostBlockStepRules) {
     anira_contract_destroy(hard);
 }
 
+// ---- the resolved execution (src/capi/handles.h) ---------------------------------------------
+
+// The two facts the readers of a resolved execution ask, each an exhaustive switch over it:
+// whether its inferences run on the driver thread (inline, hybrid) and on the inference threads
+// (worker, hybrid); and the share ANIRA_DRIVER_RATIO_AUTO resolves to under it, which reads the
+// first (0 under worker, 0.5 on the driver thread; an explicit share stays).
+TEST(AbiResolvedExecution, ThePredicatesAnswerPerExecution) {
+    struct Row {
+        anira_execution m_execution;
+        bool m_on_driver_thread;
+        bool m_uses_inference_threads;
+        double m_auto_ratio;
+    };
+    const std::array<Row, 3> rows{{
+        {.m_execution = ANIRA_EXECUTION_WORKER,
+         .m_on_driver_thread = false,
+         .m_uses_inference_threads = true,
+         .m_auto_ratio = 0.0},
+        {.m_execution = ANIRA_EXECUTION_INLINE,
+         .m_on_driver_thread = true,
+         .m_uses_inference_threads = false,
+         .m_auto_ratio = 0.5},
+        {.m_execution = ANIRA_EXECUTION_HYBRID,
+         .m_on_driver_thread = true,
+         .m_uses_inference_threads = true,
+         .m_auto_ratio = 0.5},
+    }};
+    for (const Row& row : rows) {
+        EXPECT_EQ(anira::capi::runs_on_driver_thread(row.m_execution), row.m_on_driver_thread)
+            << "execution " << row.m_execution;
+        EXPECT_EQ(anira::capi::uses_inference_threads(row.m_execution),
+                  row.m_uses_inference_threads)
+            << "execution " << row.m_execution;
+        EXPECT_EQ(anira::capi::resolved_driver_ratio(ANIRA_DRIVER_RATIO_AUTO, row.m_execution),
+                  row.m_auto_ratio)
+            << "execution " << row.m_execution;
+        EXPECT_EQ(anira::capi::resolved_driver_ratio(0.25, row.m_execution), 0.25)
+            << "execution " << row.m_execution << ": an explicit share stays";
+    }
+}
+
+// ANIRA_EXECUTION_AUTO, which a prepare resolves, and ANIRA_EXECUTION_FORCE32, which the validator
+// refuses, never reach a reader of the resolved execution (unresolved_execution): an assertion in
+// a debug build; every other build answers as worker execution.
+TEST(AbiResolvedExecutionDeathTest, AnUnresolvedExecutionIsAnAssertion) {
+    const std::string style = GTEST_FLAG_GET(death_test_style);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    for (const anira_execution execution : {ANIRA_EXECUTION_AUTO, ANIRA_EXECUTION_FORCE32}) {
+        EXPECT_DEBUG_DEATH(static_cast<void>(anira::capi::runs_on_driver_thread(execution)),
+                           "did not resolve")
+            << "execution " << execution;
+        EXPECT_DEBUG_DEATH(static_cast<void>(anira::capi::uses_inference_threads(execution)),
+                           "did not resolve")
+            << "execution " << execution;
+#ifdef NDEBUG
+        EXPECT_FALSE(anira::capi::runs_on_driver_thread(execution)) << "execution " << execution;
+        EXPECT_TRUE(anira::capi::uses_inference_threads(execution)) << "execution " << execution;
+#endif
+    }
+    GTEST_FLAG_SET(death_test_style, style);
+}
+
 // ---- job options --------------------------------------------------------------------------------
 
 TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {

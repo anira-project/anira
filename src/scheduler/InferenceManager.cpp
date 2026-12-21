@@ -483,29 +483,50 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
 }
 
 bool InferenceManager::shares_call() const noexcept {
-    return m_session->hybrid() && scheduler::InferenceThread::any_loop_active();
+    switch (m_session->execution()) {
+        case ANIRA_EXECUTION_HYBRID: return scheduler::InferenceThread::any_loop_active();
+        case ANIRA_EXECUTION_WORKER:
+        case ANIRA_EXECUTION_INLINE: return false;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: break;
+    }
+    capi::unresolved_execution();
+    return false;
 }
 
 bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
                                       const anira_tensor* outputs,
                                       bool share) {
-    // An inline session runs its call's inferences itself (Core::run_batch): its block is
-    // deliverable when the call collects, and the ratio is the share its inferences may take,
-    // not a wait.
-    if (m_session->runs_inline()) { return false; }
-    // The ratio first: at 0, the default under worker, nothing else is read; at 0 a hybrid call
-    // never waits either, and its helpers' chunks are collected by later calls.
-    if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
-    load_counts(outputs, m_output_slots, m_output_counts);
-    if (!requests_stream(outputs, m_output_counts.data())) { return false; }
-    if (!m_session->hybrid()) { return true; }
-    // Hybrid: a wait can come only for a chunk of an earlier call still in flight, or for one of
-    // this call's an inference thread takes (Core::run_batch shares a call of two chunks or more
-    // when the call shares). Anything else runs on this thread and reads no clock.
-    if (!m_session->m_time_stamps.empty()) { return true; }
-    if (!share) { return false; }
-    if (inputs != nullptr) { load_counts(inputs, m_input_slots, m_input_counts); }
-    return hops_formable(inputs) >= 2;
+    // What a worker and a hybrid call wait by, the ratio first: at 0, the default under worker,
+    // nothing else is read; at 0 a hybrid call never waits either, and its helpers' chunks are
+    // collected by later calls. Then a Streamed output the call requests.
+    const auto requests_wait = [this, outputs] {
+        if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
+        load_counts(outputs, m_output_slots, m_output_counts);
+        return requests_stream(outputs, m_output_counts.data());
+    };
+    switch (m_session->execution()) {
+        case ANIRA_EXECUTION_INLINE:
+            // An inline session runs its call's inferences itself (Core::run_batch): its block is
+            // deliverable when the call collects, and the ratio is the share its inferences may
+            // take, not a wait.
+            return false;
+        case ANIRA_EXECUTION_HYBRID:
+            if (!requests_wait()) { return false; }
+            // Hybrid: a wait can come only for a chunk of an earlier call still in flight, or for
+            // one of this call's an inference thread takes (Core::run_batch shares a call of two
+            // chunks or more when the call shares). Anything else runs on this thread and reads no
+            // clock.
+            if (!m_session->m_time_stamps.empty()) { return true; }
+            if (!share) { return false; }
+            if (inputs != nullptr) { load_counts(inputs, m_input_slots, m_input_counts); }
+            return hops_formable(inputs) >= 2;
+        case ANIRA_EXECUTION_WORKER: return requests_wait();
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: break;
+    }
+    capi::unresolved_execution();
+    return requests_wait();
 }
 
 size_t InferenceManager::hops_formable(const anira_tensor* inputs) const {

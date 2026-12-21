@@ -804,20 +804,26 @@ anira_status process_tensors_wait_body(anira_handler& handler,
     // An inline handler's call runs its inferences itself and collects them: the nonblocking
     // stem delivers its block, with or without an inference thread, and nothing waits. Neither it
     // nor a worker handler's call shares chunks (share false): only a hybrid one does.
-    const anira::SessionElement& session = handler.m_manager->session();
-    if (session.runs_inline()) {
-        counts = handler.m_manager->process_nowait(inputs, outputs, &plans, /*share=*/false);
-        return block_status(handler);
-    }
     // A hybrid handler's call runs its own share itself and waits by the host's timeout for the
     // chunks the inference threads took (QH22), the loop the timeout picks as for worker. It
     // needs no inference thread to begin with (without one its call is inline's work and nothing
     // is in flight); a wait for a chunk an inference thread holds ends as a worker's does once
     // none is inside its loop (NoThread, below).
-    if (!session.hybrid() && !anira::scheduler::InferenceThread::any_loop_active()) {
-        counts = handler.m_manager->process_nowait(inputs, outputs, &plans, /*share=*/false);
-        rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
-        return ANIRA_ERROR_INVALID_STATE;
+    switch (handler.m_manager->session().execution()) {
+        case ANIRA_EXECUTION_INLINE:
+            counts = handler.m_manager->process_nowait(inputs, outputs, &plans, /*share=*/false);
+            return block_status(handler);
+        case ANIRA_EXECUTION_HYBRID: break;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
+        case ANIRA_EXECUTION_WORKER:
+            if (!anira::scheduler::InferenceThread::any_loop_active()) {
+                counts =
+                    handler.m_manager->process_nowait(inputs, outputs, &plans, /*share=*/false);
+                rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
+                return ANIRA_ERROR_INVALID_STATE;
+            }
+            break;
     }
     anira::Core::WaitOutcome outcome = anira::Core::WaitOutcome::Done;
     counts = handler.m_manager->process_wait(inputs,
@@ -842,15 +848,20 @@ anira_status pop_tensors_wait_body(anira_handler& handler,
                                    const size_t*& counts) noexcept {
     // As process_tensors_wait_body: an inline handler's pop never waits, a hybrid handler's
     // waits by the host's timeout for the chunks the inference threads took.
-    const anira::SessionElement& session = handler.m_manager->session();
-    if (session.runs_inline()) {
-        counts = handler.m_manager->pop_data_nowait(outputs, &plans, /*share=*/false);
-        return block_status(handler);
-    }
-    if (!session.hybrid() && !anira::scheduler::InferenceThread::any_loop_active()) {
-        counts = handler.m_manager->pop_data_nowait(outputs, &plans, /*share=*/false);
-        rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
-        return ANIRA_ERROR_INVALID_STATE;
+    switch (handler.m_manager->session().execution()) {
+        case ANIRA_EXECUTION_INLINE:
+            counts = handler.m_manager->pop_data_nowait(outputs, &plans, /*share=*/false);
+            return block_status(handler);
+        case ANIRA_EXECUTION_HYBRID: break;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
+        case ANIRA_EXECUTION_WORKER:
+            if (!anira::scheduler::InferenceThread::any_loop_active()) {
+                counts = handler.m_manager->pop_data_nowait(outputs, &plans, /*share=*/false);
+                rt_refuse(handler, ANIRA_ERROR_INVALID_STATE, entry);
+                return ANIRA_ERROR_INVALID_STATE;
+            }
+            break;
     }
     anira::Core::WaitOutcome outcome = anira::Core::WaitOutcome::Done;
     counts = handler.m_manager->pop_data_wait(outputs,
@@ -1170,10 +1181,26 @@ void check_buffer_specs(const anira_model_config& model) {
 // Under worker execution the two hooks run on an inference thread and need no promise. The
 // default bodies are real-time by construction, so a NULL slot needs nothing, and a promised
 // phase that is not filled is no error. anira's own side stays real-time whatever the bits say.
+// `hard` is the Hard half as the host set it, before the prepare resolves its execution: under
+// ANIRA_EXECUTION_AUTO the two hooks are auto's own question (missing_inline_promise).
 void check_realtime_phases(const anira::capi::ProcessorCarrier* processor,
                            const anira::capi::HardContract& hard) {
-    const bool on_driver_thread = anira::capi::runs_on_driver_thread(hard);
     if (processor == nullptr) { return; }
+    // The execution, in words, under which the driver thread runs the two inference hooks: NULL
+    // under worker, auto and the enum's width (which the validator refused).
+    const char* hooks_on_driver = nullptr;
+    switch (hard.m_execution) {
+        case ANIRA_EXECUTION_INLINE:
+            hooks_on_driver = "inline execution (ANIRA_EXECUTION_INLINE)";
+            break;
+        case ANIRA_EXECUTION_HYBRID:
+            hooks_on_driver = "hybrid execution (ANIRA_EXECUTION_HYBRID)";
+            break;
+        case ANIRA_EXECUTION_WORKER:
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: break;
+    }
+    const bool on_driver_thread = hooks_on_driver != nullptr;
     const anira_processor_desc& desc = processor->desc();
     struct DriverPhase {
         anira_phase m_phase;
@@ -1206,13 +1233,9 @@ void check_realtime_phases(const anira::capi::ProcessorCarrier* processor,
         const std::string word = anira::capi::phase_word(phase.m_phase);
         std::string message = "the processor: ";
         message += word;
-        message += hook ? (anira::capi::runs_hybrid(hard)
-                               ? " is filled and runs on the driver thread under hybrid "
-                                 "execution (ANIRA_EXECUTION_HYBRID), which requires its bit, "
-                               : " is filled and runs on the driver thread under inline "
-                                 "execution (ANIRA_EXECUTION_INLINE), which requires its bit, ")
-                        : " is filled and runs on the driver thread under a Hard contract, "
-                          "which requires its bit, ";
+        message += " is filled and runs on the driver thread under ";
+        message += hook ? hooks_on_driver : "a Hard contract";
+        message += ", which requires its bit, ";
         message += phase.m_bit;
         message += ", in anira_processor_desc.realtime_phases (the processor's promise that ";
         message += word;
@@ -1685,9 +1708,12 @@ anira::engine::Model model_of_row(const anira_model_config& model,
     // use: a worker and an inline handler of one stateless model load it twice (another record).
     // A hybrid handler runs on the model's ordinary record, a worker's, whose shared slots its
     // calls share with the inference threads beside the executor its prepare builds: a worker
-    // and a hybrid handler of one stateless model load it once.
-    const bool inline_execution = anira::capi::runs_inline(hard);
-    record.m_instances = derived.m_stateful || inline_execution ? 0U : model.m_max_instances;
+    // and a hybrid handler of one stateless model load it once. The shared slots are the
+    // inference threads' (uses_inference_threads).
+    record.m_instances =
+        derived.m_stateful || !anira::capi::uses_inference_threads(hard.m_execution)
+            ? 0U
+            : model.m_max_instances;
     return record;
 }
 
@@ -2639,14 +2665,22 @@ void set_real_time(anira_plan_info& info,
     info.rt_factor = anira::LatencyCalculator::hop_periods(derived, hard, figure->m_measured_ms);
     // Inline: the inline load against the driver ratio. Hybrid: the worse of a worker's verdict
     // of its k parallel inferences (rt_parallel) and the driver thread's share against the ratio.
-    if (anira::capi::runs_inline(hard)) {
-        info.rt_verdict = static_cast<uint32_t>(
-            inline_verdict_of(inline_load_of(info.rt_factor, derived, hard), hard.m_driver_ratio));
-    } else if (anira::capi::runs_hybrid(hard)) {
-        info.rt_verdict = static_cast<uint32_t>(
-            hybrid_verdict_of(info.rt_factor, derived, hard, info.rt_parallel, pickup_ms));
-    } else {
-        info.rt_verdict = static_cast<uint32_t>(rt_verdict_of(info.rt_factor, info.rt_parallel));
+    switch (hard.m_execution) {
+        case ANIRA_EXECUTION_INLINE:
+            info.rt_verdict = static_cast<uint32_t>(
+                inline_verdict_of(inline_load_of(info.rt_factor, derived, hard),
+                                  hard.m_driver_ratio));
+            break;
+        case ANIRA_EXECUTION_HYBRID:
+            info.rt_verdict = static_cast<uint32_t>(
+                hybrid_verdict_of(info.rt_factor, derived, hard, info.rt_parallel, pickup_ms));
+            break;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
+        case ANIRA_EXECUTION_WORKER:
+            info.rt_verdict =
+                static_cast<uint32_t>(rt_verdict_of(info.rt_factor, info.rt_parallel));
+            break;
     }
 }
 
@@ -2993,62 +3027,69 @@ void log_plan_measurement(const std::string& subject,
                           const anira::capi::Derived& form,
                           const anira::capi::HardContract& hard,
                           double pickup_ms) {
-    const bool inline_execution = anira::capi::runs_inline(hard);
-    const bool hybrid = anira::capi::runs_hybrid(hard);
-    const double worker_load = info.rt_factor / static_cast<double>(info.rt_parallel);
-    const double driver_share =
-        hybrid ? hybrid_share_of(info.rt_factor, form, hard, info.rt_parallel, pickup_ms) : 0.0;
-    // The load the headroom is of: the inline load, the larger of hybrid's two, or the load of
-    // the plan's parallel inferences. Whether the driver thread's share decides a hybrid verdict
-    // (the host's callback, not the stream, is what overruns).
-    const double load = inline_execution ? inline_load_of(info.rt_factor, form, hard)
-                        : hybrid         ? std::max(worker_load, driver_share)
-                                         : worker_load;
-    const bool callback_decides =
-        inline_execution ||
-        (hybrid && verdict_rank(inline_verdict_of(driver_share, hard.m_driver_ratio)) >=
-                       verdict_rank(rt_verdict_of(info.rt_factor, info.rt_parallel)));
-    // The figure the verdict reads: the load of the plan's parallel inferences, or the inline load
-    // against the driver ratio.
+    // Per execution: the load the headroom is of, whether the host's callback decides the
+    // verdict (it, not the stream, is what overruns) and the figure the verdict reads.
+    double load = 0.0;
+    bool callback_decides = false;
     std::array<char, 320> factor{};
-    if (inline_execution) {
-        static_cast<void>(std::snprintf(factor.data(),
-                                        factor.size(),
-                                        "real-time factor %.2f, execution inline (inline load "
-                                        "%.2f against the driver ratio %.2f)",
-                                        info.rt_factor,
-                                        load,
-                                        hard.m_driver_ratio));
-    } else if (hybrid) {
-        const double time_ms =
-            info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
-        static_cast<void>(std::snprintf(
-            factor.data(),
-            factor.size(),
-            "real-time factor %.2f of %u parallel inferences, execution hybrid (load %.2f; the "
-            "driver thread's share %.2f against the driver ratio %.2f; a call's batch collected "
-            "up to %lld calls later, an inference thread's pickup of %.3f ms included; inline "
-            "load %.2f, the driver thread alone)",
-            info.rt_factor,
-            info.rt_parallel,
-            worker_load,
-            driver_share,
-            hard.m_driver_ratio,
-            static_cast<long long>(anira::LatencyCalculator::hybrid_delay(form,
-                                                                          hard,
-                                                                          info.rt_parallel,
-                                                                          time_ms + pickup_ms)),
-            pickup_ms,
-            inline_load_of(info.rt_factor, form, hard)));
-    } else {
-        static_cast<void>(
-            std::snprintf(factor.data(),
-                          factor.size(),
-                          "real-time factor %.2f of %u %s (load %.2f)",
-                          info.rt_factor,
-                          info.rt_parallel,
-                          info.rt_parallel == 1 ? "parallel inference" : "parallel inferences",
-                          load));
+    switch (hard.m_execution) {
+        case ANIRA_EXECUTION_INLINE:
+            // The inline load against the driver ratio, which the host's callback carries.
+            load = inline_load_of(info.rt_factor, form, hard);
+            callback_decides = true;
+            static_cast<void>(std::snprintf(factor.data(),
+                                            factor.size(),
+                                            "real-time factor %.2f, execution inline (inline load "
+                                            "%.2f against the driver ratio %.2f)",
+                                            info.rt_factor,
+                                            load,
+                                            hard.m_driver_ratio));
+            break;
+        case ANIRA_EXECUTION_HYBRID: {
+            // The larger of the load of the plan's parallel inferences and the driver thread's
+            // share; the share decides where its verdict is not better than the inferences'.
+            const double worker_load = info.rt_factor / static_cast<double>(info.rt_parallel);
+            const double driver_share =
+                hybrid_share_of(info.rt_factor, form, hard, info.rt_parallel, pickup_ms);
+            load = std::max(worker_load, driver_share);
+            callback_decides = verdict_rank(inline_verdict_of(driver_share, hard.m_driver_ratio)) >=
+                               verdict_rank(rt_verdict_of(info.rt_factor, info.rt_parallel));
+            const double time_ms =
+                info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
+            static_cast<void>(std::snprintf(
+                factor.data(),
+                factor.size(),
+                "real-time factor %.2f of %u parallel inferences, execution hybrid (load %.2f; "
+                "the driver thread's share %.2f against the driver ratio %.2f; a call's batch "
+                "collected up to %lld calls later, an inference thread's pickup of %.3f ms "
+                "included; inline load %.2f, the driver thread alone)",
+                info.rt_factor,
+                info.rt_parallel,
+                worker_load,
+                driver_share,
+                hard.m_driver_ratio,
+                static_cast<long long>(anira::LatencyCalculator::hybrid_delay(form,
+                                                                              hard,
+                                                                              info.rt_parallel,
+                                                                              time_ms + pickup_ms)),
+                pickup_ms,
+                inline_load_of(info.rt_factor, form, hard)));
+            break;
+        }
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
+        case ANIRA_EXECUTION_WORKER:
+            // The load of the plan's parallel inferences, which the stream carries.
+            load = info.rt_factor / static_cast<double>(info.rt_parallel);
+            static_cast<void>(
+                std::snprintf(factor.data(),
+                              factor.size(),
+                              "real-time factor %.2f of %u %s (load %.2f)",
+                              info.rt_factor,
+                              info.rt_parallel,
+                              info.rt_parallel == 1 ? "parallel inference" : "parallel inferences",
+                              load));
+            break;
     }
     if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
         ANIRA_LOG_INFO(anira::log_group::k_capi,
@@ -3149,11 +3190,9 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
 #ifdef ENABLE_LOGGING
     const anira::capi::HardContract& hard = *handler.m_contract.hard();
     const bool measured = hard.m_budget == ANIRA_BUDGET_MEASURED;
-    const bool inline_execution = anira::capi::runs_inline(hard);
     // Where the pass ran: on the preparing thread for a session on the driver thread (inline and
     // hybrid), on the inference threads for worker.
-    const bool on_driver_thread = anira::capi::runs_on_driver_thread(hard);
-    double worst_inline_load = 0.0;
+    const bool on_driver_thread = anira::capi::runs_on_driver_thread(hard.m_execution);
     const anira::SessionElement& session = handler.m_manager->session();
     const anira_plan_report& report = *handler.m_reports.back();
     uint32_t worst = ANIRA_RT_UNMEASURED;
@@ -3184,10 +3223,6 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
             handler.m_derived,
             hard,
             session.m_pickup_margin_ms);
-        if (inline_execution) {
-            worst_inline_load = std::max(worst_inline_load,
-                                         inline_load_of(info.rt_factor, handler.m_derived, hard));
-        }
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
         // A pass that did not settle said so at the prepare that ran it; a reuse does not.
         if (info.warmup_outcome == ANIRA_WARMUP_OUTCOME_CAPPED) {
@@ -3201,7 +3236,9 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                               measured ? "the budget is" : "the measurement is",
                               info.measured_ms);
         }
-        if (!inline_execution && !measured && info.measured_ms > info.budget_ms) {
+        // An inline session is sized for no inference time: its verdict says what fits.
+        if (anira::capi::uses_inference_threads(hard.m_execution) && !measured &&
+            info.measured_ms > info.budget_ms) {
             ANIRA_LOG_WARNING(anira::log_group::k_capi,
                               "%s: measured %.3f ms per inference, above the explicit budget "
                               "%.3f ms; the latency is sized for %.3f ms",
@@ -3220,37 +3257,50 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                                               std::to_string(report.m_plans.size()) +
                                               (report.m_plans.size() == 1 ? " plan)" : " plans)")
                                         : std::string("explicit");
-    if (inline_execution) {
-        ANIRA_LOG_INFO(anira::log_group::k_capi,
-                       "anira_handler_prepare: execution inline, driver ratio %.2f, inline load "
-                       "%.2f at most, budget %s: %s; latency %s samples, %u entries",
-                       hard.m_driver_ratio,
-                       worst_inline_load,
-                       budget.c_str(),
-                       rt_verdict_word(worst),
-                       latency.c_str(),
-                       handler.m_num_entries.load(std::memory_order_relaxed));
-        return;
-    }
     // A hybrid session is sized as a worker's, for its k parallel inferences: its record is a
     // worker's, the execution, the resolved ratio and the largest delay of a call's batch first.
     std::string mode;
-    if (anira::capi::runs_hybrid(hard)) {
-        std::array<char, 224> words{};
-        static_cast<void>(std::snprintf(
-            words.data(),
-            words.size(),
-            "execution hybrid, driver ratio %.2f, %u parallel inferences, a call's batch "
-            "collected up to %lld calls later (an inference thread's pickup of %.3f ms in its "
-            "time), ",
-            hard.m_driver_ratio,
-            session.m_num_instances,
-            static_cast<long long>(anira::LatencyCalculator::hybrid_delay(handler.m_derived,
-                                                                          hard,
-                                                                          session.m_num_instances,
-                                                                          session.sizing_ms())),
-            session.m_pickup_margin_ms));
-        mode = words.data();
+    switch (hard.m_execution) {
+        case ANIRA_EXECUTION_INLINE: {
+            double worst_inline_load = 0.0;
+            for (const anira_plan_info& info : report.m_plans) {
+                worst_inline_load =
+                    std::max(worst_inline_load,
+                             inline_load_of(info.rt_factor, handler.m_derived, hard));
+            }
+            ANIRA_LOG_INFO(anira::log_group::k_capi,
+                           "anira_handler_prepare: execution inline, driver ratio %.2f, inline "
+                           "load %.2f at most, budget %s: %s; latency %s samples, %u entries",
+                           hard.m_driver_ratio,
+                           worst_inline_load,
+                           budget.c_str(),
+                           rt_verdict_word(worst),
+                           latency.c_str(),
+                           handler.m_num_entries.load(std::memory_order_relaxed));
+            return;
+        }
+        case ANIRA_EXECUTION_HYBRID: {
+            std::array<char, 224> words{};
+            static_cast<void>(std::snprintf(
+                words.data(),
+                words.size(),
+                "execution hybrid, driver ratio %.2f, %u parallel inferences, a call's batch "
+                "collected up to %lld calls later (an inference thread's pickup of %.3f ms in its "
+                "time), ",
+                hard.m_driver_ratio,
+                session.m_num_instances,
+                static_cast<long long>(
+                    anira::LatencyCalculator::hybrid_delay(handler.m_derived,
+                                                           hard,
+                                                           session.m_num_instances,
+                                                           session.sizing_ms())),
+                session.m_pickup_margin_ms));
+            mode = words.data();
+            break;
+        }
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
+        case ANIRA_EXECUTION_WORKER: break;
     }
     // The hop periods the session is sized for: the budget, and a hybrid session's pickup margin.
     const double kappa =
@@ -4006,7 +4056,7 @@ BuildOutcome build_handler(anira_handler& handler,
     build_plans(handler, prepared_hard);
     // An execution on the driver thread (inline, hybrid) runs on every engine the contract forced
     // it onto, and warns about each one that does not promise real-time safety.
-    if (anira::capi::runs_on_driver_thread(prepared_hard)) {
+    if (anira::capi::runs_on_driver_thread(prepared_hard.m_execution)) {
         warn_inline_plans("anira_handler_prepare",
                           handler,
                           handler.m_manager->session(),
@@ -4089,9 +4139,8 @@ BuildOutcome build_handler(anira_handler& handler,
     // the plans' budgets and figures, which the verdict reads. A hybrid session is sized as a
     // worker's, from the figure (QH15'), its count of parallel inferences k: the entry count may
     // move between the two sizings, and the user code is then prepared again, as for worker.
-    const bool inline_execution = anira::capi::runs_inline(prepared_hard);
-    double first_budget_ms = inline_execution ? 0.0 : prepared_hard.m_budget_ms;
-    if (measured && !inline_execution) {
+    double first_budget_ms = session.uses_inference_threads() ? prepared_hard.m_budget_ms : 0.0;
+    if (measured && session.uses_inference_threads()) {
         first_budget_ms = anira::LatencyCalculator::pass_sizing_ms(prepared_hard);
         if (!figures.m_pass) {
             for (const PlanMeasurement& known : figures.m_measurements) {
@@ -4135,7 +4184,7 @@ BuildOutcome build_handler(anira_handler& handler,
     // host thread that lends itself (anira_inference_thread_run_loop, or
     // anira_inference_thread_execute concurrently) can run them. An inline handler waits for
     // nothing: its calls run their inferences themselves.
-    if (!inline_execution && prepared_hard.m_driver_ratio > 0.0 &&
+    if (session.uses_inference_threads() && prepared_hard.m_driver_ratio > 0.0 &&
         anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_prepare: driver_ratio %g, and the context starts no "
@@ -4227,7 +4276,9 @@ BuildOutcome build_handler(anira_handler& handler,
         // model's engine is reset at the stream's first inference) and rebuilds the struct pool, so
         // nothing of the pass survives in it; the processor binds again.
         const uint32_t pass_entries = handler.m_num_entries.load(std::memory_order_relaxed);
-        size_session(inline_execution ? 0.0 : measured ? slowest_ms : prepared_hard.m_budget_ms);
+        size_session(!session.uses_inference_threads() ? 0.0
+                     : measured                        ? slowest_ms
+                                                       : prepared_hard.m_budget_ms);
         // The user code saw the record of the pass's sizing: when the entry count moved, it is
         // unprepared and prepared again with the final one (the documented re-prepare sequence,
         // inside this one call). Below the first struct edge nothing moves, and the first prepare
@@ -4597,8 +4648,6 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                      [[maybe_unused]] size_t first) {
 #ifdef ENABLE_LOGGING
     const anira::capi::HardContract& hard = *handler.m_contract.hard();
-    const bool inline_execution = anira::capi::runs_inline(hard);
-    const bool hybrid = anira::capi::runs_hybrid(hard);
     for (size_t plan = 0; plan < plans.size(); ++plan) {
         const anira_plan_info& info = plans[plan].m_info;
         std::string subject = "anira_handler_add_variant: variants[";
@@ -4611,47 +4660,57 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
         log_plan_measurement(subject,
                              info,
                              measurements[plan],
-                             anira::capi::runs_on_driver_thread(hard)
+                             anira::capi::runs_on_driver_thread(hard.m_execution)
                                  ? "on the calling thread, beside the playing stream"
                                  : "on the inference threads, beside the playing stream",
                              handler.m_derived,
                              hard,
                              live.m_pickup_margin_ms);
-        // A hybrid stream's latency holds the calls its batches need at the budget it is sized
-        // for: a plan whose figure needs more calls than that stream's delay misses where a block
-        // needs its batch's late calls, until the next prepare sizes the stream for it (D9).
-        if (hybrid && info.rt_verdict != ANIRA_RT_UNMEASURED) {
-            const int64_t needed =
-                anira::LatencyCalculator::hybrid_delay(handler.m_derived,
-                                                       hard,
-                                                       live.m_num_instances,
-                                                       info.measured_ms + live.m_pickup_margin_ms);
-            const int64_t sized = anira::LatencyCalculator::hybrid_delay(handler.m_derived,
-                                                                         hard,
-                                                                         live.m_num_instances,
-                                                                         live.sizing_ms());
-            if (needed > sized) {
-                ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                                  "%s needs %.3f ms per inference, a call's batch collected up "
-                                  "to %lld calls later, the hybrid stream is sized for %.3f ms "
-                                  "and %lld calls; expect misses on it until the next prepare",
-                                  subject.c_str(),
-                                  info.measured_ms,
-                                  static_cast<long long>(needed),
-                                  live.m_budget_ms,
-                                  static_cast<long long>(sized));
+        if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
+        switch (hard.m_execution) {
+            case ANIRA_EXECUTION_INLINE:
+                // An inline stream is sized for no inference time: the verdict says what fits.
+                break;
+            case ANIRA_EXECUTION_HYBRID: {
+                // A hybrid stream's latency holds the calls its batches need at the budget it is
+                // sized for: a plan whose figure needs more calls than that stream's delay misses
+                // where a block needs its batch's late calls, until the next prepare sizes the
+                // stream for it (D9).
+                const int64_t needed = anira::LatencyCalculator::hybrid_delay(
+                    handler.m_derived,
+                    hard,
+                    live.m_num_instances,
+                    info.measured_ms + live.m_pickup_margin_ms);
+                const int64_t sized = anira::LatencyCalculator::hybrid_delay(handler.m_derived,
+                                                                             hard,
+                                                                             live.m_num_instances,
+                                                                             live.sizing_ms());
+                if (needed > sized) {
+                    ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                                      "%s needs %.3f ms per inference, a call's batch collected "
+                                      "up to %lld calls later, the hybrid stream is sized for "
+                                      "%.3f ms and %lld calls; expect misses on it until the "
+                                      "next prepare",
+                                      subject.c_str(),
+                                      info.measured_ms,
+                                      static_cast<long long>(needed),
+                                      live.m_budget_ms,
+                                      static_cast<long long>(sized));
+                }
+                break;
             }
-            continue;
-        }
-        // An inline stream is sized for no inference time: the verdict says what fits.
-        if (!inline_execution && info.rt_verdict != ANIRA_RT_UNMEASURED &&
-            info.measured_ms > live.m_budget_ms) {
-            ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                              "%s needs %.3f ms per inference, the stream is sized for %.3f ms; "
-                              "expect misses on it until the next prepare",
-                              subject.c_str(),
-                              info.measured_ms,
-                              live.m_budget_ms);
+            case ANIRA_EXECUTION_AUTO:
+            case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
+            case ANIRA_EXECUTION_WORKER:
+                if (info.measured_ms > live.m_budget_ms) {
+                    ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                                      "%s needs %.3f ms per inference, the stream is sized for "
+                                      "%.3f ms; expect misses on it until the next prepare",
+                                      subject.c_str(),
+                                      info.measured_ms,
+                                      live.m_budget_ms);
+                }
+                break;
         }
     }
 #endif
@@ -4794,9 +4853,16 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // leaves the variant's table, as at prepare.
     // A hybrid stream's count is k, its shared slots plus the driver thread's executor: the
     // build's session is given the slots, and Core::create_session adds the executor again.
-    const anira::VariantBounds bounds{
-        .m_internal_latency = live.m_internal_latency,
-        .m_max_instances = live.hybrid() ? live.m_num_instances - 1 : live.m_num_instances};
+    uint32_t max_instances = live.m_num_instances;
+    switch (live.execution()) {
+        case ANIRA_EXECUTION_HYBRID: max_instances = live.m_num_instances - 1; break;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
+        case ANIRA_EXECUTION_WORKER:
+        case ANIRA_EXECUTION_INLINE: break;
+    }
+    const anira::VariantBounds bounds{.m_internal_latency = live.m_internal_latency,
+                                      .m_max_instances = max_instances};
     BuildSession build(handler, model);
     const auto make_session = [&] {
         std::vector<anira::engine::PlanRequest> requests;
@@ -4921,7 +4987,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // hybrid, an engine without the promise is named as at the prepare, and where
     // ANIRA_EXECUTION_AUTO chose inline, a plan it would not have chosen inline for is named with
     // what it lacks.
-    if (anira::capi::runs_on_driver_thread(hard)) {
+    if (anira::capi::runs_on_driver_thread(hard.m_execution)) {
         warn_inline_plans("anira_handler_add_variant",
                           handler,
                           built,

@@ -961,14 +961,16 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // that leave the count to the pool share one loaded model.
     const size_t pool_size = prospective_pool_size_locked(state, config);
     const auto resolved_auto = static_cast<uint32_t>(std::max<size_t>(pool_size, 1));
-    // A stateful session runs one inference at a time, and so does an inline session (which runs a
-    // call's inferences one after the other on the driver thread): one instance, whatever the
-    // model configs say (its loaded models have no shared call slot either, the requests' count
-    // of 0). A shared one is sized for the instances its variants declare, one value for all of
-    // them (the form rule, capi::check_same_form); each request brings its own variant's count,
-    // the same value, and is resolved and clamped as the session is. A hybrid session is a shared
-    // one plus the driver thread's executor (below).
-    const bool one_at_a_time = derived.m_stateful || capi::runs_inline(hard);
+    // A stateful session runs one inference at a time, and so does an inline session, which uses
+    // no inference thread (it runs a call's inferences one after the other on the driver thread):
+    // one instance, whatever the model configs say (its loaded models have no shared call slot
+    // either, the requests' count of 0). A shared one, a worker or a hybrid session, is sized for
+    // the instances its variants declare, one value for all of them (the form rule,
+    // capi::check_same_form); each request brings its own variant's count, the same value, and is
+    // resolved and clamped as the session is. A hybrid session is a shared one plus the driver
+    // thread's executor (below).
+    const bool one_at_a_time =
+        derived.m_stateful || !capi::uses_inference_threads(hard.m_execution);
     uint32_t num_instances = one_at_a_time ? 1U : bounds.m_max_instances;
     if (num_instances == ANIRA_INSTANCES_AUTO) { num_instances = resolved_auto; }
     for (engine::PlanRequest& request : requests) {
@@ -992,8 +994,28 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // slots of the plans' pooled model (resolved and clamped above): the inference threads run
     // a call's chunks on those slots beside the driver thread's own executor. k is what the
     // latency is sized for (LatencyCalculator's n) and what the plan rows report as rt_parallel.
-    // A context without a pool resolved forced hybrid to inline at prepare.
-    if (capi::runs_hybrid(hard) && !derived.m_stateful) { num_instances += 1; }
+    // A context without a pool resolved forced hybrid to inline at prepare. And a chunk an
+    // inference thread runs is sized to be done an idle thread's worst pickup after its call
+    // besides its inference time (SessionElement::m_pickup_margin_ms), by the wait strategy the
+    // pool's threads run: the core's, or this context's for the core's first user. A worker and
+    // an inline session have no executor added and no margin.
+    double pickup_margin_ms = 0.0;
+    switch (hard.m_execution) {
+        case ANIRA_EXECUTION_HYBRID:
+            if (!derived.m_stateful) {
+                num_instances += 1;
+                const anira_wait_strategy pool_wait =
+                    has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait;
+                pickup_margin_ms = std::chrono::duration<double, std::milli>(
+                                       scheduler::InferenceThread::worst_pickup(pool_wait))
+                                       .count();
+            }
+            break;
+        case ANIRA_EXECUTION_AUTO:
+        case ANIRA_EXECUTION_FORCE32: capi::unresolved_execution(); [[fallthrough]];
+        case ANIRA_EXECUTION_WORKER:
+        case ANIRA_EXECUTION_INLINE: break;
+    }
 
     // Each session owns one explicit producer token for the global inference
     // queue (created here, off the audio thread; destroyed with the session,
@@ -1009,17 +1031,7 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
                                          moodycamel::ProducerToken(state.m_next_inference),
                                          rt_latch,
                                          selection);
-    // Hybrid: a chunk an inference thread runs is sized to be done an idle thread's worst pickup
-    // after its call besides its inference time (SessionElement::m_pickup_margin_ms), by the
-    // wait strategy the pool's threads run: the core's, or this context's for the core's first
-    // user.
-    if (capi::runs_hybrid(hard) && !derived.m_stateful) {
-        const anira_wait_strategy pool_wait =
-            has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait;
-        session->m_pickup_margin_ms = std::chrono::duration<double, std::milli>(
-                                          scheduler::InferenceThread::worst_pickup(pool_wait))
-                                          .count();
-    }
+    session->m_pickup_margin_ms = pickup_margin_ms;
 
     // Everything that can fail — an engine that cannot load its model, a custom
     // backend's prepare(), the pool build — happens before the session is registered.
@@ -1458,7 +1470,7 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
     // thread: no room is reserved for it there and no inference thread is started for it, so a
     // process whose handlers all run inline starts none. A hybrid session queues its tickets
     // there (a call's chunks it shares with the inference threads) and runs on the pool.
-    if (!session->on_driver_thread() || session->hybrid()) {
+    if (session->uses_inference_threads()) {
         // The session's room in the inference queue, now that its struct pool exists: before
         // the session is initialised, so nothing of it is queued, and before the pool starts.
         reserve_inference_capacity(session);

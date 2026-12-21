@@ -380,17 +380,17 @@ bool SessionElement::stateful() const noexcept {
     return m_derived.m_stateful;
 }
 
-bool SessionElement::on_driver_thread() const noexcept {
+anira_execution SessionElement::execution() const noexcept {
     // The execution the handler's prepare resolved, in the snapshot this session reads.
-    return capi::runs_on_driver_thread(m_hard);
+    return m_hard.m_execution;
 }
 
-bool SessionElement::hybrid() const noexcept {
-    return capi::runs_hybrid(m_hard);
+bool SessionElement::on_driver_thread() const noexcept {
+    return capi::runs_on_driver_thread(execution());
 }
 
-bool SessionElement::runs_inline() const noexcept {
-    return capi::runs_inline(m_hard);
+bool SessionElement::uses_inference_threads() const noexcept {
+    return capi::uses_inference_threads(execution());
 }
 
 bool SessionElement::has_dispatch_gate() const noexcept {
