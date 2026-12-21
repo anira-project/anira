@@ -25,10 +25,10 @@ using namespace anira;
 namespace {
 
 // What a context asks of the core: these tests vary the wait strategy, the level and the
-// drain.
+// drain. The strategy's default is the library's (anira_test::k_default_wait).
 struct LogFields {
     uint32_t m_threads = 2;
-    anira_wait_strategy m_wait = ANIRA_WAIT_SPIN_BACKOFF;
+    anira_wait_strategy m_wait = anira_test::k_default_wait;
     anira_log_level m_level = ANIRA_LOG_ERROR;
     anira_log_drain m_drain = ANIRA_LOG_DRAIN_THREAD;
     uint32_t m_interval_ms = 10;

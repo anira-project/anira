@@ -330,6 +330,24 @@ TEST(NativeSemaphoreTest, ALooseDeadlineEndsNoEarlierAndAReleaseWakesItAtOnce) {
     EXPECT_LT(Clock::now() - start, k_woken_within);
 }
 
+// A loose wait longer than a second ends at its deadline and no earlier: on Apple platforms its
+// one sleep's timeout carries whole seconds (mach_timespec_t's tv_sec) beside the nanoseconds.
+// Apple platforms alone: the other kernels keep a loose deadline as a tight one.
+TEST(NativeSemaphoreTest, ALooseWaitLongerThanASecondEndsAtItsDeadline) {
+#if !defined(__APPLE__)
+    GTEST_SKIP() << "the seconds of a Mach timeout: Apple platforms only";
+#endif
+    NativeSemaphore sem{0};
+    const auto start = Clock::now();
+    const auto deadline = start + std::chrono::milliseconds(1100);
+    EXPECT_FALSE(sem.try_acquire_until(deadline, DeadlineAccuracy::Loose));
+    const auto end = Clock::now();
+    EXPECT_GE(end, deadline);
+    // The kernel coalesces a long timeout (milliseconds late); a second off is a broken timeout.
+    EXPECT_LT(end - deadline, std::chrono::milliseconds(500));
+    EXPECT_EQ(sem.waiters(), 0U);
+}
+
 // The latest deadline steady_clock can name is a wait without a deadline, and a release ends it
 // (with one wake at most, as in AReleaseWakesARegisteredWaiter).
 TEST(NativeSemaphoreTest, TheLatestDeadlineWaitsForARelease) {
