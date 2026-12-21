@@ -460,11 +460,6 @@ void LatencyCalculator::smaller_buffers_worst_case(int64_t first_block,
 
 LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                      const capi::HardContract& hard,
-                                     uint32_t num_instances)
-    : LatencyCalculator(derived, hard, num_instances, hard.m_budget_ms, 0.0) {}
-
-LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
-                                     const capi::HardContract& hard,
                                      uint32_t num_instances,
                                      double budget_ms,
                                      double pickup_ms)

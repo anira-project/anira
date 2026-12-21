@@ -154,44 +154,30 @@ public:
     };
 
     /**
-     * @brief Computes every quantity for one Hard contract
+     * @brief Computes every quantity for one Hard contract at a resolved inference time and
+     * pickup
      *
      * The host blocks are the contract's own, in double precision: a fractional host_block_max
-     * reaches rationalize() as the host stated it. The inference time is the contract's budget and
-     * there is no pickup: a session's sizing passes its budget and its margin to the constructor
-     * below (SessionElement::prepare).
+     * reaches rationalize() as the host stated it. The inference time @p budget_ms is what a
+     * session is sized for (SessionElement::m_budget_ms), the measured figure of a warm-up pass
+     * under a MEASURED budget, which the contract does not hold. The pickup @p pickup_ms is the
+     * session's margin (SessionElement::m_pickup_margin_ms), a delay of every job's start that the
+     * latency counts once (@f$\tau_\mu@f$ in @f$d_m@f$), not part of @f$T@f$: it moves no
+     * feasibility and no worker verdict (a hybrid verdict counts it in the driver thread's share,
+     * hybrid_driver_share()). Both are explicit: no caller sizes without the margin unawares.
      *
      * @param derived What the validator derived for the model config: the hop and channel
      * count of every tensor, its extents (the history an input peeks at), the anchor
      * @param hard The contract's Hard half: host_block_max and host_rate (samples of the anchor's
      * stream), host_block_min (below host_block_max: the smaller-block grid applies, or the blocks
-     * of host_block_step where it is declared), the budget in ms and the resolved driver ratio
+     * of host_block_step where it is declared) and the resolved driver ratio; its budget is not
+     * read
      * @param num_instances The session's instance count, @f$n@f$ (at least 1 is used)
+     * @param budget_ms The inference time @f$T@f$ in ms
+     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none (an inline session)
      * @throws std::invalid_argument if the anchor has no stream, if host_block_max or host_rate
      * is not positive or the block too small to represent, or if a declared step's blocks share
      * no grid block_grid() can represent
-     */
-    LatencyCalculator(const capi::Derived& derived,
-                      const capi::HardContract& hard,
-                      uint32_t num_instances);
-
-    /**
-     * @brief Computes every quantity for one Hard contract at a resolved inference time and
-     * pickup
-     *
-     * The constructor above with @p budget_ms in place of the contract's own budget: what a
-     * session is sized for (SessionElement::m_budget_ms), the measured figure of a warm-up pass
-     * under a MEASURED budget, which the contract does not hold; and with the session's pickup
-     * margin @p pickup_ms (SessionElement::m_pickup_margin_ms), a delay of every job's start that
-     * the latency counts once (@f$\tau_\mu@f$ in @f$d_m@f$), not part of @f$T@f$: it moves no
-     * real-time verdict and no feasibility.
-     *
-     * @param derived As above
-     * @param hard As above; its budget is not read
-     * @param num_instances As above
-     * @param budget_ms The inference time @f$T@f$ in ms
-     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none (an inline session)
-     * @throws std::invalid_argument as above
      */
     LatencyCalculator(const capi::Derived& derived,
                       const capi::HardContract& hard,
@@ -486,7 +472,7 @@ public:
      * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)
      * @param parallel k, the hybrid session's parallel inferences
      * @param time_ms The inference time @f$T@f$ in ms
-     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none (an inline session)
+     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none
      * @return The calls; 0 for an anchor without a stream
      */
     static int64_t hybrid_delay(const capi::Derived& derived,

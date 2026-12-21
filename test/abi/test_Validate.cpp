@@ -1442,7 +1442,11 @@ TEST(AbiValidate, AFractionalHostBlockIsTheCalculatorsRational) {
         const Outcome outcome = derive(model, contract);
         ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
         const anira::LatencyCalculator::Rational hops =
-            anira::LatencyCalculator(outcome.m_derived, *contract.native()->hard(), 1)
+            anira::LatencyCalculator(outcome.m_derived,
+                                     *contract.native()->hard(),
+                                     1,
+                                     /*budget_ms=*/0.0,
+                                     /*pickup_ms=*/0.0)
                 .get_block_hops();
         EXPECT_EQ(hops.m_numerator, c.m_hops.m_numerator);
         EXPECT_EQ(hops.m_denominator, c.m_hops.m_denominator);
@@ -1469,7 +1473,12 @@ TEST(AbiValidate, AFractionalBlockPinsTheFlexibleWindowFromTheAnchorHop) {
     EXPECT_EQ(hops(outcome.m_derived.m_outputs), (std::vector<size_t>{2}));
 
     const anira::LatencyCalculator::Rational hops =
-        anira::LatencyCalculator(outcome.m_derived, *contract.native()->hard(), 1).get_block_hops();
+        anira::LatencyCalculator(outcome.m_derived,
+                                 *contract.native()->hard(),
+                                 1,
+                                 /*budget_ms=*/0.0,
+                                 /*pickup_ms=*/0.0)
+            .get_block_hops();
     EXPECT_EQ(hops.m_numerator, 1);
     EXPECT_EQ(hops.m_denominator, 4);
 }
