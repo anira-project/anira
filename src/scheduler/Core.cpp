@@ -1014,11 +1014,10 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
         case ANIRA_EXECUTION_WORKER:
         case ANIRA_EXECUTION_INLINE: break;
     }
+    const anira_wait_strategy pickup_wait =
+        has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait;
     const double pickup_margin_ms =
-        on_inference_threads
-            ? scheduler::InferenceThread::worst_pickup_ms(
-                  has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait)
-            : 0.0;
+        on_inference_threads ? scheduler::InferenceThread::worst_pickup_ms(pickup_wait) : 0.0;
 
     // Each session owns one explicit producer token for the global inference
     // queue (created here, off the audio thread; destroyed with the session,
@@ -1034,6 +1033,7 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
                                          moodycamel::ProducerToken(state.m_next_inference),
                                          rt_latch,
                                          selection);
+    session->m_pickup_wait = pickup_wait;
     session->m_pickup_margin_ms = pickup_margin_ms;
 
     // Everything that can fail — an engine that cannot load its model, a custom

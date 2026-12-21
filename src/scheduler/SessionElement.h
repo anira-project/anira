@@ -1172,14 +1172,21 @@ public:
     /// slowest plan's figure). The contract keeps what the user set. Control thread only, while
     /// no chunk of the session exists.
     double m_budget_ms;
+    /// The wait strategy of the pool when the session was created, the one m_pickup_margin_ms was
+    /// taken for (Core::create_session, scheduler::InferenceThread::worst_pickup): the core's, or
+    /// the creating context's for the core's first user. Recorded for every session, an inline
+    /// one too, whose margin is 0 whatever the strategy; the margins of the two strategies are
+    /// equal on most platforms, so this is what tells them apart. Control thread only, as
+    /// m_budget_ms.
+    anira_wait_strategy m_pickup_wait = ANIRA_WAIT_SPIN_BACKOFF;
     /// The pickup margin prepare() sizes the session for beside m_budget_ms, in ms
     /// (Core::create_session): for a session whose inferences the inference threads run (worker,
     /// a stateful one included, and hybrid; capi::uses_inference_threads) the longest an idle
     /// inference thread takes to pick up a job or a ticket under the pool's wait strategy
-    /// (scheduler::InferenceThread::worst_pickup), the same where the host lends the pool its
-    /// threads; 0 for an inline session. A delay of a job's start, not part of its inference
-    /// time: the latency counts it once per call (LatencyCalculator's pickup, beside its T,
-    /// m_budget_ms), since an inference thread that picks up from idle starts its job the margin
+    /// (m_pickup_wait, scheduler::InferenceThread::worst_pickup), the same where the host lends the
+    /// pool its threads; 0 for an inline session. A delay of a job's start, not part of its
+    /// inference time: the latency counts it once per call (LatencyCalculator's pickup, beside its
+    /// T, m_budget_ms), since an inference thread that picks up from idle starts its job the margin
     /// late and one that is busy starts its next at once, and it moves no real-time verdict of the
     /// stream and no feasibility. Control thread only, as m_budget_ms.
     double m_pickup_margin_ms = 0.0;

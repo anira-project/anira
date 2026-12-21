@@ -996,14 +996,10 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
 }
 
 // The margin is the pool's wait strategy's, and the pool's strategy is the core's first user's: a
-// context that asks for another one later (a Warning the core writes) gets the core's margin for
-// its sessions, both ways round. The case tells the two strategies apart by their margins; where
-// they are one (0.1 ms each, on every platform since BLOCKING's came down to it) it skips.
+// context that asks for another one later (a Warning the core writes) gets the core's strategy for
+// its sessions, and the margin taken for it, both ways round. The session records the strategy
+// (SessionElement::m_pickup_wait), which tells the two apart where their margins are equal.
 TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
-    if (anira::scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_SPIN_BACKOFF) ==
-        anira::scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_BLOCKING)) {
-        GTEST_SKIP() << "the two strategies have one margin here: nothing tells them apart";
-    }
     for (const auto& [first, later] : {std::pair{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING},
                                        std::pair{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}}) {
         SCOPED_TRACE(first == ANIRA_WAIT_BLOCKING ? "blocking first" : "spin with backoff first");
@@ -1017,9 +1013,10 @@ TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
         const std::shared_ptr<anira::SessionElement> session =
             anira_test::session_of(handler.m_handler);
         ASSERT_NE(session, nullptr);
+        EXPECT_EQ(session->m_pickup_wait, first) << "the core's strategy";
         EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms,
                          anira::scheduler::InferenceThread::worst_pickup_ms(first))
-            << "the core's strategy";
+            << "the margin taken for it";
     }
 }
 
