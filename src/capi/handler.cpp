@@ -2960,8 +2960,8 @@ PlanMeasurement measure_plan(anira::InferenceManager& manager,
 // and their source, its real-time factor and its verdict, and under a MEASURED budget the
 // figure as the plan's budget.
 // `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of),
-// `pickup_ms` the session's pickup margin (SessionElement::m_pickup_margin_ms; 0 but under hybrid
-// execution).
+// `pickup_ms` the session's pickup margin (SessionElement::m_pickup_margin_ms; 0 under inline
+// execution, and read under hybrid execution alone: a worker's verdict is its load's).
 void set_measurement(anira_plan_info& row,
                      const PlanMeasurement& measurement,
                      const anira::capi::Derived& form,
@@ -3175,10 +3175,11 @@ void log_plan_measurement(const std::string& subject,
 // and before the report's records. One per plan (log_plan_measurement), `measurements` holding
 // one entry per plan of the report; a pass that did not settle and an explicit budget below the
 // plan's measurement are a Warning each. Then one record for the session: its budget (the
-// slowest plan's under MEASURED), the worst verdict, the latency of every Streamed output and
-// the entries; Warning when the pool cannot keep up with the budget the session is sized for
-// (one host block's burst, so the stream misses blocks). An inline session is sized for no
-// inference time: its record names the execution, the resolved driver ratio and the largest
+// slowest plan's under MEASURED), its pickup margin (SessionElement::m_pickup_margin_ms, counted
+// once per call), the worst verdict, the latency of every Streamed output and the entries;
+// Warning when the pool cannot keep up with the budget the session is sized for (one host
+// block's burst, so the stream misses blocks). An inline session is sized for no inference time
+// and no pickup: its record names the execution, the resolved driver ratio and the largest
 // inline load of its plans instead of a budget, and a plan above an explicit budget only says so
 // in its verdict. A hybrid session is sized as a worker's: its record is a worker's with the
 // execution, the resolved driver ratio, its k parallel inferences and the largest delay of a
@@ -3257,6 +3258,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                                         : std::string("explicit");
     // A hybrid session is sized as a worker's, for its k parallel inferences: its record is a
     // worker's, the execution, the resolved ratio and the largest delay of a call's batch first.
+    // Both name the pickup margin beside the budget, the delay of a job's start they are sized for
+    // once per call.
     std::string mode;
     switch (hard.m_execution) {
         case ANIRA_EXECUTION_INLINE: {
@@ -3283,8 +3286,7 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                 words.data(),
                 words.size(),
                 "execution hybrid, driver ratio %.2f, %u parallel inferences, a call's batch "
-                "collected up to %lld calls later (an inference thread's pickup of %.3f ms in its "
-                "time), ",
+                "collected up to %lld calls later, ",
                 hard.m_driver_ratio,
                 session.m_num_instances,
                 static_cast<long long>(
@@ -3292,8 +3294,7 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                                                            hard,
                                                            session.m_num_instances,
                                                            session.m_budget_ms,
-                                                           session.m_pickup_margin_ms)),
-                session.m_pickup_margin_ms));
+                                                           session.m_pickup_margin_ms))));
             mode = words.data();
             break;
         }
@@ -3307,13 +3308,15 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         anira::LatencyCalculator::hop_periods(handler.m_derived, hard, session.m_budget_ms);
     if (kappa >= static_cast<double>(std::max<uint32_t>(session.m_num_instances, 1))) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                          "anira_handler_prepare: %sbudget %.3f ms, %s: %s; the pool cannot keep "
+                          "anira_handler_prepare: %sbudget %.3f ms, %s, an idle inference "
+                          "thread's pickup of %.3f ms once per call: %s; the pool cannot keep "
                           "up (every hop brings %.2f hop periods of inference for %u parallel "
                           "inference%s): latency %s samples and %u entries are sized for one "
                           "host block's burst, and the stream will miss blocks",
                           mode.c_str(),
                           session.m_budget_ms,
                           budget.c_str(),
+                          session.m_pickup_margin_ms,
                           rt_verdict_word(worst),
                           kappa,
                           session.m_num_instances,
@@ -3323,11 +3326,12 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         return;
     }
     ANIRA_LOG_INFO(anira::log_group::k_capi,
-                   "anira_handler_prepare: %sbudget %.3f ms, %s: %s; latency %s samples, %u "
-                   "entries",
+                   "anira_handler_prepare: %sbudget %.3f ms, %s, an idle inference thread's "
+                   "pickup of %.3f ms once per call: %s; latency %s samples, %u entries",
                    mode.c_str(),
                    session.m_budget_ms,
                    budget.c_str(),
+                   session.m_pickup_margin_ms,
                    rt_verdict_word(worst),
                    latency.c_str(),
                    handler.m_num_entries.load(std::memory_order_relaxed));

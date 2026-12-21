@@ -1172,14 +1172,16 @@ public:
     /// slowest plan's figure). The contract keeps what the user set. Control thread only, while
     /// no chunk of the session exists.
     double m_budget_ms;
-    /// The pickup margin prepare() sizes a hybrid session for beside m_budget_ms, in ms
-    /// (Core::create_session; 0 for every other execution): the longest an idle inference thread
-    /// takes to pick up a ticket under the pool's wait strategy
-    /// (scheduler::InferenceThread::worst_pickup). A delay of a chunk's start, not part of its
-    /// inference time: the latency counts it once per call (LatencyCalculator's pickup, beside
-    /// its T, m_budget_ms), since an inference thread that picks up from idle starts its chunks
-    /// the margin late and one that is busy starts its next at once, and it moves no real-time
-    /// verdict of the stream. Control thread only, as m_budget_ms.
+    /// The pickup margin prepare() sizes the session for beside m_budget_ms, in ms
+    /// (Core::create_session): for a session whose inferences the inference threads run (worker,
+    /// a stateful one included, and hybrid; capi::uses_inference_threads) the longest an idle
+    /// inference thread takes to pick up a job or a ticket under the pool's wait strategy
+    /// (scheduler::InferenceThread::worst_pickup), the same where the host lends the pool its
+    /// threads; 0 for an inline session. A delay of a job's start, not part of its inference
+    /// time: the latency counts it once per call (LatencyCalculator's pickup, beside its T,
+    /// m_budget_ms), since an inference thread that picks up from idle starts its job the margin
+    /// late and one that is busy starts its next at once, and it moves no real-time verdict of the
+    /// stream and no feasibility. Control thread only, as m_budget_ms.
     double m_pickup_margin_ms = 0.0;
 
     RtLatch m_rt_own;  ///< The session's own real-time latch: what m_rt points at when the

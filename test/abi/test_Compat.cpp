@@ -2258,10 +2258,12 @@ TEST(AbiCompat, AFractionalBlockFollowsTheClosedForm) {
     for (const double block : {0.25, 1.0 / 3.0}) {
         SCOPED_TRACE(block);
         KernelShim<UpsampleKernel> shim(upsample_arguments(), UpsampleKernel{});
-        // 100 latent samples per second: 5 ms of inference is half a hop, the pool keeps up.
+        // 100 latent samples per second: 5 ms of inference is half a hop, the pool keeps up. At a
+        // quarter of a hop per call it is two calls exactly: an idle inference thread's pickup
+        // (0.1 ms, once per call) carries the inference into a third, 2 audio samples later.
         shim.m_handler.prepare(v2::HostConfig(static_cast<float>(block), 100.F));
         const std::vector<unsigned> latency = shim.m_handler.get_latency_vector();
-        EXPECT_EQ(latency, (std::vector<unsigned>{10U}))
+        EXPECT_EQ(latency, (std::vector<unsigned>{block == 0.25 ? 12U : 10U}))
             << "the closed form, one latent hop at 100 Hz";
         ASSERT_EQ(latency.size(), 1U);
         ASSERT_EQ(shim.m_handler.get_available_samples(0), latency[0]);

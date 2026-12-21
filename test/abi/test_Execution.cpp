@@ -53,6 +53,7 @@
 #include "handler_support.h"
 #include "realtime_run.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -897,6 +898,80 @@ TEST(AbiExecution, InlineGivesWorkersStreamWithoutTheQueueTerm) {
         const float inline_expected = n >= inline_latency ? input[n - inline_latency] : 0.0F;
         ASSERT_EQ(by_worker[n], worker_expected) << "worker, sample " << n;
         ASSERT_EQ(by_inline[n], inline_expected) << "inline, sample " << n;
+    }
+}
+
+// Every session whose inferences the inference threads run is sized for an idle inference thread's
+// worst pickup under the pool's wait strategy (InferenceThread::worst_pickup), once per call, as a
+// delay of a job's start (#297): a worker's and a stateful worker's (one instance); an inline
+// session, whose call runs its inferences itself, for none. Host blocks of one hop, no driver
+// ratio: a budget half the margin below one hop period is done inside the next call alone, and a
+// call later with the pickup, so the latency is the calculator's at the budget and the margin,
+// one host block later than the budget's alone. Under both wait strategies, each on a fresh core
+// (the pool's strategy is its first user's).
+TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
+    constexpr double k_hop_period_ms = 1000.0 * k_block / k_rate;
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        const double margin_ms = std::chrono::duration<double, std::milli>(
+                                     anira::scheduler::InferenceThread::worst_pickup(wait))
+                                     .count();
+        ASSERT_GT(margin_ms, 0.0);
+        const double budget_ms = k_hop_period_ms - (margin_ms / 2.0);
+        for (const bool stateful : {false, true}) {
+            SCOPED_TRACE(stateful ? "stateful worker" : "worker");
+            ASSERT_TRUE(anira_test::fresh_core());
+            const Context context(2, wait);
+            RecordingEngine engine;
+            anira::ModelConfig model = mono_stream_model();
+            if (stateful) { model.state(ANIRA_MODEL_STATEFUL); }
+            Handler handler(context, model, {}, {}, engine.engine());
+            anira::ContractHandle contract =
+                explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, budget_ms);
+            contract.hard_execution(ANIRA_EXECUTION_WORKER);
+            ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+            const std::shared_ptr<anira::SessionElement> session =
+                anira_test::session_of(handler.m_handler);
+            ASSERT_NE(session, nullptr);
+            EXPECT_EQ(session->m_num_instances, stateful ? 1U : 2U);
+            // The budget apart from the margin, in anira::Budget's whole nanoseconds.
+            EXPECT_NEAR(session->m_budget_ms, budget_ms, 1e-6);
+            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+            const anira::LatencyCalculator alone(session->m_derived,
+                                                 session->m_hard,
+                                                 session->m_num_instances,
+                                                 session->m_budget_ms);
+            const anira::LatencyCalculator with_margin(session->m_derived,
+                                                       session->m_hard,
+                                                       session->m_num_instances,
+                                                       session->m_budget_ms,
+                                                       margin_ms);
+            EXPECT_TRUE(with_margin.is_feasible());
+            EXPECT_EQ(alone.get_synced_output_latencies()[0], k_block)
+                << "the budget alone: done inside the next call";
+            EXPECT_EQ(with_margin.get_synced_output_latencies()[0], 2 * k_block)
+                << "the pickup once: a call later";
+            EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 2 * k_block)
+                << "the margin decides";
+        }
+        {
+            SCOPED_TRACE("inline");
+            ASSERT_TRUE(anira_test::fresh_core());
+            const Context context(2, wait);
+            RecordingEngine engine;
+            Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+            ASSERT_EQ(
+                handler.prepare(explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, budget_ms)
+                                    .hard_execution(ANIRA_EXECUTION_INLINE)),
+                ANIRA_OK)
+                << handler.m_err.message;
+            const std::shared_ptr<anira::SessionElement> session =
+                anira_test::session_of(handler.m_handler);
+            ASSERT_NE(session, nullptr);
+            EXPECT_EQ(session->m_pickup_margin_ms, 0.0) << "an inline call picks up nothing";
+            EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U)
+                << "a block of one hop: no buffer-adaptation delay, no queue term, no pickup";
+        }
     }
 }
 

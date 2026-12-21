@@ -1883,7 +1883,10 @@ TEST(AbiWarmup, AnExplicitBudgetWithoutAWarmUpIsUnmeasured) {
     EXPECT_EQ(count_records(collector, unmeasured, "native"), 1U);
     EXPECT_EQ(find_record(collector, unmeasured, "native").m_level,
               static_cast<uint32_t>(ANIRA_LOG_INFO));
-    EXPECT_EQ(count_records(collector, "budget 5.000 ms, explicit: unmeasured; latency ", "native"),
+    EXPECT_EQ(count_records(collector,
+                            "budget 5.000 ms, explicit, an idle inference thread's pickup of 0.100 "
+                            "ms once per call: unmeasured; latency ",
+                            "native"),
               1U);
 #endif
 }
