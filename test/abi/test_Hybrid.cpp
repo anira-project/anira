@@ -942,7 +942,7 @@ TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
                                                      short_block,
                                                      k_parallel,
                                                      3.5 * k_hop_period_ms,
-                                                     0.0),
+                                                     session->m_pickup_margin_ms),
               2)
         << "a stamp would name the call two later";
     anira_test::DelayLine line(latency);
