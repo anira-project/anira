@@ -754,9 +754,9 @@ TEST(LatencyCalculatorClosedForm, ThePassSizingLiesAboveTheInstantTolerance) {
     double const tolerance_ms = 1e-6 * 1000.0 * 512.0 / 48000.0;
     double const sizing_ms = LatencyCalculator::pass_sizing_ms(hard);
     EXPECT_GT(sizing_ms, tolerance_ms);
-    LatencyCalculator const at_sizing(derived, hard, 4, sizing_ms);
-    LatencyCalculator const at_microsecond(derived, hard, 4, 1e-3);
-    LatencyCalculator const below_tolerance(derived, hard, 4, tolerance_ms / 2.0);
+    LatencyCalculator const at_sizing(derived, hard, 4, sizing_ms, 0.0);
+    LatencyCalculator const at_microsecond(derived, hard, 4, 1e-3, 0.0);
+    LatencyCalculator const below_tolerance(derived, hard, 4, tolerance_ms / 2.0, 0.0);
     EXPECT_EQ(at_sizing.get_num_structs(), at_microsecond.get_num_structs());
     EXPECT_NE(below_tolerance.get_num_structs(), at_microsecond.get_num_structs())
         << "the edge the pass sizing steps over is gone";
@@ -977,11 +977,12 @@ TEST(LatencyCalculatorHybrid, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
     capi::HardContract hard = hard_contract(3.0, latent_rate, 5.0, k_beta);
     hard.m_host_block_min = 2.0;
     const double hop_period_ms = 1000.0 / latent_rate;
-    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(latent_audio, hard, 2, hop_period_ms),
-                     2.0 * 2048.0 / 4097.0)
+    EXPECT_DOUBLE_EQ(
+        LatencyCalculator::hybrid_driver_share(latent_audio, hard, 2, hop_period_ms, 0.0),
+        2.0 * 2048.0 / 4097.0)
         << "the block one audio sample past two hops, not 2/3 from whole latent samples";
     const double kappa_ms = 0.7 * hop_period_ms;
-    EXPECT_EQ(LatencyCalculator::hybrid_delay(latent_audio, hard, 2, kappa_ms), 1)
+    EXPECT_EQ(LatencyCalculator::hybrid_delay(latent_audio, hard, 2, kappa_ms, 0.0), 1)
         << "0.70 * 2048 / 4097 * 2 - 0.5 above 0; whole latent samples give none";
 }
 
@@ -1495,8 +1496,9 @@ TEST(LatencyCalculatorStep, TheWalkOverTheWidestGridTakesAFewVisits) {
     EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, widest), 2047.0);
     const double hop_period_ms = 1000.0 * 2048.0 / 48000.0;
     for (const uint32_t k : {1U, 2U, 3U, 4U}) {
-        EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(derived, widest, k, hop_period_ms),
-                         2047.0)
+        EXPECT_DOUBLE_EQ(
+            LatencyCalculator::hybrid_driver_share(derived, widest, k, hop_period_ms, 0.0),
+            2047.0)
             << k;
         for (const double pickup_ms : {0.0, 0.004}) {
             const double kappa = LatencyCalculator::hop_periods(derived, widest, 0.01);
@@ -1910,7 +1912,7 @@ TEST(LatencyCalculatorStep, VaryingBlocksOnTheStepAreCoveredInline) {
         std::uniform_int_distribution<size_t> pick(0, blocks.size() - 1);
         for (const int64_t output_hop : {range.m_hop, int64_t{1}, 2 * range.m_hop, int64_t{5}}) {
             const capi::Derived derived = streams({range.m_hop}, {output_hop});
-            const LatencyCalculator sized(derived, range.contract(48000.0, 0.0, 0.5), 1, 0.0);
+            const LatencyCalculator sized(derived, range.contract(48000.0, 0.0, 0.5), 1, 0.0, 0.0);
             const unsigned int latency = sized.get_synced_output_latencies()[0];
             int64_t worst = 0;
             for (int trial = 0; trial < 20; ++trial) {

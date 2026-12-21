@@ -1952,11 +1952,13 @@ TEST(AbiWarmup, AnEntryCountThatMovesPreparesTheUserCodeAgain) {
     const anira::LatencyCalculator at_pass(handler.m_handler->m_derived,
                                            hard,
                                            session->m_num_instances,
-                                           anira::LatencyCalculator::pass_sizing_ms(hard));
+                                           anira::LatencyCalculator::pass_sizing_ms(hard),
+                                           0.0);
     const anira::LatencyCalculator at_figure(handler.m_handler->m_derived,
                                              hard,
                                              session->m_num_instances,
-                                             session->m_budget_ms);
+                                             session->m_budget_ms,
+                                             0.0);
     ASSERT_NE(at_pass.get_num_structs(), at_figure.get_num_structs())
         << "the geometry no longer moves the entry count";
     EXPECT_EQ(slow.m_prepares.load(), 2);

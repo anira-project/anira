@@ -941,7 +941,8 @@ TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
     ASSERT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      short_block,
                                                      k_parallel,
-                                                     3.5 * k_hop_period_ms),
+                                                     3.5 * k_hop_period_ms,
+                                                     0.0),
               2)
         << "a stamp would name the call two later";
     anira_test::DelayLine line(latency);
@@ -1451,12 +1452,13 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
         EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
         const anira::capi::Derived& derived = session->m_derived;
         const anira::capi::HardContract& hard = session->m_hard;
-        const anira::LatencyCalculator alone(derived, hard, k_parallel, time_ms);
+        const anira::LatencyCalculator alone(derived, hard, k_parallel, time_ms, 0.0);
         const anira::LatencyCalculator with_margin(derived, hard, k_parallel, time_ms, margin_ms);
         EXPECT_EQ(alone.get_synced_output_latencies()[0], 0U) << "the time alone fits the share";
         EXPECT_EQ(with_margin.get_synced_output_latencies()[0], k_call);
         EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), k_call) << "the margin decides";
-        EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms), 0);
+        EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms, 0.0),
+                  0);
         EXPECT_EQ(
             anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms, margin_ms),
             1);

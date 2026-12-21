@@ -157,7 +157,9 @@ public:
      * @brief Computes every quantity for one Hard contract
      *
      * The host blocks are the contract's own, in double precision: a fractional host_block_max
-     * reaches rationalize() as the host stated it.
+     * reaches rationalize() as the host stated it. The inference time is the contract's budget and
+     * there is no pickup: a session's sizing passes its budget and its margin to the constructor
+     * below (SessionElement::prepare).
      *
      * @param derived What the validator derived for the model config: the hop and channel
      * count of every tensor, its extents (the history an input peeks at), the anchor
@@ -188,14 +190,14 @@ public:
      * @param hard As above; its budget is not read
      * @param num_instances As above
      * @param budget_ms The inference time @f$T@f$ in ms
-     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 (the default) for none
+     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none (an inline session)
      * @throws std::invalid_argument as above
      */
     LatencyCalculator(const capi::Derived& derived,
                       const capi::HardContract& hard,
                       uint32_t num_instances,
                       double budget_ms,
-                      double pickup_ms = 0.0);
+                      double pickup_ms);
 
     /**
      * @brief The worst-case latency in hops, @f$\Lambda@f$ (fixed host block)
@@ -450,15 +452,15 @@ public:
      * @param parallel k, the hybrid session's parallel inferences
      * @param time_ms The inference time @f$T@f$ in ms: the plan's figure (a verdict), or the
      * budget the session is sized for (SessionElement::m_budget_ms)
-     * @param pickup_ms The pickup @f$\mu@f$ in ms (SessionElement::m_pickup_margin_ms), 0 (the
-     * default) for none
+     * @param pickup_ms The pickup @f$\mu@f$ in ms (SessionElement::m_pickup_margin_ms), 0 for
+     * none
      * @return The share; 0 for an anchor without a stream
      */
     static double hybrid_driver_share(const capi::Derived& derived,
                                       const capi::HardContract& hard,
                                       uint32_t parallel,
                                       double time_ms,
-                                      double pickup_ms = 0.0);
+                                      double pickup_ms);
 
     /**
      * @brief Hybrid execution's largest delay: the calls after its own that a call's last batch
@@ -484,14 +486,14 @@ public:
      * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)
      * @param parallel k, the hybrid session's parallel inferences
      * @param time_ms The inference time @f$T@f$ in ms
-     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 (the default) for none
+     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none (an inline session)
      * @return The calls; 0 for an anchor without a stream
      */
     static int64_t hybrid_delay(const capi::Derived& derived,
                                 const capi::HardContract& hard,
                                 uint32_t parallel,
                                 double time_ms,
-                                double pickup_ms = 0.0);
+                                double pickup_ms);
 
     /**
      * @brief The blocks whose figures the walks over a range (inline_load_factor(),

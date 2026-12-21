@@ -940,7 +940,8 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             const anira::LatencyCalculator alone(session->m_derived,
                                                  session->m_hard,
                                                  session->m_num_instances,
-                                                 session->m_budget_ms);
+                                                 session->m_budget_ms,
+                                                 0.0);
             const anira::LatencyCalculator with_margin(session->m_derived,
                                                        session->m_hard,
                                                        session->m_num_instances,
