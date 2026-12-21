@@ -129,7 +129,11 @@ const contextOn = (
       module.HEAPU32[out >>> 2] = 11
       return anira_status.ANIRA_OK
     },
-    _anira_context_config_set_threads: (_config: number, threads: number, wait: number) => {
+    _anira_context_config_set_threads: (
+      _config: number,
+      threads: number,
+      wait: number
+    ) => {
       setThreads.push([threads, wait])
       return anira_status.ANIRA_OK
     },
@@ -152,7 +156,12 @@ const contextOn = (
 test('Context.create sets the threads with the web default wait unless one is given', () => {
   const calls: Array<[number, number]> = []
   contextOn(2, () => 2, { threads: 2 }, calls)
-  contextOn(3, () => 3, { threads: 3, wait: anira_wait_strategy.ANIRA_WAIT_BLOCKING }, calls)
+  contextOn(
+    3,
+    () => 3,
+    { threads: 3, wait: anira_wait_strategy.ANIRA_WAIT_BLOCKING },
+    calls
+  )
   contextOn(1, () => 1, {}, calls)
   assert.deepEqual(calls, [
     [2, anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF],
