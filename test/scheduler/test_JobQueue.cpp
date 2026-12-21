@@ -312,7 +312,8 @@ TEST(JobQueue, ARunWokenOnceIsTakenBySleepersWithoutALostWake) {
     int never = 0;
     for (int producer = 0; producer < k_producers; ++producer) {
         for (int i = 0; i < posted[static_cast<size_t>(producer)]; ++i) {
-            const int times = taken[static_cast<size_t>(producer * k_per_producer + i)].load();
+            const int index = (producer * k_per_producer) + i;
+            const int times = taken[static_cast<size_t>(index)].load();
             if (times > 1) { ++twice; }
             if (times == 0) { ++never; }
         }

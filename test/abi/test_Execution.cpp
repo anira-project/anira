@@ -1592,12 +1592,13 @@ TEST(AbiExecution, ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope) {
                                                         .m_driver_wait = ANIRA_WAIT_BLOCKING})),
               ANIRA_OK)
         << handler.m_err.message;
-    if (anira::capi::resolved_driver_wait(ANIRA_WAIT_BLOCKING) != ANIRA_WAIT_BLOCKING) {
-        GTEST_SKIP() << "the driver thread may not block here (WebAssembly)";
-    }
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
+    if (session->m_hard.m_driver_wait != ANIRA_WAIT_BLOCKING) {
+        GTEST_SKIP() << "the prepare resolved BLOCKING to SPIN_BACKOFF: the driver thread may not "
+                        "block here (WebAssembly)";
+    }
     engine.set_delay(std::chrono::milliseconds(1));
     const uint64_t ratio_waits = handler.m_handler->m_manager->ratio_waits();
     const uint32_t sleeps = anira_test::semaphore_waits(*session);
