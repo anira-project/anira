@@ -60,11 +60,14 @@ std::atomic<uint64_t> s_num_tickets_dropped{0};
 // tests alone, ANIRA_TEST_SEAMS).
 std::atomic<void (*)(void*)> s_ticket_claimed_seam{nullptr};
 std::atomic<void*> s_ticket_claimed_context{nullptr};
-// One wake of a thread asleep on a semaphore, from the release to its return: 0.2 ms, above every
-// p99 pickup anira_backoff_probe measured for a thread that blocked 1 ms on the job queue's
-// semaphore (ANIRA_WAIT_BLOCKING: at most 199 us, on CI's Linux x86_64; the table in
-// docs/sphinx/usage/context.rst). What InferenceThread::worst_pickup gives under BLOCKING.
-constexpr std::chrono::microseconds k_semaphore_wake{200};
+// One wake of a thread asleep on a semaphore, from the release to its return: 0.1 ms, above every
+// p99 pickup anira_backoff_probe measured on CI's seven legs for a thread that blocked 0.1 or 1 ms
+// on the job queue's semaphore (ANIRA_WAIT_BLOCKING, build_benchmark run 50841701910 at 1addebf5:
+// at most 84 us, on the macOS virtual machine; the table in docs/sphinx/usage/context.rst). After
+// 10 ms to 1 s idle four legs took longer (up to 162 us): the value is optimistic, since a margin
+// too large only adds latency. What InferenceThread::worst_pickup gives under BLOCKING, on every
+// platform.
+constexpr std::chrono::microseconds k_semaphore_wake{100};
 #ifdef __EMSCRIPTEN__
 // The active count on WebAssembly: threads between start() and stop(), maintained on the
 // main instance, since the Worker enters run_loop() asynchronously (see

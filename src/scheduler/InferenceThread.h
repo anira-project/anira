@@ -291,17 +291,20 @@ public:
      * wait strategy it runs: the pickup margin of every session on the inference threads
      *
      * ANIRA_WAIT_SPIN_BACKOFF: the backoff schedule's longest sleep (detail::k_backoff_schedule's
-     * cap, 100 us natively), the most a job that arrives during a sleep of the last phase waits for
-     * the thread's next look. ANIRA_WAIT_BLOCKING: one wake of a thread asleep on the job queue's
-     * semaphore, 0.2 ms (k_semaphore_wake in InferenceThread.cpp, above every p99 pickup
-     * anira_backoff_probe measured for a thread blocked 1 ms: at most 199 us, on CI's Linux x86_64;
-     * the table in docs/sphinx/usage/context.rst). Neither covers what a platform adds to a sleep:
-     * Linux's timer slack outside the real-time class (about 50 us by default; an inference thread
-     * anira starts has 1 ns since tanh-lib v0.8.0), macOS's (a sleep of 100 us ended after 1.1 to
-     * 1.4 ms, measured before the time-constraint policy) or Windows' (a sleep on the thread's
-     * high-resolution timer ends about 0.5 ms late, #282; on the timer tick, 15.6 ms, where Windows
-     * gives no such timer). The sizing of a worker or hybrid session counts it once per call, as a
-     * delay of a job's start beside the inference time
+     * cap, 100 us natively and on WebAssembly), the most a job that arrives during a sleep of the
+     * last phase waits for the thread's next look. ANIRA_WAIT_BLOCKING: one wake of a thread asleep
+     * on the job queue's semaphore, 0.1 ms on every platform (k_semaphore_wake in
+     * InferenceThread.cpp). Each is optimistic against anira_backoff_probe's p99 pickups on CI's
+     * images (run 50841701910; the table in docs/sphinx/usage/context.rst), since a margin too
+     * large only adds latency: BLOCKING's covers every image after 0.1 and 1 ms idle (at most
+     * 84 us), not every longer gap (up to 162 us); Linux's spin lies 4 to 13 us below its p99 after
+     * 1 ms idle, since tanh-lib v0.8.0 gives an inference thread a timer slack of 1 ns. Neither
+     * covers what a platform adds to a sleep: macOS's (under the time-constraint policy the CI's
+     * virtual machine picked a job up after up to 197 us, p99; Apple hardware is unmeasured, #255),
+     * Linux's timer slack where a thread keeps the kernel's default (about 50 us) or Windows' (a
+     * sleep on the thread's high-resolution timer ends about 0.5 ms late, #282; on the timer tick,
+     * 15.6 ms, where Windows gives no such timer). The sizing of a worker or hybrid session counts
+     * it once per call, as a delay of a job's start beside the inference time
      * (SessionElement::m_pickup_margin_ms).
      *
      * @param wait The pool's wait strategy (the core's, the first context's)

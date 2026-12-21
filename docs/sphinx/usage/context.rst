@@ -106,14 +106,15 @@ p99 in µs (the idle CPU as the mean, in % of one core, of one idle thread); bef
 schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING``. The pickup is from an enqueue to
 the dequeue after an idle gap; the overshoot is a driver-thread wait's past a completion 0.01 ms
 after the wait began, ``Core::wait_for_chunk`` itself under ``driver_wait`` ``SPIN_BACKOFF`` with
-the schedule (``BLOCKING`` for the blocking rows). CI's pickup and idle CPU are run 49364183099
-of ``build_benchmark`` (3ea0227b), its overshoot run 49420680157 (43e3d803); the build server's
-overshoot is the probe's earlier stand-in for that wait (the flag polled with the schedule, a
-semaphore for blocking). The Windows rows are run 49406095949 (e2797c06, #282), with the
-high-resolution timers below and the CPU counted by cycles; their overshoot is the stand-in's,
-sleeping on a timer of the probe thread's. CI's runners are shared virtual machines, so their
-numbers rank schedules and promise no latency; "RT" is the probe under ``sudo``, where its
-threads run ``SCHED_FIFO``.
+the schedule (``BLOCKING`` for the blocking rows). CI's rows are run 50841701910 of
+``build_benchmark`` (1addebf5), with tanh-lib v0.8.0's scheduling of the inference threads
+(:ref:`usage-thread-scheduling`; the probe's own driving thread keeps
+``QOS_CLASS_USER_INTERACTIVE`` on macOS, #255), and on Windows with the high-resolution timers
+below and the CPU counted by cycles. The build server's rows are an earlier run, before tanh-lib
+v0.8.0; its overshoot is the probe's earlier stand-in for that wait (the flag polled with the
+schedule, a semaphore for blocking). CI's runners are shared virtual machines, so their numbers
+rank schedules and promise no latency; "RT" is the probe under ``sudo``, where its threads run
+``SCHED_FIFO``.
 
 .. list-table::
    :header-rows: 1
@@ -148,161 +149,168 @@ threads run ``SCHED_FIFO``.
      - 0.25
    * - Linux x86_64 (CI)
      - before
-     - 115
-     - 163
-     - 165
-     - 162
-     - 3.19
+     - 111
+     - 109
+     - 112
+     - 118
+     - 6.45
    * - Linux x86_64 (CI)
      - after
-     - 96
-     - 161
-     - 165
-     - 78
-     - 2.99
+     - 90
+     - 112
+     - 112
+     - 26
+     - 5.77
    * - Linux x86_64 (CI)
      - blocking
-     - 30
-     - 199
-     - 270
-     - 21
-     - 0.43
+     - 15
+     - 19
+     - 32
+     - 22
+     - 0.32
    * - Linux x86_64 (CI, RT)
      - before
-     - 108
-     - 108
-     - 110
      - 103
-     - 4.74
+     - 104
+     - 106
+     - 102
+     - 4.24
    * - Linux x86_64 (CI, RT)
      - after
-     - 87
-     - 107
-     - 105
+     - 83
+     - 104
+     - 110
      - 15
-     - 4.17
+     - 4.07
    * - Linux x86_64 (CI, RT)
+     - blocking
+     - 4.8
+     - 18
+     - 161
+     - 3.6
+     - 0.41
+   * - Linux arm64 (CI)
+     - before
+     - 104
+     - 105
+     - 158
+     - 104
+     - 1.92
+   * - Linux arm64 (CI)
+     - after
+     - 84
+     - 104
+     - 204
+     - 14
+     - 1.53
+   * - Linux arm64 (CI)
      - blocking
      - 10
-     - 14
-     - 68
-     - 3.1
-     - 0.33
-   * - Linux arm64 (CI)
-     - before
-     - 107
-     - 153
-     - 154
-     - 154
-     - 1.32
-   * - Linux arm64 (CI)
-     - after
-     - 93
-     - 154
-     - 157
-     - 66
-     - 1.03
-   * - Linux arm64 (CI)
-     - blocking
-     - 11
      - 12
-     - 104
-     - 3.3
+     - 115
+     - 11
      - 0.13
    * - Linux arm64 (CI, RT)
      - before
      - 104
      - 103
-     - 106
-     - 104
-     - 1.67
+     - 105
+     - 105
+     - 1.64
    * - Linux arm64 (CI, RT)
      - after
      - 84
      - 104
-     - 102
-     - 14
-     - 1.33
+     - 104
+     - 15
+     - 1.32
    * - Linux arm64 (CI, RT)
      - blocking
-     - 8.6
-     - 10
-     - 16
-     - 0.9
-     - 0.12
+     - 9.0
+     - 12
+     - 20
+     - 7.3
+     - 0.13
    * - macOS arm64 (CI)
      - before
-     - 1,346
-     - 1,358
-     - 1,596
-     - 1,701
-     - 1.62
+     - 178
+     - 198
+     - 182
+     - 3,095
+     - 5.86
    * - macOS arm64 (CI)
      - after
-     - 200
-     - 1,092
-     - 1,399
-     - 0.7
-     - 1.51
+     - 132
+     - 181
+     - 180
+     - 2.1
+     - 4.57
    * - macOS arm64 (CI)
      - blocking
-     - 75
-     - 54
-     - 411
-     - 8.9
-     - 0.09
+     - 82
+     - 84
+     - 79
+     - 51
+     - 0.42
    * - Windows x86_64 (CI)
      - before
-     - 506
-     - 524
-     - 517
+     - 521
+     - 532
+     - 508
+     - 563
+     - 1.80
+   * - Windows x86_64 (CI)
+     - after
+     - 526
      - 539
-     - 1.34
-   * - Windows x86_64 (CI)
-     - after
-     - 499
-     - 519
-     - 520
-     - 537
-     - 1.26
+     - 531
+     - 558
+     - 1.68
    * - Windows x86_64 (CI)
      - blocking
-     - 22
-     - 27
-     - 156
-     - 146
-     - 0.12
+     - 34
+     - 38
+     - 42
+     - 18
+     - 0.17
    * - Windows arm64 (CI)
      - before
-     - 462
-     - 496
-     - 504
-     - 542
-     - 0.61
+     - 474
+     - 516
+     - 524
+     - 526
+     - 0.77
    * - Windows arm64 (CI)
      - after
-     - 465
-     - 502
-     - 832
-     - 531
-     - 0.46
+     - 474
+     - 515
+     - 522
+     - 526
+     - 0.73
    * - Windows arm64 (CI)
      - blocking
      - 10
-     - 23
-     - 122
+     - 13
+     - 115
      - 10
-     - 0.09
+     - 0.10
 
 What the numbers say beyond the choice:
 
-- **Linux** sleeps about 50 µs longer than asked outside the real-time class (the kernel's timer
-  slack): the cap's 100 µs are about 150 µs there, and a pickup after a long idle gap is up to
-  that. Real-time threads sleep to the microsecond. The table predates tanh-lib v0.8.0, which
-  gives every inference thread a timer slack of 1 ns (:ref:`usage-thread-scheduling`): the kernel
-  no longer adds its 50 µs to one left outside the real-time class.
-- **macOS** (the CI's arm64 image) ended a sleep of 100 µs or less after about 1.1 to 1.4 ms;
-  the short first sleeps take a job that comes soon after the last one sooner.
+- **Linux** sleeps about 50 µs longer than asked outside the real-time class at the kernel's
+  default timer slack: the cap's 100 µs were about 150 µs there, and a pickup after a long idle
+  gap up to that (the build server's rows). Since tanh-lib v0.8.0 every inference thread has a
+  timer slack of 1 ns (:ref:`usage-thread-scheduling`), so CI's legs without "RT", whose runners
+  refuse ``SCHED_FIFO`` and nice -10 alike and leave the probe's threads at nice 0, pick a job up
+  as the RT legs do, within 104 to 112 µs after 1 ms idle (p99). Real-time threads sleep to the
+  microsecond.
+- **macOS** (the CI's arm64 image) ended a sleep of 100 µs or less after about 1.1 to 1.4 ms at
+  ``QOS_CLASS_USER_INTERACTIVE``, before the time-constraint policy; under it
+  (:ref:`usage-thread-scheduling`) an idle inference thread picks a job up within 132 to 197 µs
+  (p99, after any idle gap of 0.1 ms or more), the short first sleeps taking a job that comes soon
+  after the last one sooner. The overshoot is the probe's driving thread's, which keeps QoS alone
+  there: the earlier schedule, asleep by 0.01 ms, overshoots by 3.1 ms. Only the CI's image, a
+  virtual machine, measured this, no Apple hardware.
 - **Windows** ended every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
   images: under ``ANIRA_WAIT_SPIN_BACKOFF`` a pickup after any idle gap longer than the spin, and
   a driver-thread spin wait past its completion, took 15 to 17 ms (p99), whatever the schedule,
@@ -313,29 +321,29 @@ What the numbers say beyond the choice:
   ``anira_inference_thread_execute`` call); a driver thread's spin wait for a chunk sleeps on its
   session's, made at the prepare, and the semaphore a ``BLOCKING`` driver wait sleeps on carries
   one too, made with the chunk (Windows 10 1803 and later; before it the timers are ordinary ones
-  and end on the tick). The table's Windows rows are that run: a
+  and end on the tick). The table's Windows rows sleep on them: a
   sleep ends about half a millisecond after its time, the timer's resolution, so every shape with
-  a cap of 0.1 ms picks a job up after 0.46 to 0.61 ms (p99; one condition 0.83 ms), a job right
-  behind the last one included (the spin is over before the probe's next job comes there), and a
-  spin wait overshoots its completion or deadline by about the same, while the 1 ms cap takes
-  1.5 ms. A timed semaphore wait ends 0.51 to 0.94 ms (p99) past its deadline, and a release still
-  wakes its waiter at once. The CPU, now counted by the threads' cycles, ranks the shapes as on
-  the other machines: the chosen schedule's idle thread costs 1.26 % of a core for the earlier
-  schedule's 1.34 % (x86_64) and 0.46 for 0.61 % (arm64). No timer is made by a wait, and the
+  a cap of 0.1 ms picks a job up after 0.47 to 0.56 ms (p99), a job right behind the last one
+  included (the spin is over before the probe's next job comes there), and a spin wait overshoots
+  its completion or deadline by about the same, while the 1 ms cap takes 1.5 ms. A timed semaphore
+  wait ends 0.51 to 0.94 ms (p99, run 49406095949) past its deadline, and a release still wakes its
+  waiter at once. The CPU, now counted by the threads' cycles, ranks the shapes as
+  on the other machines: the chosen schedule's idle thread costs 1.68 % of a core for the earlier
+  schedule's 1.80 % (x86_64) and 0.73 for 0.77 % (arm64). No timer is made by a wait, and the
   system's timer resolution is left alone (``timeBeginPeriod`` would speed up the tick for every
   process, and cost power, for as long as anira's threads run).
 - **A BLOCKING driver wait** (a timed wait on a chunk's semaphore) sleeps in the operating
   system's own wait on Linux, Android and Apple platforms, a futex or a Mach semaphore: it ends
   at its deadline as late as the kernel's timer allows (about 50 µs on Linux outside the
-  real-time class) and at once for a completion. The table's blocking rows of Linux and macOS
-  were measured on ``std::binary_semaphore``, whose timed wait there does neither (#281;
+  real-time class) and at once for a completion. CI's blocking rows wait on it; the build
+  server's was measured on ``std::binary_semaphore``, whose timed wait there does neither (#281;
   ``src/utils/NativeSemaphore.h`` says why): :ref:`the table below <usage-semaphore-wait>`
   compares the two. On Windows the semaphore's own high-resolution timer ends it about half a
   millisecond past its deadline (#282, above; :ref:`usage-driver-wait`).
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
-  idle period: with a job every millisecond, the busy thread's CPU rose from 3.5 to 4.5 % of a
-  core (CI Linux x86_64), 1.7 to 2.4 % (arm64) and 1.1 to 2.5 % (macOS); with jobs 10 ms apart it
-  is level, and a thread idle for longer costs less than before.
+  idle period: with a job every millisecond, the busy thread's CPU rose from 6.8 to 9.7 % of a
+  core (CI Linux x86_64), 2.3 to 2.9 % (arm64) and 6.4 to 7.8 % (macOS); with jobs 10 ms apart it
+  is level or lower, and a thread idle for longer costs less than before.
 
 On WebAssembly an idle Worker parks on the core's wake word instead of sleeping (a notify ends the
 park at once), and the schedule serves only the spin locks there; its sleeps keep the earlier
@@ -469,10 +477,12 @@ A session whose inferences run on the inference threads (worker execution, a sta
 included, and hybrid) is sized for an idle inference thread's worst pickup under the pool's wait
 strategy, the **pickup margin**: the backoff schedule's longest sleep, 0.1 ms, under
 ``ANIRA_WAIT_SPIN_BACKOFF`` (on WebAssembly too, where an idle Worker parks on the core's wake word
-and a notify ends the park at once), one wake from the queue's semaphore, 0.2 ms, under
-``ANIRA_WAIT_BLOCKING``. The strategy is the pool's: the first context's, whatever a later one asks
-for (one core, many contexts, below). An inline session has none: its call runs its inferences
-itself.
+and a notify ends the park at once), one wake from the queue's semaphore, 0.1 ms too, under
+``ANIRA_WAIT_BLOCKING``. The values are the CI's p99 pickups (the table above), taken optimistic,
+since a margin too large only adds latency: ``BLOCKING``'s covers every image after an idle gap of
+0.1 or 1 ms, not every longer one (up to about 160 µs), and the spin's lies 4 to 13 µs below
+Linux's after 1 ms idle. The strategy is the pool's: the first context's, whatever a later one asks for (one core, many contexts, below). An
+inline session has none: its call runs its inferences itself.
 
 The margin is a delay of a job's start, not part of its inference time: a thread that waits idle
 picks up a call's first job up to the margin late, and a thread that is busy takes its next job as
@@ -480,18 +490,17 @@ soon as it is done, so the latency counts the margin once per call (:doc:`../lat
 feasibility and no worker verdict, since it costs no throughput (a hybrid verdict counts it once in
 the driver thread's share). It moves a latency only where the inference time lies within the margin
 below an edge, and there by at most as many host blocks as the margin spans, rounded up: one
-wherever the margin is no longer than a host block's period (blocks of 5 samples or more at 48 kHz
-under ``ANIRA_WAIT_SPIN_BACKOFF``, of 10 or more under ``ANIRA_WAIT_BLOCKING``), more for shorter
-blocks. The session record names it beside the budget (:doc:`../logging`).
+wherever the margin is no longer than a host block's period (blocks of 5 samples or more at 48 kHz),
+more for shorter blocks. The session record names it beside the budget (:doc:`../logging`).
 
 What the margin does not cover is a platform's own lateness of a sleep, measured above: Linux
 outside the real-time class at the kernel's default timer slack (about 50 µs more; the inference
 threads anira starts run in that class where the system allows, and have a slack of 1 ns either
-way), the macOS image's sleeps of about 1.1 to 1.4 ms (measured at
-``QOS_CLASS_USER_INTERACTIVE``, before the time-constraint policy, :ref:`usage-thread-scheduling`),
-and Windows' high-resolution timers, about half a millisecond. A thread of your own
-(:ref:`usage-own-threads`) gets the same margin, and when it really looks for work is your loop's: a
-thread you pump with ``execute()`` takes a job when you call it.
+way), macOS's, where the CI's virtual machine picks a job up within 132 to 197 µs (p99) under the
+time-constraint policy (:ref:`usage-thread-scheduling`) and no Apple hardware has measured it yet
+(#255), and Windows' high-resolution timers, about half a millisecond. A thread of your own (:ref:`usage-own-threads`) gets the same margin, and
+when it really looks for work is your loop's: a thread you pump with ``execute()`` takes a job
+when you call it.
 
 The driver thread has a delay of its own, which no figure counts: under ``driver_wait``
 ``ANIRA_WAIT_SPIN_BACKOFF`` its wait for a chunk polls the completion word with the same schedule,

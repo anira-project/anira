@@ -355,14 +355,15 @@ driver thread and the inference threads:
   (``rt_parallel``), and the driver ratio as its wait share (0.5 when left to the execution). Each
   inference counts the figure, and a call once an idle inference thread's worst pickup, as a
   worker's does (:ref:`usage-pickup-margin`): the backoff schedule's longest sleep (0.1 ms) under
-  the context's ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the queue's semaphore (0.2 ms) under
+  the context's ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the queue's semaphore (0.1 ms) under
   ``ANIRA_WAIT_BLOCKING``; a platform's own lateness of a sleep (Windows' timer, macOS's) is not
-  in it. Where a call's batch fits the ratio's share of the
-  call, the latency is inline's and every chunk is collected in its own call; otherwise it is
-  larger by the whole calls the batch needs, and a chunk is collected that many calls later. A slow
-  model costs latency, not misses. Over a block range the reported latency is the worst case; each
-  call's delay comes from its own block. The figure is one inference at a time, as every pass
-  measures it: ``k`` inferences at once on a machine with fewer free cores take longer each.
+  in it. Where a call's batch fits the ratio's
+  share of the call, the latency is inline's and every chunk is collected in its own call;
+  otherwise it is larger by the whole calls the batch needs, and a chunk is collected that many
+  calls later. A slow model costs latency, not misses. Over a block range the reported latency is
+  the worst case; each call's delay comes from its own block. The figure is one inference at a
+  time, as every pass measures it: ``k`` inferences at once on a machine with fewer free cores take
+  longer each.
 - **The wait.** After its own share, a call whose block is not deliverable waits for the oldest
   chunk in flight by the contract's ``driver_wait``, until its start plus ``driver_ratio`` times its
   block's period, and only until the block is deliverable; chunks it does not need are collected by
