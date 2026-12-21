@@ -27,6 +27,12 @@
 #include "scheduler/InferenceThread.h"
 #include "utils/HighResolutionTimer.h"
 #endif
+#if defined(__APPLE__)
+#include <tanh/core/threading/Thread.h>
+
+#include <cmath>
+#include <cstdlib>
+#endif
 
 // Generous hang-guard, not a performance bound: the loop below exits as soon as the
 // block is processed, so a large timeout only affects the (failing) hang case. 2s was
@@ -333,6 +339,102 @@ TEST(InferenceThreadTiming, AWarmUpPassGivesTheHookTimesBesideTheWhole) {
         EXPECT_EQ(figure.m_before_inference_ms, 0.0);
         EXPECT_EQ(figure.m_after_inference_ms, 0.0);
     }
+}
+
+#if defined(__APPLE__)
+namespace {
+
+/// The time-constraint policy of the pool's threads on Apple platforms (InferenceThread.cpp,
+/// #255), in milliseconds: no period, 7.5 ms of computation within 15 ms.
+constexpr double k_pool_period_ms = 0.0;
+constexpr double k_pool_computation_ms = 7.5;
+constexpr double k_pool_constraint_ms = 15.0;
+/// How far a value read back may lie from the one asked for: rounding to Mach absolute time
+/// alone (1 ns on Intel, 1/24 us on Apple silicon; both values convert exactly on either).
+constexpr double k_read_back_ms = 1e-3;
+
+/// Whether `state` is the pool's policy, in force: set with the pool's values, and the thread in
+/// the real-time band now (not demoted by the kernel's fail-safe).
+bool runs_the_pool_policy(const thl::core::RealtimeState& state) {
+    return state.m_policy_set && state.m_running_realtime &&
+           std::abs(state.m_period_ms - k_pool_period_ms) <= k_read_back_ms &&
+           std::abs(state.m_computation_ms - k_pool_computation_ms) <= k_read_back_ms &&
+           std::abs(state.m_constraint_ms - k_pool_constraint_ms) <= k_read_back_ms;
+}
+
+/// The pass-through that reads, on the thread of every call, what that thread is scheduled under
+/// (thl::core::Thread::current_realtime_state(): two Mach calls, no clock): the first call's
+/// state, for the messages, and how many calls ran without the pool's policy.
+class RealtimeStateEngine final : public anira_test::GateEngine {
+public:
+    anira_status run(const anira_engine_ctx& ctx) noexcept override {
+        const thl::core::RealtimeState state = thl::core::Thread::current_realtime_state();
+        if (!m_first_taken.exchange(true)) {
+            m_first = state;
+            m_first_ready.store(true, std::memory_order::release);
+        }
+        if (!runs_the_pool_policy(state)) { m_without_policy.fetch_add(1); }
+        return anira_test::passthrough(ctx);
+    }
+
+    std::atomic<bool> m_first_taken{false};
+    std::atomic<bool> m_first_ready{false};
+    thl::core::RealtimeState m_first;  ///< written once, before m_first_ready
+    std::atomic<int> m_without_policy{0};
+};
+
+/// Whether the system grants the pool's policy to a thread of this process: a thread of the
+/// test's own asks for it and ends. A virtual machine may refuse it (CI's macOS runners).
+bool system_grants_the_pool_policy() {
+    bool granted = false;
+    std::thread probe([&granted] {
+        thl::core::RealtimeConstraint realtime;
+        realtime.m_period_ms = k_pool_period_ms;
+        realtime.m_computation_ms = k_pool_computation_ms;
+        realtime.m_constraint_ms = k_pool_constraint_ms;
+        granted =
+            thl::core::Thread::set_current_priority(thl::core::ThreadPriority::RealTime, realtime);
+    });
+    probe.join();
+    return granted;
+}
+
+}  // namespace
+#endif
+
+// A pool thread runs its jobs under the Mach time-constraint policy on Apple platforms, with the
+// pool's values (#255): the engine call of the warm-up's job and of a stream's reads them on its
+// thread. Skipped where there is no such policy (Linux, Windows; no WebAssembly build runs this
+// suite), where the system refuses it to a thread of the test's own, and where the diagnostic
+// switch ANIRA_INFERENCE_TIME_CONSTRAINT is set.
+TEST(InferenceThreadRealtime, APoolThreadRunsItsJobsUnderThePoolsTimeConstraint) {
+#if !defined(__APPLE__)
+    GTEST_SKIP() << "no time-constraint policy on this platform";
+#else
+    // NOLINTNEXTLINE(concurrency-mt-unsafe) nothing in the suite sets the environment
+    if (std::getenv("ANIRA_INFERENCE_TIME_CONSTRAINT") != nullptr) {
+        GTEST_SKIP() << "ANIRA_INFERENCE_TIME_CONSTRAINT is set: the pool runs with its values";
+    }
+    if (!system_grants_the_pool_policy()) {
+        GTEST_SKIP() << "the system refuses the time-constraint policy to a thread of this process";
+    }
+    const anira_test::Context context(1);
+    RealtimeStateEngine engine;
+    anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, {}, engine.engine());
+    ASSERT_EQ(handler.prepare(one_pass_contract()), ANIRA_OK) << handler.m_err.message;
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    ASSERT_NE(run_one_job(handler.m_handler, session), nullptr) << "no job completed";
+    EXPECT_GE(engine.m_calls.load(), 2) << "the warm-up's job and the stream's";
+    ASSERT_TRUE(engine.m_first_ready.load(std::memory_order::acquire));
+    const thl::core::RealtimeState& first = engine.m_first;
+    EXPECT_TRUE(first.m_policy_set);
+    EXPECT_TRUE(first.m_running_realtime) << "the thread is out of the real-time band";
+    EXPECT_NEAR(first.m_period_ms, k_pool_period_ms, k_read_back_ms);
+    EXPECT_NEAR(first.m_computation_ms, k_pool_computation_ms, k_read_back_ms);
+    EXPECT_NEAR(first.m_constraint_ms, k_pool_constraint_ms, k_read_back_ms);
+    EXPECT_EQ(engine.m_without_policy.load(), 0) << "a call ran without the pool's policy";
+#endif
 }
 
 #if defined(_WIN32)

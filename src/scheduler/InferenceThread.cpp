@@ -7,6 +7,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <thread>
@@ -83,6 +85,54 @@ static_assert(sizeof(std::atomic<uint32_t>) == sizeof(int32_t) &&
 // blocking loop's exit-check interval).
 constexpr int64_t k_park_timeout_ns = 5'000'000;
 #endif
+#ifndef __EMSCRIPTEN__
+// The Mach time-constraint policy of a pool thread on Apple platforms
+// (thl::core::RealtimeConstraint; Windows and Linux ignore it). One pool serves every session,
+// whatever its hop and budget, so a thread cannot ask for the cadence of any one of them:
+// - no period: a pool thread has no single cadence;
+// - constraint 15 ms: the budget of a 10 ms hop with half a hop to spare, and later than the
+//   deadline of a host's I/O thread at buffers up to 720 samples at 48 kHz, so a job never
+//   claims more urgency than the audio thread it feeds;
+// - computation 7.5 ms: half the constraint, the least the kernel grants for it (it raises a
+//   smaller request to that), and about one whole job of the two-model chain it was measured
+//   with (2 to 3 ms and 5 to 7 ms per model), so most jobs end inside one real-time quantum.
+// A real-time thread must block regularly or the kernel demotes it (about 1 s without blocking):
+// both wait strategies block between jobs, BLOCKING in the queue's semaphore (moodycamel's
+// LightweightSemaphore: up to 10,000 looks at its count, then the OS semaphore), SPIN_BACKOFF in
+// the sleeps of its last phase after a few microseconds of spinning (10, 20, 40 and 80 µs, then
+// 100 µs each; utils/Backoff.h). A pool whose queue never runs dry, under sustained overload,
+// blocks in neither.
+constexpr double k_realtime_constraint_ms = 15.0;
+constexpr double k_realtime_computation_ms = 7.5;
+
+// ANIRA_INFERENCE_TIME_CONSTRAINT=0 in the environment starts pool threads without the policy
+// (QoS user-interactive alone, as before it existed); "<computation>,<constraint>" in
+// milliseconds (e.g. "10,10") starts them with those values instead of the constants above. A
+// diagnostic switch for A/B measurements, not an API. Read on the thread that starts the pool,
+// never on a pool or audio thread.
+thl::core::RealtimeConstraint pool_realtime_constraint() {
+    thl::core::RealtimeConstraint realtime;
+    realtime.m_period_ms = 0.0;
+    realtime.m_computation_ms = k_realtime_computation_ms;
+    realtime.m_constraint_ms = k_realtime_constraint_ms;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe) read on a control thread; nothing here sets it
+    const char* const value = std::getenv("ANIRA_INFERENCE_TIME_CONSTRAINT");
+    realtime.m_enabled = value == nullptr || std::strcmp(value, "0") != 0;
+    if (value != nullptr) {
+        char* end = nullptr;
+        const double computation = std::strtod(value, &end);
+        if (end != value && *end == ',') {
+            const char* const second = end + 1;
+            const double constraint = std::strtod(second, &end);
+            if (end != second) {
+                realtime.m_computation_ms = computation;
+                realtime.m_constraint_ms = constraint;
+            }
+        }
+    }
+    return realtime;
+}
+#endif
 #ifdef __EMSCRIPTEN__
 // How long stop() waits for a worker inside an engine call to leave the loop before it
 // terminates the worker regardless.
@@ -106,6 +156,7 @@ bool InferenceThread::start() {
     thl::core::ThreadOptions options;
     options.m_priority = thl::core::ThreadPriority::RealTime;
     options.m_name = "anira-inference";
+    options.m_realtime = pool_realtime_constraint();
     // False when already running or when the OS refused the thread; the caller decides.
     if (!m_thread.start(options, [this](const thl::core::Thread&) { run_loop(); })) {
         return false;

@@ -89,8 +89,10 @@ Threads
   anira, sized by the first context (``ANIRA_THREADS_AUTO``: half the hardware threads, at least
   one; a later context can shrink it, never grow it), built with the first handler (its threads
   start at the first prepare) and joined when the last handler is destroyed. A host may bring
-  its own (``anira_inference_thread_create``) instead. On the web the pool's threads are Wasm
-  Workers (:doc:`web-api/architecture`).
+  its own (``anira_inference_thread_create``) instead. Natively they run at real-time priority
+  where the system grants it, on macOS and iOS under the Mach time-constraint policy
+  (:ref:`usage-thread-scheduling`). On the web the pool's threads are Wasm Workers
+  (:doc:`web-api/architecture`).
 - **The log drain thread** (``anira-log``, low priority) delivers the real-time log records,
   natively by default; under ``ANIRA_LOG_DRAIN_MANUAL`` and on the web the host pumps
   ``anira_drain_log`` instead (:doc:`logging`).
