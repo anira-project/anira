@@ -113,12 +113,14 @@ milliseconds.
 p99 in µs (the idle CPU as the mean, in % of one core, of one idle thread); before = the earlier
 schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING`` as it waited before #302 (the job
 queue's moodycamel semaphore, up to 10,000 looks at its count before the sleep, and the chunk's
-semaphore without a spin; the probe's ``blocking`` shape measures the one wait of #302 since,
-:ref:`contributing-backoff-probe`). The pickup is from an enqueue to
+semaphore without a spin), blocking (#302) = ``ANIRA_WAIT_BLOCKING`` since, the one wait of #302:
+the schedule's immediate and paused looks, then the job queue's semaphore or the chunk's (the
+probe's ``blocking`` shape, :ref:`contributing-backoff-probe`). The pickup is from an enqueue to
 the dequeue after an idle gap; the overshoot is a driver-thread wait's past a completion 0.01 ms
 after the wait began, ``Core::wait_for_chunk`` itself under ``driver_wait`` ``SPIN_BACKOFF`` with
 the schedule (``BLOCKING`` for the blocking rows). CI's rows are run 50841701910 of
-``build_benchmark`` (1addebf5), with tanh-lib v0.8.0's scheduling of the inference threads
+``build_benchmark`` (1addebf5), the blocking (#302) rows run 50903905813 (9eaa551e), with
+tanh-lib v0.8.0's scheduling of the inference threads
 (:ref:`usage-thread-scheduling`; the probe's own driving thread keeps
 ``QOS_CLASS_USER_INTERACTIVE`` on macOS, #255), and on Windows with the high-resolution timers
 below and the CPU counted by cycles. The build server's rows are an earlier run, before tanh-lib
@@ -179,6 +181,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 32
      - 22
      - 0.32
+   * - Linux x86_64 (CI)
+     - blocking (#302)
+     - 25
+     - 28
+     - 204
+     - 12
+     - 0.24
    * - Linux x86_64 (CI, RT)
      - before
      - 103
@@ -200,6 +209,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 161
      - 3.6
      - 0.41
+   * - Linux x86_64 (CI, RT)
+     - blocking (#302)
+     - 4.1
+     - 5.7
+     - 156
+     - 3.8
+     - 0.36
    * - Linux arm64 (CI)
      - before
      - 104
@@ -221,6 +237,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 115
      - 11
      - 0.13
+   * - Linux arm64 (CI)
+     - blocking (#302)
+     - 9.0
+     - 14
+     - 90
+     - 6.0
+     - 0.07
    * - Linux arm64 (CI, RT)
      - before
      - 104
@@ -242,6 +265,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 20
      - 7.3
      - 0.13
+   * - Linux arm64 (CI, RT)
+     - blocking (#302)
+     - 9.1
+     - 12
+     - 20
+     - 6.6
+     - 0.05
    * - macOS arm64 (CI)
      - before
      - 178
@@ -284,6 +314,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 42
      - 18
      - 0.17
+   * - Windows x86_64 (CI)
+     - blocking (#302)
+     - 33
+     - 42
+     - 42
+     - 28
+     - 0.13
    * - Windows arm64 (CI)
      - before
      - 474
@@ -305,6 +342,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 115
      - 10
      - 0.10
+   * - Windows arm64 (CI)
+     - blocking (#302)
+     - 9.9
+     - 12
+     - 85
+     - 8.2
+     - 0.02
 
 What the numbers say beyond the choice:
 
@@ -352,6 +396,14 @@ What the numbers say beyond the choice:
   ``src/utils/NativeSemaphore.h`` says why): :ref:`the table below <usage-semaphore-wait>`
   compares the two. On Windows the semaphore's own high-resolution timer ends it about half a
   millisecond past its deadline (#282, above; :ref:`usage-driver-wait`).
+- **ANIRA_WAIT_BLOCKING since #302** (run 50903905813, the CI legs of the blocking (#302) rows):
+  the spin in front of the semaphore ends a wait whose completion comes within it, 2 µs after
+  the wait began, 0.10 to 0.24 µs past the completion (p99), where the semaphore alone (the
+  probe's ``blocking:0:0``) took 6.5 to 23 µs. A completion 10 µs in ends 3.8 to 28 µs past it,
+  about as with the semaphore alone (3.8 to 36 µs). An idle thread picks a job up within 5.7 to
+  42 µs after 1 ms idle (p99), on Windows too, where the shipped schedule under
+  ``ANIRA_WAIT_SPIN_BACKOFF`` takes 0.50 to 0.54 ms, and costs 0.02 to 0.36 % of a core idle,
+  against 0.35 to 5.6 % for that schedule in the same run.
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 6.8 to 9.7 % of a
   core (CI Linux x86_64), 2.3 to 2.9 % (arm64) and 6.4 to 7.8 % (macOS); with jobs 10 ms apart it
