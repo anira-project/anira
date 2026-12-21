@@ -34,6 +34,7 @@
 #include "gtest/gtest.h"
 
 using namespace anira;
+using anira_test::by_pickup;
 using anira_test::SizingHostBlocks;
 using anira_test::SizingResult;
 using anira_test::SizingSession;
@@ -327,9 +328,11 @@ SizingHostBlocks anchored(double block, double host_rate, bool smaller, size_t i
 }
 }  // namespace
 
-// The sessions run on the inference threads: each is sized for an idle thread's pickup (0.1 ms
-// under the context's SPIN_BACKOFF), once per call, which moves the latencies whose budget lies
-// within it below an edge a block later (of the smaller blocks, where the contract allows them).
+// The sessions run on the inference threads: each is sized for an idle thread's pickup under the
+// context's SPIN_BACKOFF (0.1 ms; 0.5 ms on Windows), once per call, which moves the latencies
+// whose budget lies within it below an edge a block later (of the smaller blocks, where the
+// contract allows them). Where the two margins size a case apart, the row states both (by_pickup:
+// the 0.1 ms figure, then Windows').
 INSTANTIATE_TEST_SUITE_P(
     LatencyStructAndRingbuffers,
     SessionElementTest,
@@ -339,8 +342,24 @@ INSTANTIATE_TEST_SUITE_P(
         // collected inside the blocking wait: one slot in flight
         row({2048, 48000}, mono(2048), mono(2048), 17.0, 0.5, {0}, 2, {2048}, {4096}),
         // send buffer: one block plus hop - 1
-        row({2048, 48000, true}, mono(2048), mono(2048), 20.0, 0.5, {3976}, 4, {4095}, {12168}),
-        row({2048, 48000, true}, mono(2048), mono(2048), 10.0, 0.5, {3016}, 2, {4095}, {7112}),
+        row({2048, 48000, true},
+            mono(2048),
+            mono(2048),
+            20.0,
+            0.5,
+            {by_pickup(3976U, 4014U)},
+            4,
+            {4095},
+            {by_pickup<size_t>(12168, 12206)}),
+        row({2048, 48000, true},
+            mono(2048),
+            mono(2048),
+            10.0,
+            0.5,
+            {by_pickup(3016U, 3054U)},
+            2,
+            {4095},
+            {by_pickup<size_t>(7112, 7150)}),
         row({2048, 48000, true}, mono(2048), mono(2048), 19.0, 0.0, {4095}, 4, {4095}, {12287}),
         row({1, 48000.0 / 2048, true}, mono(1), mono(2048), 20.0, 0.0, {4095}, 4, {1}, {12287}),
         row({1, 48000.0 / 2048}, mono(1), mono(2048), 50.0, 0.0, {4096}, 6, {1}, {16384}),
@@ -359,10 +378,10 @@ INSTANTIATE_TEST_SUITE_P(
             mono(2048),
             40.0,
             0.0,
-            {3975},
+            {by_pickup(3975U, 3993U)},
             2,
             {1},
-            {8071}),
+            {by_pickup<size_t>(8071, 8089)}),
         row({1., 48000. / 2048.},
             {{.m_elements = 16, .m_channels = 16}},
             {{.m_elements = 2048}, {.m_elements = 512, .m_channels = 2}},
@@ -394,7 +413,15 @@ INSTANTIATE_TEST_SUITE_P(
             {3, 848},
             {32064, 2004}),
         // Non-power-of-two buffer size tests
-        row({100, 48000, true}, mono(2048), mono(2048), 13.0, 0.0, {2759}, 2, {2147}, {6855}),
+        row({100, 48000, true},
+            mono(2048),
+            mono(2048),
+            13.0,
+            0.0,
+            {by_pickup(2759U, 2783U)},
+            2,
+            {2147},
+            {by_pickup<size_t>(6855, 6879)}),
         row({300, 44100}, mono(1024), mono(1024), 40.0, 0.0, {2820}, 6, {1320}, {8964}),
         row({2.5, 48000. / 2048., true},
             {{.m_elements = 8, .m_channels = 8}},
@@ -410,24 +437,32 @@ INSTANTIATE_TEST_SUITE_P(
             mono(1024),
             4.0,
             0.5,
-            {1416},
+            {by_pickup(1416U, 1454U)},
             6,
             {3},
-            {7560}),
+            {by_pickup<size_t>(7560, 7598)}),
         // A window of 10000 samples moving 2048 per inference.
         row({2048, 48000, true},
             {{.m_elements = 10000, .m_hop = 2048}},
             mono(2048),
             21.0,
             0.0,
-            {4095},
+            {by_pickup(4095U, 4109U)},
             4,
             {12047},
-            {12287}),
+            {by_pickup<size_t>(12287, 12301)}),
         // Edge cases with very small buffer sizes. 30 ms of inference per 11.6 ms hop on
         // two processors exceeds the pool's capacity (LatencyCalculator::is_feasible);
         // the values size one host block on an idle pool.
-        row({1, 44100, true}, mono(512), mono(512), 30.0, 0.0, {1839}, 6, {512}, {4911}),
+        row({1, 44100, true},
+            mono(512),
+            mono(512),
+            30.0,
+            0.0,
+            {by_pickup(1839U, 1857U)},
+            6,
+            {512},
+            {by_pickup<size_t>(4911, 4929)}),
         // Test with large buffer sizes
         row({4096, 96000}, mono(1024), mono(1024), 20.0, 0.0, {4096}, 16, {4096}, {20480}),
         // Test with very short inference times

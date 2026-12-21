@@ -59,6 +59,24 @@ constexpr const char* k_custom = "anira.v2.custom";
 
 // ---- the pickup margin -------------------------------------------------------------------------
 
+/// Whether this platform's pickup margin under ANIRA_WAIT_SPIN_BACKOFF, the tests' strategy, is
+/// Windows' 0.5 ms rather than the 0.1 ms of every other platform
+/// (scheduler::InferenceThread::worst_pickup; ANIRA_WAIT_BLOCKING's is 0.1 ms everywhere). The one
+/// switch of the hand-set figures the margin moves (by_pickup).
+#if defined(_WIN32)
+inline constexpr bool k_windows_pickup = true;
+#else
+inline constexpr bool k_windows_pickup = false;
+#endif
+
+/// A hand-set figure that the pickup margin moves: `elsewhere` at the 0.1 ms margin, `windows` at
+/// Windows' 0.5 ms (k_windows_pickup). Both are stated, neither computed, so that a case checks the
+/// sizing rather than itself.
+template <typename T>
+T by_pickup(T elsewhere, T windows) {
+    return k_windows_pickup ? windows : elsewhere;
+}
+
 /// The pickup margin under `wait` as the records print it ("0.100 ms"): worst_pickup_ms's value,
 /// three decimals.
 inline std::string pickup_text(anira_wait_strategy wait) {

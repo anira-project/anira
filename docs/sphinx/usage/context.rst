@@ -325,9 +325,10 @@ What the numbers say beyond the choice:
   sleep ends about half a millisecond after its time, the timer's resolution, so every shape with
   a cap of 0.1 ms picks a job up after 0.47 to 0.56 ms (p99), a job right behind the last one
   included (the spin is over before the probe's next job comes there), and a spin wait overshoots
-  its completion or deadline by about the same, while the 1 ms cap takes 1.5 ms. A timed semaphore
-  wait ends 0.51 to 0.94 ms (p99, run 49406095949) past its deadline, and a release still wakes its
-  waiter at once. The CPU, now counted by the threads' cycles, ranks the shapes as
+  its completion or deadline by about the same, while the 1 ms cap takes 1.5 ms. The pickup margin
+  of ``ANIRA_WAIT_SPIN_BACKOFF`` counts most of that lateness there (:ref:`usage-pickup-margin`). A
+  timed semaphore wait ends 0.51 to 0.94 ms (p99, run 49406095949) past its deadline, and a release
+  still wakes its waiter at once. The CPU, now counted by the threads' cycles, ranks the shapes as
   on the other machines: the chosen schedule's idle thread costs 1.68 % of a core for the earlier
   schedule's 1.80 % (x86_64) and 0.73 for 0.77 % (arm64). No timer is made by a wait, and the
   system's timer resolution is left alone (``timeBeginPeriod`` would speed up the tick for every
@@ -477,12 +478,16 @@ A session whose inferences run on the inference threads (worker execution, a sta
 included, and hybrid) is sized for an idle inference thread's worst pickup under the pool's wait
 strategy, the **pickup margin**: the backoff schedule's longest sleep, 0.1 ms, under
 ``ANIRA_WAIT_SPIN_BACKOFF`` (on WebAssembly too, where an idle Worker parks on the core's wake word
-and a notify ends the park at once), one wake from the queue's semaphore, 0.1 ms too, under
-``ANIRA_WAIT_BLOCKING``. The values are the CI's p99 pickups (the table above), taken optimistic,
-since a margin too large only adds latency: ``BLOCKING``'s covers every image after an idle gap of
-0.1 or 1 ms, not every longer one (up to about 160 µs), and the spin's lies 4 to 13 µs below
-Linux's after 1 ms idle. The strategy is the pool's: the first context's, whatever a later one asks for (one core, many contexts, below). An
-inline session has none: its call runs its inferences itself.
+and a notify ends the park at once; on Windows 0.5 ms, the sleep and 0.4 ms of the lateness of its
+high-resolution timer), one wake from the queue's semaphore, 0.1 ms, under ``ANIRA_WAIT_BLOCKING``
+on every platform. The values are the CI's p99 pickups (the table above), taken optimistic, since a
+margin too large only adds latency: ``BLOCKING``'s covers every image after an idle gap of 0.1 or
+1 ms, not every longer one (up to about 160 µs); the spin's lies 4 to 13 µs below Linux's after
+1 ms idle; Windows' 0.5 ms is the maintainer's choice, a little under the Windows images' 0.47 to
+0.54 ms (after 0.1 ms to 1 s idle); and macOS's 0.1 ms stays optimistic against the CI's virtual
+machine, 132 to 197 µs, until Apple hardware is measured (#255). The strategy is the pool's: the
+first context's, whatever a later one asks for (one core, many contexts, below). An inline session
+has none: its call runs its inferences itself.
 
 The margin is a delay of a job's start, not part of its inference time: a thread that waits idle
 picks up a call's first job up to the margin late, and a thread that is busy takes its next job as
@@ -490,17 +495,19 @@ soon as it is done, so the latency counts the margin once per call (:doc:`../lat
 feasibility and no worker verdict, since it costs no throughput (a hybrid verdict counts it once in
 the driver thread's share). It moves a latency only where the inference time lies within the margin
 below an edge, and there by at most as many host blocks as the margin spans, rounded up: one
-wherever the margin is no longer than a host block's period (blocks of 5 samples or more at 48 kHz),
-more for shorter blocks. The session record names it beside the budget (:doc:`../logging`).
+wherever the margin is no longer than a host block's period (blocks of 5 samples or more at 48 kHz,
+of 24 or more under ``ANIRA_WAIT_SPIN_BACKOFF`` on Windows), more for shorter blocks. The session
+record names it beside the budget (:doc:`../logging`).
 
-What the margin does not cover is a platform's own lateness of a sleep, measured above: Linux
-outside the real-time class at the kernel's default timer slack (about 50 µs more; the inference
-threads anira starts run in that class where the system allows, and have a slack of 1 ns either
-way), macOS's, where the CI's virtual machine picks a job up within 132 to 197 µs (p99) under the
-time-constraint policy (:ref:`usage-thread-scheduling`) and no Apple hardware has measured it yet
-(#255), and Windows' high-resolution timers, about half a millisecond. A thread of your own (:ref:`usage-own-threads`) gets the same margin, and
-when it really looks for work is your loop's: a thread you pump with ``execute()`` takes a job
-when you call it.
+What the margin does not cover is the rest of a platform's lateness of a sleep, measured above:
+Linux outside the real-time class at the kernel's default timer slack (about 50 µs more; the
+inference threads anira starts run in that class where the system allows, and have a slack of 1 ns
+either way), macOS's, where the CI's virtual machine picks a job up within 132 to 197 µs (p99)
+under the time-constraint policy (:ref:`usage-thread-scheduling`) and no Apple hardware has measured
+it yet (#255), and what Windows' high-resolution timers end a sleep later than the 0.4 ms counted
+(up to about 40 µs at the CI's p99). A thread of your own (:ref:`usage-own-threads`) gets the same
+margin, and when it really looks for work is your loop's: a thread you pump with ``execute()`` takes
+a job when you call it.
 
 The driver thread has a delay of its own, which no figure counts: under ``driver_wait``
 ``ANIRA_WAIT_SPIN_BACKOFF`` its wait for a chunk polls the completion word with the same schedule,

@@ -2025,10 +2025,12 @@ TEST(AbiCompat, PopDataWithDeadlineReturnsByTheDeadline) {
 // contract's driver_ratio (the blocking_ratio), no longer the _wait twin the alpha called with
 // ANIRA_WAIT_CONTRACT. The seam: on a context without inference threads the twin refused with
 // ANIRA_ERROR_INVALID_STATE, which rt_error() recorded; the ordinary entry waits to its deadline
-// (half a block, about 5 ms), misses the block (nothing runs the inference: the ratio 0.5 leaves
-// no latency) and records nothing.
+// (half a block, about 5.3 ms), misses the block (nothing runs the inference: the ratio 0.5 covers
+// the 5 ms and the pickup margin of 0.1 ms, Windows' 4.6 ms and 0.5 ms, and leaves no latency) and
+// records nothing.
 TEST(AbiCompat, TheBlockingProcessIsTheOrdinaryEntry) {
-    const Arguments args = gain_custom_arguments(0.5F);
+    Arguments args = gain_custom_arguments(0.5F);
+    args.m_max_inference_time = anira_test::by_pickup(5.F, 4.6F);
     v2::InferenceConfig config = make_shim(args);
     v2::PrePostProcessor pp(config);
     v2::InferenceHandler handler(pp, config, shim_context_config(0));

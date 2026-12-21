@@ -225,15 +225,18 @@ TEST(AbiDriverRatio, TheCxxHandlerAnswersTheResolvedRatio) {
 }
 
 // The latency calculation's beta is the resolved ratio: AUTO sizes as 0, and a share that covers
-// the inference time takes the hop of waiting out of the latency. 5 ms at 48 kHz is 0.47 of a
-// 512-sample hop: at 0 the result is collected one callback later (one block of latency), at 0.5
-// or 1 in the callback that submitted it.
+// the inference time takes the hop of waiting out of the latency. 5 ms and the pickup margin
+// (0.1 ms; Windows: 4.6 ms and 0.5 ms) at 48 kHz are 0.48 of a 512-sample hop: at 0 the result
+// is collected one callback later (one block of latency), at 0.5 or 1 in the callback that
+// submitted it.
 TEST(AbiDriverRatio, TheLatencyIsSizedWithTheResolvedRatio) {
     const Context context;
+    const double budget_ms = anira_test::by_pickup(5.0, 4.6);
     const auto latency_at = [&](double ratio) {
         Handler handler(context, mono_stream_model());
-        EXPECT_EQ(handler.prepare(explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, ratio)),
-                  ANIRA_OK)
+        EXPECT_EQ(
+            handler.prepare(explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, ratio, budget_ms)),
+            ANIRA_OK)
             << handler.m_err.message;
         return anira_handler_get_latency(handler.m_handler, 0);
     };
@@ -707,9 +710,10 @@ TEST(AbiDriverRatio, TheOrdinaryEntryWaitsForAHostThreadLentThroughExecute) {
 // Without any inference thread, the context's own or a lent one, the ordinary entry's wait runs to
 // its deadline and the block misses, a miss and no refusal (a _wait twin refuses with
 // ANIRA_ERROR_INVALID_STATE instead). The deadline is 0.5 of a 512-sample block at 48 kHz, about
-// 5.3 ms.
+// 5.3 ms, which covers the budget and the pickup margin (5 ms and 0.1 ms; Windows: 4.6 ms and
+// 0.5 ms): no latency.
 TEST(AbiDriverRatio, WithoutAnyInferenceThreadTheOrdinaryEntryMissesAtItsDeadline) {
-    const RatioRig rig(k_rate, 5.0, 0.5, /*threads=*/0);
+    const RatioRig rig(k_rate, anira_test::by_pickup(5.0, 4.6), 0.5, /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_num_inference_threads(), 0U);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U) << "the ratio covers the budget";

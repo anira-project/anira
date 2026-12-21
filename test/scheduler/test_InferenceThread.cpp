@@ -190,15 +190,18 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> run_one_timed_job(
 }  // namespace
 
 // The pickup margin of each wait strategy (#297), the values the guides and the CHANGELOG give: the
-// backoff schedule's longest sleep under ANIRA_WAIT_SPIN_BACKOFF, 100 us (on WebAssembly too), one
-// wake from the queue's semaphore under ANIRA_WAIT_BLOCKING, 100 us too; worst_pickup_ms gives
-// them in milliseconds, what a session's sizing reads.
+// backoff schedule's longest sleep under ANIRA_WAIT_SPIN_BACKOFF, 100 us (on WebAssembly too), on
+// Windows 500 us, with the lateness of its timer's sleep; one wake from the queue's semaphore under
+// ANIRA_WAIT_BLOCKING, 100 us on every platform; worst_pickup_ms gives them in milliseconds, what
+// a session's sizing reads.
 TEST(InferenceThreadTiming, EachWaitStrategyHasItsPickupMargin) {
-    EXPECT_EQ(scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_SPIN_BACKOFF),
-              std::chrono::microseconds(100));
+    EXPECT_EQ(
+        scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_SPIN_BACKOFF),
+        anira_test::by_pickup(std::chrono::microseconds(100), std::chrono::microseconds(500)));
     EXPECT_EQ(scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_BLOCKING),
               std::chrono::microseconds(100));
-    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF), 0.1);
+    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF),
+                     anira_test::by_pickup(0.1, 0.5));
     EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_BLOCKING), 0.1);
 }
 

@@ -12,6 +12,7 @@
 #include "../support/session_cases.h"
 #include "gtest/gtest.h"
 
+using anira_test::by_pickup;
 using anira_test::SizingHostBlocks;
 using anira_test::SizingSession;
 using anira_test::SizingSlot;
@@ -22,6 +23,9 @@ using anira_test::SizingSlot;
 // row (test/support/session_cases.h).
 
 namespace {
+/// The latencies a case expects, one per output.
+using Latencies = std::vector<unsigned int>;
+
 struct InferenceManagerTestParams {
     SizingHostBlocks m_host_blocks;
     std::vector<SizingSlot> m_inputs;
@@ -248,23 +252,29 @@ TEST(InferenceManagerCustomLatency, RefusesAFigureBelowTheInternalModelLatency) 
     }
 }
 
-// The sessions run on the inference threads: each is sized for an idle thread's pickup (0.1 ms
-// under the context's SPIN_BACKOFF), once per call. Where the budget lies within it below an edge
-// the latency is a block later than the budget's alone: the smaller blocks' noted below.
+// The sessions run on the inference threads: each is sized for an idle thread's pickup under the
+// context's SPIN_BACKOFF (0.1 ms; 0.5 ms on Windows), once per call. Where the budget lies within
+// it below an edge the latency is a block later than the budget's alone: the smaller blocks' noted
+// below. Where the two margins size a case apart, the row states both (by_pickup: the 0.1 ms
+// figure, then Windows').
 INSTANTIATE_TEST_SUITE_P(
     CalculateLatency,
     InferenceManagerTest,
     ::testing::Values(
         single_tensor_param(),
-        hop_160_param(3.0, 0.5, 2, 2),
+        hop_160_param(3.0, 0.5, 2, by_pickup(2U, 3U)),
         // 7.05 hops of the smaller blocks (6.99 without the pickup)
         hop_160_param(5.0, 0.5, 2, 7),
         // 1.47 hop periods of work per hop on one processor: infeasible, sized for one host
         // block on an idle pool
         hop_160_param(4.9, 0.5, 1, 14),
         hop_160_param(4.0, 0.0, 2, 13),
-        // 5895/2048 hops (5885 without the pickup)
-        mono_param(anira_test::sizing_host_blocks(1, 48000.0 / 2048, true), 1, 2048, 40.0, 5895),
+        // 5895/2048 hops (5885 without the pickup; Windows: 5933)
+        mono_param(anira_test::sizing_host_blocks(1, 48000.0 / 2048, true),
+                   1,
+                   2048,
+                   40.0,
+                   by_pickup(5895U, 5933U)),
         mono_param(anira_test::sizing_host_blocks(2048, 48000.0, true), 2048, 1, 40.0, 2),
         mono_param(anira_test::sizing_host_blocks(2048, 48000.0, false), 2048, 1, 39.0, 1),
         mono_param(anira_test::sizing_host_blocks(1, 48000.0 / 2048), 1, 2048, 50.0, 4096),
@@ -279,7 +289,7 @@ INSTANTIATE_TEST_SUITE_P(
             .m_inputs = {{.m_elements = 4, .m_channels = 4}},
             .m_outputs = {{.m_elements = 2048}},
             .m_budget_ms = 40.0,
-            .m_expected_latency = {3968}},
+            .m_expected_latency = {by_pickup(3968U, 3984U)}},
         InferenceManagerTestParams{
             .m_host_blocks = anira_test::sizing_host_blocks(1., 48000. / 2048.),
             .m_inputs = {{.m_elements = 16, .m_channels = 16}},
@@ -291,8 +301,9 @@ INSTANTIATE_TEST_SUITE_P(
             .m_inputs = {{.m_elements = 16, .m_channels = 16}},
             .m_outputs = {{.m_elements = 2048}, {.m_elements = 512, .m_channels = 2}},
             .m_budget_ms = 40.0,
-            // 5895/2048 hops: 5895 and 736, met on the grid of 1/256 hops (hops 2048 and 256)
-            .m_expected_latency = {5896, 737}},
+            // 5895/2048 hops: 5895 and 736, met on the grid of 1/256 hops (hops 2048 and 256);
+            // Windows: 5933/2048 hops, 5933 and 741, met at 5936 and 742
+            .m_expected_latency = by_pickup<Latencies>({5896, 737}, {5936, 742})},
         InferenceManagerTestParams{
             .m_host_blocks = anira_test::sizing_host_blocks(256.,
                                                             48000. / 8,
@@ -310,8 +321,9 @@ INSTANTIATE_TEST_SUITE_P(
                          {.m_elements = 512, .m_channels = 2}},
             .m_outputs = {{.m_elements = 2048}, {.m_elements = 384, .m_channels = 3}},
             .m_budget_ms = 40.0,
-            // 4933/2048 hops: 4933 and 308, met on the grid of 1/128 hops (hops 2048 and 128)
-            .m_expected_latency = {4944, 309}},
+            // 4933/2048 hops: 4933 and 308, met on the grid of 1/128 hops (hops 2048 and 128);
+            // Windows: 4960/2048 hops, 4960 and 310, on the grid already
+            .m_expected_latency = by_pickup<Latencies>({4944, 309}, {4960, 310})},
         InferenceManagerTestParams{
             .m_host_blocks =
                 anira_test::sizing_host_blocks(128., 48000. / 8, true, anira_test::input_anchor(1)),
@@ -319,7 +331,7 @@ INSTANTIATE_TEST_SUITE_P(
                          {.m_elements = 512, .m_channels = 2}},
             .m_outputs = {{.m_elements = 4096, .m_channels = 2}},
             .m_budget_ms = 40.0,
-            .m_expected_latency = {4933}},
+            .m_expected_latency = {by_pickup(4933U, 4960U)}},
         // Non-power-of-two buffer size tests
         mono_param(anira_test::sizing_host_blocks(100, 48000), 2048, 2048, 13.0, 2744),
         mono_param(anira_test::sizing_host_blocks(300, 44100), 1024, 1024, 40.0, 2820),
@@ -347,8 +359,9 @@ INSTANTIATE_TEST_SUITE_P(
             .m_outputs = {{.m_elements = 512}, {.m_elements = 192}},
             .m_budget_ms = 50.0,
             // Infeasible, see multi_tensor_param(); the smaller blocks need 7443/512 hops (7439
-            // without the pickup): 7443 and 2791, met on the grid of 1/64 hops.
-            .m_expected_latency = {7448, 2793}},
+            // without the pickup): 7443 and 2791, met on the grid of 1/64 hops. Windows: 7461/512
+            // hops, 7461 and 2797, met at 7464 and 2799.
+            .m_expected_latency = by_pickup<Latencies>({7448, 2793}, {7464, 2799})},
         non_streamable_mix_param()),
     build_test_name);
 

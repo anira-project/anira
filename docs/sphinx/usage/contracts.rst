@@ -354,10 +354,11 @@ driver thread and the inference threads:
   driver thread as one more parallel inference, ``k = 1 + min(shared slots, pool threads)``
   (``rt_parallel``), and the driver ratio as its wait share (0.5 when left to the execution). Each
   inference counts the figure, and a call once an idle inference thread's worst pickup, as a
-  worker's does (:ref:`usage-pickup-margin`): the backoff schedule's longest sleep (0.1 ms) under
-  the context's ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the queue's semaphore (0.1 ms) under
-  ``ANIRA_WAIT_BLOCKING``; a platform's own lateness of a sleep (Windows' timer, macOS's) is not
-  in it. Where a call's batch fits the ratio's
+  worker's does (:ref:`usage-pickup-margin`): the backoff schedule's longest sleep (0.1 ms; on
+  Windows 0.5 ms, most of its timer's lateness counted) under the context's
+  ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the queue's semaphore (0.1 ms) under
+  ``ANIRA_WAIT_BLOCKING``; the rest of a platform's lateness of a sleep (macOS's) is not in it.
+  Where a call's batch fits the ratio's
   share of the call, the latency is inline's and every chunk is collected in its own call;
   otherwise it is larger by the whole calls the batch needs, and a chunk is collected that many
   calls later. A slow model costs latency, not misses. Over a block range the reported latency is

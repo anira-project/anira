@@ -292,18 +292,21 @@ public:
      *
      * ANIRA_WAIT_SPIN_BACKOFF: the backoff schedule's longest sleep (detail::k_backoff_schedule's
      * cap, 100 us natively and on WebAssembly), the most a job that arrives during a sleep of the
-     * last phase waits for the thread's next look. ANIRA_WAIT_BLOCKING: one wake of a thread asleep
-     * on the job queue's semaphore, 0.1 ms on every platform (k_semaphore_wake in
-     * InferenceThread.cpp). Each is optimistic against anira_backoff_probe's p99 pickups on CI's
-     * images (run 50841701910; the table in docs/sphinx/usage/context.rst), since a margin too
-     * large only adds latency: BLOCKING's covers every image after 0.1 and 1 ms idle (at most
-     * 84 us), not every longer gap (up to 162 us); Linux's spin lies 4 to 13 us below its p99 after
-     * 1 ms idle, since tanh-lib v0.8.0 gives an inference thread a timer slack of 1 ns. Neither
-     * covers what a platform adds to a sleep: macOS's (under the time-constraint policy the CI's
-     * virtual machine picked a job up after up to 197 us, p99; Apple hardware is unmeasured, #255),
-     * Linux's timer slack where a thread keeps the kernel's default (about 50 us) or Windows' (a
-     * sleep on the thread's high-resolution timer ends about 0.5 ms late, #282; on the timer tick,
-     * 15.6 ms, where Windows gives no such timer). The sizing of a worker or hybrid session counts
+     * last phase waits for the thread's next look; on Windows 400 us more (k_timer_lateness in
+     * InferenceThread.cpp), since a sleep on the thread's high-resolution timer ends about 0.5 ms
+     * late (#282): 500 us. ANIRA_WAIT_BLOCKING: one wake of a thread asleep on the job queue's
+     * semaphore, 0.1 ms on every platform (k_semaphore_wake in InferenceThread.cpp). Each is
+     * optimistic against anira_backoff_probe's p99 pickups on CI's images (run 50841701910; the
+     * table in docs/sphinx/usage/context.rst), since a margin too large only adds latency:
+     * BLOCKING's covers every image after 0.1 and 1 ms idle (at most 84 us), not every longer gap
+     * (up to 162 us); Linux's spin lies 4 to 13 us below its p99 after 1 ms idle, since tanh-lib
+     * v0.8.0 gives an inference thread a timer slack of 1 ns; Windows' 500 us, the maintainer's
+     * choice, lies a little under the Windows images' p99 (474 to 539 us after 0.1 ms to 1 s idle).
+     * Neither covers the rest of what a platform adds to a sleep: macOS's (under the
+     * time-constraint policy the CI's virtual machine picked a job up after up to 197 us, p99, so
+     * 100 us stays optimistic there until Apple hardware is measured, #255), Linux's timer slack
+     * where a thread keeps the kernel's default (about 50 us) or Windows' timer tick (15.6 ms)
+     * where Windows gives no high-resolution timer. The sizing of a worker or hybrid session counts
      * it once per call, as a delay of a job's start beside the inference time
      * (SessionElement::m_pickup_margin_ms).
      *

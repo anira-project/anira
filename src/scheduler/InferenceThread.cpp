@@ -68,6 +68,16 @@ std::atomic<void*> s_ticket_claimed_context{nullptr};
 // too large only adds latency. What InferenceThread::worst_pickup gives under BLOCKING, on every
 // platform.
 constexpr std::chrono::microseconds k_semaphore_wake{100};
+#if defined(_WIN32)
+// What Windows adds to the pickup under ANIRA_WAIT_SPIN_BACKOFF: a sleep on the thread's
+// high-resolution waitable timer (#282) ends about half a millisecond after its time, so a job
+// that arrives during a sleep of the last phase waits that much past the backoff's cap.
+// anira_backoff_probe's p99 pickup of the library's schedule on CI's Windows images was 474 to
+// 539 us after 0.1 ms to 1 s idle (run 50841701910 at 1addebf5). The margin there is 500 us, the
+// maintainer's choice, a little under x86_64's p99: 400 us beside the cap's 100 us. What
+// InferenceThread::worst_pickup adds under SPIN_BACKOFF on Windows.
+constexpr std::chrono::microseconds k_timer_lateness{400};
+#endif
 #ifdef __EMSCRIPTEN__
 // The active count on WebAssembly: threads between start() and stop(), maintained on the
 // main instance, since the Worker enters run_loop() asynchronously (see
@@ -286,7 +296,11 @@ void InferenceThread::set_ticket_claimed_seam(void (*seam)(void* context), void*
 
 std::chrono::nanoseconds InferenceThread::worst_pickup(anira_wait_strategy wait) noexcept {
     if (wait == ANIRA_WAIT_BLOCKING) { return k_semaphore_wake; }
+#if defined(_WIN32)
+    return detail::k_backoff_schedule.m_cap + k_timer_lateness;
+#else
     return detail::k_backoff_schedule.m_cap;
+#endif
 }
 
 double InferenceThread::worst_pickup_ms(anira_wait_strategy wait) noexcept {
