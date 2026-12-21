@@ -1109,8 +1109,14 @@ TEST(AbiResolvedExecution, ThePredicatesAnswerPerExecution) {
 // simulator legs build this binary too).
 #ifdef GTEST_HAS_DEATH_TEST
 TEST(AbiResolvedExecutionDeathTest, AnUnresolvedExecutionIsAnAssertion) {
+    // The threadsafe style off Windows alone: a Windows death test always runs its statement in
+    // a new process (CreateProcess), so the style changes nothing there, and where googletest is
+    // a DLL, clang's objects do not import the flag's data symbol (the test would not link; the
+    // unload test passes the style on its command line for the same reason).
+#ifndef _WIN32
     const std::string style = GTEST_FLAG_GET(death_test_style);
     GTEST_FLAG_SET(death_test_style, "threadsafe");
+#endif
     for (const anira_execution execution : {ANIRA_EXECUTION_AUTO, ANIRA_EXECUTION_FORCE32}) {
         EXPECT_DEBUG_DEATH(static_cast<void>(anira::capi::runs_on_driver_thread(execution)),
                            "did not resolve")
@@ -1119,7 +1125,9 @@ TEST(AbiResolvedExecutionDeathTest, AnUnresolvedExecutionIsAnAssertion) {
                            "did not resolve")
             << "execution " << execution;
     }
+#ifndef _WIN32
     GTEST_FLAG_SET(death_test_style, style);
+#endif
 }
 #endif
 
