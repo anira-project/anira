@@ -1105,7 +1105,9 @@ TEST(AbiResolvedExecution, ThePredicatesAnswerPerExecution) {
 
 // ANIRA_EXECUTION_AUTO, which a prepare resolves, and ANIRA_EXECUTION_FORCE32, which the validator
 // refuses, never reach a reader of the resolved execution (unresolved_execution): an assertion in
-// a debug build; every other build answers as worker execution.
+// a debug build, which a death test checks where googletest has them (not on iOS, whose
+// simulator legs build this binary too).
+#ifdef GTEST_HAS_DEATH_TEST
 TEST(AbiResolvedExecutionDeathTest, AnUnresolvedExecutionIsAnAssertion) {
     const std::string style = GTEST_FLAG_GET(death_test_style);
     GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -1116,13 +1118,20 @@ TEST(AbiResolvedExecutionDeathTest, AnUnresolvedExecutionIsAnAssertion) {
         EXPECT_DEBUG_DEATH(static_cast<void>(anira::capi::uses_inference_threads(execution)),
                            "did not resolve")
             << "execution " << execution;
-#ifdef NDEBUG
-        EXPECT_FALSE(anira::capi::runs_on_driver_thread(execution)) << "execution " << execution;
-        EXPECT_TRUE(anira::capi::uses_inference_threads(execution)) << "execution " << execution;
-#endif
     }
     GTEST_FLAG_SET(death_test_style, style);
 }
+#endif
+
+// Every other build, on every platform, answers an unresolved execution as worker execution.
+#ifdef NDEBUG
+TEST(AbiResolvedExecution, AnUnresolvedExecutionAnswersAsWorkerWithoutAssertions) {
+    for (const anira_execution execution : {ANIRA_EXECUTION_AUTO, ANIRA_EXECUTION_FORCE32}) {
+        EXPECT_FALSE(anira::capi::runs_on_driver_thread(execution)) << "execution " << execution;
+        EXPECT_TRUE(anira::capi::uses_inference_threads(execution)) << "execution " << execution;
+    }
+}
+#endif
 
 // ---- job options --------------------------------------------------------------------------------
 
