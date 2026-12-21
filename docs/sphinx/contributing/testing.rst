@@ -208,9 +208,12 @@ measurement: three cases bound a time, loosely, where Windows would otherwise en
 ``test/support/timed_waits.h`` says why), and nothing ranks one schedule against another. So the
 probe is no test and has no ctest entry; it is built with every desktop test tree. A shape is
 spelled ``immediate:paused:yield:first_sleep_us:factor:cap_us``; ``library`` is the schedule the
-build ships and ``blocking`` the reference (an inference thread on ``ANIRA_WAIT_BLOCKING``, a
-driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``, asleep on the chunk's semaphore,
-``anira::Semaphore``). ``std`` is the driver-thread wait on ``std::binary_semaphore`` instead,
+build ships and ``blocking`` the library's ``ANIRA_WAIT_BLOCKING`` (an inference thread waiting
+for work, a driver-thread wait under ``driver_wait`` ``ANIRA_WAIT_BLOCKING``: the one wait of
+#302, the library schedule's immediate and paused retries and then a sleep on the job queue's
+semaphore or the chunk's, ``anira::Semaphore``). ``blocking:immediate:paused`` is that wait with
+another spin, ``blocking:0:0`` the semaphore alone. ``std`` is the driver-thread wait on
+``std::binary_semaphore`` instead,
 the backend ``anira::Semaphore`` had on Linux and Apple platforms before #281
 (``src/utils/NativeSemaphore.h`` says what its timed wait does): it runs the ``completion``,
 ``driver_cpu`` and ``deadline`` metrics alone, and with libstdc++ ``std_spin``. Per shape it
@@ -220,8 +223,9 @@ writes CSV rows of p50, p99 and max:
   gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a queue of
   the probe's own and a stand-in session's placeholder jobs);
 - ``gap_cpu``: the inference thread's CPU over each of those idle gaps;
-- ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.01 to
-  10 ms after its start, and the waiting thread's CPU;
+- ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.002 to
+  10 ms after its start (2 µs: within a blocking wait's spin; 10 µs: just past it), and the
+  waiting thread's CPU;
 - ``deadline``: the overshoot past the deadline of a wait whose completion never comes;
 - ``idle_cpu``: the CPU of 1, 4 and the default count of idle inference threads, per thread;
 - ``std_spin`` (``std``, libstdc++ only): how long libstdc++'s timed semaphore wait spins before it
@@ -241,12 +245,13 @@ figures rank schedules on one machine and compare loosely with other machines'.
 
 The driver-thread wait is the scheduler's own, ``Core::wait_for_chunk``, over a chunk of a stand-in
 session whose ``driver_wait`` is the shape's (``ANIRA_WAIT_SPIN_BACKOFF`` with the shape's schedule,
-every sleep no longer than the time left to the deadline); an idle inference thread parked on
-``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile. The probe is built with the tests, and so
-against a library with its test seams (``ANIRA_TEST_SEAMS``): a spin there adds one relaxed
-increment of the process's poll count per look at the word, which the library a host links does
-not. On Windows the wait sleeps on the stand-in session's high-resolution timer, as a host's
-driver thread does on its session's. Build it optimised; the engines do not matter:
+every sleep no longer than the time left to the deadline; ``ANIRA_WAIT_BLOCKING`` with the shape's
+spin); an idle inference thread parked on ``ANIRA_WAIT_BLOCKING`` keeps a loop active meanwhile.
+The probe is built with the tests, and so against a library with its test seams
+(``ANIRA_TEST_SEAMS``): a ``SPIN_BACKOFF`` spin there adds one relaxed increment of the process's
+poll count per look at the word, which the library a host links does not. On Windows the wait
+sleeps on the stand-in session's high-resolution timer, as a host's driver thread does on its
+session's. Build it optimised; the engines do not matter:
 
 .. code-block:: bash
 
