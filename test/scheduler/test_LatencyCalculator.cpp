@@ -156,8 +156,8 @@ TEST(LatencyCalculatorArithmetic, RationalizeRecoversSmallDenominators) {
 namespace {
 // Everything in integer time units so the oracle has no rounding: sample rate 8000 Hz and
 // max_inference_time = inference_samples / 8 ms make the inference time an integer number
-// of reference samples; the host block is p/q hops; the blocking wait is a quarter
-// multiple of a block. Time unit: 1 / (4 R p) host blocks.
+// of reference samples, and so the pickup; the host block is p/q hops; the blocking wait is a
+// quarter multiple of a block. Time unit: 1 / (4 R p) host blocks.
 struct OracleCase {
     int64_t m_p;                  // host block in hops, numerator
     int64_t m_q;                  // host block in hops, denominator (power of two, or q | p R)
@@ -166,6 +166,7 @@ struct OracleCase {
     int64_t m_beta_quarters;      // blocking ratio * 4
     unsigned int m_n;             // parallel processors
     std::vector<size_t> m_output_sizes;
+    int64_t m_pickup_samples;  // an idle processor's pickup in reference samples
 };
 
 struct OracleResult {
@@ -176,19 +177,22 @@ struct OracleResult {
 OracleResult simulate(const OracleCase& c) {
     int64_t const unit = 4 * c.m_reference * c.m_p;               // one host block in time units
     int64_t const inference = 4 * c.m_inference_samples * c.m_q;  // tau in time units
+    int64_t const pickup = 4 * c.m_pickup_samples * c.m_q;        // tau_mu in time units
     int64_t const wait = c.m_reference * c.m_p * c.m_beta_quarters;
-    int64_t const blocks = 60 * c.m_q + 40 * (inference / unit + 1) + 40;
+    int64_t const blocks = 60 * c.m_q + 40 * (inference / unit + 1) + (pickup / unit) + 41;
 
     std::vector<int64_t> departures;
     size_t collected = 0;
     size_t structs = 0;
     std::vector<int64_t> latency(c.m_output_sizes.size(), 0);
     for (int64_t k = 0; k < blocks; ++k) {
-        // Submissions of callback k: every hop completed by the input pushed so far.
+        // Submissions of callback k: every hop completed by the input pushed so far. A job that
+        // finds a processor idle starts a pickup after its submission, one that waits for a busy
+        // processor starts when that one is done.
         auto const arrived = static_cast<size_t>((k + 1) * c.m_p / c.m_q);
         while (departures.size() < arrived) {
             size_t const j = departures.size();
-            int64_t start = k * unit;
+            int64_t start = (k * unit) + pickup;
             if (j >= c.m_n) { start = std::max(start, departures[j - c.m_n]); }
             departures.push_back(start + inference);
         }
@@ -229,8 +233,22 @@ capi::HardContract make_hard(const OracleCase& c, bool smaller = false) {
                          smaller);
 }
 
-// The timings of the oracle (block, reference hop, inference time, driver ratio, instances), each
-// without outputs.
+// The pickup in ms at 8000 Hz.
+double pickup_ms_of(const OracleCase& c) {
+    return static_cast<double>(c.m_pickup_samples) / 8.0;
+}
+
+// The calculator of a case over `hard`: its instances, the contract's budget and the case's
+// pickup.
+LatencyCalculator calculator_of(const capi::Derived& derived,
+                                const capi::HardContract& hard,
+                                const OracleCase& c) {
+    return {derived, hard, c.m_n, hard.m_budget_ms, pickup_ms_of(c)};
+}
+
+// The timings of the oracle (block, reference hop, inference time, driver ratio, instances,
+// pickup), each without outputs. The pickups: none, one sample, and 27, which lifts an inference
+// of 37 samples to a whole hop of 64 (an edge) and 777 past 12 hops of 64.
 std::vector<OracleCase> oracle_timings() {
     std::vector<OracleCase> timings;
     std::vector<std::pair<int64_t, int64_t>> const blocks{{1, 1},
@@ -251,13 +269,16 @@ std::vector<OracleCase> oracle_timings() {
                 for (int64_t const beta_quarters :
                      {int64_t{0}, int64_t{1}, int64_t{2}, int64_t{4}}) {
                     for (unsigned int const n : {1U, 2U, 3U}) {
-                        timings.push_back(OracleCase{.m_p = p,
-                                                     .m_q = q,
-                                                     .m_reference = reference,
-                                                     .m_inference_samples = inference_samples,
-                                                     .m_beta_quarters = beta_quarters,
-                                                     .m_n = n,
-                                                     .m_output_sizes = {}});
+                        for (int64_t const pickup_samples : {int64_t{0}, int64_t{1}, int64_t{27}}) {
+                            timings.push_back(OracleCase{.m_p = p,
+                                                         .m_q = q,
+                                                         .m_reference = reference,
+                                                         .m_inference_samples = inference_samples,
+                                                         .m_beta_quarters = beta_quarters,
+                                                         .m_n = n,
+                                                         .m_output_sizes = {},
+                                                         .m_pickup_samples = pickup_samples});
+                        }
                     }
                 }
             }
@@ -327,8 +348,9 @@ std::vector<unsigned int> least_coherent(const std::vector<unsigned int>& floors
 std::string describe(const OracleCase& c) {
     std::ostringstream text;
     text << "block " << c.m_p << "/" << c.m_q << " hops, R " << c.m_reference << ", inference "
-         << c.m_inference_samples << " samples, beta " << c.m_beta_quarters << "/4, n " << c.m_n
-         << ", outputs " << ::testing::PrintToString(c.m_output_sizes);
+         << c.m_inference_samples << " samples, pickup " << c.m_pickup_samples << " samples, beta "
+         << c.m_beta_quarters << "/4, n " << c.m_n << ", outputs "
+         << ::testing::PrintToString(c.m_output_sizes);
     return text.str();
 }
 
@@ -349,27 +371,33 @@ std::vector<unsigned int> floors_of(const LatencyCalculator& calculator,
 
 TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForFixedBlocks) {
     size_t checked = 0;
+    size_t moved_by_pickup = 0;
     for (OracleCase const& c : oracle_cases()) {
         capi::Derived const derived = make_derived(c);
-        LatencyCalculator const calculator(derived, make_hard(c), c.m_n);
-        // kappa = inference_samples / R hop periods; the queue is unbounded from n on.
+        LatencyCalculator const calculator = calculator_of(derived, make_hard(c), c);
+        // kappa = inference_samples / R hop periods; the queue is unbounded from n on, whatever
+        // the pickup, which costs no throughput.
         if (!calculator.is_feasible()) {
             EXPECT_GE(
                 static_cast<double>(c.m_inference_samples) / static_cast<double>(c.m_reference),
                 static_cast<double>(c.m_n));
             continue;
         }
+        EXPECT_LT(static_cast<double>(c.m_inference_samples) / static_cast<double>(c.m_reference),
+                  static_cast<double>(c.m_n))
+            << describe(c);
         OracleResult const oracle = simulate(c);
-        EXPECT_EQ(calculator.get_synced_output_latencies(), oracle.m_latency)
-            << "block " << c.m_p << "/" << c.m_q << " hops, R " << c.m_reference << ", inference "
-            << c.m_inference_samples << " samples, beta " << c.m_beta_quarters << "/4, n " << c.m_n
-            << ", output " << c.m_output_sizes[0];
-        EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs)
-            << "block " << c.m_p << "/" << c.m_q << " hops, R " << c.m_reference << ", inference "
-            << c.m_inference_samples << " samples, beta " << c.m_beta_quarters << "/4, n " << c.m_n;
+        EXPECT_EQ(calculator.get_synced_output_latencies(), oracle.m_latency) << describe(c);
+        EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+        if (c.m_pickup_samples > 0) {
+            OracleCase without = c;
+            without.m_pickup_samples = 0;
+            if (simulate(without).m_latency != oracle.m_latency) { ++moved_by_pickup; }
+        }
         ++checked;
     }
     EXPECT_GT(checked, 500u);
+    EXPECT_GT(moved_by_pickup, 100u) << "the cases must include latencies the pickup moves";
 }
 
 // Several Streamed outputs, of equal and of unequal hops. The simulation sizes every output on its
@@ -385,7 +413,7 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForSeveralStreamedOutp
             OracleCase c = timing;
             c.m_output_sizes = outputs;
             capi::Derived const derived = make_derived(c);
-            LatencyCalculator const calculator(derived, make_hard(c), c.m_n);
+            LatencyCalculator const calculator = calculator_of(derived, make_hard(c), c);
             if (!calculator.is_feasible()) { continue; }
             OracleResult const oracle = simulate(c);
             EXPECT_EQ(floors_of(calculator, outputs), oracle.m_latency) << describe(c);
@@ -415,19 +443,25 @@ TEST(LatencyCalculatorClosedForm, InfeasibleConfigIsFlagged) {
                        .m_inference_samples = 128,
                        .m_beta_quarters = 0,
                        .m_n = 2,
-                       .m_output_sizes = {64}};
+                       .m_output_sizes = {64},
+                       .m_pickup_samples = 0};
     capi::Derived const derived = make_derived(c);
     EXPECT_FALSE(LatencyCalculator(derived, make_hard(c), c.m_n).is_feasible());
     OracleCase fine = c;
     fine.m_inference_samples = 127;
     capi::Derived const fine_derived = make_derived(fine);
     EXPECT_TRUE(LatencyCalculator(fine_derived, make_hard(fine), fine.m_n).is_feasible());
+    // The pickup delays a job's start and takes no processor time: any pickup leaves the
+    // feasibility to the inference time.
+    EXPECT_TRUE(LatencyCalculator(fine_derived, make_hard(fine), fine.m_n, 127.0 / 8.0, 1000.0)
+                    .is_feasible());
 }
 
 namespace {
 // The brute force of the smaller-block grid: every block of j = 1 .. floor(rho H) samples of the
-// finest stream (hop H) as a fixed host block; the largest inference term (latency minus its own
-// adaptation (q_j - 1) / q_j, as a numerator over H) and the largest slot count.
+// finest stream (hop H) as a fixed host block, at the case's pickup; the largest inference term
+// (latency minus its own adaptation (q_j - 1) / q_j, as a numerator over H) and the largest slot
+// count.
 struct GridWorstCase {
     int64_t m_inference_numerator = 0;
     size_t m_num_structs = 0;
@@ -445,7 +479,7 @@ GridWorstCase brute_force_grid(const capi::Derived& derived,
                           8000.0,
                           static_cast<double>(c.m_inference_samples) / 8.0,
                           static_cast<double>(c.m_beta_quarters) / 4.0);
-        LatencyCalculator const fixed(derived, host, c.m_n);
+        LatencyCalculator const fixed = calculator_of(derived, host, c);
         auto const rho = fixed.get_block_hops();
         EXPECT_EQ(grid_hop % rho.m_denominator, 0);
         auto const numerator = static_cast<int64_t>(
@@ -468,7 +502,7 @@ TEST(LatencyCalculatorClosedForm, SmallerBuffersEqualTheMaximumOverEveryBlockSiz
         // host block must itself be one of them.
         if ((c.m_p * 64) % c.m_q != 0) { continue; }
         capi::Derived const derived = make_derived(c);
-        LatencyCalculator const smaller(derived, make_hard(c, true), c.m_n);
+        LatencyCalculator const smaller = calculator_of(derived, make_hard(c, true), c);
         if (!smaller.is_feasible()) { continue; }
 
         auto const grid_hop = static_cast<int64_t>(std::max<size_t>(c.m_output_sizes[0], 64));
@@ -476,13 +510,8 @@ TEST(LatencyCalculatorClosedForm, SmallerBuffersEqualTheMaximumOverEveryBlockSiz
         int64_t const expected_numerator = (grid_hop - 1) + worst.m_inference_numerator;
         auto const size = static_cast<int64_t>(c.m_output_sizes[0]);
         auto const expected = static_cast<unsigned int>(size * expected_numerator / grid_hop);
-        EXPECT_EQ(smaller.get_synced_output_latencies()[0], expected)
-            << "block " << c.m_p << "/" << c.m_q << " hops, inference " << c.m_inference_samples
-            << " samples, beta " << c.m_beta_quarters << "/4, n " << c.m_n << ", output "
-            << c.m_output_sizes[0];
-        EXPECT_EQ(smaller.get_num_structs(), worst.m_num_structs)
-            << "block " << c.m_p << "/" << c.m_q << " hops, inference " << c.m_inference_samples
-            << " samples, beta " << c.m_beta_quarters << "/4, n " << c.m_n;
+        EXPECT_EQ(smaller.get_synced_output_latencies()[0], expected) << describe(c);
+        EXPECT_EQ(smaller.get_num_structs(), worst.m_num_structs) << describe(c);
         EXPECT_NEAR(smaller.get_latency_hops_smaller_buffers(),
                     static_cast<double>(expected_numerator) / static_cast<double>(grid_hop),
                     1e-9);
@@ -506,9 +535,9 @@ TEST(LatencyCalculatorClosedForm, SmallerBuffersSynchronizeSeveralStreamedOutput
             OracleCase c = timing;
             c.m_output_sizes = outputs;
             capi::Derived const derived = make_derived(c);
-            LatencyCalculator const smaller(derived, make_hard(c, true), c.m_n);
+            LatencyCalculator const smaller = calculator_of(derived, make_hard(c, true), c);
             if (!smaller.is_feasible()) { continue; }
-            LatencyCalculator const fixed(derived, make_hard(c), c.m_n);
+            LatencyCalculator const fixed = calculator_of(derived, make_hard(c), c);
 
             int64_t const grid_hop = 64;
             int64_t const grid_numerator =
@@ -686,15 +715,12 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationBesideAStateOutput) {
     for (OracleCase c : oracle_cases()) {
         c.m_output_sizes.push_back(0);
         capi::Derived const derived = make_derived(c);
-        LatencyCalculator const calculator(derived, make_hard(c), c.m_n);
+        LatencyCalculator const calculator = calculator_of(derived, make_hard(c), c);
         if (!calculator.is_feasible()) { continue; }
         OracleResult const oracle = simulate(c);
         ASSERT_EQ(oracle.m_latency.size(), 2u);
         EXPECT_EQ(oracle.m_latency[1], 0u);
-        EXPECT_EQ(calculator.get_synced_output_latencies(), oracle.m_latency)
-            << "block " << c.m_p << "/" << c.m_q << " hops, R " << c.m_reference << ", inference "
-            << c.m_inference_samples << " samples, beta " << c.m_beta_quarters << "/4, n " << c.m_n
-            << ", output " << c.m_output_sizes[0];
+        EXPECT_EQ(calculator.get_synced_output_latencies(), oracle.m_latency) << describe(c);
         if (oracle.m_latency[0] % c.m_output_sizes[0] != 0) { ++fractional; }
         ++checked;
     }
@@ -1059,8 +1085,8 @@ TEST(LatencyCalculatorStep, StepOneIsTheGridWithoutAStepWhereTheAnchorIsTheFines
                                  static_cast<double>(timing.m_inference_samples) / 8.0,
                                  static_cast<double>(timing.m_beta_quarters) / 4.0);
         };
-        const LatencyCalculator unset(derived, contract(0.0), timing.m_n);
-        const LatencyCalculator step_one(derived, contract(1.0), timing.m_n);
+        const LatencyCalculator unset = calculator_of(derived, contract(0.0), timing);
+        const LatencyCalculator step_one = calculator_of(derived, contract(1.0), timing);
         EXPECT_EQ(step_one.get_synced_output_latencies(), unset.get_synced_output_latencies())
             << describe(timing);
         EXPECT_EQ(step_one.get_num_structs(), unset.get_num_structs()) << describe(timing);
@@ -1128,8 +1154,8 @@ TEST(LatencyCalculatorStep, UnderAStepTheWorkerCountsFromTheSmallestBlock) {
                                  static_cast<double>(timing.m_inference_samples) / 8.0,
                                  static_cast<double>(timing.m_beta_quarters) / 4.0);
         };
-        const LatencyCalculator unset(derived, contract(0.0), timing.m_n);
-        const LatencyCalculator step_one(derived, contract(1.0), timing.m_n);
+        const LatencyCalculator unset = calculator_of(derived, contract(0.0), timing);
+        const LatencyCalculator step_one = calculator_of(derived, contract(1.0), timing);
         if (!unset.is_feasible()) { continue; }
         EXPECT_LE(step_one.get_synced_output_latencies()[0], unset.get_synced_output_latencies()[0])
             << describe(timing);
@@ -1146,7 +1172,8 @@ TEST(LatencyCalculatorStep, UnderAStepTheWorkerCountsFromTheSmallestBlock) {
 // plus the adaptation (G - g) / G, g the finest position a sum of the blocks reaches within a hop;
 // and the largest struct count. Control-rate ranges (audio blocks over 2048 and 256, a step of one
 // audio sample and of three), fractional steps over hop 1, whole steps over hops 3 and 64, ends on
-// and off the progression, outputs of the anchor's hop and of others.
+// and off the progression, outputs of the anchor's hop and of others, without a pickup and with
+// one of 5/16 hop periods.
 TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
     const std::vector<StepRange> ranges{
         {.m_hop = 1, .m_units = 2048, .m_first = 1, .m_step = 1, .m_last = 512},
@@ -1172,10 +1199,24 @@ TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
         }
         finest = LatencyCalculator::greatest_common_divisor(finest, range.m_step);
         const capi::Derived anchor_only = streams({range.m_hop}, {});
-        for (const int64_t sixteenths : {1, 3, 7, 12, 20, 31, 40}) {
-            // kappa = sixteenths / 16 hop periods: the budget in ms at 8000 samples per second.
-            const double budget_ms =
-                static_cast<double>(sixteenths * range.m_hop) / 16.0 * 1000.0 / 8000.0;
+        // kappa = sixteenths / 16 hop periods: the budget in ms at 8000 samples per second, and
+        // the pickup likewise.
+        const auto ms_of = [&range](int64_t sixteenths) {
+            return static_cast<double>(sixteenths * range.m_hop) / 16.0 * 1000.0 / 8000.0;
+        };
+        for (const auto [sixteenths, pickup_sixteenths] : {std::pair<int64_t, int64_t>{1, 0},
+                                                           {3, 0},
+                                                           {7, 0},
+                                                           {12, 0},
+                                                           {20, 0},
+                                                           {31, 0},
+                                                           {40, 0},
+                                                           {1, 5},
+                                                           {7, 5},
+                                                           {12, 5},
+                                                           {31, 5}}) {
+            const double budget_ms = ms_of(sixteenths);
+            const double pickup_ms = ms_of(pickup_sixteenths);
             for (const int64_t beta_quarters : {0, 1, 2, 4}) {
                 for (const uint32_t n : {1U, 2U, 3U}) {
                     if (sixteenths >= 16 * static_cast<int64_t>(n)) { continue; }
@@ -1188,7 +1229,9 @@ TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
                         const LatencyCalculator fixed(
                             anchor_only,
                             hard_contract(range.samples(block), 8000.0, budget_ms, beta),
-                            n);
+                            n,
+                            budget_ms,
+                            pickup_ms);
                         const LatencyCalculator::Rational rho = fixed.get_block_hops();
                         ASSERT_EQ(units_per_hop % rho.m_denominator, 0) << range.describe();
                         const auto numerator = static_cast<int64_t>(std::llround(
@@ -1206,22 +1249,25 @@ TEST(LatencyCalculatorStep, TheWorkerCountsEveryBlockOfTheStep) {
                         const capi::Derived derived = streams({range.m_hop}, {output_hop});
                         const LatencyCalculator stepped(derived,
                                                         range.contract(8000.0, budget_ms, beta),
-                                                        n);
+                                                        n,
+                                                        budget_ms,
+                                                        pickup_ms);
                         ASSERT_TRUE(stepped.is_feasible());
                         const auto expected = static_cast<unsigned int>(
                             output_hop * latency_numerator / units_per_hop);
                         // Without the step the range counts its whole samples of the finest
                         // stream alone: short where a block of the step needs more.
-                        if (LatencyCalculator(derived, unset, n).get_synced_output_latencies()[0] <
-                            expected) {
+                        if (LatencyCalculator(derived, unset, n, budget_ms, pickup_ms)
+                                .get_synced_output_latencies()[0] < expected) {
                             ++short_without_step;
                         }
                         EXPECT_EQ(stepped.get_synced_output_latencies()[0], expected)
-                            << range.describe() << ", kappa " << sixteenths << "/16, beta "
-                            << beta_quarters << "/4, n " << n << ", output hop " << output_hop;
+                            << range.describe() << ", kappa " << sixteenths << "/16, pickup "
+                            << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n
+                            << ", output hop " << output_hop;
                         EXPECT_EQ(stepped.get_num_structs(), structs)
-                            << range.describe() << ", kappa " << sixteenths << "/16, beta "
-                            << beta_quarters << "/4, n " << n;
+                            << range.describe() << ", kappa " << sixteenths << "/16, pickup "
+                            << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n;
                         EXPECT_NEAR(stepped.get_latency_hops_smaller_buffers(),
                                     static_cast<double>(latency_numerator) /
                                         static_cast<double>(units_per_hop),
@@ -1243,8 +1289,8 @@ namespace {
 /// The capped worst case of an infeasible configuration, straight from its definition: every block
 /// j of the step (units of 1 / `units_per_hop` hops) and every batch m below the cap, the batches
 /// of the largest block's burst, ceil(ceil(X / U) / n): the largest j d_m - m n U (d_m the batch
-/// delay, (m + 1) kappa U / j host blocks less the ratio, ceiled past a 1e-6 tolerance) and the
-/// largest ceil((d_m + 1) j / U) - m n.
+/// delay, ((m + 1) kappa + kappa_mu) U / j host blocks less the ratio, ceiled past a 1e-6
+/// tolerance, kappa_mu the pickup) and the largest ceil((d_m + 1) j / U) - m n.
 struct CappedWorstCase {
     int64_t m_inference_numerator = std::numeric_limits<int64_t>::min();
     int64_t m_structs = std::numeric_limits<int64_t>::min();
@@ -1253,6 +1299,7 @@ struct CappedWorstCase {
 CappedWorstCase brute_capped(const std::vector<int64_t>& blocks,
                              int64_t units_per_hop,
                              double kappa,
+                             double pickup,
                              double beta,
                              int64_t n) {
     const int64_t largest = *std::ranges::max_element(blocks);
@@ -1261,7 +1308,7 @@ CappedWorstCase brute_capped(const std::vector<int64_t>& blocks,
     CappedWorstCase worst;
     for (const int64_t j : blocks) {
         for (int64_t m = 0; m < cap; ++m) {
-            const double remaining = static_cast<double>(m + 1) * kappa *
+            const double remaining = ((static_cast<double>(m + 1) * kappa) + pickup) *
                                          static_cast<double>(units_per_hop) /
                                          static_cast<double>(j) -
                                      beta;
@@ -1281,7 +1328,8 @@ CappedWorstCase brute_capped(const std::vector<int64_t>& blocks,
 
 // An infeasible configuration (the inference time at or above n hop periods) under a step: the
 // calculator caps every block of the step at the batches of the largest block's burst, which the
-// definition's brute force over every block and batch below that cap reproduces.
+// definition's brute force over every block and batch below that cap reproduces, without a pickup
+// and with one of 5/16 hop periods.
 TEST(LatencyCalculatorStep, AnInfeasibleStepIsCappedAtTheLargestBlocksBurst) {
     const std::vector<StepRange> ranges{
         {.m_hop = 1, .m_units = 256, .m_first = 1, .m_step = 1, .m_last = 64},
@@ -1304,18 +1352,21 @@ TEST(LatencyCalculatorStep, AnInfeasibleStepIsCappedAtTheLargestBlocksBurst) {
                 if (sixteenths < 16 * static_cast<int64_t>(n)) { continue; }
                 const double budget_ms =
                     static_cast<double>(sixteenths * range.m_hop) / 16.0 * 1000.0 / 8000.0;
-                for (const int64_t beta_quarters : {0, 1, 2, 4}) {
+                for (const auto [beta_quarters, pickup_sixteenths] :
+                     {std::pair<int64_t, int64_t>{0, 0}, {1, 0}, {2, 0}, {4, 0}, {0, 5}, {2, 5}}) {
                     const double beta = static_cast<double>(beta_quarters) / 4.0;
+                    const double pickup_ms = static_cast<double>(pickup_sixteenths * range.m_hop) /
+                                             16.0 * 1000.0 / 8000.0;
                     for (const int64_t output_hop : {range.m_hop, int64_t{3}}) {
                         const capi::Derived derived = streams({range.m_hop}, {output_hop});
-                        const LatencyCalculator stepped(derived,
-                                                        range.contract(8000.0, budget_ms, beta),
-                                                        n);
+                        const capi::HardContract hard = range.contract(8000.0, budget_ms, beta);
+                        const LatencyCalculator stepped(derived, hard, n, budget_ms, pickup_ms);
                         ASSERT_FALSE(stepped.is_feasible()) << range.describe();
                         const CappedWorstCase worst =
                             brute_capped(blocks,
                                          units_per_hop,
                                          stepped.get_inference_hop_periods(),
+                                         LatencyCalculator::hop_periods(derived, hard, pickup_ms),
                                          beta,
                                          static_cast<int64_t>(n));
                         const int64_t latency_numerator =
@@ -1323,12 +1374,13 @@ TEST(LatencyCalculatorStep, AnInfeasibleStepIsCappedAtTheLargestBlocksBurst) {
                         EXPECT_EQ(stepped.get_synced_output_latencies()[0],
                                   static_cast<unsigned int>(output_hop * latency_numerator /
                                                             units_per_hop))
-                            << range.describe() << ", kappa " << sixteenths << "/16, beta "
-                            << beta_quarters << "/4, n " << n << ", output hop " << output_hop;
+                            << range.describe() << ", kappa " << sixteenths << "/16, pickup "
+                            << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n
+                            << ", output hop " << output_hop;
                         EXPECT_EQ(stepped.get_num_structs(),
                                   static_cast<size_t>(std::max<int64_t>(worst.m_structs, 1)))
-                            << range.describe() << ", kappa " << sixteenths << "/16, beta "
-                            << beta_quarters << "/4, n " << n;
+                            << range.describe() << ", kappa " << sixteenths << "/16, pickup "
+                            << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n;
                         ++checked;
                     }
                 }

@@ -305,23 +305,28 @@ int64_t LatencyCalculator::burst_batches(const Timing& timing) {
 }
 
 int64_t LatencyCalculator::inference_latency_numerator(const Timing& timing) {
-    // tau: inference time in host blocks. p * (m+1) * tau == (m+1) * kappa * q.
+    // tau: inference time in host blocks. p * (m+1) * tau == (m+1) * kappa * q. The pickup
+    // tau_mu delays every batch's end once.
     double const tau =
         timing.m_kappa * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
+    double const tau_pickup =
+        timing.m_pickup * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
     int64_t best = std::numeric_limits<int64_t>::min();
     for (int64_t m = 0; m < k_max_batches; ++m) {
-        int64_t const d = batch_delay(static_cast<double>(m + 1) * tau, timing.m_beta);
+        int64_t const d =
+            batch_delay((static_cast<double>(m + 1) * tau) + tau_pickup, timing.m_beta);
         best = std::max(best, timing.m_p * d - m * timing.m_n * timing.m_q);
         if (timing.m_batch_cap > 0) {
             if (m + 1 >= timing.m_batch_cap) { break; }
             continue;
         }
-        // Every later batch m' >= m + 1 satisfies rho d_m' - m' n <= rho max(0, (m'+1) tau -
-        // beta + 1) - m' n, a bound that decreases in m' while kappa < n.
+        // Every later batch m' >= m + 1 satisfies rho d_m' - m' n <= rho max(0, (m'+1) tau +
+        // tau_mu - beta + 1) - m' n, a bound that decreases in m' while kappa < n.
         auto const next = static_cast<double>(m + 1);
-        double const bound = static_cast<double>(timing.m_p) *
-                                 std::max(0.0, (next + 1.0) * tau - timing.m_beta + 1.0) -
-                             next * static_cast<double>(timing.m_n * timing.m_q);
+        double const bound =
+            static_cast<double>(timing.m_p) *
+                std::max(0.0, ((next + 1.0) * tau) + tau_pickup - timing.m_beta + 1.0) -
+            next * static_cast<double>(timing.m_n * timing.m_q);
         if (bound <= static_cast<double>(best)) { break; }
     }
     return best;
@@ -330,19 +335,22 @@ int64_t LatencyCalculator::inference_latency_numerator(const Timing& timing) {
 int64_t LatencyCalculator::num_structs(const Timing& timing) {
     double const tau =
         timing.m_kappa * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
+    double const tau_pickup =
+        timing.m_pickup * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
     int64_t best = std::numeric_limits<int64_t>::min();
     for (int64_t m = 0; m < k_max_batches; ++m) {
-        int64_t const d = batch_delay(static_cast<double>(m + 1) * tau, timing.m_beta);
+        int64_t const d =
+            batch_delay((static_cast<double>(m + 1) * tau) + tau_pickup, timing.m_beta);
         best = std::max(best, ceil_div((d + 1) * timing.m_p, timing.m_q) - m * timing.m_n);
         if (timing.m_batch_cap > 0) {
             if (m + 1 >= timing.m_batch_cap) { break; }
             continue;
         }
-        // (d_m' + 1) rho <= rho max(1, (m'+1) tau - beta + 2) for every later batch.
+        // (d_m' + 1) rho <= rho max(1, (m'+1) tau + tau_mu - beta + 2) for every later batch.
         auto const next = static_cast<double>(m + 1);
         double const rho = static_cast<double>(timing.m_p) / static_cast<double>(timing.m_q);
         double const bound =
-            std::ceil(rho * std::max(1.0, (next + 1.0) * tau - timing.m_beta + 2.0) -
+            std::ceil(rho * std::max(1.0, ((next + 1.0) * tau) + tau_pickup - timing.m_beta + 2.0) -
                       k_ceil_epsilon) -
             next * static_cast<double>(timing.m_n);
         if (bound <= static_cast<double>(best)) { break; }
@@ -355,13 +363,16 @@ void LatencyCalculator::smaller_buffers_worst_case(int64_t first_block,
                                                    int64_t max_block,
                                                    int64_t grid_hop,
                                                    double kappa,
+                                                   double pickup,
                                                    double beta,
                                                    int64_t n,
                                                    int64_t batch_cap,
                                                    int64_t& latency_numerator,
                                                    int64_t& structs) {
     // Block j of the grid is rho' = j / H hops and takes (m+1) kappa H / j host blocks per
-    // batch. Values are kept as numerators over H (latency) and as counts (structs).
+    // batch, its end delayed by the pickup's kappa_mu H / j once: ((m+1) kappa + kappa_mu) H / j
+    // host blocks from the submission. Values are kept as numerators over H (latency) and as
+    // counts (structs).
     auto const grid = static_cast<double>(grid_hop);
     auto const max_block_d = static_cast<double>(max_block);
     // The largest block of the progression at or below `limit`; below first_block where none is.
@@ -375,7 +386,8 @@ void LatencyCalculator::smaller_buffers_worst_case(int64_t first_block,
     structs = std::numeric_limits<int64_t>::min();
 
     auto evaluate = [&](int64_t m, int64_t j) -> int64_t {
-        double const blocks = static_cast<double>(m + 1) * kappa * grid / static_cast<double>(j);
+        double const blocks =
+            ((static_cast<double>(m + 1) * kappa) + pickup) * grid / static_cast<double>(j);
         int64_t const d = batch_delay(blocks, beta);
         latency_numerator = std::max(latency_numerator, j * d - m * n * grid_hop);
         structs = std::max(structs, ceil_div((d + 1) * j, grid_hop) - m * n);
@@ -383,7 +395,8 @@ void LatencyCalculator::smaller_buffers_worst_case(int64_t first_block,
     };
 
     for (int64_t m = 0; m < k_max_batches; ++m) {
-        double const work = static_cast<double>(m + 1) * kappa * grid;  // (m+1) kappa H
+        // ((m+1) kappa + kappa_mu) H
+        double const work = ((static_cast<double>(m + 1) * kappa) + pickup) * grid;
         int64_t j = max_block;
         while (j >= first_block) {
             // The top of the current piece, plus its neighbour so that a last-bit rounding
@@ -419,7 +432,7 @@ void LatencyCalculator::smaller_buffers_worst_case(int64_t first_block,
         }
         // Bound over every block for the later batches: j d <= work' + j (1 - beta).
         auto const next_m = static_cast<double>(m + 1);
-        double const next_work = (next_m + 1.0) * kappa * grid;
+        double const next_work = (((next_m + 1.0) * kappa) + pickup) * grid;
         double const spread = max_block_d * std::max(1.0 - beta, 0.0);
         double const latency_bound =
             next_work + spread - next_m * static_cast<double>(n * grid_hop);
@@ -441,7 +454,8 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
 LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                      const capi::HardContract& hard,
                                      uint32_t num_instances,
-                                     double budget_ms)
+                                     double budget_ms,
+                                     double pickup_ms)
     : m_allow_smaller_buffers(hard.m_host_block_min < hard.m_host_block_max) {
     // The hop of every tensor: its samples per inference, 0 for a tensor without a stream.
     m_input_sizes.reserve(derived.m_inputs.size());
@@ -490,6 +504,9 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
         throw std::invalid_argument("contract: host_block_max is too small to represent.");
     }
     m_kappa = hop_periods(derived, hard, budget_ms);
+    // The pickup delays a job's start, not its inference: it enters every batch's delay once and
+    // leaves kappa, and with it the feasibility below, as the budget alone makes them.
+    const double pickup = hop_periods(derived, hard, std::max(pickup_ms, 0.0));
     // The resolved driver ratio of the handler's snapshot; a contract no prepare resolved (a
     // scheduler test's) may still say ANIRA_DRIVER_RATIO_AUTO, worker's 0.
     m_beta = std::max(hard.m_driver_ratio, 0.0);
@@ -501,6 +518,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     Timing const timing{.m_p = m_rho.m_numerator,
                         .m_q = m_rho.m_denominator,
                         .m_kappa = m_kappa,
+                        .m_pickup = pickup,
                         .m_beta = m_beta,
                         .m_n = m_n,
                         .m_batch_cap = 0};
@@ -538,6 +556,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                    grid->last_of_progression(),
                                    grid->m_hop,
                                    m_kappa,
+                                   pickup,
                                    m_beta,
                                    m_n,
                                    cap,
@@ -552,6 +571,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                        grid->m_last,
                                        grid->m_hop,
                                        m_kappa,
+                                       pickup,
                                        m_beta,
                                        m_n,
                                        cap,

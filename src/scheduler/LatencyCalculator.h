@@ -20,9 +20,9 @@ struct HardContract;
  * @brief Latency, inference-slot count and ring-buffer sizing of a session, in closed form
  *
  * Everything a SessionElement needs to size itself for a Hard contract is a function of
- * five numbers, all read from what the validator derived for the model config
- * (capi::Derived), the contract's Hard half (capi::HardContract) and the session's instance
- * count:
+ * six numbers, all read from what the validator derived for the model config
+ * (capi::Derived), the contract's Hard half (capi::HardContract), the session's instance
+ * count and its pickup margin:
  *
  * - @f$\rho = B / R@f$, the host block measured in hops: @f$B@f$ is the host buffer size
  *   in samples of the reference stream (the contract's host_block_max) and @f$R@f$ that
@@ -33,6 +33,9 @@ struct HardContract;
  *   contract's explicit budget, or what a warm-up pass measured under a MEASURED one)
  *   measured in hop periods (@f$f_s@f$ is the contract's host_rate, in samples of the reference
  *   stream per second).
+ * - @f$\kappa_\mu@f$, the pickup @f$\mu@f$ (ms: the session's pickup margin, the longest an idle
+ *   inference thread takes to dequeue a job; 0 for a session whose inferences no inference
+ *   thread runs) in hop periods, by the same formula.
  * - @f$\beta@f$, the contract's driver ratio as the prepare resolved it: the driver thread
  *   waits @f$\beta@f$ host block periods for results inside every callback.
  * - @f$n@f$, the session's instance count (the model config's max_instances, resolved
@@ -42,7 +45,9 @@ struct HardContract;
  *
  * The model is the scheduler's actual worst case: every inference takes exactly
  * @f$T@f$, at most @f$n@f$ run at once in submission order, an inference is submitted by
- * the host callback that completes its hop, results are collected once per callback
+ * the host callback that completes its hop, an inference that finds a processor idle starts
+ * @f$\mu@f$ after its submission (the idle thread's pickup) and one that waits for a busy
+ * processor starts when that one is done, results are collected once per callback
  * (after the blocking wait), and the host pushes and pops a sample only once a whole
  * one has accumulated in its block (the documented fractional-block convention, so that
  * per-stream block sizes may be fractional).
@@ -58,13 +63,16 @@ struct HardContract;
  * @f$P - 1@f$ samples (their section 5).
  *
  * @par Inference queue
- * Let @f$\tau = \kappa / \rho@f$ be the inference time in host blocks and
- * @f$d_m = \max(0, \lceil (m + 1)\tau - \beta \rceil)@f$ the number of callbacks after
+ * Let @f$\tau = \kappa / \rho@f$ be the inference time in host blocks, @f$\tau_\mu =
+ * \kappa_\mu / \rho@f$ the pickup in host blocks and
+ * @f$d_m = \max(0, \lceil (m + 1)\tau + \tau_\mu - \beta \rceil)@f$ the number of callbacks after
  * which the @f$(m+1)@f$-th batch of @f$n@f$ inferences submitted together is collected.
  * The receive ring never runs dry iff its zero priming @f$L@f$ (in hops) satisfies
  * @f$L \ge (k+1)\rho - C(k)@f$ for every callback @f$k@f$, where @f$C(k)@f$ counts the
  * inferences collected by callback @f$k@f$. With FIFO departures
- * @f$F_j = \max(a_j, F_{j-n}) + \tau@f$ and submissions @f$a_j = \lceil (j+1)/\rho \rceil - 1@f$
+ * @f$F_j = \max(a_j + \tau_\mu, F_{j-n}) + \tau@f$ and submissions
+ * @f$a_j = \lceil (j+1)/\rho \rceil - 1@f$ (by induction the schedule without the pickup shifted
+ * by @f$\tau_\mu@f$: the pickup is counted once, not once per batch, and costs no throughput)
  * this gives @f$C(k) = \min_m [\lfloor \rho (k + 1 - d_m) \rfloor + m n]@f$, hence
  * @f[
  *   \Lambda = \max_k [(k+1)\rho - C(k)] = \frac{q-1}{q} + \max_{m \ge 0} [\rho\, d_m - m n],
@@ -91,12 +99,13 @@ struct HardContract;
  * With the contract's host_block_min below its host_block_max the host may use any block of @f$j@f$
  * samples of the finest stream,
  * @f$1 \le j \le \lfloor \rho H \rfloor@f$, i.e. @f$\rho' = j / H@f$ hops, with
- * @f$\tau' = \kappa / \rho'@f$. The worst case over that grid uses the flexible-host
- * adaptation @f$(H - 1)/H@f$ and the maximum of @f$\rho' d_m(\rho') - m n@f$ and of the
- * slot count over @f$j@f$. On every interval where @f$\lceil (m+1)\tau' - \beta \rceil@f$
- * is a constant @f$c@f$ both are increasing in @f$j@f$, so the maximum is attained at the
- * last grid point of the interval, @f$j_c = \lceil (m+1)\kappa H / (c - 1 + \beta) \rceil - 1@f$,
- * and the remaining intervals are bounded by @f$(m+1)\kappa\, c / (c - 1 + \beta)@f$.
+ * @f$\tau' = \kappa / \rho'@f$ and @f$\tau'_\mu = \kappa_\mu / \rho'@f$. The worst case over that
+ * grid uses the flexible-host adaptation @f$(H - 1)/H@f$ and the maximum of
+ * @f$\rho' d_m(\rho') - m n@f$ and of the slot count over @f$j@f$. On every interval where
+ * @f$\lceil (m+1)\tau' + \tau'_\mu - \beta \rceil@f$ is a constant @f$c@f$ both are increasing in
+ * @f$j@f$, so the maximum is attained at the last grid point of the interval,
+ * @f$j_c = \lceil ((m+1)\kappa + \kappa_\mu) H / (c - 1 + \beta) \rceil - 1@f$, and the remaining
+ * intervals are bounded by @f$((m+1)\kappa + \kappa_\mu)\, c / (c - 1 + \beta)@f$.
  * This replaces the former countdown over every block size.
  *
  * @par A declared step
@@ -165,22 +174,28 @@ public:
                       uint32_t num_instances);
 
     /**
-     * @brief Computes every quantity for one Hard contract at a resolved inference time
+     * @brief Computes every quantity for one Hard contract at a resolved inference time and
+     * pickup
      *
      * The constructor above with @p budget_ms in place of the contract's own budget: what a
      * session is sized for (SessionElement::m_budget_ms), the measured figure of a warm-up pass
-     * under a MEASURED budget, which the contract does not hold.
+     * under a MEASURED budget, which the contract does not hold; and with the session's pickup
+     * margin @p pickup_ms (SessionElement::m_pickup_margin_ms), a delay of every job's start that
+     * the latency counts once (@f$\tau_\mu@f$ in @f$d_m@f$), not part of @f$T@f$: it moves no
+     * real-time verdict and no feasibility.
      *
      * @param derived As above
      * @param hard As above; its budget is not read
      * @param num_instances As above
      * @param budget_ms The inference time @f$T@f$ in ms
+     * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 (the default) for none
      * @throws std::invalid_argument as above
      */
     LatencyCalculator(const capi::Derived& derived,
                       const capi::HardContract& hard,
                       uint32_t num_instances,
-                      double budget_ms);
+                      double budget_ms,
+                      double pickup_ms = 0.0);
 
     /**
      * @brief The worst-case latency in hops, @f$\Lambda@f$ (fixed host block)
@@ -591,6 +606,7 @@ private:
         int64_t m_p = 1;          ///< Host block in hops, numerator
         int64_t m_q = 1;          ///< Host block in hops, denominator
         double m_kappa = 0.0;     ///< Inference time in hop periods
+        double m_pickup = 0.0;    ///< Pickup in hop periods, @f$\kappa_\mu@f$
         double m_beta = 0.0;      ///< Driver ratio
         int64_t m_n = 1;          ///< Parallel processors
         int64_t m_batch_cap = 0;  ///< Batches to consider; 0 = until the bound closes
@@ -599,7 +615,8 @@ private:
     /**
      * @brief Callbacks after submission at which a batch is collected, @f$d_m@f$
      *
-     * @param host_blocks Inference time of the batch in host blocks, @f$(m+1)\tau@f$
+     * @param host_blocks Time from the submission to the batch's end in host blocks,
+     * @f$(m+1)\tau + \tau_\mu@f$
      * @param beta Driver ratio
      * @return @f$\max(0, \lceil host\_blocks - \beta \rceil)@f$
      */
@@ -632,6 +649,7 @@ private:
      * @param max_block Largest block on the progression, @f$J@f$
      * @param grid_hop The grid unit, @f$H@f$
      * @param kappa Inference time in hop periods
+     * @param pickup Pickup in hop periods, @f$\kappa_\mu@f$
      * @param beta Driver ratio
      * @param n Parallel processors
      * @param batch_cap Batches to consider: 0 while @f$\kappa < n@f$ (until the bound closes),
@@ -644,6 +662,7 @@ private:
                                            int64_t max_block,
                                            int64_t grid_hop,
                                            double kappa,
+                                           double pickup,
                                            double beta,
                                            int64_t n,
                                            int64_t batch_cap,
