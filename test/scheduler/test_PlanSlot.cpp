@@ -725,7 +725,10 @@ TEST(PlanSlot, AWarmUpChunkCountsUntilItsInferenceEnded) {
 // The backend a post_process is told is the chunk's own copy, and the id strings are the
 // session's: both still hold when the chunk's inference finished long ago and its slot no longer
 // says what it said (here rewritten by hand while nothing counts on it, as a slot that left the
-// table might be).
+// table might be). The engine holds the chunk until the process call returned, so that the call
+// cannot collect it: an inference thread asleep on the job queue (ANIRA_WAIT_BLOCKING, the
+// native default) wakes at the call's submit and may finish an open engine's inference before
+// the call collects.
 TEST(PlanSlot, APostProcessReportsTheBackendOfTheStampWhateverBecameOfTheSlot) {
     BackendRecorder recorder;
     const anira_processor_desc processor = backend_processor(recorder);
@@ -736,7 +739,10 @@ TEST(PlanSlot, APostProcessReportsTheBackendOfTheStampWhateverBecameOfTheSlot) {
     ASSERT_EQ(anira_handler_set_plan(rig.handler(), 1), ANIRA_OK) << "engine A on its provider";
     const std::shared_ptr<Slot> slot = rig.slot(1);
 
+    rig.m_a.m_open.store(false);
     rig.process_block();
+    ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
+    rig.m_a.m_open.store(true);  // the call returned: no call collects from here on
     ASSERT_TRUE(eventually([&] { return rig.m_a.m_calls.load() == 1; }));
     ASSERT_TRUE(eventually([&] { return slot->active_chunks() == 0U; }));
     ASSERT_EQ(recorder.m_num_pre, 1U);
