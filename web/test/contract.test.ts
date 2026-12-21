@@ -173,8 +173,8 @@ test("a Hard contract's execution reaches the setter; left out, AUTO stays", () 
   assert.deepEqual(executions, [], 'no execution: the setter is not called, AUTO stays')
   assert.equal(
     anira_execution.ANIRA_EXECUTION_AUTO,
-    2,
-    "the library's default, as the C enum"
+    0,
+    "the library's default, the C enum's zero"
   )
 
   const values = [
