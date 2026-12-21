@@ -12,7 +12,11 @@
 include_guard(GLOBAL)
 
 set(ANIRA_TANH_LIB_REPOSITORY https://github.com/tanh-lab/tanh-lib.git)
-# v0.7.0 (3c1ef16). Needed since v0.7.0: thl::core::RealtimeConstraint and
+# v0.8.0 (017e6fc). Needed since v0.8.0 (tanh-lab/tanh-lib#185): a ThreadPriority::RealTime
+# thread on Linux and Android gets a timer slack of 1 ns (PR_SET_TIMERSLACK) before its
+# SCHED_FIFO request, so an inference thread left at nice -10 (no rtprio rights) no longer ends
+# each backoff sleep and timed wait up to 50 us late. Needed since v0.7.0:
+# thl::core::RealtimeConstraint and
 # ThreadOptions::m_realtime (tanh-lab/tanh-lib#158), the Mach time-constraint policy a
 # ThreadPriority::RealTime thread asks for on Apple platforms, to which the pool's inference
 # threads pass their values (InferenceThread::start). With v0.7.0 the absorbed core also compiles
@@ -36,4 +40,4 @@ set(ANIRA_TANH_LIB_REPOSITORY https://github.com/tanh-lab/tanh-lib.git)
 # since v0.3.0: the logger carriers (tanh-lab/tanh-lib#37: platform identity, per-record flags,
 # the drop count on the record) and the compiled log ceiling (#38). tanh-tooling v0.3.0, the
 # same tooling tag this tree pins.
-set(ANIRA_TANH_LIB_COMMIT 3c1ef168111c2e5fe14cf98f545024b2fab48fed)
+set(ANIRA_TANH_LIB_COMMIT 017e6fc5043daa760b49ec31ad6de51d4e547e14)

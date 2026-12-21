@@ -166,7 +166,7 @@ its own, which never meets anira's private copy (``thl::anira``, :ref:`host-tanh
     # tanh-lib's core component, for the thread priority of test.cpp
     FetchContent_Declare(tanh-lib
         GIT_REPOSITORY https://github.com/tanh-lab/tanh-lib.git
-        GIT_TAG v0.7.0)
+        GIT_TAG v0.8.0)
     set(TANH_BUILD_STATE OFF)
     set(TANH_BUILD_DSP OFF)
     set(TANH_BUILD_MODULATION OFF)

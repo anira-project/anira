@@ -56,7 +56,9 @@ Every inference thread anira starts natively, the pool's and one a host starts w
 ``ThreadPriority::RealTime``):
 
 - **Linux and Android:** ``SCHED_FIFO`` at priority 50 where the user may (``rtprio``,
-  :doc:`../troubleshooting`), else nice -10.
+  :doc:`../troubleshooting`), else nice -10, and on either a timer slack of 1 ns, set before the
+  ``SCHED_FIFO`` request: the kernel's default of 50 µs would end each sleep and timed wait of a
+  thread left at nice -10 up to 50 µs late.
 - **Windows:** ``THREAD_PRIORITY_TIME_CRITICAL``.
 - **macOS and iOS:** the Mach time-constraint policy, the kernel's real-time band, which Core
   Audio's I/O threads run under: no period, 7.5 ms of computation within a constraint of 15 ms.
@@ -296,7 +298,9 @@ What the numbers say beyond the choice:
 
 - **Linux** sleeps about 50 µs longer than asked outside the real-time class (the kernel's timer
   slack): the cap's 100 µs are about 150 µs there, and a pickup after a long idle gap is up to
-  that. Real-time threads sleep to the microsecond.
+  that. Real-time threads sleep to the microsecond. The table predates tanh-lib v0.8.0, which
+  gives every inference thread a timer slack of 1 ns (:ref:`usage-thread-scheduling`): the kernel
+  no longer adds its 50 µs to one left outside the real-time class.
 - **macOS** (the CI's arm64 image) ended a sleep of 100 µs or less after about 1.1 to 1.4 ms;
   the short first sleeps take a job that comes soon after the last one sooner.
 - **Windows** ended every sleep shorter than its timer period at the next tick, 15.6 ms on the CI
@@ -481,8 +485,9 @@ under ``ANIRA_WAIT_SPIN_BACKOFF``, of 10 or more under ``ANIRA_WAIT_BLOCKING``),
 blocks. The session record names it beside the budget (:doc:`../logging`).
 
 What the margin does not cover is a platform's own lateness of a sleep, measured above: Linux
-outside the real-time class (about 50 µs more; the inference threads run in it where the system
-allows), the macOS image's sleeps of about 1.1 to 1.4 ms (measured at
+outside the real-time class at the kernel's default timer slack (about 50 µs more; the inference
+threads anira starts run in that class where the system allows, and have a slack of 1 ns either
+way), the macOS image's sleeps of about 1.1 to 1.4 ms (measured at
 ``QOS_CLASS_USER_INTERACTIVE``, before the time-constraint policy, :ref:`usage-thread-scheduling`),
 and Windows' high-resolution timers, about half a millisecond. A thread of your own
 (:ref:`usage-own-threads`) gets the same margin, and when it really looks for work is your loop's: a
