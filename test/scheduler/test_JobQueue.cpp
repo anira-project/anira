@@ -1,5 +1,7 @@
 #include <concurrentqueue.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -214,5 +216,114 @@ TEST(JobQueue, ARunOfJobsOwesOneWakeForItsSleepers) {
     EXPECT_EQ(item, 4);
     queue.wake(1);
     EXPECT_EQ(queue.wake_calls(), calls_before + 1U);
+}
+
+// No wake of the driver thread's path is lost: producers that count each job at once and wake
+// once per run (try_enqueue_unwoken, then wake(n): a call that forms several chunks, a hybrid
+// call's tickets), each through its own token and reservation as a session's, race consumers that
+// sleep on the queue in slices of 2 s, so that a lost wake shows as a run that waits for a slice to
+// end, not as a short delay. Each producer waits for its run of one to four jobs to be taken before
+// the next: no later wake of its own rescues a lost one. Every job is taken exactly once, and every
+// run within 500 ms, a quarter of a slice.
+TEST(JobQueue, ARunWokenOnceIsTakenBySleepersWithoutALostWake) {
+    constexpr int k_producers = 2;
+    constexpr int k_consumers = 3;
+    constexpr int k_runs = 1500;  // per producer
+    constexpr int k_longest_run = 4;
+    constexpr int k_per_producer = k_runs * k_longest_run;  // the item space of one producer
+    constexpr int k_stop = -2;                              ///< ends a consumer
+    constexpr auto k_slice = std::chrono::seconds(2);
+    constexpr auto k_bound = std::chrono::milliseconds(500);
+    IntQueue queue(0);
+    const uint32_t wake_calls_before = queue.wake_calls();
+    std::vector<std::atomic<int>> taken(static_cast<size_t>(k_producers * k_per_producer));
+    std::array<std::atomic<int>, k_producers> taken_of{};
+
+    const auto consume = [&] {
+        int item = 0;
+        while (true) {
+            if (!queue.wait_dequeue_until(item, QueueClock::now() + k_slice)) { continue; }
+            if (item == k_stop) { return; }
+            if (item == k_placeholder) { continue; }
+            taken[static_cast<size_t>(item)].fetch_add(1);
+            taken_of[static_cast<size_t>(item / k_per_producer)].fetch_add(1);
+        }
+    };
+    std::vector<std::thread> consumers;
+    consumers.reserve(k_consumers);
+    for (int c = 0; c < k_consumers; ++c) { consumers.emplace_back(consume); }
+
+    std::array<std::chrono::nanoseconds, k_producers> slowest{};
+    std::array<int, k_producers> posted{};
+    const auto produce = [&](int producer) {
+        moodycamel::ProducerToken token = queue.make_producer_token();
+        if (!detail::reserve_capacity(queue,
+                                      token,
+                                      detail::reservation_size<IntQueue>(k_longest_run),
+                                      k_placeholder)) {
+            ADD_FAILURE() << "the reservation found no memory";
+            return;
+        }
+        const auto index = static_cast<size_t>(producer);
+        int next = producer * k_per_producer;
+        for (int run = 0; run < k_runs; ++run) {
+            const int length = 1 + (run % k_longest_run);
+            for (int j = 0; j < length; ++j) {
+                if (!queue.try_enqueue_unwoken(token, int{next})) {
+                    ADD_FAILURE() << "the reservation had no room";
+                    return;
+                }
+                ++next;
+            }
+            posted[index] += length;
+            const auto start = QueueClock::now();
+            queue.wake(static_cast<size_t>(length));
+            const auto deadline = start + k_slice + k_slice;
+            while (taken_of[index].load() < posted[index] && QueueClock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            const auto took =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(QueueClock::now() - start);
+            slowest[index] = std::max(slowest[index], took);
+            // A run past the bound fails the case below; the next runs would only add time.
+            if (took >= k_bound) { return; }
+        }
+    };
+    std::vector<std::thread> producers;
+    producers.reserve(k_producers);
+    for (int producer = 0; producer < k_producers; ++producer) {
+        producers.emplace_back(produce, producer);
+    }
+    for (std::thread& producer : producers) { producer.join(); }
+    EXPECT_GT(queue.wake_calls(), wake_calls_before) << "no run found a consumer asleep";
+
+    // One stop per consumer, through the implicit producer (the drain's enqueue): each takes one.
+    for (int c = 0; c < k_consumers; ++c) { ASSERT_TRUE(queue.enqueue(int{k_stop})); }
+    for (std::thread& consumer : consumers) { consumer.join(); }
+
+    for (int producer = 0; producer < k_producers; ++producer) {
+        SCOPED_TRACE(producer);
+        EXPECT_EQ(taken_of[static_cast<size_t>(producer)].load(),
+                  posted[static_cast<size_t>(producer)]);
+        EXPECT_LT(slowest[static_cast<size_t>(producer)], k_bound)
+            << "a run waited for a consumer's slice to end: a lost wake";
+    }
+    int twice = 0;
+    int never = 0;
+    for (int producer = 0; producer < k_producers; ++producer) {
+        for (int i = 0; i < posted[static_cast<size_t>(producer)]; ++i) {
+            const int times = taken[static_cast<size_t>(producer * k_per_producer + i)].load();
+            if (times > 1) { ++twice; }
+            if (times == 0) { ++never; }
+        }
+    }
+    EXPECT_EQ(twice, 0) << "jobs taken twice";
+    EXPECT_EQ(never, 0) << "jobs lost";
+    // What the consumers left behind their stops is the reservations' placeholders alone, and
+    // the count holds a unit for each of them and no more.
+    int item = 0;
+    while (queue.try_dequeue(item)) { EXPECT_EQ(item, k_placeholder) << "a job left behind"; }
+    EXPECT_FALSE(queue.wait_dequeue_until(item, QueueClock::now() + std::chrono::milliseconds(2)))
+        << "a unit without a job";
 }
 #endif
