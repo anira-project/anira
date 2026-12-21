@@ -285,7 +285,8 @@ typedef struct anira_plan_ext {
  * measured_ms, median_ms) say what the pass measured, the hook fields
  * (before_inference_ms, after_inference_ms, hook_source) what the processor's two
  * inference hooks took of it, and the real-time fields (rt_factor, rt_parallel,
- * rt_verdict) whether the plan keeps up on this machine, an estimate at prepare; the
+ * rt_verdict) whether the plan keeps up on this machine, an estimate at prepare;
+ * pickup_margin_ms is the pickup margin the latency is sized with beside the budget. The
  * rows are read at any time after the prepare.
  */
 typedef struct anira_plan_info {
@@ -449,11 +450,24 @@ typedef struct anira_plan_info {
      * before it gets its rows without it.
      */
     uint32_t execution;
+    /**
+     * The pickup margin the plan's latency is sized with, in milliseconds: under
+     * ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the
+     * plan's inferences, an idle inference thread's worst pickup under the pool's wait strategy
+     * (the core's first context's, anira_context_config_set_threads), which the latency counts
+     * once per call as a delay of a job's start beside the inference time; 0 under
+     * ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput:
+     * rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it
+     * once in the driver thread's share. The handler's, the same in every row of a report; a
+     * plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it
+     * said. A tail field: a caller whose header ends before it gets its rows without it.
+     */
+    double pickup_margin_ms;
 } anira_plan_info;
 /**
  * @brief No plan.
  */
-#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO)
+#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0)
 
 /**
  * @brief The variant of an anira_plan_query that matches every variant (0 is a variant: the

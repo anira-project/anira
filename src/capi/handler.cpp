@@ -1859,8 +1859,9 @@ anira_memory_kind memory_kind_of(const anira::engine::Loaded* loaded) noexcept {
 // at an add, whose table holds the new variant alone). A plan carries its variant; a custom
 // row is ANIRA_ENGINE_CUSTOM with its id, a custom provider is ANIRA_PROVIDER_CUSTOM with its
 // name in provider_id, both ids the handler's own copies (anira_handler::m_plan_strings), and
-// every row reports the flags of its engine as its loaded model answers them and the handler's
-// execution (`hard`, the Hard half the handler is prepared under).
+// every row reports the flags of its engine as its loaded model answers them, the handler's
+// execution (`hard`, the Hard half the handler is prepared under) and the pickup margin the
+// handler's session is sized with.
 void append_plans(anira_handler& handler,
                   size_t variant,
                   const anira::SessionElement& session,
@@ -1893,6 +1894,11 @@ void append_plans(anira_handler& handler,
         plan.m_info.engine_flags = loaded != nullptr ? loaded->flags() : 0U;
         // The handler's execution, the same in every row.
         plan.m_info.execution = static_cast<uint32_t>(hard.m_execution);
+        // The pickup margin the handler's session is sized with
+        // (SessionElement::m_pickup_margin_ms, the one source; 0 for an inline session), the same
+        // in every row: at an add the playing stream's, which the added plans run in (the build's
+        // equals it: one core, one wait strategy for its pool while the handler uses it).
+        plan.m_info.pickup_margin_ms = handler.m_manager->session().m_pickup_margin_ms;
         if (row.is_custom()) {
             handler.m_plan_strings.push_back(row.m_engine_id);
             plan.m_info.engine_id = handler.m_plan_strings.back().c_str();

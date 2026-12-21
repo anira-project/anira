@@ -1474,6 +1474,48 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
     }
 }
 
+// Every row of a hybrid handler says the pickup margin the session is sized with
+// (anira_plan_info.pickup_margin_ms, #303, SessionElement::m_pickup_margin_ms): the worst pickup
+// of the pool's wait strategy, under both strategies, each set explicitly on a fresh core. A
+// variant added beside the stream carries it too.
+TEST(AbiHybrid, EveryRowSaysThePickupMarginTheSessionIsSizedWith) {
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context context(k_pool, wait);
+        const double margin_ms = InferenceThread::worst_pickup_ms(wait);
+        ASSERT_GT(margin_ms, 0.0);
+        HybridEngine engine;
+        Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
+            << handler.m_err.message;
+        {
+            const std::shared_ptr<anira::SessionElement> session =
+                anira_test::session_of(handler.m_handler);
+            ASSERT_NE(session, nullptr);
+            EXPECT_EQ(session->m_pickup_wait, wait);
+            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms) << "the one source";
+        }
+        anira::ModelConfig variant;
+        variant.add_model_path(k_custom, "custom-processor-variant");
+        variant.max_instances(k_slots);
+        variant.input(anira_test::stream_tensor("in", 1, k_block, k_block));
+        variant.output(anira_test::stream_tensor("out", 1, k_block, k_block));
+        uint32_t index = 99;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_handler_add_variant(handler.m_handler, variant.native(), &index, &err),
+                  ANIRA_OK)
+            << err.message;
+        const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+        ASSERT_EQ(rows.size(), 2U);
+        for (const anira_plan_info& row : rows) {
+            SCOPED_TRACE(row.variant);
+            EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_HYBRID));
+            EXPECT_DOUBLE_EQ(row.pickup_margin_ms, margin_ms);
+        }
+    }
+}
+
 // The calculator's oracle at n = k for a call of more chunks than k, at a host rate whose
 // deadlines a stream reaches: blocks of eight hops (4096 at 48 kHz, 85.3 ms) and k = 4 run two
 // batches a call. At 30 ms the second batch is done 0.71 of a block after the call and collected

@@ -109,10 +109,13 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
   a registered engine's descriptor's, a built-in engine's own, 0 for each in this pre-release),
   ``budget_ms``, the device's ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured and
   what the processor's inference hooks took of it (below), ``state`` (``ANIRA_PLAN_READY``, or
-  ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant) and ``execution`` (``anira_execution``:
+  ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant), ``execution`` (``anira_execution``:
   where the handler's inferences run, the same in every row, :ref:`usage-execution`; worker,
   inline or hybrid, never auto, which the prepare resolved), which ``get_execution()``
-  (``anira_handler_get_execution``) answers too.
+  (``anira_handler_get_execution``) answers too, and ``pickup_margin_ms``, the pickup margin the
+  latency is sized with beside the budget (:ref:`usage-pickup-margin`: an idle inference
+  thread's worst pickup under the pool's wait strategy for a worker or hybrid plan, 0 for an
+  inline one; the same in every row, a row of a variant added at run time included).
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
   ``dtype`` and ``ring_dtype`` (0 without a ring), ``window``, ``hop`` and ``window_derived`` (0 on a

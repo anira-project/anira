@@ -1020,6 +1020,92 @@ TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
     }
 }
 
+// Every row of a plan report says the pickup margin its plan's latency is sized with
+// (anira_plan_info.pickup_margin_ms, #303), the session's (SessionElement::m_pickup_margin_ms): the
+// worst pickup of the pool's wait strategy for a worker plan, a stateful one included, and 0 for an
+// inline plan. Under both wait strategies, each set explicitly on a fresh core (the pool's strategy
+// is its first user's). The rows of a variant added at run time carry the playing stream's margin,
+// and a removed variant's row keeps what it said. An unprepared handler has no rows, and the row a
+// caller starts from (ANIRA_PLAN_INFO_INIT) says 0. A caller whose header ends before the field
+// gets its rows without it: the bytes behind its record keep what they held.
+TEST(AbiExecution, EveryRowSaysThePickupMarginItsPlanIsSizedWith) {
+    const anira_plan_info init = ANIRA_PLAN_INFO_INIT;
+    EXPECT_EQ(init.pickup_margin_ms, 0.0);
+    struct Case {
+        const char* m_name;
+        anira_execution m_execution;
+        bool m_stateful;
+    };
+    const std::array<Case, 3> cases{{
+        {.m_name = "worker", .m_execution = ANIRA_EXECUTION_WORKER, .m_stateful = false},
+        {.m_name = "stateful worker", .m_execution = ANIRA_EXECUTION_WORKER, .m_stateful = true},
+        {.m_name = "inline", .m_execution = ANIRA_EXECUTION_INLINE, .m_stateful = false},
+    }};
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        const double margin_ms = anira::scheduler::InferenceThread::worst_pickup_ms(wait);
+        ASSERT_GT(margin_ms, 0.0);
+        for (const Case& c : cases) {
+            SCOPED_TRACE(c.m_name);
+            const double expected = c.m_execution == ANIRA_EXECUTION_INLINE ? 0.0 : margin_ms;
+            ASSERT_TRUE(anira_test::fresh_core());
+            const Context context(2, wait);
+            RecordingEngine engine;
+            anira::ModelConfig model = mono_stream_model();
+            if (c.m_stateful) { model.state(ANIRA_MODEL_STATEFUL); }
+            Handler handler(context, model, {}, {}, engine.engine());
+            EXPECT_EQ(anira_handler_plan_report(handler.m_handler), nullptr) << "unprepared";
+            ASSERT_EQ(handler.prepare(contract_of(c.m_execution)), ANIRA_OK)
+                << handler.m_err.message;
+            {
+                const std::shared_ptr<anira::SessionElement> session =
+                    anira_test::session_of(handler.m_handler);
+                ASSERT_NE(session, nullptr);
+                EXPECT_EQ(session->m_pickup_wait, wait);
+                EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, expected) << "the one source";
+            }
+            for (const anira_plan_info& row : rows_of(handler.m_handler)) {
+                EXPECT_EQ(row.execution, static_cast<uint32_t>(c.m_execution));
+                EXPECT_DOUBLE_EQ(row.pickup_margin_ms, expected);
+            }
+
+            // A variant added at run time, then removed: its rows carry the stream's margin, and
+            // keep it once marked removed.
+            uint32_t index = 99;
+            anira_error err = ANIRA_ERROR_INIT;
+            ASSERT_EQ(anira_handler_add_variant(handler.m_handler, model.native(), &index, &err),
+                      ANIRA_OK)
+                << err.message;
+            ASSERT_EQ(index, 1U);
+            std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+            ASSERT_EQ(rows.size(), 2U);
+            EXPECT_DOUBLE_EQ(rows[1].pickup_margin_ms, expected) << "an added variant's row";
+            ASSERT_EQ(anira_handler_remove_variant(handler.m_handler, 1, &err), ANIRA_OK)
+                << err.message;
+            rows = rows_of(handler.m_handler);
+            ASSERT_EQ(rows.size(), 2U);
+            EXPECT_EQ(rows[1].state, static_cast<uint32_t>(ANIRA_PLAN_REMOVED));
+            EXPECT_DOUBLE_EQ(rows[1].pickup_margin_ms, expected) << "a removed row keeps it";
+
+            // A caller whose header ends before the margin: the execution in front of it is
+            // written, the margin behind its record keeps what it held (room for one row of two
+            // here, so the call says there are more).
+            anira_plan_info short_row = ANIRA_PLAN_INFO_INIT;
+            short_row.pickup_margin_ms = 7.0;
+            uint32_t count = 1;
+            EXPECT_EQ(anira_plan_report_plans(
+                          anira_handler_plan_report(handler.m_handler),
+                          static_cast<uint32_t>(offsetof(anira_plan_info, pickup_margin_ms)),
+                          &count,
+                          &short_row),
+                      ANIRA_INCOMPLETE);
+            EXPECT_EQ(count, 2U);
+            EXPECT_EQ(short_row.execution, static_cast<uint32_t>(c.m_execution));
+            EXPECT_EQ(short_row.pickup_margin_ms, 7.0) << "a field behind the header was written";
+        }
+    }
+}
+
 // Through the ordinary entry, for host blocks of 1/4, 1, 3/2 and 4 hops: the engine runs every
 // inference the call completes, inside the call (one call in four; one; one or two; four), the
 // latency is the buffer adaptation's alone, (q - 1) / q hops, and every block is delivered.
