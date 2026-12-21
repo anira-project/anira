@@ -584,10 +584,12 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_block_step(anira_
 
 /**
  * @brief The per-inference budget of a Hard contract (v2's max_inference_time when EXPLICIT):
- * the inference time the session's latency and entries are sized for. The warm-up pass
- * also measures the inference time; a measured budget is the maximum of its last four
- * inferences; under an explicit budget the timings are only reported. A MEASURED budget
- * makes the latency depend on the machine; an explicit one gives a reproducible latency.
+ * the inference time the session's latency and entries are sized for (beside an idle
+ * inference thread's worst pickup, once per call, where the inference threads run the
+ * inferences). The warm-up pass also measures the inference time; a measured budget is
+ * the maximum of its last four inferences; under an explicit budget the timings are only
+ * reported. A MEASURED budget makes the latency depend on the machine; an explicit one
+ * gives a reproducible latency.
  * @param contract A Hard contract.
  * @param kind MEASURED (default) is what the warm-up pass measures at prepare; EXPLICIT reads
  *        explicit_ms.

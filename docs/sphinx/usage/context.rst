@@ -425,6 +425,43 @@ the timer tick. Since #282 anira's semaphore there is its own, over a high-resol
 deadline ends 0.51 to 0.94 ms past (p99, run 49406095949), and a release still wakes the wait at
 once.
 
+.. _usage-pickup-margin:
+
+What the latency counts for the pickup
+--------------------------------------
+
+A session whose inferences run on the inference threads (worker execution, a stateful handler's
+included, and hybrid) is sized for an idle inference thread's worst pickup under the pool's wait
+strategy, the **pickup margin**: the backoff schedule's longest sleep, 0.1 ms, under
+``ANIRA_WAIT_SPIN_BACKOFF`` (the same on WebAssembly, whose cap is also 100 µs), one wake from the
+queue's semaphore, 0.2 ms, under ``ANIRA_WAIT_BLOCKING``. The strategy is the pool's: the first
+context's, whatever a later one asks for (one core, many contexts, below). An inline session has
+none: its call runs its inferences itself.
+
+The margin is a delay of a job's start, not part of its inference time: a thread that waits idle
+picks up a call's first job up to the margin late, and a thread that is busy takes its next job as
+soon as it is done, so the latency counts the margin once per call (:doc:`../latency`). It moves no
+feasibility and no worker verdict, since it costs no throughput (a hybrid verdict counts it once in
+the driver thread's share), and a latency by at most one host block, where the inference time lies
+within the margin below an edge. The session record names it beside
+the budget (:doc:`../logging`).
+
+What the margin does not cover is a platform's own lateness of a sleep, measured above: Linux
+outside the real-time class (about 50 µs more; the inference threads run in it where the system
+allows), the macOS image's sleeps of about 1.1 to 1.4 ms, and Windows' high-resolution timers,
+about half a millisecond. A thread of your own (:ref:`usage-own-threads`) gets the same margin, and
+when it really looks for work is your loop's: a thread you pump with ``execute()`` takes a job
+when you call it.
+
+The driver thread has a delay of its own, which no figure counts: under ``driver_wait``
+``ANIRA_WAIT_SPIN_BACKOFF`` its wait for a chunk polls the completion word with the same schedule,
+so it notices a completion up to one sleep, and the platform's overshoot, late. That costs the
+host's callback time and never a miss: every sleep ends at the wait's deadline at the latest, and
+the wait looks at the chunk before it looks at the deadline, so a chunk done in time is collected
+by that call (:ref:`usage-driver-wait`). Under ``ANIRA_WAIT_BLOCKING``, the native default, the
+chunk's semaphore wakes the driver thread at the completion; on WebAssembly it spins and has no
+such delay.
+
 One core, many contexts
 -----------------------
 
@@ -545,4 +582,5 @@ Worker's owner polls), ``_execute`` (one pass, for a host that pumps itself) and
 ``anira_num_inference_threads`` is 0 then. A thread pumped with ``execute()`` does not count as an
 inference thread in its loop for a ``_wait`` entry or the warm-up pass: a prepare that warms up (the
 default) on a context of ``0`` threads needs a thread in its loop, else
-``ANIRA_ERROR_INVALID_STATE``.
+``ANIRA_ERROR_INVALID_STATE``. A session on your threads is sized for the pool's pickup margin as
+on anira's own (:ref:`usage-pickup-margin`); when a thread really picks a job up is your loop's.
