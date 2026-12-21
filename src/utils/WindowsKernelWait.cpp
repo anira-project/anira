@@ -45,9 +45,10 @@ KernelWait::~KernelWait() {
     if (m_semaphore != nullptr) { CloseHandle(m_semaphore); }
 }
 
-void KernelWait::wake_one(std::atomic<uint32_t>& /*word*/) noexcept {
-    // Its result is not needed: the waiter looks at the count after every return anyway.
-    ReleaseSemaphore(m_semaphore, 1, nullptr);
+void KernelWait::wake(std::atomic<uint32_t>& /*word*/, uint32_t count) noexcept {
+    // Its result is not needed: the waiter looks at the count after every return anyway. The
+    // count is at most the semaphore's registered waiters, far below MAXLONG.
+    ReleaseSemaphore(m_semaphore, static_cast<LONG>(count), nullptr);
 }
 
 KernelWaitEnd KernelWait::wait(std::atomic<uint32_t>& /*word*/,

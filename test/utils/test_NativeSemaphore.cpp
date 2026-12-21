@@ -32,12 +32,14 @@ constexpr auto k_woken_within = std::chrono::seconds(5);
 // How long a test lets its waiters fall asleep in the kernel.
 constexpr auto k_fall_asleep = std::chrono::milliseconds(20);
 
-// The real kernel wait, counting the wakes and the waits.
+// The real kernel wait, counting the wakes (the calls, and the waiters they were for) and the
+// waits.
 class CountingKernel {
 public:
-    void wake_one(std::atomic<uint32_t>& word) noexcept {
-        m_wakes.fetch_add(1);
-        m_kernel.wake_one(word);
+    void wake(std::atomic<uint32_t>& word, uint32_t count) noexcept {
+        m_wake_calls.fetch_add(1);
+        m_wakes.fetch_add(count);
+        m_kernel.wake(word, count);
     }
     KernelWaitEnd wait(std::atomic<uint32_t>& word,
                        const Clock::time_point* until,
@@ -45,19 +47,23 @@ public:
         m_waits.fetch_add(1);
         return m_kernel.wait(word, until, accuracy);
     }
+    /// The waiters the wakes were for, summed.
     [[nodiscard]] uint32_t wakes() const noexcept { return m_wakes.load(); }
+    /// The calls into the kernel to wake.
+    [[nodiscard]] uint32_t wake_calls() const noexcept { return m_wake_calls.load(); }
     [[nodiscard]] uint32_t waits() const noexcept { return m_waits.load(); }
 
 private:
     KernelWait m_kernel;
     std::atomic<uint32_t> m_wakes{0};
+    std::atomic<uint32_t> m_wake_calls{0};
     std::atomic<uint32_t> m_waits{0};
 };
 
 // A kernel that refuses every wait (as a futex a seccomp filter forbids), counting them.
 class RefusingKernel {
 public:
-    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept {}
+    void wake(std::atomic<uint32_t>& /*word*/, uint32_t /*count*/) noexcept {}
     KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/,
                        const Clock::time_point* /*until*/,
                        DeadlineAccuracy /*accuracy*/) noexcept {
@@ -74,7 +80,7 @@ private:
 class UnavailableKernel {
 public:
     UnavailableKernel() { throw std::bad_alloc(); }
-    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept {}
+    void wake(std::atomic<uint32_t>& /*word*/, uint32_t /*count*/) noexcept {}
     KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/,
                        const Clock::time_point* /*until*/,
                        DeadlineAccuracy /*accuracy*/) noexcept {
@@ -88,7 +94,7 @@ public:
 // hands out its kernel as const (kernel()).
 class SteppedKernel {
 public:
-    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept {
+    void wake(std::atomic<uint32_t>& /*word*/, uint32_t /*count*/) noexcept {
         m_wake_entered.store(true);
         while (!m_wake_may_go.load()) { std::this_thread::yield(); }
         m_wakes.fetch_add(1);
@@ -231,9 +237,10 @@ TEST(NativeSemaphoreTest, TwoWaitersTakeTwoReleases) {
 }
 
 // A release of several units adds them at once and wakes one sleeper per unit, no more than are
-// registered (#302: the job queue's bulk enqueue releases its count once): three waiters asleep
-// without a deadline, a release of 2 wakes two of them with two system calls, a release of 5
-// the third with one, and four units stay for later acquires. A release of 0 does nothing.
+// registered, in one call into the kernel (#302: the job queue's bulk enqueue releases its count
+// once): three waiters asleep without a deadline, a release of 2 wakes two of them with one
+// system call, a release of 5 the third with one more, and four units stay for later acquires.
+// A release of 0 does nothing.
 TEST(NativeSemaphoreTest, AReleaseOfSeveralUnitsWakesOneSleeperPerUnit) {
     CountingSemaphore sem{0};
     std::atomic<int> acquired{0};
@@ -251,15 +258,45 @@ TEST(NativeSemaphoreTest, AReleaseOfSeveralUnitsWakesOneSleeperPerUnit) {
     sem.release(2);
     while (acquired.load() < 2) { std::this_thread::yield(); }
     EXPECT_EQ(sem.kernel().wakes(), 2U) << "one wake per unit";
+    EXPECT_EQ(sem.kernel().wake_calls(), 1U) << "in one call";
     until_waiters_sleep(sem, 1);
     EXPECT_EQ(acquired.load(), 2) << "two units, two waiters";
     sem.release(5);
     for (std::thread& waiter : waiters) { waiter.join(); }
     EXPECT_EQ(sem.kernel().wakes(), 3U) << "no more wakes than registered waiters";
+    EXPECT_EQ(sem.kernel().wake_calls(), 2U);
+    EXPECT_EQ(sem.wake_calls(), 2U) << "the seam counts the calls";
     EXPECT_EQ(sem.waiters(), 0U);
     int left = 0;
     while (sem.try_acquire()) { ++left; }
     EXPECT_EQ(left, 4);
+}
+
+// Units added one at a time (add) wake nobody, and the wake owed for them is one call for the
+// sleeper (#302: a call of the driver thread that forms several jobs): a sleeper takes one of
+// the units at once once woken, the others wait for later acquires.
+TEST(NativeSemaphoreTest, AddedUnitsOweOneWakeForTheirSleepers) {
+    CountingSemaphore sem{0};
+    std::atomic<bool> acquired{false};
+    std::thread waiter([&] {
+        sem.acquire();
+        acquired.store(true);
+    });
+    until_waiters_sleep(sem, 1);
+    sem.add(1);
+    sem.add(1);
+    sem.add(1);
+    EXPECT_EQ(sem.kernel().wake_calls(), 0U) << "an add wakes nobody";
+    EXPECT_TRUE(sem.wake(3));
+    waiter.join();
+    EXPECT_TRUE(acquired.load());
+    EXPECT_EQ(sem.kernel().wake_calls(), 1U);
+    EXPECT_EQ(sem.kernel().wakes(), 1U) << "one sleeper, one woken";
+    EXPECT_FALSE(sem.wake(2)) << "nobody sleeps: no call";
+    EXPECT_EQ(sem.kernel().wake_calls(), 1U);
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_FALSE(sem.try_acquire());
 }
 
 // Without a waiter a release of several units makes no system call either.

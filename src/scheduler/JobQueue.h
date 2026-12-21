@@ -10,16 +10,26 @@
  *
  * The count is the number of jobs in the queue that no consumer has claimed yet, and every
  * consumer claims one before it takes one:
- * - A producer enqueues first and then releases one unit per job, a bulk enqueue its n jobs at
- *   once (release(n)): no unit stands for a job that is not in the queue yet. The release is an
- *   atomic add and a load while no thread sleeps on the semaphore; with a sleeper it wakes one per
- *   unit, a system call on the producer's thread (outside RealtimeSanitizer's scope, see
- *   NativeSemaphore.h). Under the pool's ANIRA_WAIT_SPIN_BACKOFF no thread ever sleeps there.
+ * - A producer enqueues first and then adds one unit per job: no unit stands for a job that is
+ *   not in the queue yet. Then it wakes the threads asleep on the semaphore, as many as it added
+ *   jobs at most, in one call into the kernel, and not at all while no thread sleeps there (an
+ *   atomic add and a load). A producer of several jobs in a row (the driver thread's call that
+ *   forms several chunks, Core::new_data_submitted; the tickets of a hybrid call,
+ *   Core::enqueue_tickets; a bulk enqueue) adds each unit at once, so that a thread awake takes
+ *   it at once, and wakes once for all of them (try_enqueue_unwoken, then wake()): one system
+ *   call per call of the driver thread, not one per job, which would wake threads that the first
+ *   wake woke already. That wake is the one system call of the driver thread's ordinary Hard
+ *   entries under the pool's ANIRA_WAIT_BLOCKING, and the one place it leaves RealtimeSanitizer's
+ *   scope (wake(); the semaphore itself does not). Under the pool's ANIRA_WAIT_SPIN_BACKOFF no
+ *   thread ever sleeps there.
  * - A consumer takes a unit (try_acquire, or a wait on the semaphore) and then dequeues; holding
- *   a unit, it finds a job: every unit was released after its job was enqueued, and every other
- *   consumer took a unit of its own before its dequeue. The dequeue is retried until it succeeds,
- *   as BlockingConcurrentQueue's: moodycamel's dequeue may miss an item while other consumers'
- *   dequeues are in flight. Without a unit try_dequeue returns at once, a relaxed load.
+ *   a unit, it finds a job: every unit was added after its job was enqueued, and every other
+ *   consumer took a unit of its own before its dequeue. The dequeue is retried until it succeeds
+ *   (take()), as BlockingConcurrentQueue's is: moodycamel's try_dequeue can fail while the queue
+ *   holds the job for as long as another consumer's dequeue is in flight, one that thread
+ *   started and has not finished, so a consumer preempted inside its dequeue (the drain, on a
+ *   control thread of normal priority) makes the retry last until it runs again. Without a unit
+ *   try_dequeue returns at once, a relaxed load.
  * So no job is taken twice (a job is the queue's to hand out once) and none is lost (each has a
  * unit, which some consumer takes as long as one looks).
  *
@@ -39,7 +49,7 @@
  */
 #include <concurrentqueue.h>
 
-#include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -47,7 +57,9 @@
 #include <utility>
 
 #if !defined(__EMSCRIPTEN__)
+#include "../utils/Backoff.h"
 #include "../utils/NativeSemaphore.h"
+#include "../utils/RealtimeSanitizer.h"
 #endif
 
 namespace anira::detail {
@@ -83,18 +95,42 @@ public:
     }
 
     /// Enqueues `item` through `token` without allocating (false when the token's blocks are
-    /// full) and releases its unit.
+    /// full) and posts its unit: adds it, and wakes a thread asleep on the queue.
     bool try_enqueue(const moodycamel::ProducerToken& token, const T& item) {
         if (!m_queue.try_enqueue(token, item)) { return false; }
         post(1);
         return true;
     }
     /// Enqueues `item` through `token` without allocating (false when the token's blocks are
-    /// full, `item` left as it was) and releases its unit.
+    /// full, `item` left as it was) and posts its unit: adds it, and wakes a thread asleep on
+    /// the queue.
     bool try_enqueue(const moodycamel::ProducerToken& token, T&& item) {
         if (!m_queue.try_enqueue(token, std::move(item))) { return false; }
         post(1);
         return true;
+    }
+
+    /// Enqueues `item` through `token` without allocating (false when the token's blocks are
+    /// full, `item` left as it was) and adds its unit, waking nobody: the caller owes wake() for
+    /// every job it enqueued so, once after the last (see the file's comment).
+    bool try_enqueue_unwoken(const moodycamel::ProducerToken& token, T&& item) {
+        if (!m_queue.try_enqueue(token, std::move(item))) { return false; }
+#if !defined(__EMSCRIPTEN__)
+        m_jobs.add(1);
+#endif
+        return true;
+    }
+
+    /// The wake owed for `count` jobs enqueued by try_enqueue_unwoken(): as many threads asleep
+    /// on the queue as that at most, in one call into the kernel, outside RealtimeSanitizer's
+    /// scope (the call alone); none, and no system call, while no thread sleeps there. Nothing
+    /// on WebAssembly.
+    void wake([[maybe_unused]] size_t count) noexcept {
+#if !defined(__EMSCRIPTEN__)
+        if (count == 0 || m_jobs.waiters() == 0) { return; }
+        const RtsanExempt waking;
+        static_cast<void>(m_jobs.wake(units(count)));
+#endif
     }
 
     /// Enqueues `item` into the calling thread's implicit producer, allocating its blocks as
@@ -140,24 +176,50 @@ public:
     /// How many threads are registered on the queue's semaphore (a test seam: an idle thread
     /// asleep there, or about to be).
     [[nodiscard]] uint32_t sleepers() const noexcept { return m_jobs.waiters(); }
+
+    /// How many wakes called into the kernel (a test seam, NativeSemaphore::wake_calls: counted
+    /// in a build with tests).
+    [[nodiscard]] uint32_t wake_calls() const noexcept { return m_jobs.wake_calls(); }
 #endif
 
 private:
-    /// Releases `count` units, one per item just enqueued (none on WebAssembly).
+#if !defined(__EMSCRIPTEN__)
+    /// How many failed dequeues take() retries behind a CPU pause hint before it sleeps between
+    /// two (k_take_sleep): a consumer preempted inside its dequeue gets the CPU back.
+    static constexpr uint32_t k_take_spins = 128;
+    static constexpr std::chrono::microseconds k_take_sleep{10};
+#endif
+
+    /// Posts `count` units, one per item just enqueued: adds them, then wakes as many threads
+    /// asleep on the queue at most (wake()). Nothing on WebAssembly.
     void post([[maybe_unused]] size_t count) noexcept {
 #if !defined(__EMSCRIPTEN__)
-        // The count is 32 bits, as many as the queue ever holds: no producer reserves more than
-        // a session's struct pool.
-        m_jobs.release(
-            static_cast<uint32_t>(std::min<size_t>(count, std::numeric_limits<uint32_t>::max())));
+        m_jobs.add(units(count));
+        wake(count);
 #endif
     }
 
 #if !defined(__EMSCRIPTEN__)
+    /// `count` items as units of the 32-bit count. The queue never holds more: no producer
+    /// reserves more than a session's struct pool, nor enqueues more than it reserved.
+    static uint32_t units(size_t count) noexcept {
+        assert(count <= std::numeric_limits<uint32_t>::max() && "more jobs than the count holds");
+        return static_cast<uint32_t>(count);
+    }
+
     /// The dequeue behind a unit the caller took: an item is in the queue for it (see the file's
-    /// comment), which a dequeue that raced another consumer's may miss once.
+    /// comment), which try_dequeue misses while another consumer's dequeue is in flight. The
+    /// retry spins behind a CPU pause hint, and after k_take_spins failures it sleeps
+    /// k_take_sleep between two, so that a consumer preempted inside its dequeue (the drain, of
+    /// normal priority, below an inference thread's real-time one) runs and finishes it.
     void take(T& item) {
-        while (!m_queue.try_dequeue(item)) {}
+        for (uint32_t failed = 0; !m_queue.try_dequeue(item); ++failed) {
+            if (failed < k_take_spins) {
+                cpu_pause();
+            } else {
+                sleep_for(k_take_sleep);
+            }
+        }
     }
 
     NativeSemaphore m_jobs{0};  ///< the items no consumer has claimed

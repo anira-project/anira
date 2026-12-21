@@ -21,10 +21,10 @@ namespace anira::detail {
  * On an ANIRA_WITH_RTSAN build __rtsan::ScopedDisabler, nothing otherwise. For the four things
  * the library runs inside a real-time context on purpose, which its docs put outside
  * RealtimeSanitizer's scope: the wait of an ordinary Hard entry under a driver ratio above 0 for
- * its block (Core::wait_for_chunk); the wake of a thread asleep on a semaphore by its release
- * (detail::BasicNativeSemaphore::release: the job queue's post of a job on the driver thread
- * while an inference thread of an ANIRA_WAIT_BLOCKING pool sleeps, #302), whose add to the count
- * before it stays checked; the reset and process of an engine without
+ * its block (Core::wait_for_chunk); the wake of the inference threads asleep on the job queue
+ * (detail::JobQueue::wake: a call of the driver thread that enqueued jobs while an inference
+ * thread of an ANIRA_WAIT_BLOCKING pool sleeps, #302; one system call per call), whose adds to
+ * the count before it stay checked; the reset and process of an engine without
  * ANIRA_ENGINE_FLAG_REALTIME_SAFE that a forced inline handler runs on the driver thread
  * (Core::call_engine); and a processor phase whose bit is not in the processor's realtime_phases,
  * on whichever thread runs it (capi::ProcessorRunner::run_phase, which is ANIRA_NONBLOCKING, so

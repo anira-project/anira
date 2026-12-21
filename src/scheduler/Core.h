@@ -403,6 +403,18 @@ public:
     static uint32_t num_queue_sleepers();
 
     /**
+     * @brief How many wakes of the job queue's sleepers called into the kernel so far
+     *
+     * One per call of the driver thread that enqueued jobs while an inference thread slept on
+     * the queue (detail::JobQueue::wake), one per other enqueue that found a sleeper. Counted in a
+     * build with tests (ANIRA_TEST_SEAMS); 0 in any other, without a core and on WebAssembly.
+     * Diagnostic; used by the tests.
+     *
+     * @return The wakes, a relaxed snapshot, wrapping
+     */
+    static uint32_t num_queue_wake_calls();
+
+    /**
      * @brief The core's engine object of a built-in engine of this build, one per engine
      * while anything holds it
      *
@@ -1243,12 +1255,16 @@ private:
      *
      * @param session Shared pointer to the session to preprocess
      * @param plans The published plan table the chunk is stamped from (new_data_submitted's)
+     * @param unwoken The jobs the call enqueued without a wake so far, which the chunk's job adds
+     * to when it goes into the inference queue (enqueue_inference_or_drop): the call wakes the
+     * threads asleep there once, for all of them, after its formation loop
      * @return The chunk formed (completed as zeros already when its pre_process failed), or
      * nullptr when no struct of the pool is free
      */
     static SessionElement::ThreadSafeStruct* pre_process(
         const std::shared_ptr<SessionElement>& session,
-        const SessionElement::PlanTable& plans);
+        const SessionElement::PlanTable& plans,
+        size_t& unwoken);
 
     /**
      * @brief The batch runner: the inferences of the chunks one call formed, on the driver
@@ -1295,16 +1311,17 @@ private:
      * For each of the call's chunks 1 to count - 1 that is UNCLAIMED, a ticket
      * (InferenceData::Ticket: the chunk's plan slot, entry and claim sequence) into the inference
      * queue through the session's producer token, counted on the slot and on the session's
-     * active inferences before the enqueue, as a job is; one notify_work behind them. No
+     * active inferences before the enqueue, as a job is; one wake and one notify_work behind
+     * them. No
      * precedence: a ticket waits in the queue's order behind other handlers' jobs. A ticket the
      * reservation has no room for is not enqueued (its counts go back), and its chunk and every
      * later one stay the driver thread's. An inference thread serves a ticket only when it can
      * start at once (InferenceThread, on a free shared slot with nobody waiting), else drops it.
      *
-     * Driver thread, before its claims (run_batch()). Wait-free: the counts, a try_enqueue that
-     * never allocates, and a semaphore signal, which may enter the kernel when an inference
-     * thread is parked on the queue under the context's ANIRA_WAIT_BLOCKING, as every worker
-     * submit does.
+     * Driver thread, before its claims (run_batch()). Wait-free: the counts, enqueues that never
+     * allocate, and one wake for all the tickets (detail::JobQueue::wake), which enters the
+     * kernel once when an inference thread sleeps on the queue under the context's
+     * ANIRA_WAIT_BLOCKING, as a worker call's submit does, outside RealtimeSanitizer's scope.
      *
      * @param session The hybrid session, on the driver thread
      * @param count The chunks the call formed (SessionElement::m_batch's first entries)
@@ -1411,11 +1428,15 @@ private:
      *
      * @param session Shared pointer to the session that owns the task
      * @param thread_safe_struct The prepared task to enqueue
+     * @param unwoken Null: the enqueue wakes a thread asleep on the queue. Otherwise the jobs the
+     * caller enqueued without a wake, which an enqueued task adds to: the caller wakes once for
+     * all of them (detail::JobQueue::wake), one system call per call of the driver thread
      * @return True if the task was enqueued, false if it was dropped
      */
     static bool enqueue_inference_or_drop(
         const std::shared_ptr<SessionElement>& session,
-        const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct);
+        const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct,
+        size_t* unwoken = nullptr);
 
     /**
      * @brief Performs postprocessing for a session

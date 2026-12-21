@@ -176,4 +176,43 @@ TEST(JobQueue, ABulkEnqueueWakesEverySleeperItHasJobsFor) {
     EXPECT_TRUE(queue.try_dequeue(item));
     EXPECT_FALSE(queue.try_dequeue(item));
 }
+
+// A producer of several jobs in a row counts each at once and owes one wake for all of them
+// (try_enqueue_unwoken, then wake: a call of the driver thread that forms several chunks): with
+// one consumer asleep on the queue, four jobs cost one call into the kernel, where a wake per job
+// would wake the thread the first one woke already. A thread awake takes a job counted so before
+// the wake comes; with nobody asleep the wake makes no call.
+TEST(JobQueue, ARunOfJobsOwesOneWakeForItsSleepers) {
+    IntQueue queue(64);  // blocks of its own, which a token's try_enqueue takes
+    const moodycamel::ProducerToken token = queue.make_producer_token();
+    const uint32_t calls_before = queue.wake_calls();
+
+    std::atomic<int> taken{0};
+    std::thread sleeper([&] {
+        int item = 0;
+        const auto until = QueueClock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (taken.load() < 4 && QueueClock::now() < until) {
+            if (queue.wait_dequeue_until(item, until)) { taken.fetch_add(1); }
+        }
+    });
+    // No ASSERT while the sleeper runs: it ends by its jobs or at its deadline, and is joined.
+    const auto asleep_by = QueueClock::now() + std::chrono::seconds(anira_test::k_wait_s);
+    while (queue.sleepers() != 1 && QueueClock::now() < asleep_by) { std::this_thread::yield(); }
+    EXPECT_EQ(queue.sleepers(), 1U) << "the consumer never slept on the queue";
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // asleep in the kernel
+    for (int i = 0; i < 4; ++i) { EXPECT_TRUE(queue.try_enqueue_unwoken(token, int{i})); }
+    EXPECT_EQ(queue.wake_calls(), calls_before) << "an unwoken enqueue wakes nobody";
+    queue.wake(4);
+    sleeper.join();
+    EXPECT_EQ(taken.load(), 4);
+    EXPECT_EQ(queue.wake_calls(), calls_before + 1U) << "one call for the run";
+
+    // Nobody asleep: a look takes a job counted without a wake, and the wake makes no call.
+    ASSERT_TRUE(queue.try_enqueue_unwoken(token, 4));
+    int item = -1;
+    EXPECT_TRUE(queue.try_dequeue(item));
+    EXPECT_EQ(item, 4);
+    queue.wake(1);
+    EXPECT_EQ(queue.wake_calls(), calls_before + 1U);
+}
 #endif

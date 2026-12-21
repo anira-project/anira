@@ -564,6 +564,16 @@ uint32_t Core::num_queue_sleepers() {
 #endif
 }
 
+uint32_t Core::num_queue_wake_calls() {
+#ifdef __EMSCRIPTEN__
+    return 0;
+#else
+    const void* existing = s_state.load(std::memory_order_acquire);
+    return existing != nullptr ? static_cast<const State*>(existing)->m_next_inference.wake_calls()
+                               : 0;
+#endif
+}
+
 void Core::register_context(const anira_context_config& context_config) {
     State& state = get_state();
     const anira_context_config config = sanitize_config(context_config);
@@ -1521,6 +1531,11 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     reclaim_stale_structs(session);
     // The chunks this call forms: a session on the driver thread runs them behind the loop.
     size_t formed = 0;
+    // The jobs the loop put into the inference queue, each counted there at once, so that a
+    // thread awake takes it at once, and woken for at once behind the loop: one wake, one system
+    // call where an inference thread sleeps on the queue, for the whole call
+    // (detail::JobQueue::try_enqueue_unwoken).
+    size_t unwoken = 0;
     while (true) {
         if (session->m_input_driven) {
             // Push-driven: one inference per full hop of every streamable input.
@@ -1534,7 +1549,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             if (session->m_pending_pull_samples < hop) { break; }
             session->m_pending_pull_samples -= hop;
         }
-        SessionElement::ThreadSafeStruct* const chunk = pre_process(session, plans);
+        SessionElement::ThreadSafeStruct* const chunk = pre_process(session, plans, unwoken);
 
         if (chunk == nullptr) {
             // No slot is free: every slot holds a chunk not yet collected. This hop and every
@@ -1581,6 +1596,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
         }
         ++formed;
     }
+    if (unwoken > 0) { existing_state().m_next_inference.wake(unwoken); }
     // Inline execution: every pre_process of the call ran above, and now its inferences run, in
     // the order the chunks were formed, on this thread, before the call collects anything.
     if (session->on_driver_thread()) { run_batch(session, formed, share); }
@@ -1618,7 +1634,8 @@ void Core::run_batch(const std::shared_ptr<SessionElement>& session,
 
 void Core::enqueue_tickets(const std::shared_ptr<SessionElement>& session, size_t count) noexcept {
     InferenceQueue& queue = existing_state().m_next_inference;
-    bool enqueued = false;
+    // Each ticket counted in the queue at once, and one wake for all of them behind the loop.
+    size_t enqueued = 0;
     for (size_t i = 1; i < count; ++i) {
         SessionElement::ThreadSafeStruct& chunk = *session->m_batch[i];
         // A chunk completed as zeros at its formation has nothing to share. This thread formed
@@ -1632,7 +1649,7 @@ void Core::enqueue_tickets(const std::shared_ptr<SessionElement>& session, size_
         // The session's producer token and its reservation, as a job's enqueue: no allocation.
         // A ticket the reservation has no room for is not enqueued, and its chunk (and every
         // later one of the call) stays this thread's.
-        if (!queue.try_enqueue(
+        if (!queue.try_enqueue_unwoken(
                 session->m_producer_token,
                 InferenceData{.m_session = session,
                               .m_thread_safe_struct = nullptr,
@@ -1644,9 +1661,12 @@ void Core::enqueue_tickets(const std::shared_ptr<SessionElement>& session, size_
             chunk.m_slot->release_chunk();
             break;
         }
-        enqueued = true;
+        ++enqueued;
     }
-    if (enqueued) { scheduler::InferenceThread::notify_work(); }
+    if (enqueued > 0) {
+        queue.wake(enqueued);
+        scheduler::InferenceThread::notify_work();
+    }
 }
 
 void Core::release_ticket(InferenceData& ticket) noexcept {
@@ -1863,7 +1883,8 @@ size_t Core::get_num_loaded_models() {
 }
 
 SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<SessionElement>& session,
-                                                    const SessionElement::PlanTable& plans) {
+                                                    const SessionElement::PlanTable& plans,
+                                                    size_t& unwoken) {
     for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
         if (session->m_struct_pool[i]->m_free.exchange(false)) {
             // The one load of the session's selection for this chunk, out of the table the
@@ -1926,7 +1947,7 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
                 // so fall through to return true.
                 try_dispatch_stateful(session);
             } else {
-                enqueue_inference_or_drop(session, session->m_struct_pool[i]);
+                enqueue_inference_or_drop(session, session->m_struct_pool[i], &unwoken);
             }
             if (session->m_current_queue >= UINT16_MAX) {
                 session->m_current_queue = 0;
@@ -1962,10 +1983,11 @@ void Core::try_dispatch_stateful(const std::shared_ptr<SessionElement>& session)
 
 bool Core::enqueue_inference_or_drop(
     const std::shared_ptr<SessionElement>& session,
-    const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct) {
-    InferenceData const inference_data = {.m_session = session,
-                                          .m_thread_safe_struct = thread_safe_struct,
-                                          .m_kind = InferenceData::Kind::Job};
+    const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct,
+    size_t* unwoken) {
+    InferenceData inference_data = {.m_session = session,
+                                    .m_thread_safe_struct = thread_safe_struct,
+                                    .m_kind = InferenceData::Kind::Job};
     // The session's own producer token keeps this allocation-free and safe:
     // per-session enqueues are serialized (single driver thread, and the
     // stateful path additionally holds the dispatch gate), and the token's producer holds the
@@ -1976,8 +1998,13 @@ bool Core::enqueue_inference_or_drop(
     // Counted before it is in the queue: the drain waits for every counted job, one a worker
     // dequeued before the drain looked included; a drop gives the count back.
     session->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
+    InferenceQueue& queue = existing_state().m_next_inference;
+    // A caller that forms several jobs in a row wakes once for all of them (unwoken).
     bool const enqueued =
-        existing_state().m_next_inference.try_enqueue(session->m_producer_token, inference_data);
+        unwoken != nullptr
+            ? queue.try_enqueue_unwoken(session->m_producer_token, std::move(inference_data))
+            : queue.try_enqueue(session->m_producer_token, std::move(inference_data));
+    if (enqueued && unwoken != nullptr) { ++*unwoken; }
     if (!enqueued) {
         session->m_active_inferences->fetch_sub(1, std::memory_order::release);
         // The task keeps its struct and timestamp and completes as zeros at its
