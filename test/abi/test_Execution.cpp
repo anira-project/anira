@@ -1689,6 +1689,77 @@ TEST(AbiExecution, ACallOfSeveralChunksWakesTheSleepersOnce) {
     EXPECT_GE(woken, 1U) << "no call woke the sleeping thread";
 }
 
+// A hybrid call's tickets wake the inference threads asleep on the job queue once, as a worker
+// call's jobs do (#302): each ticket is counted at once and the call wakes behind its loop
+// (Core::enqueue_tickets). The pool's three threads sleep before every call of four hops, whose
+// three tickets would otherwise wake them three times, once per ticket. A call makes one wake
+// call, or none where every thread's slice ended during the call.
+TEST(AbiExecution, AHybridCallsTicketsWakeTheSleepersOnce) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    constexpr uint32_t k_threads = 3;
+    const Context context(k_threads);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context,
+                                   pipeline,
+                                   anira_test::k_realtime_engine_id,
+                                   counts,
+                                   /*with_state=*/false);
+    constexpr uint32_t k_hops = 4;
+    const anira_test::BlockShape four_hops{.m_name = "four hops",
+                                           .m_min = k_hops * k_block,
+                                           .m_max = k_hops * k_block,
+                                           .m_blocks = {k_hops * k_block}};
+    ASSERT_EQ(handler.prepare(anira_test::run_contract(
+                  four_hops,
+                  {.m_execution = ANIRA_EXECUTION_HYBRID, .m_driver_ratio = 0.0})),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+    if (anira_test::k_default_wait != ANIRA_WAIT_BLOCKING) {
+        GTEST_SKIP() << "no inference thread sleeps on the job queue here (WebAssembly)";
+    }
+    const auto until = [](const auto& condition) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (!condition()) {
+            if (std::chrono::steady_clock::now() > deadline) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return true;
+    };
+    std::vector<float> block(size_t{k_hops} * k_block, 0.25F);
+    const std::array<float*, 1> planes{block.data()};
+    const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+    const uint64_t tickets = anira::scheduler::InferenceThread::num_tickets_served() +
+                             anira::scheduler::InferenceThread::num_tickets_dropped();
+    uint32_t woken = 0;
+    constexpr int k_calls = 16;
+    for (int call = 0; call < k_calls; ++call) {
+        SCOPED_TRACE(call);
+        ASSERT_TRUE(until([] { return anira::Core::num_queue_sleepers() == k_threads; }))
+            << "the idle inference threads never all slept on the job queue";
+        const uint32_t before = anira::Core::num_queue_wake_calls();
+        size_t delivered = 0;
+        const anira_status status =
+            anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+        EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
+        const uint32_t wakes = anira::Core::num_queue_wake_calls() - before;
+        EXPECT_LE(wakes, 1U) << "a wake per ticket";
+        woken += wakes;
+        // Every ticket of the call is taken (served, or dropped for a chunk the driver thread
+        // claimed first) before the threads are asked to sleep again.
+        ASSERT_TRUE(until([&] {
+            return anira::scheduler::InferenceThread::num_tickets_served() +
+                       anira::scheduler::InferenceThread::num_tickets_dropped() >=
+                   tickets + static_cast<uint64_t>(call + 1) * (k_hops - 1);
+        })) << "the woken threads never took the call's tickets";
+    }
+    EXPECT_GE(woken, 1U) << "no call woke the sleeping threads";
+}
+
 // Hybrid execution (#260) is inside the scope up to its wait: the run without the State pair (a
 // stateful model resolves to inline) on a context of three inference threads, whose calls of four
 // hops hand their chunks to the inference threads as tickets and run the rest on the driver
