@@ -521,3 +521,24 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
     if (no_pool) { EXPECT_GE(engine.m_on_caller.load(), 1) << "execute() ran no job"; }
 }
 #endif
+
+#if !defined(__EMSCRIPTEN__)
+// An inference thread under ANIRA_WAIT_BLOCKING sleeps on the queue between jobs and sees its
+// stop within a slice of its wait (5 ms, as late as the kernel's own timeout allows): a stop of a
+// thread asleep there joins long before any job comes.
+TEST(InferenceThreadWait, ABlockingThreadAsleepOnTheQueueStops) {
+    InferenceQueue queue(0);
+    scheduler::InferenceThread thread(queue, ANIRA_WAIT_BLOCKING);
+    ASSERT_TRUE(thread.start());
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+    while (queue.sleepers() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(queue.sleepers(), 1U) << "the idle thread sleeps on the queue's semaphore";
+    const auto stop = std::chrono::steady_clock::now();
+    thread.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - stop, std::chrono::seconds(1));
+    EXPECT_EQ(queue.sleepers(), 0U);
+}
+#endif
