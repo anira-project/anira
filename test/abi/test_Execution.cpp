@@ -2132,23 +2132,27 @@ anira_processor_desc counted_hook_processor(LifecycleCounts& counts) {
 
 // A contract that warms up, with no figure in the index: auto builds inline and its pass measures
 // every plan on the preparing thread, the processor's inference hooks included. At a host rate of
-// 1e12 a block's period is below a nanosecond, so no figure fits (a figure is never below one
-// clock step: an inline load of 1.95 at least): the handler is built once more, as worker, within
-// the same call, and the rows, the verdict and the ratio are worker's. The inline build is given
-// back exactly once: the engine's inline load and prepare, then its unprepare and unload, the
-// processor's prepare and unprepare, before the worker build's. One record of auto's choice, which
-// says the inline build was replaced. The explicit budget of a nanosecond sizes that worker session
-// for two hops. A second prepare of the model and hooks finds the inline figure in the index under
-// the key with the hooks, the key the inline pass stored it under, and decides before building:
-// worker alone, no inline build, no second record of a replacement.
+// 1e8 a block's period is 5.12 us and every engine call spins 1 ms, so no figure fits on any
+// machine (an inline load near 200 against the ratio of 0.5): the handler is built once more, as
+// worker, within the same call, and the rows, the verdict and the ratio are worker's. The inline
+// build is given back exactly once: the engine's inline load and prepare, then its unprepare and
+// unload, the processor's prepare and unprepare, before the worker build's. One record of auto's
+// choice, which says the inline build was replaced. The explicit budget of a nanosecond and the
+// pickup margin of 0.1 ms (1e4 samples at 1e8, about 20 hops) size that worker session: a small
+// one (42 entries, a latency of 20 blocks), bounded below so that a larger margin or rate cannot
+// grow it unnoticed (at 1e12 the same margin was 1e8 samples, a session of gigabytes that the macOS
+// and Android CI legs' memory killer ended). A second prepare of the model and hooks finds the
+// inline figure in the index under the key with the hooks, the key the inline pass stored it under,
+// and decides before building: worker alone, no inline build, no second record of a replacement.
 TEST(AbiExecution, AutoBuildsWorkerAgainWhenTheInlinePassDoesNotFit) {
     ASSERT_TRUE(anira_test::fresh_core());
     const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
     RecordingEngine engine;
+    engine.m_spin_ms = 1;
     LifecycleCounts processor;
     const std::array<anira_processor_desc, 1> processors{counted_hook_processor(processor)};
     const anira::ContractHandle contract =
-        auto_contract(k_block, k_block, 1e12, ANIRA_DRIVER_RATIO_AUTO, 4, /*budget_ms=*/1e-6);
+        auto_contract(k_block, k_block, 1e8, ANIRA_DRIVER_RATIO_AUTO, 4, /*budget_ms=*/1e-6);
     anira_test::RecordCollector collector;
     {
         Handler handler(context, mono_stream_model(), {}, processors, engine.engine());
@@ -2169,6 +2173,8 @@ TEST(AbiExecution, AutoBuildsWorkerAgainWhenTheInlinePassDoesNotFit) {
             << rows[0].rt_verdict;
         EXPECT_NE(rows[0].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED))
             << "the worker pass measured its own key";
+        EXPECT_LE(anira_handler_num_entries(handler.m_handler), 128U) << "a small session";
+        EXPECT_LE(anira_handler_get_latency(handler.m_handler, 0), 32U * k_block);
 #ifdef ENABLE_LOGGING
         EXPECT_EQ(anira_test::count_records(collector, "execution auto resolves to", "native"), 1U)
             << "one record per prepare";
