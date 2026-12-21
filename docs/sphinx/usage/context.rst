@@ -474,9 +474,11 @@ The margin is a delay of a job's start, not part of its inference time: a thread
 picks up a call's first job up to the margin late, and a thread that is busy takes its next job as
 soon as it is done, so the latency counts the margin once per call (:doc:`../latency`). It moves no
 feasibility and no worker verdict, since it costs no throughput (a hybrid verdict counts it once in
-the driver thread's share), and a latency where the inference time lies within the margin below an
-edge: by one host block, by more where a host block is shorter than the margin (0.1 ms is 4.8
-samples at 48 kHz). The session record names it beside the budget (:doc:`../logging`).
+the driver thread's share). It moves a latency only where the inference time lies within the margin
+below an edge, and there by at most as many host blocks as the margin spans, rounded up: one
+wherever the margin is no longer than a host block's period (blocks of 5 samples or more at 48 kHz
+under ``ANIRA_WAIT_SPIN_BACKOFF``, of 10 or more under ``ANIRA_WAIT_BLOCKING``), more for shorter
+blocks. The session record names it beside the budget (:doc:`../logging`).
 
 What the margin does not cover is a platform's own lateness of a sleep, measured above: Linux
 outside the real-time class (about 50 µs more; the inference threads run in it where the system

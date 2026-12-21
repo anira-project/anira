@@ -291,16 +291,16 @@ public:
      * wait strategy it runs: the pickup margin of every session on the inference threads
      *
      * ANIRA_WAIT_SPIN_BACKOFF: the backoff schedule's longest sleep (detail::k_backoff_schedule's
-     * cap, 100 us natively), the most a job that arrives during a sleep of the last phase waits
-     * for the thread's next look. ANIRA_WAIT_BLOCKING: one wake of a thread asleep on the job
-     * queue's semaphore, 0.2 ms (k_semaphore_wake in InferenceThread.cpp, above every p99 pickup
-     * anira_backoff_probe measured for a thread blocked 1 ms: at most 199 us, on CI's Linux
-     * x86_64; the table in docs/sphinx/usage/context.rst). Neither
-     * covers what a platform adds to a sleep: Linux's timer slack outside the real-time class
-     * (about 50 us), macOS's (a sleep of 100 us ends after 1.1 to 1.4 ms) or Windows' (a sleep on
-     * the thread's high-resolution timer ends about 0.5 ms late, #282; on the timer tick, 15.6 ms,
-     * where Windows gives no such timer). The sizing of a worker or hybrid session counts it once
-     * per call, as a delay of a job's start beside the inference time
+     * cap, 100 us natively), the most a job that arrives during a sleep of the last phase waits for
+     * the thread's next look. ANIRA_WAIT_BLOCKING: one wake of a thread asleep on the job queue's
+     * semaphore, 0.2 ms (k_semaphore_wake in InferenceThread.cpp, above every p99 pickup
+     * anira_backoff_probe measured for a thread blocked 1 ms: at most 199 us, on CI's Linux x86_64;
+     * the table in docs/sphinx/usage/context.rst). Neither covers what a platform adds to a sleep:
+     * Linux's timer slack outside the real-time class (about 50 us), macOS's (a sleep of 100 us
+     * ended after 1.1 to 1.4 ms, measured before the time-constraint policy) or Windows' (a sleep
+     * on the thread's high-resolution timer ends about 0.5 ms late, #282; on the timer tick, 15.6
+     * ms, where Windows gives no such timer). The sizing of a worker or hybrid session counts it
+     * once per call, as a delay of a job's start beside the inference time
      * (SessionElement::m_pickup_margin_ms).
      *
      * @param wait The pool's wait strategy (the core's, the first context's)
