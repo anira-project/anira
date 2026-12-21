@@ -11,7 +11,7 @@
 // What is checked: the surface and the resolution (a stateful model, a range in which no call
 // completes two hops, a context without a pool: inline, with an Info record); the pooled model
 // and the own executor; the stream (worker's and inline's samples), the latency against the
-// calculator's worker term at n = k (one batch and several, the pickup margin in its time);
+// calculator's worker term at n = k (one batch and several, the pickup margin once per call);
 // parallel calls by order (the driver thread's on its own executor, the helpers' on shared
 // slots, each executor on views of its own); the wait that follows the block, a varying sequence
 // that needs an earlier call's helper chunk; a busy pool, which degrades to inline's work and
@@ -777,10 +777,11 @@ TEST(AbiHybrid, ACallsInferencesRunOnTheDriverAndTheInferenceThreadsAtOnce) {
 // anira::LatencyCalculator at those values, entries included (twice the slot count): inline's
 // where a call's batch fits half a call (5 ms of a 42.7 ms block of four hops), one host block
 // more where it does not (30 ms: the batch is done 0.70 of a block after the call, collected one
-// call later), and the calculator's infeasible case (kappa >= k) NOT_REALTIME. The pickup margin
-// in the session's sizing time does not move these cases (ThePickupMarginSizesTheInferenceThreads
-// Chunks). The verdict (TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) is certain here
-// at the extreme host rates whatever the machine.
+// call later), and the calculator's infeasible case (kappa >= k) NOT_REALTIME. The calculator
+// counts the session's pickup margin once per call, as the session's sizing does; it does not move
+// these cases (ThePickupMarginSizesTheInferenceThreadsChunks). The verdict
+// (TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) is certain here at the extreme host
+// rates whatever the machine.
 TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) {
     const Context context(k_pool);
     struct Case {
@@ -807,7 +808,8 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
         const anira::LatencyCalculator calculator(session->m_derived,
                                                   session->m_hard,
                                                   k_parallel,
-                                                  c.m_budget_ms);
+                                                  c.m_budget_ms,
+                                                  session->m_pickup_margin_ms);
         EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
                   calculator.get_synced_output_latencies()[0]);
         EXPECT_EQ(anira_handler_num_entries(handler.m_handler), 2 * calculator.get_num_structs());
@@ -823,16 +825,17 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
         EXPECT_EQ(rows[0].rt_verdict, static_cast<uint32_t>(c.m_verdict)) << "no warm-up";
     }
     // Measured verdicts, at host rates that make them certain whatever the machine: at 1e8 a hop
-    // lasts 5.12 us, and the pickup margin the driver thread's share counts with each inference
-    // (0.1 ms under SPIN_BACKOFF: 19.5 hop periods) alone makes that share, one inference per
-    // block of four hops, 4.9 blocks at least, whatever the figure (NOT_REALTIME); at 1e-3 every
-    // figure is far below a hop (COMFORTABLE). The warm-up's figure is reported (the pass on the
-    // preparing thread). The session is sized for the explicit budget of 1 ns plus the margin
-    // (SessionElement::sizing_ms): 48 entries and a latency of five calls at 1e8. The margin is a
-    // time, so the rate stays moderate: at 1e12 the same 0.1 ms is 1e8 samples, a session of
-    // 390,640 entries and 4 GB, which the memory killer of the Android emulator and the iOS
-    // simulator ends with SIGKILL. The bounds on the session keep a later margin, or a sizing
-    // that counts it more often, from growing it unnoticed.
+    // lasts 5.12 us, and the pickup margin the driver thread's share counts once per call (0.1 ms
+    // under SPIN_BACKOFF: 19.5 hop periods) alone makes that share, one inference and one pickup
+    // per block of four hops, 4.9 blocks at least, whatever the figure (NOT_REALTIME); at 1e-3
+    // every figure is far below a hop (COMFORTABLE). The warm-up's figure is reported (the pass on
+    // the preparing thread). The session is sized for the explicit budget of 1 ns and the margin
+    // once (SessionElement::m_pickup_margin_ms): a batch done 4.9 blocks after its call, collected
+    // five calls later, 48 entries and a latency of five calls at 1e8. The margin is a time, so
+    // the rate stays moderate: at 1e12 the same 0.1 ms is 1e8 samples, a session of 390,640
+    // entries and 4 GB, which the memory killer of the Android emulator and the iOS simulator ends
+    // with SIGKILL. The bounds on the session keep a later margin, or a sizing that counts it more
+    // often, from growing it unnoticed.
     for (const double rate : {1e8, 1e-3}) {
         SCOPED_TRACE(rate);
         HybridEngine engine;
@@ -1308,8 +1311,8 @@ uint32_t add_variant(anira_handler* handler, const char* path) {
 
 // The verdict is the worse of two: a worker's of k parallel inferences, and the inline verdict of
 // the driver thread's share of a block against the driver ratio: its ceil(c / k) inferences of a
-// call of c hops over the block, each counted with the session's pickup margin (its sizing time),
-// at the worst block of the range. Every measured row's verdict is that function of its own
+// call of c hops and the session's pickup margin once over the block, at the worst block of the
+// range. Every measured row's verdict is that function of its own
 // real-time factor, whatever the machine measured: the oracle below walks the range's blocks as
 // the calculator does. A sleep never measures shorter than it slept, so each slow row is at least
 // MARGINAL by the share alone. Over hop 512 at 48 kHz and k = 4:
@@ -1365,7 +1368,8 @@ TEST(AbiHybrid, TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) {
         return verdict == ANIRA_RT_NOT_REALTIME ? 3 : verdict == ANIRA_RT_MARGINAL ? 2 : 1;
     };
     // The two rules over a measured row: the worker's load, and the share over every block of
-    // the range (the two ends and every whole block between), its inferences at the sizing time.
+    // the range (the two ends and every whole block between), its inferences at the row's
+    // real-time factor and the pickup margin once per call.
     const auto expected_of = [&rank](const Row& row, const Measured& measured) {
         const anira_plan_info& info = measured.m_row;
         const double ratio = row.m_ratio == ANIRA_DRIVER_RATIO_AUTO ? 0.5 : row.m_ratio;
@@ -1373,15 +1377,15 @@ TEST(AbiHybrid, TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) {
         const uint32_t worker = load >= 1.0    ? ANIRA_RT_NOT_REALTIME
                                 : load >= 0.75 ? ANIRA_RT_MARGINAL
                                                : ANIRA_RT_COMFORTABLE;
-        const double sized =
-            info.rt_factor + measured.m_margin_ms * row.m_rate / (1000.0 * k_block);
-        double factor = 0.0;
+        const double pickup = measured.m_margin_ms * row.m_rate / (1000.0 * k_block);
+        double share = 0.0;
         for (uint32_t block = row.m_block_min; block <= row.m_block_max; ++block) {
             const double chunks = std::ceil(static_cast<double>(block) / k_block);
             const double batches = std::ceil(chunks / static_cast<double>(info.rt_parallel));
-            factor = std::max(factor, batches * k_block / static_cast<double>(block));
+            share = std::max(
+                share,
+                ((batches * info.rt_factor) + pickup) * k_block / static_cast<double>(block));
         }
-        const double share = sized * factor;
         const uint32_t driver = share >= 1.0    ? ANIRA_RT_NOT_REALTIME
                                 : share < ratio ? ANIRA_RT_COMFORTABLE
                                                 : ANIRA_RT_MARGINAL;
@@ -1423,12 +1427,12 @@ TEST(AbiHybrid, TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) {
 #endif
 }
 
-// The latency counts an idle inference thread's worst pickup for every inference: an inference
-// time half the margin below the edge where a call's batch stops fitting the ratio's share (two
-// hop periods for a call of four hops, k = 4, ratio 0.5) is sized one call later, as the
-// calculator gives it at the time plus the margin, where the time alone gives inline's latency.
-// The margin is the pool's wait strategy's (InferenceThread::worst_pickup): the backoff schedule's
-// longest sleep under SPIN_BACKOFF, one semaphore wake under BLOCKING.
+// The latency counts an idle inference thread's worst pickup once per call: an inference time half
+// the margin below the edge where a call's batch stops fitting the ratio's share (two hop periods
+// for a call of four hops, k = 4, ratio 0.5) is sized one call later, as the calculator gives it
+// at the time and the margin, where the time alone gives inline's latency. The margin is the
+// pool's wait strategy's (InferenceThread::worst_pickup): the backoff schedule's longest sleep
+// under SPIN_BACKOFF, one semaphore wake under BLOCKING.
 TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
     constexpr double k_hop_period_ms = 1000.0 * k_block / k_rate;
     for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
@@ -1450,13 +1454,13 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
         const anira::capi::Derived& derived = session->m_derived;
         const anira::capi::HardContract& hard = session->m_hard;
         const anira::LatencyCalculator alone(derived, hard, k_parallel, time_ms);
-        const anira::LatencyCalculator with_margin(derived, hard, k_parallel, time_ms + margin_ms);
+        const anira::LatencyCalculator with_margin(derived, hard, k_parallel, time_ms, margin_ms);
         EXPECT_EQ(alone.get_synced_output_latencies()[0], 0U) << "the time alone fits the share";
         EXPECT_EQ(with_margin.get_synced_output_latencies()[0], k_call);
         EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), k_call) << "the margin decides";
         EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms), 0);
         EXPECT_EQ(
-            anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms + margin_ms),
+            anira::LatencyCalculator::hybrid_delay(derived, hard, k_parallel, time_ms, margin_ms),
             1);
     }
 }
@@ -1466,8 +1470,8 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
 // batches a call. At 30 ms the second batch is done 0.71 of a block after the call and collected
 // one call later (d = 1), where one batch of eight (k = 8) would fit the ratio's half (d = 0); its
 // chunks are the call's last four, so the latency is that call's eight hops behind them, four
-// (the calculator's m = 1 term). Latency and entries are the calculator's at the sizing time (the
-// budget and the pickup margin), and an ordinary stream of the pass-through is exact.
+// (the calculator's m = 1 term). Latency and entries are the calculator's at the session's budget
+// and its pickup margin, once per call, and an ordinary stream of the pass-through is exact.
 TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     const Context context(k_pool);
     constexpr uint32_t k_eight = 8 * k_block;
@@ -1482,7 +1486,8 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     const anira::LatencyCalculator calculator(session->m_derived,
                                               session->m_hard,
                                               k_parallel,
-                                              session->sizing_ms());
+                                              session->m_budget_ms,
+                                              session->m_pickup_margin_ms);
     EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
               calculator.get_synced_output_latencies()[0]);
     EXPECT_EQ(anira_handler_num_entries(handler.m_handler), 2 * calculator.get_num_structs());
@@ -1490,13 +1495,15 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->m_hard,
                                                      k_parallel,
-                                                     session->sizing_ms()),
+                                                     session->m_budget_ms,
+                                                     session->m_pickup_margin_ms),
               1)
         << "the second batch";
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->m_hard,
                                                      8,
-                                                     session->sizing_ms()),
+                                                     session->m_budget_ms,
+                                                     session->m_pickup_margin_ms),
               0)
         << "one batch would fit the ratio's half";
     const std::vector<size_t> blocks(16, k_eight);

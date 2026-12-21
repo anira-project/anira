@@ -232,7 +232,8 @@ outside the inference time, and a pass never calls them: they are in none of the
 **The log.** Every successful prepare logs the measurement, then the report, in the group
 ``anira.capi``: one record per plan's measurement (Info; Warning for a marginal or not real-time
 plan, a pass that did not settle and an explicit budget below its measurement), one for the session
-(its budget, the worst verdict, the latency and the entries; Warning when the pool cannot keep up),
+(its budget and its pickup margin, the worst verdict, the latency and the entries; Warning when the
+pool cannot keep up),
 then the report at Info (set the context's level to ``ANIRA_LOG_INFO`` to see it): a head line, one
 record per plan, per slot and per consumed extension.
 
@@ -240,7 +241,7 @@ record per plan, per slot and per consumed extension.
 
     anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads; real-time factor 0.17 of 4 parallel inferences (load 0.04): comfortable (96 % headroom)
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
-    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans): not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
+    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), an idle inference thread's pickup of 0.100 ms once per call: not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
     anira_handler_prepare: plan report: plans 2, input slots 1, output slots 1, selected plan 0
     anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, execution worker, budget 1.842 ms (measured), memory unified
     anira_handler_prepare: plan 0: input 0 'audio_in': host -> host, edge zero_copy (allocate zero_copy), moved by none, wait blocking, recipe host, dtype float32, ring float32, window 13844, hop 512, bound by position

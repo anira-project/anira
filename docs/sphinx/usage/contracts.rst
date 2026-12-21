@@ -256,7 +256,9 @@ real-time safety, a handler that says nothing runs worker.
 
 - ``ANIRA_EXECUTION_WORKER`` (``"worker"``): on the inference threads. A call forms its
   chunks and hands them over; the call whose block needs a chunk's samples collects it. The
-  latency carries the queue term, one host block or more (:doc:`../latency`).
+  latency carries the queue term, one host block or more (:doc:`../latency`), sized for the
+  budget and, once per call, an idle inference thread's worst pickup (:ref:`usage-pickup-margin`):
+  a stateful handler's too.
 - ``ANIRA_EXECUTION_INLINE`` (``"inline"``): on the **driver thread**, inside the Hard entry that
   completes the hop. The call forms its chunks (every ``pre_process`` first, as under worker), runs
   their inferences one after the other on an executor of the handler's own, then collects them
@@ -351,10 +353,11 @@ driver thread and the inference threads:
 - **The latency** is sized as a worker's (:doc:`../latency`) from the plan's figure, with the
   driver thread as one more parallel inference, ``k = 1 + min(shared slots, pool threads)``
   (``rt_parallel``), and the driver ratio as its wait share (0.5 when left to the execution). Each
-  inference counts the figure plus an idle inference thread's worst pickup: the backoff
-  schedule's longest sleep (0.1 ms) under the context's ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from
-  the queue's semaphore (0.2 ms) under ``ANIRA_WAIT_BLOCKING``; a platform's own lateness of a sleep
-  (Windows' timer tick, macOS's) is not in it. Where a call's batch fits the ratio's share of the
+  inference counts the figure, and a call once an idle inference thread's worst pickup, as a
+  worker's does (:ref:`usage-pickup-margin`): the backoff schedule's longest sleep (0.1 ms) under
+  the context's ``ANIRA_WAIT_SPIN_BACKOFF``, one wake from the queue's semaphore (0.2 ms) under
+  ``ANIRA_WAIT_BLOCKING``; a platform's own lateness of a sleep (Windows' timer, macOS's) is not
+  in it. Where a call's batch fits the ratio's share of the
   call, the latency is inline's and every chunk is collected in its own call; otherwise it is
   larger by the whole calls the batch needs, and a chunk is collected that many calls later. A slow
   model costs latency, not misses. Over a block range the reported latency is the worst case; each
@@ -382,8 +385,8 @@ driver thread and the inference threads:
 - **The verdict** is the worse of two: a worker's of ``k`` parallel inferences, ``rt_factor / k``
   against 0.75 and 1 (``NOT_REALTIME``: even ``k`` executors cannot keep up, the stream misses), and
   the inline verdict of the driver thread's share against the driver ratio: the largest share of a
-  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops take, each at the
-  latency's inference time (the figure and the pickup margin), over every block the contract allows
+  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops and the pickup margin
+  once take, the inferences at the figure, over every block the contract allows
   (comfortable below the ratio, marginal below 1, else the host's callback overruns). Over hop 512 at 48 kHz, blocks of 2048 and ``k = 4`` at the default ratio: a 5 ms
   inference is comfortable (share 0.12), a 30 ms one marginal (share 0.71, above the ratio, though
   its four parallel inferences keep up). The measurement record prints both loads, the largest

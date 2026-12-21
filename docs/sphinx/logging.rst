@@ -220,7 +220,8 @@ What a prepare logs
 Every successful prepare logs its measurement and then its plan report, in the group ``anira.capi``
 (:ref:`usage-plan-report`): one record per plan (Info; Warning for a marginal or not real-time plan),
 a Warning for a pass that did not settle and for an explicit budget below its measurement, one record
-for the session (its budget, the worst verdict, the latency and the entries; a Warning when the pool
+for the session (its budget and the pickup margin it is sized for once per call,
+:ref:`usage-pickup-margin`; the worst verdict, the latency and the entries; a Warning when the pool
 cannot keep up), then the report at Info:
 
 .. code-block:: text
@@ -234,8 +235,8 @@ cannot keep up), then the report at Info:
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12) from the explicit budget 5.000 ms: unmeasured
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
-    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans): not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
-    anira_handler_prepare: budget 1.842 ms, measured (the slowest of 1 plan): comfortable; latency 512 samples, 4 entries
+    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), an idle inference thread's pickup of 0.100 ms once per call: not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
+    anira_handler_prepare: budget 1.842 ms, measured (the slowest of 1 plan), an idle inference thread's pickup of 0.100 ms once per call: comfortable; latency 512 samples, 4 entries
     anira_handler_prepare: plan report: plans 1, input slots 1, output slots 1, selected plan 0
     anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, execution worker, budget 1.842 ms (measured), memory unified
 
@@ -247,7 +248,7 @@ its Warnings, the session record and the report. The plan line names the handler
 inline load against the resolved driver ratio, which its verdict reads (:ref:`usage-plan-report`),
 in place of the load of parallel inferences; its pass ran on the preparing thread. The session's
 record names the execution, the ratio and the largest inline load of its plans instead of a
-budget, since the session is sized for no inference time; an explicit budget below a plan's
+budget and a pickup margin, since the session is sized for no inference time and no pickup; an explicit budget below a plan's
 measurement is no Warning there (the verdict says what fits). Over a block range from 1 sample a
 model of 0.05 ms is not real-time at 48 kHz, one sample's period being 20.8 µs:
 
@@ -268,7 +269,7 @@ level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) sho
 the two loads its verdict takes the worse of: the load of its ``k`` parallel inferences, as a
 worker plan's, and the driver thread's share of a block against the driver ratio. Beside them it
 prints the largest delay of a call's batch in calls, with the pickup of an idle inference thread
-it counts per inference, and the inline load, what the driver thread takes when no inference
+it counts once per call, and the inline load, what the driver thread takes when no inference
 thread is free; its pass ran on the preparing thread. The session's record is a worker's with the
 execution, the ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes
 one Info record of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan
@@ -277,8 +278,8 @@ needs more calls than the stream is sized for writes a Warning. Over hop 512 at 
 
 .. code-block:: text
 
-    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, an inference thread's pickup of 0.100 ms included; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
-    anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later (an inference thread's pickup of 0.100 ms in its time), budget 30.000 ms, explicit: unmeasured; latency 2048 samples, 16 entries
+    anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, an idle inference thread's pickup of 0.100 ms counted once; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
+    anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later, budget 30.000 ms, explicit, an idle inference thread's pickup of 0.100 ms once per call: unmeasured; latency 2048 samples, 16 entries
     anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range completes two hops (host_block_max 512 samples of the anchor: 1 at most)
 
 **What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the

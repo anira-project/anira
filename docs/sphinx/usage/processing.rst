@@ -366,7 +366,10 @@ twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the w
   registered waiter.
 - ``ANIRA_WAIT_SPIN_BACKOFF``: the thread polls the inference's completion word with the backoff
   the idle inference threads use (:ref:`usage-backoff`), every sleep no longer than the time left
-  to the deadline. No system call while the inference is about to complete, CPU instead.
+  to the deadline. No system call while the inference is about to complete, CPU instead. It
+  notices a completion up to one sleep late, which costs the host's callback time and never a
+  miss: the wait looks at the inference before it looks at the deadline
+  (:ref:`usage-pickup-margin`).
 
 A call that does not wait (a driver ratio of 0, a push, a call that requests no Streamed output)
 reads the completion words alone and touches no semaphore, under either. ``driver_wait`` and the

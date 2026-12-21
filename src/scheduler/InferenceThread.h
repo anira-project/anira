@@ -288,7 +288,7 @@ public:
 
     /**
      * @brief The longest an idle inference thread takes to pick up a job enqueued for it, by the
-     * wait strategy it runs: hybrid execution's pickup margin
+     * wait strategy it runs: the pickup margin of every session on the inference threads
      *
      * ANIRA_WAIT_SPIN_BACKOFF: the backoff schedule's longest sleep (detail::k_backoff_schedule's
      * cap, 100 us natively), the most a job that arrives during a sleep of the last phase waits
@@ -299,7 +299,8 @@ public:
      * covers what a platform adds to a sleep: Linux's timer slack outside the real-time class
      * (about 50 us), macOS's (a sleep of 100 us ends after 1.1 to 1.4 ms) or Windows' (a sleep on
      * the thread's high-resolution timer ends about 0.5 ms late, #282; on the timer tick, 15.6 ms,
-     * where Windows gives no such timer). A hybrid session's sizing adds it to the inference time
+     * where Windows gives no such timer). The sizing of a worker or hybrid session counts it once
+     * per call, as a delay of a job's start beside the inference time
      * (SessionElement::m_pickup_margin_ms).
      *
      * @param wait The pool's wait strategy (the core's, the first context's)

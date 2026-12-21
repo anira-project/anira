@@ -327,6 +327,9 @@ SizingHostBlocks anchored(double block, double host_rate, bool smaller, size_t i
 }
 }  // namespace
 
+// The sessions run on the inference threads: each is sized for an idle thread's pickup (0.1 ms
+// under the context's SPIN_BACKOFF), once per call, which moves the latencies whose budget lies
+// within it below an edge a block later (of the smaller blocks, where the contract allows them).
 INSTANTIATE_TEST_SUITE_P(
     LatencyStructAndRingbuffers,
     SessionElementTest,
@@ -336,8 +339,8 @@ INSTANTIATE_TEST_SUITE_P(
         // collected inside the blocking wait: one slot in flight
         row({2048, 48000}, mono(2048), mono(2048), 17.0, 0.5, {0}, 2, {2048}, {4096}),
         // send buffer: one block plus hop - 1
-        row({2048, 48000, true}, mono(2048), mono(2048), 20.0, 0.5, {3966}, 4, {4095}, {12158}),
-        row({2048, 48000, true}, mono(2048), mono(2048), 10.0, 0.5, {3006}, 2, {4095}, {7102}),
+        row({2048, 48000, true}, mono(2048), mono(2048), 20.0, 0.5, {3976}, 4, {4095}, {12168}),
+        row({2048, 48000, true}, mono(2048), mono(2048), 10.0, 0.5, {3016}, 2, {4095}, {7112}),
         row({2048, 48000, true}, mono(2048), mono(2048), 19.0, 0.0, {4095}, 4, {4095}, {12287}),
         row({1, 48000.0 / 2048, true}, mono(1), mono(2048), 20.0, 0.0, {4095}, 4, {1}, {12287}),
         row({1, 48000.0 / 2048}, mono(1), mono(2048), 50.0, 0.0, {4096}, 6, {1}, {16384}),
@@ -356,10 +359,10 @@ INSTANTIATE_TEST_SUITE_P(
             mono(2048),
             40.0,
             0.0,
-            {3972},
+            {3975},
             2,
             {1},
-            {8068}),
+            {8071}),
         row({1., 48000. / 2048.},
             {{.m_elements = 16, .m_channels = 16}},
             {{.m_elements = 2048}, {.m_elements = 512, .m_channels = 2}},
@@ -383,11 +386,13 @@ INSTANTIATE_TEST_SUITE_P(
             {{.m_elements = 2048}, {.m_elements = 384, .m_channels = 3}},
             50.0,
             0.0,
-            // 106/32 hops, coherent for the hops 2048 and 128 (whole hops made it 8192, 512)
-            {6784, 424},
-            10,
+            // 117/32 hops, coherent for the hops 2048 and 128 (whole hops made it 8192, 512):
+            // the work of two inferences is one block, so the second, the pickup later, is done a
+            // block later than without it (106/32 hops)
+            {7488, 468},
+            12,
             {3, 848},
-            {27264, 1704}),
+            {32064, 2004}),
         // Non-power-of-two buffer size tests
         row({100, 48000, true}, mono(2048), mono(2048), 13.0, 0.0, {2759}, 2, {2147}, {6855}),
         row({300, 44100}, mono(1024), mono(1024), 40.0, 0.0, {2820}, 6, {1320}, {8964}),
@@ -405,10 +410,10 @@ INSTANTIATE_TEST_SUITE_P(
             mono(1024),
             4.0,
             0.5,
-            {1406},
+            {1416},
             6,
             {3},
-            {7550}),
+            {7560}),
         // A window of 10000 samples moving 2048 per inference.
         row({2048, 48000, true},
             {{.m_elements = 10000, .m_hop = 2048}},
@@ -422,7 +427,7 @@ INSTANTIATE_TEST_SUITE_P(
         // Edge cases with very small buffer sizes. 30 ms of inference per 11.6 ms hop on
         // two processors exceeds the pool's capacity (LatencyCalculator::is_feasible);
         // the values size one host block on an idle pool.
-        row({1, 44100, true}, mono(512), mono(512), 30.0, 0.0, {1834}, 6, {512}, {4906}),
+        row({1, 44100, true}, mono(512), mono(512), 30.0, 0.0, {1839}, 6, {512}, {4911}),
         // Test with large buffer sizes
         row({4096, 96000}, mono(1024), mono(1024), 20.0, 0.0, {4096}, 16, {4096}, {20480}),
         // Test with very short inference times

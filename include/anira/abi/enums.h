@@ -533,20 +533,20 @@ typedef enum anira_hook_source {
  * hop's inference takes, and so under hybrid execution with rt_parallel k, the driver
  * thread beside the shared slots, where the verdict is the worse of that and the driver
  * thread's share (the largest share of a host block's period its ceil(c / k) inferences
- * of a call of c hops take, each at the latency's inference time, the figure plus an
- * idle inference thread's worst pickup, over the blocks the inline load counts) against
- * the resolved driver_ratio, as the inline load is; under inline execution the inline
- * load, the largest share of a host block's period the inferences that block completes
- * take on the driver thread, over every block of the contract's range (rt_factor * max
- * over the blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the
- * anchor: a range's two ends as they are and every block between them the worker latency
- * counts, host_block_min + k * host_block_step under a declared step, else every whole
- * sample of the finest stream, of the largest hop H, a step of P / H; rt_factor *
- * ceil(rho) / rho for a fixed block of rho hops, and for a range from 1 sample the
- * inference time over one sample's period), against the resolved driver_ratio. An
- * estimate at prepare, measured under that moment's load: below the limit a likelihood,
- * above it a certainty. anira owns the thresholds, so every host applies the same rule;
- * an offline render, which does not run against the clock, is never gated by it.
+ * of a call of c hops at the figure and an idle inference thread's worst pickup, once
+ * per call, take, over the blocks the inline load counts) against the resolved
+ * driver_ratio, as the inline load is; under inline execution the inline load, the
+ * largest share of a host block's period the inferences that block completes take on the
+ * driver thread, over every block of the contract's range (rt_factor * max over the
+ * blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a
+ * range's two ends as they are and every block between them the worker latency counts,
+ * host_block_min + k * host_block_step under a declared step, else every whole sample of
+ * the finest stream, of the largest hop H, a step of P / H; rt_factor * ceil(rho) / rho
+ * for a fixed block of rho hops, and for a range from 1 sample the inference time over
+ * one sample's period), against the resolved driver_ratio. An estimate at prepare,
+ * measured under that moment's load: below the limit a likelihood, above it a certainty.
+ * anira owns the thresholds, so every host applies the same rule; an offline render,
+ * which does not run against the clock, is never gated by it.
  */
 #ifdef __cplusplus
 typedef enum anira_rt_verdict : int32_t {
@@ -707,7 +707,10 @@ typedef enum anira_execution {
     /**
      * On the inference threads: the driver thread forms a call's chunks and hands them to the
      * inference threads, and the call that needs a chunk's samples collects it. The latency
-     * carries the queue term (docs/sphinx/latency.rst).
+     * carries the queue term (docs/sphinx/latency.rst), sized for the budget and, once per
+     * call, an idle inference thread's worst pickup (the backoff schedule's longest sleep under
+     * ANIRA_WAIT_SPIN_BACKOFF, one semaphore wake under ANIRA_WAIT_BLOCKING), a stateful
+     * handler's too.
      */
     ANIRA_EXECUTION_WORKER = 1,
     /**
@@ -733,21 +736,22 @@ typedef enum anira_execution {
      * runs exactly inline's work, without a look at the clock: with every inference thread busy
      * a model that fits the host's callback only with their help overruns it, as a forced
      * inline handler of that model would. The latency is sized as a worker's from the plan's
-     * figure plus an idle inference thread's worst pickup (the backoff schedule's longest sleep
-     * under ANIRA_WAIT_SPIN_BACKOFF, one semaphore wake under ANIRA_WAIT_BLOCKING), with the
-     * driver thread as one more parallel inference (k = 1 + the model's shared slots, at most
-     * the pool's threads) and the driver_ratio as its wait share: inline's latency where a
-     * call's batch fits that share of the call, more by the whole calls it needs otherwise, so
-     * a slow model costs latency, not misses. A call whose block is not deliverable after its
-     * own share waits for the oldest chunk in flight by the contract's driver_wait, until its
-     * start plus driver_ratio times its block's period (outside RealtimeSanitizer's scope, and
-     * it may read the clock); a chunk not done by then is a miss (on_miss, ANIRA_MISSED), which
-     * only contention makes. The verdict is the worse of a worker's of k parallel inferences
-     * and the driver thread's share of a block against the driver_ratio (anira_rt_verdict). A
-     * stateful handler, a host block range in which no call completes two hops, and a context
-     * without a pool resolve to ANIRA_EXECUTION_INLINE with an Info record; a WebAssembly build
-     * refuses it at prepare (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own
-     * (ANIRA_EXECUTION_AUTO never resolves to it).
+     * figure and, once per call, an idle inference thread's worst pickup (the backoff
+     * schedule's longest sleep under ANIRA_WAIT_SPIN_BACKOFF, one semaphore wake under
+     * ANIRA_WAIT_BLOCKING), with the driver thread as one more parallel inference (k = 1 + the
+     * model's shared slots, at most the pool's threads) and the driver_ratio as its wait share:
+     * inline's latency where a call's batch fits that share of the call, more by the whole
+     * calls it needs otherwise, so a slow model costs latency, not misses. A call whose block
+     * is not deliverable after its own share waits for the oldest chunk in flight by the
+     * contract's driver_wait, until its start plus driver_ratio times its block's period
+     * (outside RealtimeSanitizer's scope, and it may read the clock); a chunk not done by then
+     * is a miss (on_miss, ANIRA_MISSED), which only contention makes. The verdict is the worse
+     * of a worker's of k parallel inferences and the driver thread's share of a block against
+     * the driver_ratio (anira_rt_verdict). A stateful handler, a host block range in which no
+     * call completes two hops, and a context without a pool resolve to ANIRA_EXECUTION_INLINE
+     * with an Info record; a WebAssembly build refuses it at prepare
+     * (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own (ANIRA_EXECUTION_AUTO never
+     * resolves to it).
      */
     ANIRA_EXECUTION_HYBRID = 3,
     ANIRA_EXECUTION_FORCE32 = 0x7fffffff

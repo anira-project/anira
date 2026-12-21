@@ -998,26 +998,30 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // slots of the plans' pooled model (resolved and clamped above): the inference threads run
     // a call's chunks on those slots beside the driver thread's own executor. k is what the
     // latency is sized for (LatencyCalculator's n) and what the plan rows report as rt_parallel.
-    // A context without a pool resolved forced hybrid to inline at prepare. And a chunk an
-    // inference thread runs is sized to be done an idle thread's worst pickup after its call
-    // besides its inference time (SessionElement::m_pickup_margin_ms), by the wait strategy the
-    // pool's threads run: the core's, or this context's for the core's first user. A worker and
-    // an inline session have no executor added and no margin.
+    // A context without a pool resolved forced hybrid to inline at prepare. And every session
+    // whose inferences the inference threads run (worker, a stateful one included, and hybrid)
+    // is sized for an idle thread's worst pickup, once per call, as a delay of a job's start
+    // (SessionElement::m_pickup_margin_ms), by the wait strategy the pool's threads run: the
+    // core's, or this context's for the core's first user. Threads the host lends the pool
+    // (num_threads 0, anira_inference_thread_execute) get the same margin; the host's loop
+    // decides their real pickup. A worker session has no executor added; an inline session
+    // neither, and no margin: its call runs its inferences itself.
+    const auto pool_pickup_ms = [&state, &config] {
+        const anira_wait_strategy pool_wait =
+            has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait;
+        return std::chrono::duration<double, std::milli>(
+                   scheduler::InferenceThread::worst_pickup(pool_wait))
+            .count();
+    };
     double pickup_margin_ms = 0.0;
     switch (hard.m_execution) {
         case ANIRA_EXECUTION_HYBRID:
-            if (!derived.m_stateful) {
-                num_instances += 1;
-                const anira_wait_strategy pool_wait =
-                    has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait;
-                pickup_margin_ms = std::chrono::duration<double, std::milli>(
-                                       scheduler::InferenceThread::worst_pickup(pool_wait))
-                                       .count();
-            }
+            if (!derived.m_stateful) { num_instances += 1; }
+            pickup_margin_ms = pool_pickup_ms();
             break;
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: capi::unresolved_execution(); [[fallthrough]];
-        case ANIRA_EXECUTION_WORKER:
+        case ANIRA_EXECUTION_WORKER: pickup_margin_ms = pool_pickup_ms(); break;
         case ANIRA_EXECUTION_INLINE: break;
     }
 
