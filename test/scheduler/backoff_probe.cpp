@@ -1027,9 +1027,13 @@ int run(const Options& options) {
         }
     }
     // The probe's thread drives the jobs and waits as a host's audio thread does: at real-time
-    // priority where the system grants it (the inference threads ask for it too).
+    // priority where the system grants it (the inference threads ask for it too). On Apple
+    // platforms without the time-constraint policy, as before tanh-lib v0.7.0: a thread that
+    // computes about 1 s without blocking under it is demoted for about 2 s, which would skew
+    // the measurement.
     const bool realtime =
-        thl::core::Thread::set_current_priority(thl::core::ThreadPriority::RealTime);
+        thl::core::Thread::set_current_priority(thl::core::ThreadPriority::RealTime,
+                                                thl::core::RealtimeConstraint{.m_enabled = false});
 #if defined(_WIN32)
     // Windows: the probe thread sleeps on a high-resolution timer of its own, as an inference
     // thread does (InferenceThread::run_loop): the driver-thread spin wait's sleeps and the
