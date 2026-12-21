@@ -1135,38 +1135,44 @@ TEST(AbiHybrid, ALateHelperChunkIsAMissNotAStall) {
 // The measurement record of a hybrid plan prints the load of its k parallel inferences, the
 // largest delay of a call's batch in calls with the pickup margin it counts once (the pool's
 // strategy, this context's on a fresh core) and the inline load (the driver thread alone); the
-// session's record names the execution, the ratio and k; the plan line says "execution hybrid"
-// and the pickup margin.
+// session's record names the execution, the ratio, k and the pickup margin; the plan line says
+// "execution hybrid" and the pickup margin. Under both wait strategies, each set explicitly.
 TEST(AbiHybrid, TheRecordsSayHybrid) {
-    ASSERT_TRUE(anira_test::fresh_core());
-    const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
-    HybridEngine engine;
-    Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
-    anira_test::RecordCollector collector;
-    ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_rate, 30.0)), ANIRA_OK)
-        << handler.m_err.message;
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context context(k_pool, wait, ANIRA_LOG_INFO);
+        HybridEngine engine;
+        Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
+        anira_test::RecordCollector collector;
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_rate, 30.0)), ANIRA_OK)
+            << handler.m_err.message;
 #ifdef ENABLE_LOGGING
-    const anira_test::RecordCollector::Record plan =
-        anira_test::find_record(collector, "execution hybrid (load", "native");
-    EXPECT_NE(plan.m_message.find("of 4 parallel inferences"), std::string::npos) << plan.m_message;
-    EXPECT_NE(plan.m_message.find("collected up to 1 calls later, pickup margin " +
-                                  anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) +
-                                  ", counted once per call;"),
-              std::string::npos)
-        << plan.m_message;
-    EXPECT_NE(plan.m_message.find("inline load"), std::string::npos) << plan.m_message;
-    EXPECT_EQ(anira_test::count_records(collector,
-                                        "anira_handler_prepare: execution hybrid, driver ratio "
-                                        "0.50, 4 parallel inferences",
-                                        "native"),
-              1U);
-    // The plan line, one per plan, names the pickup margin the row carries.
-    const std::string line = "execution hybrid, budget 30.000 ms (explicit), pickup margin " +
-                             anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) + ", memory ";
-    EXPECT_EQ(anira_test::count_records(collector, line.c_str(), "native"),
-              anira_plan_report_num_plans(anira_handler_plan_report(handler.m_handler)))
-        << line;
+        const std::string pickup = anira_test::pickup_text(wait);
+        const anira_test::RecordCollector::Record plan =
+            anira_test::find_record(collector, "execution hybrid (load", "native");
+        EXPECT_NE(plan.m_message.find("of 4 parallel inferences"), std::string::npos)
+            << plan.m_message;
+        EXPECT_NE(plan.m_message.find("collected up to 1 calls later, pickup margin " + pickup +
+                                      ", counted once per call;"),
+                  std::string::npos)
+            << plan.m_message;
+        EXPECT_NE(plan.m_message.find("inline load"), std::string::npos) << plan.m_message;
+        const char* head =
+            "anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences";
+        ASSERT_EQ(anira_test::count_records(collector, head, "native"), 1U);
+        const std::string session = anira_test::find_record(collector, head, "native").m_message;
+        EXPECT_NE(session.find(", pickup margin " + pickup + ", counted once per call: "),
+                  std::string::npos)
+            << session;
+        // The plan line, one per plan, names the pickup margin the row carries.
+        const std::string line =
+            "execution hybrid, budget 30.000 ms (explicit), pickup margin " + pickup + ", memory ";
+        EXPECT_EQ(anira_test::count_records(collector, line.c_str(), "native"),
+                  anira_plan_report_num_plans(anira_handler_plan_report(handler.m_handler)))
+            << line;
 #endif
+    }
 }
 
 // An added variant keeps the handler's execution: its build is a hybrid session's (its pass on
@@ -1481,7 +1487,11 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
 // Every row of a hybrid handler says the pickup margin the session is sized with
 // (anira_plan_info.pickup_margin_ms, #303, SessionElement::m_pickup_margin_ms): the worst pickup
 // of the pool's wait strategy, under both strategies, each set explicitly on a fresh core. A
-// variant added beside the stream carries it too.
+// variant added beside the stream carries it too, and its verdict reads it: the worse of the
+// worker's load and the driver thread's share, its one batch of a call of k hops and the row's
+// margin once over the block (TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare's rule).
+// The host rate puts the margin at 0.6 of a block, above the ratio's half, so a row that left it
+// out would read COMFORTABLE for a pass-through's figure: each row is at least MARGINAL.
 TEST(AbiHybrid, EveryRowSaysThePickupMarginTheSessionIsSizedWith) {
     for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
         SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
@@ -1489,10 +1499,18 @@ TEST(AbiHybrid, EveryRowSaysThePickupMarginTheSessionIsSizedWith) {
         const Context context(k_pool, wait);
         const double margin_ms = InferenceThread::worst_pickup_ms(wait);
         ASSERT_GT(margin_ms, 0.0);
+        // 2.4 hop periods of margin over a block of k = 4 hops.
+        const double rate = 2.4 * 1000.0 * k_block / margin_ms;
         HybridEngine engine;
         Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
-        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
-            << handler.m_err.message;
+        anira::ContractHandle contract = anira_test::explicit_contract(k_call,
+                                                                       rate,
+                                                                       ANIRA_MISS_ZEROS,
+                                                                       ANIRA_DRIVER_RATIO_AUTO,
+                                                                       1e-6,
+                                                                       /*warmup_iterations=*/2);
+        contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+        ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
         {
             const std::shared_ptr<anira::SessionElement> session =
                 anira_test::session_of(handler.m_handler);
@@ -1516,6 +1534,23 @@ TEST(AbiHybrid, EveryRowSaysThePickupMarginTheSessionIsSizedWith) {
             SCOPED_TRACE(row.variant);
             EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_HYBRID));
             EXPECT_DOUBLE_EQ(row.pickup_margin_ms, margin_ms);
+            ASSERT_EQ(row.rt_parallel, k_parallel);
+            ASSERT_NE(row.rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+            const double load = row.rt_factor / static_cast<double>(row.rt_parallel);
+            const uint32_t worker = load >= 1.0    ? ANIRA_RT_NOT_REALTIME
+                                    : load >= 0.75 ? ANIRA_RT_MARGINAL
+                                                   : ANIRA_RT_COMFORTABLE;
+            const double pickup_hops = row.pickup_margin_ms * rate / (1000.0 * k_block);
+            const double share = (row.rt_factor + pickup_hops) * k_block / k_call;
+            const uint32_t driver = share >= 1.0  ? ANIRA_RT_NOT_REALTIME
+                                    : share < 0.5 ? ANIRA_RT_COMFORTABLE
+                                                  : ANIRA_RT_MARGINAL;
+            const auto rank = [](uint32_t verdict) {
+                return verdict == ANIRA_RT_NOT_REALTIME ? 3 : verdict == ANIRA_RT_MARGINAL ? 2 : 1;
+            };
+            EXPECT_EQ(row.rt_verdict, rank(driver) > rank(worker) ? driver : worker)
+                << "factor " << row.rt_factor;
+            EXPECT_GE(rank(row.rt_verdict), 2) << "the margin alone is 0.6 of the block";
         }
     }
 }
