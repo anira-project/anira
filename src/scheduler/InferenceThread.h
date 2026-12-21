@@ -309,6 +309,15 @@ public:
     static std::chrono::nanoseconds worst_pickup(anira_wait_strategy wait) noexcept;
 
     /**
+     * @brief worst_pickup() in milliseconds: the pickup margin a session on the inference
+     * threads is sized for (SessionElement::m_pickup_margin_ms, set by Core::create_session).
+     *
+     * @param wait The pool's wait strategy (the core's, the first context's)
+     * @return The margin in milliseconds
+     */
+    static double worst_pickup_ms(anira_wait_strategy wait) noexcept;
+
+    /**
      * @brief Number of inferences in flight in the process right now.
      *
      * A thread holds one from the moment it dequeued a job until it is done with it and with

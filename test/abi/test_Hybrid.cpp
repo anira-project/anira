@@ -50,7 +50,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <ratio>
 #include <span>
 #include <string>
 #include <thread>
@@ -1439,8 +1438,7 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
         SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
         ASSERT_TRUE(anira_test::fresh_core());
         const Context context(k_pool, wait);
-        const double margin_ms =
-            std::chrono::duration<double, std::milli>(InferenceThread::worst_pickup(wait)).count();
+        const double margin_ms = InferenceThread::worst_pickup_ms(wait);
         ASSERT_GT(margin_ms, 0.0);
         const double time_ms = 2.0 * k_hop_period_ms - margin_ms / 2.0;
         HybridEngine engine;
