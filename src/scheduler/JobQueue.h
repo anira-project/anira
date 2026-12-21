@@ -50,6 +50,7 @@
  */
 #include <concurrentqueue.h>
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -181,6 +182,20 @@ public:
     /// How many wakes called into the kernel (a test seam, NativeSemaphore::wake_calls: counted
     /// in a build with tests).
     [[nodiscard]] uint32_t wake_calls() const noexcept { return m_jobs.wake_calls(); }
+
+#ifdef ANIRA_TEST_SEAMS
+    /// Test seams for take()'s retry (a build with tests only): a unit added ahead of its item,
+    /// the order no producer of the library uses, so that a consumer that takes the unit finds
+    /// no item until enqueue_without_unit() enqueues it; and the sleeps take() made between two
+    /// failed dequeues, past its k_take_spins paused ones (relaxed, wrapping).
+    void add_unit_ahead_of_its_item() noexcept { m_jobs.add(1); }
+    bool enqueue_without_unit(const moodycamel::ProducerToken& token, T&& item) {
+        return m_queue.try_enqueue(token, std::move(item));
+    }
+    [[nodiscard]] uint32_t take_sleeps() const noexcept {
+        return m_take_sleeps.load(std::memory_order::relaxed);
+    }
+#endif
 #endif
 
 private:
@@ -218,12 +233,18 @@ private:
             if (failed < k_take_spins) {
                 cpu_pause();
             } else {
+#ifdef ANIRA_TEST_SEAMS
+                m_take_sleeps.fetch_add(1, std::memory_order::relaxed);
+#endif
                 sleep_for(k_take_sleep);
             }
         }
     }
 
     NativeSemaphore m_jobs{0};  ///< the items no consumer has claimed
+#ifdef ANIRA_TEST_SEAMS
+    std::atomic<uint32_t> m_take_sleeps{0};  ///< take()'s sleeps (take_sleeps())
+#endif
 #endif
     moodycamel::ConcurrentQueue<T> m_queue;
 };

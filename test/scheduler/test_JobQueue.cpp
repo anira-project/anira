@@ -326,4 +326,28 @@ TEST(JobQueue, ARunWokenOnceIsTakenBySleepersWithoutALostWake) {
     EXPECT_FALSE(queue.wait_dequeue_until(item, QueueClock::now() + std::chrono::milliseconds(2)))
         << "a unit without a job";
 }
+
+#ifdef ANIRA_TEST_SEAMS
+// take()'s retry past its paused looks (#302): a consumer that holds a unit and finds no item
+// retries k_take_spins times behind a CPU pause hint, then sleeps between two looks until the item
+// comes, and returns it. The unit goes ahead of its item here (a test seam; no producer of the
+// library does that), and the item comes 20 ms later from another thread, long after the spins.
+TEST(JobQueue, ATakeThatFindsNoItemSleepsBetweenItsLooksUntilItComes) {
+    IntQueue queue(64);  // blocks of its own, which a token's try_enqueue takes
+    const moodycamel::ProducerToken token = queue.make_producer_token();
+    const uint32_t sleeps_before = queue.take_sleeps();
+    queue.add_unit_ahead_of_its_item();
+    std::thread producer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_TRUE(queue.enqueue_without_unit(token, 42));
+    });
+    int item = -1;
+    const bool took = queue.try_dequeue(item);  // the unit at once, then take() until the item
+    producer.join();
+    EXPECT_TRUE(took);
+    EXPECT_EQ(item, 42);
+    EXPECT_GT(queue.take_sleeps(), sleeps_before) << "take() never slept past its paused looks";
+    EXPECT_FALSE(queue.try_dequeue(item)) << "a unit without a job";
+}
+#endif
 #endif
