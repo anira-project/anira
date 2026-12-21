@@ -43,6 +43,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../../examples/benchmark/advanced-benchmark/ClearEngine.h"
@@ -903,8 +904,10 @@ TEST(AbiExecution, InlineGivesWorkersStreamWithoutTheQueueTerm) {
 
 // Every session whose inferences the inference threads run is sized for an idle inference thread's
 // worst pickup under the pool's wait strategy (InferenceThread::worst_pickup), once per call, as a
-// delay of a job's start (#297): a worker's and a stateful worker's (one instance); an inline
-// session, whose call runs its inferences itself, for none. Host blocks of one hop, no driver
+// delay of a job's start (#297): a worker's, a stateful worker's (one instance) and a worker's on
+// threads the host lends the pool (a context of 0 threads, whose sessions get the same margin);
+// an inline session, whose call runs its inferences itself, for none. Host blocks of one hop, no
+// driver
 // ratio: a budget half the margin below one hop period is done inside the next call alone, and a
 // call later with the pickup, so the latency is the calculator's at the budget and the margin,
 // one host block later than the budget's alone. Under both wait strategies, each on a fresh core
@@ -955,6 +958,25 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
                 << "the margin decides";
         }
         {
+            // No warm-up runs (the explicit budget's), so the prepare needs no thread in its loop.
+            SCOPED_TRACE("worker on threads the host lends");
+            ASSERT_TRUE(anira_test::fresh_core());
+            const Context context(0, wait);
+            RecordingEngine engine;
+            Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+            ASSERT_EQ(
+                handler.prepare(explicit_contract(k_block, k_rate, ANIRA_MISS_ZEROS, 0.0, budget_ms)
+                                    .hard_execution(ANIRA_EXECUTION_WORKER)),
+                ANIRA_OK)
+                << handler.m_err.message;
+            const std::shared_ptr<anira::SessionElement> session =
+                anira_test::session_of(handler.m_handler);
+            ASSERT_NE(session, nullptr);
+            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+            EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 2 * k_block)
+                << "the margin decides";
+        }
+        {
             SCOPED_TRACE("inline");
             ASSERT_TRUE(anira_test::fresh_core());
             const Context context(2, wait);
@@ -972,6 +994,34 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U)
                 << "a block of one hop: no buffer-adaptation delay, no queue term, no pickup";
         }
+    }
+}
+
+// The margin is the pool's wait strategy's, and the pool's strategy is the core's first user's: a
+// context that asks for another one later (a Warning the core writes) gets the core's margin for
+// its sessions, both ways round.
+TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
+    const auto margin_of = [](anira_wait_strategy wait) {
+        return std::chrono::duration<double, std::milli>(
+                   anira::scheduler::InferenceThread::worst_pickup(wait))
+            .count();
+    };
+    ASSERT_NE(margin_of(ANIRA_WAIT_SPIN_BACKOFF), margin_of(ANIRA_WAIT_BLOCKING))
+        << "the case tells the two strategies apart by their margins";
+    for (const auto& [first, later] : {std::pair{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING},
+                                       std::pair{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}}) {
+        SCOPED_TRACE(first == ANIRA_WAIT_BLOCKING ? "blocking first" : "spin with backoff first");
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context core_user(2, first);
+        const Context context(2, later);
+        RecordingEngine engine;
+        Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
+        ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+            << handler.m_err.message;
+        const std::shared_ptr<anira::SessionElement> session =
+            anira_test::session_of(handler.m_handler);
+        ASSERT_NE(session, nullptr);
+        EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_of(first)) << "the core's strategy";
     }
 }
 

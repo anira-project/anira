@@ -1803,6 +1803,12 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     EXPECT_EQ(find_record(collector, verdict, "native").m_level,
               static_cast<uint32_t>(ANIRA_LOG_WARNING));
     EXPECT_EQ(count_records(collector, "the pool cannot keep up", "native"), 1U);
+    // The Warning names the pickup margin the session is sized for beside the budget.
+    const std::string warning =
+        find_record(collector, "the pool cannot keep up", "native").m_message;
+    EXPECT_NE(warning.find(", an idle inference thread's pickup of 0.100 ms once per call: "),
+              std::string::npos)
+        << warning;
 #endif
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
