@@ -195,14 +195,15 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> run_one_timed_job(
 // ANIRA_WAIT_BLOCKING, 100 us on every platform; worst_pickup_ms gives them in milliseconds, what
 // a session's sizing reads.
 TEST(InferenceThreadTiming, EachWaitStrategyHasItsPickupMargin) {
-    EXPECT_EQ(
-        scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_SPIN_BACKOFF),
-        anira_test::by_pickup(std::chrono::microseconds(100), std::chrono::microseconds(500)));
-    EXPECT_EQ(scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_BLOCKING),
-              std::chrono::microseconds(100));
-    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF),
-                     anira_test::by_pickup(0.1, 0.5));
-    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_BLOCKING), 0.1);
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        EXPECT_EQ(scheduler::InferenceThread::worst_pickup(wait),
+                  anira_test::by_pickup(wait,
+                                        std::chrono::microseconds(100),
+                                        std::chrono::microseconds(500)));
+        EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(wait),
+                         anira_test::by_pickup(wait, 0.1, 0.5));
+    }
 }
 
 // A warm-up pass's job records its time on the inference thread in its chunk (the hooks and the

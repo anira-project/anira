@@ -2006,11 +2006,20 @@ public:
 
     /// The thread pool: ANIRA_THREADS_AUTO sizes it, 0 means the host brings its threads; `wait`
     /// is how an idle inference thread waits for work (the driver thread's waits follow the
-    /// contract's Hard::driver_wait).
+    /// contract's Hard::driver_wait). std::nullopt, the default, keeps the config's strategy: the
+    /// platform's default unless set, ANIRA_WAIT_BLOCKING natively (the backoff's spin, then
+    /// asleep on the job queue's semaphore, which a submit signals while an inference thread
+    /// sleeps there: a system call on the driver thread) and ANIRA_WAIT_SPIN_BACKOFF on
+    /// WebAssembly. ANIRA_WAIT_SPIN_BACKOFF keeps the driver thread free of system calls.
     ContextConfig& threads(uint32_t num_threads,
-                           anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF) {
-        detail::check(anira_context_config_set_threads(m_config, num_threads, wait),
-                      "anira_context_config_set_threads");
+                           std::optional<anira_wait_strategy> wait = std::nullopt) {
+        uint32_t stored_threads = 0;
+        anira_wait_strategy stored_wait = ANIRA_WAIT_BLOCKING;
+        detail::check(anira_context_config_threads(m_config, &stored_threads, &stored_wait),
+                      "anira_context_config_threads");
+        detail::check(
+            anira_context_config_set_threads(m_config, num_threads, wait.value_or(stored_wait)),
+            "anira_context_config_set_threads");
         return *this;
     }
     ContextConfig& log_level(anira_log_level level) {

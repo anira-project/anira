@@ -67,6 +67,13 @@ Where the 2.x API stands
   custom ``BackendBase`` a *registered engine* (:doc:`custom_engines`), which runs like a built-in
   one. A 2.x host that keeps its code compiles against ``anira/compat/v2.hpp``, which runs it on
   the same C handler (:ref:`migration-compat`).
+- **The inference threads' wait.** A 3.x context waits for work by ``ANIRA_WAIT_BLOCKING``
+  natively, where 2.x's ``ContextConfig`` defaulted to ``WaitStrategy::SpinBackoff``: an idle
+  inference thread spins a few microseconds and then sleeps on the job queue's semaphore, which a
+  submit on the driver thread posts while a thread sleeps there, a system call
+  (:ref:`usage-context`). ``threads(n, ANIRA_WAIT_SPIN_BACKOFF)`` keeps the driver thread free of
+  it. ``anira::v2::ContextConfig`` and a 2.x JSON document that names no strategy keep
+  ``SpinBackoff``.
 - **The bundled models.** The 2.x fixture headers with their ``anira::InferenceConfig`` statics
   (``cnn_config``, ``hybridnn_config``, ``rnn_config``, ``gain_config``, ``stereo_gain_config``,
   ``rave_funk_drum_config`` and the encoder and decoder) are gone. Every bundled model ships a

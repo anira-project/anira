@@ -751,21 +751,21 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_con
  * @brief How the driver thread waits for a result: the ordinary Hard entries under a
  * driver_ratio above 0, the _wait twins, the non-real-time mode of the 2.x class, the
  * warm-up pass of a prepare and of anira_handler_add_variant (on the thread that calls
- * them). ANIRA_WAIT_BLOCKING: asleep on the chunk's semaphore, which a completion
- * releases only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling the chunk's
- * completion word with the backoff the inference threads use, no sleep past the
- * deadline. A call that does not wait reads the completion words alone under either. A
- * completion ends a BLOCKING wait at once; a timed one ends as late as the kernel's
- * timer allows on Linux, Android and Apple platforms (the operating system's own wait: a
- * futex, a Mach semaphore), and on Windows on a high-resolution timer of the
- * semaphore's, about half a millisecond past its deadline, where a SPIN_BACKOFF wait
- * sleeps on its session's (the usage guide lists the measured limits). Default BLOCKING;
- * SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's
- * main thread) may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when
- * the handler is prepared, with an Info record, and a wait spins without a sleep. Read
- * at prepare only; every plan slot's wait_strategy reports what the prepare resolved.
- * The inference threads' wait for work is the context's
- * (anira_context_config_set_threads).
+ * them). ANIRA_WAIT_BLOCKING: the backoff's retries without a sleep on the chunk's
+ * completion word, then asleep on the chunk's semaphore, which a completion releases
+ * only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling the chunk's completion
+ * word with the backoff the inference threads use, no sleep past the deadline. A call
+ * that does not wait reads the completion words alone under either. A completion ends a
+ * BLOCKING wait at once; a timed one ends as late as the kernel's timer allows on Linux,
+ * Android and Apple platforms (the operating system's own wait: a futex, a Mach
+ * semaphore), and on Windows on a high-resolution timer of the semaphore's, about half a
+ * millisecond past its deadline, where a SPIN_BACKOFF wait sleeps on its session's (the
+ * usage guide lists the measured limits). Default BLOCKING; SPIN_BACKOFF on WebAssembly,
+ * where the driver thread (the audio worklet, the page's main thread) may not block:
+ * there a BLOCKING that is set resolves to SPIN_BACKOFF when the handler is prepared,
+ * with an Info record, and a wait spins without a sleep. Read at prepare only; every
+ * plan slot's wait_strategy reports what the prepare resolved. The inference threads'
+ * wait for work is the context's (anira_context_config_set_threads).
  * @param contract A Hard contract.
  * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF (the
  *        default on WebAssembly).
@@ -1058,8 +1058,9 @@ ANIRA_API void ANIRA_CALL anira_contract_destroy(anira_contract* contract) ANIRA
 
 /**
  * @brief Creates a context config with the defaults: ANIRA_THREADS_AUTO threads that wait for
- * work by SPIN_BACKOFF, log level WARNING, the drain thread every 10 ms, a 512-record
- * queue, no sink, no device blocks.
+ * work by the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly), log
+ * level WARNING, the drain thread every 10 ms, a 512-record queue, no sink, no device
+ * blocks.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -1079,7 +1080,9 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_create(anira_context_conf
  * @param config The config.
  * @param num_threads Pool size; ANIRA_THREADS_AUTO = the library default, 0 = bring your own
  *        threads.
- * @param wait How an idle inference thread waits for work: SPIN_BACKOFF (default) or BLOCKING.
+ * @param wait How an idle inference thread waits for work: BLOCKING (the default natively; a
+ *        submit signals a sleeping inference thread, a system call on the driver thread)
+ *        or SPIN_BACKOFF (the default on WebAssembly; a submit signals nothing).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown wait strategy.
  * @par Thread contract
  * [main-thread]
@@ -1977,7 +1980,9 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_take_legacy_contract(anira_
  * @brief Loads a context config from JSON text (section 8.2). Device blocks in JSON imply
  * ANIRA_OWNERSHIP_OWNED; borrowed handles are code-only and patched afterwards with the
  * device setters. A version 2 document is upgraded (context_config; the bare log_level
- * key becomes log.level) and returns ANIRA_SUCCESS_UPGRADED.
+ * key becomes log.level; one that names no wait_strategy keeps 2.x's default,
+ * spin_backoff, where a version 3 file reads the platform's) and returns
+ * ANIRA_SUCCESS_UPGRADED.
  * @param utf8 The document text (a v3 context file, or a v2 document with a context_config
  *        root).
  * @param len Length of utf8 in bytes.

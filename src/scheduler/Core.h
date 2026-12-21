@@ -392,6 +392,17 @@ public:
     static bool has_core();
 
     /**
+     * @brief How many inference threads sleep on the job queue's semaphore now
+     *
+     * The threads of an ANIRA_WAIT_BLOCKING pool past their spin (detail::JobQueue::sleepers):
+     * the ones a submit wakes, with a system call on the submitting thread. 0 without a core,
+     * under ANIRA_WAIT_SPIN_BACKOFF and on WebAssembly. Diagnostic; used by the tests.
+     *
+     * @return The sleepers, a relaxed snapshot
+     */
+    static uint32_t num_queue_sleepers();
+
+    /**
      * @brief The core's engine object of a built-in engine of this build, one per engine
      * while anything holds it
      *

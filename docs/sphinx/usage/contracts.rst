@@ -379,8 +379,9 @@ driver thread and the inference threads:
   ratio's deadline (a finite one by the block rule, ``ANIRA_WAIT_FOREVER`` for every chunk in
   flight).
 - **The threads.** Offering chunks wakes an inference thread asleep on the queue's semaphore under
-  ``ANIRA_WAIT_BLOCKING``: the call then posts that semaphore, a system call on the host's thread,
-  as every worker submission does. The inference threads run at real-time priority (Linux: FIFO
+  ``ANIRA_WAIT_BLOCKING``, the context's default natively: the call then posts that semaphore, a
+  system call on the host's thread, as every worker submission does (``ANIRA_WAIT_SPIN_BACKOFF``
+  posts nothing, :doc:`context`). The inference threads run at real-time priority (Linux: FIFO
   50; macOS and iOS: the time-constraint policy, :ref:`usage-thread-scheduling`): where ``k``
   exceeds the cores the host's audio thread does not need, they can preempt the driver thread
   inside its own call.

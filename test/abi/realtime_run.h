@@ -646,7 +646,7 @@ void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& mete
     const bool inline_execution = run.m_execution == ANIRA_EXECUTION_INLINE;
     const bool waits = run.m_execution == ANIRA_EXECUTION_WORKER && run.m_driver_ratio > 0.0;
     const bool spins = anira::capi::resolved_driver_wait(run.m_driver_wait.value_or(
-                           anira::capi::k_default_driver_wait)) == ANIRA_WAIT_SPIN_BACKOFF;
+                           anira::capi::k_default_wait)) == ANIRA_WAIT_SPIN_BACKOFF;
     for (const BlockShape& shape : block_shapes()) {
         SCOPED_TRACE(shape.m_name);
         ASSERT_EQ(handler.prepare(run_contract(shape, run)), ANIRA_OK) << handler.m_err.message;

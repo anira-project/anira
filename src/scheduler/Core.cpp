@@ -554,6 +554,16 @@ bool Core::has_core() {
     return s_state.load(std::memory_order_acquire) != nullptr;
 }
 
+uint32_t Core::num_queue_sleepers() {
+#ifdef __EMSCRIPTEN__
+    return 0;
+#else
+    const void* existing = s_state.load(std::memory_order_acquire);
+    return existing != nullptr ? static_cast<const State*>(existing)->m_next_inference.sleepers()
+                               : 0;
+#endif
+}
+
 void Core::register_context(const anira_context_config& context_config) {
     State& state = get_state();
     const anira_context_config config = sanitize_config(context_config);
@@ -2673,7 +2683,7 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread() {
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     watch_process_exit();  // as for the pool (start_thread_pool_locked)
 #endif
-    anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF;
+    anira_wait_strategy wait = capi::k_default_wait;
 #ifdef __EMSCRIPTEN__
     std::string worker_module;
 #endif

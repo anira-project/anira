@@ -10,7 +10,7 @@ many inference threads there are, how idle ones wait, and how anira logs.
 .. code-block:: cpp
 
     anira::ContextConfig config;
-    config.threads(4, ANIRA_WAIT_BLOCKING)        // four inference threads; idle ones block
+    config.threads(4)                              // four inference threads; idle ones sleep
         .log_level(ANIRA_LOG_WARNING)
         .log_drain(ANIRA_LOG_DRAIN_THREAD, 10);   // the drain thread, every 10 ms
     anira::Context context(config);                // anira_context_create
@@ -28,10 +28,14 @@ The configuration
 -----------------
 
 - **Threads:** ``threads(n, wait)``. ``ANIRA_THREADS_AUTO`` (the default) is half the hardware
-  threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy
-  (``ANIRA_WAIT_SPIN_BACKOFF``, the default, or ``ANIRA_WAIT_BLOCKING``) is what an idle inference
-  thread does, and nothing else: :doc:`../architecture` compares the two, and
-  :ref:`usage-backoff` says how the first one backs off. How the driver thread waits for a result
+  threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy is
+  what an idle inference thread does, and nothing else: ``ANIRA_WAIT_BLOCKING``, the default
+  natively, spins a few microseconds and then sleeps on the job queue's semaphore, so that the
+  submit that hands a sleeping thread a job wakes it, a system call on the driver thread;
+  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, backs off (:ref:`usage-backoff`) and the
+  driver thread signals nothing. A host that keeps its audio callback free of system calls sets
+  ``ANIRA_WAIT_SPIN_BACKOFF``. ``threads(n)`` keeps the configuration's strategy;
+  :doc:`../architecture` compares the two. How the driver thread waits for a result
   is the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`). The threads run at real-time
   priority where the system grants it (:ref:`usage-thread-scheduling`).
 - **Logging:** ``log_level``, ``log_drain``, ``log_queue_capacity``, ``log_flags``,
@@ -75,8 +79,9 @@ Every inference thread anira starts natively, the pool's and one a host starts w
 On macOS and iOS the kernel has a fail-safe: a real-time thread that runs for about a second
 without blocking is demoted to the timeshare band for about two seconds. Both wait strategies block
 between jobs after a few microseconds of spinning (``ANIRA_WAIT_BLOCKING`` on the queue's
-semaphore, ``ANIRA_WAIT_SPIN_BACKOFF`` in the sleeps of its last phase, below), so a pool that keeps up is never demoted. A pool under sustained
-overload, whose queue never runs dry, blocks in neither and can be demoted while the overload lasts.
+semaphore, ``ANIRA_WAIT_SPIN_BACKOFF`` in the sleeps of its last phase, below), so a pool that
+keeps up is never demoted. A pool under sustained overload, whose queue never runs dry, blocks in
+neither and can be demoted while the overload lasts.
 
 .. _usage-backoff:
 

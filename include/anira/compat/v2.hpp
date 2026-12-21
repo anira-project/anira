@@ -328,7 +328,9 @@ struct ContextConfig {
     /// The values a loaded context config holds (anira_context_config_threads and
     /// anira_context_config_log), e.g. one ContextConfig::from_json read from a 2.x document. A
     /// field the document left out reads anira's default: ANIRA_THREADS_AUTO threads, and the
-    /// Warning level where 2.x took default_log_level().
+    /// Warning level where 2.x took default_log_level(). The wait strategy a 2.x document leaves
+    /// out stays 2.x's SpinBackoff (the upgrade keeps it); a version 3 file that leaves it out
+    /// reads the platform's, Blocking natively.
     /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty handle.
     explicit ContextConfig(const anira::ContextConfig& loaded) {
         uint32_t num_threads = 0;

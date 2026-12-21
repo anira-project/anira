@@ -1973,12 +1973,12 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  * output) waits until the inferences it submitted itself are collected.
  * ANIRA_WAIT_FOREVER waits for every inference in flight, this call's included. Each
  * inference is waited for on its completion word by the contract's driver_wait
- * (anira_contract_hard_set_driver_wait): asleep on its semaphore under
- * ANIRA_WAIT_BLOCKING, the native default, or polling the word with a backoff whose
- * every sleep ends at the deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block
- * not completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry,
- * ANIRA_MISSED. Without an inference thread inside its loop
- * (anira_inference_thread_run_loop, or the core's pool) the call does what the
+ * (anira_contract_hard_set_driver_wait): the backoff's retries without a sleep and then
+ * asleep on its semaphore under ANIRA_WAIT_BLOCKING, the native default, or polling the
+ * word with a backoff whose every sleep ends at the deadline at the latest under
+ * ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the timeout is an on_miss event as
+ * in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an inference thread inside its
+ * loop (anira_inference_thread_run_loop, or the core's pool) the call does what the
  * ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
  * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
  * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not

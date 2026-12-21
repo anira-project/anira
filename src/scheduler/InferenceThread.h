@@ -85,8 +85,9 @@ public:
      *                      inference data structures to process
      * @param wait_strategy How run_loop() waits for new work when the queue is
      *                      empty (anira_wait_strategy: spin with backoff, or spin and then
-     *                      block on the queue's semaphore). Ignored on WebAssembly builds,
-     *                      where an idle Wasm Worker parks on the wake word.
+     *                      block on the queue's semaphore): the core's, the context's
+     *                      (ANIRA_WAIT_BLOCKING natively unless set). Ignored on WebAssembly
+     *                      builds, where an idle Wasm Worker parks on the wake word.
      * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()),
      *                and whose spin (its immediate and paused retries) the blocking wait spins
      *                before it sleeps (wait_for_job()): the library's own for every thread anira
@@ -94,7 +95,7 @@ public:
      *                it measures.
      */
     InferenceThread(InferenceQueue& next_inference,
-                    anira_wait_strategy wait_strategy = ANIRA_WAIT_SPIN_BACKOFF,
+                    anira_wait_strategy wait_strategy,
                     const detail::BackoffSchedule& backoff = detail::k_backoff_schedule);
 
     ~InferenceThread();

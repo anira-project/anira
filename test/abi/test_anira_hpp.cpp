@@ -613,9 +613,16 @@ TEST(AbiCxx, ContextConfigSettersLandInTheHandle) {
     ContextConfig context;
     const anira_context_config& defaults = *context.native();
     EXPECT_EQ(defaults.m_num_threads, ANIRA_THREADS_AUTO);
-    EXPECT_EQ(defaults.m_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(defaults.m_wait, ANIRA_WAIT_BLOCKING) << "the native default (#302)";
     EXPECT_EQ(defaults.m_log_level, ANIRA_LOG_WARNING);
     EXPECT_FALSE(context.upgraded());
+
+    // Without a strategy threads() keeps the config's.
+    context.threads(3);
+    EXPECT_EQ(context.native()->m_num_threads, 3u);
+    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_BLOCKING);
+    context.threads(4, ANIRA_WAIT_SPIN_BACKOFF).threads(2);
+    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_SPIN_BACKOFF) << "kept, not reset";
 
     context.threads(2, ANIRA_WAIT_BLOCKING)
         .log_level(ANIRA_LOG_ERROR)

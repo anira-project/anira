@@ -1,5 +1,5 @@
 import type { AniraBindings } from './abi/bindings'
-import { ANIRA_THREADS_AUTO, anira_log_drain, anira_wait_strategy } from './abi/enums'
+import { ANIRA_THREADS_AUTO, anira_log_drain } from './abi/enums'
 import type { WithAbi } from './ModelConfig'
 
 /** The fields of a context `Context.create` sets; the rest keep their defaults. */
@@ -51,12 +51,14 @@ export class Context {
         : abi.anira_context_config_from_json(options.json)
     try {
       // Unset, the config's own: ANIRA_THREADS_AUTO, the native default (one config for both).
+      // The wait strategy stays the config's, as anira::ContextConfig::threads keeps it: the
+      // module's default, ANIRA_WAIT_SPIN_BACKOFF, or the json's.
       const threads = options.threads
       if (threads !== undefined) {
         abi.anira_context_config_set_threads(
           config,
           threads === 'auto' ? ANIRA_THREADS_AUTO : threads,
-          anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF
+          abi.anira_context_config_threads(config).wait
         )
       }
       abi.anira_context_config_set_log_drain(

@@ -7,7 +7,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
-import { anira_budget_kind, anira_status, anira_warmup_mode } from '../src/abi/enums'
+import {
+  anira_budget_kind,
+  anira_status,
+  anira_wait_strategy,
+  anira_warmup_mode,
+} from '../src/abi/enums'
 import { Context } from '../src/Context'
 import { ContractHandle } from '../src/ContractHandle'
 
@@ -115,6 +120,16 @@ const contextOn = (pool: number, inLoop: () => number) => {
     _anira_status_string: () => 0,
     _anira_context_config_create: (out: number) => {
       module.HEAPU32[out >>> 2] = 11
+      return anira_status.ANIRA_OK
+    },
+    // The config's pool and wait strategy, which Context.create keeps (ANIRA_WAIT_SPIN_BACKOFF).
+    _anira_context_config_threads: (
+      _config: number,
+      outThreads: number,
+      outWait: number
+    ) => {
+      module.HEAPU32[outThreads >>> 2] = 0
+      module.HEAPU32[outWait >>> 2] = anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF
       return anira_status.ANIRA_OK
     },
     _anira_context_config_set_threads: () => anira_status.ANIRA_OK,
