@@ -237,8 +237,10 @@ public:
      * Pushes the input, registers the output demand, submits the block and collects the
      * results that have completed (Core::new_data_request(), which never waits) before
      * popping; a block that has not completed is delivered through the miss policy
-     * (set_miss_policy()) and counted as missing. What process() runs when the call does not
-     * wait (waits_by_ratio()), and what a _wait twin runs without an inference thread.
+     * (set_miss_policy()) and counted as missing. What a _wait twin runs without an inference
+     * thread. Loads the call's counts (load_call_counts()) and runs its body,
+     * process_nowait_loaded(), which process() runs on the counts it loaded when the call does
+     * not wait (waits_by_ratio()).
      *
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
@@ -268,6 +270,8 @@ public:
      * in flight is collected, this call's included. Either way a
      * chunk is waited for by Core::wait_for_chunk(), which re-checks that an inference thread
      * runs (Core::WaitOutcome::NoThread otherwise), unless `waiter` is the driver ratio's.
+     * Reads the clock, loads the call's counts (load_call_counts()) and runs its body,
+     * process_wait_loaded(), which process() runs on the counts it loaded when the call waits.
      *
      * @param inputs One tensor per input slot (see "The tensor stems")
      * @param outputs One tensor per output slot; the same tensor as the input for in place
@@ -316,8 +320,10 @@ public:
      * pops, without waiting. On a generator session (no streamable input) this is the pull
      * that drives inference: the requested number of samples on the reference output is added
      * to the demand and one inference is submitted per postprocess_output_size demanded
-     * samples, before results are collected. What pop_data() runs when the call does not wait
-     * (waits_by_ratio()), and what a _wait twin runs without an inference thread.
+     * samples, before results are collected. What a _wait twin runs without an inference
+     * thread. Loads the call's counts (load_call_counts(), the empty tensors on the input side)
+     * and runs its body, pop_data_nowait_loaded(), which pop_data() runs on the counts it loaded
+     * when the call does not wait (waits_by_ratio()).
      *
      * @param outputs One tensor per output slot (see "The tensor stems")
      * @param plans The plan table of the caller's lease, or NULL (see "The plan table")
@@ -339,7 +345,9 @@ public:
      * When the call waits (waits_by_ratio(): a resolved driver ratio above 0 and a Streamed
      * output requested) this is pop_data_wait() with ratio_budget(), the deadline counted from
      * the call's start, as the driver ratio's wait (Core::Waiter::DriverRatio), the outcome
-     * dropped; otherwise pop_data_nowait(), which reads no clock. The stem of
+     * dropped; otherwise pop_data_nowait(), which reads no clock. The call's counts are loaded
+     * once, at its top (load_call_counts()), for the wait decision and the stem's body
+     * (pop_data_wait_loaded(), pop_data_nowait_loaded()) alike. The stem of
      * anira_handler_pop_data and anira_handler_pop_data_multi.
      *
      * @param outputs One tensor per output slot (see "The tensor stems")
@@ -357,7 +365,8 @@ public:
      *
      * Registers the output demand (a generator is submitted here), then waits as
      * process_wait() does and pops. There is no input in a pop, so a BYPASS miss delivers
-     * zeros.
+     * zeros. Reads the clock, loads the call's counts (load_call_counts(), the empty tensors on
+     * the input side) and runs its body, pop_data_wait_loaded().
      *
      * @param outputs One tensor per output slot (see "The tensor stems")
      * @param budget How long to wait at most (duration::max() = without limit)
@@ -388,7 +397,9 @@ public:
      * call's block on the reference stream, the deadline counted from the call's start, as the
      * driver ratio's wait (Core::Waiter::DriverRatio: bounded by its deadline, whether an
      * inference thread is in its loop or not), the outcome dropped: the wait the latency was
-     * sized for. Otherwise it is process_nowait(), which reads no clock. The stem of
+     * sized for. Otherwise it is process_nowait(), which reads no clock. The call's counts are
+     * loaded once, at its top (load_call_counts()), for the wait decision and the stem's body
+     * (process_wait_loaded(), process_nowait_loaded()) alike. The stem of
      * anira_handler_process and anira_handler_process_multi; the tensors pass through as they
      * are.
      *
@@ -442,14 +453,15 @@ public:
      *   it is done and not collected yet), or this call shares its chunks (`share`, and the call
      *   can complete two hops or more, hops_formable()).
      *
-     * Loads the output counts of the call, and for a hybrid session the input counts.
+     * Reads the counts its entry loaded (load_call_counts(), at the top of process() and
+     * pop_data()); loads nothing.
      *
      * @param inputs One tensor per input slot, or NULL for a pop
      * @param outputs One tensor per output slot
      * @param share The call's sharing decision (shares_call(), read once by its entry)
      * @return Whether the call waits
      */
-    bool waits_by_ratio(const anira_tensor* inputs, const anira_tensor* outputs, bool share);
+    bool waits_by_ratio(const anira_tensor* inputs, const anira_tensor* outputs, bool share) const;
 
     /**
      * @brief Whether a call of this session shares its chunks with the inference threads: a
@@ -470,8 +482,8 @@ public:
      * An input-driven session: per Streamed input the samples its send ring holds and the call
      * pushes, in whole hops, the smallest count over the inputs (a pop pushes nothing and forms
      * nothing). A generator: the demand and the call's request on the reference output, in whole
-     * hops. The call forms fewer when the struct pool runs out. Reads the counts
-     * waits_by_ratio() loaded; no clock.
+     * hops. The call forms fewer when the struct pool runs out. Reads the counts the call's
+     * entry loaded (load_call_counts()); no clock.
      *
      * @param inputs One tensor per input slot, or NULL for a pop
      * @return The hops
@@ -847,6 +859,44 @@ private:
     static void load_counts(const anira_tensor* tensors,
                             const std::vector<SlotCopy>& slots,
                             std::vector<size_t>& counts) noexcept;
+
+    /// Loads both count arrays of one call (load_counts()), once per call: by process() and
+    /// pop_data() at their top, by the four stems a C entry calls directly, and by the deadline
+    /// pop. A pop passes the empty tensors as its inputs.
+    void load_call_counts(const anira_tensor* inputs, const anira_tensor* outputs) noexcept;
+
+    /// The body of process_nowait() over the counts the call loaded (load_call_counts()).
+    const size_t* process_nowait_loaded(const anira_tensor* inputs,
+                                        const anira_tensor* outputs,
+                                        const SessionElement::PlanTable* plans,
+                                        bool share);
+
+    /// The body of process_wait() over the counts the call loaded (load_call_counts()), its
+    /// finite budget counted from `start`, the clock its caller read before anything moved
+    /// (none for duration::max()).
+    const size_t* process_wait_loaded(const anira_tensor* inputs,
+                                      const anira_tensor* outputs,
+                                      std::chrono::steady_clock::duration budget,
+                                      Core::Deadline start,
+                                      Core::WaitOutcome& outcome,
+                                      const SessionElement::PlanTable* plans,
+                                      Core::Waiter waiter,
+                                      bool share);
+
+    /// The body of pop_data_nowait() over the counts the call loaded (load_call_counts()).
+    const size_t* pop_data_nowait_loaded(const anira_tensor* outputs,
+                                         const SessionElement::PlanTable* plans,
+                                         bool share);
+
+    /// The body of pop_data_wait() over the counts the call loaded (load_call_counts()), its
+    /// finite budget counted from `start`, as process_wait_loaded()'s.
+    const size_t* pop_data_wait_loaded(const anira_tensor* outputs,
+                                       std::chrono::steady_clock::duration budget,
+                                       Core::Deadline start,
+                                       Core::WaitOutcome& outcome,
+                                       const SessionElement::PlanTable* plans,
+                                       Core::Waiter waiter,
+                                       bool share);
 
     /// The arithmetic of ratio_budget() for a block of `block` elements of the reference stream.
     std::chrono::steady_clock::duration ratio_budget_of(double block) const noexcept;
