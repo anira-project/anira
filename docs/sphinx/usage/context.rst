@@ -120,7 +120,8 @@ probe's ``blocking`` shape, :ref:`contributing-backoff-probe`). The pickup is fr
 the dequeue after an idle gap; the overshoot is a driver-thread wait's past a completion 0.01 ms
 after the wait began, ``Core::wait_for_chunk`` itself under ``driver_wait`` ``SPIN_BACKOFF`` with
 the schedule (``BLOCKING`` for the blocking rows). CI's rows are run 50841701910 of
-``build_benchmark`` (1addebf5), the blocking (#302) rows run 50903905813 (9eaa551e), with
+``build_benchmark`` (1addebf5), the blocking (#302) rows run 50903905813 (9eaa551e; macOS its
+second attempt), with
 tanh-lib v0.8.0's scheduling of the inference threads
 (:ref:`usage-thread-scheduling`; the probe's own driving thread keeps
 ``QOS_CLASS_USER_INTERACTIVE`` on macOS, #255), and on Windows with the high-resolution timers
@@ -294,6 +295,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 79
      - 51
      - 0.42
+   * - macOS arm64 (CI)
+     - blocking (#302)
+     - 185
+     - 396
+     - 68
+     - 4.9
+     - 0.30
    * - Windows x86_64 (CI)
      - before
      - 521
@@ -399,12 +407,14 @@ What the numbers say beyond the choice:
   millisecond past its deadline (#282, above; :ref:`usage-driver-wait`).
 - **ANIRA_WAIT_BLOCKING since #302** (run 50903905813, the CI legs of the blocking (#302) rows):
   the spin in front of the semaphore ends a wait whose completion comes within it, 2 µs after
-  the wait began, 0.10 to 0.24 µs past the completion (p99), where the semaphore alone (the
-  probe's ``blocking:0:0``) took 6.5 to 23 µs. A completion 10 µs in ends 3.8 to 28 µs past it,
-  about as with the semaphore alone (3.8 to 36 µs). An idle thread picks a job up within 5.7 to
-  42 µs after 1 ms idle (p99), on Windows too, where the shipped schedule under
-  ``ANIRA_WAIT_SPIN_BACKOFF`` takes 0.50 to 0.54 ms, and costs 0.02 to 0.36 % of a core idle,
-  against 0.35 to 5.6 % for that schedule in the same run.
+  the wait began, 0.10 to 0.38 µs past the completion (p99), where the semaphore alone (the
+  probe's ``blocking:0:0``) took 6.5 to 37 µs. A completion 10 µs in ends 3.8 to 28 µs past it,
+  about as with the semaphore alone (3.8 to 72 µs). An idle thread picks a job up within 5.7 to
+  42 µs after 1 ms idle (p99) on Linux and on Windows, where the shipped schedule under
+  ``ANIRA_WAIT_SPIN_BACKOFF`` takes 0.50 to 0.54 ms. On macOS (three hardware threads) the p99
+  scatters from 68 to 400 µs over the idle gaps, against 146 to 598 µs for that schedule, with
+  medians of 26 to 39 µs against 40 to 111 µs. Idle, it costs 0.02 to 0.36 % of a core, against
+  0.35 to 5.6 % for that schedule in the same run.
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 6.8 to 9.7 % of a
   core (CI Linux x86_64), 2.3 to 2.9 % (arm64) and 6.4 to 7.8 % (macOS); with jobs 10 ms apart it
