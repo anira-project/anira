@@ -972,8 +972,8 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // capi::check_same_form); each request brings its own variant's count, the same value, and is
     // resolved and clamped as the session is. A hybrid session is a shared one plus the driver
     // thread's executor (below).
-    const bool one_at_a_time =
-        derived.m_stateful || !capi::uses_inference_threads(hard.m_execution);
+    const bool on_inference_threads = capi::uses_inference_threads(hard.m_execution);
+    const bool one_at_a_time = derived.m_stateful || !on_inference_threads;
     uint32_t num_instances = one_at_a_time ? 1U : bounds.m_max_instances;
     if (num_instances == ANIRA_INSTANCES_AUTO) { num_instances = resolved_auto; }
     for (engine::PlanRequest& request : requests) {
@@ -1015,7 +1015,7 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
         case ANIRA_EXECUTION_INLINE: break;
     }
     const double pickup_margin_ms =
-        capi::uses_inference_threads(hard.m_execution)
+        on_inference_threads
             ? scheduler::InferenceThread::worst_pickup_ms(
                   has_users_locked(state) ? state.m_core_config.m_wait : config.m_wait)
             : 0.0;
