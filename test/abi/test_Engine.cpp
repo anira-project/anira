@@ -4034,7 +4034,8 @@ TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
     EXPECT_DOUBLE_EQ(init.before_inference_ms, 0.0);
     EXPECT_DOUBLE_EQ(init.after_inference_ms, 0.0);
     EXPECT_EQ(init.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_NONE));
-    EXPECT_EQ(init.execution, static_cast<uint32_t>(ANIRA_EXECUTION_WORKER));
+    EXPECT_EQ(init.execution, static_cast<uint32_t>(ANIRA_EXECUTION_AUTO))
+        << "no plan: nothing resolved";
 
     const Context context;
     GainEngine gain;
