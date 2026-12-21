@@ -322,13 +322,10 @@ int64_t LatencyCalculator::burst_batches(const Timing& timing) {
 
 int64_t LatencyCalculator::inference_latency_numerator(const Timing& timing) {
     // tau: inference time in host blocks. p * (m+1) * tau == (m+1) * kappa * q. The pickup
-    // tau_mu delays every batch's end once.
-    double const tau = timing.tau();
-    double const tau_pickup = timing.tau_pickup();
+    // tau_mu delays every batch's end once (Timing::batch_end).
     int64_t best = std::numeric_limits<int64_t>::min();
     for (int64_t m = 0; m < k_max_batches; ++m) {
-        int64_t const d =
-            batch_delay((static_cast<double>(m + 1) * tau) + tau_pickup, timing.m_beta);
+        int64_t const d = batch_delay(timing.batch_end(m), timing.m_beta);
         best = std::max(best, timing.m_p * d - m * timing.m_n * timing.m_q);
         if (timing.m_batch_cap > 0) {
             if (m + 1 >= timing.m_batch_cap) { break; }
@@ -337,22 +334,18 @@ int64_t LatencyCalculator::inference_latency_numerator(const Timing& timing) {
         // Every later batch m' >= m + 1 satisfies rho d_m' - m' n <= rho max(0, (m'+1) tau +
         // tau_mu - beta + 1) - m' n, a bound that decreases in m' while kappa < n.
         auto const next = static_cast<double>(m + 1);
-        double const bound =
-            static_cast<double>(timing.m_p) *
-                std::max(0.0, ((next + 1.0) * tau) + tau_pickup - timing.m_beta + 1.0) -
-            next * static_cast<double>(timing.m_n * timing.m_q);
+        double const bound = static_cast<double>(timing.m_p) *
+                                 std::max(0.0, timing.batch_end(m + 1) - timing.m_beta + 1.0) -
+                             next * static_cast<double>(timing.m_n * timing.m_q);
         if (bound <= static_cast<double>(best)) { break; }
     }
     return best;
 }
 
 int64_t LatencyCalculator::num_structs(const Timing& timing) {
-    double const tau = timing.tau();
-    double const tau_pickup = timing.tau_pickup();
     int64_t best = std::numeric_limits<int64_t>::min();
     for (int64_t m = 0; m < k_max_batches; ++m) {
-        int64_t const d =
-            batch_delay((static_cast<double>(m + 1) * tau) + tau_pickup, timing.m_beta);
+        int64_t const d = batch_delay(timing.batch_end(m), timing.m_beta);
         best = std::max(best, ceil_div((d + 1) * timing.m_p, timing.m_q) - m * timing.m_n);
         if (timing.m_batch_cap > 0) {
             if (m + 1 >= timing.m_batch_cap) { break; }
@@ -362,7 +355,7 @@ int64_t LatencyCalculator::num_structs(const Timing& timing) {
         auto const next = static_cast<double>(m + 1);
         double const rho = static_cast<double>(timing.m_p) / static_cast<double>(timing.m_q);
         double const bound =
-            std::ceil(rho * std::max(1.0, ((next + 1.0) * tau) + tau_pickup - timing.m_beta + 2.0) -
+            std::ceil(rho * std::max(1.0, timing.batch_end(m + 1) - timing.m_beta + 2.0) -
                       k_ceil_epsilon) -
             next * static_cast<double>(timing.m_n);
         if (bound <= static_cast<double>(best)) { break; }

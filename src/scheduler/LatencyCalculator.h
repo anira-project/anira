@@ -620,6 +620,10 @@ private:
         double tau() const noexcept { return in_host_blocks(m_kappa); }
         /// The pickup in host blocks, @f$\tau_\mu@f$.
         double tau_pickup() const noexcept { return in_host_blocks(m_pickup); }
+        /// Batch @p m's end after its call in host blocks, @f$(m+1)\tau + \tau_\mu@f$.
+        double batch_end(int64_t m) const noexcept {
+            return (static_cast<double>(m + 1) * tau()) + tau_pickup();
+        }
     };
 
     /**
