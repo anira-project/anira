@@ -1172,18 +1172,15 @@ public:
     /// slowest plan's figure). The contract keeps what the user set. Control thread only, while
     /// no chunk of the session exists.
     double m_budget_ms;
-    /// What a hybrid session's sizing adds to m_budget_ms, in ms (Core::create_session; 0 for
-    /// every other execution): the longest an idle inference thread takes to pick up a ticket
-    /// under the pool's wait strategy (scheduler::InferenceThread::worst_pickup), so that a chunk
-    /// an inference thread runs is sized to be done m_budget_ms plus the margin after the call
-    /// that formed it. The latency term counts it once per inference (sizing_ms()): exact for a
-    /// call of one batch, conservative for more, whose later batches an inference thread picks
-    /// up without a wait. Control thread only, as m_budget_ms.
+    /// The pickup margin prepare() sizes a hybrid session for beside m_budget_ms, in ms
+    /// (Core::create_session; 0 for every other execution): the longest an idle inference thread
+    /// takes to pick up a ticket under the pool's wait strategy
+    /// (scheduler::InferenceThread::worst_pickup). A delay of a chunk's start, not part of its
+    /// inference time: the latency counts it once per call (LatencyCalculator's pickup, beside
+    /// its T, m_budget_ms), since an inference thread that picks up from idle starts its chunks
+    /// the margin late and one that is busy starts its next at once, and it moves no real-time
+    /// verdict of the stream. Control thread only, as m_budget_ms.
     double m_pickup_margin_ms = 0.0;
-
-    /// The inference time prepare() sizes the session for, in ms: m_budget_ms plus the pickup
-    /// margin (LatencyCalculator's T).
-    double sizing_ms() const noexcept { return m_budget_ms + m_pickup_margin_ms; }
 
     RtLatch m_rt_own;  ///< The session's own real-time latch: what m_rt points at when the
                        ///< constructor received no latch (a 2.x session); nothing reads its

@@ -872,10 +872,11 @@ namespace {
 /// finest stream of hop `finest`, every block counted in units of 1 / (2 finest) hops (an end may
 /// lie half a finest sample off the grid): the two ends and every whole sample of the finest stream
 /// (an even count of units) between them. A block of b hops completes c = ceil(b) hops in
-/// ceil(c / k) batches: the driver thread's share ceil(c / k) / b, and the delay
-/// max(0, ceil(ceil(c / k) kappa / b - beta)) calls (batch_delay's tolerance of 1e-6).
+/// ceil(c / k) batches: the driver thread's share (ceil(c / k) kappa + kappa_mu) / b, the pickup
+/// kappa_mu once per call, and the delay max(0, ceil(share - beta)) calls (batch_delay's tolerance
+/// of 1e-6).
 struct HybridBrute {
-    double m_factor = 0.0;
+    double m_share = 0.0;
     int64_t m_delay = 0;
 };
 
@@ -884,6 +885,7 @@ HybridBrute brute_hybrid(int64_t finest,
                          int64_t max_units,
                          int64_t parallel,
                          double kappa,
+                         double pickup,
                          double beta) {
     const int64_t per_hop = 2 * finest;
     HybridBrute brute;
@@ -891,9 +893,9 @@ HybridBrute brute_hybrid(int64_t finest,
         const int64_t chunks = (units + per_hop - 1) / per_hop;
         const int64_t batches = (chunks + parallel - 1) / parallel;  // ceil(c / k)
         const double block_hops = static_cast<double>(units) / static_cast<double>(per_hop);
-        const double share = static_cast<double>(batches) / block_hops;
-        brute.m_factor = std::max(brute.m_factor, share);
-        const double remaining = (share * kappa) - beta;
+        const double share = ((static_cast<double>(batches) * kappa) + pickup) / block_hops;
+        brute.m_share = std::max(brute.m_share, share);
+        const double remaining = share - beta;
         const int64_t delay =
             remaining <= 1e-6 ? 0 : static_cast<int64_t>(std::ceil(remaining - 1e-6));
         brute.m_delay = std::max(brute.m_delay, delay);
@@ -910,13 +912,16 @@ HybridBrute brute_hybrid(int64_t finest,
 // Hybrid's block walk counts a range's blocks as the inline load does: the two ends as they are
 // and every whole sample of the finest stream between them (the largest hop), so a reference
 // stream of few samples per hop beside a finest one of many is not undercounted. The share
-// (hybrid_load_factor) and the delay (hybrid_delay) equal the brute force over that grid for
+// (hybrid_driver_share) and the delay (hybrid_delay) equal the brute force over that grid for
 // reference hops 1, 2 and 3 beside finest hops from the reference's own to 9, ends on the grid and
-// half a finest sample off it, ranges up to four hops, k = 2 and 4, two inference times. Through
+// half a finest sample off it, ranges up to four hops, k = 2 and 4, two inference times, and
+// pickups of none, 0.3 and 1.4 hop periods, once per call: a pickup weighs more in a smaller
+// block, so the worst block moves towards the smallest one of its stretch's first blocks. Through
 // the contract: a latent input of hop 1 beside an audio output of hop 2048, a range from 2 to 3
 // latent samples, k = 2. The first block past two hops is one audio sample more, 2 + 1/2048 hops,
-// three hops in two batches: a share of 2 * 2048 / 4097, and at an inference time of 0.7 hop
-// periods a delay of one call. Whole latent samples alone (2 and 3) give 2/3 and none.
+// three hops in two batches: a share of 2 * 2048 / 4097 per hop period of inference time, and at
+// an inference time of 0.7 hop periods a delay of one call. Whole latent samples alone (2 and 3)
+// give 2/3 and none.
 TEST(LatencyCalculatorHybrid, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
     constexpr double k_rate = 1000.0;  // a time of kappa * hop ms is kappa hop periods
     constexpr double k_beta = 0.5;
@@ -932,22 +937,35 @@ TEST(LatencyCalculatorHybrid, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
                     hard.m_host_block_min = static_cast<double>(min_units) * unit;
                     for (const uint32_t parallel : {2U, 4U}) {
                         for (const double kappa : {0.7, 1.9}) {
-                            const HybridBrute brute =
-                                brute_hybrid(finest, min_units, max_units, parallel, kappa, k_beta);
-                            ASSERT_DOUBLE_EQ(
-                                LatencyCalculator::hybrid_load_factor(derived, hard, parallel),
-                                brute.m_factor)
-                                << "hop " << hop << ", finest " << finest << ", " << min_units
-                                << " to " << max_units << " half samples, k " << parallel;
-                            ASSERT_EQ(
-                                LatencyCalculator::hybrid_delay(derived,
-                                                                hard,
-                                                                parallel,
-                                                                kappa * static_cast<double>(hop)),
-                                brute.m_delay)
-                                << "hop " << hop << ", finest " << finest << ", " << min_units
-                                << " to " << max_units << " half samples, k " << parallel
-                                << ", kappa " << kappa;
+                            for (const double pickup : {0.0, 0.3, 1.4}) {
+                                const HybridBrute brute = brute_hybrid(finest,
+                                                                       min_units,
+                                                                       max_units,
+                                                                       parallel,
+                                                                       kappa,
+                                                                       pickup,
+                                                                       k_beta);
+                                const double time_ms = kappa * static_cast<double>(hop);
+                                const double pickup_ms = pickup * static_cast<double>(hop);
+                                ASSERT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(derived,
+                                                                                        hard,
+                                                                                        parallel,
+                                                                                        time_ms,
+                                                                                        pickup_ms),
+                                                 brute.m_share)
+                                    << "hop " << hop << ", finest " << finest << ", " << min_units
+                                    << " to " << max_units << " half samples, k " << parallel
+                                    << ", kappa " << kappa << ", pickup " << pickup;
+                                ASSERT_EQ(LatencyCalculator::hybrid_delay(derived,
+                                                                          hard,
+                                                                          parallel,
+                                                                          time_ms,
+                                                                          pickup_ms),
+                                          brute.m_delay)
+                                    << "hop " << hop << ", finest " << finest << ", " << min_units
+                                    << " to " << max_units << " half samples, k " << parallel
+                                    << ", kappa " << kappa << ", pickup " << pickup;
+                            }
                         }
                     }
                 }
@@ -958,10 +976,11 @@ TEST(LatencyCalculatorHybrid, ARangesBlocksAreWholeSamplesOfTheFinestStream) {
     const double latent_rate = 48000.0 / 2048.0;
     capi::HardContract hard = hard_contract(3.0, latent_rate, 5.0, k_beta);
     hard.m_host_block_min = 2.0;
-    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_load_factor(latent_audio, hard, 2),
+    const double hop_period_ms = 1000.0 / latent_rate;
+    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(latent_audio, hard, 2, hop_period_ms),
                      2.0 * 2048.0 / 4097.0)
         << "the block one audio sample past two hops, not 2/3 from whole latent samples";
-    const double kappa_ms = 0.7 * 1000.0 / latent_rate;
+    const double kappa_ms = 0.7 * hop_period_ms;
     EXPECT_EQ(LatencyCalculator::hybrid_delay(latent_audio, hard, 2, kappa_ms), 1)
         << "0.70 * 2048 / 4097 * 2 - 0.5 above 0; whole latent samples give none";
 }
@@ -1119,14 +1138,32 @@ TEST(LatencyCalculatorStep, StepOneIsTheGridWithoutAStepWhereTheAnchorIsTheFines
                     << "hop " << hop << ", blocks " << block_min << " to " << block_max;
                 for (const uint32_t parallel : {1U, 2U, 4U}) {
                     for (const double time_ms : {0.01, 1.0, 7.5, 30.0}) {
-                        ASSERT_EQ(
-                            LatencyCalculator::hybrid_delay(derived, step_one, parallel, time_ms),
-                            LatencyCalculator::hybrid_delay(derived, unset, parallel, time_ms))
-                            << "hop " << hop << ", blocks " << block_min << " to " << block_max
-                            << ", k " << parallel << ", " << time_ms << " ms";
+                        for (const double pickup_ms : {0.0, 0.1}) {
+                            ASSERT_EQ(LatencyCalculator::hybrid_delay(derived,
+                                                                      step_one,
+                                                                      parallel,
+                                                                      time_ms,
+                                                                      pickup_ms),
+                                      LatencyCalculator::hybrid_delay(derived,
+                                                                      unset,
+                                                                      parallel,
+                                                                      time_ms,
+                                                                      pickup_ms))
+                                << "hop " << hop << ", blocks " << block_min << " to " << block_max
+                                << ", k " << parallel << ", " << time_ms << " ms, " << pickup_ms
+                                << " ms pickup";
+                            ASSERT_EQ(LatencyCalculator::hybrid_driver_share(derived,
+                                                                             step_one,
+                                                                             parallel,
+                                                                             time_ms,
+                                                                             pickup_ms),
+                                      LatencyCalculator::hybrid_driver_share(derived,
+                                                                             unset,
+                                                                             parallel,
+                                                                             time_ms,
+                                                                             pickup_ms));
+                        }
                     }
-                    ASSERT_EQ(LatencyCalculator::hybrid_load_factor(derived, step_one, parallel),
-                              LatencyCalculator::hybrid_load_factor(derived, unset, parallel));
                 }
                 ++ranges;
             }
@@ -1406,10 +1443,10 @@ TEST(LatencyCalculatorStep, EndsOfOneBlockAreTheFixedContract) {
             EXPECT_EQ(b.get_synced_output_latencies(), a.get_synced_output_latencies());
             EXPECT_EQ(b.get_num_structs(), a.get_num_structs());
             EXPECT_EQ(b.get_latency_hops_smaller_buffers(), a.get_latency_hops_smaller_buffers());
-            EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, close, n + 1, 30.0),
-                      LatencyCalculator::hybrid_delay(derived, fixed, n + 1, 30.0));
-            EXPECT_EQ(LatencyCalculator::hybrid_load_factor(derived, close, n + 1),
-                      LatencyCalculator::hybrid_load_factor(derived, fixed, n + 1));
+            EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, close, n + 1, 30.0, 0.1),
+                      LatencyCalculator::hybrid_delay(derived, fixed, n + 1, 30.0, 0.1));
+            EXPECT_EQ(LatencyCalculator::hybrid_driver_share(derived, close, n + 1, 30.0, 0.1),
+                      LatencyCalculator::hybrid_driver_share(derived, fixed, n + 1, 30.0, 0.1));
         }
         EXPECT_EQ(LatencyCalculator::inline_load_factor(derived, close),
                   LatencyCalculator::inline_load_factor(derived, fixed));
@@ -1432,10 +1469,10 @@ TEST(LatencyCalculatorStep, EndsOfOneBlockAreTheFixedContract) {
         EXPECT_GT(LatencyCalculator(derived, whole_samples, n).get_synced_output_latencies()[0],
                   a.get_synced_output_latencies()[0])
             << "the whole-sample grid asks more here: the case tells the two apart";
-        EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, close_far, n + 1, 30.0),
-                  LatencyCalculator::hybrid_delay(derived, fixed_far, n + 1, 30.0));
-        EXPECT_EQ(LatencyCalculator::hybrid_load_factor(derived, close_far, n + 1),
-                  LatencyCalculator::hybrid_load_factor(derived, fixed_far, n + 1));
+        EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, close_far, n + 1, 30.0, 0.1),
+                  LatencyCalculator::hybrid_delay(derived, fixed_far, n + 1, 30.0, 0.1));
+        EXPECT_EQ(LatencyCalculator::hybrid_driver_share(derived, close_far, n + 1, 30.0, 0.1),
+                  LatencyCalculator::hybrid_driver_share(derived, fixed_far, n + 1, 30.0, 0.1));
     }
     EXPECT_EQ(LatencyCalculator::inline_load_factor(derived, close_far),
               LatencyCalculator::inline_load_factor(derived, fixed_far));
@@ -1443,9 +1480,10 @@ TEST(LatencyCalculatorStep, EndsOfOneBlockAreTheFixedContract) {
 
 // The walk's cost over the widest grid a step allows: blocks from 1/2047 to 512 frames by 2^-20
 // of a frame (2^20 * 2047 units per hop, about 5.4e8 blocks an enumeration would visit). The
-// inline load and hybrid's two figures for k = 1 to 4 take a handful of the walk's visits (the
-// test seam LatencyCalculator::walk_visits), and the smallest block decides: 2047 hops of work per
-// hop of time, a load of 2047.
+// inline load and hybrid's two figures for k = 1 to 4, with and without a pickup, take a handful
+// of the walk's visits (the test seam LatencyCalculator::walk_visits), and the smallest block
+// decides: 2047 hops of work per hop of time, a load of 2047, and a share of 2047 inference times
+// and pickups.
 TEST(LatencyCalculatorStep, TheWalkOverTheWidestGridTakesAFewVisits) {
     const capi::Derived derived = streams({1}, {1});
     const capi::HardContract widest =
@@ -1455,13 +1493,24 @@ TEST(LatencyCalculatorStep, TheWalkOverTheWidestGridTakesAFewVisits) {
     EXPECT_EQ(grid.value_or(LatencyCalculator::BlockGrid{}).m_hop, int64_t{1048576} * 2047);
     const uint64_t before = LatencyCalculator::walk_visits();
     EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, widest), 2047.0);
+    const double hop_period_ms = 1000.0 * 2048.0 / 48000.0;
     for (const uint32_t k : {1U, 2U, 3U, 4U}) {
-        EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_load_factor(derived, widest, k), 2047.0) << k;
-        const double kappa = LatencyCalculator::hop_periods(derived, widest, 0.01);
-        const auto delay = static_cast<int64_t>(std::ceil((2047.0 * kappa) - 0.5 - 1e-6));
-        EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, widest, k, 0.01),
-                  std::max<int64_t>(delay, 0))
+        EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(derived, widest, k, hop_period_ms),
+                         2047.0)
             << k;
+        for (const double pickup_ms : {0.0, 0.004}) {
+            const double kappa = LatencyCalculator::hop_periods(derived, widest, 0.01);
+            const double pickup = LatencyCalculator::hop_periods(derived, widest, pickup_ms);
+            EXPECT_DOUBLE_EQ(
+                LatencyCalculator::hybrid_driver_share(derived, widest, k, 0.01, pickup_ms),
+                2047.0 * (kappa + pickup))
+                << k;
+            const auto delay =
+                static_cast<int64_t>(std::ceil((2047.0 * (kappa + pickup)) - 0.5 - 1e-6));
+            EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, widest, k, 0.01, pickup_ms),
+                      std::max<int64_t>(delay, 0))
+                << k << ", " << pickup_ms << " ms pickup";
+        }
     }
     // A build with tests counts (the library gets ANIRA_TEST_SEAMS with them): every figure's ends
     // and walk, a few blocks a call.
@@ -1500,9 +1549,12 @@ TEST(LatencyCalculatorStep, AGridItCannotRepresentIsRefused) {
 }
 
 // Hybrid's walk over the first block past each multiple of k hops against the enumeration of every
-// block between the ends, in exact integers: a declared step's progressions (steps below, at and
-// beyond k hops, ends on and off them) and, without a step, the finest stream's whole samples
-// beside a reference stream of fewer per hop; k from 1 to 4, a few inference times and ratios.
+// block between the ends: a declared step's progressions (steps below, at and beyond k hops, ends
+// on and off them) and, without a step, the finest stream's whole samples beside a reference
+// stream of fewer per hop; k from 1 to 4, a few inference times and pickups. The share of an
+// inference time of one hop period without a pickup is the integers' ceil(c / k) R / b; a pickup,
+// once per call, weighs more in a smaller block, so an earlier stretch's first block than the
+// integers' may decide, and the walk finds it.
 TEST(LatencyCalculatorStep, HybridsWalkIsTheEnumerationOfEveryBlock) {
     size_t checked = 0;
     for (const int64_t hop : {1, 2, 3}) {
@@ -1522,6 +1574,22 @@ TEST(LatencyCalculatorStep, HybridsWalkIsTheEnumerationOfEveryBlock) {
                                               .m_last = last};
                         for (const uint32_t k : {1U, 2U, 4U}) {
                             const auto ki = static_cast<int64_t>(k);
+                            const capi::HardContract hard = range.contract(48000.0, 5.0, 0.5);
+                            // The share of every block, (ceil(c / k) kappa + kappa_mu) R / b, the
+                            // largest.
+                            const auto enumerated = [&](double kappa, double pickup) {
+                                double share = 0.0;
+                                for (const int64_t block : range.blocks()) {
+                                    const int64_t chunks = (block + per_hop - 1) / per_hop;
+                                    const int64_t batches = (chunks + ki - 1) / ki;
+                                    share =
+                                        std::max(share,
+                                                 ((static_cast<double>(batches) * kappa) + pickup) *
+                                                     static_cast<double>(per_hop) /
+                                                     static_cast<double>(block));
+                                }
+                                return share;
+                            };
                             double load = 0.0;
                             for (const int64_t block : range.blocks()) {
                                 const int64_t chunks = (block + per_hop - 1) / per_hop;
@@ -1530,24 +1598,39 @@ TEST(LatencyCalculatorStep, HybridsWalkIsTheEnumerationOfEveryBlock) {
                                                 static_cast<double>(batches * per_hop) /
                                                     static_cast<double>(block));
                             }
-                            const capi::HardContract hard = range.contract(48000.0, 5.0, 0.5);
-                            ASSERT_DOUBLE_EQ(
-                                LatencyCalculator::hybrid_load_factor(derived, hard, k),
-                                load)
+                            ASSERT_DOUBLE_EQ(enumerated(1.0, 0.0), load)
                                 << range.describe() << ", k " << k;
                             for (const double time_ms : {0.01, 0.3, 2.0}) {
-                                // The delay is the batch delay of the largest share times kappa.
-                                const double kappa =
-                                    LatencyCalculator::hop_periods(derived, hard, time_ms);
-                                const double remaining = (kappa * load) - 0.5;
-                                const int64_t delay =
-                                    remaining <= 1e-6
-                                        ? 0
-                                        : static_cast<int64_t>(std::ceil(remaining - 1e-6));
-                                ASSERT_EQ(
-                                    LatencyCalculator::hybrid_delay(derived, hard, k, time_ms),
-                                    delay)
-                                    << range.describe() << ", k " << k << ", " << time_ms << " ms";
+                                for (const double pickup_ms : {0.0, 0.004, 0.05}) {
+                                    const double kappa =
+                                        LatencyCalculator::hop_periods(derived, hard, time_ms);
+                                    const double pickup =
+                                        LatencyCalculator::hop_periods(derived, hard, pickup_ms);
+                                    const double share = enumerated(kappa, pickup);
+                                    ASSERT_DOUBLE_EQ(
+                                        LatencyCalculator::hybrid_driver_share(derived,
+                                                                               hard,
+                                                                               k,
+                                                                               time_ms,
+                                                                               pickup_ms),
+                                        share)
+                                        << range.describe() << ", k " << k << ", " << time_ms
+                                        << " ms, " << pickup_ms << " ms pickup";
+                                    // The delay is the batch delay of the largest share.
+                                    const double remaining = share - 0.5;
+                                    const int64_t delay =
+                                        remaining <= 1e-6
+                                            ? 0
+                                            : static_cast<int64_t>(std::ceil(remaining - 1e-6));
+                                    ASSERT_EQ(LatencyCalculator::hybrid_delay(derived,
+                                                                              hard,
+                                                                              k,
+                                                                              time_ms,
+                                                                              pickup_ms),
+                                              delay)
+                                        << range.describe() << ", k " << k << ", " << time_ms
+                                        << " ms, " << pickup_ms << " ms pickup";
+                                }
                             }
                             ++checked;
                         }
@@ -1558,20 +1641,105 @@ TEST(LatencyCalculatorStep, HybridsWalkIsTheEnumerationOfEveryBlock) {
     }
     EXPECT_GT(checked, 1000u);
     // Without a step: a latent reference of hop 1 beside audio of hop 2048, a range from 3/4 to 7/2
-    // frames, k = 2: the walk against every whole audio sample between the ends.
+    // frames, k = 2: the walk against every whole audio sample between the ends, at an inference
+    // time of one hop period without a pickup and with one of 0.4 hop periods.
     const capi::Derived latent = streams({1}, {2048});
     const capi::HardContract range = step_contract(0.75, 3.5, 0.0, 48000.0 / 2048.0, 5.0, 0.5);
-    double load = 0.0;
-    for (const double end : {0.75, 3.5}) {
-        const auto chunks = static_cast<int64_t>(std::ceil(end - 1e-9));
-        const int64_t batches = (chunks + 1) / 2;
-        load = std::max(load, static_cast<double>(batches) / end);
+    const double hop_period_ms = 1000.0 * 2048.0 / 48000.0;
+    for (const double pickup : {0.0, 0.4}) {
+        double share = 0.0;
+        for (const double end : {0.75, 3.5}) {
+            const auto chunks = static_cast<int64_t>(std::ceil(end - 1e-9));
+            const int64_t batches = (chunks + 1) / 2;
+            share = std::max(share, (static_cast<double>(batches) + pickup) / end);
+        }
+        for (int64_t sample = 1536; sample <= 7168; ++sample) {
+            const int64_t batches = ((sample + 2047) / 2048 + 1) / 2;
+            share = std::max(
+                share,
+                (static_cast<double>(batches) + pickup) * 2048.0 / static_cast<double>(sample));
+        }
+        EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(latent,
+                                                                range,
+                                                                2,
+                                                                hop_period_ms,
+                                                                pickup * hop_period_ms),
+                         share)
+            << pickup;
     }
-    for (int64_t sample = 1536; sample <= 7168; ++sample) {
-        const int64_t batches = ((sample + 2047) / 2048 + 1) / 2;
-        load = std::max(load, static_cast<double>(batches * 2048) / static_cast<double>(sample));
+}
+
+// The pickup, once per call, weighs more in a smaller block, so the block that decides hybrid's
+// share with it is not always the one that decides without it: the walk counts each stretch's
+// inference time and every block's pickup (largest_share's two weights). Against the enumeration of
+// every block of a step's range over hop 1 in quarter samples, ranges that start at and around a
+// multiple of k hops (whose later stretches come closer to their edges), k = 1, 2 and 4, three
+// inference times and four pickups. The cases include ones the candidates of the walk without the
+// pickup (the two ends and the block of the largest share without it) would undercount.
+TEST(LatencyCalculatorStep, HybridsWalkCountsThePickupOncePerCall) {
+    const capi::Derived derived = streams({1}, {1});
+    constexpr int64_t k_units = 4;  // quarter samples, four units per hop
+    size_t checked = 0;
+    size_t undercounted_without = 0;
+    for (int64_t first = 1; first <= 96; ++first) {
+        for (const int64_t step : {3, 5, 7, 13}) {
+            for (const int64_t steps : {6, 12}) {
+                const StepRange range{.m_hop = 1,
+                                      .m_units = k_units,
+                                      .m_first = first,
+                                      .m_step = step,
+                                      .m_last = first + (steps * step) + 1};
+                const std::vector<int64_t> blocks = range.blocks();
+                for (const uint32_t k : {1U, 2U, 4U}) {
+                    const auto ki = static_cast<int64_t>(k);
+                    const auto batches_of = [ki](int64_t block) {
+                        return (((block + k_units - 1) / k_units) + ki - 1) / ki;
+                    };
+                    // The block of the largest share without a pickup, the first of equal ones,
+                    // in exact integers: batches * units / block.
+                    int64_t plain = blocks.front();
+                    for (const int64_t block : blocks) {
+                        if (batches_of(block) * plain > batches_of(plain) * block) {
+                            plain = block;
+                        }
+                    }
+                    for (const int64_t kappa_sixteenths : {4, 10, 25}) {
+                        for (const int64_t pickup_sixteenths : {1, 7, 28, 31}) {
+                            // At 1000 samples per second over hop 1 a time of x ms is x hop
+                            // periods.
+                            const double kappa = static_cast<double>(kappa_sixteenths) / 16.0;
+                            const double pickup = static_cast<double>(pickup_sixteenths) / 16.0;
+                            const auto share_of = [&](int64_t block) {
+                                return ((static_cast<double>(batches_of(block)) * kappa) + pickup) *
+                                       static_cast<double>(k_units) / static_cast<double>(block);
+                            };
+                            double share = 0.0;
+                            for (const int64_t block : blocks) {
+                                share = std::max(share, share_of(block));
+                            }
+                            const double without = std::max({share_of(blocks.front()),
+                                                             share_of(blocks.back()),
+                                                             share_of(plain)});
+                            if (without < share * (1.0 - 1e-12)) { ++undercounted_without; }
+                            const capi::HardContract hard = range.contract(1000.0, kappa, 0.5);
+                            ASSERT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(derived,
+                                                                                    hard,
+                                                                                    k,
+                                                                                    kappa,
+                                                                                    pickup),
+                                             share)
+                                << range.describe() << ", k " << k << ", kappa " << kappa
+                                << ", pickup " << pickup;
+                            ++checked;
+                        }
+                    }
+                }
+            }
+        }
     }
-    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_load_factor(latent, range, 2), load);
+    EXPECT_GT(checked, 10000u);
+    EXPECT_GT(undercounted_without, 10u)
+        << "the cases must include shares the walk without the pickup would undercount";
 }
 
 // The inline load under a step against the brute force over every block of the step, in exact
@@ -1637,7 +1805,7 @@ TEST(LatencyCalculatorStep, TheInlineLoadCountsEveryBlockOfTheStep) {
 }
 
 // Hybrid execution's delay and the driver thread's share under a step against the brute force over
-// every block of the step, each as a fixed contract's one block.
+// every block of the step, each as a fixed contract's one block, without a pickup and with one.
 TEST(LatencyCalculatorStep, HybridCountsEveryBlockOfTheStep) {
     const std::vector<StepRange> ranges{
         {.m_hop = 1, .m_units = 2048, .m_first = 1, .m_step = 1, .m_last = 4096},
@@ -1649,28 +1817,49 @@ TEST(LatencyCalculatorStep, HybridCountsEveryBlockOfTheStep) {
         const capi::Derived derived = streams({range.m_hop}, {range.m_hop});
         for (const double ratio : {0.0, 0.5, 1.0}) {
             for (const uint32_t parallel : {1U, 2U, 4U}) {
-                for (const double time_ms : {0.05, 1.0, 5.0, 30.0}) {
+                for (const auto [time_ms, pickup_ms] : {std::pair<double, double>{0.05, 0.0},
+                                                        {1.0, 0.0},
+                                                        {5.0, 0.0},
+                                                        {30.0, 0.0},
+                                                        {0.05, 0.1},
+                                                        {1.0, 0.1},
+                                                        {5.0, 0.5}}) {
                     const double rate = 48000.0;
                     int64_t delay = 0;
-                    double load = 0.0;
+                    double share = 0.0;
                     for (const int64_t block : range.blocks()) {
                         const capi::HardContract fixed =
                             hard_contract(range.samples(block), rate, time_ms, ratio);
-                        delay = std::max(
-                            delay,
-                            LatencyCalculator::hybrid_delay(derived, fixed, parallel, time_ms));
-                        load = std::max(
-                            load,
-                            LatencyCalculator::hybrid_load_factor(derived, fixed, parallel));
+                        delay = std::max(delay,
+                                         LatencyCalculator::hybrid_delay(derived,
+                                                                         fixed,
+                                                                         parallel,
+                                                                         time_ms,
+                                                                         pickup_ms));
+                        share = std::max(share,
+                                         LatencyCalculator::hybrid_driver_share(derived,
+                                                                                fixed,
+                                                                                parallel,
+                                                                                time_ms,
+                                                                                pickup_ms));
                     }
                     const capi::HardContract stepped = range.contract(rate, time_ms, ratio);
-                    EXPECT_EQ(LatencyCalculator::hybrid_delay(derived, stepped, parallel, time_ms),
+                    EXPECT_EQ(LatencyCalculator::hybrid_delay(derived,
+                                                              stepped,
+                                                              parallel,
+                                                              time_ms,
+                                                              pickup_ms),
                               delay)
-                        << range.describe() << ", k " << parallel << ", " << time_ms << " ms";
-                    EXPECT_DOUBLE_EQ(
-                        LatencyCalculator::hybrid_load_factor(derived, stepped, parallel),
-                        load)
-                        << range.describe() << ", k " << parallel;
+                        << range.describe() << ", k " << parallel << ", " << time_ms << " ms, "
+                        << pickup_ms << " ms pickup";
+                    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(derived,
+                                                                            stepped,
+                                                                            parallel,
+                                                                            time_ms,
+                                                                            pickup_ms),
+                                     share)
+                        << range.describe() << ", k " << parallel << ", " << time_ms << " ms, "
+                        << pickup_ms << " ms pickup";
                 }
             }
         }

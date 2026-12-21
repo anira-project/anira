@@ -2589,34 +2589,23 @@ int verdict_rank(anira_rt_verdict verdict) {
     }
 }
 
-// The driver thread's share of a block under hybrid execution for a plan of real-time factor
-// `rt_factor`: the largest share of a host block's period its ceil(c / k) inferences of a call
-// take on the driver thread when every inference thread takes its chunk, over every block of the
-// contract's range (LatencyCalculator::hybrid_load_factor), each inference counted with the
-// pickup margin `pickup_ms` as the session's sizing counts it (SessionElement::sizing_ms): an
-// inference thread that is slow to wake leaves the driver thread more chunks meanwhile.
-double hybrid_share_of(double rt_factor,
-                       const anira::capi::Derived& form,
-                       const anira::capi::HardContract& hard,
-                       uint32_t parallel,
-                       double pickup_ms) {
-    const double sized = rt_factor + anira::LatencyCalculator::hop_periods(form, hard, pickup_ms);
-    return sized * anira::LatencyCalculator::hybrid_load_factor(form, hard, parallel);
-}
-
-// The verdict of a measured hybrid plan: the worse of a worker's verdict of its k parallel
-// inferences (rt_verdict_of: the stream keeps up) and the inline verdict of the driver thread's
-// share against the resolved driver ratio (inline_verdict_of over hybrid_share_of, the pickup
-// margin `pickup_ms` in it: the host's callback keeps up).
-anira_rt_verdict hybrid_verdict_of(double rt_factor,
+// The verdict of a measured hybrid plan of inference time `time_ms`: the worse of a worker's
+// verdict of its k parallel inferences (rt_verdict_of over the time's real-time factor: the
+// stream keeps up) and the inline verdict of the driver thread's share against the resolved
+// driver ratio (inline_verdict_of over LatencyCalculator::hybrid_driver_share: the share of a
+// host block's period from a call's start to its last batch's end, its ceil(c / k) inferences on
+// the driver thread when every inference thread takes its chunk and the pickup margin
+// `pickup_ms` once, over every block of the contract's range: the host's callback keeps up).
+anira_rt_verdict hybrid_verdict_of(double time_ms,
                                    const anira::capi::Derived& form,
                                    const anira::capi::HardContract& hard,
                                    uint32_t parallel,
                                    double pickup_ms) {
-    const anira_rt_verdict worker = rt_verdict_of(rt_factor, parallel);
-    const anira_rt_verdict driver =
-        inline_verdict_of(hybrid_share_of(rt_factor, form, hard, parallel, pickup_ms),
-                          hard.m_driver_ratio);
+    const anira_rt_verdict worker =
+        rt_verdict_of(anira::LatencyCalculator::hop_periods(form, hard, time_ms), parallel);
+    const anira_rt_verdict driver = inline_verdict_of(
+        anira::LatencyCalculator::hybrid_driver_share(form, hard, parallel, time_ms, pickup_ms),
+        hard.m_driver_ratio);
     return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
 }
 
@@ -2672,8 +2661,11 @@ void set_real_time(anira_plan_info& info,
                                   hard.m_driver_ratio));
             break;
         case ANIRA_EXECUTION_HYBRID:
-            info.rt_verdict = static_cast<uint32_t>(
-                hybrid_verdict_of(info.rt_factor, derived, hard, info.rt_parallel, pickup_ms));
+            info.rt_verdict = static_cast<uint32_t>(hybrid_verdict_of(figure->m_measured_ms,
+                                                                      derived,
+                                                                      hard,
+                                                                      info.rt_parallel,
+                                                                      pickup_ms));
             break;
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
@@ -3013,7 +3005,7 @@ const char* rt_verdict_word(uint32_t verdict) {
 // instead, which the verdict reads; for a hybrid plan the two loads its verdict reads (the load of
 // its k parallel inferences and the driver thread's share against the driver ratio,
 // hybrid_verdict_of) beside the mode, the largest delay of a call's batch in calls
-// (LatencyCalculator::hybrid_delay, the pickup margin `pickup_ms` in its time) and the inline
+// (LatencyCalculator::hybrid_delay, the pickup margin `pickup_ms` once per call) and the inline
 // load, what the driver thread takes when no inference thread is free. Info, and Warning for a
 // marginal or not real-time plan, so that a default run (log level Warning) shows the problem
 // without reading the report. `subject` names the entry and the plan in front of the record,
@@ -3047,22 +3039,27 @@ void log_plan_measurement(const std::string& subject,
             break;
         case ANIRA_EXECUTION_HYBRID: {
             // The larger of the load of the plan's parallel inferences and the driver thread's
-            // share; the share decides where its verdict is not better than the inferences'.
+            // share; the share decides where its verdict is not better than the inferences'. Both
+            // of the time the real-time factor is of, the share with the pickup once per call.
+            const double time_ms =
+                info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
             const double worker_load = info.rt_factor / static_cast<double>(info.rt_parallel);
             const double driver_share =
-                hybrid_share_of(info.rt_factor, form, hard, info.rt_parallel, pickup_ms);
+                anira::LatencyCalculator::hybrid_driver_share(form,
+                                                              hard,
+                                                              info.rt_parallel,
+                                                              time_ms,
+                                                              pickup_ms);
             load = std::max(worker_load, driver_share);
             callback_decides = verdict_rank(inline_verdict_of(driver_share, hard.m_driver_ratio)) >=
                                verdict_rank(rt_verdict_of(info.rt_factor, info.rt_parallel));
-            const double time_ms =
-                info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
             static_cast<void>(std::snprintf(
                 factor.data(),
                 factor.size(),
                 "real-time factor %.2f of %u parallel inferences, execution hybrid (load %.2f; "
                 "the driver thread's share %.2f against the driver ratio %.2f; a call's batch "
-                "collected up to %lld calls later, an inference thread's pickup of %.3f ms "
-                "included; inline load %.2f, the driver thread alone)",
+                "collected up to %lld calls later, an idle inference thread's pickup of %.3f ms "
+                "counted once; inline load %.2f, the driver thread alone)",
                 info.rt_factor,
                 info.rt_parallel,
                 worker_load,
@@ -3071,7 +3068,8 @@ void log_plan_measurement(const std::string& subject,
                 static_cast<long long>(anira::LatencyCalculator::hybrid_delay(form,
                                                                               hard,
                                                                               info.rt_parallel,
-                                                                              time_ms + pickup_ms)),
+                                                                              time_ms,
+                                                                              pickup_ms)),
                 pickup_ms,
                 inline_load_of(info.rt_factor, form, hard)));
             break;
@@ -3293,7 +3291,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                     anira::LatencyCalculator::hybrid_delay(handler.m_derived,
                                                            hard,
                                                            session.m_num_instances,
-                                                           session.sizing_ms())),
+                                                           session.m_budget_ms,
+                                                           session.m_pickup_margin_ms)),
                 session.m_pickup_margin_ms));
             mode = words.data();
             break;
@@ -3302,9 +3301,10 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
         case ANIRA_EXECUTION_WORKER: break;
     }
-    // The hop periods the session is sized for: the budget, and a hybrid session's pickup margin.
+    // The hop periods of the budget the session is sized for: the calculator's feasibility. The
+    // pickup margin delays a job's start and costs no throughput.
     const double kappa =
-        anira::LatencyCalculator::hop_periods(handler.m_derived, hard, session.sizing_ms());
+        anira::LatencyCalculator::hop_periods(handler.m_derived, hard, session.m_budget_ms);
     if (kappa >= static_cast<double>(std::max<uint32_t>(session.m_num_instances, 1))) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_prepare: %sbudget %.3f ms, %s: %s; the pool cannot keep "
@@ -4676,15 +4676,18 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                 // sized for: a plan whose figure needs more calls than that stream's delay misses
                 // where a block needs its batch's late calls, until the next prepare sizes the
                 // stream for it (D9).
-                const int64_t needed = anira::LatencyCalculator::hybrid_delay(
-                    handler.m_derived,
-                    hard,
-                    live.m_num_instances,
-                    info.measured_ms + live.m_pickup_margin_ms);
-                const int64_t sized = anira::LatencyCalculator::hybrid_delay(handler.m_derived,
-                                                                             hard,
-                                                                             live.m_num_instances,
-                                                                             live.sizing_ms());
+                const int64_t needed =
+                    anira::LatencyCalculator::hybrid_delay(handler.m_derived,
+                                                           hard,
+                                                           live.m_num_instances,
+                                                           info.measured_ms,
+                                                           live.m_pickup_margin_ms);
+                const int64_t sized =
+                    anira::LatencyCalculator::hybrid_delay(handler.m_derived,
+                                                           hard,
+                                                           live.m_num_instances,
+                                                           live.m_budget_ms,
+                                                           live.m_pickup_margin_ms);
                 if (needed > sized) {
                     ANIRA_LOG_WARNING(anira::log_group::k_capi,
                                       "%s needs %.3f ms per inference, a call's batch collected "
