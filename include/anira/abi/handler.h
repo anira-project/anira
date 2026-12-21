@@ -1200,12 +1200,13 @@ ANIRA_API double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* 
  * @brief Where the last prepare runs the handler's inferences
  * (anira_contract_hard_set_execution): ANIRA_EXECUTION_WORKER on the inference threads,
  * ANIRA_EXECUTION_INLINE on the driver thread, ANIRA_EXECUTION_HYBRID on the driver
- * thread and the inference threads, never ANIRA_EXECUTION_AUTO, which the prepare
- * resolved to worker or inline; what every row of the plan report says
+ * thread and the inference threads, never ANIRA_EXECUTION_AUTO once prepared, which the
+ * prepare resolved to worker or inline; what every row of the plan report says
  * (anira_plan_info.execution) until the next prepare. One relaxed load. Not while
  * anira_handler_prepare runs.
  * @param handler The handler.
- * @return The execution; ANIRA_EXECUTION_WORKER for a NULL or unprepared handler.
+ * @return The resolved execution; ANIRA_EXECUTION_AUTO, nothing resolved, for a NULL or
+ *         unprepared handler.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.4

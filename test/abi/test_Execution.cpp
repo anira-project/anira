@@ -1601,7 +1601,7 @@ TEST(AbiExecution, TheCxxHandlerAnswersTheExecution) {
     anira_test::add_passthrough(pipe.native());
     pipe.add_inference(model, {});
     anira::InferenceHandler handler(context, pipe);
-    EXPECT_EQ(handler.get_execution(), ANIRA_EXECUTION_WORKER) << "unprepared";
+    EXPECT_EQ(handler.get_execution(), ANIRA_EXECUTION_AUTO) << "unprepared: nothing resolved";
     anira::Hard hard{.host_block_min = static_cast<double>(k_block),
                      .host_block_max = static_cast<double>(k_block),
                      .host_rate = k_rate,
@@ -1639,15 +1639,16 @@ TEST(AbiExecution, InlineAndWorkerFiguresHaveTheirOwnKeys) {
 // ---- the report --------------------------------------------------------------------------------
 
 // What the last prepare resolved: anira_handler_get_execution, every row's execution and the
-// plan line of the report's log say the mode; WORKER while unprepared and for a NULL handler. A
+// plan line of the report's log say the mode; AUTO, nothing resolved, while unprepared and for a
+// NULL handler, also after a refused prepare, as the driver ratio's getter answers its AUTO. A
 // row's engine_flags are the plan's engine's as its loaded model answers them.
 TEST(AbiExecution, TheReportSaysTheExecution) {
-    EXPECT_EQ(anira_handler_get_execution(nullptr), ANIRA_EXECUTION_WORKER);
+    EXPECT_EQ(anira_handler_get_execution(nullptr), ANIRA_EXECUTION_AUTO);
     const Context context(0, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
     RecordingEngine engine;
     Handler handler(context, mono_stream_model(), {}, {}, engine.engine());
-    EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_WORKER)
-        << "unprepared";
+    EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_AUTO) << "unprepared";
+    EXPECT_EQ(anira_handler_plan_report(handler.m_handler), nullptr) << "and no plan rows";
     {
         anira_test::RecordCollector collector;
         ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_INLINE)), ANIRA_OK)
@@ -1671,6 +1672,11 @@ TEST(AbiExecution, TheReportSaysTheExecution) {
                   1U);
 #endif
     }
+    // A refused prepare (the host blocks left unset) leaves the handler unprepared: AUTO again,
+    // no longer the inline the last prepare resolved.
+    EXPECT_EQ(handler.prepare(anira::ContractHandle(anira::Hard{})), ANIRA_ERROR_CONFIG);
+    EXPECT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_AUTO)
+        << "a refused prepare";
     {
         const Context pool(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
         anira_test::RecordCollector collector;

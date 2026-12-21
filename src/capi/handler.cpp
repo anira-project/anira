@@ -6024,7 +6024,7 @@ double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* handler)
 anira_execution ANIRA_CALL anira_handler_get_execution(const anira_handler* handler)
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr || !handler->m_prepared.load(std::memory_order_acquire)) {
-        return ANIRA_EXECUTION_WORKER;
+        return ANIRA_EXECUTION_AUTO;
     }
     // The handler's own atomic, stored by prepare from its resolved snapshot, as the ratio's.
     return handler->m_execution.load(std::memory_order_relaxed);

@@ -697,9 +697,11 @@ typedef enum anira_execution {
      * index lacks some, an inline build's pass measures them on the preparing thread, and where
      * a plan does not fit prepare gives that build back and builds the handler once more as
      * worker within the same call. One Info record per prepare names the resolution and, for
-     * worker, the first reason (a replaced inline build's included).
+     * worker, the first reason (a replaced inline build's included). A prepared handler's
      * anira_handler_get_execution and every plan row's execution say what it resolved, never
-     * AUTO.
+     * AUTO; an unprepared or NULL handler, which has no plan rows, reads AUTO from
+     * anira_handler_get_execution, as anira_handler_get_driver_ratio answers
+     * ANIRA_DRIVER_RATIO_AUTO.
      */
     ANIRA_EXECUTION_AUTO = 0,
     /**

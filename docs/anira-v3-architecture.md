@@ -862,7 +862,7 @@ anira_status anira_plan_report_find (const anira_plan_report*, const anira_plan_
 /* ---- runtime selection: one relaxed atomic store, never planning ---- */
 anira_status anira_handler_set_plan(anira_handler*, uint32_t plan) NB;   /* [thread-safe]; the dense index the report hands out; one relaxed store, effective at the next submitted chunk; out of range: a no-op, ANIRA_ERROR_CONFIG; a removed plan: a no-op, ANIRA_ERROR_NOT_FOUND */
 uint32_t     anira_handler_get_plan(const anira_handler*) NB;            /* [thread-safe] */
-anira_execution anira_handler_get_execution(const anira_handler*) NB;    /* [thread-safe]; what the last prepare resolved: WORKER, INLINE or HYBRID, never AUTO; WORKER while unprepared (section 3) */
+anira_execution anira_handler_get_execution(const anira_handler*) NB;    /* [thread-safe]; what the last prepare resolved: WORKER, INLINE or HYBRID, never AUTO once prepared; AUTO while unprepared, as the driver ratio's getter answers ANIRA_DRIVER_RATIO_AUTO (section 3) */
 double       anira_handler_get_driver_ratio(const anira_handler*) NB;    /* [thread-safe]; the resolved driver_ratio; ANIRA_DRIVER_RATIO_AUTO while unprepared */
 anira_status anira_handler_set_variant(anira_handler*, uint32_t variant) NB;   /* [thread-safe]; one axis of the same selection: the plan of that variant on the selected plan's backend; a compare-and-swap, so it and set_backend from two threads both land; no such plan: a no-op, ANIRA_ERROR_NOT_FOUND */
 anira_status anira_handler_set_backend(anira_handler*, const anira_backend_id* backend) NB;   /* [thread-safe]; the other axis: the first plan of the selected plan's variant with every property the backend names, read as the backend of an anira_plan_query (NONE leaves an axis open) */

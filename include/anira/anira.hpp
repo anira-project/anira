@@ -4348,7 +4348,8 @@ public:
     }
     /// anira_handler_get_execution: where the last prepare runs the handler's inferences
     /// (Hard::execution), what every row of the plan report says: WORKER, INLINE or HYBRID, never
-    /// AUTO, which the prepare resolved; ANIRA_EXECUTION_WORKER while unprepared.
+    /// AUTO once prepared, which the prepare resolved; ANIRA_EXECUTION_AUTO, nothing resolved,
+    /// while unprepared, as get_driver_ratio() answers ANIRA_DRIVER_RATIO_AUTO.
     anira_execution get_execution() const noexcept ANIRA_NONBLOCKING {
         return anira_handler_get_execution(m_handler);
     }

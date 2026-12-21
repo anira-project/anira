@@ -185,9 +185,10 @@ export class InferenceHandler {
    * Where the last prepare runs the handler's inferences (`anira_handler_get_execution`, as
    * `anira::InferenceHandler::get_execution`): `ANIRA_EXECUTION_WORKER` on the pool's Wasm
    * Workers or `ANIRA_EXECUTION_INLINE` in the process call on the driver thread (an audio
-   * node's render callback), never `ANIRA_EXECUTION_AUTO`, which the prepare resolved, and never
-   * `ANIRA_EXECUTION_HYBRID` on the web; what every row of the plan report says
-   * (`PlanInfo.execution`). `ANIRA_EXECUTION_WORKER` while unprepared.
+   * node's render callback), never `ANIRA_EXECUTION_AUTO` once prepared, which the prepare
+   * resolved, and never `ANIRA_EXECUTION_HYBRID` on the web; what every row of the plan report
+   * says (`PlanInfo.execution`). `ANIRA_EXECUTION_AUTO`, nothing resolved, while unprepared, as
+   * `getDriverRatio` answers `ANIRA_DRIVER_RATIO_AUTO`.
    */
   getExecution(): number {
     return this.abi.anira_handler_get_execution(this.handler)

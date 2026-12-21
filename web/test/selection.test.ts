@@ -52,7 +52,7 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
   const ratioReads: number[] = []
   let driverRatio: number = ANIRA_DRIVER_RATIO_AUTO
   const executionReads: number[] = []
-  let execution: number = anira_execution.ANIRA_EXECUTION_WORKER
+  let execution: number = anira_execution.ANIRA_EXECUTION_AUTO
   const module = {
     HEAPU8: u8,
     HEAPU32: u32,
@@ -134,8 +134,8 @@ test('getExecution answers what anira_handler_get_execution answers', () => {
   const { handler, executionReads, resolveExecution } = fakes()
   assert.equal(
     handler.getExecution(),
-    anira_execution.ANIRA_EXECUTION_WORKER,
-    'unprepared: WORKER'
+    anira_execution.ANIRA_EXECUTION_AUTO,
+    'unprepared: AUTO, nothing resolved'
   )
   resolveExecution(anira_execution.ANIRA_EXECUTION_INLINE)
   assert.equal(

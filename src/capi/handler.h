@@ -345,8 +345,9 @@ struct anira_handler {
     std::atomic<double> m_driver_ratio{ANIRA_DRIVER_RATIO_AUTO};
     /// The execution the last prepare resolved (the snapshot's m_execution), stored by prepare
     /// before m_prepared: anira_handler_get_execution loads it, and answers
-    /// ANIRA_EXECUTION_WORKER while the handler is unprepared.
-    std::atomic<anira_execution> m_execution{ANIRA_EXECUTION_WORKER};
+    /// ANIRA_EXECUTION_AUTO while the handler is unprepared, as the ratio's getter answers
+    /// ANIRA_DRIVER_RATIO_AUTO.
+    std::atomic<anira_execution> m_execution{ANIRA_EXECUTION_AUTO};
     /// The latency of every output slot in samples, 0 for a tensor without a ring (Static,
     /// State): stored by prepare from the session's vector at every sizing of the session, so
     /// anira_handler_get_latency and anira_handler_get_latencies answer with plain loads and

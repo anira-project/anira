@@ -473,8 +473,10 @@ static void check_pipeline(void) {
           "the refusal names inline and the JavaScript engine");
     check(strstr(err.message, "use ANIRA_EXECUTION_WORKER, or ANIRA_EXECUTION_AUTO") != NULL,
           "the forced inline's refusal names worker or auto as the remedy");
-    check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_WORKER,
-          "a refused prepare leaves the handler unprepared");
+    check(anira_handler_get_execution(handler) == ANIRA_EXECUTION_AUTO,
+          "a refused prepare leaves the handler unprepared: nothing resolved");
+    check(anira_handler_get_execution(NULL) == ANIRA_EXECUTION_AUTO,
+          "a NULL handler has no execution resolved");
     check_status(anira_contract_hard_set_execution(contract, ANIRA_EXECUTION_AUTO),
                  NULL,
                  "anira_contract_hard_set_execution");
