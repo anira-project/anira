@@ -20,11 +20,11 @@
 #include "../abi/handler_support.h"
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/Warmup.h"
 
 #if defined(_WIN32)
-#include "scheduler/InferenceThread.h"
 #include "utils/HighResolutionTimer.h"
 #endif
 #if defined(__APPLE__)
@@ -188,6 +188,19 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> run_one_timed_job(
 }
 
 }  // namespace
+
+// The pickup margin of each wait strategy (#297), the values the guides and the CHANGELOG give: the
+// backoff schedule's longest sleep under ANIRA_WAIT_SPIN_BACKOFF, 100 us (on WebAssembly too), one
+// wake from the queue's semaphore under ANIRA_WAIT_BLOCKING, 200 us; worst_pickup_ms gives them in
+// milliseconds, what a session's sizing reads.
+TEST(InferenceThreadTiming, EachWaitStrategyHasItsPickupMargin) {
+    EXPECT_EQ(scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_SPIN_BACKOFF),
+              std::chrono::microseconds(100));
+    EXPECT_EQ(scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_BLOCKING),
+              std::chrono::microseconds(200));
+    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF), 0.1);
+    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_BLOCKING), 0.2);
+}
 
 // A warm-up pass's job records its time on the inference thread in its chunk (the hooks and the
 // engine call, the wait for an instance excluded): at least what the engine slept, never a
