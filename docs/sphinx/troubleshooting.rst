@@ -134,9 +134,7 @@ The time-constraint policy is refused on macOS or iOS
 
 A Warning of group ``thl.thread`` names the refused values. The inference threads run at
 ``QOS_CLASS_USER_INTERACTIVE`` then, and a job that is ready can wait for a core behind any
-real-time thread. A virtual machine may refuse the policy. Otherwise check that
-``ANIRA_INFERENCE_TIME_CONSTRAINT`` is unset: values outside the kernel's ranges (a computation
-from 0.05 to 50 ms, a constraint no shorter) are refused (:ref:`usage-thread-scheduling`).
+real-time thread. A virtual machine may refuse the policy (:ref:`usage-thread-scheduling`).
 
 Wrong output or crashes
 ^^^^^^^^^^^^^^^^^^^^^^^

@@ -7,8 +7,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <memory>
 #include <thread>
@@ -104,34 +102,6 @@ constexpr int64_t k_park_timeout_ns = 5'000'000;
 // blocks in neither.
 constexpr double k_realtime_constraint_ms = 15.0;
 constexpr double k_realtime_computation_ms = 7.5;
-
-// ANIRA_INFERENCE_TIME_CONSTRAINT=0 in the environment starts pool threads without the policy
-// (QoS user-interactive alone, as before it existed); "<computation>,<constraint>" in
-// milliseconds (e.g. "10,10") starts them with those values instead of the constants above. A
-// diagnostic switch for A/B measurements, not an API. Read on the thread that starts the pool,
-// never on a pool or audio thread.
-thl::core::RealtimeConstraint pool_realtime_constraint() {
-    thl::core::RealtimeConstraint realtime;
-    realtime.m_period_ms = 0.0;
-    realtime.m_computation_ms = k_realtime_computation_ms;
-    realtime.m_constraint_ms = k_realtime_constraint_ms;
-    // NOLINTNEXTLINE(concurrency-mt-unsafe) read on a control thread; nothing here sets it
-    const char* const value = std::getenv("ANIRA_INFERENCE_TIME_CONSTRAINT");
-    realtime.m_enabled = value == nullptr || std::strcmp(value, "0") != 0;
-    if (value != nullptr) {
-        char* end = nullptr;
-        const double computation = std::strtod(value, &end);
-        if (end != value && *end == ',') {
-            const char* const second = end + 1;
-            const double constraint = std::strtod(second, &end);
-            if (end != second) {
-                realtime.m_computation_ms = computation;
-                realtime.m_constraint_ms = constraint;
-            }
-        }
-    }
-    return realtime;
-}
 #endif
 #ifdef __EMSCRIPTEN__
 // How long stop() waits for a worker inside an engine call to leave the loop before it
@@ -152,11 +122,18 @@ InferenceThread::~InferenceThread() {
 }
 
 #ifndef __EMSCRIPTEN__
+thl::core::RealtimeConstraint InferenceThread::realtime_constraint() noexcept {
+    return {.m_enabled = true,
+            .m_period_ms = 0.0,
+            .m_computation_ms = k_realtime_computation_ms,
+            .m_constraint_ms = k_realtime_constraint_ms};
+}
+
 bool InferenceThread::start() {
     thl::core::ThreadOptions options;
     options.m_priority = thl::core::ThreadPriority::RealTime;
     options.m_name = "anira-inference";
-    options.m_realtime = pool_realtime_constraint();
+    options.m_realtime = realtime_constraint();
     // False when already running or when the OS refused the thread; the caller decides.
     if (!m_thread.start(options, [this](const thl::core::Thread&) { run_loop(); })) {
         return false;

@@ -48,6 +48,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+#include <tanh/core/threading/Thread.h>  // the pool's time-constraint policy, logged at its start
+#endif
+
 #include "../capi/handles.h"  // IWYU pragma: keep - the body of anira_context_config
 #include "../capi/handles.h"
 #include "../capi/processor.h"
@@ -2396,6 +2400,25 @@ void Core::start_thread_pool_locked(State& state) {
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     // Before a thread can run an inference, so the unload hook can tell an exit (see there).
     if (!state.m_thread_pool.empty()) { watch_process_exit(); }
+#endif
+#if defined(__APPLE__)
+    // What the threads this call starts ask for (a refusal is tanh-lib's Warning, group
+    // thl.thread, from the thread itself).
+    const auto starting =
+        std::ranges::count_if(state.m_thread_pool,
+                              [](const std::unique_ptr<scheduler::InferenceThread>& thread) {
+                                  return !thread->is_running();
+                              });
+    if (starting > 0) {
+        const thl::core::RealtimeConstraint realtime =
+            scheduler::InferenceThread::realtime_constraint();
+        ANIRA_LOG_INFO(log_group::k_scheduler,
+                       "starting %lld inference thread(s) under the Mach time-constraint policy: "
+                       "%.3g ms of computation within %.3g ms, no period",
+                       static_cast<long long>(starting),
+                       realtime.m_computation_ms,
+                       realtime.m_constraint_ms);
+    }
 #endif
     for (const auto& i : state.m_thread_pool) {
         // A start without the memory for its thread throws (WebAssembly: the Worker's region,

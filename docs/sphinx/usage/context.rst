@@ -59,14 +59,15 @@ Every inference thread anira starts natively, the pool's and one a host starts w
   :doc:`../troubleshooting`), else nice -10.
 - **Windows:** ``THREAD_PRIORITY_TIME_CRITICAL``.
 - **macOS and iOS:** the Mach time-constraint policy, the kernel's real-time band, which Core
-  Audio's I/O threads run under: no period, 7.5 ms of computation within a constraint of 15 ms. One
-  pool serves every session whatever its hop and budget, so the values are no session's: 15 ms is
-  the budget of a 10 ms hop with half a hop to spare and later than the deadline of a host's audio
-  thread at buffers up to 720 samples at 48 kHz, so a job never claims more urgency than the audio
-  thread it feeds; 7.5 ms, half the constraint, is the least the kernel grants with it and about
-  one job. Where the system refuses the policy (a virtual machine may) the thread runs at
-  ``QOS_CLASS_USER_INTERACTIVE``, as every inference thread did before, with a Warning in the log
-  (group ``thl.thread``).
+  Audio's I/O threads run under: no period, 7.5 ms of computation within a constraint of 15 ms.
+  anira chooses the values; there is no setting (a later release derives them from the prepared
+  sessions, #255). One pool serves every session whatever its hop and budget, so the values are no
+  session's: 15 ms is the budget of a 10 ms hop with half a hop to spare and later than the
+  deadline of a host's audio thread at buffers up to 720 samples at 48 kHz, so a job never claims
+  more urgency than the audio thread it feeds; 7.5 ms, half the constraint, is the least the kernel
+  grants with it and about one job. Where the system refuses the policy (a virtual machine may) the
+  thread runs at ``QOS_CLASS_USER_INTERACTIVE``, as every inference thread did before, with a
+  Warning in the log (group ``thl.thread``).
 - **WebAssembly:** a Wasm Worker has no scheduling of its own to set.
 
 On macOS and iOS the kernel has a fail-safe: a real-time thread that runs for about a second
@@ -74,11 +75,6 @@ without blocking is demoted to the timeshare band for about two seconds. Both wa
 between jobs (``ANIRA_WAIT_BLOCKING`` on the queue's semaphore, ``ANIRA_WAIT_SPIN_BACKOFF`` in the
 sleeps of its last phase, below), so a pool that keeps up is never demoted. A pool under sustained
 overload, whose queue never runs dry, blocks in neither and can be demoted while the overload lasts.
-
-The environment variable ``ANIRA_INFERENCE_TIME_CONSTRAINT`` is a diagnostic switch for
-measurements, **not an API**: ``0`` starts the inference threads without the policy
-(``QOS_CLASS_USER_INTERACTIVE`` alone), ``<computation>,<constraint>`` in milliseconds (``10,10``)
-with those values. It is read where a thread starts, and a context option will replace it (#255).
 
 .. _usage-backoff:
 

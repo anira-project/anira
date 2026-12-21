@@ -31,7 +31,6 @@
 #include <tanh/core/threading/Thread.h>
 
 #include <cmath>
-#include <cstdlib>
 #endif
 
 // Generous hang-guard, not a performance bound: the loop below exits as soon as the
@@ -405,16 +404,11 @@ bool system_grants_the_pool_policy() {
 // A pool thread runs its jobs under the Mach time-constraint policy on Apple platforms, with the
 // pool's values (#255): the engine call of the warm-up's job and of a stream's reads them on its
 // thread. Skipped where there is no such policy (Linux, Windows; no WebAssembly build runs this
-// suite), where the system refuses it to a thread of the test's own, and where the diagnostic
-// switch ANIRA_INFERENCE_TIME_CONSTRAINT is set.
+// suite) and where the system refuses it to a thread of the test's own.
 TEST(InferenceThreadRealtime, APoolThreadRunsItsJobsUnderThePoolsTimeConstraint) {
 #if !defined(__APPLE__)
     GTEST_SKIP() << "no time-constraint policy on this platform";
 #else
-    // NOLINTNEXTLINE(concurrency-mt-unsafe) nothing in the suite sets the environment
-    if (std::getenv("ANIRA_INFERENCE_TIME_CONSTRAINT") != nullptr) {
-        GTEST_SKIP() << "ANIRA_INFERENCE_TIME_CONSTRAINT is set: the pool runs with its values";
-    }
     if (!system_grants_the_pool_policy()) {
         GTEST_SKIP() << "the system refuses the time-constraint policy to a thread of this process";
     }

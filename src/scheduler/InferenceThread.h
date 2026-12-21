@@ -46,7 +46,8 @@ namespace scheduler {
  *
  * On native builds start() runs the loop on a thl::core::Thread at
  * thl::core::ThreadPriority::RealTime, which on Apple platforms is the Mach time-constraint
- * policy (no period, computation 7.5 ms, constraint 15 ms: InferenceThread.cpp). On
+ * policy (no period, computation 7.5 ms, constraint 15 ms: realtime_constraint(), anira's choice
+ * with no setting, which #255 will derive from the prepared sessions). On
  * WebAssembly start() runs it on a Wasm Worker on the
  * module's shared memory (src/platform/emscripten/em_worker.h), with a stack and thread-local
  * block of its own, which first imports the worker module (set_worker_module(): the
@@ -166,6 +167,16 @@ public:
      *         is_running() stays false.
      */
     bool start();
+
+#ifndef __EMSCRIPTEN__
+    /**
+     * @brief The time-constraint policy every thread start() starts asks for on Apple platforms
+     * (thl::core::RealtimeConstraint, which Windows and Linux ignore): no period, 7.5 ms of
+     * computation within 15 ms. anira's choice for every pool, with no setting; #255 will derive
+     * the values from the prepared sessions. Why these values: InferenceThread.cpp.
+     */
+    static thl::core::RealtimeConstraint realtime_constraint() noexcept;
+#endif
 
     /**
      * @brief Asks run_loop() to return, without waiting for it: should_exit() is true from
