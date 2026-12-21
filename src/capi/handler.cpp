@@ -1859,8 +1859,9 @@ anira_memory_kind memory_kind_of(const anira::engine::Loaded* loaded) noexcept {
 // at an add, whose table holds the new variant alone). A plan carries its variant; a custom
 // row is ANIRA_ENGINE_CUSTOM with its id, a custom provider is ANIRA_PROVIDER_CUSTOM with its
 // name in provider_id, both ids the handler's own copies (anira_handler::m_plan_strings), and
-// every row reports the flags of its engine as its loaded model answers them and the handler's
-// execution (`hard`, the Hard half the handler is prepared under).
+// every row reports the flags of its engine as its loaded model answers them, the handler's
+// execution (`hard`, the Hard half the handler is prepared under) and the pickup margin
+// `session` is sized with.
 void append_plans(anira_handler& handler,
                   size_t variant,
                   const anira::SessionElement& session,
@@ -1868,6 +1869,12 @@ void append_plans(anira_handler& handler,
                   const anira::capi::HardContract& hard,
                   std::vector<anira::capi::Plan>& plans) {
     const anira_model_config& model = handler.m_pipeline.m_variants[variant];
+    // The pickup margin of the session the rows are built for (SessionElement::m_pickup_margin_ms,
+    // the one source; 0 for an inline session), the same in every row. At an add that is the
+    // build's, which equals the playing stream's the added plans run in: both sessions come from
+    // one core, whose pool keeps the wait strategy of its first user while the handler uses it, and
+    // both run the handler's execution.
+    const double pickup_margin_ms = session.m_pickup_margin_ms;
     size_t index = first;
     for (const anira::capi::PlanKey& key : handler.m_variant_derived[variant].m_plans) {
         const size_t row_index = key.m_row;
@@ -1893,6 +1900,7 @@ void append_plans(anira_handler& handler,
         plan.m_info.engine_flags = loaded != nullptr ? loaded->flags() : 0U;
         // The handler's execution, the same in every row.
         plan.m_info.execution = static_cast<uint32_t>(hard.m_execution);
+        plan.m_info.pickup_margin_ms = pickup_margin_ms;
         if (row.is_custom()) {
             handler.m_plan_strings.push_back(row.m_engine_id);
             plan.m_info.engine_id = handler.m_plan_strings.back().c_str();
@@ -2342,7 +2350,8 @@ void log_slots(uint32_t plan,
 
 // The plan report as Info records of the group anira.capi, on the control thread at the end
 // of a successful prepare: a head line (the counts and the selected plan), then per plan its
-// row, its slot rows and the extensions it consumes. One record per row: a line stays
+// row (its variant, backend, execution, budget, the pickup margin it is sized with and the
+// memory kind), its slot rows and the extensions it consumes. One record per row: a line stays
 // readable and well inside the synchronous logger's 1023 characters (these records do not go
 // through the real-time queue, whose records hold 255). Nothing is logged under a runtime level
 // above Info, and nothing is compiled under ANIRA_WITH_LOGGING=OFF.
@@ -2373,7 +2382,7 @@ void log_report([[maybe_unused]] const anira_handler& handler) {
         ANIRA_LOG_INFO(
             anira::log_group::k_capi,
             "anira_handler_prepare: plan %u: variant %u, engine %s, provider %s, execution %s, "
-            "budget %.3f ms (%s), memory %s",
+            "budget %.3f ms (%s), pickup margin %.3f ms, memory %s",
             i,
             info.variant,
             engine.c_str(),
@@ -2381,6 +2390,7 @@ void log_report([[maybe_unused]] const anira_handler& handler) {
             anira::capi::execution_word(static_cast<anira_execution>(info.execution)),
             info.budget_ms,
             handler.m_contract.hard()->m_budget == ANIRA_BUDGET_MEASURED ? "measured" : "explicit",
+            info.pickup_margin_ms,
             anira::platform::memory_kind_word(static_cast<anira_memory_kind>(info.memory_kind)));
         log_slots(i, report.m_inputs[i], model.m_inputs, derived.m_inputs, "input");
         log_slots(i, report.m_outputs[i], model.m_outputs, derived.m_outputs, "output");
@@ -2594,19 +2604,18 @@ int verdict_rank(anira_rt_verdict verdict) {
 // thread's share against the resolved driver ratio (inline_verdict_of over
 // LatencyCalculator::hybrid_driver_share: the share of a host block's period from a call's start
 // to its last batch's end, its ceil(c / k) inferences on the driver thread when every inference
-// thread takes its chunk and the pickup margin `pickup_ms` once, over every block of the
-// contract's range: the host's callback keeps up).
+// thread takes its chunk and the pickup margin the row carries (pickup_margin_ms) once, over
+// every block of the contract's range: the host's callback keeps up).
 anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
                                    const anira::capi::Derived& form,
-                                   const anira::capi::HardContract& hard,
-                                   double pickup_ms) {
+                                   const anira::capi::HardContract& hard) {
     const anira_rt_verdict worker = rt_verdict_of(info.rt_factor, info.rt_parallel);
     const anira_rt_verdict driver =
         inline_verdict_of(anira::LatencyCalculator::hybrid_driver_share(form,
                                                                         hard,
                                                                         info.rt_parallel,
                                                                         info.measured_ms,
-                                                                        pickup_ms),
+                                                                        info.pickup_margin_ms),
                           hard.m_driver_ratio);
     return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
 }
@@ -2620,15 +2629,14 @@ anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
 // the anchor's hop period (LatencyCalculator::hop_periods, the latency model's kappa), the
 // session's parallel inferences and the verdict (UNMEASURED without a measurement; under inline
 // execution the inline load against the resolved driver ratio, inline_verdict_of; under hybrid
-// execution hybrid_verdict_of, with the session's pickup margin `pickup_ms`).
+// execution hybrid_verdict_of, with the pickup margin the row carries).
 void set_real_time(anira_plan_info& info,
                    const anira::WarmupFigure* figure,
                    bool reused,
                    anira_hook_source hook_source,
                    const anira::capi::Derived& derived,
                    const anira::capi::HardContract& hard,
-                   uint32_t parallel,
-                   double pickup_ms) noexcept {
+                   uint32_t parallel) noexcept {
     info.rt_parallel = std::max<uint32_t>(parallel, 1);
     if (figure == nullptr) {
         info.warmup_iterations = 0;
@@ -2663,8 +2671,7 @@ void set_real_time(anira_plan_info& info,
                                   hard.m_driver_ratio));
             break;
         case ANIRA_EXECUTION_HYBRID:
-            info.rt_verdict =
-                static_cast<uint32_t>(hybrid_verdict_of(info, derived, hard, pickup_ms));
+            info.rt_verdict = static_cast<uint32_t>(hybrid_verdict_of(info, derived, hard));
             break;
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
@@ -2958,17 +2965,16 @@ PlanMeasurement measure_plan(anira::InferenceManager& manager,
 // real-time factor of the declared budget and no verdict; with one the figure, its hook times
 // and their source, its real-time factor and its verdict, and under a MEASURED budget the
 // figure as the plan's budget.
-// `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of),
-// `pickup_ms` the session's pickup margin (SessionElement::m_pickup_margin_ms; 0 under inline
-// execution, and read under hybrid execution alone: a worker's verdict is its load's).
+// `form` is the form of the stream, `parallel` the plan's parallel inferences (parallel_of). A
+// hybrid verdict reads the pickup margin the row carries (append_plans wrote it); a worker's
+// verdict is its load's, and an inline row's margin is 0.
 void set_measurement(anira_plan_info& row,
                      const PlanMeasurement& measurement,
                      const anira::capi::Derived& form,
                      const anira::capi::HardContract& hard,
-                     uint32_t parallel,
-                     double pickup_ms) noexcept {
+                     uint32_t parallel) noexcept {
     if (measurement.m_source == PlanMeasurement::Source::None) {
-        set_real_time(row, nullptr, false, ANIRA_HOOK_SOURCE_NONE, form, hard, parallel, pickup_ms);
+        set_real_time(row, nullptr, false, ANIRA_HOOK_SOURCE_NONE, form, hard, parallel);
         return;
     }
     const anira::WarmupFigure& figure = measurement.m_figure.m_figure;
@@ -2979,8 +2985,7 @@ void set_measurement(anira_plan_info& row,
                   measurement.m_hook_source,
                   form,
                   hard,
-                  parallel,
-                  pickup_ms);
+                  parallel);
 }
 
 #ifdef ENABLE_LOGGING
@@ -2999,12 +3004,13 @@ const char* rt_verdict_word(uint32_t verdict) {
 // and its median, beside the median what the processor's two inference hooks took of it when
 // the row has hook times (both are named when the processor fills either, and an added plan's
 // are marked as the estimate they are; a row without them reads as it always did), the
-// real-time factor of the plan's parallel inferences, its load and the verdict; for an inline
+// real-time factor of the plan's parallel inferences, its load, the pickup margin the row
+// carries (counted once per call, it moves no load) and the verdict; for an inline
 // plan the real-time factor, the mode and the inline load against the resolved driver ratio
 // instead, which the verdict reads; for a hybrid plan the two loads its verdict reads (the load of
 // its k parallel inferences and the driver thread's share against the driver ratio,
 // hybrid_verdict_of) beside the mode, the largest delay of a call's batch in calls
-// (LatencyCalculator::hybrid_delay, the pickup margin `pickup_ms` once per call) and the inline
+// (LatencyCalculator::hybrid_delay, the pickup margin the row carries once per call) and the inline
 // load, what the driver thread takes when no inference thread is free. Info, and Warning for a
 // marginal or not real-time plan, so that a default run (log level Warning) shows the problem
 // without reading the report. `subject` names the entry and the plan in front of the record,
@@ -3016,8 +3022,7 @@ void log_plan_measurement(const std::string& subject,
                           const PlanMeasurement& measurement,
                           const char* pass_ran,
                           const anira::capi::Derived& form,
-                          const anira::capi::HardContract& hard,
-                          double pickup_ms) {
+                          const anira::capi::HardContract& hard) {
     // Per execution: the load the headroom is of, whether the host's callback decides the
     // verdict (it, not the stream, is what overruns) and the figure the verdict reads.
     double load = 0.0;
@@ -3048,7 +3053,7 @@ void log_plan_measurement(const std::string& subject,
                                                               hard,
                                                               info.rt_parallel,
                                                               time_ms,
-                                                              pickup_ms);
+                                                              info.pickup_margin_ms);
             load = std::max(worker_load, driver_share);
             callback_decides = verdict_rank(inline_verdict_of(driver_share, hard.m_driver_ratio)) >=
                                verdict_rank(rt_verdict_of(info.rt_factor, info.rt_parallel));
@@ -3057,35 +3062,39 @@ void log_plan_measurement(const std::string& subject,
                 factor.size(),
                 "real-time factor %.2f of %u parallel inferences, execution hybrid (load %.2f; "
                 "the driver thread's share %.2f against the driver ratio %.2f; a call's batch "
-                "collected up to %lld calls later, an idle inference thread's pickup of %.3f ms "
-                "counted once; inline load %.2f, the driver thread alone)",
+                "collected up to %lld calls later, pickup margin %.3f ms, counted once per call; "
+                "inline load %.2f, the driver thread alone)",
                 info.rt_factor,
                 info.rt_parallel,
                 worker_load,
                 driver_share,
                 hard.m_driver_ratio,
-                static_cast<long long>(anira::LatencyCalculator::hybrid_delay(form,
-                                                                              hard,
-                                                                              info.rt_parallel,
-                                                                              time_ms,
-                                                                              pickup_ms)),
-                pickup_ms,
+                static_cast<long long>(
+                    anira::LatencyCalculator::hybrid_delay(form,
+                                                           hard,
+                                                           info.rt_parallel,
+                                                           time_ms,
+                                                           info.pickup_margin_ms)),
+                info.pickup_margin_ms,
                 inline_load_of(info.rt_factor, form, hard)));
             break;
         }
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
         case ANIRA_EXECUTION_WORKER:
-            // The load of the plan's parallel inferences, which the stream carries.
+            // The load of the plan's parallel inferences, which the stream carries, and the
+            // pickup margin the latency counts once per call, as hybrid's record names it.
             load = info.rt_factor / static_cast<double>(info.rt_parallel);
             static_cast<void>(
                 std::snprintf(factor.data(),
                               factor.size(),
-                              "real-time factor %.2f of %u %s (load %.2f)",
+                              "real-time factor %.2f of %u %s (load %.2f; pickup margin "
+                              "%.3f ms, counted once per call)",
                               info.rt_factor,
                               info.rt_parallel,
                               info.rt_parallel == 1 ? "parallel inference" : "parallel inferences",
-                              load));
+                              load,
+                              info.pickup_margin_ms));
             break;
     }
     if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
@@ -3128,7 +3137,9 @@ void log_plan_measurement(const std::string& subject,
                                             ? ", estimated from the last prepare"
                                             : ""));
     }
-    std::array<char, 512> line{};
+    // As long as the synchronous logger takes (1023 characters): an added hybrid plan's record
+    // with hook times and a long subject passes 512.
+    std::array<char, 1024> line{};
     if (reused) {
         const auto age = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - measurement.m_figure.m_when);
@@ -3219,8 +3230,7 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
             measurements[i],
             on_driver_thread ? "on the preparing thread" : "on the inference threads",
             handler.m_derived,
-            hard,
-            session.m_pickup_margin_ms);
+            hard);
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
         // A pass that did not settle said so at the prepare that ran it; a reuse does not.
         if (info.warmup_outcome == ANIRA_WARMUP_OUTCOME_CAPPED) {
@@ -3307,11 +3317,11 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         anira::LatencyCalculator::hop_periods(handler.m_derived, hard, session.m_budget_ms);
     if (kappa >= static_cast<double>(std::max<uint32_t>(session.m_num_instances, 1))) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                          "anira_handler_prepare: %sbudget %.3f ms, %s, an idle inference "
-                          "thread's pickup of %.3f ms once per call: %s; the pool cannot keep "
-                          "up (every hop brings %.2f hop periods of inference for %u parallel "
-                          "inference%s): latency %s samples and %u entries are sized for one "
-                          "host block's burst, and the stream will miss blocks",
+                          "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, "
+                          "counted once per call: %s; the pool cannot keep up (every hop brings "
+                          "%.2f hop periods of inference for %u parallel inference%s): latency "
+                          "%s samples and %u entries are sized for one host block's burst, and "
+                          "the stream will miss blocks",
                           mode.c_str(),
                           session.m_budget_ms,
                           budget.c_str(),
@@ -3325,8 +3335,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         return;
     }
     ANIRA_LOG_INFO(anira::log_group::k_capi,
-                   "anira_handler_prepare: %sbudget %.3f ms, %s, an idle inference thread's "
-                   "pickup of %.3f ms once per call: %s; latency %s samples, %u entries",
+                   "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, counted "
+                   "once per call: %s; latency %s samples, %u entries",
                    mode.c_str(),
                    session.m_budget_ms,
                    budget.c_str(),
@@ -4168,8 +4178,7 @@ BuildOutcome build_handler(anira_handler& handler,
                         figures.m_measurements[plan],
                         prepared,
                         prepared_hard,
-                        parallel_of(session, loaded_of(session, plan)),
-                        session.m_pickup_margin_ms);
+                        parallel_of(session, loaded_of(session, plan)));
     }
     // The report of this prepare: the handler's first report object, which unprepare emptied
     // (a handler's first prepare makes it).
@@ -4269,8 +4278,7 @@ BuildOutcome build_handler(anira_handler& handler,
                             measurement,
                             prepared,
                             prepared_hard,
-                            parallel_of(session, loaded_of(session, plan)),
-                            session.m_pickup_margin_ms);
+                            parallel_of(session, loaded_of(session, plan)));
             report.m_plans[plan] = row;
         }
         // The session again, sized for what the pass measured (an explicit budget sizes it as
@@ -4667,8 +4675,7 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                                  ? "on the calling thread, beside the playing stream"
                                  : "on the inference threads, beside the playing stream",
                              handler.m_derived,
-                             hard,
-                             live.m_pickup_margin_ms);
+                             hard);
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
         switch (hard.m_execution) {
             case ANIRA_EXECUTION_INLINE:
@@ -4678,19 +4685,19 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                 // A hybrid stream's latency holds the calls its batches need at the budget it is
                 // sized for: a plan whose figure needs more calls than that stream's delay misses
                 // where a block needs its batch's late calls, until the next prepare sizes the
-                // stream for it (D9).
+                // stream for it (D9). Both delays count the pickup margin the row carries, the
+                // stream's (append_plans), as the record above prints it.
                 const int64_t needed =
                     anira::LatencyCalculator::hybrid_delay(handler.m_derived,
                                                            hard,
                                                            live.m_num_instances,
                                                            info.measured_ms,
-                                                           live.m_pickup_margin_ms);
-                const int64_t sized =
-                    anira::LatencyCalculator::hybrid_delay(handler.m_derived,
-                                                           hard,
-                                                           live.m_num_instances,
-                                                           live.m_budget_ms,
-                                                           live.m_pickup_margin_ms);
+                                                           info.pickup_margin_ms);
+                const int64_t sized = anira::LatencyCalculator::hybrid_delay(handler.m_derived,
+                                                                             hard,
+                                                                             live.m_num_instances,
+                                                                             live.m_budget_ms,
+                                                                             info.pickup_margin_ms);
                 if (needed > sized) {
                     ANIRA_LOG_WARNING(anira::log_group::k_capi,
                                       "%s needs %.3f ms per inference, a call's batch collected "
@@ -4914,8 +4921,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
                         figures.m_measurements[plan],
                         handler.m_derived,
                         hard,
-                        parallel_of(built, loaded_of(built, plan)),
-                        built.m_pickup_margin_ms);
+                        parallel_of(built, loaded_of(built, plan)));
     };
     for (uint32_t plan = 0; plan < num_plans; ++plan) { set_row(plan); }
 

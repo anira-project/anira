@@ -1,7 +1,7 @@
 # anira
 
 anira runs neural network inference inside real-time audio hosts. These are the words for the threads
-that take part in a handler's stream and for where its inferences run.
+that take part in a handler's stream, for where its inferences run and for what its latency allows them.
 
 ## Threads
 
@@ -31,3 +31,10 @@ _Avoid_: inline mode, synchronous execution, caller-runs
 Inline execution in which a call that completes several inferences shares them between the driver
 thread and the inference threads, its results arriving in that call or in a later one.
 _Avoid_: hybrid mode, parallel inline
+
+## Latency
+
+**Pickup margin**:
+The time a handler's latency allows, once per call, from handing an inference to an idle inference
+thread to that thread starting it; inline execution has none.
+_Avoid_: pickup latency, pickup delay, wake-up margin, an idle inference thread's pickup
