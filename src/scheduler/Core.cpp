@@ -1030,7 +1030,7 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
                                          derived,
                                          hard,
                                          num_instances,
-                                         moodycamel::ProducerToken(state.m_next_inference),
+                                         state.m_next_inference.make_producer_token(),
                                          rt_latch,
                                          selection);
     session->m_pickup_wait = pickup_wait;
@@ -1794,17 +1794,28 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     // The one place the driver thread's primitive is chosen: the handler's driver_wait, resolved
     // into the session's contract by the prepare.
     if (session->m_hard.m_driver_wait == ANIRA_WAIT_BLOCKING) {
-        // On the chunk's semaphore, in slices, so that a pool that stopped is noticed. The word
-        // decides at every wake (CompletionWord::wait_until).
-        while (true) {
-            const auto now = std::chrono::steady_clock::now();
-            if (!forever && now >= deadline) { return WaitOutcome::Deadline; }
-            const Deadline slice = now + k_wait_slice;
-            if (word.wait_until(forever ? slice : std::min(deadline, slice))) {
-                return WaitOutcome::Done;
-            }
-            if (no_thread()) { return WaitOutcome::NoThread; }
-        }
+        // The one blocking wait (detail::spin_then_block, the inference threads' for work too):
+        // the schedule's spin on the word (done(), not poll(): the polls seam counts SPIN_BACKOFF's
+        // looks alone), then asleep on the chunk's semaphore, in slices, so that a pool that
+        // stopped is noticed. The word decides at every wake (CompletionWord::wait_until).
+        bool stranded = false;
+        const bool done = detail::spin_then_block(
+            [&word] { return word.done(); },
+            [&word, &no_thread, &stranded](Deadline until) {
+                while (true) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= until) { return false; }
+                    if (word.wait_until(std::min(until, now + k_wait_slice))) { return true; }
+                    if (no_thread()) {
+                        stranded = true;
+                        return false;
+                    }
+                }
+            },
+            deadline,
+            schedule);
+        if (done) { return WaitOutcome::Done; }
+        return stranded ? WaitOutcome::NoThread : WaitOutcome::Deadline;
     }
     // SPIN_BACKOFF: polling the word with the backoff, nothing for a few retries, then the pause
     // hint, then a sleep per retry, every sleep no longer than the time the deadline leaves.

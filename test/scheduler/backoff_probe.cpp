@@ -59,7 +59,6 @@
  * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
-#include <concurrentqueue.h>
 #include <tanh/core/threading/Thread.h>
 
 #include <algorithm>
@@ -473,7 +472,7 @@ public:
                                                      m_derived,
                                                      m_hard,
                                                      1,
-                                                     moodycamel::ProducerToken(queue))) {}
+                                                     queue.make_producer_token())) {}
 
     /// Reserves the producer's blocks: one placeholder, which a running inference thread takes.
     bool reserve() {

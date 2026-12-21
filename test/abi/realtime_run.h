@@ -633,11 +633,14 @@ inline uint32_t semaphore_waits(const anira::SessionElement& session) {
 /// promises real-time safety; no call fails; under inline execution none misses; both
 /// bystanders landed calls; and under worker execution at a driver ratio above 0 calls took the
 /// ratio's wait and waited the way the resolved driver_wait says (unset: the platform's default;
-/// where the driver thread may not block, BLOCKING resolves to SPIN_BACKOFF): asleep on a
-/// chunk's semaphore and polling no word under BLOCKING, polling a chunk's word and asleep on
-/// none under SPIN_BACKOFF. Under hybrid execution (#260) a shape of at most one hop a call
-/// resolves to inline; whether a hybrid call waits depends on the inference threads, so nothing
-/// is said of its waits. The multi forms carry the handler's slots (RunHandler::m_slots).
+/// where the driver thread may not block, BLOCKING resolves to SPIN_BACKOFF): polling no word
+/// under BLOCKING, polling a chunk's word and asleep on none under SPIN_BACKOFF. A BLOCKING wait
+/// spins on the word before it sleeps (detail::spin_then_block, #302) and the pass-through takes
+/// no time, so whether one of the run's waits reaches the chunk's semaphore is timing alone and
+/// nothing is said of it (test_Wait sleeps there by construction). Under hybrid execution (#260) a
+/// shape of at most one hop a call resolves to inline; whether a hybrid call waits depends on the
+/// inference threads, so nothing is said of its waits. The multi forms carry the handler's slots
+/// (RunHandler::m_slots).
 template <class Meter>
 void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& meter) {
     const bool inline_execution = run.m_execution == ANIRA_EXECUTION_INLINE;
@@ -691,7 +694,6 @@ void drive_every_shape(RunHandler& handler, const RunExecution& run, Meter& mete
                 EXPECT_NE(anira::CompletionWord::polls(), polls) << "no wait polled a word";
                 EXPECT_EQ(semaphore_waits(*session), sleeps) << "a spinning wait slept";
             } else {
-                EXPECT_GT(semaphore_waits(*session), sleeps) << "no wait slept on a semaphore";
                 EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polled";
             }
         }

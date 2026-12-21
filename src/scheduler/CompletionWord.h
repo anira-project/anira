@@ -184,7 +184,9 @@ public:
     /// every wait on WebAssembly). In a build with tests (ANIRA_TEST_SEAMS, which the library gets
     /// with ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS) it also counts the poll (polls()); in any
     /// other build it is done() and nothing else, so spinning waiters share no counter. A step that
-    /// does not wait reads done() and is not counted.
+    /// does not wait reads done() and is not counted, and so does the spin a BLOCKING wait runs
+    /// before it sleeps (detail::spin_then_block): the count tells a SPIN_BACKOFF wait from a
+    /// BLOCKING one.
     [[nodiscard]] bool poll() noexcept {
 #ifdef ANIRA_TEST_SEAMS
         count_poll();
@@ -192,9 +194,9 @@ public:
         return done();
     }
 
-    /// The polls of every completion word of the process so far (a test seam: a waiter that
-    /// polls counts, one asleep on the semaphore does not; 0 in a build without tests). Relaxed,
-    /// wrapping.
+    /// The polls of every completion word of the process so far (a test seam: a SPIN_BACKOFF
+    /// waiter's polls count, a BLOCKING waiter's spin and sleep do not; 0 in a build without
+    /// tests). Relaxed, wrapping.
     [[nodiscard]] static uint32_t polls() noexcept;
 
     /**

@@ -777,8 +777,10 @@ public:
      * not run it), for which no wait starts (Deadline). Otherwise it kicks a gated session's
      * dispatch chain (no submission comes while this thread waits) and waits by the handler's
      * driver_wait as the prepare resolved it (the session's contract): the one place the driver
-     * thread's primitive is chosen. ANIRA_WAIT_BLOCKING sleeps on the chunk's semaphore
-     * (CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
+     * thread's primitive is chosen. ANIRA_WAIT_BLOCKING spins on the word through the backoff
+     * schedule's immediate and paused retries and then sleeps on the chunk's semaphore
+     * (detail::spin_then_block, the inference threads' wait for work too;
+     * CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
      * waiter), in slices of at most k_wait_slice; ANIRA_WAIT_SPIN_BACKOFF polls the word with
      * the backoff, every sleep no longer than the time the deadline leaves
      * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for; on Windows on the
@@ -796,8 +798,9 @@ public:
      * any other point waits until it passes (one in the past reads the word once more)
      * @param waiter Whose wait (Waiter): what no inference thread in a loop means, and whether
      * the wait is outside RealtimeSanitizer's scope
-     * @param schedule The backoff of a SPIN_BACKOFF wait: the library's (every caller in the
-     * library); another one is the seam of anira_backoff_probe, which measures this wait
+     * @param schedule The backoff of a SPIN_BACKOFF wait, and whose spin a BLOCKING wait spins
+     * before it sleeps: the library's (every caller in the library); another one is the seam of
+     * anira_backoff_probe, which measures this wait
      * @return Done, Deadline (not done at the deadline), or NoThread (an Explicit wait only)
      *
      * @note Not real-time safe for as long as it waits. A DriverRatio wait runs outside

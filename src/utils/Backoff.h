@@ -227,6 +227,49 @@ private:
         std::min(k_backoff_schedule.m_first_sleep, k_backoff_schedule.m_cap);
 };
 
+/**
+ * @brief The one wait of ANIRA_WAIT_BLOCKING (#302): `schedule`'s spin, then a sleep on a
+ * semaphore in `block`
+ *
+ * Both of anira's blocking waits run it: an idle inference thread's wait for work
+ * (InferenceThread, `look` a dequeue, `block` asleep on the job queue's semaphore until a job or
+ * its pool's stop) and the driver thread's wait for a chunk under driver_wait
+ * ANIRA_WAIT_BLOCKING (Core::wait_for_chunk, `look` the chunk's completion word, `block` asleep on
+ * its semaphore until the completion or the deadline). The spin is the schedule's immediate and
+ * paused retries, a look before each and one after the last, and nothing else: hot spinning, no
+ * sleep (the schedule's last phase never runs here), so its length is the schedule's alone (16
+ * looks at once and 128 behind a CPU pause hint, a few microseconds, for the library's). A job or
+ * a completion that comes within it is taken without a system call on either side; one that comes
+ * later wakes the sleeper at once, where a thread asleep in a backoff's sleep would see it only
+ * when that sleep ended. The semaphore never spins itself (NativeSemaphore.h, #281): its spin
+ * is this one, in front of it.
+ *
+ * A bounded wait reads the clock between two looks of the spin and ends there at its deadline;
+ * one without a deadline (`until` the latest time_point) reads no clock in the spin.
+ *
+ * @param look One look: true when what the wait is for is there (and taken)
+ * @param block The sleep after the spin, called once with `until`: true when what the wait is
+ *              for came before it ended
+ * @param until The deadline; the latest time_point for none
+ * @param schedule The schedule whose immediate and paused retries are the spin
+ * @return Whether what the wait is for came: a look or the sleep returned true
+ */
+template <class Look, class Block>
+bool spin_then_block(Look&& look,
+                     Block&& block,
+                     std::chrono::steady_clock::time_point until,
+                     const BackoffSchedule& schedule = k_backoff_schedule) {
+    using Clock = std::chrono::steady_clock;
+    const bool bounded = until != Clock::time_point::max();
+    Backoff backoff(schedule);
+    while (!backoff.in_last_phase()) {
+        if (look()) { return true; }
+        if (bounded && Clock::now() >= until) { return false; }
+        backoff.pause();
+    }
+    return look() || block(until);
+}
+
 }  // namespace anira::detail
 
 #endif  // ANIRA_UTILS_BACKOFF_H

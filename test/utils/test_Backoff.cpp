@@ -144,3 +144,83 @@ TEST(Backoff, TheLastPhaseSleepsNoLongerThanTheDeadlineLeaves) {
     EXPECT_EQ(backoff.next_sleep(), microseconds(80)) << "the step after the first, at the cap";
     EXPECT_EQ(backoff.sleep_within(microseconds(30)), microseconds(30));
 }
+
+// ---- the spin-then-block wait (#302) -------------------------------------------------------
+
+using anira::detail::spin_then_block;
+using Clock = std::chrono::steady_clock;
+
+// The spin of ANIRA_WAIT_BLOCKING is the schedule's immediate and paused retries alone: a look
+// before each and one after the last, then the sleep, called once; its length comes from the
+// schedule and nothing else (the library's and another one).
+TEST(SpinThenBlock, TheSpinIsTheSchedulesImmediateAndPausedRetries) {
+    for (const BackoffSchedule& schedule :
+         {k_backoff_schedule,
+          BackoffSchedule{.m_immediate = 3, .m_paused = 5, .m_first_sleep = microseconds(10)},
+          BackoffSchedule{.m_first_sleep = microseconds(10)}}) {
+        int looks = 0;
+        int blocks = 0;
+        const bool came = spin_then_block(
+            [&looks] {
+                ++looks;
+                return false;
+            },
+            [&blocks](Clock::time_point until) {
+                ++blocks;
+                EXPECT_EQ(until, Clock::time_point::max()) << "the wait's own deadline";
+                return true;
+            },
+            Clock::time_point::max(),
+            schedule);
+        EXPECT_TRUE(came) << "what the sleep returned";
+        EXPECT_EQ(looks, schedule.m_immediate + schedule.m_paused + 1);
+        EXPECT_EQ(blocks, 1);
+    }
+}
+
+// What comes within the spin ends the wait there, without the sleep; a sleep that ends without
+// it (a deadline, a stop) is the wait's answer.
+TEST(SpinThenBlock, ALookThatFindsItEndsTheWaitWithoutASleep) {
+    int looks = 0;
+    int blocks = 0;
+    EXPECT_TRUE(spin_then_block([&looks] { return ++looks == 7; },
+                                [&blocks](Clock::time_point /*until*/) {
+                                    ++blocks;
+                                    return true;
+                                },
+                                Clock::time_point::max()));
+    EXPECT_EQ(looks, 7);
+    EXPECT_EQ(blocks, 0);
+    EXPECT_FALSE(spin_then_block([] { return false; },
+                                 [](Clock::time_point /*until*/) { return false; },
+                                 Clock::time_point::max()));
+}
+
+// A bounded wait whose deadline passed ends in the spin, at its next look, never in the sleep;
+// one with a deadline ahead hands it to the sleep.
+TEST(SpinThenBlock, ABoundedWaitEndsInTheSpinAtItsDeadline) {
+    int looks = 0;
+    int blocks = 0;
+    EXPECT_FALSE(spin_then_block(
+        [&looks] {
+            ++looks;
+            return false;
+        },
+        [&blocks](Clock::time_point /*until*/) {
+            ++blocks;
+            return true;
+        },
+        Clock::now() - microseconds(1)));
+    EXPECT_EQ(looks, 1) << "one look, then the deadline";
+    EXPECT_EQ(blocks, 0);
+
+    const Clock::time_point ahead = Clock::now() + std::chrono::seconds(10);
+    Clock::time_point handed{};
+    EXPECT_FALSE(spin_then_block([] { return false; },
+                                 [&handed](Clock::time_point until) {
+                                     handed = until;
+                                     return false;
+                                 },
+                                 ahead));
+    EXPECT_EQ(handed, ahead);
+}

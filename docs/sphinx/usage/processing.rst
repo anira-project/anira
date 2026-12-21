@@ -360,7 +360,9 @@ Every wait of the driver thread for an inference follows the contract's ``driver
 twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the warm-up pass of a
 ``prepare`` and of an ``add_variant``, which wait on the thread that calls them.
 
-- ``ANIRA_WAIT_BLOCKING``, the default natively: the thread registers as the inference's waiter and
+- ``ANIRA_WAIT_BLOCKING``, the default natively: the thread spins a few microseconds on the
+  inference's completion word (the first two phases of the backoff, the idle inference threads'
+  wait for work under ``ANIRA_WAIT_BLOCKING`` too), then registers as the inference's waiter and
   sleeps on its semaphore, which the inference thread releases when it completes the inference;
   the wait ends at the completion or at the deadline. A semaphore is released only for a
   registered waiter.
@@ -403,7 +405,7 @@ What the waits cost where, as the backoff probe measured them (:ref:`usage-backo
   millisecond past its time, the timer's resolution (0.5 to 0.9 ms p99 on the CI's images), and
   a release wakes a ``BLOCKING`` waiter at once. Before Windows 10 1803 the timers are ordinary
   ones and end on the tick.
-- **CPU:** a ``SPIN_BACKOFF`` wait spins through the schedule's first microseconds before it
+- **CPU:** a wait under either strategy spins through the schedule's first microseconds before it
   sleeps, so a wait of a few tens of microseconds is mostly spinning.
 
 .. _usage-reset:

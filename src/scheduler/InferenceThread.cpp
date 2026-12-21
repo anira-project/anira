@@ -48,10 +48,20 @@ std::atomic<unsigned int> s_num_loop_active{0};
 std::atomic<unsigned int> s_num_in_flight{0};
 // Process-wide counts of the waits of idle threads for work, by strategy (test seams that count
 // only in a build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_blocking_waits /
-// num_spin_waits): one per wait on the job queue's semaphore, one per backoff whose first look
-// found no job.
+// num_spin_waits): one per wait, a spin-then-block one or a backoff, whose first look found no
+// job.
 std::atomic<uint64_t> s_num_blocking_waits{0};
 std::atomic<uint64_t> s_num_spin_waits{0};
+/// Counts a wait for work on `counter` once (`counted` says whether it was): the test seam above,
+/// in a build with tests alone.
+void count_wait([[maybe_unused]] std::atomic<uint64_t>& counter,
+                [[maybe_unused]] bool& counted) noexcept {
+#ifdef ANIRA_TEST_SEAMS
+    if (counted) { return; }
+    counter.fetch_add(1, std::memory_order::relaxed);
+    counted = true;
+#endif
+}
 // Process-wide counts of the hybrid tickets served and dropped (test seams that count only in a
 // build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_tickets_served / num_tickets_dropped).
 std::atomic<uint64_t> s_num_tickets_served{0};
@@ -109,11 +119,11 @@ constexpr int64_t k_park_timeout_ns = 5'000'000;
 //   smaller request to that), and about one whole job of the two-model chain it was measured
 //   with (2 to 3 ms and 5 to 7 ms per model), so most jobs end inside one real-time quantum.
 // A real-time thread must block regularly or the kernel demotes it (about 1 s without blocking):
-// both wait strategies block between jobs, BLOCKING in the queue's semaphore (moodycamel's
-// LightweightSemaphore: up to 10,000 looks at its count, then the OS semaphore), SPIN_BACKOFF in
-// the sleeps of its last phase after a few microseconds of spinning (10, 20, 40 and 80 µs, then
-// 100 µs each; utils/Backoff.h). A pool whose queue never runs dry, under sustained overload,
-// blocks in neither.
+// both wait strategies block between jobs after a few microseconds of spinning (the backoff
+// schedule's 16 immediate and 128 paused looks; utils/Backoff.h), BLOCKING asleep on the job
+// queue's semaphore (detail::spin_then_block, scheduler/JobQueue.h), SPIN_BACKOFF in the sleeps of
+// its last phase (10, 20, 40 and 80 µs, then 100 µs each). A pool whose queue never runs dry,
+// under sustained overload, blocks in neither.
 constexpr double k_realtime_constraint_ms = 15.0;
 constexpr double k_realtime_computation_ms = 7.5;
 #endif
@@ -401,18 +411,10 @@ void InferenceThread::run_loop() {
 
 #ifndef __EMSCRIPTEN__
 void InferenceThread::run_loop_blocking() {
-    // Bounds shutdown latency only: an enqueue wakes the thread immediately via
-    // the queue's semaphore, so the timeout is never on the work pickup path.
-    constexpr std::int64_t k_exit_check_interval_us = 5000;
     while (!should_exit()) {
         // The same last resort as run_loop()'s polling loop.
         try {
-#ifdef ANIRA_TEST_SEAMS
-            s_num_blocking_waits.fetch_add(1, std::memory_order::relaxed);
-#endif
-            if (m_next_inference.wait_dequeue_timed(m_inference_data, k_exit_check_interval_us)) {
-                process_dequeued_inference();
-            }
+            if (wait_for_job()) { process_dequeued_inference(); }
         } catch (const std::exception& e) {
             ANIRA_LOG_RT_ERROR_ONCE(RtSite::InferenceThreadBodyThrew,
                                     log_group::k_scheduler,
@@ -426,15 +428,40 @@ void InferenceThread::run_loop_blocking() {
         }
     }
 }
+
+bool InferenceThread::wait_for_job() {
+    // How late a stop is seen by a thread asleep on the queue: the semaphore counts jobs and
+    // nothing else, so the sleep ends in slices this long (a loose deadline, one sleep in the
+    // kernel's own timeout each, JobQueue.h) to look at should_exit(). A job wakes the thread at
+    // once; the slice is never on the pickup's path.
+    static constexpr std::chrono::milliseconds k_exit_check_interval{5};
+    bool counted = false;
+    return detail::spin_then_block(
+        [this, &counted] {
+            if (m_next_inference.try_dequeue(m_inference_data)) { return true; }
+            count_wait(s_num_blocking_waits, counted);
+            return false;
+        },
+        [this](std::chrono::steady_clock::time_point /*until: none*/) {
+            while (!should_exit()) {
+                if (m_next_inference.wait_dequeue_until(
+                        m_inference_data,
+                        std::chrono::steady_clock::now() + k_exit_check_interval)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        std::chrono::steady_clock::time_point::max(),
+        m_backoff);
+}
 #endif
 
 void InferenceThread::exponential_backoff() {
     // The thread's schedule (src/utils/Backoff.h; the library's is the one the engine room's
     // claim loop waits with too): immediate retries, paused ones, then a sleep per retry.
     detail::Backoff backoff(m_backoff);
-#ifdef ANIRA_TEST_SEAMS
     bool counted = false;
-#endif
     while (!should_exit()) {
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // Read before the dequeue: an enqueue after it bumps the word, so the park below
@@ -442,12 +469,7 @@ void InferenceThread::exponential_backoff() {
         const uint32_t seen = s_wake.load(std::memory_order::acquire);
 #endif
         if (run_next_job()) { return; }
-#ifdef ANIRA_TEST_SEAMS
-        if (!counted) {
-            s_num_spin_waits.fetch_add(1, std::memory_order::relaxed);
-            counted = true;
-        }
-#endif
+        count_wait(s_num_spin_waits, counted);
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // WebAssembly: the last phase parks on the wake word, bounded, instead of the Backoff's
         // own last phase (a wait nobody ends before its sleep): an enqueue or a stop ends this

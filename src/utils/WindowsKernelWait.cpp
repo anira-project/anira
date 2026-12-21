@@ -51,14 +51,19 @@ void KernelWait::wake_one(std::atomic<uint32_t>& /*word*/) noexcept {
 }
 
 KernelWaitEnd KernelWait::wait(std::atomic<uint32_t>& /*word*/,
-                               const Clock::time_point* until) noexcept {
+                               const Clock::time_point* until,
+                               DeadlineAccuracy accuracy) noexcept {
     DWORD result = WAIT_FAILED;
     if (until == nullptr) {
         result = WaitForSingleObject(m_semaphore, INFINITE);
     } else {
         const std::chrono::nanoseconds left = *until - Clock::now();
         if (left.count() <= 0) { return KernelWaitEnd::Returned; }
-        if (m_timer.arm(left)) {
+        if (accuracy == DeadlineAccuracy::Loose) {
+            // A loose deadline: the wait's own timeout, which ends on the system timer's tick,
+            // and the timer left alone (the job queue's many waiters would arm it in turn).
+            result = WaitForSingleObject(m_semaphore, timeout_ms(left));
+        } else if (m_timer.arm(left)) {
             // Asleep on both at once: a signal ends the sleep at once, the deadline within the
             // timer's resolution. Both signaled: the semaphore's index, the lower, is returned.
             const std::array<HANDLE, 2> handles{m_semaphore, m_timer.handle()};

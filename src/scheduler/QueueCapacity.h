@@ -35,7 +35,7 @@ namespace anira::detail {
  * @brief The placeholders one enqueue_bulk through an explicit producer needs so that the producer
  * then takes `capacity` items in flight at every tail offset (see the file's comment)
  *
- * @tparam Queue A moodycamel ConcurrentQueue or BlockingConcurrentQueue (its BLOCK_SIZE)
+ * @tparam Queue A moodycamel ConcurrentQueue or a detail::JobQueue (its BLOCK_SIZE)
  * @param capacity The items the producer must hold at once, at least 1
  * @return BLOCK_SIZE * ceil((capacity - 1) / BLOCK_SIZE) + 1
  */

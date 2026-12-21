@@ -84,12 +84,14 @@ public:
      * @param next_inference Reference to a thread-safe concurrent queue containing
      *                      inference data structures to process
      * @param wait_strategy How run_loop() waits for new work when the queue is
-     *                      empty (anira_wait_strategy: spin with backoff, or block on
-     *                      the queue's semaphore). Ignored on WebAssembly builds,
+     *                      empty (anira_wait_strategy: spin with backoff, or spin and then
+     *                      block on the queue's semaphore). Ignored on WebAssembly builds,
      *                      where an idle Wasm Worker parks on the wake word.
-     * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()):
-     *                the library's own for every thread anira makes; the backoff probe
-     *                (test/scheduler/backoff_probe.cpp) passes the one it measures.
+     * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()),
+     *                and whose spin (its immediate and paused retries) the blocking wait spins
+     *                before it sleeps (wait_for_job()): the library's own for every thread anira
+     *                makes; the backoff probe (test/scheduler/backoff_probe.cpp) passes the one
+     *                it measures.
      */
     InferenceThread(InferenceQueue& next_inference,
                     anira_wait_strategy wait_strategy = ANIRA_WAIT_SPIN_BACKOFF,
@@ -138,8 +140,8 @@ public:
      *
      * Natively, this is invoked by the inherited HighPriorityThread via the
      * run() override, and waits for work according to the configured
-     * wait strategy: either the exponential-backoff polling loop or a blocking
-     * wait on the queue's semaphore. Under Emscripten, JS Workers call this
+     * wait strategy: either the exponential-backoff polling loop or the backoff's spin and then
+     * a sleep on the queue's semaphore (wait_for_job()). Under Emscripten, JS Workers call this
      * directly and the loop always polls (blocking is not possible there).
      * Returns when should_exit() becomes true; on WebAssembly it first releases whatever the
      * thread's JavaScript engines built for the models still loaded
@@ -251,12 +253,12 @@ public:
     /**
      * @brief How often an idle thread of the process waited for work, by strategy (test seams)
      *
-     * num_blocking_waits() counts the waits on the job queue's semaphore (ANIRA_WAIT_BLOCKING,
-     * natively), num_spin_waits() the backoffs whose first look found no job
-     * (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test sees which strategy
-     * the context's pool runs. Counted in a build with tests (ANIRA_TEST_SEAMS, which the
-     * library gets with ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS), 0 in a build without tests:
-     * one relaxed increment per wait, none per job that was waiting.
+     * num_blocking_waits() counts the spin-then-block waits whose first look found no job
+     * (ANIRA_WAIT_BLOCKING, natively: wait_for_job()), num_spin_waits() the backoffs whose
+     * first look found no job (ANIRA_WAIT_SPIN_BACKOFF, and every wait on WebAssembly). So a test
+     * sees which strategy the context's pool runs. Counted in a build with tests (ANIRA_TEST_SEAMS,
+     * which the library gets with ANIRA_WITH_TESTS or ANIRA_WITH_ABI_TESTS), 0 in a build without
+     * tests: one relaxed increment per wait, none per job that was waiting.
      */
     static uint64_t num_blocking_waits() noexcept;
     static uint64_t num_spin_waits() noexcept;
@@ -388,13 +390,24 @@ private:
     /**
      * @brief Processing loop for ANIRA_WAIT_BLOCKING
      *
-     * Blocks on the queue's semaphore until work is enqueued, waking
-     * periodically (a few ms) to check should_exit(). The wakeup on enqueue is
-     * immediate — the timeout only bounds shutdown latency. The same last resort as
+     * Runs every job wait_for_job() takes, until should_exit(). The same last resort as
      * run_loop(): an exception that reaches the loop body is logged once per prepare
      * (anira::RtSite::InferenceThreadBodyThrew) and the loop continues.
      */
     void run_loop_blocking();
+
+    /**
+     * @brief The ANIRA_WAIT_BLOCKING wait for one job, into m_inference_data
+     *
+     * detail::spin_then_block: the spin of the thread's schedule (m_backoff's immediate and
+     * paused retries, a dequeue each), then asleep on the job queue's semaphore
+     * (detail::JobQueue::wait_dequeue_until) until a job comes, which wakes the thread at once,
+     * in slices of 5 ms (a loose deadline) that end to look at should_exit(): a stop is seen
+     * within a slice, as late as the kernel's own timeout allows.
+     *
+     * @return True with a job dequeued; false at a stop
+     */
+    bool wait_for_job();
 #endif
 
     /**
