@@ -453,7 +453,7 @@ typedef struct anira_plan_info {
 /**
  * @brief No plan.
  */
-#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_WORKER)
+#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO)
 
 /**
  * @brief The variant of an anira_plan_query that matches every variant (0 is a variant: the

@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -532,6 +533,22 @@ void take_the_run(anira_test::RunHandler& handler, const anira_test::RunExecutio
 }  // namespace
 
 // ---- the surface -------------------------------------------------------------------------------
+
+// AUTO is the enum's zero, as the default of every anira enum that has one: a zeroed field or a
+// value-initialised anira_execution reads "not resolved", never worker by accident.
+static_assert(anira_execution{} == ANIRA_EXECUTION_AUTO, "AUTO is anira_execution's zero");
+
+TEST(AbiExecution, AZeroedExecutionReadsAuto) {
+    anira_execution execution = ANIRA_EXECUTION_HYBRID;
+    std::memset(&execution, 0, sizeof(execution));
+    EXPECT_EQ(execution, ANIRA_EXECUTION_AUTO);
+    anira_plan_info row{};
+    std::memset(&row, 0, sizeof(row));
+    EXPECT_EQ(static_cast<anira_execution>(row.execution), ANIRA_EXECUTION_AUTO);
+    const anira_plan_info none = ANIRA_PLAN_INFO_INIT;
+    EXPECT_EQ(none.execution, static_cast<uint32_t>(ANIRA_EXECUTION_AUTO))
+        << "no plan: nothing resolved";
+}
 
 TEST(AbiExecution, TheContractSaysAutoUntilSet) {
     anira_contract* contract = nullptr;

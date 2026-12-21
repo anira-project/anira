@@ -674,24 +674,6 @@ typedef enum anira_execution : int32_t {
 typedef enum anira_execution {
 #endif
     /**
-     * On the inference threads: the driver thread forms a call's chunks and hands them to the
-     * inference threads, and the call that needs a chunk's samples collects it. The latency
-     * carries the queue term (docs/sphinx/latency.rst).
-     */
-    ANIRA_EXECUTION_WORKER = 0,
-    /**
-     * On the driver thread, inside the Hard entry that completes the hop: the call forms its
-     * chunks (every pre_process first), runs each chunk's inference in order on an executor of
-     * the handler's own (ANIRA_PREPARE_OWN_EXECUTOR at its prepare), then collects them, so the
-     * block it pops is the one its own inferences produced. No inference thread runs, nothing
-     * waits and the call's success path reads no clock; the latency drops the queue term. The
-     * call takes its inferences' time on the host's thread, which the plan's verdict measures
-     * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
-     * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
-     * anira_handler_add_variant that adds such plans.
-     */
-    ANIRA_EXECUTION_INLINE = 1,
-    /**
      * The default: anira chooses at anira_handler_prepare, for the handler as a whole: inline
      * where every promise and every plan's figure allow it, worker otherwise; never refused.
      * The promises, checked before anything loads: every plan's engine sets
@@ -719,7 +701,25 @@ typedef enum anira_execution {
      * anira_handler_get_execution and every plan row's execution say what it resolved, never
      * AUTO.
      */
-    ANIRA_EXECUTION_AUTO = 2,
+    ANIRA_EXECUTION_AUTO = 0,
+    /**
+     * On the inference threads: the driver thread forms a call's chunks and hands them to the
+     * inference threads, and the call that needs a chunk's samples collects it. The latency
+     * carries the queue term (docs/sphinx/latency.rst).
+     */
+    ANIRA_EXECUTION_WORKER = 1,
+    /**
+     * On the driver thread, inside the Hard entry that completes the hop: the call forms its
+     * chunks (every pre_process first), runs each chunk's inference in order on an executor of
+     * the handler's own (ANIRA_PREPARE_OWN_EXECUTOR at its prepare), then collects them, so the
+     * block it pops is the one its own inferences produced. No inference thread runs, nothing
+     * waits and the call's success path reads no clock; the latency drops the queue term. The
+     * call takes its inferences' time on the host's thread, which the plan's verdict measures
+     * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
+     * anira_handler_add_variant that adds such plans.
+     */
+    ANIRA_EXECUTION_INLINE = 2,
     /**
      * As inline, a call's inferences shared with the inference threads: a call that completes
      * several hops offers every chunk but its first to the inference threads, and the driver

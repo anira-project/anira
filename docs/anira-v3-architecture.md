@@ -408,7 +408,7 @@ typedef enum anira_variant_state { ANIRA_VARIANT_STATE_FRESH = 0, ANIRA_VARIANT_
 typedef enum anira_late_policy   { ANIRA_LATE_FINISH = 0, ANIRA_LATE_DROP = 1, ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff } anira_late_policy;
 typedef enum anira_priority      { ANIRA_PRIORITY_AUTO = 0, ANIRA_PRIORITY_INTERACTIVE = 1, ANIRA_PRIORITY_BATCH = 2, ANIRA_PRIORITY_FORCE32 = 0x7fffffff } anira_priority;
 typedef enum anira_delivery      { ANIRA_DELIVERY_POLLED = 0, ANIRA_DELIVERY_IMMEDIATE = 1, ANIRA_DELIVERY_FORCE32 = 0x7fffffff } anira_delivery;
-typedef enum anira_execution     { ANIRA_EXECUTION_WORKER = 0, ANIRA_EXECUTION_INLINE = 1, ANIRA_EXECUTION_AUTO = 2, ANIRA_EXECUTION_HYBRID = 3, ANIRA_EXECUTION_FORCE32 = 0x7fffffff } anira_execution;
+typedef enum anira_execution     { ANIRA_EXECUTION_AUTO = 0, ANIRA_EXECUTION_WORKER = 1, ANIRA_EXECUTION_INLINE = 2, ANIRA_EXECUTION_HYBRID = 3, ANIRA_EXECUTION_FORCE32 = 0x7fffffff } anira_execution;
 #define ANIRA_WAIT_FOREVER      (-1.0)  /* timeout_ms sentinel: v2 set_non_realtime behaviour */
 #define ANIRA_DRIVER_RATIO_AUTO (-1.0)  /* driver_ratio sentinel and default: resolved with the execution at prepare (0 worker, 0.5 inline and hybrid) */
 

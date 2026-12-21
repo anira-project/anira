@@ -244,9 +244,9 @@ export const anira_variant_state = {
 export type anira_variant_state = (typeof anira_variant_state)[keyof typeof anira_variant_state]
 
 export const anira_execution = {
-  ANIRA_EXECUTION_WORKER: 0,
-  ANIRA_EXECUTION_INLINE: 1,
-  ANIRA_EXECUTION_AUTO: 2,
+  ANIRA_EXECUTION_AUTO: 0,
+  ANIRA_EXECUTION_WORKER: 1,
+  ANIRA_EXECUTION_INLINE: 2,
   ANIRA_EXECUTION_HYBRID: 3,
 } as const
 /** @internal */
