@@ -1852,6 +1852,55 @@ TEST(AbiHybrid, AnAddedVariantThatNeedsMoreCallsWarns) {
 #endif
 }
 
+// The longest measurement record arrives whole: an added hybrid plan's, with the hook times it
+// adds as an estimate (the prepare's pass measured a spinning processor's), its pass beside the
+// playing stream, the hybrid factor with the pickup margin and the verdict that the host's callback
+// overruns. At 1 MHz a block of 2048 lasts 2.048 ms, and the hooks alone take 3 ms of each
+// inference, so both loads are above 1 whatever the machine: the verdict, and the record's end,
+// are known. The record is longer than a buffer of 512 bytes holds; its tail is compared whole.
+TEST(AbiHybrid, AnAddedPlansRecordWithHookTimesArrivesWhole) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(k_pool, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_WARNING);
+    HybridEngine engine;
+    anira_processor_desc hooks = anira_test::spinning_processor();
+    hooks.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE) |
+                            ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE);
+    const std::array<anira_processor_desc, 1> processors{hooks};
+    Handler handler(context, hybrid_model(), custom_only(), processors, engine.engine());
+    anira::ContractHandle contract = anira_test::explicit_contract(k_call,
+                                                                   1e6,
+                                                                   ANIRA_MISS_ZEROS,
+                                                                   ANIRA_DRIVER_RATIO_AUTO,
+                                                                   0.1,
+                                                                   /*warmup_iterations=*/2);
+    contract.hard_execution(ANIRA_EXECUTION_HYBRID);
+    ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+    anira_test::RecordCollector collector;
+    ASSERT_EQ(add_variant(handler.m_handler, "custom-processor-variant"), 1U);
+    const std::vector<anira_plan_info> rows = rows_of(handler.m_handler);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[1].hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_ESTIMATED));
+    EXPECT_EQ(rows[1].rt_verdict, static_cast<uint32_t>(ANIRA_RT_NOT_REALTIME));
+#ifdef ENABLE_LOGGING
+    const char* pass =
+        ", estimated from the last prepare) on the calling thread, beside the playing stream; "
+        "real-time factor ";
+    ASSERT_EQ(anira_test::count_records(collector, pass, "native"), 1U);
+    const std::string record = anira_test::find_record(collector, pass, "native").m_message;
+    EXPECT_GT(record.size(), 511U) << record;
+    EXPECT_EQ(record.rfind("anira_handler_add_variant: variants[1]: plan 1 (", 0), 0U) << record;
+    EXPECT_NE(record.find(", pickup margin " + anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) +
+                          ", counted once per call; inline load "),
+              std::string::npos)
+        << record;
+    const std::string tail =
+        ", the driver thread alone): NOT real-time on this machine; the host's callback will "
+        "overrun, which no miss policy fills";
+    ASSERT_GE(record.size(), tail.size()) << record;
+    EXPECT_EQ(record.substr(record.size() - tail.size()), tail) << record;
+#endif
+}
+
 // The promises are inline's: a filled inference hook without its bit is refused with
 // ANIRA_ERROR_CONFIG naming hybrid execution (it runs on the driver thread), one with its bit
 // prepares; an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE prepares with one Warning naming the
