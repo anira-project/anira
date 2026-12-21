@@ -625,6 +625,15 @@ private:
         double m_beta = 0.0;      ///< Driver ratio
         int64_t m_n = 1;          ///< Parallel processors
         int64_t m_batch_cap = 0;  ///< Batches to consider; 0 = until the bound closes
+
+        /// A time in hop periods in host blocks: times q / p.
+        double in_host_blocks(double hop_periods) const noexcept {
+            return hop_periods * static_cast<double>(m_q) / static_cast<double>(m_p);
+        }
+        /// The inference time in host blocks, @f$\tau@f$.
+        double tau() const noexcept { return in_host_blocks(m_kappa); }
+        /// The pickup in host blocks, @f$\tau_\mu@f$.
+        double tau_pickup() const noexcept { return in_host_blocks(m_pickup); }
     };
 
     /**

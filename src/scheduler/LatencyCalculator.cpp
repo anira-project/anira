@@ -323,10 +323,8 @@ int64_t LatencyCalculator::burst_batches(const Timing& timing) {
 int64_t LatencyCalculator::inference_latency_numerator(const Timing& timing) {
     // tau: inference time in host blocks. p * (m+1) * tau == (m+1) * kappa * q. The pickup
     // tau_mu delays every batch's end once.
-    double const tau =
-        timing.m_kappa * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
-    double const tau_pickup =
-        timing.m_pickup * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
+    double const tau = timing.tau();
+    double const tau_pickup = timing.tau_pickup();
     int64_t best = std::numeric_limits<int64_t>::min();
     for (int64_t m = 0; m < k_max_batches; ++m) {
         int64_t const d =
@@ -349,10 +347,8 @@ int64_t LatencyCalculator::inference_latency_numerator(const Timing& timing) {
 }
 
 int64_t LatencyCalculator::num_structs(const Timing& timing) {
-    double const tau =
-        timing.m_kappa * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
-    double const tau_pickup =
-        timing.m_pickup * static_cast<double>(timing.m_q) / static_cast<double>(timing.m_p);
+    double const tau = timing.tau();
+    double const tau_pickup = timing.tau_pickup();
     int64_t best = std::numeric_limits<int64_t>::min();
     for (int64_t m = 0; m < k_max_batches; ++m) {
         int64_t const d =
