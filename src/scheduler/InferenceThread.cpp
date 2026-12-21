@@ -97,8 +97,11 @@ constexpr int64_t k_park_timeout_ns = 5'000'000;
 //   smaller request to that), and about one whole job of the two-model chain it was measured
 //   with (2 to 3 ms and 5 to 7 ms per model), so most jobs end inside one real-time quantum.
 // A real-time thread must block regularly or the kernel demotes it (about 1 s without blocking):
-// both wait strategies do, BLOCKING in the queue's semaphore after a short spin, SPIN_BACKOFF in
-// its 100 µs sleeps (utils/Backoff.h).
+// both wait strategies block between jobs, BLOCKING in the queue's semaphore (moodycamel's
+// LightweightSemaphore: up to 10,000 looks at its count, then the OS semaphore), SPIN_BACKOFF in
+// the sleeps of its last phase after a few microseconds of spinning (10, 20, 40 and 80 µs, then
+// 100 µs each; utils/Backoff.h). A pool whose queue never runs dry, under sustained overload,
+// blocks in neither.
 constexpr double k_realtime_constraint_ms = 15.0;
 constexpr double k_realtime_computation_ms = 7.5;
 
