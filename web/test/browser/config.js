@@ -10,14 +10,18 @@
 // times the gain after the handler's latency. The verdict is window.anira_test_result.
 import {
   Anira,
+  AniraError,
   Context,
   ContractHandle,
   InferenceHandler,
   ModelConfig,
   Pipeline,
   anira_budget_kind,
+  anira_edge_class,
   anira_engine,
+  anira_late_policy,
   anira_rt_verdict,
+  anira_status,
   anira_warmup_outcome,
 } from '../../dist/index.js'
 
@@ -67,6 +71,42 @@ const run = async () => {
     abi.anira_contract_hard_budget(contract.native()).kind ===
       anira_budget_kind.ANIRA_BUDGET_MEASURED,
     'the contract file is read as written (the measured budget)'
+  )
+  // An Async contract reads back through the module's getters, from its JSON text as from
+  // ContractHandle.async, and minting what async() answers gives an equal contract; the Hard
+  // contract's read-back is WRONG_CONTRACT.
+  const asyncFile = ContractHandle.fromJson(
+    anira,
+    '{"async": {"deadline_ms": 33.3, "on_late": "drop", "parallel": 2, "max_tickets": 3},' +
+      ' "edge_cost": "zero_copy"}'
+  )
+  const loaded = asyncFile.async()
+  asyncFile.destroy()
+  check(
+    loaded.deadlineMs === 33.3 &&
+      loaded.onLate === anira_late_policy.ANIRA_LATE_DROP &&
+      loaded.parallel === 2 &&
+      loaded.maxTickets === 3 &&
+      loaded.edgeCost === anira_edge_class.ANIRA_EDGE_ZERO_COPY,
+    `an Async contract file reads back as written (${JSON.stringify(loaded)})`
+  )
+  const minted = ContractHandle.async(anira, loaded)
+  const again = minted.async()
+  minted.destroy()
+  check(
+    JSON.stringify(again) === JSON.stringify(loaded),
+    `minting the read-back gives an equal Async contract (${JSON.stringify(again)})`
+  )
+  let wrong = undefined
+  try {
+    contract.async()
+  } catch (error) {
+    wrong = error
+  }
+  check(
+    wrong instanceof AniraError &&
+      wrong.status === anira_status.ANIRA_ERROR_WRONG_CONTRACT,
+    `a Hard contract's async() throws WRONG_CONTRACT (${wrong})`
   )
 
   // The file's warm-up runs at prepare on the pool's Workers, which start with the context:
