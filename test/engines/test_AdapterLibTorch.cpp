@@ -448,6 +448,32 @@ TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
     anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_LIBTORCH, "pt", 1);
 }
 
+// An output descriptor the adapter cannot take (another dtype than the record's, no memory) fails
+// the call with ANIRA_ERROR_INVALID_ARGUMENT: nothing is copied into it and no copy is counted.
+TEST(AdapterLibTorch, AnOutputDescriptorTheAdapterCannotTakeFailsTheCall) {
+    const anira_test::OwnExecutorSession session(
+        anira_test::variant_gain_double_record(ANIRA_ENGINE_LIBTORCH,
+                                               "pt",
+                                               anira_test::k_call_max,
+                                               anira_test::k_call_max));
+    ASSERT_NE(session.loaded(), nullptr);
+    ASSERT_NE(session.own(), nullptr);
+    const auto count = static_cast<size_t>(anira_test::k_call_max);
+    std::vector<float> input(count, 0.5F);
+    std::vector<double> wrong_dtype(count, -1.0);
+    const std::array<int64_t, 3> dims{1, 1, anira_test::k_call_max};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    const uint64_t copies_out = session.own()->copies_out();
+    anira_tensor_init_host(&outputs[0], wrong_dtype.data(), ANIRA_DTYPE_F64, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(wrong_dtype, std::vector<double>(count, -1.0)) << "something was copied";
+    anira_tensor_init_host(&outputs[0], nullptr, ANIRA_DTYPE_F32, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(session.own()->copies_out(), copies_out) << "a refused output counted a copy";
+}
+
 // A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
 // below the template.
 TEST(AdapterLibTorch, AFixedRecordRefusesAShorterCall) {
