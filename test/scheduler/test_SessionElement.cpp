@@ -15,6 +15,7 @@
 #include "scheduler/CompletionWord.h"
 #include "scheduler/Core.h"
 #include "scheduler/HardStream.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 
 #if defined(ANIRA_WITH_ASAN) || defined(ANIRA_WITH_LSAN)
@@ -1026,9 +1027,12 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     Core::prepare_session(session);
     ASSERT_EQ(session->m_struct_pool.size(), 1U) << "one chunk: one inference at a time";
 
-    // One chunk of the session, stamped from the published table, run on its own executor: the
-    // engine runs (a stateful plan has no shared slot, so the claim loop would fail it).
+    // One chunk of the session, stamped from the published table and handed to an inference thread
+    // as a dispatch hands a job (counted on the session ahead of its enqueue): the thread names
+    // the session's own executor and the engine runs (a stateful plan has no shared slot, so the
+    // claim loop on the shared slots would complete the chunk as zeros).
     SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+    chunk.m_free.store(false);
     {
         const std::optional<SessionElement::PlanLease> lease = session->claim_plans();
         if (!lease.has_value()) {
@@ -1041,11 +1045,18 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     chunk.m_dispatch_generation = session->m_generation.load();
     chunk.m_state_epoch = session->stamp_state_epoch(chunk.m_variant);
     chunk.m_completed_as_zeros = false;
-    SessionElement::PlanSlot* const slot = chunk.take_slot();
-    ASSERT_EQ(slot, &plan);
-    Core::run_inference(session, chunk, slot, Core::k_own, engine::StopSignal{});
-    slot->release_chunk();
+    ASSERT_EQ(chunk.m_slot, &plan);
+    InferenceQueue queue(0);
+    session->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
+    ASSERT_TRUE(queue.enqueue(InferenceData{.m_session = session,
+                                            .m_thread_safe_struct = session->m_struct_pool.front(),
+                                            .m_kind = InferenceData::Kind::Job}));
+    scheduler::InferenceThread thread(queue, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_TRUE(thread.execute());
+    EXPECT_TRUE(chunk.m_completion.done());
     EXPECT_FALSE(chunk.m_completed_as_zeros) << "the own executor ran the engine";
+    EXPECT_EQ(session->m_active_inferences->load(), 0);
+    EXPECT_EQ(plan.active_chunks(), 0U);
     EXPECT_EQ(session->m_rt->rt_error(), ANIRA_OK);
     EXPECT_EQ(plan.m_engine_generation, chunk.m_dispatch_generation)
         << "the plan's first inference of the stream reset its engine and adopted the stamp";
