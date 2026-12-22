@@ -5,7 +5,7 @@
 // CHANGELOG, and the other TSDoc links to `download`.
 import type { AniraBindings } from './abi/bindings'
 import { anira_log_level } from './abi/enums'
-import { errorText } from './AniraError'
+import { errorText } from './errorText'
 import type { Fetcher } from './ModelConfig'
 
 /** What a retry's warning is written with: one line, one record. */

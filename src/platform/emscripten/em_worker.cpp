@@ -160,6 +160,9 @@ size_t round_up(size_t bytes, size_t align) {
 // the record (record_failure: the main thread reads it, Context.ready() rejects with it, a prepare
 // refuses with it), reports it on the console with the error's stack, and enters the loop all the
 // same: the stop and the reaper count on every worker that was not cancelled entering it.
+// `failed` renders the error as errorText() of web/src/errorText.ts does (an Error's message after
+// its name unless that is the plain Error, else String(e)), which this body cannot import: change
+// the two together.
 EM_JS_DEPS(anira_em_worker, "$getWasmTableEntry,$UTF8ToString,$stringToUTF8");
 
 EM_JS(void,

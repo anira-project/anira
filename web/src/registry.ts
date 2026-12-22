@@ -1,7 +1,7 @@
 import { AniraBindings, type AbiModule, heap } from './abi/bindings'
 import { anira_phase, anira_status } from './abi/enums'
 import { anira_engine_ctx, anira_log_record, anira_tensor } from './abi/layout'
-import { errorText } from './AniraError'
+import { errorText } from './errorText'
 import { type TypedArray, typedView } from './dtype'
 
 /**
