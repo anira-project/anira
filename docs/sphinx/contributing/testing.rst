@@ -40,9 +40,9 @@ directory decides the binary (``test/CMakeLists.txt``).
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
   white-box ones (``test_utils``, ``test_scheduler``, ``test_platform``, ``test_engines``,
-  ``test_abi``, ``test_allocation``, ``test_clock``) link the library's objects with ``src/`` on
-  the include path and ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only
-  what a consumer sees.
+  ``test_abi``, ``test_allocation``, ``test_clock``, ``test_engine_extents``) link the library's
+  objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
+  ``anira::anira`` and sees only what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
   ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
   binary of its own because it replaces the global ``operator new`` and ``operator delete``
@@ -66,6 +66,20 @@ directory decides the binary (``test/CMakeLists.txt``).
   runtimes define ``clock_gettime`` themselves, nor under LeakSanitizer; elsewhere the inline
   path's proof is that a stream chunk is never timed
   (``AbiExecution.AnInlineStreamReadsNoClockAndWaitsForNothing``).
+- ``test_engine_extents`` (``test/engines/test_Extents<Engine>.cpp`` and ``extent_probe.h``)
+  asks each built-in engine's runtime itself, through its own API, what it does with a Time
+  extent that changes from call to call and with an output whose extent the model decides: the
+  model's Time axis as the runtime reports it, every extent in place or copied, a bounded and an
+  unbounded template, an extent above an export's bound, and whether a change of extent allocates
+  more than a call at a steady length once a warm-up ran both ends of the range. It is a binary of
+  its own because it defines the C library's allocation entries (``test/support/malloc_probe.h``:
+  ``malloc`` and its siblings, which count every request of the process while a probe counts and
+  forward to glibc's allocator). For the engines' headers it links each engine's
+  ``anira::<engine>`` target, as a consumer whose own code calls an engine does. Each
+  case pins a relation between kinds of call and prints its counts (``[extents]`` lines). It is
+  built on Linux alone (ELF interposition and glibc's ``__libc_malloc``), and not under a
+  sanitizer, whose runtime defines these entries itself; the shared, static and tflite legs run
+  its five engines between them.
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.
