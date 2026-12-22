@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Hybrid execution (#314):** a chunk a hybrid call shares with the inference threads is an offered chunk, in the design document, `GLOSSARY.md`, the tests' names and the test seams (`InferenceThread::num_offers_served`, `num_offers_dropped`, `set_offer_claimed_seam`); "ticket" is the Async contract's word alone, the handle of a submitted job.
+- **Hybrid execution (#314):** the chunks a hybrid call offers to the inference threads are offered chunks (an offer names one) in the design document, `GLOSSARY.md`, `anira_handler_process`'s doc, the tests and their seams, so that "ticket" is left to the Async contract's handle of a submitted job; the scheduler's queue item keeps its old name until the run list replaces it.
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 
