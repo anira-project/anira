@@ -261,8 +261,9 @@ inline anira::engine::Model variant_gain_double_record(anira_engine engine,
 }
 
 /// A built-in engine's loaded model of a record, initialised and loaded, and one session over it
-/// with an executor of its own: run() is the call an inference thread or the inline driver makes
-/// on it (Prepared::run_own). loaded() is null for an engine the build lacks.
+/// with an executor of its own: run() is the call an inference thread, or the driver thread
+/// under inline execution, makes on it (Prepared::run_own). loaded() is null for an engine the
+/// build lacks.
 class OwnExecutorSession {
 public:
     explicit OwnExecutorSession(const anira::engine::Model& model)

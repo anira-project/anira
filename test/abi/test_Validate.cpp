@@ -706,6 +706,8 @@ TEST(AbiValidate, TheEnginesTimeAxisFollowsTheLayout) {
     EXPECT_EQ(anira::capi::engine_time_axis(derived, {ANIRA_AXIS_INSERT, 0, ANIRA_AXIS_INSERT, 1}),
               std::optional<size_t>{3});
     EXPECT_EQ(anira::capi::engine_time_axis(derived, {1, 0}), std::optional<size_t>{0});
+    // A layout that leaves the Time axis out (an axis of extent 1 may be dropped) names none.
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {0}), std::nullopt);
     derived.m_time_axis.reset();
     EXPECT_EQ(anira::capi::engine_time_axis(derived, {1, 0}), std::nullopt);
 }
