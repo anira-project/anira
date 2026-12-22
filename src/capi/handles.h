@@ -222,6 +222,16 @@ std::string host_block_step_refusal(double host_block_min,
 /// neither).
 bool valid_driver_ratio(double ratio) noexcept;
 
+/// The largest Async deadline in milliseconds: the range of a signed 64-bit count of nanoseconds
+/// (std::chrono::nanoseconds, which anira::ContractHandle::async() reads a deadline back into),
+/// about 292 years.
+inline constexpr double k_max_async_deadline_ms = 9223372036854.0;
+
+/// The deadline rule of anira_contract_async_set_deadline, shared by the C setter and the JSON
+/// loader: a negative value (none) or a finite one up to k_max_async_deadline_ms; NaN and the
+/// infinities are refused, since no read-back could mint them again.
+bool valid_async_deadline(double deadline_ms) noexcept;
+
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
 /// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
 /// execution, where the ordinary entries then wait for nothing, and 0.5 under inline and hybrid
@@ -289,14 +299,13 @@ bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
 /// may not block (a BLOCKING there is always one the host set: the prepare logs it as Info).
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
-/// The Async half of a contract.
+/// The Async half of a contract (anira_contract_async_set_deadline and
+/// anira_contract_async_set_policy, the contract file's "async" object); read back as stored.
 struct AsyncContract {
-    double m_deadline_ms = -1.0;
+    double m_deadline_ms = -1.0;  ///< relative, from submit; negative = none
     anira_late_policy m_on_late = ANIRA_LATE_FINISH;
-    anira_priority m_priority = ANIRA_PRIORITY_AUTO;
-    uint32_t m_lanes = 0;
-    uint32_t m_max_in_flight = 0;
-    anira_delivery m_delivery = ANIRA_DELIVERY_POLLED;
+    uint32_t m_parallel = 0;     ///< 0 = auto, resolved at prepare
+    uint32_t m_max_tickets = 0;  ///< 0 = auto, resolved at prepare
 };
 
 }  // namespace anira::capi
@@ -412,7 +421,7 @@ struct anira_context_config {
 struct anira_job_options {
     std::vector<int64_t> m_head_trim;
     bool m_tail_flush = true;
-    anira_pad_policy m_below_min = ANIRA_PAD_REJECT;
+    anira_pad_policy m_pad = ANIRA_PAD_REJECT;
     std::vector<const anira_ext_header*> m_borrowed_ext;  ///< set_ext: borrowed until submit
                                                           ///< returns
     anira::capi::ExtBag m_json_ext;                       ///< set_ext_json: owned

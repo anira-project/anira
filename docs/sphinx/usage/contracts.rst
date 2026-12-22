@@ -25,10 +25,11 @@ is for jobs without a real-time deadline (refused at prepare in this pre-release
     anira::Hard back = loaded.hard();   // every field read back, to change and mint again
 
 ``contract.hard()`` reads a Hard handle back into the aggregate (the budget rounded to the
-nanosecond; an Async handle throws ``ANIRA_ERROR_WRONG_CONTRACT``), and ``contract.kind()`` tells the
-two kinds apart; a Hard setter on an Async contract throws ``ANIRA_ERROR_WRONG_CONTRACT`` too.
-``anira::Contract`` is the ``std::variant`` of ``anira::Hard`` and ``anira::Async``, and the handle
-is minted from either.
+nanosecond; an Async handle throws ``ANIRA_ERROR_WRONG_CONTRACT``), ``contract.async()`` an Async
+handle (:ref:`usage-async`; a Hard handle throws ``ANIRA_ERROR_WRONG_CONTRACT``), and
+``contract.kind()`` tells the two kinds apart; a setter of one kind on a contract of the other
+throws ``ANIRA_ERROR_WRONG_CONTRACT`` too. ``anira::Contract`` is the ``std::variant`` of
+``anira::Hard`` and ``anira::Async``, and the handle is minted from either.
 
 .. _usage-host-blocks:
 
@@ -200,9 +201,10 @@ four inferences; under an explicit budget the timings are only reported.
   ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()`` first), else
   ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10 s (a hang
   guard). An inference of the pass that fails fails the prepare with ``ANIRA_ERROR_ENGINE`` naming
-  the plan. A Hard prepare never returns ``ANIRA_ERROR_BUDGET`` (the Async contract's). Apart from
-  the pass, every executor of a built-in engine runs one inference over its own scratch when it is
-  made (at load, or at an exclusive handler's prepare).
+  the plan. anira's prepare never answers ``ANIRA_ERROR_DEADLINE`` (an Async job's error,
+  :ref:`usage-async`) for a slow model. Apart from the pass, every executor of a built-in engine
+  runs one inference over its own scratch when it is made (at load, or at an exclusive handler's
+  prepare).
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass
 measured, under either budget kind, keyed like its pool of loaded models (the engine, the provider
@@ -594,6 +596,46 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
 Async
 -----
 
-``anira::Async`` holds an optional ``deadline``, ``on_late``, ``priority``, ``lanes``,
-``max_in_flight``, ``delivery`` and the ``edge_cost`` above: jobs without a real-time deadline, the
-offline posture. An Async contract is refused at prepare in this pre-release.
+An **Async** contract is for jobs without a real-time deadline, the offline posture: a host hands
+anira a whole job and collects it by its ticket. An Async contract is refused at prepare in this
+pre-release; its fields are declared, stored and read back.
+
+.. code-block:: cpp
+
+    anira::Async async{
+        .deadline = std::chrono::milliseconds{40},   // per job, from its submit; none by default
+        .on_late = ANIRA_LATE_DROP,                  // cancel a job past its deadline
+        .parallel = 2,                               // at most two inferences at once
+    };
+    anira::ContractHandle contract(async);
+    anira::Async back = contract.async();            // every field read back, to mint again
+
+- **Deadline** (``deadline``; C ``anira_contract_async_set_deadline`` /
+  ``anira_contract_async_deadline``, milliseconds, a negative value for none; ``"deadline_ms"``):
+  the time a job has from its submit. ``std::nullopt``, the default, is none. A deadline above
+  9223372036854 ms (about 292 years: the range of a signed 64-bit count of nanoseconds, which the
+  read-back holds it in), a NaN or an infinite one is ``ANIRA_ERROR_INVALID_ARGUMENT``
+  (``ANIRA_ERROR_JSON`` in a contract file).
+- **Late policy** (``on_late``; ``"on_late"``: ``"finish"`` or ``"drop"``): ``ANIRA_LATE_FINISH``,
+  the default, runs a job past its deadline to its end and ends it ``ANIRA_TICKET_LATE``;
+  ``ANIRA_LATE_DROP`` cancels it at its next chunk boundary, or at admission when the plan's
+  measured time says it cannot end in time (``ANIRA_TICKET_CANCELLED`` with
+  ``ANIRA_ERROR_DEADLINE``).
+- **Parallel** (``parallel``; ``"parallel"``): the most inferences of the handler that run at once.
+  0, the default, is auto: the instance count of the load the handler runs on, so a stateless job's
+  chunks fill every instance; a stateful handler runs one at a time. A value below auto leaves
+  threads to everything else, an offline render beside a stream.
+- **Max tickets** (``max_tickets``; ``"max_tickets"``): the most tickets the handler holds open,
+  from a job's submit to its ticket's close; a submit beyond it is ``ANIRA_ERROR_CAPACITY``. 0, the
+  default, is auto: ``parallel + 1`` under a deadline, 64 without.
+- **Edge cost** (``edge_cost``), as above.
+
+``parallel``, ``max_tickets`` and the late policy are one C call,
+``anira_contract_async_set_policy(contract, on_late, parallel, max_tickets)``, read back by
+``anira_contract_async_policy(contract, &on_late, &parallel, &max_tickets)``; an auto value reads
+0, as stored, and the prepare resolves it. ``contract.async()`` reads an Async handle back into
+the aggregate, a loaded contract file's alike (the deadline rounded to the nanosecond, a negative
+one as ``std::nullopt``), and minting it gives an equal contract; a Hard handle throws
+``ANIRA_ERROR_WRONG_CONTRACT``, as the Async getters answer on a Hard contract. On the web
+``ContractHandle.async(anira, {deadlineMs, onLate, parallel, maxTickets, edgeCost})`` builds one and
+``contract.async()`` reads it back into those options.

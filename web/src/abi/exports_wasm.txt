@@ -33,6 +33,8 @@ _anira_context_config_to_json
 _anira_context_create
 _anira_context_destroy
 _anira_context_probe
+_anira_contract_async_deadline
+_anira_contract_async_policy
 _anira_contract_async_set_deadline
 _anira_contract_async_set_policy
 _anira_contract_create_async
@@ -118,10 +120,10 @@ _anira_inference_thread_start
 _anira_inference_thread_stop
 _anira_job_options_create
 _anira_job_options_destroy
-_anira_job_options_set_below_min
 _anira_job_options_set_ext
 _anira_job_options_set_ext_json
 _anira_job_options_set_head_trim
+_anira_job_options_set_pad
 _anira_job_options_set_tail_flush
 _anira_log
 _anira_log_rt

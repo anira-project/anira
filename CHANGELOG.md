@@ -7,10 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Async read-back (#316):** an Async contract reads back as a Hard one does, a getter per setter: `anira_contract_async_deadline(contract, &deadline_ms)` and `anira_contract_async_policy(contract, &on_late, &parallel, &max_tickets)` answer what the setters or the contract file stored (−1, no deadline, and `ANIRA_LATE_FINISH`, 0 and 0, auto, when never set), `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract. C++ `anira::ContractHandle::async()` reads an Async handle back into `anira::Async` (the deadline rounded to the nanosecond, a negative one as `std::nullopt`; a Hard handle throws `ANIRA_ERROR_WRONG_CONTRACT`), so minting what it reads gives an equal contract, from code and from a contract file. TypeScript: `ContractHandle.async(anira, options)` over `AsyncContractOptions` (`deadlineMs`, `onLate`, `parallel`, `maxTickets`, `edgeCost`), `asyncDeadline`, `asyncPolicy` and the read-back `contract.async()`. An Async contract is still refused at prepare.
+
 ### Changed
 
 - **Hybrid execution (#314):** the chunks a hybrid call offers to the inference threads are offered chunks (an offer names one) in the design document, `GLOSSARY.md`, `anira_handler_process`'s doc, the tests and their seams, so that "ticket" is left to the Async contract's handle of a submitted job; the scheduler's queue item keeps its old name until the run list replaces it.
 - **Internal (#315):** a session's contract-neutral part (the plan table, the chunk pool, the executors, the generation and the state epoch, the counts) is apart from its Hard stream (`HardStream`, `src/scheduler/HardStream.{h,cpp}`: the latency, the rings' sizing, the collection order, the fills of dropped hops and the dispatch gate), and `Core::create_session` takes the Hard half as an optional part, so a session can be built and prepared without a Hard contract. `src/capi/handler.cpp` is split by job: `control.cpp` (the pipeline and the handler's control entries), `hard.cpp` (the Hard entries), `selection.cpp` (the plan query and the selection entries), with `entry.h` holding the refusals they share and `ticket.{h,cpp}` reserved for the Async contract's ticket entries. No behaviour change.
+- **ABI (unstable):** the Async contract's promised names are its decided ones (#316), before any caller can run them (an Async contract is refused at prepare): `anira_contract_async_set_policy(contract, on_late, parallel, max_tickets)` (was `(contract, on_late, priority, lanes, max_in_flight, delivery)`; C++ `anira::Async::parallel` and `max_tickets`, `anira::ContractHandle::async_policy(on_late, parallel, max_tickets)`; the contract file's `"parallel"` and `"max_tickets"` in the `"async"` object, where `"lanes"`, `"max_in_flight"`, `"priority"` and `"delivery"` are unknown keys now); `anira_job_options_set_pad` (was `anira_job_options_set_below_min`; C++ `anira::JobOptions::pad`, was `below_min`); `ANIRA_ERROR_DEADLINE` (was `ANIRA_ERROR_BUDGET`; −13, "the job's deadline cannot be met"); `ANIRA_TICKET_DONE` (was `ANIRA_TICKET_MET`) and `ANIRA_TICKET_CANCELLED` (was `ANIRA_TICKET_DROPPED`), the values unchanged. `anira_contract_async_set_deadline` refuses a NaN or an infinite deadline and one above 9223372036854 ms (about 292 years, the range of a signed 64-bit count of nanoseconds; `ANIRA_ERROR_INVALID_ARGUMENT`, and `ANIRA_ERROR_JSON` for the file's `"deadline_ms"`), which no read-back could mint again. Migration: rename; pass `parallel` and `max_tickets` where `lanes` and `max_in_flight` went, and drop the priority and the delivery.
+
+### Removed
+
+- **ABI (unstable):** `anira_priority` (`ANIRA_PRIORITY_AUTO`, `ANIRA_PRIORITY_INTERACTIVE`, `ANIRA_PRIORITY_BATCH`) and the priority parameter of `anira_contract_async_set_policy` (#316; a handler's scheduling class and value replace a per-job priority), and `anira_delivery` (`ANIRA_DELIVERY_POLLED`, `ANIRA_DELIVERY_IMMEDIATE`) with its parameter (#316; anira ends a ticket and the host closes it, so nothing is delivered), with C++ `anira::Async::priority` and `anira::Async::delivery`. With the delivery goes the planned call of a tensor's `release` by anira: `anira_tensor_release_proc`'s doc says no entry point takes ownership of a tensor, so anira never calls it, and the holder calls it once, under an Async contract once the job's ticket has ended; the planned `set_on_complete` is `anira_job_options_set_on_end` where the registry and `anira.hpp` name it.
+
+### Fixed
+
+- **JSON (#316):** a number that overflows a double (`1e999`) in any document is `ANIRA_ERROR_JSON` ("malformed JSON", the parser's message), not `ANIRA_ERROR_INTERNAL`.
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 

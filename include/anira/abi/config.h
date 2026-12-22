@@ -509,9 +509,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_create_hard(double host_block_m
                                                              anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief Creates an Async contract: no deadline (the offline posture), FINISH on late, AUTO
- * priority, auto lanes and depth, POLLED delivery, no edge-cost limit
- * (ANIRA_EDGE_UNKNOWN).
+ * @brief Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel
+ * and max_tickets auto (0), no edge-cost limit (ANIRA_EDGE_UNKNOWN).
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -907,11 +906,16 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_execution(anira_contra
                                                                     anira_execution execution) ANIRA_NOEXCEPT;
 
 /**
- * @brief The per-job deadline of an Async contract; an absolute per-job override is the
- * deadline_ms argument of anira_handler_submit.
+ * @brief The per-job deadline of an Async contract (the contract file's "deadline_ms" of the
+ * async object); an absolute per-job override is the deadline_ms argument of
+ * anira_handler_submit. A refusal leaves the deadline as it was.
  * @param contract An Async contract.
- * @param deadline_ms < 0 (default) = none, the offline posture; the clock starts at submit.
- * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract.
+ * @param deadline_ms The relative deadline in milliseconds, the clock starting at submit, at
+ *        most 9223372036854 (about 292 years, the range of a signed 64-bit count of
+ *        nanoseconds); < 0 (the default) = none, the offline posture.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract, or a deadline that is NaN, infinite or above 9223372036854 ms
+ *         (no read-back could hold it).
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.1
@@ -920,27 +924,36 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contra
                                                                     double deadline_ms) ANIRA_NOEXCEPT;
 
 /**
- * @brief The scheduling policy of an Async contract.
+ * @brief The scheduling policy of an Async contract: what a job past its deadline does, how
+ * many of the handler's inferences run at once, and how many tickets it holds open (the
+ * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
+ * anira_handler_prepare, which refuses an Async contract in this pre-release
+ * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.
  * @param contract An Async contract.
  * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables admission
  *        control).
- * @param priority AUTO (default): INTERACTIVE iff a deadline is set, else BATCH.
- * @param lanes Parallel plan instances; 0 = auto (1 if STATEFUL, else min(max_instances,
- *        pool-derived)).
- * @param max_in_flight Per-lane pipelining; 0 = auto (shallow iff deadline, else deep).
- * @param delivery POLLED (default) or IMMEDIATE.
+ * @param parallel The most inferences of the handler that run at once, the plan row's
+ *        rt_parallel; 0 (the default) = auto, the resolved instance count of the load
+ *        the handler runs on (max_instances), so a stateless job's chunks fill every
+ *        instance. A stateful handler runs one at a time on its own executor, and
+ *        above 1 it is ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves
+ *        threads to everything else (an offline render beside a stream).
+ * @param max_tickets The most tickets the handler holds open: a ticket is open from its submit
+ *        to its close (anira_handler_ticket_close), and one closed while its job is
+ *        pending counts until the job ends; a submit with none free is
+ *        ANIRA_ERROR_CAPACITY. 0 (the default) = auto: parallel + 1 under a
+ *        contract deadline (one job per parallel inference and the next one), 64
+ *        without.
  * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
- *         for an unknown enum value.
+ *         for a NULL contract or an on_late that anira_late_policy does not name.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.1
+ * @since ABI 0.5
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract* contract,
                                                                   anira_late_policy on_late,
-                                                                  anira_priority priority,
-                                                                  uint32_t lanes,
-                                                                  uint32_t max_in_flight,
-                                                                  anira_delivery delivery) ANIRA_NOEXCEPT;
+                                                                  uint32_t parallel,
+                                                                  uint32_t max_tickets) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost of the plans (section 7), plan validation, not scheduling: at
@@ -1715,7 +1728,7 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_default_provider(anira_
 /**
  * @brief Whether the model carries state across inferences (v2's session_exclusive_processor).
  * @param config The config.
- * @param state STATELESS (default) or STATEFUL (session-exclusive, lanes forced to 1).
+ * @param state STATELESS (default) or STATEFUL (session-exclusive, one inference at a time).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown state.
  * @par Thread contract
  * [main-thread]
@@ -1725,12 +1738,13 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_state(anira_model_confi
                                                                anira_model_state state) ANIRA_NOEXCEPT;
 
 /**
- * @brief The ceiling within which the planner allocates lanes and pool instances (v2's
- * num_parallel_processors). Each instance is a full copy of the model in memory; set 1
- * to keep one. A stateful model (or one with a declared State pair) has no shared
- * instance whatever it says: each of its handlers runs on its own. The variants of one
- * inference stage declare the same value, unless their handler is exclusive (the form
- * rule of anira_pipeline_add_inference).
+ * @brief The ceiling within which the planner allocates pool instances (v2's
+ * num_parallel_processors), and so the most inferences an Async handler of the model
+ * runs at once (anira_contract_async_set_policy's parallel). Each instance is a full
+ * copy of the model in memory; set 1 to keep one. A stateful model (or one with a
+ * declared State pair) has no shared instance whatever it says: each of its handlers
+ * runs on its own. The variants of one inference stage declare the same value, unless
+ * their handler is exclusive (the form rule of anira_pipeline_add_inference).
  * @param config The config.
  * @param max_instances Memory ceiling of loaded model instances; >= 1, or ANIRA_INSTANCES_AUTO
  *        (the default): the inference pool's thread count.
@@ -1847,16 +1861,19 @@ ANIRA_API anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_opt
                                                                    anira_bool tail_flush) ANIRA_NOEXCEPT;
 
 /**
- * @brief What happens to a submitted buffer shorter than the window minimum.
+ * @brief What happens to a job whose extent is no legal window, a submitted buffer shorter than
+ * the window minimum: ANIRA_PAD_REJECT (the default) refuses it at submit,
+ * ANIRA_PAD_ZEROS pads it with zeros up to the window minimum (staged), its outputs
+ * trimmed back by their ratios.
  * @param options The options.
  * @param policy REJECT (default) or ZEROS.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.1
+ * @since ABI 0.5
  */
-ANIRA_API anira_status ANIRA_CALL anira_job_options_set_below_min(anira_job_options* options,
-                                                                  anira_pad_policy policy) ANIRA_NOEXCEPT;
+ANIRA_API anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* options,
+                                                            anira_pad_policy policy) ANIRA_NOEXCEPT;
 
 /**
  * @brief Sets a per-job extension (host "job"): borrowed, not copied, because submit is
@@ -2558,6 +2575,39 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_variant_state(const anira_
  */
 ANIRA_API anira_status ANIRA_CALL anira_contract_hard_execution(const anira_contract* contract,
                                                                 anira_execution* execution) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The per-job deadline as anira_contract_async_set_deadline or the contract file's
+ * "deadline_ms" stored it: -1 (none, the offline posture) when never set.
+ * @param contract An Async contract.
+ * @param deadline_ms Receives the relative deadline in milliseconds as stored; a negative value
+ *        is none.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract or a NULL out-parameter.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_deadline(const anira_contract* contract,
+                                                                double* deadline_ms) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The scheduling policy as anira_contract_async_set_policy or the contract file's
+ * "on_late", "parallel" and "max_tickets" stored it: ANIRA_LATE_FINISH, 0 and 0 when
+ * never set. An auto value stays 0 here: a prepare resolves it.
+ * @param contract An Async contract.
+ * @param on_late Receives the late policy.
+ * @param parallel Receives parallel as stored; 0 (auto) when never set.
+ * @param max_tickets Receives max_tickets as stored; 0 (auto) when never set.
+ * @return As anira_contract_async_deadline.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contract,
+                                                              anira_late_policy* on_late,
+                                                              uint32_t* parallel,
+                                                              uint32_t* max_tickets) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may

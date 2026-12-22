@@ -20,7 +20,7 @@ export const anira_status = {
   ANIRA_ERROR_EXTENSION_UNCONSUMED: -10,
   ANIRA_ERROR_EXTENSION_UNKNOWN: -11,
   ANIRA_ERROR_EDGE_UNREACHABLE: -12,
-  ANIRA_ERROR_BUDGET: -13,
+  ANIRA_ERROR_DEADLINE: -13,
   ANIRA_ERROR_CAPACITY: -14,
   ANIRA_ERROR_TICKET_STALE: -15,
   ANIRA_ERROR_WRONG_CONTRACT: -16,
@@ -259,21 +259,6 @@ export const anira_late_policy = {
 /** @internal */
 export type anira_late_policy = (typeof anira_late_policy)[keyof typeof anira_late_policy]
 
-export const anira_priority = {
-  ANIRA_PRIORITY_AUTO: 0,
-  ANIRA_PRIORITY_INTERACTIVE: 1,
-  ANIRA_PRIORITY_BATCH: 2,
-} as const
-/** @internal */
-export type anira_priority = (typeof anira_priority)[keyof typeof anira_priority]
-
-export const anira_delivery = {
-  ANIRA_DELIVERY_POLLED: 0,
-  ANIRA_DELIVERY_IMMEDIATE: 1,
-} as const
-/** @internal */
-export type anira_delivery = (typeof anira_delivery)[keyof typeof anira_delivery]
-
 export const anira_ownership = {
   ANIRA_OWNERSHIP_BORROWED: 0,
   ANIRA_OWNERSHIP_OWNED: 1,
@@ -368,9 +353,9 @@ export type anira_bytes_ownership = (typeof anira_bytes_ownership)[keyof typeof 
 
 export const anira_ticket_status = {
   ANIRA_TICKET_PENDING: 0,
-  ANIRA_TICKET_MET: 1,
+  ANIRA_TICKET_DONE: 1,
   ANIRA_TICKET_LATE: 2,
-  ANIRA_TICKET_DROPPED: 3,
+  ANIRA_TICKET_CANCELLED: 3,
   ANIRA_TICKET_FAILED: 4,
 } as const
 /** @internal */

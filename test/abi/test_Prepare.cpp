@@ -1782,7 +1782,7 @@ TEST(AbiWarmup, TheSessionRunsTheSlowestPlansFigure) {
 
 // A model too slow for the stream prepares: an inference of 30 ms at a hop of 512 at 48 kHz
 // (10.7 ms) on one instance is sized as an infeasible explicit budget is (for one host block's
-// burst), its budget what the pass measured; a Hard prepare never answers ANIRA_ERROR_BUDGET.
+// burst), its budget what the pass measured; a Hard prepare never answers ANIRA_ERROR_DEADLINE.
 // The stream runs, its misses filled under on_miss.
 TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     ASSERT_TRUE(anira_test::fresh_core());

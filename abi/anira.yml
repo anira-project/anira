@@ -166,7 +166,7 @@ headers:
           - {name: ANIRA_ERROR_EXTENSION_UNCONSUMED, value: -10, text: "extension not consumed by any processor or adapter", doc: "An extension was set that nothing in the pipeline consumes (section 1b)."}
           - {name: ANIRA_ERROR_EXTENSION_UNKNOWN, value: -11, text: "unknown extension kind", doc: "The extension kind is not registered in this build."}
           - {name: ANIRA_ERROR_EDGE_UNREACHABLE, value: -12, text: "no edge between the domain and the backend", doc: "No edge connects the tensor's domain with the selected backend (section 7)."}
-          - {name: ANIRA_ERROR_BUDGET, value: -13, text: "the hard contract's budget cannot be met", doc: "Reserved for the Async contract's deadlines (a deadline the measured time cannot meet). A Hard prepare never returns it: a model too slow for the stream prepares, sized as an infeasible explicit budget is (for one host block's burst), and its plan rows carry what the warm-up pass measured."}
+          - {name: ANIRA_ERROR_DEADLINE, value: -13, text: "the job's deadline cannot be met", doc: "An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP cancelled, at the first chunk boundary past the job's deadline or at admission, when the plan's measured figure says the job cannot end in time (the message carries the numbers). anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model for slowness, under either contract (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is, for one host block's burst, and its plan rows carry what the warm-up pass measured); a processor's or an engine's own prepare that returns it fails the prepare with it, as with any status."}
           - {name: ANIRA_ERROR_CAPACITY, value: -14, text: "no free slot or ring full", doc: "Real-time: no free ticket slot, or a ring is full."}
           - {name: ANIRA_ERROR_TICKET_STALE, value: -15, text: "stale ticket", doc: "The ticket names a recycled slot."}
           - {name: ANIRA_ERROR_WRONG_CONTRACT, value: -16, text: "wrong contract kind for this entry", doc: "A Hard entry under an Async contract or vice versa."}
@@ -637,23 +637,6 @@ headers:
           - {name: ANIRA_LATE_FINISH, value: 0, doc: "Finish it anyway (default)."}
           - {name: ANIRA_LATE_DROP, value: 1, doc: "Cancel at chunk boundaries; enables admission control at dispatch."}
           - {name: ANIRA_LATE_POLICY_FORCE32, value: "0x7fffffff"}
-      - kind: enum
-        name: anira_priority
-        terminator: ANIRA_PRIORITY_FORCE32
-        doc: "Scheduling priority of Async jobs."
-        values:
-          - {name: ANIRA_PRIORITY_AUTO, value: 0, doc: "INTERACTIVE iff a deadline is set, else BATCH (default)."}
-          - {name: ANIRA_PRIORITY_INTERACTIVE, value: 1, doc: "Interactive."}
-          - {name: ANIRA_PRIORITY_BATCH, value: 2, doc: "Batch."}
-          - {name: ANIRA_PRIORITY_FORCE32, value: "0x7fffffff"}
-      - kind: enum
-        name: anira_delivery
-        terminator: ANIRA_DELIVERY_FORCE32
-        doc: "Where an Async completion callback runs."
-        values:
-          - {name: ANIRA_DELIVERY_POLLED, value: 0, doc: "In the caller of anira_handler_poll / ticket_wait (default)."}
-          - {name: ANIRA_DELIVERY_IMMEDIATE, value: 1, doc: "On the inference thread."}
-          - {name: ANIRA_DELIVERY_FORCE32, value: "0x7fffffff"}
       - kind: define
         name: ANIRA_WAIT_FOREVER
         value: "(-1.0)"
@@ -773,7 +756,7 @@ headers:
         doc: "Whether a model carries state across inferences."
         values:
           - {name: ANIRA_MODEL_STATELESS, value: 0, doc: "Stateless (default)."}
-          - {name: ANIRA_MODEL_STATEFUL, value: 1, doc: "Stateful: session-exclusive, lanes forced to 1; the v2 session_exclusive_processor. A model with a declared state pair (ANIRA_ROLE_STATE) runs this way whatever it says here."}
+          - {name: ANIRA_MODEL_STATEFUL, value: 1, doc: "Stateful: session-exclusive, one inference at a time (an Async contract's parallel is 1); the v2 session_exclusive_processor. A model with a declared state pair (ANIRA_ROLE_STATE) runs this way whatever it says here."}
           - {name: ANIRA_MODEL_STATE_FORCE32, value: "0x7fffffff"}
       - kind: enum
         name: anira_bytes_ownership
@@ -790,13 +773,13 @@ headers:
       - kind: enum
         name: anira_ticket_status
         terminator: ANIRA_TICKET_STATUS_FORCE32
-        doc: "The state of an Async job."
+        doc: "The state of an Async job: PENDING from its submit until anira ends it, then one of the four end states, which is final (the job has ended: its outputs are written and anira no longer touches the host's memory)."
         values:
-          - {name: ANIRA_TICKET_PENDING, value: 0, doc: "Not yet terminal."}
-          - {name: ANIRA_TICKET_MET, value: 1, doc: "Completed within the deadline."}
-          - {name: ANIRA_TICKET_LATE, value: 2, doc: "Completed past the deadline."}
-          - {name: ANIRA_TICKET_DROPPED, value: 3, doc: "Cancelled by the late policy."}
-          - {name: ANIRA_TICKET_FAILED, value: 4, doc: "Failed; anira_handler_ticket_error has the reason."}
+          - {name: ANIRA_TICKET_PENDING, value: 0, doc: "Submitted, not ended."}
+          - {name: ANIRA_TICKET_DONE, value: 1, doc: "Completed, within its deadline or without one."}
+          - {name: ANIRA_TICKET_LATE, value: 2, doc: "Completed past its deadline, under ANIRA_LATE_FINISH."}
+          - {name: ANIRA_TICKET_CANCELLED, value: 3, doc: "Cancelled before it completed: by ANIRA_LATE_DROP at a chunk boundary or at admission (ANIRA_ERROR_DEADLINE), by the host's anira_handler_ticket_cancel, by the removal of its variant (ANIRA_ERROR_NOT_FOUND), or by a prepare or destroy of the handler with the job outstanding (ANIRA_ERROR_INVALID_STATE); anira_handler_ticket_error has the reason."}
+          - {name: ANIRA_TICKET_FAILED, value: 4, doc: "Failed: a processor phase, the engine or a refusal at run time; anira_handler_ticket_error has the reason."}
           - {name: ANIRA_TICKET_STATUS_FORCE32, value: "0x7fffffff"}
       - kind: enum
         name: anira_pad_policy
@@ -1123,7 +1106,7 @@ headers:
         params:
           - {type: anira_tensor*, name: tensor, doc: "The descriptor being released; the callback reads its manager_ctx."}
         thread: thread-safe, !audio-thread
-        doc: "The release callback of a tensor. A function type, not a pointer type: the slot is ANIRA_PTR(anira_tensor_release_proc, release). It unmaps, unregisters, recycles or frees what the producer attached through manager_ctx. anira calls a non-NULL release exactly once per submitted copy: on an inference thread when the job reaches a terminal state, on the caller of the poll and wait entries under polled delivery, or on the caller of anira_handler_prepare or anira_handler_destroy for a job still outstanding then; never on the driver thread, and never for a tensor it did not receive through a submit or a bind. Not real-time: it may block and free. In this pre-release no entry point takes ownership of a tensor, so anira never calls it and the holder of a descriptor with a non-NULL release calls it once itself."
+        doc: "The release callback of a tensor. A function type, not a pointer type: the slot is ANIRA_PTR(anira_tensor_release_proc, release). It unmaps, unregisters, recycles or frees what the producer attached through manager_ctx. No entry point takes ownership of a tensor, so anira never calls it: the holder of a descriptor with a non-NULL release calls it once itself, under an Async contract once the job's ticket has ended (anira no longer touches the memory then), or, for a ticket a wrapper closed while its job was pending, once the wrapper reaps it. Not real-time: it may block and free."
       - kind: struct
         name: anira_tensor
         tier: 1
@@ -1142,7 +1125,7 @@ headers:
           - {name: byte_offset, type: uint64_t, doc: "Byte offset of the first element from the base of handle (under ANIRA_TENSOR_PLANAR: from each plane pointer); what a view slices with."}
           - {name: handle, type: anira_memory_handle, doc: "The memory: the arm domain names."}
           - {name: manager_ctx, ptr: void, doc: "Producer bookkeeping only (a pool slot, a refcounted view parent): what release reads, and nothing else reads it; never edge state."}
-          - {name: release, ptr: anira_tensor_release_proc, doc: "NULL = borrowed: the memory is the caller's and stays valid until the ticket is terminal (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees; see anira_tensor_release_proc."}
+          - {name: release, ptr: anira_tensor_release_proc, doc: "NULL = borrowed: the memory is the caller's and stays valid until the job's ticket has ended (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees; see anira_tensor_release_proc."}
           - {name: acquire, type: anira_sync_token, doc: "An input: the data is valid once this signals. A bound output: the buffer is free to write once this signals."}
       - kind: function
         name: anira_tensor_init_host
@@ -1700,7 +1683,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "Creates an Async contract: no deadline (the offline posture), FINISH on late, AUTO priority, auto lanes and depth, POLLED delivery, no edge-cost limit (ANIRA_EDGE_UNKNOWN)."
+        doc: "Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel and max_tickets auto (0), no edge-cost limit (ANIRA_EDGE_UNKNOWN)."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out."
       - kind: function
         name: anira_contract_hard_set_host_blocks
@@ -1859,27 +1842,25 @@ headers:
         returns: anira_status
         params:
           - {type: anira_contract*, name: contract, doc: "An Async contract."}
-          - {type: double, name: deadline_ms, doc: "< 0 (default) = none, the offline posture; the clock starts at submit."}
+          - {type: double, name: deadline_ms, doc: "The relative deadline in milliseconds, the clock starting at submit, at most 9223372036854 (about 292 years, the range of a signed 64-bit count of nanoseconds); < 0 (the default) = none, the offline posture."}
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "The per-job deadline of an Async contract; an absolute per-job override is the deadline_ms argument of anira_handler_submit."
-        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract."
+        doc: "The per-job deadline of an Async contract (the contract file's \"deadline_ms\" of the async object); an absolute per-job override is the deadline_ms argument of anira_handler_submit. A refusal leaves the deadline as it was."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a deadline that is NaN, infinite or above 9223372036854 ms (no read-back could hold it)."
       - kind: function
         name: anira_contract_async_set_policy
         returns: anira_status
         params:
           - {type: anira_contract*, name: contract, doc: "An Async contract."}
           - {type: anira_late_policy, name: on_late, doc: "FINISH (default) or DROP (cancels at chunk boundaries, enables admission control)."}
-          - {type: anira_priority, name: priority, doc: "AUTO (default): INTERACTIVE iff a deadline is set, else BATCH."}
-          - {type: uint32_t, name: lanes, doc: "Parallel plan instances; 0 = auto (1 if STATEFUL, else min(max_instances, pool-derived))."}
-          - {type: uint32_t, name: max_in_flight, doc: "Per-lane pipelining; 0 = auto (shallow iff deadline, else deep)."}
-          - {type: anira_delivery, name: delivery, doc: "POLLED (default) or IMMEDIATE."}
+          - {type: uint32_t, name: parallel, doc: "The most inferences of the handler that run at once, the plan row's rt_parallel; 0 (the default) = auto, the resolved instance count of the load the handler runs on (max_instances), so a stateless job's chunks fill every instance. A stateful handler runs one at a time on its own executor, and above 1 it is ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves threads to everything else (an offline render beside a stream)."}
+          - {type: uint32_t, name: max_tickets, doc: "The most tickets the handler holds open: a ticket is open from its submit to its close (anira_handler_ticket_close), and one closed while its job is pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0 (the default) = auto: parallel + 1 under a contract deadline (one job per parallel inference and the next one), 64 without."}
         thread: main-thread
         status: promised
-        since: "0.1"
-        doc: "The scheduling policy of an Async contract."
-        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for an unknown enum value."
+        since: "0.5"
+        doc: "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which refuses an Async contract in this pre-release (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy does not name."
       - kind: function
         name: anira_contract_set_edge_cost
         returns: anira_status
@@ -2393,7 +2374,7 @@ headers:
         returns: anira_status
         params:
           - {type: anira_model_config*, name: config, doc: "The config."}
-          - {type: anira_model_state, name: state, doc: "STATELESS (default) or STATEFUL (session-exclusive, lanes forced to 1)."}
+          - {type: anira_model_state, name: state, doc: "STATELESS (default) or STATEFUL (session-exclusive, one inference at a time)."}
         thread: main-thread
         status: promised
         since: "0.1"
@@ -2408,7 +2389,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "The ceiling within which the planner allocates lanes and pool instances (v2's num_parallel_processors). Each instance is a full copy of the model in memory; set 1 to keep one. A stateful model (or one with a declared State pair) has no shared instance whatever it says: each of its handlers runs on its own. The variants of one inference stage declare the same value, unless their handler is exclusive (the form rule of anira_pipeline_add_inference)."
+        doc: "The ceiling within which the planner allocates pool instances (v2's num_parallel_processors), and so the most inferences an Async handler of the model runs at once (anira_contract_async_set_policy's parallel). Each instance is a full copy of the model in memory; set 1 to keep one. A stateful model (or one with a declared State pair) has no shared instance whatever it says: each of its handlers runs on its own. The variants of one inference stage declare the same value, unless their handler is exclusive (the form rule of anira_pipeline_add_inference)."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for 0."
       - kind: function
         name: anira_model_config_set_anchor
@@ -2456,7 +2437,7 @@ headers:
         status: promised
         since: "0.1"
         doc: "Destroys a model config; NULL-safe. Borrowed model bytes are released (their callback fires) when the last carrier dies."
-      # ---- job options (frame-invariant half; set_on_complete lands with abi/ticket.h at M3) ----
+      # ---- job options (frame-invariant half; set_on_end lands with abi/ticket.h at M3) ----
       - kind: function
         name: anira_job_options_create
         returns: anira_status
@@ -2492,15 +2473,15 @@ headers:
         doc: "ViewChunker reassembly semantics: whether the tail of a job is flushed through the model."
         return_doc: "ANIRA_OK."
       - kind: function
-        name: anira_job_options_set_below_min
+        name: anira_job_options_set_pad
         returns: anira_status
         params:
           - {type: anira_job_options*, name: options, doc: "The options."}
           - {type: anira_pad_policy, name: policy, doc: "REJECT (default) or ZEROS."}
         thread: main-thread
         status: promised
-        since: "0.1"
-        doc: "What happens to a submitted buffer shorter than the window minimum."
+        since: "0.5"
+        doc: "What happens to a job whose extent is no legal window, a submitted buffer shorter than the window minimum: ANIRA_PAD_REJECT (the default) refuses it at submit, ANIRA_PAD_ZEROS pads it with zeros up to the window minimum (staged), its outputs trimmed back by their ratios."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy."
       - kind: function
         name: anira_job_options_set_ext
@@ -3024,6 +3005,30 @@ headers:
         since: "0.4"
         doc: "The execution as anira_contract_hard_set_execution or the JSON key \"execution\" stored it; ANIRA_EXECUTION_AUTO when never set. What a prepared handler runs is anira_handler_get_execution's to say."
         return_doc: "As anira_contract_hard_host_blocks."
+      - kind: function
+        name: anira_contract_async_deadline
+        returns: anira_status
+        params:
+          - {type: const anira_contract*, name: contract, doc: "An Async contract."}
+          - {type: double*, name: deadline_ms, doc: "Receives the relative deadline in milliseconds as stored; a negative value is none."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The per-job deadline as anira_contract_async_set_deadline or the contract file's \"deadline_ms\" stored it: -1 (none, the offline posture) when never set."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a NULL out-parameter."
+      - kind: function
+        name: anira_contract_async_policy
+        returns: anira_status
+        params:
+          - {type: const anira_contract*, name: contract, doc: "An Async contract."}
+          - {type: anira_late_policy*, name: on_late, doc: "Receives the late policy."}
+          - {type: uint32_t*, name: parallel, doc: "Receives parallel as stored; 0 (auto) when never set."}
+          - {type: uint32_t*, name: max_tickets, doc: "Receives max_tickets as stored; 0 (auto) when never set."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The scheduling policy as anira_contract_async_set_policy or the contract file's \"on_late\", \"parallel\" and \"max_tickets\" stored it: ANIRA_LATE_FINISH, 0 and 0 when never set. An auto value stays 0 here: a prepare resolves it."
+        return_doc: "As anira_contract_async_deadline."
       - kind: function
         name: anira_contract_edge_cost
         returns: anira_edge_class

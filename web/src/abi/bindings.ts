@@ -64,7 +64,7 @@ export interface AbiModule {
   _anira_contract_hard_set_variant_state(_0: number, _1: number): number
   _anira_contract_hard_set_execution(_0: number, _1: number): number
   _anira_contract_async_set_deadline(_0: number, _1: number): number
-  _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number): number
+  _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
   _anira_contract_set_host_domain(_0: number, _1: number, _2: number): number
   _anira_contract_set_ext(_0: number, _1: number, _2: number): number
@@ -115,7 +115,7 @@ export interface AbiModule {
   _anira_job_options_create(_0: number, _1: number): number
   _anira_job_options_set_head_trim(_0: number, _1: number, _2: number): number
   _anira_job_options_set_tail_flush(_0: number, _1: number): number
-  _anira_job_options_set_below_min(_0: number, _1: number): number
+  _anira_job_options_set_pad(_0: number, _1: number): number
   _anira_job_options_set_ext(_0: number, _1: number): number
   _anira_job_options_set_ext_json(_0: number, _1: number, _2: number, _3: number): number
   _anira_job_options_destroy(_0: number): void
@@ -161,6 +161,8 @@ export interface AbiModule {
   _anira_contract_hard_latency(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_hard_variant_state(_0: number, _1: number): number
   _anira_contract_hard_execution(_0: number, _1: number): number
+  _anira_contract_async_deadline(_0: number, _1: number): number
+  _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_edge_cost(_0: number): number
   _anira_context_config_threads(_0: number, _1: number, _2: number): number
   _anira_context_config_log(_0: number, _1: number): number
@@ -1319,9 +1321,8 @@ export class AniraBindings {
   }
 
   /**
-   * Creates an Async contract: no deadline (the offline posture), FINISH on late, AUTO
-   * priority, auto lanes and depth, POLLED delivery, no edge-cost limit
-   * (ANIRA_EDGE_UNKNOWN).
+   * Creates an Async contract: no deadline (the offline posture), FINISH on late,
+   * parallel and max_tickets auto (0), no edge-cost limit (ANIRA_EDGE_UNKNOWN).
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -1778,14 +1779,18 @@ export class AniraBindings {
   }
 
   /**
-   * The per-job deadline of an Async contract; an absolute per-job override is the
-   * deadline_ms argument of anira_handler_submit.
+   * The per-job deadline of an Async contract (the contract file's "deadline_ms" of the
+   * async object); an absolute per-job override is the deadline_ms argument of
+   * anira_handler_submit. A refusal leaves the deadline as it was.
    *
    * @param contract An Async contract.
-   * @param deadline_ms < 0 (default) = none, the offline posture; the clock starts at
-   *   submit.
-   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract. A failed status
-   *   throws an AniraError.
+   * @param deadline_ms The relative deadline in milliseconds, the clock starting at
+   *   submit, at most 9223372036854 (about 292 years, the range of a signed 64-bit count of
+   *   nanoseconds); < 0 (the default) = none, the offline posture.
+   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a deadline that is NaN, infinite
+   *   or above 9223372036854 ms (no read-back could hold it). A failed status throws an
+   *   AniraError.
    * Thread: [main-thread]
    */
   anira_contract_async_set_deadline(contract: number, deadline_ms: number): number {
@@ -1798,40 +1803,41 @@ export class AniraBindings {
   }
 
   /**
-   * The scheduling policy of an Async contract.
+   * The scheduling policy of an Async contract: what a job past its deadline does, how
+   * many of the handler's inferences run at once, and how many tickets it holds open (the
+   * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
+   * anira_handler_prepare, which refuses an Async contract in this pre-release
+   * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.
    *
    * @param contract An Async contract.
    * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables
    *   admission control).
-   * @param priority AUTO (default): INTERACTIVE iff a deadline is set, else BATCH.
-   * @param lanes Parallel plan instances; 0 = auto (1 if STATEFUL, else
-   *   min(max_instances, pool-derived)).
-   * @param max_in_flight Per-lane pipelining; 0 = auto (shallow iff deadline, else deep).
-   * @param delivery POLLED (default) or IMMEDIATE.
+   * @param parallel The most inferences of the handler that run at once, the plan row's
+   *   rt_parallel; 0 (the default) = auto, the resolved instance count of the load the
+   *   handler runs on (max_instances), so a stateless job's chunks fill every instance. A
+   *   stateful handler runs one at a time on its own executor, and above 1 it is
+   *   ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves threads to everything
+   *   else (an offline render beside a stream).
+   * @param max_tickets The most tickets the handler holds open: a ticket is open from its
+   *   submit to its close (anira_handler_ticket_close), and one closed while its job is
+   *   pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0
+   *   (the default) = auto: parallel + 1 under a contract deadline (one job per parallel
+   *   inference and the next one), 64 without.
    * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
-   *   ANIRA_ERROR_INVALID_ARGUMENT for an unknown enum value. A failed status throws an
-   *   AniraError.
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy
+   *   does not name. A failed status throws an AniraError.
    * Thread: [main-thread]
    */
   anira_contract_async_set_policy(
     contract: number,
     on_late: number,
-    priority: number,
-    lanes: number,
-    max_in_flight: number,
-    delivery: number
+    parallel: number,
+    max_tickets: number
   ): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_contract_async_set_policy(
-        contract,
-        on_late,
-        priority,
-        lanes,
-        max_in_flight,
-        delivery
-      ),
+      m._anira_contract_async_set_policy(contract, on_late, parallel, max_tickets),
       'anira_contract_async_set_policy'
     )
   }
@@ -3044,7 +3050,8 @@ export class AniraBindings {
    * Whether the model carries state across inferences (v2's session_exclusive_processor).
    *
    * @param config The config.
-   * @param state STATELESS (default) or STATEFUL (session-exclusive, lanes forced to 1).
+   * @param state STATELESS (default) or STATEFUL (session-exclusive, one inference at a
+   *   time).
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown state. A failed
    *   status throws an AniraError.
    * Thread: [main-thread]
@@ -3059,12 +3066,13 @@ export class AniraBindings {
   }
 
   /**
-   * The ceiling within which the planner allocates lanes and pool instances (v2's
-   * num_parallel_processors). Each instance is a full copy of the model in memory; set 1
-   * to keep one. A stateful model (or one with a declared State pair) has no shared
-   * instance whatever it says: each of its handlers runs on its own. The variants of one
-   * inference stage declare the same value, unless their handler is exclusive (the form
-   * rule of anira_pipeline_add_inference).
+   * The ceiling within which the planner allocates pool instances (v2's
+   * num_parallel_processors), and so the most inferences an Async handler of the model
+   * runs at once (anira_contract_async_set_policy's parallel). Each instance is a full
+   * copy of the model in memory; set 1 to keep one. A stateful model (or one with a
+   * declared State pair) has no shared instance whatever it says: each of its handlers
+   * runs on its own. The variants of one inference stage declare the same value, unless
+   * their handler is exclusive (the form rule of anira_pipeline_add_inference).
    *
    * @param config The config.
    * @param max_instances Memory ceiling of loaded model instances; >= 1, or
@@ -3250,7 +3258,10 @@ export class AniraBindings {
   }
 
   /**
-   * What happens to a submitted buffer shorter than the window minimum.
+   * What happens to a job whose extent is no legal window, a submitted buffer shorter
+   * than the window minimum: ANIRA_PAD_REJECT (the default) refuses it at submit,
+   * ANIRA_PAD_ZEROS pads it with zeros up to the window minimum (staged), its outputs
+   * trimmed back by their ratios.
    *
    * @param options The options.
    * @param policy REJECT (default) or ZEROS.
@@ -3258,12 +3269,12 @@ export class AniraBindings {
    *   status throws an AniraError.
    * Thread: [main-thread]
    */
-  anira_job_options_set_below_min(options: number, policy: number): number {
+  anira_job_options_set_pad(options: number, policy: number): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_job_options_set_below_min(options, policy),
-      'anira_job_options_set_below_min'
+      m._anira_job_options_set_pad(options, policy),
+      'anira_job_options_set_pad'
     )
   }
 
@@ -4373,6 +4384,64 @@ export class AniraBindings {
         'anira_contract_hard_execution'
       )
       return heap(m).HEAPU32[execution_ >>> 2]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The per-job deadline as anira_contract_async_set_deadline or the contract file's
+   * "deadline_ms" stored it: -1 (none, the offline posture) when never set.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to deadline_ms. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_deadline(contract: number): number {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const deadline_ms_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_deadline(contract, deadline_ms_),
+        'anira_contract_async_deadline'
+      )
+      return heap(m).HEAPF64[deadline_ms_ >>> 3]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The scheduling policy as anira_contract_async_set_policy or the contract file's
+   * "on_late", "parallel" and "max_tickets" stored it: ANIRA_LATE_FINISH, 0 and 0 when
+   * never set. An auto value stays 0 here: a prepare resolves it.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to on_late, parallel, max_tickets. A failed status
+   *   throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_policy(
+    contract: number
+  ): { on_late: number; parallel: number; max_tickets: number } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const on_late_ = stackSlot(m)
+      const parallel_ = stackSlot(m)
+      const max_tickets_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_policy(contract, on_late_, parallel_, max_tickets_),
+        'anira_contract_async_policy'
+      )
+      return {
+        on_late: heap(m).HEAPU32[on_late_ >>> 2],
+        parallel: heap(m).HEAPU32[parallel_ >>> 2],
+        max_tickets: heap(m).HEAPU32[max_tickets_ >>> 2],
+      }
     } finally {
       m.stackRestore(sp)
     }
