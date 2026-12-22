@@ -7,10 +7,12 @@
 #include <emscripten/eventloop.h>
 #include <emscripten/wasm_worker.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 #include <string>
 #include <vector>
@@ -31,17 +33,56 @@ constexpr uint32_t k_cancelled = 2;
 constexpr double k_reap_interval_ms = 100.0;
 constexpr double k_reap_timeout_ms = 10000.0;
 
+// The bytes of a boot failure's message, its NUL included; a longer one is cut at a character.
+constexpr size_t k_failure_bytes = 1024;
+
 // What the worker's bootstrap reads: the entry, its argument, the module to import first, the
 // state the entry and a cancel race on, and the word the bootstrap stores 1 to once the entry
-// returned or was skipped. Owned by the main thread, freed with the worker's region; it outlives
-// the thread object of the entry's argument, which a cancelled worker never touches.
+// returned or was skipped; and what it writes: the message of a failed boot (UTF-8, NUL-ended),
+// which record_failure() hands on. Owned by the main thread, freed with the worker's region; it
+// outlives the thread object of the entry's argument, which a cancelled worker never touches.
 struct Boot {
     void (*m_enter)(void*) = nullptr;
     void* m_arg = nullptr;
     std::string m_module_url;
     std::atomic<uint32_t> m_state{k_booting};
     std::atomic<int32_t> m_left{0};
+    std::array<char, k_failure_bytes> m_failure{};
 };
+
+// The boot failure the main thread reads (boot_failure()): the first one a worker of the pool
+// recorded, kept until the pool stops (clear_boot_failure()). The word says whether the message
+// is there; a worker writes the message only while it holds the word at k_failure_writing.
+constexpr uint32_t k_failure_none = 0;
+constexpr uint32_t k_failure_writing = 1;
+constexpr uint32_t k_failure_recorded = 2;
+std::atomic<uint32_t> s_failure_state{k_failure_none};
+std::array<char, k_failure_bytes> s_failure{};
+
+// Called back by the bootstrap when the worker's module failed to load or its registry's boot
+// failed, with the message in the record, before the entry: the first failure of the pool is
+// kept, and later ones are dropped. A cancelled worker records nothing (its pool stopped, and
+// nobody waits for it). Its cancel and this record race, and so do the clear of a stopped pool
+// and this record: the word goes to k_failure_writing before the boot's state is looked at
+// again, all in one total order (seq_cst), so either this call sees the cancel and gives the
+// word back, or the clear, which comes after the cancel, sees the word taken and waits for it.
+void record_failure(void* boot) {
+    const Boot& b = *static_cast<const Boot*>(boot);
+    while (true) {
+        if (b.m_state.load() == k_cancelled) { return; }
+        uint32_t state = s_failure_state.load();
+        if (state == k_failure_recorded) { return; }
+        if (state == k_failure_writing) { continue; }  // another worker's write, a few bytes
+        if (s_failure_state.compare_exchange_strong(state, k_failure_writing)) { break; }
+    }
+    if (b.m_state.load() == k_cancelled) {
+        s_failure_state.store(k_failure_none);
+        return;
+    }
+    std::memcpy(s_failure.data(), b.m_failure.data(), s_failure.size());
+    s_failure.back() = '\0';
+    s_failure_state.store(k_failure_recorded);
+}
 
 // Called back by the bootstrap once the module and the registry's boot are done: the entry,
 // unless cancel_boot() won the race (then the argument may be gone already).
@@ -114,15 +155,34 @@ size_t round_up(size_t bytes, size_t align) {
 // the scope's registry, globalThis[Symbol.for('anira.registry')]), await the registry's boot over
 // this instance (its JavaScript engines' init), then call the entry through the table, and once it
 // returned store 1 to `left` from JavaScript, after the last C frame of the worker. The import and
-// the boot are asynchronous: the entry runs from a later task of the worker.
-EM_JS_DEPS(anira_em_worker, "$getWasmTableEntry,$UTF8ToString");
+// the boot are asynchronous: the entry runs from a later task of the worker. A failed import or
+// boot writes its message into the record's buffer (`failure`, `failure_bytes`), calls `fail` with
+// the record (record_failure: the main thread reads it, Context.ready() rejects with it, a prepare
+// refuses with it), reports it on the console with the error's stack, and enters the loop all the
+// same: the stop and the reaper count on every worker that was not cancelled entering it.
+EM_JS_DEPS(anira_em_worker, "$getWasmTableEntry,$UTF8ToString,$stringToUTF8");
 
 EM_JS(void,
       anira_em_js_boot_worker,
-      (const char* module_url, uintptr_t enter, void* boot, int32_t* left),
+      (const char* module_url,
+       uintptr_t enter,
+       uintptr_t fail,
+       void* boot,
+       char* failure,
+       uint32_t failure_bytes,
+       int32_t* left),
       {
           Module['wasmMemory'] = wasmMemory;
           var url = module_url ? UTF8ToString(module_url) : "";
+          var failed = function(what, e) {
+              var text = e instanceof Error ? (e.name != 'Error' ? e.name + ': ' : "") + e.message
+                                            : String(e);
+              var message =
+                  'the inference Worker module ' + (url || '(none)') + ' ' + what + ': ' + text;
+              stringToUTF8(message, failure, failure_bytes);
+              getWasmTableEntry(fail)(boot);
+              console.error('anira: ' + message, e);
+          };
           // A template literal: Vite's dev server rewrites a dynamic import of a bare variable
           // into one through its client, which a worklet scope cannot load. Vite cannot analyse
           // either form and warns of it unless the call carries a @vite-ignore comment, which
@@ -132,21 +192,21 @@ EM_JS(void,
           // clang-format off
           var loaded = url ? import(`${url}`) : Promise.resolve();
           // clang-format on
+          var enter_loop = function() {
+              try {
+                  getWasmTableEntry(enter)(boot);
+              } finally { Atomics.store(HEAP32, left >> 2, 1); }
+          };
           loaded
-              .then(function() {
-                  var registry = globalThis[Symbol.for ('anira.registry')];
-                  return registry && registry.boot ? registry.boot(Module) : undefined;
-              })
-              .catch(function(e) {
-                  console.error('anira: the inference Worker module ' + url +
-                                    ' failed to load; its JavaScript engines are missing:',
-                                e);
-              })
-              .then(function() {
-                  try {
-                      getWasmTableEntry(enter)(boot);
-                  } finally { Atomics.store(HEAP32, left >> 2, 1); }
-              });
+              .then(
+                  function() {
+                      var registry = globalThis[Symbol.for ('anira.registry')];
+                      return Promise
+                          .resolve(registry && registry.boot ? registry.boot(Module) : undefined)
+                          .catch(function(e) { failed('failed its boot', e); });
+                  },
+                  function(e) { failed('failed to load', e); })
+              .then(enter_loop, enter_loop);
       });
 
 namespace {
@@ -157,7 +217,10 @@ void boot_worker(int boot) {
     auto* b = reinterpret_cast<Boot*>(static_cast<uintptr_t>(boot));
     anira_em_js_boot_worker(b->m_module_url.empty() ? nullptr : b->m_module_url.c_str(),
                             reinterpret_cast<uintptr_t>(&enter_booted),
+                            reinterpret_cast<uintptr_t>(&record_failure),
                             b,
+                            b->m_failure.data(),
+                            static_cast<uint32_t>(b->m_failure.size()),
                             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
                             reinterpret_cast<int32_t*>(&b->m_left));
 }
@@ -209,9 +272,8 @@ bool cancel_boot(Worker& worker) {
     if (worker.m_id == 0) { return false; }
     auto& boot = *static_cast<Boot*>(worker.m_boot);
     uint32_t expected = k_booting;
-    if (!boot.m_state.compare_exchange_strong(expected, k_cancelled, std::memory_order::acq_rel)) {
-        return false;
-    }
+    // seq_cst: record_failure() and clear_boot_failure() order their looks against this cancel.
+    if (!boot.m_state.compare_exchange_strong(expected, k_cancelled)) { return false; }
     s_cancelled.push_back(Cancelled{worker, emscripten_get_now()});
     worker = Worker{};
     if (!s_reaper_armed) {
@@ -224,6 +286,24 @@ bool cancel_boot(Worker& worker) {
 bool has_left(const Worker& worker) {
     return worker.m_boot != nullptr &&
            static_cast<const Boot*>(worker.m_boot)->m_left.load(std::memory_order::acquire) != 0;
+}
+
+const char* boot_failure() noexcept {
+    return s_failure_state.load() == k_failure_recorded ? s_failure.data() : nullptr;
+}
+
+void clear_boot_failure() noexcept {
+    // Every worker of the stopped pool left its loop or was cancelled; a cancelled one still
+    // booting either sees its cancel and records nothing, or holds the word for its few bytes
+    // (record_failure).
+    while (true) {
+        uint32_t state = s_failure_state.load();
+        if (state == k_failure_none) { return; }
+        if (state == k_failure_recorded &&
+            s_failure_state.compare_exchange_strong(state, k_failure_none)) {
+            return;
+        }
+    }
 }
 
 void terminate_worker(Worker& worker, bool free_memory) {

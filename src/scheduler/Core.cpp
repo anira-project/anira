@@ -51,6 +51,10 @@
 #include <tanh/core/threading/Thread.h>  // the pool's time-constraint policy, logged at its start
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include "../platform/emscripten/em_worker.h"
+#endif
+
 #include "../capi/handles.h"  // IWYU pragma: keep - the body of anira_context_config
 #include "../capi/handles.h"
 #include "../capi/processor.h"
@@ -519,10 +523,15 @@ bool any_plan_holds(const std::vector<std::shared_ptr<SessionElement>>& sessions
 // (a job whose model is busy waits on the model's InstanceWaitList, not on a thread), and a
 // thread that holds an instance takes no more waiting jobs once told (it gives each up), so a
 // join waits for the inferences inside an engine and nothing else.
+// On WebAssembly a stop of the whole pool also forgets the boot failure its Workers recorded
+// (em::boot_failure), so that the Workers of the next pool boot afresh.
 void stop_and_join(std::vector<std::unique_ptr<scheduler::InferenceThread>>& pool,
                    size_t first = 0) {
     for (size_t i = first; i < pool.size(); ++i) { pool[i]->request_stop(); }
     pool.erase(pool.begin() + static_cast<ptrdiff_t>(first), pool.end());
+#ifdef __EMSCRIPTEN__
+    if (first == 0) { em::clear_boot_failure(); }
+#endif
 }
 
 }  // namespace
@@ -1457,6 +1466,17 @@ bool Core::release_core_if_idle() {
 void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
                            const CustomLatencies& custom_latencies,
                            const RingDtypes& ring_dtypes) {
+#ifdef __EMSCRIPTEN__
+    // A Worker of the pool whose boot failed (its worker module's import, a JavaScript engine's
+    // init) runs its loop without what the module defines, and the session's first inference
+    // there would fail on the missing engine (a warm-up's ANIRA_ERROR_ENGINE, which names
+    // neither). Refused before anything changes, with what the Worker recorded.
+    if (session->uses_inference_threads()) {
+        if (const char* failure = em::boot_failure()) {
+            throw StatusError(ANIRA_ERROR_INVALID_STATE, failure);
+        }
+    }
+#endif
     // Every prepare re-arms the scheduler's site latches, and nothing else does: a
     // condition that persisted since the last prepare is logged once more on its next
     // occurrence, and a fresh prepare never inherits a latch an earlier session armed (one

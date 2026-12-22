@@ -31,6 +31,7 @@
 #include "../../scheduler/InferenceThread.h"
 #include "../../utils/Backoff.h"
 #include "../../utils/Logger.h"
+#include "em_worker.h"
 
 using anira::capi::translate_exception;
 
@@ -645,6 +646,11 @@ bool anira::em::is_javascript_engine(const anira_engine_desc& desc) noexcept {
 
 uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     return anira::scheduler::InferenceThread::get_num_loop_active();
+}
+
+const char* ANIRA_CALL anira_em_inference_thread_boot_failure(void)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    return anira::em::boot_failure();
 }
 
 anira_status ANIRA_CALL anira_em_context_config_set_worker_module(anira_context_config* config,

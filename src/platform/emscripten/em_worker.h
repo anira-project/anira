@@ -22,7 +22,9 @@ inline constexpr size_t k_worker_stack_bytes = size_t{4} * 1024 * 1024;
 
 /// Starts a Wasm Worker that imports `module_url` (none when empty), awaits the boot of the
 /// scope's registry and then calls `enter(arg)` on the worker, unless cancel_boot() came first.
-/// A module that fails to load is reported on the console and the entry is called all the same.
+/// A module that fails to load, or a boot that fails (a JavaScript engine's init), is recorded
+/// (boot_failure(), unless the boot was cancelled) and reported on the console, and the entry is
+/// called all the same.
 /// Once the entry returned (or was skipped), the worker's JavaScript stores 1 to the record's
 /// left word, after its last C frame: from then on the worker runs no C code and its region may
 /// go (has_left). Returns a worker of id 0 when the browser refuses to create the worker;
@@ -41,6 +43,18 @@ bool cancel_boot(Worker& worker);
 
 /// Whether the worker's entry returned and it runs no C code any more.
 bool has_left(const Worker& worker);
+
+/// The message of the first failed boot of a worker that was not cancelled, since the process
+/// started or the pool last stopped: "the inference Worker module <url> failed to load: <error>"
+/// or "... failed its boot: <error>", the error of the registry's boot naming the JavaScript
+/// engine whose init failed. Null while none failed. Recorded before that worker enters its
+/// loop, so a caller that saw it in its loop (InferenceThread::get_num_loop_active) sees its
+/// failure too. Valid until clear_boot_failure(). Any thread; nonblocking.
+const char* boot_failure() noexcept;
+
+/// Forgets the recorded boot failure: the pool stopped (Core, once every worker of it left its
+/// loop or was cancelled), and the next pool's workers boot afresh. Main thread.
+void clear_boot_failure() noexcept;
 
 /// Terminates the worker. With `free_memory` its region and record are freed too, which is
 /// legal only once has_left(); without, they are left allocated (a worker terminated while it
