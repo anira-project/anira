@@ -66,6 +66,10 @@ Json parse_text(const char* utf8, size_t len) {
         return document;
     } catch (const Json::parse_error& e) {
         fail_json("", std::string("malformed JSON: ") + e.what());
+    } catch (const Json::out_of_range& e) {
+        // A number the parser cannot hold (1e999 overflows a double): the text's fault, as a
+        // malformed one is, never an internal error.
+        fail_json("", std::string("malformed JSON: ") + e.what());
     }
 }
 
@@ -854,8 +858,8 @@ void load_async_v3(const Json& node,
     for (const auto& [key, value] : node.items()) {
         const std::string key_path = child(path, key.c_str());
         if (key == "deadline_ms") {
-            // Finite, as the setter wants it: JSON has no NaN or infinity, and the parser refuses
-            // a number that overflows.
+            // Finite, as the setter wants it: JSON has no NaN or infinity, and parse_text refuses a
+            // number that overflows (ANIRA_ERROR_JSON).
             async_part.m_deadline_ms = require_number(value, key_path);
         } else if (key == "on_late") {
             async_part.m_on_late = vocabulary(value, key_path, k_late);

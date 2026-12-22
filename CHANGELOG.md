@@ -19,7 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- **ABI (unstable):** `anira_priority` (`ANIRA_PRIORITY_AUTO`, `ANIRA_PRIORITY_INTERACTIVE`, `ANIRA_PRIORITY_BATCH`) and the priority parameter of `anira_contract_async_set_policy` (#316; a handler's scheduling class and value replace a per-job priority), and `anira_delivery` (`ANIRA_DELIVERY_POLLED`, `ANIRA_DELIVERY_IMMEDIATE`) with its parameter (#316; anira ends a ticket and the host closes it, so nothing is delivered), with C++ `anira::Async::priority` and `anira::Async::delivery`.
+- **ABI (unstable):** `anira_priority` (`ANIRA_PRIORITY_AUTO`, `ANIRA_PRIORITY_INTERACTIVE`, `ANIRA_PRIORITY_BATCH`) and the priority parameter of `anira_contract_async_set_policy` (#316; a handler's scheduling class and value replace a per-job priority), and `anira_delivery` (`ANIRA_DELIVERY_POLLED`, `ANIRA_DELIVERY_IMMEDIATE`) with its parameter (#316; anira ends a ticket and the host closes it, so nothing is delivered), with C++ `anira::Async::priority` and `anira::Async::delivery`. With the delivery goes the planned call of a tensor's `release` by anira: `anira_tensor_release_proc`'s doc says no entry point takes ownership of a tensor, so anira never calls it, and the holder calls it once, under an Async contract once the job's ticket has ended; the planned `set_on_complete` is `anira_job_options_set_on_end` where the registry and `anira.hpp` name it.
+
+### Fixed
+
+- **JSON (#316):** a number that overflows a double (`1e999`) in any document is `ANIRA_ERROR_JSON` ("malformed JSON", the parser's message), not `ANIRA_ERROR_INTERNAL`.
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 
