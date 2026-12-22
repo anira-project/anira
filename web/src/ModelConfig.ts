@@ -1,5 +1,6 @@
 import { type AniraBindings, heap } from './abi/bindings'
 import { anira_bytes_ownership, anira_engine } from './abi/enums'
+import { download } from './download'
 import type { InputSpec } from './staticInput'
 
 /** Anything that carries the typed C ABI of the main instance (an `Anira`). */
@@ -42,7 +43,10 @@ export type ModelConfigLoadOptions = {
    * their paths, which no candidate of this build loads.
    */
   fetchModel?: (entry: ModelEntry) => boolean
-  /** The fetch the files are read with; default `globalThis.fetch`. */
+  /**
+   * The fetch the files are read with, each download tried again as `fromUrl` says; default
+   * `globalThis.fetch`.
+   */
   fetch?: Fetcher
 }
 
@@ -75,14 +79,6 @@ export const enabledEngines = (abi: AniraBindings): Set<number> => {
   }
 }
 
-const readBytes = async (fetcher: Fetcher, url: URL): Promise<Uint8Array> => {
-  const response = await fetcher(url)
-  if (!response.ok) {
-    throw new Error(`anira: fetching ${url.href} failed: ${response.status}`)
-  }
-  return new Uint8Array(await response.arrayBuffer())
-}
-
 const pageUrl = (): string | undefined =>
   (globalThis as { location?: { href: string } }).location?.href
 
@@ -110,7 +106,12 @@ export class ModelConfig {
     return new ModelConfig(anira.abi, ptr)
   }
 
-  /** Fetch a `*.model.json` and its model files; relative paths resolve against `url`. */
+  /**
+   * Fetch a `*.model.json` and its model files; relative paths resolve against `url`. Each
+   * download that fails on its way (a network error, a body cut short) or with 408, 429 or a 5xx
+   * is tried again, 4 attempts in all, 0.5, 1 and 2 s apart, each retry warned on the console;
+   * another status (a 404) is final at once.
+   */
   static async fromUrl(
     anira: WithAbi,
     url: string | URL,
@@ -118,11 +119,8 @@ export class ModelConfig {
   ): Promise<ModelConfig> {
     const fetcher: Fetcher = options.fetch ?? globalThis.fetch
     const configUrl = new URL(url, pageUrl())
-    const response = await fetcher(configUrl)
-    if (!response.ok) {
-      throw new Error(`anira: fetching ${configUrl.href} failed: ${response.status}`)
-    }
-    return ModelConfig.fromJson(anira, await response.text(), {
+    const json = new TextDecoder().decode(await download(configUrl, 'anira', fetcher))
+    return ModelConfig.fromJson(anira, json, {
       ...options,
       baseUrl: configUrl,
     })
@@ -165,7 +163,7 @@ export class ModelConfig {
           url: new URL(path, baseUrl),
         }
         if (!fetchModel(entry)) continue
-        config.setModelBytes(index, await readBytes(fetcher, entry.url))
+        config.setModelBytes(index, await download(entry.url, 'anira', fetcher))
       }
     } catch (error) {
       config.destroy()

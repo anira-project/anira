@@ -28,6 +28,7 @@ import {
   anira_status,
 } from '../abi/enums'
 import { dtypeBytes } from '../dtype'
+import { download, downloadSync } from '../download'
 import {
   engineTensors,
   type Engine,
@@ -51,6 +52,10 @@ export type OnnxRuntimeWebOptions = {
    * session, created from the model entry (its bytes, which `ModelConfig.fromUrl` attached on
    * the main thread, so the model is fetched once; or its path, fetched synchronously by the
    * Worker, absolute or relative to the module's glue) and released when the model is unloaded.
+   * A fetch that fails on its way (a network error, a body cut short) or with 408, 429 or a 5xx
+   * is tried again, 4 attempts in all, 0.5, 1 and 2 s apart, each retry warned on the console;
+   * another status (a 404) is final at once. A model the init cannot fetch fails the init, and
+   * `Context.ready()` rejects with the error, naming the engine.
    */
   model?: string | URL | Uint8Array
   /**
@@ -161,26 +166,15 @@ const startRuntime = async (numThreads: number): Promise<OrtWasmModule> => {
 }
 
 // A model file read on an inference Worker whose event loop does not run (its C loop blocks):
-// a synchronous request, which a Worker may make. Absolute, or relative to the module's glue.
-const fetchSync = (path: string): Uint8Array => {
-  const request = new XMLHttpRequest()
-  request.open('GET', new URL(path, globalThis.location.href).href, false)
-  request.responseType = 'arraybuffer'
-  request.send()
-  if (request.status < 200 || request.status >= 300)
-    throw new Error(`onnxruntime-web: fetching ${path} failed: ${request.status}`)
-  return new Uint8Array(request.response as ArrayBuffer)
-}
+// a synchronous request, which a Worker may make, tried again as every download of the package
+// is (download.ts). Absolute, or relative to the module's glue.
+const fetchSync = (path: string): Uint8Array =>
+  downloadSync(new URL(path, globalThis.location.href).href, 'onnxruntime-web')
 
-const readModel = async (model: string | URL | Uint8Array): Promise<Uint8Array> => {
-  if (model instanceof Uint8Array) return model
-  const response = await fetch(model)
-  if (!response.ok)
-    throw new Error(
-      `onnxruntime-web: fetching ${String(model)} failed: ${response.status}`
-    )
-  return new Uint8Array(await response.arrayBuffer())
-}
+// The model of `options.model`, fetched in the engine's init (tried again as every download of
+// the package is, download.ts) unless it is the bytes.
+const readModel = async (model: string | URL | Uint8Array): Promise<Uint8Array> =>
+  model instanceof Uint8Array ? model : download(model, 'onnxruntime-web')
 
 /** Replace a single dynamic dim (-1) by what the element count leaves for it. */
 const resolveDims = (dims: number[], elements: number): number[] => {

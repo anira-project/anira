@@ -1,5 +1,6 @@
 import type { AniraBindings } from './abi/bindings'
 import { anira_budget_kind, anira_edge_class, anira_warmup_mode } from './abi/enums'
+import { download } from './download'
 import type { Fetcher, WithAbi } from './ModelConfig'
 
 /**
@@ -140,7 +141,12 @@ export class ContractHandle {
     this.contract = contract
   }
 
-  /** Fetch and parse a `*.contract.json` (`anira_contract_from_json`). */
+  /**
+   * Fetch and parse a `*.contract.json` (`anira_contract_from_json`). A download that fails on
+   * its way (a network error, a body cut short) or with 408, 429 or a 5xx is tried again, 4
+   * attempts in all, 0.5, 1 and 2 s apart, each retry warned on the console; another status is
+   * final at once.
+   */
   static async fromUrl(
     anira: WithAbi,
     url: string | URL,
@@ -150,11 +156,8 @@ export class ContractHandle {
       url,
       (globalThis as { location?: { href: string } }).location?.href
     )
-    const response = await fetcher(contractUrl)
-    if (!response.ok) {
-      throw new Error(`anira: fetching ${contractUrl.href} failed: ${response.status}`)
-    }
-    return ContractHandle.fromJson(anira, await response.text())
+    const json = new TextDecoder().decode(await download(contractUrl, 'anira', fetcher))
+    return ContractHandle.fromJson(anira, json)
   }
 
   /** Parse a contract's JSON text (`anira_contract_from_json`). */
