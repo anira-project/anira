@@ -62,14 +62,14 @@ void count_wait([[maybe_unused]] std::atomic<uint64_t>& counter,
     counted = true;
 #endif
 }
-// Process-wide counts of the hybrid tickets served and dropped (test seams that count only in a
-// build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_tickets_served / num_tickets_dropped).
-std::atomic<uint64_t> s_num_tickets_served{0};
-std::atomic<uint64_t> s_num_tickets_dropped{0};
-// The seam InferenceThread::set_ticket_claimed_seam sets, and its context (called in a build with
+// Process-wide counts of the hybrid offers served and dropped (test seams that count only in a
+// build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_offers_served / num_offers_dropped).
+std::atomic<uint64_t> s_num_offers_served{0};
+std::atomic<uint64_t> s_num_offers_dropped{0};
+// The seam InferenceThread::set_offer_claimed_seam sets, and its context (called in a build with
 // tests alone, ANIRA_TEST_SEAMS).
-std::atomic<void (*)(void*)> s_ticket_claimed_seam{nullptr};
-std::atomic<void*> s_ticket_claimed_context{nullptr};
+std::atomic<void (*)(void*)> s_offer_claimed_seam{nullptr};
+std::atomic<void*> s_offer_claimed_context{nullptr};
 // One wake of a thread asleep on a semaphore, from the release to its return: 0.1 ms, above every
 // p99 pickup anira_backoff_probe measured on CI's seven legs for a thread that blocked 0.1 or 1 ms
 // on the job queue's semaphore (ANIRA_WAIT_BLOCKING, build_benchmark run 50841701910 at 1addebf5:
@@ -291,17 +291,17 @@ uint64_t InferenceThread::num_spin_waits() noexcept {
     return s_num_spin_waits.load(std::memory_order::relaxed);
 }
 
-uint64_t InferenceThread::num_tickets_served() noexcept {
-    return s_num_tickets_served.load(std::memory_order::relaxed);
+uint64_t InferenceThread::num_offers_served() noexcept {
+    return s_num_offers_served.load(std::memory_order::relaxed);
 }
 
-uint64_t InferenceThread::num_tickets_dropped() noexcept {
-    return s_num_tickets_dropped.load(std::memory_order::relaxed);
+uint64_t InferenceThread::num_offers_dropped() noexcept {
+    return s_num_offers_dropped.load(std::memory_order::relaxed);
 }
 
-void InferenceThread::set_ticket_claimed_seam(void (*seam)(void* context), void* context) noexcept {
-    s_ticket_claimed_context.store(context, std::memory_order::release);
-    s_ticket_claimed_seam.store(seam, std::memory_order::release);
+void InferenceThread::set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept {
+    s_offer_claimed_context.store(context, std::memory_order::release);
+    s_offer_claimed_seam.store(seam, std::memory_order::release);
 }
 
 std::chrono::nanoseconds InferenceThread::worst_pickup(anira_wait_strategy wait) noexcept {
@@ -647,7 +647,7 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
     const InferenceData::Ticket named = ticket.m_ticket;
     const auto drop = [] {
 #ifdef ANIRA_TEST_SEAMS
-        s_num_tickets_dropped.fetch_add(1, std::memory_order::relaxed);
+        s_num_offers_dropped.fetch_add(1, std::memory_order::relaxed);
 #endif
         return false;
     };
@@ -681,9 +681,9 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
         return hold.m_taken;
     };
 #ifdef ANIRA_TEST_SEAMS
-    if (void (*const seam)(void*) = s_ticket_claimed_seam.load(std::memory_order::acquire);
+    if (void (*const seam)(void*) = s_offer_claimed_seam.load(std::memory_order::acquire);
         seam != nullptr) {
-        seam(s_ticket_claimed_context.load(std::memory_order::acquire));
+        seam(s_offer_claimed_context.load(std::memory_order::acquire));
     }
 #endif
     // Jobs of the model that wait for a slot go first (no precedence for a ticket), and a chunk
@@ -704,7 +704,7 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
         return give_back();
     }
 #ifdef ANIRA_TEST_SEAMS
-    s_num_tickets_served.fetch_add(1, std::memory_order::relaxed);
+    s_num_offers_served.fetch_add(1, std::memory_order::relaxed);
 #endif
     // With the chunk its plan slot is this thread's (the chunk counts on it from its
     // formation): the inference on the claimed slot, unless a reset made the chunk

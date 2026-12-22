@@ -1,6 +1,6 @@
 // Hybrid execution (#260): ANIRA_EXECUTION_HYBRID runs a handler's inferences on the driver thread
 // as inline does, and shares a call that completes several hops with the inference threads: every
-// chunk but the first goes to them as a ticket, which an inference thread serves on a shared slot
+// chunk but the first is offered to them, and an inference thread serves the offer on a shared slot
 // of the plan's pooled model when one is free at once, and the driver thread runs, on the
 // handler's own executor, every chunk no inference thread took. The latency is sized as a
 // worker's with the driver thread as one more parallel inference (k = 1 + the model's shared
@@ -15,15 +15,15 @@
 // parallel calls by order (the driver thread's on its own executor, the helpers' on shared
 // slots, each executor on views of its own); the wait that follows the block, a varying sequence
 // that needs an earlier call's helper chunk; a busy pool, which degrades to inline's work and
-// drops the tickets (at a reachable deadline too, where it overruns the call); a late helper
+// drops the offers (at a reachable deadline too, where it overruns the call); a late helper
 // chunk, which is a miss and not a stall; the twins by the host's timeout, the pop twin and a
 // twin without an inference thread; a generator; the verdict (the worse of the stream's and the
 // driver thread's share), the rows and the records; an added variant beside the stream and its
-// Warning; a removal behind queued and running tickets; the promises; a Static output a helper
-// captured; the ticket's paths of instance-aware dispatch and a sequence that wrapped onto
+// Warning; a removal behind queued and running offers; the promises; a Static output a helper
+// captured; the offer's paths of instance-aware dispatch and a sequence that wrapped onto
 // another plan, stepped by a thread of the test's own (InferenceThread::execute) behind a pool
-// held busy on another engine, and a seam inside the ticket's service
-// (InferenceThread::set_ticket_claimed_seam). Counts, orders and exact streams; a wait that must
+// held busy on another engine, and a seam inside the offer's service
+// (InferenceThread::set_offer_claimed_seam). Counts, orders and exact streams; a wait that must
 // end early has a deadline of seconds that a passing run never reaches (host rate 50 Hz: a hop of
 // 512 samples lasts 10.24 s), and a time is only ever waited past, never raced.
 #include <anira/abi/config.h>
@@ -479,8 +479,8 @@ public:
 
 /// Holds every inference thread of the pool inside an engine of its own: a worker handler of the
 /// mono stream on a gate (another engine object, so another loaded model: the hybrid handlers'
-/// shared slots stay free), whose k_pool calls wait on the closed gate. The queue then keeps what
-/// a hybrid call offers (its tickets) until release() or the end of the object, and a test steps
+/// shared slots stay free), whose k_pool calls wait on the closed gate. The queue then keeps the
+/// offers of a hybrid call until release() or the end of the object, and a test steps
 /// it with a thread of its own (PoolThread).
 class BusyPool {
 public:
@@ -518,7 +518,7 @@ private:
 };
 
 /// An inference thread of the test's own, never started: execute() takes one item of the queue
-/// on the calling thread (one ticket, one job, with the waiting jobs it runs behind it).
+/// on the calling thread (one offer, one job, with the waiting jobs it runs behind it).
 class PoolThread {
 public:
     PoolThread() : m_thread(anira::Core::make_inference_thread()) {}
@@ -530,23 +530,23 @@ private:
     std::unique_ptr<InferenceThread> m_thread;
 };
 
-/// Sets serve_ticket's seam (InferenceThread::set_ticket_claimed_seam) to `seam` for its life.
-class TicketSeam {
+/// Sets serve_ticket's seam (InferenceThread::set_offer_claimed_seam) to `seam` for its life.
+class OfferSeam {
 public:
-    explicit TicketSeam(std::function<void()> seam) : m_seam(std::move(seam)) {
-        InferenceThread::set_ticket_claimed_seam(&call, this);
+    explicit OfferSeam(std::function<void()> seam) : m_seam(std::move(seam)) {
+        InferenceThread::set_offer_claimed_seam(&call, this);
     }
-    ~TicketSeam() { InferenceThread::set_ticket_claimed_seam(nullptr, nullptr); }
-    TicketSeam(const TicketSeam&) = delete;
-    TicketSeam& operator=(const TicketSeam&) = delete;
-    TicketSeam(TicketSeam&&) = delete;
-    TicketSeam& operator=(TicketSeam&&) = delete;
+    ~OfferSeam() { InferenceThread::set_offer_claimed_seam(nullptr, nullptr); }
+    OfferSeam(const OfferSeam&) = delete;
+    OfferSeam& operator=(const OfferSeam&) = delete;
+    OfferSeam(OfferSeam&&) = delete;
+    OfferSeam& operator=(OfferSeam&&) = delete;
 
     std::atomic<int> m_calls{0};
 
 private:
     static void call(void* context) {
-        auto* self = static_cast<TicketSeam*>(context);
+        auto* self = static_cast<OfferSeam*>(context);
         self->m_calls.fetch_add(1);
         self->m_seam();
     }
@@ -750,7 +750,7 @@ TEST(AbiHybrid, ACallsInferencesRunOnTheDriverAndTheInferenceThreadsAtOnce) {
     Handler handler(context, hybrid_model(), custom_only(), {}, engine.engine());
     ASSERT_EQ(handler.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
         << handler.m_err.message;
-    const uint64_t served = InferenceThread::num_tickets_served();
+    const uint64_t served = InferenceThread::num_offers_served();
     constexpr size_t k_calls = 16;
     std::vector<size_t> blocks(k_calls, k_call);
     engine.arm_own_wait();
@@ -763,9 +763,9 @@ TEST(AbiHybrid, ACallsInferencesRunOnTheDriverAndTheInferenceThreadsAtOnce) {
     EXPECT_GE(engine.m_own_calls.load(), static_cast<int>(k_calls)) << "each call's first";
     EXPECT_EQ(engine.m_own_off_driver.load(), 0) << "the own executor's calls on the driver";
     EXPECT_EQ(engine.m_shared_on_driver.load(), 0) << "the shared slots' calls on the helpers";
-    EXPECT_EQ(InferenceThread::num_tickets_served() - served,
+    EXPECT_EQ(InferenceThread::num_offers_served() - served,
               static_cast<uint64_t>(engine.m_shared_calls.load()))
-        << "a helper's call is a served ticket";
+        << "a helper's call is a served offer";
     EXPECT_EQ(engine.m_timeouts.load(), 0);
 }
 
@@ -1031,13 +1031,13 @@ TEST(AbiHybrid, TheTwinsWaitByTheHostsTimeout) {
 // ---- contention --------------------------------------------------------------------------------
 
 // A busy pool degrades a hybrid call to inline's work: another handler of the same pooled model
-// holds every inference thread inside its engine, so no ticket is served; every chunk runs on the
-// driver thread, and the tickets that can find no room in the session's reservation are not
+// holds every inference thread inside its engine, so no offer is served; every chunk runs on the
+// driver thread, and the offers that can find no room in the session's reservation are not
 // enqueued. Every block is delivered here because the pass-through takes no time and the deadline
 // is unreachable: a model whose call of four inferences outlasts the block overruns the host's
 // callback instead (ABusyPoolAtAReachableDeadlineOverrunsTheCallRatherThanMiss). A prepare drains
-// the queued tickets as placeholders (it would wait for them otherwise), and once the pool is free
-// again the stale ones are dropped and their counts come back. No ticket ever reaches a wait list.
+// the queued offers as placeholders (it would wait for them otherwise), and once the pool is free
+// again the stale ones are dropped and their counts come back. No offer ever reaches a wait list.
 TEST(AbiHybrid, ABusyPoolDegradesToInlinesWork) {
     const Context context(k_pool);
     HybridEngine engine;
@@ -1068,26 +1068,26 @@ TEST(AbiHybrid, ABusyPoolDegradesToInlinesWork) {
         << "every chunk on the driver thread";
     EXPECT_EQ(engine.m_own_off_driver.load(), 0);
     EXPECT_EQ(engine.m_shared_on_driver.load(), 0);
-    EXPECT_GT(session->m_active_inferences->load(), 0) << "tickets wait in the queue";
+    EXPECT_GT(session->m_active_inferences->load(), 0) << "offers wait in the queue";
     // A prepare drains them as placeholders while the pool stays busy.
     ASSERT_EQ(hybrid.prepare(contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0)), ANIRA_OK)
         << hybrid.m_err.message;
     const std::shared_ptr<anira::SessionElement> prepared =
         anira_test::session_of(hybrid.m_handler);
     ASSERT_NE(prepared, nullptr);
-    EXPECT_EQ(prepared->m_active_inferences->load(), 0) << "the drain took every ticket";
-    // Tickets of the prepared session wait again; the pool frees, drops them and gives back.
+    EXPECT_EQ(prepared->m_active_inferences->load(), 0) << "the drain took every offer";
+    // Offers of the prepared session wait again; the pool frees, drops them and gives back.
     stream(hybrid.m_handler, std::span(blocks).first(4));
-    const uint64_t dropped = InferenceThread::num_tickets_dropped();
+    const uint64_t dropped = InferenceThread::num_offers_dropped();
     engine.m_hold_shared.store(false);
     engine.m_shared_open.store(true);
     EXPECT_TRUE(wait_until([&] { return prepared->m_active_inferences->load() == 0; }))
-        << "every ticket's count came back";
-    EXPECT_GT(InferenceThread::num_tickets_dropped(), dropped) << "the stale tickets dropped";
+        << "every offer's count came back";
+    EXPECT_GT(InferenceThread::num_offers_dropped(), dropped) << "the stale offers dropped";
     for (const auto& slot : prepared->m_plans) {
         ASSERT_NE(slot, nullptr);
         const anira::InstanceWaitList& waiting = *slot->m_waiting;
-        EXPECT_FALSE(waiting.has_waiting()) << "no ticket on a wait list";
+        EXPECT_FALSE(waiting.has_waiting()) << "no offer on a wait list";
         EXPECT_EQ(slot->active_chunks(), 0U);
     }
     EXPECT_EQ(engine.m_timeouts.load(), 0);
@@ -1269,12 +1269,12 @@ std::unique_ptr<Background> held_call(HybridEngine& engine,
 }
 
 /// A hybrid and a worker handler of one stateless model of one shared slot (k = 2), on a context
-/// whose pool a BusyPool holds: the hybrid calls (two hops, one ticket each, at 50 Hz) and the
+/// whose pool a BusyPool holds: the hybrid calls (two hops, one offer each, at 50 Hz) and the
 /// worker's jobs wait in the queue until a PoolThread of the test takes them.
-struct TicketRig {
+struct OfferRig {
     static constexpr uint32_t k_pair = 2 * k_block;
 
-    TicketRig() {
+    OfferRig() {
         EXPECT_EQ(m_worker.prepare(contract_of(ANIRA_EXECUTION_WORKER, k_slow_rate, 5.0, k_block)),
                   ANIRA_OK)
             << m_worker.m_err.message;
@@ -1601,10 +1601,10 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     EXPECT_EQ(engine.m_calls.load(), static_cast<int>(8 * blocks.size()));
 }
 
-// ---- a ticket's paths of instance-aware dispatch (#197) ---------------------------------------
+// ---- an offer's paths of instance-aware dispatch (#197) ---------------------------------------
 
 // A job taken from a model's wait list is named a job, whatever the item it is taken into held
-// before: a ticket's thread takes the model's waiting job into its hold's empty item, a
+// before: an offer's thread takes the model's waiting job into its hold's empty item, a
 // placeholder by default (InstanceWaitList::pop). Its chunk is the one that was pushed.
 TEST(AbiHybrid, AJobTakenFromAWaitListIsNamedAJob) {
     const Context context(k_pool);
@@ -1629,120 +1629,120 @@ TEST(AbiHybrid, AJobTakenFromAWaitListIsNamedAJob) {
     EXPECT_FALSE(list.has_waiting());
 }
 
-// A ticket whose thread claimed the model's slot and then finds jobs waiting for it lets the
-// chunk go and runs the oldest waiting job on that slot (no precedence for a ticket): the seam
-// queues a worker job inside the ticket's service, which a second thread of the test puts on the
+// An offer whose thread claimed the model's slot and then finds jobs waiting for it lets the
+// chunk go and runs the oldest waiting job on that slot (no precedence for an offer): the seam
+// queues a worker job inside the offer's service, which a second thread of the test puts on the
 // model's wait list (the one slot is the serving thread's). The serving thread runs that job,
-// the driver thread the ticket's chunk; the slot is free afterwards.
-TEST(AbiHybrid, ATicketThatFindsJobsWaitingRunsTheOldestOnItsSlot) {
-    TicketRig rig;
+// the driver thread the offer's chunk; the slot is free afterwards.
+TEST(AbiHybrid, AnOfferThatFindsJobsWaitingRunsTheOldestOnItsSlot) {
+    OfferRig rig;
     PoolThread serving;
     PoolThread pushing;
     bool waited = false;
-    const TicketSeam seam([&] {
+    const OfferSeam seam([&] {
         static_cast<void>(process(rig.m_worker.m_handler, ramp_from(0, k_block)));
         EXPECT_TRUE(pushing.execute()) << "the worker's job";
         waited = rig.slot().m_waiting->has_waiting();
     });
-    const uint64_t served = InferenceThread::num_tickets_served();
-    const uint64_t dropped = InferenceThread::num_tickets_dropped();
+    const uint64_t served = InferenceThread::num_offers_served();
+    const uint64_t dropped = InferenceThread::num_offers_dropped();
     Call call;
     std::unique_ptr<Background> driver =
-        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, TicketRig::k_pair));
+        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, OfferRig::k_pair));
     t_marked = true;
-    EXPECT_TRUE(serving.execute()) << "the ticket";
+    EXPECT_TRUE(serving.execute()) << "the offer";
     t_marked = false;
     EXPECT_EQ(seam.m_calls.load(), 1);
     EXPECT_TRUE(waited) << "the worker's job waited for the slot";
-    EXPECT_EQ(InferenceThread::num_tickets_dropped() - dropped, 1U);
-    EXPECT_EQ(InferenceThread::num_tickets_served(), served);
+    EXPECT_EQ(InferenceThread::num_offers_dropped() - dropped, 1U);
+    EXPECT_EQ(InferenceThread::num_offers_served(), served);
     EXPECT_EQ(rig.m_engine.m_shared_on_marked.load(), 1)
-        << "the waiting job, on the ticket's thread";
+        << "the waiting job, on the offer's thread";
     EXPECT_FALSE(rig.slot().m_waiting->has_waiting());
     EXPECT_TRUE(rig.slot_free());
     rig.m_engine.m_own_open.store(true);
     driver->join();
     EXPECT_EQ(call.m_status, ANIRA_OK);
-    EXPECT_EQ(call.m_out, ramp_from(0, TicketRig::k_pair)) << "the driver thread ran both chunks";
+    EXPECT_EQ(call.m_out, ramp_from(0, OfferRig::k_pair)) << "the driver thread ran both chunks";
     EXPECT_EQ(rig.m_engine.m_own_calls.load(), 2);
     EXPECT_EQ(rig.m_engine.m_timeouts.load(), 0);
 }
 
-// A ticket whose thread claimed the model's slot and then loses the chunk to the driver thread
+// An offer whose thread claimed the model's slot and then loses the chunk to the driver thread
 // gives the slot back as a holder does (nothing waits): the seam opens the driver thread's gate
-// inside the ticket's service and waits until the driver thread has claimed the chunk behind its
-// first. The ticket counts as dropped, no shared call runs, and the slot is free afterwards.
-TEST(AbiHybrid, ATicketThatLosesItsChunkToTheDriverThreadGivesItsSlotBack) {
-    TicketRig rig;
+// inside the offer's service and waits until the driver thread has claimed the chunk behind its
+// first. The offer counts as dropped, no shared call runs, and the slot is free afterwards.
+TEST(AbiHybrid, AnOfferThatLosesItsChunkToTheDriverThreadGivesItsSlotBack) {
+    OfferRig rig;
     PoolThread serving;
-    const TicketSeam seam([&rig] {
+    const OfferSeam seam([&rig] {
         rig.m_engine.m_own_open.store(true);
         const anira::SessionElement::ThreadSafeStruct& second = *rig.m_session->m_batch[1];
         EXPECT_TRUE(wait_until([&second] { return !second.m_completion.unclaimed(); }));
     });
-    const uint64_t dropped = InferenceThread::num_tickets_dropped();
+    const uint64_t dropped = InferenceThread::num_offers_dropped();
     Call call;
     std::unique_ptr<Background> driver =
-        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, TicketRig::k_pair));
-    EXPECT_TRUE(serving.execute()) << "the ticket";
+        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, OfferRig::k_pair));
+    EXPECT_TRUE(serving.execute()) << "the offer";
     EXPECT_EQ(seam.m_calls.load(), 1);
-    EXPECT_EQ(InferenceThread::num_tickets_dropped() - dropped, 1U);
+    EXPECT_EQ(InferenceThread::num_offers_dropped() - dropped, 1U);
     EXPECT_EQ(rig.m_engine.m_shared_calls.load(), 0);
     EXPECT_TRUE(rig.slot_free()) << "the slot went back";
     driver->join();
     EXPECT_EQ(call.m_status, ANIRA_OK);
-    EXPECT_EQ(call.m_out, ramp_from(0, TicketRig::k_pair));
+    EXPECT_EQ(call.m_out, ramp_from(0, OfferRig::k_pair));
     EXPECT_EQ(rig.m_engine.m_own_calls.load(), 2) << "the driver thread ran the chunk it claimed";
     EXPECT_EQ(rig.m_engine.m_timeouts.load(), 0);
 }
 
-// A served ticket ends as a worker job's holder does: behind its chunk it takes the model's next
-// waiting job onto its slot before it gives the slot back. The ticket's inference is held while a
+// A served offer ends as a worker job's holder does: behind its chunk it takes the model's next
+// waiting job onto its slot before it gives the slot back. The offer's inference is held while a
 // worker job, which finds the one slot taken, goes on the wait list; once the inference is done,
 // the serving thread runs that job, and the slot is free afterwards. The driver thread collects
-// the ticket's chunk.
-TEST(AbiHybrid, AServedTicketTakesTheModelsNextWaitingJob) {
-    TicketRig rig;
+// the offer's chunk.
+TEST(AbiHybrid, AServedOfferTakesTheModelsNextWaitingJob) {
+    OfferRig rig;
     PoolThread serving;
     PoolThread pushing;
     rig.m_engine.m_shared_open.store(false);
     rig.m_engine.m_hold_next_shared.store(true);
-    const uint64_t served = InferenceThread::num_tickets_served();
+    const uint64_t served = InferenceThread::num_offers_served();
     Call call;
     std::unique_ptr<Background> driver =
-        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, TicketRig::k_pair));
+        held_call(rig.m_engine, rig.m_hybrid.m_handler, call, ramp_from(0, OfferRig::k_pair));
     Background helper([&serving] {
         t_marked = true;
-        EXPECT_TRUE(serving.execute()) << "the ticket";
+        EXPECT_TRUE(serving.execute()) << "the offer";
     });
     ASSERT_TRUE(wait_until([&rig] { return rig.m_engine.m_shared_entered.load() == 1; }));
     static_cast<void>(process(rig.m_worker.m_handler, ramp_from(0, k_block)));
     EXPECT_TRUE(pushing.execute()) << "the worker's job";
-    EXPECT_TRUE(rig.slot().m_waiting->has_waiting()) << "it waits for the ticket's slot";
+    EXPECT_TRUE(rig.slot().m_waiting->has_waiting()) << "it waits for the offer's slot";
     rig.m_engine.m_shared_open.store(true);
     helper.join();
-    EXPECT_EQ(InferenceThread::num_tickets_served() - served, 1U);
+    EXPECT_EQ(InferenceThread::num_offers_served() - served, 1U);
     EXPECT_EQ(rig.m_engine.m_shared_on_marked.load(), 2)
-        << "the ticket's chunk and the waiting job, on the serving thread";
+        << "the offer's chunk and the waiting job, on the serving thread";
     EXPECT_FALSE(rig.slot().m_waiting->has_waiting());
     EXPECT_TRUE(rig.slot_free());
     rig.m_engine.m_own_open.store(true);
     driver->join();
     EXPECT_EQ(call.m_status, ANIRA_OK);
-    EXPECT_EQ(call.m_out, ramp_from(0, TicketRig::k_pair));
+    EXPECT_EQ(call.m_out, ramp_from(0, OfferRig::k_pair));
     EXPECT_EQ(rig.m_engine.m_own_calls.load(), 1) << "the driver thread ran its first chunk alone";
     EXPECT_EQ(rig.m_engine.m_timeouts.load(), 0);
 }
 
-// A ticket claims its chunk by the formation's 24-bit claim sequence alone, which wraps, so a
-// ticket that waited in the queue across a variant switch may find its struct holding a later
+// An offer claims its chunk by the formation's 24-bit claim sequence alone, which wraps, so an
+// offer that waited in the queue across a variant switch may find its struct holding a later
 // formation of the same sequence on another plan. The seam forces the match: the session's claim
 // sequence is set back before the next call, which forms the same structs in the same order under
-// the other variant. The old ticket's chunk is then claimed and completed as zeros, never run on
-// the slot of the ticket's model: it is a dropped hop (ANIRA_ERROR_CAPACITY in rt_error, as a job
+// the other variant. The old offer's chunk is then claimed and completed as zeros, never run on
+// the slot of the offer's model: it is a dropped hop (ANIRA_ERROR_CAPACITY in rt_error, as a job
 // the queue refused), the call delivers its silence at that hop and the driver thread's samples at
 // the other, and no shared call ran.
-TEST(AbiHybrid, ATicketWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZeros) {
+TEST(AbiHybrid, AnOfferWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZeros) {
     constexpr uint32_t k_pair = 2 * k_block;
     const Context context(k_pool);
     HybridEngine engine;
@@ -1756,22 +1756,22 @@ TEST(AbiHybrid, ATicketWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZer
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
     ASSERT_TRUE(busy.occupy());
-    // The first call, variant 0: its ticket stays queued, the driver thread runs both chunks.
+    // The first call, variant 0: its offer stays queued, the driver thread runs both chunks.
     const uint32_t sequence = session->m_claim_sequence;
     EXPECT_EQ(process(handler.m_handler, ramp_from(0, k_pair)).m_out, ramp_from(0, k_pair));
     ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
     session->m_claim_sequence = sequence;
     // The next call, variant 1, its first chunk held on the driver thread: a thread of the test
-    // takes the oldest ticket, the first call's, while the second chunk is unclaimed.
+    // takes the oldest offer, the first call's, while the second chunk is unclaimed.
     Call call;
     std::unique_ptr<Background> driver =
         held_call(engine, handler.m_handler, call, ramp_from(k_pair, k_pair));
-    const uint64_t dropped = InferenceThread::num_tickets_dropped();
+    const uint64_t dropped = InferenceThread::num_offers_dropped();
     const int shared = engine.m_shared_calls.load();
     EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
     PoolThread stepping;
-    EXPECT_TRUE(stepping.execute()) << "the first call's ticket";
-    EXPECT_EQ(InferenceThread::num_tickets_dropped() - dropped, 1U);
+    EXPECT_TRUE(stepping.execute()) << "the first call's offer";
+    EXPECT_EQ(InferenceThread::num_offers_dropped() - dropped, 1U);
     EXPECT_EQ(engine.m_shared_calls.load(), shared) << "nothing ran on the first plan's slot";
     engine.m_own_open.store(true);
     driver->join();
@@ -1787,14 +1787,14 @@ TEST(AbiHybrid, ATicketWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZer
 
 // ---- removal, an added variant, the promises ---------------------------------------------------
 
-// A removal waits for the variant's tickets as for its chunks. With the pool held busy, two calls
-// of variant 0 leave their tickets queued, each counting on the variant's plan slot; after a
+// A removal waits for the variant's offers as for its chunks. With the pool held busy, two calls
+// of variant 0 leave their offers queued, each counting on the variant's plan slot; after a
 // switch to variant 1, anira_handler_remove_variant(0) on another thread is still waiting 100 ms
-// later, and returns ANIRA_OK once the pool is free and its threads took the tickets (which find
+// later, and returns ANIRA_OK once the pool is free and its threads took the offers (which find
 // their chunks collected and let them go). Then a helper's chunk in flight: a chunk of an added
 // variant 2 held inside the engine past its call's twin; its removal waits until the chunk is
 // done, and the stream runs on in variant 1.
-TEST(AbiHybrid, ARemovalWaitsForTheVariantsQueuedAndRunningTickets) {
+TEST(AbiHybrid, ARemovalWaitsForTheVariantsQueuedAndRunningOffers) {
     const Context context(k_pool);
     HybridEngine engine;
     BusyPool busy(context);
@@ -1817,11 +1817,11 @@ TEST(AbiHybrid, ARemovalWaitsForTheVariantsQueuedAndRunningTickets) {
 
     ASSERT_TRUE(busy.occupy());
     stream(handler.m_handler, std::vector<size_t>(2, k_call));
-    EXPECT_GT(session->m_active_inferences->load(), 0) << "tickets wait in the queue";
+    EXPECT_GT(session->m_active_inferences->load(), 0) << "offers wait in the queue";
     ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
     std::unique_ptr<Background> remover = remove(0);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    EXPECT_FALSE(removed.load()) << "the removal waits for the queued tickets";
+    EXPECT_FALSE(removed.load()) << "the removal waits for the queued offers";
     busy.release();
     remover->join();
     EXPECT_EQ(status.load(), ANIRA_OK);

@@ -220,7 +220,7 @@ TEST(JobQueue, ARunOfJobsOwesOneWakeForItsSleepers) {
 
 // No wake of the driver thread's path is lost: producers that count each job at once and wake
 // once per run (try_enqueue_unwoken, then wake(n): a call that forms several chunks, a hybrid
-// call's tickets), each through its own token and reservation as a session's, race consumers that
+// call's offers), each through its own token and reservation as a session's, race consumers that
 // sleep on the queue in slices of 2 s, so that a lost wake shows as a run that waits for a slice to
 // end, not as a short delay. Each producer waits for its run of one to four jobs to be taken before
 // the next: no later wake of its own rescues a lost one. Every job is taken exactly once, and every
