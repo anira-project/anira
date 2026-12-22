@@ -33,7 +33,8 @@ directory decides the binary (``test/CMakeLists.txt``).
   white-box binary (``scheduler/test_OneSidedStreamingInternals.cpp`` in ``test_scheduler``).
 - ``test/contracts/`` checks the build, link and packaging contracts: engine linkage, the
   library-unload harness, the installed-package consumers. ``test/support/`` is shared
-  infrastructure.
+  infrastructure, and holds the one test of a piece of it, ``test_MallocProbe.cpp`` (the counting
+  ``malloc`` of ``test_engine_extents``, below), since the piece covers no unit of ``src/``.
 - ``test/emscripten/`` holds the C++ test sources that the Emscripten toolchain alone compiles
   (``em_backoff.cpp`` of the node gate ``anira_em_backoff``; ``test/abi/CMakeLists.txt`` defines
   the target). The native compile database has no command for such a file, so the directory
@@ -78,10 +79,13 @@ directory decides the binary (``test/CMakeLists.txt``).
   ``malloc`` and its siblings, which count every request of the process while a probe counts and
   forward to glibc's allocator; ``test/support/test_MallocProbe.cpp`` tests the counter itself).
   For the engines' headers it links each engine's ``anira::<engine>`` target, as a consumer whose
-  own code calls an engine does. Each case pins a relation between kinds of call, checks that
-  the counter saw the runtime's steady call, and prints its counts (``[extents]`` lines). It is
-  built on Linux alone (ELF interposition and glibc's ``__libc_malloc``), and not under a
-  sanitizer, whose runtime defines these entries itself; the shared, static and tflite legs run
+  own code calls an engine does. A case pins a relation between kinds of call and prints its
+  counts (``[extents]`` lines); where it compares a call with a steady one, it also checks that
+  the counter saw the runtime allocate (every engine's steady call does today but TensorFlow
+  Lite's with the bundled model, whose every change of extent does instead). It is built on Linux
+  alone (ELF interposition and glibc's ``__libc_malloc``), and not under AddressSanitizer,
+  ThreadSanitizer, LeakSanitizer or RealtimeSanitizer, whose runtimes define these entries
+  themselves (an UndefinedBehaviorSanitizer tree builds it); the shared, static and tflite legs run
   its five engines between them.
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the

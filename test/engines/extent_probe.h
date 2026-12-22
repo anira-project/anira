@@ -22,8 +22,10 @@
 // the call's extent) and its allocation requests are counted with support/malloc_probe.h. What a
 // probe pins is the runtime's answer the plan of M3-B's tickets rests on, as a relation between
 // the kinds of call; the counts themselves are printed (one "[extents]" line per run), since they
-// differ between runtime versions and builds. No built-in engine's steady call is free of
-// allocations yet (#273 to #277): what a length adds to it is the question here.
+// differ between runtime versions and builds. The steady call of every engine but TensorFlow Lite
+// allocates today (#273 to #277; TensorFlow Lite's allocates nothing with the bundled model's
+// kernels, while other kernels allocate in every invoke, #276): what a length adds to it is the
+// question here.
 
 #include <algorithm>
 #include <array>
