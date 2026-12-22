@@ -32,8 +32,8 @@ inline void rt_refuse(anira_handler& handler,
     ANIRA_LOG_RT_VIOLATION(anira::log_group::k_capi, "%s: %s", entry, anira_status_string(status));
 }
 
-// The prepared check of every Hard entry, after the NULL-handler check and before the
-// arguments (the order the registry documents): the session runs and every callback of the
+// The prepared check of every Hard and selection entry, after the NULL-handler check and before
+// the arguments (the order the registry documents): the session runs and every callback of the
 // prepare returned (m_runnable, not m_prepared, which the getters read inside the callbacks).
 inline bool is_prepared(anira_handler& handler, const char* entry) noexcept ANIRA_NONBLOCKING {
     if (handler.m_runnable.load(std::memory_order_acquire)) { return true; }
@@ -41,7 +41,8 @@ inline bool is_prepared(anira_handler& handler, const char* entry) noexcept ANIR
     return false;
 }
 
-// The argument check of a Hard entry: a NULL buffer, an index or a channel out of range.
+// The argument check of a Hard or selection entry: a NULL buffer, an index or a channel out of
+// range, a backend record too short.
 inline bool has_arguments(anira_handler& handler,
                           bool ok,
                           const char* entry) noexcept ANIRA_NONBLOCKING {

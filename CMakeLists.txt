@@ -481,6 +481,7 @@ target_sources(anira_objects PRIVATE
     src/capi/control.cpp
     src/capi/hard.cpp
     src/capi/selection.cpp
+    src/capi/ticket.cpp
     src/capi/processor.cpp
     src/capi/engine.cpp
     src/capi/tensor.cpp

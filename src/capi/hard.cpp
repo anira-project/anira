@@ -1,6 +1,7 @@
 // anira/abi/handler.h, the Hard entries: the block calls over host tensors, their _wait
-// twins, the two Static entries, the latencies, the ring state, reset and rt_error, and the
-// trampolines of ANIRA_MISS_CALLBACK the handler's prepare installs (hard.h).
+// twins, the two Static entries, the driver ratio and the execution the prepare resolved, the
+// latencies, the ring state, reset and rt_error, and the trampolines of ANIRA_MISS_CALLBACK the
+// handler's prepare installs (hard.h).
 //
 // The Hard entries are ANIRA_NONBLOCKING:
 // no handler, no lock, no allocation; every one returns an anira_status (ANIRA_OK,
@@ -912,6 +913,31 @@ anira_status ANIRA_CALL anira_handler_get_static_output(anira_handler* handler,
     if (status != ANIRA_OK) { return status; }
     store->read(*out);
     return ANIRA_OK;
+}
+
+// ==== what the prepare resolved for the stream ===============================================
+// Getters on any thread, not Hard entries: nothing is recorded. They load the handler's own
+// atomics, which prepare stores from its resolved snapshot before it marks the handler prepared,
+// and never reach into the snapshot or the session, which a prepare on another thread may be
+// replacing.
+
+double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* handler)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (handler == nullptr || !handler->m_prepared.load(std::memory_order_acquire)) {
+        return ANIRA_DRIVER_RATIO_AUTO;
+    }
+    // The handler's own atomic, which prepare stores from its resolved snapshot: no read of the
+    // snapshot or the session, which a prepare on another thread may be replacing.
+    return handler->m_driver_ratio.load(std::memory_order_relaxed);
+}
+
+anira_execution ANIRA_CALL anira_handler_get_execution(const anira_handler* handler)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (handler == nullptr || !handler->m_prepared.load(std::memory_order_acquire)) {
+        return ANIRA_EXECUTION_AUTO;
+    }
+    // The handler's own atomic, stored by prepare from its resolved snapshot, as the ratio's.
+    return handler->m_execution.load(std::memory_order_relaxed);
 }
 
 // ==== latencies, the ring state, reset, rt_error =============================================

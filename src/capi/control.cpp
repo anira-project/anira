@@ -6,8 +6,8 @@
 // lock, and the two variant entries run beside the playing stream ("the variants of a
 // handler"). The rest of the header lives in files named for their job: the Hard entries in
 // hard.cpp, the plan query and the selection entries in selection.cpp; what every entry checks
-// is entry.h's. The Async contract's ticket entries (anira/abi/ticket.h) take
-// src/capi/ticket.{h,cpp}.
+// is entry.h's. The Async contract's ticket entries, anira/abi/ticket.h's from M3-C on, take
+// ticket.{h,cpp}, reserved for them.
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -61,10 +61,12 @@
 #include "capi_internal.h"
 #include "context.h"
 #include "engine.h"
+#include "entry.h"
 #include "enumerate.h"
 #include "ext_registry.h"
 #include "handler.h"
 #include "handles.h"
+#include "hard.h"
 #include "memory.h"
 #include "port.h"
 #include "processor.h"
@@ -75,9 +77,6 @@
 #ifdef __EMSCRIPTEN__
 #include "../platform/emscripten/em_hooks.h"
 #endif
-
-#include "entry.h"
-#include "hard.h"
 
 using anira::capi::k_backend_id_head;
 using anira::capi::translate_exception;
@@ -5185,29 +5184,6 @@ anira_status ANIRA_CALL anira_plan_report_exts(const anira_plan_report* report,
     }
     return enumerate_rows(report->m_exts[plan], k_plan_ext_head, element_size, count, out);
 } catch (...) { return translate_exception(nullptr, __func__); }
-
-// ==== what the prepare resolved ===============================================================
-// Getters on any thread: the handler's own atomics, which prepare stores from its resolved
-// snapshot before it marks the handler prepared. The selected plan's getter is selection.cpp's.
-
-double ANIRA_CALL anira_handler_get_driver_ratio(const anira_handler* handler)
-    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
-    if (handler == nullptr || !handler->m_prepared.load(std::memory_order_acquire)) {
-        return ANIRA_DRIVER_RATIO_AUTO;
-    }
-    // The handler's own atomic, which prepare stores from its resolved snapshot: no read of the
-    // snapshot or the session, which a prepare on another thread may be replacing.
-    return handler->m_driver_ratio.load(std::memory_order_relaxed);
-}
-
-anira_execution ANIRA_CALL anira_handler_get_execution(const anira_handler* handler)
-    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
-    if (handler == nullptr || !handler->m_prepared.load(std::memory_order_acquire)) {
-        return ANIRA_EXECUTION_AUTO;
-    }
-    // The handler's own atomic, stored by prepare from its resolved snapshot, as the ratio's.
-    return handler->m_execution.load(std::memory_order_relaxed);
-}
 
 // ==== the variants of a handler ===============================================================
 // Control entries: under the handler's control lock, which a control entry on another thread
