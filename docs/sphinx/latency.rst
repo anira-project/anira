@@ -6,9 +6,10 @@ anira computes the latency of every session in closed form, together with the nu
 The model behind the formulas is the scheduler's actual worst case:
 
 * every inference takes exactly the Hard contract's budget,
+* an inference thread that waits idle starts the job it is handed up to its worst pickup late (the session's pickup margin, :ref:`usage-pickup-margin`), and one that is busy starts its next job as soon as it is done,
 * at most :math:`n` inferences run at once (the session's instances), in submission order,
 * an inference is submitted by the host callback that completes its hop of input,
-* results are collected once per callback; a ``_wait`` entry collects after its wait of ``wait_ratio`` block periods (``ANIRA_WAIT_CONTRACT``), the ``ANIRA_NONBLOCKING`` entries collect what has completed,
+* results are collected once per callback, after a wait of up to ``driver_ratio`` block periods: under a ratio above 0 the ordinary ``process`` and ``pop_data`` wait that long for their block (:ref:`usage-ratio-wait`), at 0 they collect what has completed,
 * the host pushes and pops a sample only once a whole one has accumulated in its block, so that a block may be a fractional number of samples on a stream (see the note below).
 
 Quantities
@@ -32,9 +33,12 @@ For a session with reference stream size :math:`R` (the hop of the model's ancho
    * - :math:`\tau`
      - :math:`\kappa / \rho`
      - the inference time measured in host blocks
+   * - :math:`\tau_\mu`
+     - :math:`\kappa_\mu / \rho`, with :math:`\kappa_\mu = \mu f_s / (1000 R)`
+     - the pickup margin :math:`\mu` (ms: an idle inference thread's worst pickup under the pool's wait strategy, :ref:`usage-pickup-margin`; 0 for an inline session) measured in host blocks
    * - :math:`\beta`
-     - ``wait_ratio``
-     - the fraction of a host block a ``_wait`` entry waits for results; the credit applies to the latency whether or not the host calls one
+     - ``driver_ratio``, as the prepare resolved it
+     - the fraction of a host block the ordinary entries wait for results (0 unless the contract sets it); the latency counts on that wait
    * - :math:`n`
      - the session's instances
      - the parallelism of the session: ``max_instances``, by default the inference pool's thread count, and 1 for an exclusive (stateful) session
@@ -42,7 +46,7 @@ For a session with reference stream size :math:`R` (the hop of the model's ancho
      - largest streamable hop
      - the stream on which the host block is finest; the unit of the smaller-block grid (``host_block_min`` below ``host_block_max``)
    * - :math:`d_m`
-     - :math:`\max(0, \lceil (m+1)\tau - \beta \rceil)`
+     - :math:`\max(0, \lceil (m+1)\tau + \tau_\mu - \beta \rceil)`
      - callbacks after submission at which the :math:`(m+1)`-th batch of :math:`n` inferences submitted together is collected
 
 Buffer adaptation
@@ -65,7 +69,7 @@ The receive ring of an output never runs dry if and only if its zero priming :ma
 
    L \;\ge\; (k+1)\rho - C(k) \quad \text{for all } k,
 
-where :math:`C(k)` is the number of inferences collected by callback :math:`k`. Inference :math:`j` is submitted at callback :math:`a_j = \lceil (j+1)/\rho \rceil - 1` (the last host block overlapping model block :math:`j`, the observation at the heart of [RG26]_), and with :math:`n` processors in submission order it finishes at :math:`F_j = \max(a_j, F_{j-n}) + \tau`. Unrolling the recursion gives
+where :math:`C(k)` is the number of inferences collected by callback :math:`k`. Inference :math:`j` is submitted at callback :math:`a_j = \lceil (j+1)/\rho \rceil - 1` (the last host block overlapping model block :math:`j`, the observation at the heart of [RG26]_), and with :math:`n` processors in submission order it finishes at :math:`F_j = \max(a_j + \tau_\mu, F_{j-n}) + \tau`: the pickup delays the start of a job that finds its processor idle, never that of a job queued behind the processor's last. By induction :math:`F_j` is the schedule without the pickup shifted by :math:`\tau_\mu`, so the pickup is counted once per call, not once per batch, and it costs no throughput. Unrolling the recursion gives
 
 .. math::
 
@@ -77,9 +81,13 @@ and since :math:`(k+1)\rho - \lfloor \rho (k+1-d_m) \rfloor = \rho\, d_m + \math
 
    \Lambda \;=\; \frac{q - 1}{q} \;+\; \max_{m \ge 0} \left[ \rho\, d_m - m n \right].
 
-The first term is the buffer adaptation, the second the inference queue. The maximum exists if and only if :math:`\kappa < n`: every hop of audio brings :math:`\kappa` hop periods of inference work for :math:`n` processors, and beyond that the queue grows without bound (``LatencyCalculator::is_feasible`` is false, the handler's prepare logs a Warning that the pool cannot keep up, and the values describe one host block processed by an idle pool). :math:`\kappa` is also the **real-time factor** a plan row reports (``anira_plan_info.rt_factor``, :ref:`usage-plan-report`), from the plan's own inference time, and :math:`\kappa / n` its load: below 0.75 comfortable, below 1 marginal, at 1 or more not real-time (the infeasible case here). Only batches with :math:`m < \rho / (n - \kappa)` can contribute, so the search is finite; in the common case :math:`\rho \lceil \tau \rceil \le n` the maximum is the first term, :math:`\rho \lceil \tau - \beta \rceil`.
+The first term is the buffer adaptation, the second the inference queue. The maximum exists if and only if :math:`\kappa < n`: every hop of audio brings :math:`\kappa` hop periods of inference work for :math:`n` processors, and beyond that the queue grows without bound (``LatencyCalculator::is_feasible`` is false, the handler's prepare logs a Warning that the pool cannot keep up, and the values describe one host block processed by an idle pool). :math:`\kappa` is also the **real-time factor** a plan row reports (``anira_plan_info.rt_factor``, :ref:`usage-plan-report`), from the plan's own inference time, and :math:`\kappa / n` its load: below 0.75 comfortable, below 1 marginal, at 1 or more not real-time (the infeasible case here). Only batches with :math:`m < \rho / (n - \kappa)` can contribute, so the search is finite; in the common case :math:`\rho \lceil \tau \rceil \le n` the maximum is the first term, :math:`\rho \lceil \tau + \tau_\mu - \beta \rceil`. The pickup moves neither the feasibility nor the real-time factor and the load's verdict. It moves the latency only where :math:`T` lies within :math:`\mu` below an edge of some :math:`d_m`, and there by at most :math:`\lceil \tau_\mu \rceil` host blocks: one wherever the margin is no longer than a host block's period (blocks of 5 samples or more at 48 kHz, where the margin is 0.1 ms, 4.8 samples, under either wait strategy; of 24 or more under ``ANIRA_WAIT_SPIN_BACKOFF`` on Windows, 0.5 ms, 24 samples), more for shorter blocks.
 
 The latency of output tensor :math:`i` in its own samples is :math:`P_i \Lambda`. It is the same number of hops for every output, and it is rounded down because the host pops whole samples only (``LatencyCalculator::get_output_latencies`` returns the unrounded value).
+
+**Inline execution** (``ANIRA_EXECUTION_INLINE``, :ref:`usage-execution`) runs a call's inferences inside the call, before it collects, so every batch is collected by the callback that submitted it: :math:`d_m = 0`, and the latency is the buffer adaptation alone, :math:`\Lambda = (q-1)/q` hops for a fixed block (0 for a block of whole hops) and :math:`(H-1)/H` for a block range. The session is sized at an inference time of 0 and no pickup (no inference thread picks anything up), the calculator's instant case: :math:`S = \lceil \rho \rceil`. For one stream of hop :math:`P` under a block range the priming is :math:`P - 1` samples, and after any sequence of calls that pushed :math:`N` samples, :math:`\lfloor N/P \rfloor` hops went through the model within those calls, with :math:`P \lfloor N/P \rfloor + P - 1 \ge N`: an inline handler never misses, whatever the block sequence.
+
+**Hybrid execution** (``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) is this model with the driver thread as one more processor and its wait as :math:`\beta`: :math:`n = k = 1 + \min(\text{shared slots}, \text{pool threads})` (the plan row's ``rt_parallel``) and :math:`\beta` the resolved ``driver_ratio`` (0.5 when left to the execution). The driver thread and :math:`k - 1` inference threads run a call's chunks side by side, batch :math:`m` of a call (its chunks :math:`mk` to :math:`mk + k - 1`) is done at most :math:`(m+1)\tau + \tau_\mu` host blocks after the call (the pickup once, below), and it is collected :math:`d_m = \max(0, \lceil (m+1)\tau + \tau_\mu - \beta \rceil)` calls later, each batch's delay from its own call's block. Where every :math:`d_m` is 0 (a call's batch fits :math:`\beta` of the call) the latency is inline's; otherwise it is larger by :math:`\rho\, d_m` hops, the whole calls the batch needs, so a slow model costs latency, not misses. Example over hop 512 at 48 kHz, a block of 2048 and :math:`k = 4`: a 5 ms inference (:math:`\tau = 0.12`) gives inline's latency, 0 samples; a 30 ms one (:math:`\tau = 0.70`) one host block, 2048 samples. At run time nothing computes :math:`d_m`: a call whose block is not deliverable waits for the oldest chunk in flight until its start plus :math:`\beta` times its own block's period, which follows any block sequence, and a chunk not done by then is a miss (only contention makes one). The inference time :math:`T` behind :math:`\tau` is the plan's figure, and the pickup :math:`\tau_\mu` is counted once per call, as under worker execution: an inference thread picks up a call's first chunk from idle and every later one behind its last. The driver thread's share of a block :math:`b` of :math:`c` hops is :math:`(\lceil c/k \rceil \kappa + \kappa_\mu) R / b`, the share of the call's period from its start to its last batch's end; the largest share over the contract's blocks gives the largest :math:`d_m` (its batch delay, :math:`\max(0, \lceil \text{share} - \beta \rceil)`) and the verdict's second half (:ref:`usage-hybrid`). The session's slots :math:`S` (below) are the worker's at :math:`n = k`.
 
 .. note::
     The Hard contract's host blocks may be fractional (``host_block_min`` and ``host_block_max`` are doubles, e.g. ``contract.hard_host_blocks(samples_per_block / 2048.0, samples_per_block / 2048.0, sample_rate / 2048.0)`` for a model whose anchor stream runs at one sample per 2048 host samples; the rate is in anchor samples per second as well). The host and that stream then exchange samples at a non-integer ratio, and anira assumes the worst case: after its :math:`k`-th call the host has moved (pushed, or popped) :math:`\lfloor k b \rfloor` samples of every stream whose block is :math:`b`, so one call carries :math:`\lfloor b \rfloor` or :math:`\lceil b \rceil` of them. For example, with a block of 0.25 samples of a control-rate stream, the handler receives one sample every four host calls, and the latency is calculated as if the sample is delivered during the fourth call. If your system always sends the sample at the first call, a lower latency is possible; declare it with ``anira_contract_hard_set_latency`` (the ``latencies`` of ``anira::Hard``). :math:`B` is the contract's ``host_block_max``, and :math:`\rho` the rational ``LatencyCalculator::rationalize`` recovers from it (a relative tolerance of :math:`10^{-6}` and a denominator of at most :math:`2^{20}`: 1/3 and 1/4 exactly). :math:`\lceil b \rceil` is also the most one call may carry: a Hard entry handed more on a stream, pushed or popped, is refused with ``ANIRA_ERROR_INVALID_ARGUMENT`` before anything moves, and a pop within it that the stream cannot cover is a miss (``ANIRA_MISSED``).
@@ -93,7 +101,7 @@ The same recursion bounds the number of inferences that are submitted but not ye
 
    S \;=\; \max_{m \ge 0} \left[ \lceil (d_m + 1)\rho \rceil - m n \right].
 
-With a wait ratio that covers the inference time this is 1: a ``_wait`` entry collects the result in the callback that submitted it.
+With a driver ratio that covers the inference time this is 1: the ordinary entry waits for the result in the callback that submitted it.
 
 The session allocates twice this many structures. :cpp:func:`anira::InferenceHandler::reset` is wait-free: it does not wait for in-flight inferences but marks them stale, and each keeps its structure until its worker publishes completion. Meanwhile the fresh schedule needs :math:`S` structures of its own, so one pool drains while the other serves and a reset never drops a hop.
 
@@ -110,9 +118,11 @@ Every hop of input therefore yields exactly one hop of output, in order: the mod
 Adaptive buffer handling
 ------------------------
 
-For hosts that may use smaller blocks than the contract's maximum (``host_block_min`` below ``host_block_max``), the host block may be any whole number :math:`j` of samples of the finest stream, :math:`1 \le j \le \lfloor \rho H \rfloor`, i.e. :math:`\rho' = j / H` hops with :math:`\tau' = \kappa / \rho'`. The calculator takes the worst case over that grid: the flexible-host adaptation :math:`(H-1)/H` plus the maximum over :math:`j` of the inference term and of the slot count. Both are increasing in :math:`j` on every interval where :math:`\lceil (m+1)\tau' - \beta \rceil` is a constant :math:`c`, so the maximum is attained at the last grid point of each interval, :math:`j_c = \lceil (m+1)\kappa H / (c - 1 + \beta) \rceil - 1`, and the remaining intervals are bounded by :math:`(m+1)\kappa\, c / (c - 1 + \beta)`. Only these breakpoints are evaluated.
+For hosts that may use smaller blocks than the contract's maximum (``host_block_min`` below ``host_block_max``), the host block may be any whole number :math:`j` of samples of the finest stream, :math:`1 \le j \le \lfloor \rho H \rfloor`, i.e. :math:`\rho' = j / H` hops with :math:`\tau' = \kappa / \rho'`. The calculator takes the worst case over that grid: the flexible-host adaptation :math:`(H-1)/H` plus the maximum over :math:`j` of the inference term and of the slot count. Both are increasing in :math:`j` on every interval where :math:`\lceil (m+1)\tau' + \tau'_\mu - \beta \rceil` is a constant :math:`c` (:math:`\tau'_\mu = \kappa_\mu / \rho'`), so the maximum is attained at the last grid point of each interval, :math:`j_c = \lceil ((m+1)\kappa + \kappa_\mu) H / (c - 1 + \beta) \rceil - 1`, and the remaining intervals are bounded by :math:`((m+1)\kappa + \kappa_\mu)\, c / (c - 1 + \beta)`. Only these breakpoints are evaluated.
 
 Note that a smaller host block can require *more* latency and more slots than the maximum block: a block slightly shorter than one inference time means that results arrive two callbacks after their submission instead of one.
+
+A contract that declares ``host_block_step`` :math:`s` (anchor elements, :ref:`usage-fractional-blocks`) names its blocks instead of that grid: the two ends and every :math:`b_{min} + k s` between them. With :math:`G` the least common denominator of :math:`b_{min}/R`, :math:`s/R` and :math:`b_{max}/R` (the blocks in hops), the blocks are :math:`j/G` hops for :math:`j = M, M + S, \ldots` up to the largest block :math:`X`, which counts as well; the same breakpoint evaluation runs over that progression (snapped to it), and the adaptation is :math:`(G-1)/G`, since sums of those blocks reach every position :math:`1/G` apart within a hop. Without a step the grid above is the case :math:`M = S = 1`, :math:`G = H`; with a step of one sample where the anchor is the finest stream and :math:`b_{min} = 1`, the figures are the grid's, bit for bit. A control-rate anchor at 1/2048 of the audio rate under audio blocks of 1 to 512 samples is the range 1/2048 to 512/2048 with the step 1/2048: :math:`G = 2048 R`, every audio block of the range counted. No step keeps today's grids; a declared step counts ``host_block_min + k * host_block_step`` on every path. The guarantee is the same either way: every block of the range held from call to call. A varying sequence is covered exactly under inline execution, whose latency is the adaptation alone; under worker execution a sequence that completes a hop with a short block and then needs it within a longer one can still need more (`#228 <https://github.com/anira-project/anira/issues/228>`_, which a fractional range shares).
 
 Internal model latency
 ----------------------
@@ -151,7 +161,7 @@ The figure is the delay, in samples of each output, between a sample entering an
 A measured latency
 ------------------
 
-Under a measured budget, the default, :math:`T` is the slowest plan's warm-up figure, so the latency depends on the machine and on its load at the prepare that measured it (a later prepare of the model reuses that figure, :ref:`usage-budget-warmup`): a DAW's delay compensation sees it differ per machine, as it already does per block size. An explicit budget gives a reproducible figure. Below the first :math:`T` at which a :math:`d_m` or :math:`S` steps, the latency and the entry count (the :math:`2S` structures, ``anira_handler_num_entries``) do not move with :math:`T`; a probe of the bundled models at 48 kHz, bisected, put those edges at:
+Under a measured budget, the default, :math:`T` is the slowest plan's warm-up figure, so the latency depends on the machine and on its load at the prepare that measured it (a later prepare of the model reuses that figure, :ref:`usage-budget-warmup`): a DAW's delay compensation sees it differ per machine, as it already does per block size. An explicit budget gives a reproducible figure. Below the first :math:`T` at which a :math:`d_m` or :math:`S` steps, the latency and the entry count (the :math:`2S` structures, ``anira_handler_num_entries``) do not move with :math:`T`; a probe of the bundled models at 48 kHz, bisected, put those edges at the figures below, with the pickup margin of the default ``ANIRA_WAIT_BLOCKING`` (0.1 ms on every platform) counted. Each is an edge of a call's first batch (:math:`m = 0`), so it lies the margin below the edge of the time alone (5.354, 25.625, 7.125, 10.688 and 14.229 ms), as under ``ANIRA_WAIT_SPIN_BACKOFF``, whose margin is 0.1 ms too, except on Windows, where it lies 0.5 ms below it:
 
 .. list-table::
    :header-rows: 1
@@ -161,14 +171,14 @@ Under a measured budget, the default, :math:`T` is the slowest plan's warm-up fi
      - latency flat below :math:`T`
      - entries flat below :math:`T`
    * - blocks 1..512, the CNN family, the RNN, RAVE
-     - 5.354 ms
-     - 25.625 ms
+     - 5.254 ms
+     - 25.525 ms
    * - blocks 1..512, the gain model, hybridnn
-     - 5.354 ms
-     - 7.125 ms
+     - 5.254 ms
+     - 7.025 ms
    * - the web, render quantum 128, burst 1024
-     - 10.688 ms
-     - 14.229 ms
+     - 10.588 ms
+     - 14.129 ms
 
 The browser's clock resolution (5 µs in Chromium, 20 µs in Firefox) never moves a latency by a step: the warm-up's clock-step floor covers models that run in microseconds.
 

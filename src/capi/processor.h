@@ -12,7 +12,7 @@
  *                                   anira_handler_reset), on the thread of pre_process: the
  *                                   processor's own state starts over; the accessors answer the
  *                                   role alone
- *            -> [pre_process]      driving thread under Hard: the ring of a Streamed slot to
+ *            -> [pre_process]      driver thread under Hard: the ring of a Streamed slot to
  *                                   the model tensor, chunking and conversion
  *            -> bind State pairs    inference thread, the library's: the model's State input
  *                                   over the pair's read buffer, its State output over the
@@ -24,7 +24,7 @@
  *            -> EDGE down           the library's
  *            -> [after_inference]   inference thread
  *            -> promote State pairs, the library's: the two buffers flip, unless the chunk failed
- *            -> [post_process]      driving thread under Hard: the model tensor back to the
+ *            -> [post_process]      driver thread under Hard: the model tensor back to the
  *                                   host end
  *
  * A bracketed phase is the processor's when its descriptor slot is filled and anira's default body
@@ -189,14 +189,15 @@ public:
     using Chunk = anira::SessionElement::ThreadSafeStruct;
 
     /// The four phases of a chunk, each returning its status (ANIRA_OK, or the status of the
-    /// callback or the default body that failed, recorded): pre_process on the driving thread,
+    /// callback or the default body that failed, recorded): pre_process on the driver thread,
     /// whose failure completes the chunk as zeros without enqueueing it (Core::pre_process);
-    /// before_inference and after_inference on the inference thread, whose failure skips the
-    /// rest and zeroes the outputs (InferenceThread::do_inference); post_process on the driving
-    /// thread, which every chunk reaches (the rings stay aligned whatever it returns). The
-    /// processor's own call of each inference hook is timed into the chunk
-    /// (Chunk::m_before_inference_ns, m_after_inference_ns), which a warm-up pass reads; a hook
-    /// the processor does not fill reads no clock.
+    /// before_inference and after_inference on the thread that runs the chunk's inference,
+    /// whose failure skips the rest and zeroes the outputs (Core::run_inference); post_process
+    /// on the driver thread, which every chunk reaches (the rings stay aligned whatever it
+    /// returns). For a timed chunk (Chunk::m_timed, a warm-up pass's) the processor's own call
+    /// of each inference hook is timed into the chunk (Chunk::m_before_inference_ns,
+    /// m_after_inference_ns), which the pass reads; a stream's chunk and a hook the processor
+    /// does not fill read no clock.
     anira_status pre_process(Chunk& chunk) noexcept;
     anira_status before_inference(Chunk& chunk) noexcept;
     anira_status after_inference(Chunk& chunk) noexcept;
@@ -217,17 +218,26 @@ private:
     anira_processor_ctx make_ctx(anira_phase phase,
                                  const Chunk& chunk,
                                  const ProcessorFrame& frame) const noexcept ANIRA_NONBLOCKING;
+    /// Whether the processor promises `phase` real-time: the phase's bit is in its
+    /// realtime_phases (the processor's promise alone, not an engine's ANIRA_ENGINE_FLAG_*).
+    bool promises_realtime(uint32_t phase) const noexcept ANIRA_NONBLOCKING;
     /// Runs the processor's slot of one phase (the caller checked that it is filled) with the
-    /// prepared pointer; a status that is not ANIRA_OK is recorded and returned.
+    /// prepared pointer; a status that is not ANIRA_OK is recorded and returned. A phase the
+    /// processor does not promise real-time (promises_realtime()) runs outside RealtimeSanitizer's
+    /// scope (detail::RtsanExempt around the processor's call alone), on any thread.
     anira_status run_phase(const anira_processor_ctx& ctx) noexcept ANIRA_NONBLOCKING;
-    /// run_phase() for one of the two inference hooks, between two readings of steady_clock:
-    /// `hook_ns` gets the time between them, in ns (Chunk::m_before_inference_ns,
-    /// m_after_inference_ns): the processor's call, and for a hook that failed anira's record of
-    /// the failure as well, which run_phase() makes behind the call (fail(): the latch and the
-    /// log record). No time of a failed hook is ever reported: its chunk completes as zeros, and
-    /// a warm-up pass gives up on such a job. The two readings lie outside the scope RTSan
-    /// checks, as do_inference's own two do; run_phase() keeps the processor's call inside it.
-    anira_status run_inference_hook(const anira_processor_ctx& ctx, int64_t& hook_ns) noexcept;
+    /// run_phase() for one of the two inference hooks; for a `timed` chunk (Chunk::m_timed)
+    /// between two readings of steady_clock: `hook_ns` gets the time between them, in ns
+    /// (Chunk::m_before_inference_ns, m_after_inference_ns): the processor's call, and for a hook
+    /// that failed anira's record of the failure as well, which run_phase() makes behind the call
+    /// (fail(): the latch and the log record). No time of a failed hook is ever reported: its
+    /// chunk completes as zeros, and a warm-up pass gives up on such a job. A chunk that is not
+    /// timed reads no clock and leaves `hook_ns` as it was. The two readings lie outside the
+    /// scope RTSan checks, as Core::run_inference's own two do; run_phase() keeps a promised
+    /// hook's call inside it.
+    anira_status run_inference_hook(const anira_processor_ctx& ctx,
+                                    bool timed,
+                                    int64_t& hook_ns) noexcept;
     /// The processor's reset boundary: when the dispatch stamp of `chunk` is not the one the last
     /// pre_process ran under, it is the first chunk of a new stream (after prepare, after
     /// anira_handler_reset), so the processor's reset slot runs for it, when filled, with the
@@ -290,7 +300,7 @@ private:
     /// Written and read on the thread that runs pre_process alone.
     uint64_t m_pre_generation = k_no_generation;
     /// The count check's scratch: available() of every channel of every ring of one side,
-    /// read ahead of the phase (one entry per channel, in slot order). Driving thread only.
+    /// read ahead of the phase (one entry per channel, in slot order). Driver thread only.
     std::vector<size_t> m_before;
 };
 

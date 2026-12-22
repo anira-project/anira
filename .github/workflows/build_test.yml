@@ -39,10 +39,10 @@ jobs:
     uses: tanh-lab/ci-actions/.github/workflows/build-test.yml@v0.4.4
     with:
       tier: ${{ inputs.tier || '' }}
-      # On a pull request a macOS leg that GitHub never gave a runner ("not acquired
-      # ... after multiple attempts") does not fail the result; the merge queue, a
+      # On a pull request and in the merge queue a macOS leg that GitHub never gave a
+      # runner ("not acquired ... after multiple attempts") does not fail the result; a
       # dispatch and on_tag's call tolerate nothing.
-      tolerate_unstarted_labels: ${{ github.event_name == 'pull_request' && 'macos' || '' }}
+      tolerate_unstarted_labels: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'macos' || '' }}
       # PRs run the full test suite; the tiers differ only in WHICH LEGS run
       # (the pr flags in .github/build_test_matrix.json), not in which tests.
       models_cache_prefix: anira-models-v1
@@ -88,9 +88,10 @@ jobs:
       # The called workflow does not end as success when one of its legs was cancelled,
       # tolerated or not, so this looks at the legs themselves, with the same tolerance
       # as the reusable workflow's own result: every job of the run must have
-      # succeeded, except, on a pull request, a macOS leg that never got a runner.
+      # succeeded, except, on a pull request and in the merge queue, a macOS leg that
+      # never got a runner.
       - name: aggregate
         uses: tanh-lab/ci-actions/aggregate-result@v0.4.4
         with:
           NEEDS: ${{ toJSON(needs) }}
-          TOLERATE_UNSTARTED_LABELS: ${{ github.event_name == 'pull_request' && 'macos' || '' }}
+          TOLERATE_UNSTARTED_LABELS: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'macos' || '' }}

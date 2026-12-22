@@ -870,8 +870,8 @@ TEST(AbiContract, HardAndAsyncGateTheirSetters) {
     EXPECT_EQ(anira_contract_hard_set_warmup(hard, ANIRA_WARMUP_FIXED, 5), ANIRA_OK);
     EXPECT_EQ(hard->hard()->m_warmup_iterations, 5u);
     EXPECT_EQ(anira_contract_hard_set_on_miss(hard, ANIRA_MISS_ZEROS), ANIRA_OK);
-    EXPECT_EQ(anira_contract_hard_set_wait_ratio(hard, -0.5), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_contract_hard_set_wait_ratio(hard, 0.5), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_set_driver_ratio(hard, -0.5), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_set_driver_ratio(hard, 0.5), ANIRA_OK);
     EXPECT_EQ(anira_contract_hard_set_ring_dtype(hard, "audio_in", ANIRA_DTYPE_I16), ANIRA_OK);
     EXPECT_EQ(hard->hard()->m_ring_dtypes.at("audio_in"), ANIRA_DTYPE_I16);
     EXPECT_EQ(anira_contract_hard_set_ring_dtype(hard, "audio_in", ANIRA_DTYPE_F32), ANIRA_OK)
@@ -1009,6 +1009,138 @@ TEST(AbiContract, TheHostBlockRules) {
     anira_contract_destroy(hard);
 }
 
+// host_block_step: 0 (none declared, the default) or finite and > 0, and at most the width of the
+// stored range where the host blocks are set and differ (a fixed contract's one block takes any,
+// unset blocks check nothing); read back as stored, and a refused step leaves the stored one. A
+// later patch of the blocks does not look at the step: prepare checks the pair
+// (AbiPrepare.AStepWiderThanTheRangeIsConfig).
+TEST(AbiContract, TheHostBlockStepRules) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double sample = 1.0 / 2048.0;
+    anira_contract* hard = nullptr;
+    ASSERT_EQ(anira_contract_create_hard(sample, 512.0 * sample, 48000.0 / 2048.0, &hard, nullptr),
+              ANIRA_OK);
+    const auto stored = [hard] {
+        double step = -1.0;
+        EXPECT_EQ(anira_contract_hard_host_block_step(hard, &step), ANIRA_OK);
+        return step;
+    };
+    EXPECT_EQ(stored(), 0.0) << "none declared by default";
+    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, sample), ANIRA_OK);
+    EXPECT_EQ(stored(), sample);
+    for (const double refused : {nan, inf, -sample, 0.25}) {
+        SCOPED_TRACE(refused);
+        EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, refused),
+                  ANIRA_ERROR_INVALID_ARGUMENT);
+        EXPECT_EQ(stored(), sample) << "untouched";
+    }
+    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 511.0 * sample), ANIRA_OK)
+        << "the range's width itself";
+    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 0.0), ANIRA_OK) << "none again";
+    EXPECT_EQ(stored(), 0.0);
+
+    ASSERT_EQ(anira_contract_hard_set_host_blocks(hard, 0.25, 0.25, 93.75), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 4.0), ANIRA_OK) << "a fixed block";
+    ASSERT_EQ(anira_contract_hard_set_host_blocks(hard, 0.0, 0.0, 0.0), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 1000.0), ANIRA_OK) << "blocks unset";
+    EXPECT_EQ(anira_contract_hard_set_host_blocks(hard, 1.0, 2.0, 48000.0), ANIRA_OK)
+        << "the blocks' patch does not look at the step";
+    EXPECT_EQ(stored(), 1000.0);
+
+    double step = 0.0;
+    EXPECT_EQ(anira_contract_hard_set_host_block_step(nullptr, 1.0), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_host_block_step(nullptr, &step), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_host_block_step(hard, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
+    anira_contract* async_contract = nullptr;
+    ASSERT_EQ(anira_contract_create_async(&async_contract, nullptr), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_set_host_block_step(async_contract, 1.0),
+              ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_hard_host_block_step(async_contract, &step),
+              ANIRA_ERROR_WRONG_CONTRACT);
+    anira_contract_destroy(async_contract);
+    anira_contract_destroy(hard);
+}
+
+// ---- the resolved execution (src/capi/handles.h) ---------------------------------------------
+
+// The two facts the readers of a resolved execution ask, each an exhaustive switch over it:
+// whether its inferences run on the driver thread (inline, hybrid) and on the inference threads
+// (worker, hybrid); and the share ANIRA_DRIVER_RATIO_AUTO resolves to under it, which reads the
+// first (0 under worker, 0.5 on the driver thread; an explicit share stays).
+TEST(AbiResolvedExecution, ThePredicatesAnswerPerExecution) {
+    struct Row {
+        anira_execution m_execution;
+        bool m_on_driver_thread;
+        bool m_uses_inference_threads;
+        double m_auto_ratio;
+    };
+    const std::array<Row, 3> rows{{
+        {.m_execution = ANIRA_EXECUTION_WORKER,
+         .m_on_driver_thread = false,
+         .m_uses_inference_threads = true,
+         .m_auto_ratio = 0.0},
+        {.m_execution = ANIRA_EXECUTION_INLINE,
+         .m_on_driver_thread = true,
+         .m_uses_inference_threads = false,
+         .m_auto_ratio = 0.5},
+        {.m_execution = ANIRA_EXECUTION_HYBRID,
+         .m_on_driver_thread = true,
+         .m_uses_inference_threads = true,
+         .m_auto_ratio = 0.5},
+    }};
+    for (const Row& row : rows) {
+        EXPECT_EQ(anira::capi::runs_on_driver_thread(row.m_execution), row.m_on_driver_thread)
+            << "execution " << row.m_execution;
+        EXPECT_EQ(anira::capi::uses_inference_threads(row.m_execution),
+                  row.m_uses_inference_threads)
+            << "execution " << row.m_execution;
+        EXPECT_EQ(anira::capi::resolved_driver_ratio(ANIRA_DRIVER_RATIO_AUTO, row.m_execution),
+                  row.m_auto_ratio)
+            << "execution " << row.m_execution;
+        EXPECT_EQ(anira::capi::resolved_driver_ratio(0.25, row.m_execution), 0.25)
+            << "execution " << row.m_execution << ": an explicit share stays";
+    }
+}
+
+// ANIRA_EXECUTION_AUTO, which a prepare resolves, and ANIRA_EXECUTION_FORCE32, which the validator
+// refuses, never reach a reader of the resolved execution (unresolved_execution): an assertion in
+// a debug build, which a death test checks where googletest has them (not on iOS, whose
+// simulator legs build this binary too).
+#ifdef GTEST_HAS_DEATH_TEST
+TEST(AbiResolvedExecutionDeathTest, AnUnresolvedExecutionIsAnAssertion) {
+    // The threadsafe style off Windows alone: a Windows death test always runs its statement in
+    // a new process (CreateProcess), so the style changes nothing there, and where googletest is
+    // a DLL, clang's objects do not import the flag's data symbol (the test would not link; the
+    // unload test passes the style on its command line for the same reason).
+#ifndef _WIN32
+    const std::string style = GTEST_FLAG_GET(death_test_style);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+#endif
+    for (const anira_execution execution : {ANIRA_EXECUTION_AUTO, ANIRA_EXECUTION_FORCE32}) {
+        EXPECT_DEBUG_DEATH(static_cast<void>(anira::capi::runs_on_driver_thread(execution)),
+                           "did not resolve")
+            << "execution " << execution;
+        EXPECT_DEBUG_DEATH(static_cast<void>(anira::capi::uses_inference_threads(execution)),
+                           "did not resolve")
+            << "execution " << execution;
+    }
+#ifndef _WIN32
+    GTEST_FLAG_SET(death_test_style, style);
+#endif
+}
+#endif
+
+// Every other build, on every platform, answers an unresolved execution as worker execution.
+#ifdef NDEBUG
+TEST(AbiResolvedExecution, AnUnresolvedExecutionAnswersAsWorkerWithoutAssertions) {
+    for (const anira_execution execution : {ANIRA_EXECUTION_AUTO, ANIRA_EXECUTION_FORCE32}) {
+        EXPECT_FALSE(anira::capi::runs_on_driver_thread(execution)) << "execution " << execution;
+        EXPECT_TRUE(anira::capi::uses_inference_threads(execution)) << "execution " << execution;
+    }
+}
+#endif
+
 // ---- job options --------------------------------------------------------------------------------
 
 TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
@@ -1044,6 +1176,220 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     EXPECT_NE(options->m_json_ext.find("entry"), nullptr);
     anira_job_options_destroy(options);
     anira_job_options_destroy(nullptr);
+}
+
+// ---- enums at their full width --------------------------------------------------------------
+//
+// In C++ every ABI enum has the fixed underlying type int32_t, so every int32_t is one of its
+// values: a negative one, which an upper bound alone used to refuse by wrapping, must meet the
+// entry's refusal. One case per validator, each value of k_negative.
+
+namespace {
+constexpr std::array<int, 2> k_negative{-1, std::numeric_limits<int32_t>::min()};
+}  // namespace
+
+TEST(AbiEnums, TheFreeFunctionsAnswerANegativeValue) {
+    // -1 is ANIRA_ERROR_UNKNOWN: -25 is the first negative value anira_status does not name.
+    EXPECT_STREQ(anira_status_string(bad_enum<anira_status>(-25)), "unknown status");
+    EXPECT_STREQ(anira_status_string(bad_enum<anira_status>(std::numeric_limits<int32_t>::min())),
+                 "unknown status");
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_sizeof(bad_enum<anira_struct_id>(value)), 0u) << value;
+        // No refusal to observe: a level the enum does not name logs at ANIRA_LOG_ERROR.
+        anira_log(bad_enum<anira_log_level>(value), "test", "a negative level (expected)");
+        anira_log_rt(bad_enum<anira_log_level>(value), "test", "a negative level (expected)", 0, 0);
+    }
+}
+
+TEST(AbiEnums, TheTensorSpecRefusesANegativeValue) {
+    const Spec s("x");
+    for (const int value : k_negative) {
+        anira_tensor_spec* spec = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_tensor_spec_create("x",
+                                           ANIRA_DTYPE_F32,
+                                           bad_enum<anira_role>(value),
+                                           &spec,
+                                           &err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(spec, nullptr);
+        EXPECT_EQ(anira_tensor_spec_set_axis(s.m_spec, 0, bad_enum<anira_axis_tag>(value), 1),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+}
+
+TEST(AbiEnums, TheContractRefusesANegativeValue) {
+    anira_contract* hard = nullptr;
+    anira_contract* async_contract = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_contract_create_hard(0, 0, 0.0, &hard, &err), ANIRA_OK);
+    ASSERT_EQ(anira_contract_create_async(&async_contract, &err), ANIRA_OK);
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_contract_hard_set_budget(hard, bad_enum<anira_budget_kind>(value), 1.0),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_warmup(hard, bad_enum<anira_warmup_mode>(value), 1),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_on_miss(hard, bad_enum<anira_miss_policy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_driver_wait(hard, bad_enum<anira_wait_strategy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_variant_state(hard, bad_enum<anira_variant_state>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_hard_set_execution(hard, bad_enum<anira_execution>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
+                                                  bad_enum<anira_late_policy>(value),
+                                                  ANIRA_PRIORITY_AUTO,
+                                                  0,
+                                                  0,
+                                                  ANIRA_DELIVERY_POLLED),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
+                                                  ANIRA_LATE_FINISH,
+                                                  bad_enum<anira_priority>(value),
+                                                  0,
+                                                  0,
+                                                  ANIRA_DELIVERY_POLLED),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
+                                                  ANIRA_LATE_FINISH,
+                                                  ANIRA_PRIORITY_AUTO,
+                                                  0,
+                                                  0,
+                                                  bad_enum<anira_delivery>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_set_edge_cost(hard, bad_enum<anira_edge_class>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_contract_set_host_domain(hard, "host", bad_enum<anira_domain>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+    // A refusal stores nothing: the defaults stand.
+    EXPECT_EQ(hard->hard()->m_variant_state, ANIRA_VARIANT_STATE_FRESH);
+    EXPECT_EQ(hard->m_edge_cost, ANIRA_EDGE_UNKNOWN);
+    EXPECT_TRUE(hard->m_host_domains.empty());
+    anira_contract_destroy(hard);
+    anira_contract_destroy(async_contract);
+}
+
+TEST(AbiEnums, TheContextConfigRefusesANegativeValue) {
+    const Config c;
+    for (const int value : k_negative) {
+        EXPECT_EQ(
+            anira_context_config_set_threads(c.m_config, 2, bad_enum<anira_wait_strategy>(value)),
+            ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_context_config_set_log_level(c.m_config, bad_enum<anira_log_level>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(
+            anira_context_config_set_log_drain(c.m_config, bad_enum<anira_log_drain>(value), 0),
+            ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+}
+
+TEST(AbiEnums, TheModelConfigRefusesANegativeValue) {
+    Model m;
+    const std::array<std::byte, 4> bytes{};
+    ASSERT_EQ(anira_model_config_add_model_path(m.m_config,
+                                                ANIRA_ENGINE_ONNXRUNTIME,
+                                                nullptr,
+                                                "model.onnx",
+                                                nullptr,
+                                                &m.m_err),
+              ANIRA_OK)
+        << m.m_err.message;
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_model_config_add_model_path(m.m_config,
+                                                    bad_enum<anira_engine>(value),
+                                                    nullptr,
+                                                    "model.onnx",
+                                                    nullptr,
+                                                    &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_add_model_bytes(m.m_config,
+                                                     bad_enum<anira_engine>(value),
+                                                     nullptr,
+                                                     bytes.data(),
+                                                     bytes.size(),
+                                                     ANIRA_BYTES_COPY,
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_add_model_bytes(m.m_config,
+                                                     ANIRA_ENGINE_ONNXRUNTIME,
+                                                     nullptr,
+                                                     bytes.data(),
+                                                     bytes.size(),
+                                                     bad_enum<anira_bytes_ownership>(value),
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_model_bytes(m.m_config,
+                                                     0,
+                                                     bytes.data(),
+                                                     bytes.size(),
+                                                     bad_enum<anira_bytes_ownership>(value),
+                                                     nullptr,
+                                                     nullptr,
+                                                     &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_model_provider(m.m_config,
+                                                        0,
+                                                        bad_enum<anira_provider>(value),
+                                                        nullptr,
+                                                        &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_default_engine(m.m_config,
+                                                        bad_enum<anira_engine>(value),
+                                                        nullptr,
+                                                        &m.m_err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_default_provider(m.m_config,
+                                                          bad_enum<anira_provider>(value),
+                                                          nullptr),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_model_config_set_state(m.m_config, bad_enum<anira_model_state>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+    EXPECT_EQ(anira_model_config_model_count(m.m_config), 1u) << "a refused entry adds nothing";
+}
+
+TEST(AbiEnums, TheJobOptionsRefuseANegativeValue) {
+    anira_job_options* options = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_job_options_create(&options, &err), ANIRA_OK);
+    for (const int value : k_negative) {
+        EXPECT_EQ(anira_job_options_set_below_min(options, bad_enum<anira_pad_policy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+    }
+    anira_job_options_destroy(options);
 }
 
 // ---- registry enumeration --------------------------------------------------------------------

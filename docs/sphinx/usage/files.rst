@@ -110,6 +110,10 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``host_block_min``, ``host_block_max``, ``host_rate``
      - Optional, any number (a fractional block included): the blocks in anchor elements, the rate
        in anchor elements per second; a host patches them in with ``hard_host_blocks``
+   * - ``host_block_step``
+     - Optional, a number above 0 and at most the range's width, or 0 (none, also without the
+       key): the step between two blocks of the range, in anchor elements
+       (:ref:`usage-fractional-blocks`)
    * - ``budget``
      - ``"measured"`` or ``{ "ms": 1.8 }``
    * - ``warmup``
@@ -120,8 +124,18 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``variant_state``
      - ``"fresh"`` or ``"keep"``: the model's state behind a switch to another variant of the
        inference stage (:ref:`usage-variant-state`)
-   * - ``wait_ratio``
-     - A number
+   * - ``execution``
+     - ``"worker"``, ``"inline"``, ``"hybrid"`` or ``"auto"`` (the default, also without the
+       key): where the handler's inferences run (:ref:`usage-execution`, :ref:`usage-hybrid`)
+   * - ``driver_ratio``
+     - A number from 0 to 1, or ``"auto"`` (the default, also without the key): the share of a
+       host block the driver thread may spend on inference (:ref:`usage-contract-options`); the
+       alpha's ``"wait_ratio"`` is refused, naming this key
+   * - ``driver_wait``
+     - ``"blocking"`` or ``"spin_backoff"`` (the words of the context's ``wait_strategy``): how the
+       driver thread waits for a result (:ref:`usage-driver-wait`, which lists the limits of a
+       timed ``"blocking"`` wait); without the key the platform's default,
+       ``"blocking"`` natively and ``"spin_backoff"`` on WebAssembly
    * - ``ring_dtypes``, ``latencies``
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``
@@ -150,11 +164,11 @@ The context file
     }
 
 ``num_threads`` (absent: ``ANIRA_THREADS_AUTO``; ``0``: the host brings its own threads),
-``wait_strategy``, the ``log`` block, the device blocks ``cuda``, ``gl``, ``vulkan``, ``metal``,
-``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed handle is set in code, with the
-device setter after loading), and the
-``provider_options`` extension (:ref:`usage-context`). The 2.x top-level ``log_level`` is refused:
-write ``log.level``.
+``wait_strategy`` (absent: the platform's default, ``"blocking"`` natively and ``"spin_backoff"``
+on WebAssembly; :ref:`usage-context`), the ``log`` block, the device blocks ``cuda``, ``gl``,
+``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed handle
+is set in code, with the device setter after loading), and the ``provider_options`` extension
+(:ref:`usage-context`). The 2.x top-level ``log_level`` is refused: write ``log.level``.
 
 In C
 ----

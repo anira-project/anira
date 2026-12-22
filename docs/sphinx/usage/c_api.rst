@@ -36,6 +36,12 @@ The conventions every entry follows:
 - **Statuses:** an entry returns an ``anira_status``. Negative values are failures; ``ANIRA_OK`` and
   the positive values (``ANIRA_SUCCESS_UPGRADED``, ``ANIRA_MISSED``) are successes, so test with
   ``ANIRA_FAILED(status)``, never ``!= ANIRA_OK``: a minor release may add positive statuses.
+- **Enums** have explicit values and four bytes on every target (a ``_FORCE32`` value pins the
+  width); a record's field that holds one is a ``uint32_t``. In C++ every enum, ``anira_status``
+  included, has the fixed underlying type ``int32_t``, so every ``int32_t`` is a value of it, and an
+  entry refuses one it does not know as its documentation says (a setter with
+  ``ANIRA_ERROR_INVALID_ARGUMENT``). C++ code that wants an unsigned number from an enum casts
+  (``static_cast<uint32_t>(phase)``).
 - **Messages:** an entry that can fail for more than one reason takes a caller-owned
   ``anira_error`` last (initialise it with ``ANIRA_ERROR_INIT``; ``NULL`` when you want no message)
   and writes the status and a message into it (:doc:`../logging`). Out-parameters are left
@@ -153,6 +159,8 @@ three such ``anira_model_config`` handles:
   out-parameter on success and leaves it untouched on failure.
 - ``anira_handler_plan_report`` returns the newest report after either call. A report pointer
   taken earlier stays valid, with the rows it had, until the next prepare or destroy.
-- ``anira_plan_info.state`` is a tail field, and so are the hook fields behind it
-  (``before_inference_ms``, ``after_inference_ms``, ``hook_source``): a caller compiled against a
-  header that ends before one of them gets its rows without it, by the stride rule above.
+- ``anira_plan_info.state`` is a tail field, and so are the fields behind it: the hook fields
+  (``before_inference_ms``, ``after_inference_ms``, ``hook_source``), ``execution`` and
+  ``pickup_margin_ms``, which ends the row (136 bytes on a 64-bit target and on wasm32): a caller
+  compiled against a header that ends before one of them gets its rows without it, by the stride
+  rule above.

@@ -559,7 +559,7 @@ anira_status Instance::process(const anira_engine_ctx& ctx) noexcept {
 /// The loaded model: the environment handle and the options every executor shares
 /// (SharedEnvironment), the binding read off a probe session (every session loads the same
 /// file), the probe the executor of shared slot 0 or, for a record without a shared slot, the
-/// spare of the first exclusive session; every executor a session of its own.
+/// spare of the first session with an executor of its own; every executor a session of its own.
 class OnnxRuntimeLoaded final : public ExecutorLoaded {
 public:
     explicit OnnxRuntimeLoaded(std::shared_ptr<OnnxRuntimeEngine> engine)

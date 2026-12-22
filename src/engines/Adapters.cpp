@@ -2,6 +2,7 @@
 
 #include <anira/abi/enums.h>
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -56,6 +57,14 @@ std::vector<ProviderInfo> builtin_providers(anira_engine engine) {
     const std::shared_ptr<BuiltinEngine> object = make_builtin_engine(engine);
     if (object == nullptr) { return {}; }  // not in this build: no provider at all
     return object->providers();
+}
+
+uint32_t builtin_flags(anira_engine engine, anira_provider provider) noexcept {
+    // No adapter promises anything as built (issues #273 to #277 say what each would have to
+    // change); an adapter that earns a flag gets it here, for its engine and provider.
+    static_cast<void>(engine);
+    static_cast<void>(provider);
+    return 0;
 }
 
 }  // namespace anira::engine

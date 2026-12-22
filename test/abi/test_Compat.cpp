@@ -50,6 +50,7 @@
 #include "fixtures.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/SessionElement.h"
 #include "utils/Logger.h"
 
 namespace {
@@ -450,7 +451,7 @@ TEST(AbiCompatConfig, TheConstructorUpgradesLikeTheDocument) {
     EXPECT_EQ(actual.warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(actual.warmup_iterations, 1U);
     EXPECT_EQ(actual.on_miss, ANIRA_MISS_ZEROS);
-    EXPECT_DOUBLE_EQ(actual.wait_ratio, expected.wait_ratio);
+    EXPECT_DOUBLE_EQ(actual.driver_ratio, expected.driver_ratio);
     EXPECT_EQ(actual.host_block_max, 0U) << "no host blocks: the handler's prepare sets them";
     EXPECT_TRUE(actual.ring_dtypes.empty());
     EXPECT_TRUE(actual.latencies.empty());
@@ -470,6 +471,25 @@ TEST(AbiCompatConfig, TheGettersFollowTheArguments) {
          }) {
         SCOPED_TRACE(name);
         expect_getters_of(args, make_shim(args));
+    }
+}
+
+// blocking_ratio is the contract's driver_ratio one-to-one up to 1 (#264): the class's legacy
+// contract carries it, and the class reads it back; a ratio above 1 waited past the block's
+// period, and is clamped to 1 (the upgrade's Warning, test_DriverRatio).
+TEST(AbiCompatConfig, TheBlockingRatioIsTheDriverRatioUpToOne) {
+    Arguments args;
+    args.m_rows = {{v2::CUSTOM, "placeholder"}};
+    args.m_shapes = {{{{1, 1, 512}}, {{1, 1, 512}}}};
+    args.m_in_sizes = {512};
+    args.m_out_sizes = {512};
+    for (const auto& [given, expected] :
+         {std::pair{0.F, 0.0}, std::pair{0.25F, 0.25}, std::pair{1.F, 1.0}, std::pair{1.5F, 1.0}}) {
+        SCOPED_TRACE(given);
+        args.m_blocking_ratio = given;
+        const v2::InferenceConfig shim = make_shim(args);
+        EXPECT_DOUBLE_EQ(shim.hard().driver_ratio, expected);
+        EXPECT_FLOAT_EQ(shim.m_blocking_ratio, static_cast<float>(expected));
     }
 }
 
@@ -1822,6 +1842,76 @@ TEST(AbiCompat, AMissedBlockZeroesTheStaticRequest) {
     open.store(true);
 }
 
+// The 2.x blocking ratio is the block rule through the C handler's ordinary entry under the
+// contract's driver_ratio (#264; the alpha's shim took the twin with ANIRA_WAIT_CONTRACT): with
+// the latency at one block, a process whose block an earlier inference completed returns it
+// without waiting for its own inference, which the gate holds (no semaphore wait); the next
+// process, whose block that inference is, waits for it up to the ratio's share of its block and
+// misses.
+TEST(AbiCompat, ABlockingRatioWaitsForTheBlockAlone) {
+    std::atomic<bool> open{true};
+    Arguments args = gain_custom_arguments(0.5F);
+    args.m_max_inference_time = 8.F;  // 0.75 of the 512-sample block: one block of latency
+    KernelShim<GateKernel> shim(args, GateKernel{.m_open = &open});
+    struct OpenAtExit {
+        std::atomic<bool>& m_open;
+        ~OpenAtExit() { m_open.store(true); }
+    };
+    const OpenAtExit open_at_exit{open};
+    shim.prepare();
+    anira_handler* const h = shim.m_handler.native();
+    ASSERT_EQ(anira_handler_get_latency(h, 0), anira_test::k_block) << "the case needs one block";
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(h);
+    ASSERT_NE(session, nullptr);
+    const auto semaphore_waits = [&session] {
+        uint32_t waits = 0;
+        for (const auto& chunk : session->m_struct_pool) {
+            waits += chunk->m_completion.semaphore().waits();
+        }
+        return waits;
+    };
+    const auto block = [&](size_t k, std::vector<float>& out) {
+        const std::vector<float> in = anira_test::ramp(k);
+        out.assign(anira_test::k_block, -1.F);
+        const float gain = 2.F;
+        float static_out = -1.F;
+        const std::array<const float*, 1> in_ch{in.data()};
+        const std::array<float*, 1> out_ch{out.data()};
+        const std::array<const float*, 1> gain_ch{&gain};
+        const std::array<float*, 1> static_ch{&static_out};
+        const std::array<const float* const*, 2> ins{in_ch.data(), gain_ch.data()};
+        const std::array<float* const*, 2> outs{out_ch.data(), static_ch.data()};
+        std::array<size_t, 2> num_in{anira_test::k_block, 1};
+        std::array<size_t, 2> num_out{anira_test::k_block, 1};
+        return shim.m_handler.process(ins.data(), num_in.data(), outs.data(), num_out.data())[0];
+    };
+
+    std::vector<float> out;
+    ASSERT_EQ(block(1, out), anira_test::k_block) << "the priming block";
+    const auto settled = [&session] {
+        return std::ranges::all_of(session->m_struct_pool, [](const auto& chunk) {
+            return chunk->m_free.load() || chunk->m_completion.done();
+        });
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!settled()) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the inference never completed";
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    open.store(false);
+    const uint32_t waits = semaphore_waits();
+    EXPECT_EQ(block(2, out), anira_test::k_block);
+    std::vector<float> expected = anira_test::ramp(1);
+    for (float& sample : expected) { sample *= 2.F; }
+    EXPECT_EQ(out, expected) << "the first block's inference, done before the call";
+    EXPECT_EQ(semaphore_waits(), waits) << "the call slept on no inference";
+
+    EXPECT_EQ(block(3, out), 0U) << "its block is the held inference: a miss";
+    EXPECT_GT(semaphore_waits(), waits) << "it waited for the held inference";
+    open.store(true);
+}
+
 // Case 8: the samples waiting in the output ring: the latency after prepare, after every
 // settled block and after reset.
 TEST(AbiCompat, AvailableSamplesAreTheLatencyWhenSettled) {
@@ -1852,7 +1942,7 @@ TEST(AbiCompat, LatencyFiguresFollowTheClosedForm) {
         Shim shim(gain_custom_arguments(ratio));
         shim.prepare();
         const std::vector<unsigned> c = shim.m_handler.get_latency_vector();
-        // The closed form at 512 samples, 48 kHz and a 5 ms budget: one hop without a wait
+        // The closed form at 512 samples, 48 kHz and a 5 ms budget: one hop without a driver
         // ratio, ratio 1 waits for the inference in the block and needs none.
         EXPECT_EQ(c, (std::vector<unsigned>{ratio == 0.F ? 512U : 0U, 0U}));
         ASSERT_EQ(c.size(), 2U);
@@ -1929,6 +2019,58 @@ TEST(AbiCompat, PopDataWithDeadlineReturnsByTheDeadline) {
         EXPECT_LE(c, anira_test::k_block);
         if (ratio > 0.F) { EXPECT_EQ(c, 0U) << "ratio 1 has no latency: nothing is primed to pop"; }
     }
+}
+
+// Case 12b: the blocking process is the C handler's ordinary entry (#264), which waits by the
+// contract's driver_ratio (the blocking_ratio), no longer the _wait twin the alpha called with
+// ANIRA_WAIT_CONTRACT. The seam: on a context without inference threads the twin refused with
+// ANIRA_ERROR_INVALID_STATE, which rt_error() recorded; the ordinary entry waits to its deadline
+// (half a block, about 5.3 ms), misses the block (nothing runs the inference: the ratio 0.5 covers
+// the 5 ms and the pickup margin of 0.1 ms, Windows' 4.6 ms and 0.5 ms, and leaves no latency) and
+// records nothing.
+TEST(AbiCompat, TheBlockingProcessIsTheOrdinaryEntry) {
+    Arguments args = gain_custom_arguments(0.5F);
+    args.m_max_inference_time = anira_test::by_pickup(ANIRA_WAIT_SPIN_BACKOFF, 5.F, 4.6F);
+    v2::InferenceConfig config = make_shim(args);
+    v2::PrePostProcessor pp(config);
+    v2::InferenceHandler handler(pp, config, shim_context_config(0));
+    handler.prepare(v2::HostConfig(static_cast<float>(anira_test::k_block),
+                                   static_cast<float>(anira_test::k_rate)));
+    EXPECT_EQ(handler.get_latency(0), 0U) << "the ratio covers the inference";
+    // Two blocks: the session's two structs, which nothing frees here (a third block would be
+    // a dropped hop, ANIRA_ERROR_CAPACITY).
+    for (size_t k = 1; k <= 2; ++k) {
+        const std::vector<float> in = anira_test::ramp(k);
+        std::vector<float> out(anira_test::k_block, -1.F);
+        const float gain = 1.F;
+        float static_out = -1.F;
+        const std::array<const float*, 1> in_ch{in.data()};
+        const std::array<float*, 1> out_ch{out.data()};
+        const std::array<const float*, 1> gain_ch{&gain};
+        const std::array<float*, 1> static_ch{&static_out};
+        const std::array<const float* const*, 2> ins{in_ch.data(), gain_ch.data()};
+        const std::array<float* const*, 2> outs{out_ch.data(), static_ch.data()};
+        std::array<size_t, 2> num_in{anira_test::k_block, 1};
+        std::array<size_t, 2> num_out{anira_test::k_block, 1};
+        handler.process(ins.data(), num_in.data(), outs.data(), num_out.data());
+        EXPECT_EQ(num_out[0], 0U) << "block " << k << ": no thread ran the inference";
+    }
+    EXPECT_EQ(handler.rt_error(), ANIRA_OK) << "the ordinary entry, not the twin's refusal";
+}
+
+// The 2.x class runs on worker, as 2.x did, whatever its engines promise (#268): it sets worker
+// on the contract it builds, where the 3.x default, ANIRA_EXECUTION_AUTO, decides by the promises
+// (its PassthroughEngine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE; its processor's inference hooks
+// promise nothing, which alone would keep auto on worker today).
+TEST(AbiCompat, TheClassRunsOnWorker) {
+    const Arguments args = gain_custom_arguments(0.F);
+    v2::InferenceConfig config = make_shim(args);
+    v2::PrePostProcessor pp(config);
+    v2::InferenceHandler handler(pp, config, shim_context_config());
+    handler.prepare(v2::HostConfig(static_cast<float>(anira_test::k_block),
+                                   static_cast<float>(anira_test::k_rate)));
+    EXPECT_EQ(anira_handler_get_execution(handler.native()), ANIRA_EXECUTION_WORKER);
+    EXPECT_EQ(anira_handler_get_driver_ratio(handler.native()), 0.0);
 }
 
 // Case 13: a push-only analyser updates its Static output: the processor's atomics hold the
@@ -2118,10 +2260,12 @@ TEST(AbiCompat, AFractionalBlockFollowsTheClosedForm) {
     for (const double block : {0.25, 1.0 / 3.0}) {
         SCOPED_TRACE(block);
         KernelShim<UpsampleKernel> shim(upsample_arguments(), UpsampleKernel{});
-        // 100 latent samples per second: 5 ms of inference is half a hop, the pool keeps up.
+        // 100 latent samples per second: 5 ms of inference is half a hop, the pool keeps up. At a
+        // quarter of a hop per call it is two calls exactly: an idle inference thread's pickup
+        // (0.1 ms, once per call) carries the inference into a third, 2 audio samples later.
         shim.m_handler.prepare(v2::HostConfig(static_cast<float>(block), 100.F));
         const std::vector<unsigned> latency = shim.m_handler.get_latency_vector();
-        EXPECT_EQ(latency, (std::vector<unsigned>{10U}))
+        EXPECT_EQ(latency, (std::vector<unsigned>{block == 0.25 ? 12U : 10U}))
             << "the closed form, one latent hop at 100 Hz";
         ASSERT_EQ(latency.size(), 1U);
         ASSERT_EQ(shim.m_handler.get_available_samples(0), latency[0]);

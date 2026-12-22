@@ -1144,7 +1144,7 @@ TEST(Variants, AnExclusiveStageIgnoresMaxInstances) {
         ASSERT_EQ(rows.size(), 3U);
         const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.h());
         ASSERT_NE(session, nullptr);
-        EXPECT_TRUE(session->exclusive());
+        EXPECT_TRUE(session->stateful());
         EXPECT_EQ(session->m_num_instances, 1U);
         for (uint32_t plan = 0; plan < rows.size(); ++plan) {
             EXPECT_EQ(rows[plan].variant, plan);
@@ -1632,7 +1632,7 @@ TEST(Variants, AVariantSwitchStartsTheStateFreshByDefault) {
     EXPECT_EQ(rig.h()->m_contract.hard()->m_variant_state, ANIRA_VARIANT_STATE_FRESH);
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.h());
     ASSERT_NE(session, nullptr);
-    EXPECT_TRUE(session->exclusive()) << "a declared State pair";
+    EXPECT_TRUE(session->stateful()) << "a declared State pair";
     const uint64_t generation = session->m_generation.load();
     const uint32_t latency = anira_handler_get_latency(rig.h(), 0);
 

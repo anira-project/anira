@@ -151,15 +151,27 @@ jobs:
             fi
           done
 
-  # The queue's required status for this workflow.
+  # The queue's required status for this workflow. Every needed job must succeed,
+  # except, in the merge queue, a macOS leg that GitHub never gave a runner ("not
+  # acquired ... after multiple attempts"); a dispatch tolerates nothing.
   result:
     name: install result
     needs: [build_install, build_install_macos]
     if: always()
     runs-on: ubuntu-24.04
+    # aggregate-result reads the run's jobs and a cancelled job's annotations when a
+    # needed job did not succeed.
+    permissions:
+      actions: read
+      checks: read
     steps:
-      - name: aggregate
+      - name: pull request stub
+        if: github.event_name == 'pull_request'
         run: |
-          [ "${{ github.event_name }}" = "pull_request" ] && { echo "stub: the real jobs run in the merge queue"; exit 0; }
-          [ "${{ needs.build_install.result }}" = "success" ] || exit 1
-          [ "${{ needs.build_install_macos.result }}" = "success" ] || exit 1
+          echo "stub: the real jobs run in the merge queue"
+      - name: aggregate
+        if: github.event_name != 'pull_request'
+        uses: tanh-lab/ci-actions/aggregate-result@v0.4.4
+        with:
+          NEEDS: ${{ toJSON(needs) }}
+          TOLERATE_UNSTARTED_LABELS: ${{ github.event_name == 'merge_group' && 'macos' || '' }}

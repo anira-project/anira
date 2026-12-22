@@ -70,9 +70,6 @@ bool valid_delivery(anira_delivery delivery) {
 bool valid_domain(anira_domain domain) {
     return domain >= ANIRA_DOMAIN_HOST && domain <= ANIRA_DOMAIN_FRAME;
 }
-bool valid_wait_strategy(anira_wait_strategy wait) {
-    return wait == ANIRA_WAIT_SPIN_BACKOFF || wait == ANIRA_WAIT_BLOCKING;
-}
 bool valid_log_level(anira_log_level level) {
     return level >= ANIRA_LOG_DEBUG && level <= ANIRA_LOG_ERROR;
 }
@@ -143,36 +140,87 @@ std::shared_ptr<anira::capi::BytesCarrier> make_carrier(const void* bytes,
     return std::make_shared<anira::capi::BytesCarrier>(bytes, size, ownership, release, ctx);
 }
 
+// A host block, step or rate in a refusal's words: %g names NaN, inf and every fraction a host can
+// have meant (0.25, 0.333333).
+std::string figure_text(double value) {
+    std::array<char, 32> text{};
+    static_cast<void>(std::snprintf(text.data(), text.size(), "%g", value));
+    return {text.data()};
+}
+
 }  // namespace
 
 namespace anira::capi {
 
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate) {
-    // %g names NaN, inf and every fraction a host can have meant (0.25, 0.333333).
-    const auto g = [](double value) {
-        std::array<char, 32> text{};
-        static_cast<void>(std::snprintf(text.data(), text.size(), "%g", value));
-        return std::string(text.data());
-    };
     const bool unset = host_block_min == 0.0 && host_block_max == 0.0;
     if (!unset) {
         if (!(std::isfinite(host_block_min) && host_block_min > 0.0)) {
-            return "host_block_min " + g(host_block_min) +
-                   " must be finite and > 0 (host_block_max " + g(host_block_max) +
+            return "host_block_min " + figure_text(host_block_min) +
+                   " must be finite and > 0 (host_block_max " + figure_text(host_block_max) +
                    "; both 0 leave the host blocks unset)";
         }
         if (!(std::isfinite(host_block_max) && host_block_max > 0.0)) {
-            return "host_block_max " + g(host_block_max) +
-                   " must be finite and > 0 (host_block_min " + g(host_block_min) +
+            return "host_block_max " + figure_text(host_block_max) +
+                   " must be finite and > 0 (host_block_min " + figure_text(host_block_min) +
                    "; both 0 leave the host blocks unset)";
         }
         if (host_block_min > host_block_max) {
-            return "host_block_min " + g(host_block_min) + " exceeds host_block_max " +
-                   g(host_block_max);
+            return "host_block_min " + figure_text(host_block_min) + " exceeds host_block_max " +
+                   figure_text(host_block_max);
         }
     }
-    if (!(host_rate >= 0.0)) { return "host_rate " + g(host_rate) + " must not be negative"; }
+    if (!(host_rate >= 0.0)) {
+        return "host_rate " + figure_text(host_rate) + " must not be negative";
+    }
     return {};
+}
+
+std::string host_block_step_refusal(double host_block_min,
+                                    double host_block_max,
+                                    double host_block_step) {
+    if (host_block_step == 0.0) { return {}; }  // no step declared
+    if (!(std::isfinite(host_block_step) && host_block_step > 0.0)) {
+        return "host_block_step " + figure_text(host_block_step) +
+               " must be finite and > 0 (0 declares no step)";
+    }
+    // A range's width bounds its step; a fixed contract's one block takes any.
+    const bool range = host_block_min > 0.0 && host_block_min < host_block_max;
+    if (range && host_block_step > host_block_max - host_block_min) {
+        return "host_block_step " + figure_text(host_block_step) +
+               " exceeds the width of the range " + figure_text(host_block_min) + " to " +
+               figure_text(host_block_max);
+    }
+    return {};
+}
+
+bool valid_driver_ratio(double ratio) noexcept {
+    return ratio == ANIRA_DRIVER_RATIO_AUTO || (ratio >= 0.0 && ratio <= 1.0);
+}
+
+double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
+    if (ratio != ANIRA_DRIVER_RATIO_AUTO) { return ratio; }
+    // The share left to the execution: none under worker (its ordinary entries never wait),
+    // half a block's period under inline and hybrid (Fares, 2026-09-21: the host's to tweak).
+    return runs_on_driver_thread(execution) ? 0.5 : 0.0;
+}
+
+bool valid_execution(anira_execution execution) noexcept {
+    return execution == ANIRA_EXECUTION_WORKER || execution == ANIRA_EXECUTION_INLINE ||
+           execution == ANIRA_EXECUTION_HYBRID || execution == ANIRA_EXECUTION_AUTO;
+}
+
+bool valid_wait_strategy(anira_wait_strategy wait) noexcept {
+    return wait == ANIRA_WAIT_SPIN_BACKOFF || wait == ANIRA_WAIT_BLOCKING;
+}
+
+anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept {
+#ifdef __EMSCRIPTEN__
+    static_cast<void>(wait);
+    return ANIRA_WAIT_SPIN_BACKOFF;
+#else
+    return wait;
+#endif
 }
 
 }  // namespace anira::capi
@@ -359,6 +407,27 @@ anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_contract* cont
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+// Checked against the blocks stored now; a later set_host_blocks that narrows the range below the
+// step is the prepare's refusal (validate's check_contract).
+anira_status ANIRA_CALL anira_contract_hard_set_host_block_step(anira_contract* contract,
+                                                                double host_block_step)
+    ANIRA_NOEXCEPT try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    // No anira_error to fill: the message reaches the boundary trace only.
+    const std::string refusal = anira::capi::host_block_step_refusal(hard->m_host_block_min,
+                                                                     hard->m_host_block_max,
+                                                                     host_block_step);
+    ANIRA_CAPI_REQUIRE(refusal.empty(),
+                       nullptr,
+                       ANIRA_ERROR_INVALID_ARGUMENT,
+                       "contract: %s",
+                       refusal.c_str());
+    hard->m_host_block_step = host_block_step;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
 anira_status ANIRA_CALL anira_contract_hard_set_budget(anira_contract* contract,
                                                        anira_budget_kind kind,
                                                        double explicit_ms) ANIRA_NOEXCEPT try {
@@ -408,6 +477,17 @@ anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_contract* co
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+anira_status ANIRA_CALL anira_contract_hard_set_execution(anira_contract* contract,
+                                                          anira_execution execution) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_execution(execution)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    hard->m_execution = execution;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
 // The pair is stored as it is: whether the policy needs it is prepare's question, so the two
 // setters work in either order. A NULL fn clears the pair.
 anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract* contract,
@@ -421,13 +501,24 @@ anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract* contract
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_contract_hard_set_wait_ratio(anira_contract* contract,
-                                                           double ratio) ANIRA_NOEXCEPT try {
+anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_contract* contract,
+                                                             double ratio) ANIRA_NOEXCEPT try {
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    if (!(ratio >= 0.0)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    hard->m_wait_ratio = ratio;
+    if (!anira::capi::valid_driver_ratio(ratio)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    hard->m_driver_ratio = ratio;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_hard_set_driver_wait(anira_contract* contract,
+                                                            anira_wait_strategy wait) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_wait_strategy(wait)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    hard->m_driver_wait = wait;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -564,7 +655,9 @@ anira_status ANIRA_CALL anira_context_config_set_threads(anira_context_config* c
                                                          uint32_t num_threads,
                                                          anira_wait_strategy wait) ANIRA_NOEXCEPT
     try {
-    if (config == nullptr || !valid_wait_strategy(wait)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    if (config == nullptr || !anira::capi::valid_wait_strategy(wait)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     config->m_num_threads = num_threads;
     config->m_wait = wait;
     return ANIRA_OK;
@@ -1393,6 +1486,16 @@ anira_status ANIRA_CALL anira_contract_hard_host_blocks(const anira_contract* co
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+anira_status ANIRA_CALL anira_contract_hard_host_block_step(const anira_contract* contract,
+                                                            double* host_block_step) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr || host_block_step == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *host_block_step = hard->m_host_block_step;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
 anira_status ANIRA_CALL anira_contract_hard_budget(const anira_contract* contract,
                                                    anira_budget_kind* kind,
                                                    double* explicit_ms) ANIRA_NOEXCEPT try {
@@ -1438,6 +1541,16 @@ anira_status ANIRA_CALL anira_contract_hard_variant_state(const anira_contract* 
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+anira_status ANIRA_CALL anira_contract_hard_execution(const anira_contract* contract,
+                                                      anira_execution* execution) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr || execution == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *execution = hard->m_execution;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
 anira_status ANIRA_CALL anira_contract_hard_miss_fn(const anira_contract* contract,
                                                     anira_miss_fn* fn,
                                                     void** user_data) ANIRA_NOEXCEPT try {
@@ -1451,12 +1564,22 @@ anira_status ANIRA_CALL anira_contract_hard_miss_fn(const anira_contract* contra
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_contract_hard_wait_ratio(const anira_contract* contract,
-                                                       double* ratio) ANIRA_NOEXCEPT try {
+anira_status ANIRA_CALL anira_contract_hard_driver_ratio(const anira_contract* contract,
+                                                         double* ratio) ANIRA_NOEXCEPT try {
     if (contract == nullptr || ratio == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     const anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    *ratio = hard->m_wait_ratio;
+    *ratio = hard->m_driver_ratio;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_hard_driver_wait(const anira_contract* contract,
+                                                        anira_wait_strategy* wait) ANIRA_NOEXCEPT
+    try {
+    if (contract == nullptr || wait == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *wait = hard->m_driver_wait;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

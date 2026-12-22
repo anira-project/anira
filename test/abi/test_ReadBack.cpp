@@ -575,9 +575,9 @@ TEST(AbiReadBack, HardContractAnswersEverySetter) {
     EXPECT_EQ(anira_contract_hard_miss_fn(hard.m_contract, &fn, &user_data), ANIRA_OK);
     EXPECT_EQ(fn, nullptr);
     EXPECT_EQ(user_data, nullptr);
-    double ratio = -1.0;
-    EXPECT_EQ(anira_contract_hard_wait_ratio(hard.m_contract, &ratio), ANIRA_OK);
-    EXPECT_EQ(ratio, 0.0);
+    double ratio = 0.5;
+    EXPECT_EQ(anira_contract_hard_driver_ratio(hard.m_contract, &ratio), ANIRA_OK);
+    EXPECT_EQ(ratio, ANIRA_DRIVER_RATIO_AUTO) << "never set: stored as AUTO, resolved by prepare";
     EXPECT_EQ(anira_contract_hard_num_ring_dtypes(hard.m_contract), 0u);
     EXPECT_EQ(anira_contract_edge_cost(hard.m_contract), ANIRA_EDGE_UNKNOWN) << "no limit";
 
@@ -588,7 +588,7 @@ TEST(AbiReadBack, HardContractAnswersEverySetter) {
     ASSERT_EQ(anira_contract_hard_set_warmup(hard.m_contract, ANIRA_WARMUP_FIXED, 5), ANIRA_OK);
     ASSERT_EQ(anira_contract_hard_set_on_miss(hard.m_contract, ANIRA_MISS_CALLBACK), ANIRA_OK);
     ASSERT_EQ(anira_contract_hard_set_miss_fn(hard.m_contract, &decline_miss, &user), ANIRA_OK);
-    ASSERT_EQ(anira_contract_hard_set_wait_ratio(hard.m_contract, 0.5), ANIRA_OK);
+    ASSERT_EQ(anira_contract_hard_set_driver_ratio(hard.m_contract, 0.5), ANIRA_OK);
     ASSERT_EQ(anira_contract_set_edge_cost(hard.m_contract, ANIRA_EDGE_ZERO_COPY), ANIRA_OK);
     EXPECT_EQ(anira_contract_hard_host_blocks(hard.m_contract,
                                               &host_block_min,
@@ -609,7 +609,7 @@ TEST(AbiReadBack, HardContractAnswersEverySetter) {
     EXPECT_EQ(anira_contract_hard_miss_fn(hard.m_contract, &fn, &user_data), ANIRA_OK);
     EXPECT_EQ(fn, &decline_miss);
     EXPECT_EQ(user_data, &user);
-    EXPECT_EQ(anira_contract_hard_wait_ratio(hard.m_contract, &ratio), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_driver_ratio(hard.m_contract, &ratio), ANIRA_OK);
     EXPECT_EQ(ratio, 0.5);
     EXPECT_EQ(anira_contract_edge_cost(hard.m_contract), ANIRA_EDGE_ZERO_COPY);
     // A budget kind back to MEASURED reads 0 ms; a warmup that is not FIXED reads 0 iterations.
@@ -734,7 +734,7 @@ TEST(AbiReadBack, TheHardFamilyIsWrongContractOnAsync) {
     EXPECT_EQ(anira_contract_hard_warmup(c, &warmup, &u), ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_hard_on_miss(c, &policy), ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_hard_miss_fn(c, &fn, &user_data), ANIRA_ERROR_WRONG_CONTRACT);
-    EXPECT_EQ(anira_contract_hard_wait_ratio(c, &d), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_hard_driver_ratio(c, &d), ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_hard_ring_dtype(c, 0, &canonical, &dtype), ANIRA_ERROR_WRONG_CONTRACT)
         << "the kind before the index";
     EXPECT_EQ(anira_contract_hard_num_ring_dtypes(c), 0u);
@@ -793,11 +793,11 @@ TEST(AbiReadBack, TheNullAnswersOfTheContract) {
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_contract_hard_miss_fn(hard.m_contract, &fn, nullptr),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_contract_hard_wait_ratio(nullptr, &d), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_contract_hard_wait_ratio(hard.m_contract, nullptr),
+    EXPECT_EQ(anira_contract_hard_driver_ratio(nullptr, &d), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_driver_ratio(hard.m_contract, nullptr),
               ANIRA_ERROR_INVALID_ARGUMENT);
     const Contract async_contract;
-    EXPECT_EQ(anira_contract_hard_wait_ratio(async_contract.m_contract, nullptr),
+    EXPECT_EQ(anira_contract_hard_driver_ratio(async_contract.m_contract, nullptr),
               ANIRA_ERROR_INVALID_ARGUMENT)
         << "the NULL out-parameter before the kind";
     EXPECT_EQ(u, 7u);
@@ -834,7 +834,7 @@ TEST(AbiReadBack, ALoadedContractFileAnswersTheSame) {
 
     static constexpr const char* k_typed = R"({ "hard": {
         "host_block_min": 256, "host_block_max": 1024, "host_rate": 44100,
-        "budget": {"ms": 2.5}, "warmup": {"fixed": 3}, "on_miss": "zeros", "wait_ratio": 0.25,
+        "budget": {"ms": 2.5}, "warmup": {"fixed": 3}, "on_miss": "zeros", "driver_ratio": 0.25,
         "ring_dtypes": {"audio_in": "int16"}
     }, "edge_cost": "zero_copy" })";
     const Contract typed(k_typed);
@@ -850,7 +850,7 @@ TEST(AbiReadBack, ALoadedContractFileAnswersTheSame) {
     EXPECT_EQ(anira_contract_hard_on_miss(typed.m_contract, &policy), ANIRA_OK);
     EXPECT_EQ(policy, ANIRA_MISS_ZEROS);
     double ratio = 0.0;
-    EXPECT_EQ(anira_contract_hard_wait_ratio(typed.m_contract, &ratio), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_driver_ratio(typed.m_contract, &ratio), ANIRA_OK);
     EXPECT_EQ(ratio, 0.25);
     ASSERT_EQ(anira_contract_hard_num_ring_dtypes(typed.m_contract), 1u);
     const char* canonical = nullptr;
@@ -935,14 +935,15 @@ TEST(AbiReadBack, TheVariantStateIsFreshUnlessSet) {
 TEST(AbiReadBack, ContextConfigThreadsAndLog) {
     const ContextConfig config;
     uint32_t num_threads = 0;
-    anira_wait_strategy wait = ANIRA_WAIT_BLOCKING;
+    anira_wait_strategy wait = ANIRA_WAIT_STRATEGY_FORCE32;
     EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
     EXPECT_EQ(num_threads, ANIRA_THREADS_AUTO) << "unset";
-    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
-    ASSERT_EQ(anira_context_config_set_threads(config.m_config, 3, ANIRA_WAIT_BLOCKING), ANIRA_OK);
+    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING) << "unset: the native default (#302)";
+    ASSERT_EQ(anira_context_config_set_threads(config.m_config, 3, ANIRA_WAIT_SPIN_BACKOFF),
+              ANIRA_OK);
     EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
     EXPECT_EQ(num_threads, 3u);
-    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
 
     // The defaults read back as the record's initializer spells them.
     anira_log_desc desc = ANIRA_LOG_DESC_INIT;
@@ -1174,6 +1175,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     const anira::Hard hard{
         .host_block_min = 64,
         .host_block_max = 2048,
+        .host_block_step = 64,
         .host_rate = 44100.0,
         .budget = std::chrono::microseconds{2500},
         .warmup = ANIRA_WARMUP_FIXED,
@@ -1181,7 +1183,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
         .on_miss = ANIRA_MISS_CALLBACK,
         .miss_fn = &fill_miss,
         .miss_user_data = &user,
-        .wait_ratio = 0.5,
+        .driver_ratio = 0.5,
         .ring_dtypes = {{"audio_in", ANIRA_DTYPE_I16}, {"mask_out", ANIRA_DTYPE_F32}},
         .latencies = {{"mask_out", 4096}},
         .variant_state = ANIRA_VARIANT_STATE_KEEP,
@@ -1190,6 +1192,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     const anira::Hard back = anira::ContractHandle(hard).hard();
     EXPECT_EQ(back.host_block_min, hard.host_block_min);
     EXPECT_EQ(back.host_block_max, hard.host_block_max);
+    EXPECT_EQ(back.host_block_step, hard.host_block_step);
     EXPECT_EQ(back.host_rate, hard.host_rate);
     EXPECT_EQ(back.budget, hard.budget);
     EXPECT_EQ(back.warmup, hard.warmup);
@@ -1197,7 +1200,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     EXPECT_EQ(back.on_miss, hard.on_miss);
     EXPECT_EQ(back.miss_fn, hard.miss_fn);
     EXPECT_EQ(back.miss_user_data, hard.miss_user_data);
-    EXPECT_EQ(back.wait_ratio, hard.wait_ratio);
+    EXPECT_EQ(back.driver_ratio, hard.driver_ratio);
     EXPECT_EQ(back.ring_dtypes, hard.ring_dtypes);
     EXPECT_EQ(back.latencies, hard.latencies);
     EXPECT_EQ(back.variant_state, hard.variant_state);

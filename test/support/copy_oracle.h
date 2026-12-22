@@ -39,7 +39,11 @@
 // the C entries and their block rule, so any count goes there, as it went on the 2.x session
 // the scheduler's transcripts were recorded on. The models are the 2.x configurations of the
 // recordings, figure for figure: hop 8 at 800 Hz, a budget of 1 ms, no warm-up, two instances
-// on two threads.
+// on two threads. The sessions are sized for the budget and the pickup margin of the inference
+// threads under the context's default strategy (0.1 ms: BLOCKING natively, on every platform),
+// 1.1 ms; under SPIN_BACKOFF on Windows, whose margin is 0.5 ms, the budget is 0.6 ms, for the
+// same 1.1 ms, so that one recording holds on every platform and either strategy
+// (recording_contract).
 
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -461,13 +465,20 @@ inline anira::ModelConfig generator_model() {
 }
 
 /// The Hard contract of the recordings: blocks of 1 to `host_block_max` samples at k_rate (the twin
-/// of the 2.x HostConfig(host_block_max, k_rate, true)), an explicit budget of 1 ms, no warm-up,
-/// the miss policy and the wait ratio.
+/// of the 2.x HostConfig(host_block_max, k_rate, true)), an explicit budget of 1 ms (0.6 ms under
+/// SPIN_BACKOFF on Windows: with its pickup margin of 0.5 ms the session is sized for the 1.1 ms of
+/// the recordings, whose waiting stems at a driver ratio of 0.5 a margin 0.4 ms longer puts a
+/// sample later; by_pickup of the sessions' strategy, the context's default), no warm-up, the miss
+/// policy and the driver ratio.
 inline anira::ContractHandle recording_contract(anira_miss_policy policy,
                                                 uint32_t host_block_max = k_hop,
-                                                double wait_ratio = 0.0) {
+                                                double driver_ratio = 0.0) {
     anira::ContractHandle contract =
-        explicit_contract(host_block_max, k_rate, policy, wait_ratio, /*budget_ms=*/1.0);
+        explicit_contract(host_block_max,
+                          k_rate,
+                          policy,
+                          driver_ratio,
+                          /*budget_ms=*/by_pickup(k_default_wait, 1.0, 0.6));
     contract.hard_host_blocks(1, host_block_max, k_rate);
     return contract;
 }

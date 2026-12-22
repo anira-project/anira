@@ -135,11 +135,17 @@ endfunction()
 # forms, and the session runs on the 3.x configuration.
 
 anira_add_test_binary(test_utils WHITE_BOX
+	utils/test_Backoff.cpp
+	utils/test_HighResolutionTimer.cpp
 	utils/test_ContentHash.cpp
 	utils/test_RingBuffer.cpp
 	utils/test_Semaphore.cpp
 	utils/test_Logger.cpp
 )
+# The native semaphore (src/utils/NativeSemaphore.h) exists where it backs anira::Semaphore.
+if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|Android|macOS|iOS|Windows)$")
+    target_sources(test_utils PRIVATE utils/test_NativeSemaphore.cpp)
+endif()
 # test_Logger reads its C handlers white-box through test/abi/handler_support.h, which includes
 # the private headers.
 
@@ -149,12 +155,14 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_ConcurrentLifecycle.cpp
 	scheduler/test_ContextConfigMismatch.cpp
 	scheduler/test_CopyPathOracle.cpp
+	scheduler/test_CompletionWord.cpp
 	scheduler/test_CoreLifecycle.cpp
 	scheduler/test_CreateSessionFailure.cpp
 	scheduler/test_FallbackPaths.cpp
 	scheduler/test_InferenceManager.cpp
 	scheduler/test_InferenceQueue.cpp
 	scheduler/test_InferenceThread.cpp
+	scheduler/test_JobQueue.cpp
 	scheduler/test_LatencyCalculator.cpp
 	scheduler/test_OneSidedStreamingInternals.cpp
 	scheduler/test_Overload.cpp
@@ -162,10 +170,26 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_SessionElement.cpp
 	scheduler/test_StatefulOrdering.cpp
 	scheduler/test_TensorStems.cpp
+	scheduler/test_Wait.cpp
 	scheduler/test_Warmup.cpp
 )
 # The C handler's body (src/capi/handler.h: the session a handler prepared, its ports) and the
 # engine room (src/engines/Adapter.h) the suites read white-box.
+
+# The backoff probe (scheduler/backoff_probe.cpp): what a schedule of src/utils/Backoff.h gives
+# and costs on the machine it runs on, as a CSV. A measurement, not a test, so no ctest entry:
+# contributing/testing.rst says how to run it, and the dispatch of build_benchmark.yml runs it on
+# the CI's images. White-box like test_scheduler (the library's objects, the private headers).
+# Desktop only: the mobile and WebAssembly runners start the test binaries alone.
+if(NOT TANH_OPERATING_SYSTEM MATCHES "^(Android|iOS|Emscripten)$")
+    add_executable(anira_backoff_probe scheduler/backoff_probe.cpp)
+    target_link_libraries(anira_backoff_probe anira_objects)
+    target_compile_definitions(anira_backoff_probe PRIVATE ANIRA_STATIC)
+    target_include_directories(anira_backoff_probe PRIVATE "${anira_SOURCE_DIR}/src")
+    if (TARGET anira_test_runtime_dlls)
+        add_dependencies(anira_backoff_probe anira_test_runtime_dlls)
+    endif ()
+endif()
 
 anira_add_test_binary(test_platform WHITE_BOX
 	platform/test_MemoryProbe.cpp
@@ -220,12 +244,17 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_HandlerStatic.cpp
 	abi/test_HandlerTensor.cpp
 	abi/test_HandlerWait.cpp
+	abi/test_DriverRatio.cpp
+	abi/test_Execution.cpp
+	abi/test_Hybrid.cpp
+	abi/test_DriverWait.cpp
 	abi/test_InstanceDispatch.cpp
 	abi/test_PlanTable.cpp
 	abi/test_Prepare.cpp
 	abi/test_RtError.cpp
 	abi/test_Processor.cpp
 	abi/test_Engine.cpp
+	abi/test_EngineRealtime.cpp
 	abi/test_MemoryKind.cpp
 	abi/test_State.cpp
 	abi/test_Variants.cpp
@@ -259,9 +288,32 @@ add_subdirectory(abi)
 if(TANH_OPERATING_SYSTEM MATCHES "^(Linux|macOS)$" AND NOT ANIRA_WITH_TSAN AND NOT ANIRA_WITH_LSAN)
     anira_add_test_binary(test_allocation WHITE_BOX
         abi/test_VariantSetAllocation.cpp
+        abi/test_HardEntryAllocation.cpp
         scheduler/test_DrainAllocation.cpp
         support/allocation_probe.cpp
     )
+endif()
+
+# What the driver thread reads of the clock (abi/test_DriverClock.cpp, #267): an executable of
+# its own, because support/clock_probe.cpp defines clock_gettime and gettimeofday, which count
+# every call per thread and forward to the C library's. ELF symbol interposition binds the whole
+# process's calls to them, the C++ runtime's included; ENABLE_EXPORTS puts them into the dynamic
+# symbol table, so that a shared library's call binds to them too, and dlsym(RTLD_NEXT) finds the
+# C library's. White-box like test_abi (the run of abi/realtime_run.h reads the C handler's body
+# through handler_support.h). Built:
+#   - on Linux alone: the interposition is ELF's and glibc's; elsewhere the inline path's proof is
+#     a stream chunk's timing flag (abi/test_Execution.cpp);
+#   - not under AddressSanitizer or ThreadSanitizer, whose runtimes define clock_gettime
+#     themselves (ThreadSanitizer's gettimeofday too; LLVM 20's), nor under LeakSanitizer, which
+#     was not tried. RealtimeSanitizer's runtime defines neither, and its leg runs the suite.
+if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_WITH_TSAN
+   AND NOT ANIRA_WITH_LSAN)
+    anira_add_test_binary(test_clock WHITE_BOX
+        abi/test_DriverClock.cpp
+        support/clock_probe.cpp
+    )
+    set_target_properties(test_clock PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(test_clock ${CMAKE_DL_LIBS})
 endif()
 
 # Host-shaped library-unload test: a plugin-like module embedding anira is dlopen'ed,

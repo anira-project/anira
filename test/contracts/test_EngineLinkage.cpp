@@ -36,7 +36,7 @@ std::vector<anira_backend_id> enabled_engines() {
 bool enabled(anira_engine engine) {
     const std::vector<anira_backend_id> rows = enabled_engines();
     return std::ranges::any_of(rows, [engine](const anira_backend_id& row) {
-        return row.engine == engine;
+        return row.engine == static_cast<uint32_t>(engine);
     });
 }
 

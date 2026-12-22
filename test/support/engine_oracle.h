@@ -46,8 +46,9 @@ public:
         info.log_level = static_cast<uint32_t>(anira::get_log_level());
         m_loaded->init(info);
         m_loaded->load(record);
-        m_prepared = m_loaded->prepare(
-            anira::engine::PrepareRequest{.m_exclusive = true, .m_info = nullptr});
+        m_prepared = m_loaded->prepare(anira::engine::PrepareRequest{.m_exclusive = true,
+                                                                     .m_own_executor = true,
+                                                                     .m_info = nullptr});
     }
 
     bool ready() const noexcept { return m_prepared != nullptr; }
@@ -81,7 +82,7 @@ public:
         ctx.ticket = ANIRA_TICKET_INVALID;
         ctx.inputs = in_tensors.data();
         ctx.outputs = out_tensors.data();
-        if (m_prepared->run(ctx, false) != ANIRA_OK) { return {}; }
+        if (m_prepared->run_own(ctx, false) != ANIRA_OK) { return {}; }
         return outputs;
     }
 

@@ -29,11 +29,13 @@
 #include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1204,7 +1206,7 @@ TEST(AbiHandlerTensor, AWaitTwinWithoutAThreadRunsTheStemAndRefuses) {
 
     // The ring is empty now: the stem misses, and the counts say so.
     delivered = k_unset;
-    EXPECT_EQ(anira_handler_pop_data_wait(h, outputs.data(), 0, &delivered, ANIRA_WAIT_CONTRACT),
+    EXPECT_EQ(anira_handler_pop_data_wait(h, outputs.data(), 0, &delivered, 5.0),
               ANIRA_ERROR_INVALID_STATE);
     EXPECT_EQ(delivered, 0U);
     counts = {k_unset, k_unset};
@@ -1214,7 +1216,7 @@ TEST(AbiHandlerTensor, AWaitTwinWithoutAThreadRunsTheStemAndRefuses) {
                                                outputs.data(),
                                                2,
                                                counts.data(),
-                                               ANIRA_WAIT_CONTRACT),
+                                               5.0),
               ANIRA_ERROR_INVALID_STATE);
     EXPECT_EQ(counts[0], 0U);
     EXPECT_EQ(counts[1], 3U) << "the sequence ran: the Static output is the stored value, whole";
@@ -2025,6 +2027,174 @@ TEST(AbiHandlerTensor, AHostAheadOfTheFractionalBlockStarves) {
     }
     EXPECT_GT(missed, 0U) << "four pops for every accumulated sample outrun the stream";
     EXPECT_EQ(anira_handler_rt_error(rig.get()), ANIRA_OK) << "a miss is not a refusal";
+}
+
+// ---- a varying fractional block on a declared step (#294) --------------------------------------
+
+/// A control-rate pass-through (one latent channel in and out, a window of `hop` frames) under
+/// audio blocks of 1 to 512 samples over 2048: the range 1/2048 to 512/2048 frames with the step
+/// 1/2048, at 48000 / 2048 frames per second, a 1 ms budget, under `execution`, on the
+/// pass-through engine of the pipeline.
+struct VaryingFractionalRig {
+    VaryingFractionalRig(anira_execution execution, int64_t hop)
+        : m_hop(hop), m_context(2), m_handler(m_context, model(hop), m_candidates) {
+        anira::Hard hard{.host_block_min = 1.0 / 2048.0,
+                         .host_block_max = 512.0 / 2048.0,
+                         .host_block_step = 1.0 / 2048.0,
+                         .host_rate = 48000.0 / 2048.0,
+                         .budget = std::chrono::milliseconds(1)};
+        hard.warmup = ANIRA_WARMUP_NONE;
+        hard.on_miss = ANIRA_MISS_ZEROS;
+        hard.execution = execution;
+        EXPECT_EQ(m_handler.prepare(anira::ContractHandle(hard)), ANIRA_OK)
+            << m_handler.m_err.message;
+    }
+
+    static ModelConfig model(int64_t hop) {
+        ModelConfig model;
+        model.add_model_path(anira_test::k_custom, "custom-processor");
+        model.input(anira_test::stream_tensor("latent_in", 1, hop, hop));
+        model.output(anira_test::stream_tensor("latent_out", 1, hop, hop));
+        return model;
+    }
+
+    anira_handler* get() const { return m_handler.m_handler; }
+
+    int64_t m_hop;
+
+private:
+    anira_test::Context m_context;
+    std::vector<anira_backend_id> m_candidates{{.struct_size = sizeof(anira_backend_id),
+                                                .engine = ANIRA_ENGINE_CUSTOM,
+                                                .provider = ANIRA_PROVIDER_CPU,
+                                                .engine_id = anira_test::k_custom}};
+    anira_test::Handler m_handler;
+};
+
+/// A random sequence of audio blocks of 1 to 512 samples, and #228's pattern within it (a full
+/// block right after a short one), through `rig`: each call moves the whole frames accumulated
+/// from every audio sample so far, floor(b_1 + ... + b_k) of a frame (0 or 1 per call), and every
+/// call delivers its count without a miss; the stream comes out whole, the input late by the
+/// reported latency (the brute force: frame i of the output is frame i - latency of the input).
+/// Under worker execution each call first lets the inferences the calls so far completed land
+/// (the ring holds latency + hop * floor(frames / hop) - frames samples then), so what this proves
+/// is the accumulation and the adaptation; the inference queue's term is
+/// LatencyCalculatorStep's, every block of the step held from call to call.
+void expect_varying_stream(VaryingFractionalRig& rig, bool settle) {
+    const size_t latency = anira_handler_get_latency(rig.get(), 0);
+    std::mt19937 random(294);
+    std::uniform_int_distribution<int64_t> audio_block(1, 512);
+    int64_t audio_so_far = 0;
+    size_t moved = 0;
+    std::vector<float> stream;
+    for (int call = 0; call < 6000; ++call) {
+        const int64_t block = call % 7 == 0 ? 1 : call % 7 == 1 ? 512 : audio_block(random);
+        audio_so_far += block;
+        const auto frames = static_cast<size_t>(audio_so_far / 2048);
+        const size_t count = frames - moved;
+        ASSERT_LE(count, 1U) << "call " << call;
+        std::array<float, 2> in{static_cast<float>(moved + 1), 0.F};
+        std::array<float, 2> out{};
+        out.fill(k_untouched);
+        const std::array<int64_t, 2> shape{1, static_cast<int64_t>(count)};
+        anira_tensor in_tensor{};
+        anira_tensor out_tensor{};
+        anira_tensor_init_host(&in_tensor, in.data(), ANIRA_DTYPE_F32, 2, shape.data());
+        anira_tensor_init_host(&out_tensor, out.data(), ANIRA_DTYPE_F32, 2, shape.data());
+        size_t delivered = k_unset;
+        ASSERT_EQ(anira_handler_process(rig.get(), &in_tensor, 0, &out_tensor, 0, &delivered),
+                  ANIRA_OK)
+            << "call " << call << ", block " << block;
+        ASSERT_EQ(delivered, count) << "call " << call;
+        moved = frames;
+        if (count == 1) { stream.push_back(out[0]); }
+        if (settle) {
+            const auto hop = static_cast<size_t>(rig.m_hop);
+            anira_test::wait_for_available(rig.get(), latency + (hop * (moved / hop)) - moved);
+            ASSERT_FALSE(::testing::Test::HasFatalFailure()) << "call " << call;
+        }
+    }
+    ASSERT_GT(stream.size(), 700U);
+    for (size_t i = 0; i < stream.size(); ++i) {
+        const float expected = i < latency ? 0.F : static_cast<float>(i - latency + 1);
+        ASSERT_EQ(stream[i], expected) << "frame " << i;
+    }
+    EXPECT_EQ(anira_handler_rt_error(rig.get()), ANIRA_OK);
+}
+
+// Inline, on anchors of one and of four frames: the latency is the adaptation of the step's grid,
+// P - 1 frames (every position of 1/2048 frame within a hop is reached), and a random varying
+// sequence never misses.
+TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepNeverMissesInline) {
+    for (const int64_t hop : {1, 4}) {
+        SCOPED_TRACE(hop);
+        VaryingFractionalRig rig(ANIRA_EXECUTION_INLINE, hop);
+        ASSERT_NE(rig.get(), nullptr);
+        ASSERT_EQ(anira_handler_get_execution(rig.get()), ANIRA_EXECUTION_INLINE);
+        EXPECT_EQ(anira_handler_get_latency(rig.get(), 0), static_cast<size_t>(hop - 1));
+        expect_varying_stream(rig, false);
+    }
+}
+
+// A step whose blocks the latency cannot count on is refused at prepare with ANIRA_ERROR_CONFIG,
+// naming why: a common denominator above 2^31 units per hop (1/1048573 to 1 frame by 1/1048571),
+// a block or step rationalize() reads as 0 (1e-7 of a frame). Ends a relative 1e-6 apart are one
+// block, the fixed contract's, whatever the step: they prepare at the fixed block's latency.
+TEST(AbiHandlerTensor, AStepsGridItCannotCountOnIsConfigAtPrepare) {
+    const anira_test::Context context(2);
+    const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
+                                                    .engine = ANIRA_ENGINE_CUSTOM,
+                                                    .provider = ANIRA_PROVIDER_CPU,
+                                                    .engine_id = anira_test::k_custom}};
+    struct Prepared {
+        anira_status m_status;
+        std::string m_message;
+        size_t m_latency;
+    };
+    const auto prepare = [&](int64_t hop, double block_min, double block_max, double step) {
+        anira_test::Handler handler(context, VaryingFractionalRig::model(hop), candidates);
+        anira::Hard hard{.host_block_min = block_min,
+                         .host_block_max = block_max,
+                         .host_block_step = step,
+                         .host_rate = 48000.0 / 2048.0,
+                         .budget = std::chrono::milliseconds(1)};
+        hard.warmup = ANIRA_WARMUP_NONE;
+        hard.execution = ANIRA_EXECUTION_WORKER;
+        const anira_status status = handler.prepare(anira::ContractHandle(hard));
+        return Prepared{
+            .m_status = status,
+            .m_message = handler.m_err.message,
+            .m_latency = status == ANIRA_OK ? anira_handler_get_latency(handler.m_handler, 0) : 0};
+    };
+    const Prepared coarse = prepare(1, 1.0 / 1048573.0, 1.0, 1.0 / 1048571.0);
+    EXPECT_EQ(coarse.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(coarse.m_message.find("contract: host_block_min, host_block_step and host_block_max "
+                                    "share no grid of at most 2^31 steps per hop"),
+              std::string::npos)
+        << coarse.m_message;
+    const Prepared tiny = prepare(1, 1e-7, 1.0, 1e-7);
+    EXPECT_EQ(tiny.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(tiny.m_message.find("too small to represent"), std::string::npos) << tiny.m_message;
+    const Prepared fine = prepare(1, 1.0 / 2048.0, 1.0, 1.0 / 2048.0);
+    EXPECT_EQ(fine.m_status, ANIRA_OK) << fine.m_message;
+
+    const Prepared fixed = prepare(4, 0.25, 0.25, 0.0);
+    ASSERT_EQ(fixed.m_status, ANIRA_OK) << fixed.m_message;
+    const Prepared close = prepare(4, 0.25, 0.25 * (1.0 + 1e-8), 1e-9);
+    ASSERT_EQ(close.m_status, ANIRA_OK) << close.m_message;
+    EXPECT_EQ(close.m_latency, fixed.m_latency) << "ends of one block are the fixed contract";
+}
+
+// Under worker execution, settled after each call: the same sequence delivers every frame at the
+// latency the step's blocks size.
+TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepStreamsWhole) {
+    for (const int64_t hop : {1, 4}) {
+        SCOPED_TRACE(hop);
+        VaryingFractionalRig rig(ANIRA_EXECUTION_WORKER, hop);
+        ASSERT_NE(rig.get(), nullptr);
+        ASSERT_EQ(anira_handler_get_execution(rig.get()), ANIRA_EXECUTION_WORKER);
+        expect_varying_stream(rig, true);
+    }
 }
 
 // ---- the block bound ---------------------------------------------------------------------------

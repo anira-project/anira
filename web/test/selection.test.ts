@@ -6,11 +6,20 @@
 // the C status, as the C++ members do, and throws nothing: ANIRA_ERROR_NOT_FOUND when the pair
 // has no plan, ANIRA_ERROR_INVALID_ARGUMENT for a backend against the pair rule,
 // ANIRA_ERROR_CONCURRENT_CALL beside another call. rtError returns the recorded status the same
-// way. A stand-in module.
+// way. getDriverRatio answers what anira_handler_get_driver_ratio answers, as
+// anira::InferenceHandler::get_driver_ratio does, and getExecution what
+// anira_handler_get_execution answers, as anira::InferenceHandler::get_execution does. A
+// stand-in module.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
-import { anira_engine, anira_provider, anira_status } from '../src/abi/enums'
+import {
+  ANIRA_DRIVER_RATIO_AUTO,
+  anira_engine,
+  anira_execution,
+  anira_provider,
+  anira_status,
+} from '../src/abi/enums'
 import type { Context } from '../src/Context'
 import { InferenceHandler } from '../src/InferenceHandler'
 import type { Pipeline } from '../src/Pipeline'
@@ -40,6 +49,10 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
   const plans: [number, number][] = []
   const variants: [number, number][] = []
   const backends: Backend[] = []
+  const ratioReads: number[] = []
+  let driverRatio: number = ANIRA_DRIVER_RATIO_AUTO
+  const executionReads: number[] = []
+  let execution: number = anira_execution.ANIRA_EXECUTION_AUTO
   const module = {
     HEAPU8: u8,
     HEAPU32: u32,
@@ -78,14 +91,60 @@ const fakes = (status: () => number = () => anira_status.ANIRA_OK) => {
       return status()
     },
     _anira_handler_rt_error: (_handler: number) => status(),
+    _anira_handler_get_driver_ratio: (handler: number) => {
+      ratioReads.push(handler)
+      return driverRatio
+    },
+    _anira_handler_get_execution: (handler: number) => {
+      executionReads.push(handler)
+      return execution
+    },
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
   const handler = InferenceHandler.create(
     { abi, native: () => 1 } as unknown as Context,
     { native: () => 2, inputSpecs: () => [] } as unknown as Pipeline
   )
-  return { handler, plans, variants, backends, stack: () => sp }
+  return {
+    handler,
+    plans,
+    variants,
+    backends,
+    ratioReads,
+    executionReads,
+    resolve: (ratio: number) => {
+      driverRatio = ratio
+    },
+    resolveExecution: (resolved: number) => {
+      execution = resolved
+    },
+    stack: () => sp,
+  }
 }
+
+test('getDriverRatio answers what anira_handler_get_driver_ratio answers', () => {
+  const { handler, ratioReads, resolve } = fakes()
+  assert.equal(handler.getDriverRatio(), ANIRA_DRIVER_RATIO_AUTO, 'unprepared: AUTO')
+  resolve(0.5)
+  assert.equal(handler.getDriverRatio(), 0.5, 'what the prepare resolved')
+  assert.deepEqual(ratioReads, [55, 55], 'the handler is the C one')
+})
+
+test('getExecution answers what anira_handler_get_execution answers', () => {
+  const { handler, executionReads, resolveExecution } = fakes()
+  assert.equal(
+    handler.getExecution(),
+    anira_execution.ANIRA_EXECUTION_AUTO,
+    'unprepared: AUTO, nothing resolved'
+  )
+  resolveExecution(anira_execution.ANIRA_EXECUTION_INLINE)
+  assert.equal(
+    handler.getExecution(),
+    anira_execution.ANIRA_EXECUTION_INLINE,
+    'what the prepare resolved'
+  )
+  assert.deepEqual(executionReads, [55, 55], 'the handler is the C one')
+})
 
 test('setPlan and setVariant hand their index to the C entry; setBackend writes the backend record it reads; each returns ANIRA_OK', () => {
   const { handler, plans, variants, backends, stack } = fakes()

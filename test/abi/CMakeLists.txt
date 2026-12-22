@@ -60,9 +60,18 @@
 #                         a second instance in a worker_threads Worker, with its own stack
 #                         and thread-local block, inside anira_inference_thread_run_loop
 #                         (the park on the wake word, the notify, the has_exited stop)
+#   anira_em_driver_wait  a Hard contract's driver_wait: the module's default SPIN_BACKOFF read
+#                         back without a record, a BLOCKING set resolved to it with one Info
+#                         record, the plan slots' wait_strategy, a _wait twin that spins (the
+#                         counted polls) on a pool of Wasm Workers; its source is
+#                         test/emscripten/em_driver_wait.cpp
 #   anira_em_backoff      the last phase of src/utils/Backoff.h on a Wasm Worker and on the
 #                         main thread (the private header alone, no library); its source is
 #                         test/emscripten/em_backoff.cpp
+#   anira_em_inline       inline execution on a context without a pool: a C engine of the
+#                         module that promises real-time safety, its warm-up pass on the calling
+#                         thread, its stream against the same engine's worker stream, and auto's
+#                         choice with and without the promise
 # and the further node gates described where they are defined below. Each gate that runs
 # threads links em_gate.pre.js: an abort, or an error no code of a Worker catches, on any of
 # its threads ends the process with a failure.
@@ -398,6 +407,53 @@ if(_abi_on_wasm)
         -sEXIT_RUNTIME=1
         -sASSERTIONS=1
         -sNO_DISABLE_EXCEPTION_CATCHING)
+    # The driver's wait on WebAssembly (#265): a Hard contract's driver_wait defaults to
+    # SPIN_BACKOFF, a prepare of the default logs nothing about it, and a BLOCKING that is set
+    # resolves to SPIN_BACKOFF with one Info record; the plan slots report SPIN_BACKOFF; a _wait
+    # twin of such a handler spins, through the library's counted seam
+    # (anira::CompletionWord::polls, a private header: the gate reads src/), on a pool of two
+    # Wasm Workers that run a C engine of the module. C++ that this toolchain alone compiles: the
+    # source lies in test/emscripten/ (the top of this file has why).
+    add_executable(anira_em_driver_wait "${anira_SOURCE_DIR}/test/emscripten/em_driver_wait.cpp")
+    set_property(TARGET anira_em_driver_wait PROPERTY COMPILE_DEFINITIONS "")
+    target_include_directories(anira_em_driver_wait PRIVATE "${anira_SOURCE_DIR}/src")
+    target_compile_options(anira_em_driver_wait PRIVATE ${_abi_strict_flags})
+    target_link_libraries(anira_em_driver_wait PRIVATE anira::anira)
+    set_target_properties(anira_em_driver_wait PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
+        JOB_POOL_LINK anira_wasm_link)
+    target_link_options(anira_em_driver_wait PRIVATE
+        -pthread
+        -sWASM_WORKERS
+        -sAUDIO_WORKLET
+        -sENVIRONMENT=node
+        -sINITIAL_MEMORY=268435456
+        -sALLOW_MEMORY_GROWTH=0
+        -sMALLOC=emmalloc
+        -sSTACK_SIZE=8388608
+        -sEXIT_RUNTIME=1
+        -sASSERTIONS=1
+        -sNO_DISABLE_EXCEPTION_CATCHING)
+    # Inline execution on WebAssembly (#271): a C engine of the module that promises real-time
+    # safety runs inline on a context without a pool, its warm-up pass on the calling thread, its
+    # stream against the same engine's worker stream (the queue driven by
+    # anira_inference_thread_execute), and auto takes inline for it and worker without the flag.
+    add_executable(anira_em_inline em_inline.c)
+    anira_abi_consumer_target(anira_em_inline C)
+    target_link_libraries(anira_em_inline PRIVATE anira::anira)
+    set_target_properties(anira_em_inline PROPERTIES LINKER_LANGUAGE CXX JOB_POOL_LINK anira_wasm_link)
+    target_link_options(anira_em_inline PRIVATE
+        -pthread
+        -sWASM_WORKERS
+        -sAUDIO_WORKLET
+        -sENVIRONMENT=node
+        -sINITIAL_MEMORY=268435456
+        -sALLOW_MEMORY_GROWTH=0
+        -sMALLOC=emmalloc
+        -sSTACK_SIZE=8388608
+        -sEXIT_RUNTIME=1
+        -sASSERTIONS=1
+        -sNO_DISABLE_EXCEPTION_CATCHING)
     # The last phase of the library's Backoff (src/utils/Backoff.h) on a Wasm Worker, which is
     # no pthread, and on the main thread: the private header compiled alone, no library, with
     # Emscripten's assertions, which abort a Wasm Worker inside the libc's sleep. C++ that this
@@ -419,7 +475,8 @@ if(_abi_on_wasm)
     # and leave the verdict to the status of main, which never hears of it.
     set(_gate_pre_js "${CMAKE_CURRENT_SOURCE_DIR}/em_gate.pre.js")
     foreach(_gate IN ITEMS anira_em_smoke anira_em_smoke_thread anira_em_mutex anira_em_pool
-            anira_em_console anira_em_runtime anira_em_oom anira_em_backoff)
+            anira_em_console anira_em_runtime anira_em_oom anira_em_driver_wait anira_em_backoff
+            anira_em_inline)
         target_link_options(${_gate} PRIVATE "--pre-js=${_gate_pre_js}")
         set_property(TARGET ${_gate} APPEND PROPERTY LINK_DEPENDS "${_gate_pre_js}")
     endforeach()
@@ -440,9 +497,12 @@ if(_abi_on_wasm)
         COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_runtime>
         COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_oom>
             "${anira_SOURCE_DIR}/extras/models/model-pool/gain.model.json"
+        COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_driver_wait>
         COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_backoff>
+        COMMAND "${CMAKE_CROSSCOMPILING_EMULATOR}" $<TARGET_FILE:anira_em_inline>
         DEPENDS anira_abi_layout anira_em_smoke anira_em_smoke_thread anira_em_mutex anira_em_pool
-            anira_em_console anira_em_runtime anira_em_oom anira_em_backoff
+            anira_em_console anira_em_runtime anira_em_oom anira_em_driver_wait anira_em_backoff
+            anira_em_inline
         COMMENT "Running the WebAssembly ABI gates under node: the layout table and the anira_em.h smoke"
         VERBATIM)
     return()

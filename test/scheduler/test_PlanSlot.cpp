@@ -492,11 +492,14 @@ TEST(PlanSlot, AChunkWaitingForAnInstanceCountsUntilItRan) {
 
     rig.m_a.m_open.store(false);
     for (int block = 0; block < 3; ++block) { rig.process_block(); }
+    // The chunk that holds the instance enters the engine first: the thread that claimed the
+    // instance may reach process only after the two chunks behind it are parked on the list.
+    ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
     // Settled: one chunk inside the engine and two on the wait list. A thread that parks a chunk
     // counts once more until it is done with the list, so the count may read high for a moment.
     ASSERT_TRUE(
         eventually([&] { return waiting.num_waiting() == 2U && slot->active_chunks() == 3U; }));
-    EXPECT_EQ(rig.m_a.m_entered.load(), 1);
+    EXPECT_EQ(rig.m_a.m_entered.load(), 1) << "the closed gate let no second chunk in";
 
     rig.m_a.m_open.store(true);
     ASSERT_TRUE(eventually([&] { return slot->active_chunks() == 0U; }));
@@ -586,7 +589,7 @@ TEST(PlanSlot, PendingChunksFilteredAsStaleGiveTheirCountsBack) {
     SlotRig rig({.m_instances = 1, .m_stateful = true});
     const std::shared_ptr<SessionElement> session = rig.session();
     ASSERT_NE(session, nullptr);
-    ASSERT_TRUE(session->exclusive());
+    ASSERT_TRUE(session->has_dispatch_gate());
     ASSERT_GE(session->m_struct_pool.size(), 3U);
     const std::shared_ptr<Slot> slot = rig.slot(0);
 
@@ -722,7 +725,10 @@ TEST(PlanSlot, AWarmUpChunkCountsUntilItsInferenceEnded) {
 // The backend a post_process is told is the chunk's own copy, and the id strings are the
 // session's: both still hold when the chunk's inference finished long ago and its slot no longer
 // says what it said (here rewritten by hand while nothing counts on it, as a slot that left the
-// table might be).
+// table might be). The engine holds the chunk until the process call returned, so that the call
+// cannot collect it: an inference thread asleep on the job queue (ANIRA_WAIT_BLOCKING, the
+// native default) wakes at the call's submit and may finish an open engine's inference before
+// the call collects.
 TEST(PlanSlot, APostProcessReportsTheBackendOfTheStampWhateverBecameOfTheSlot) {
     BackendRecorder recorder;
     const anira_processor_desc processor = backend_processor(recorder);
@@ -733,7 +739,10 @@ TEST(PlanSlot, APostProcessReportsTheBackendOfTheStampWhateverBecameOfTheSlot) {
     ASSERT_EQ(anira_handler_set_plan(rig.handler(), 1), ANIRA_OK) << "engine A on its provider";
     const std::shared_ptr<Slot> slot = rig.slot(1);
 
+    rig.m_a.m_open.store(false);
     rig.process_block();
+    ASSERT_TRUE(eventually([&] { return rig.m_a.m_entered.load() == 1; }));
+    rig.m_a.m_open.store(true);  // the call returned: no call collects from here on
     ASSERT_TRUE(eventually([&] { return rig.m_a.m_calls.load() == 1; }));
     ASSERT_TRUE(eventually([&] { return slot->active_chunks() == 0U; }));
     ASSERT_EQ(recorder.m_num_pre, 1U);

@@ -231,6 +231,23 @@ inline constexpr bool known_edge_class(anira_edge_class edge_class) noexcept {
     return false;
 }
 
+/// anira_execution, as the contract file spells it ("execution") and the plan line of a
+/// prepare's log prints it (a prepared handler's is never "auto": its prepare resolved it).
+inline constexpr std::array<std::pair<const char*, anira_execution>, 4> k_execution_words{{
+    {"worker", ANIRA_EXECUTION_WORKER},
+    {"inline", ANIRA_EXECUTION_INLINE},
+    {"hybrid", ANIRA_EXECUTION_HYBRID},
+    {"auto", ANIRA_EXECUTION_AUTO},
+}};
+
+/// The word of an execution in a log line; "unnamed" for a value the enum does not name.
+inline constexpr const char* execution_word(anira_execution execution) noexcept {
+    for (const auto& [name, value] : k_execution_words) {
+        if (value == execution) { return name; }
+    }
+    return "unnamed";
+}
+
 /// Who moves an edge's bytes, an OR of anira_mover_flags bits, as the plan report's log lines and
 /// the messages about a dropped plan say it ("moved by the engine"); "unknown" for a bit
 /// anira_mover_flags does not name.

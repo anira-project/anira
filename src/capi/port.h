@@ -302,7 +302,8 @@ private:
     }
 
     /// A reader's first look: the counter once no write runs, which is even. While one runs,
-    /// the reader looks again behind a pause of the CPU: no system call, so a reader may be a
+    /// the reader looks again behind a pause of the CPU (detail::cpu_pause(), which is empty on
+    /// WebAssembly: there it looks again at once): no system call, so a reader may be a
     /// real-time thread, and no bound, so it must not be one that keeps the writer from
     /// running.
     uint64_t begin_read() const noexcept {

@@ -9,6 +9,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>  // IWYU pragma: keep - declares the nlohmann::json type name
@@ -753,11 +755,15 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
             renamed.append(key).append("\" is now \"host_").append(key).append("\"");
             fail_json(key_path, renamed);
         }
+        if (key == "wait_ratio") { fail_json(key_path, R"("wait_ratio" is now "driver_ratio")"); }
         if (key == "host_block_min") {
             // Any number: a fractional block is legal (host_blocks_refusal below).
             hard.m_host_block_min = require_number(value, key_path);
         } else if (key == "host_block_max") {
             hard.m_host_block_max = require_number(value, key_path);
+        } else if (key == "host_block_step") {
+            // The setter's rule against the file's blocks (host_block_step_refusal below).
+            hard.m_host_block_step = require_number(value, key_path);
         } else if (key == "host_rate") {
             hard.m_host_rate = require_number(value, key_path);
             if (hard.m_host_rate < 0.0) { fail_json(key_path, "must not be negative"); }
@@ -798,9 +804,24 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
             hard.m_on_miss = vocabulary(value, key_path, k_miss);
         } else if (key == "variant_state") {
             hard.m_variant_state = vocabulary(value, key_path, k_variant_states);
-        } else if (key == "wait_ratio") {
-            hard.m_wait_ratio = require_number(value, key_path);
-            if (hard.m_wait_ratio < 0.0) { fail_json(key_path, "must not be negative"); }
+        } else if (key == "execution") {
+            hard.m_execution = vocabulary(value, key_path, anira::capi::k_execution_words);
+        } else if (key == "driver_ratio") {
+            // "auto" is ANIRA_DRIVER_RATIO_AUTO, as an absent key is; a number is a share, under
+            // the setter's rule (valid_driver_ratio). The file spells AUTO as "auto" alone, not as
+            // the sentinel's number.
+            const bool is_auto = value.is_string() && value.get<std::string>() == "auto";
+            const double ratio = is_auto             ? ANIRA_DRIVER_RATIO_AUTO
+                                 : value.is_number() ? value.get<double>()
+                                                     : std::numeric_limits<double>::quiet_NaN();
+            if (!anira::capi::valid_driver_ratio(ratio) ||
+                (!is_auto && ratio == ANIRA_DRIVER_RATIO_AUTO)) {
+                fail_json(key_path, R"(driver_ratio is "auto" or a number from 0 to 1)");
+            }
+            hard.m_driver_ratio = ratio;
+        } else if (key == "driver_wait") {
+            // The context's "wait_strategy" vocabulary; absent keeps the platform's default.
+            hard.m_driver_wait = vocabulary(value, key_path, k_waits);
         } else if (key == "ring_dtypes") {
             require_object(value, key_path);
             for (const auto& [tensor, word] : value.items()) {
@@ -829,6 +850,10 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
                                                                  hard.m_host_block_max,
                                                                  hard.m_host_rate);
     if (!refusal.empty()) { fail_json(path, refusal); }
+    const std::string step_refusal = anira::capi::host_block_step_refusal(hard.m_host_block_min,
+                                                                          hard.m_host_block_max,
+                                                                          hard.m_host_block_step);
+    if (!step_refusal.empty()) { fail_json(child(path, "host_block_step"), step_refusal); }
 }
 
 void load_async_v3(const Json& node,
@@ -1164,8 +1189,18 @@ void upgrade_model_v2(const Json& root, const char* base_dir, anira_model_config
             warm_up_given = true;
             has_contract_key = true;
         } else if (key == "blocking_ratio") {
-            hard.m_wait_ratio = require_number(value, path);
-            if (hard.m_wait_ratio < 0.0) { fail_json(path, "must not be negative"); }
+            // The contract's driver_ratio, one-to-one up to 1: 2.x took any ratio of at least 0,
+            // and a wait past the block's period is no share of it.
+            const double ratio = require_number(value, path);
+            if (!(ratio >= 0.0)) { fail_json(path, "must not be negative"); }
+            if (ratio > 1.0) {
+                ANIRA_LOG_WARNING(anira::log_group::k_config,
+                                  "%s is %g: the contract's driver_ratio is at most 1, so it is "
+                                  "clamped to 1",
+                                  path.c_str(),
+                                  ratio);
+            }
+            hard.m_driver_ratio = std::min(ratio, 1.0);
             has_contract_key = true;
         } else if (key == "num_parallel_processors") {
             cfg.m_max_instances = require_u32(value, path);
@@ -1303,6 +1338,9 @@ void upgrade_model_v2(const Json& root, const char* base_dir, anira_model_config
 }
 
 void upgrade_context_v2(const Json& root, anira_context_config& context_config) {
+    // 2.x's default strategy, which a version 2 document that names none keeps, as the 2.x
+    // shim's ContextConfig does: 3.x's is the platform's (k_default_wait, BLOCKING natively).
+    context_config.m_wait = ANIRA_WAIT_SPIN_BACKOFF;
     const auto context = root.find("context_config");
     if (context == root.end()) {
         context_config.m_upgraded = true;  // a document with only inference_config: the defaults

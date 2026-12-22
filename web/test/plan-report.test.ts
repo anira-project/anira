@@ -8,6 +8,7 @@ import {
   ANIRA_VARIANT_ANY,
   anira_edge_class,
   anira_engine,
+  anira_execution,
   anira_hook_source,
   anira_memory_kind,
   anira_plan_state,
@@ -192,7 +193,7 @@ test('a slot row reads the mover beside the class and the window in its tail, at
   assert.equal(row.hop, 2048)
 })
 
-test('a plan row reads the memory kind, the state and the hook times in its tail, at the wasm32 offsets of anira_plan_info', () => {
+test('a plan row reads the memory kind, the state, the hook times, the execution and the pickup margin in its tail, at the wasm32 offsets of anira_plan_info', () => {
   const buffer = new ArrayBuffer(65536)
   const u32 = new Uint32Array(buffer)
   let next = 1024
@@ -238,20 +239,25 @@ test('a plan row reads the memory kind, the state and the hook times in its tail
       f64[(out + 80) >>> 3] = 0.17
       u32[(out + 88) >>> 2] = anira_rt_verdict.ANIRA_RT_COMFORTABLE
       // The hook fields behind the state: the two times at 104 and 112, their source at 120,
-      // between reserved3 at 100 and reserved4 at 124, which a reader one word off would see.
+      // behind reserved3 at 100, which a reader one word off would see; the execution at 124,
+      // then the pickup margin's double at 128 ends the record, the next row's struct_size
+      // right behind it.
       u32[(out + 100) >>> 2] = 0xdead
       f64[(out + 104) >>> 3] = 0.804
       f64[(out + 112) >>> 3] = 0.203
       u32[(out + 120) >>> 2] = anira_hook_source.ANIRA_HOOK_SOURCE_MEASURED
-      u32[(out + 124) >>> 2] = 0xdead
+      u32[(out + 124) >>> 2] = anira_execution.ANIRA_EXECUTION_INLINE
+      f64[(out + 128) >>> 3] = 0
       f64[(second + 104) >>> 3] = 0.75
       f64[(second + 112) >>> 3] = 0.25
       u32[(second + 120) >>> 2] = anira_hook_source.ANIRA_HOOK_SOURCE_ESTIMATED
+      u32[(second + 124) >>> 2] = anira_execution.ANIRA_EXECUTION_WORKER
+      f64[(second + 128) >>> 3] = 0.1
       return anira_status.ANIRA_OK
     },
   } as unknown as AniraBindings
   const [plan, removed] = new PlanReport(abi, 1024).plans()
-  assert.deepEqual(strides, [128, 128], 'the caller passes its sizeof as the stride')
+  assert.deepEqual(strides, [136, 136], 'the caller passes its sizeof as the stride')
   assert.equal(plan.state, anira_plan_state.ANIRA_PLAN_READY)
   assert.equal(removed.variant, 1, 'the second row starts one stride behind the first')
   assert.equal(removed.state, anira_plan_state.ANIRA_PLAN_REMOVED)
@@ -269,4 +275,8 @@ test('a plan row reads the memory kind, the state and the hook times in its tail
   assert.equal(removed.beforeInferenceMs, 0.75)
   assert.equal(removed.afterInferenceMs, 0.25)
   assert.equal(removed.hookSource, anira_hook_source.ANIRA_HOOK_SOURCE_ESTIMATED)
+  assert.equal(plan.execution, anira_execution.ANIRA_EXECUTION_INLINE)
+  assert.equal(removed.execution, anira_execution.ANIRA_EXECUTION_WORKER)
+  assert.equal(plan.pickupMarginMs, 0, 'an inline plan picks up nothing')
+  assert.equal(removed.pickupMarginMs, 0.1)
 })

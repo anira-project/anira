@@ -122,7 +122,8 @@ into anira stays valid even from late static destructors.
   hook writes ``anira: the library is being unloaded while an inference is still running ...`` to
   stderr and aborts instead of hanging the host.
 - **At process exit** the core's exit handler stops the pool earlier and waits up to two seconds,
-  before the engines' static state is torn down. The hook then joins without a bound, and the
+  before the engines' static state is torn down, then stops the log drain thread and flushes its
+  queue, before the logger's static state is torn down. The hook then joins without a bound, and the
   process exits normally. Neither waits for the core's lifecycle lock when the exiting thread holds
   it, so an engine that ends the process from inside a prepare exits with its own status. On
   Windows nothing at ``DLL_PROCESS_DETACH`` may join a thread.

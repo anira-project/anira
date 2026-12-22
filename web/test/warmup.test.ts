@@ -7,8 +7,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
-import { anira_budget_kind, anira_status, anira_warmup_mode } from '../src/abi/enums'
-import { Context } from '../src/Context'
+import {
+  anira_budget_kind,
+  anira_status,
+  anira_wait_strategy,
+  anira_warmup_mode,
+} from '../src/abi/enums'
+import { Context, type ContextOptions } from '../src/Context'
 import { ContractHandle } from '../src/ContractHandle'
 
 const contractFakes = () => {
@@ -99,8 +104,15 @@ test('hardBudget and hardWarmup set the budget and the warm-up of a handle', () 
   contract.destroy()
 })
 
-// A context over a module whose pool has `pool` threads and whose loop count is `inLoop()`.
-const contextOn = (pool: number, inLoop: () => number) => {
+// A context over a module whose pool has `pool` threads and whose loop count is `inLoop()`,
+// created with `options` (`threads: pool` unless they say otherwise); every
+// anira_context_config_set_threads call lands in `setThreads`.
+const contextOn = (
+  pool: number,
+  inLoop: () => number,
+  options: ContextOptions = { threads: pool },
+  setThreads: Array<[number, number]> = []
+) => {
   const buffer = new ArrayBuffer(1 << 16)
   let sp = buffer.byteLength
   const module = {
@@ -117,7 +129,14 @@ const contextOn = (pool: number, inLoop: () => number) => {
       module.HEAPU32[out >>> 2] = 11
       return anira_status.ANIRA_OK
     },
-    _anira_context_config_set_threads: () => anira_status.ANIRA_OK,
+    _anira_context_config_set_threads: (
+      _config: number,
+      threads: number,
+      wait: number
+    ) => {
+      setThreads.push([threads, wait])
+      return anira_status.ANIRA_OK
+    },
     _anira_context_config_set_log_drain: () => anira_status.ANIRA_OK,
     _anira_context_config_destroy: () => {},
     _anira_context_create: (_config: number, out: number) => {
@@ -128,8 +147,29 @@ const contextOn = (pool: number, inLoop: () => number) => {
     _anira_em_inference_threads_in_loop: () => inLoop(),
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
-  return Context.create({ abi }, { threads: pool })
+  return Context.create({ abi }, options)
 }
+
+// Context.create sets the pool with the wait strategy anira::ContextConfig::threads takes: the
+// caller's, or the web's default, ANIRA_WAIT_SPIN_BACKOFF; without threads it sets nothing, and
+// the config keeps its own. A wait without threads is not read either: C++ has no setter for the
+// wait alone (anira_context_config_set_threads takes both), so neither has the web.
+test('Context.create sets the threads with the web default wait unless one is given', () => {
+  const calls: Array<[number, number]> = []
+  contextOn(2, () => 2, { threads: 2 }, calls)
+  contextOn(
+    3,
+    () => 3,
+    { threads: 3, wait: anira_wait_strategy.ANIRA_WAIT_BLOCKING },
+    calls
+  )
+  contextOn(1, () => 1, {}, calls)
+  contextOn(1, () => 1, { wait: anira_wait_strategy.ANIRA_WAIT_BLOCKING }, calls)
+  assert.deepEqual(calls, [
+    [2, anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF],
+    [3, anira_wait_strategy.ANIRA_WAIT_BLOCKING],
+  ])
+})
 
 test('ready() waits for every Worker of the pool', async () => {
   let inLoop = 0

@@ -11,6 +11,15 @@ export type ContextOptions = {
    */
   threads?: number | 'auto'
   /**
+   * `anira_wait_strategy`, how an idle inference thread waits for work. Applies with `threads`
+   * only: it is the second argument of `anira_context_config_set_threads`, as of
+   * `anira::ContextConfig::threads(n, wait)`, and neither C nor C++ sets the wait alone. Without
+   * `threads` it is not read, and the config keeps its own strategy (the `json`'s, or the web's
+   * default). With `threads`, default the web's, `ANIRA_WAIT_SPIN_BACKOFF`; an
+   * `ANIRA_WAIT_BLOCKING` resolves to it at create (a Wasm Worker parks on a wake word either way).
+   */
+  wait?: anira_wait_strategy
+  /**
    * The ES module every inference Worker imports before its loop: the JavaScript engines (and
    * the Worker-side phases of processors) it defines with `defineEngine` / `defineProcessor` from
    * `@anira-project/anira/scope`. Omitted: none (the module's built-in engines need none).
@@ -51,12 +60,14 @@ export class Context {
         : abi.anira_context_config_from_json(options.json)
     try {
       // Unset, the config's own: ANIRA_THREADS_AUTO, the native default (one config for both).
+      // Set, with the wait strategy anira::ContextConfig::threads takes: the caller's, or the
+      // platform's default, ANIRA_WAIT_SPIN_BACKOFF on the web.
       const threads = options.threads
       if (threads !== undefined) {
         abi.anira_context_config_set_threads(
           config,
           threads === 'auto' ? ANIRA_THREADS_AUTO : threads,
-          anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF
+          options.wait ?? anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF
         )
       }
       abi.anira_context_config_set_log_drain(

@@ -19,6 +19,9 @@ void on_record(const anira_log_record* /*record*/, void* /*user_data*/) {}
 static_assert(sizeof(anira_error) == 520, "anira_error is frozen at 520 bytes");
 static_assert(sizeof(anira_log_record) == 56, "anira_log_record is frozen at 56 bytes");
 static_assert(sizeof(anira_status) == 4, "enums are 32-bit");
+// In C++ every enum has the fixed underlying type int32_t (a C caller's negative value or one of
+// 2^31 and up is one of its values, not undefined behaviour): one assertion per enum, generated.
+#include "generated/enum_bases.inc"
 static_assert(sizeof(anira_tensor) == 216 && alignof(anira_tensor) == 8, "anira_tensor is frozen");
 static_assert(sizeof(anira_sync_token) == 24 && sizeof(anira_memory_handle) == 24,
               "the token and the handle are frozen at 24 bytes");
@@ -44,15 +47,16 @@ static_assert(ANIRA_PHASE_RESET == 7 && ANIRA_PHASE_UNPREPARE == 8,
 static_assert(ANIRA_PHASE_INIT == 9 && ANIRA_PHASE_LOAD == 10 && ANIRA_PHASE_UNLOAD == 11,
               "init, load and unload appended");
 // anira/abi/lifecycle.h: the two records both descriptors share, and the bits of a prepare and
-// of an engine call, bit 0 of their words (one assertion each: the operands of a joined one
-// would read as the same expression).
+// of an engine call (one assertion each: the operands of a joined one would read as the same
+// expression); the own executor is bit 2 of a prepare's word and bit 0 of a call's.
 constexpr uint32_t k_bit0 = 1u;
 static_assert(std::is_same_v<decltype(anira_prepare_info::flags), uint32_t>,
               "the shared prepare record's flags");
 static_assert(std::is_same_v<decltype(anira_init_info::num_threads), uint32_t>,
               "the shared init record's thread count");
 static_assert(ANIRA_PREPARE_EXCLUSIVE == k_bit0, "the exclusive bit of a prepare");
-static_assert(ANIRA_ENGINE_CALL_EXCLUSIVE == k_bit0, "the exclusive bit of an engine call");
+static_assert(ANIRA_PREPARE_OWN_EXECUTOR == (k_bit0 << 2), "the own-executor bit of a prepare");
+static_assert(ANIRA_ENGINE_CALL_OWN_EXECUTOR == k_bit0, "the own-executor bit of an engine call");
 static_assert(ANIRA_ENGINE_FLAG_STATE_ALIAS == (k_bit0 << 3), "the fourth engine promise");
 // anira/abi/processor.h: the processor context is frozen at 64 bytes, eight scalars and four
 // pointer slots (the frame, the pair's two ids and a reserved one), and travels by value like the
@@ -154,7 +158,7 @@ static_assert(std::is_same_v<decltype(anira_plan_info::engine_flags), uint32_t>,
             : 0;
     checks += processor.reset == nullptr && processor.unprepare == nullptr ? 1 : 0;
     checks += info.struct_size == sizeof(anira_prepare_info) && info.handler == nullptr &&
-                      info.num_entries == 0U && info.flags == 0U
+                      info.num_entries == 0U && info.flags == 0U && info.reserved == 0U
                   ? 1
                   : 0;
     checks +=

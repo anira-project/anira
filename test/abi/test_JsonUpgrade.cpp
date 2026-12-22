@@ -127,7 +127,8 @@ TEST(AbiJsonUpgrade, SimpleGainUpgrades) {
     EXPECT_DOUBLE_EQ(legacy->hard()->m_budget_ms, 5.0);
     EXPECT_EQ(legacy->hard()->m_warmup, ANIRA_WARMUP_FIXED);
     EXPECT_EQ(legacy->hard()->m_warmup_iterations, 1u);
-    EXPECT_DOUBLE_EQ(legacy->hard()->m_wait_ratio, 0.0);
+    EXPECT_DOUBLE_EQ(legacy->hard()->m_driver_ratio, ANIRA_DRIVER_RATIO_AUTO)
+        << "no blocking_ratio in the file: the contract's default";
     EXPECT_EQ(legacy->hard()->m_host_block_max, 0u) << "no host blocks: the host patches them";
     anira_contract_destroy(legacy);
     legacy = nullptr;
@@ -186,8 +187,36 @@ TEST(AbiJsonUpgrade, RaveShapedDocument) {
     EXPECT_EQ(anira_contract_get_kind(contract), ANIRA_CONTRACT_HARD);
     EXPECT_DOUBLE_EQ(contract->hard()->m_budget_ms, 42.66);
     EXPECT_EQ(contract->hard()->m_warmup_iterations, 5u);
-    EXPECT_DOUBLE_EQ(contract->hard()->m_wait_ratio, 0.5);
+    EXPECT_DOUBLE_EQ(contract->hard()->m_driver_ratio, 0.5);
     anira_contract_destroy(contract);
+}
+
+// A version 2 document that names no wait strategy keeps 2.x's, spin_backoff, as the 2.x shim's
+// ContextConfig does; a version 3 context file without the key reads the platform's default,
+// blocking natively (#302).
+TEST(AbiJsonUpgrade, AVersion2DocumentKeepsTheSpinBackoffDefault) {
+    const auto wait_of = [](const char* document, anira_status expected) {
+        anira_context_config* context_config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(
+            anira_context_config_from_json(document, std::strlen(document), &context_config, &err),
+            expected)
+            << err.message;
+        anira_wait_strategy wait = ANIRA_WAIT_STRATEGY_FORCE32;
+        if (context_config != nullptr) { wait = context_config->m_wait; }
+        anira_context_config_destroy(context_config);
+        return wait;
+    };
+    EXPECT_EQ(wait_of(R"({"context_config": {"num_threads": 2}})", ANIRA_SUCCESS_UPGRADED),
+              ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(
+        wait_of(R"({"inference_config": {"max_inference_time": 2.5}})", ANIRA_SUCCESS_UPGRADED),
+        ANIRA_WAIT_SPIN_BACKOFF)
+        << "a document with only inference_config";
+    EXPECT_EQ(
+        wait_of(R"({"context_config": {"wait_strategy": "blocking"}})", ANIRA_SUCCESS_UPGRADED),
+        ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(wait_of(R"({"num_threads": 2})", ANIRA_OK), ANIRA_WAIT_BLOCKING);
 }
 
 TEST(AbiJsonUpgrade, HybridShapedDocumentUsesThePerChannelWindow) {

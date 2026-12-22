@@ -20,8 +20,10 @@ export type ScopeEnv = {
 /**
  * A JavaScript processor: one method per phase it takes part in. Each runs in the scope that runs
  * that phase of the C call: the audio worklet for `preProcess`, `postProcess` and `reset` under a
- * Hard contract, an inference Worker for `beforeInference` and `afterInference`, the main thread
- * for `init`, `prepare`, `unprepare` and `release`. The pointers are into the shared memory: `ctx`
+ * Hard contract, an inference Worker for `beforeInference` and `afterInference` (under inline
+ * execution the audio worklet, and the main thread for the warm-up pass inside `prepare`: define
+ * such a processor in both scopes), the main thread for `init`, `prepare`,
+ * `unprepare` and `release`. The pointers are into the shared memory: `ctx`
  * an `anira_processor_ctx` (`layout`), `prepared` what this handler's `prepare` stored in its
  * `outPrepared` slot. A method returns an `anira_status` (nothing is `ANIRA_OK`); one that throws
  * fails its call (the C trampoline catches it and reports it on the console). A processor without

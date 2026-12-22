@@ -180,8 +180,9 @@ typedef struct anira_edge_info {
  * and kept while a context or a handler's session lives (natively the pool starts at a
  * session's prepare); a Worker enters its loop only once the main thread yields, which a
  * prepare that warms up needs (anira_em_inference_threads_in_loop, Context.ready() of
- * the web package); ANIRA_WAIT_BLOCKING and ANIRA_LOG_DRAIN_THREAD are coerced to
- * SPIN_BACKOFF and MANUAL with a warning.
+ * the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is
+ * SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a
+ * warning.
  * @param config The context config; copied, destroyable right after.
  * @param out Receives the handle on success.
  * @param err Nullable.

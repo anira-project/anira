@@ -82,33 +82,50 @@ table second, so every index a thread can select has a slot in the table the dri
 Threads
 -------
 
-- **The driver thread** is the host's. anira never blocks it unless the host calls a ``_wait``
-  twin: the bare Hard entries are ``ANIRA_NONBLOCKING`` and talk to the inference threads through
-  lock-free queues and atomics.
+- **The driver thread** is the host's. The bare Hard entries are ``ANIRA_NONBLOCKING`` and talk to
+  the inference threads through lock-free queues and atomics. anira makes the driver thread wait
+  only where the host asks for it: a ``_wait`` twin, and ``process`` / ``pop_data`` under a
+  ``driver_ratio`` above 0, which wait that share of the block for its inference
+  (:ref:`usage-ratio-wait`). Under the context's default ``ANIRA_WAIT_BLOCKING`` a call that
+  submits inferences also wakes the inference threads asleep on the job queue, once, with a system
+  call (on Apple platforms one ``semaphore_signal`` per thread woken); under
+  ``ANIRA_WAIT_SPIN_BACKOFF`` it makes none.
 - **The inference threads** are the core's pool: one per process for every handler of this copy of
   anira, sized by the first context (``ANIRA_THREADS_AUTO``: half the hardware threads, at least
   one; a later context can shrink it, never grow it), built with the first handler (its threads
   start at the first prepare) and joined when the last handler is destroyed. A host may bring
-  its own (``anira_inference_thread_create``) instead. On the web the pool's threads are Wasm
-  Workers (:doc:`web-api/architecture`).
+  its own (``anira_inference_thread_create``) instead. Natively they run at real-time priority
+  where the system grants it, on macOS and iOS under the Mach time-constraint policy
+  (:ref:`usage-thread-scheduling`). On the web the pool's threads are Wasm Workers
+  (:doc:`web-api/architecture`).
 - **The log drain thread** (``anira-log``, low priority) delivers the real-time log records,
   natively by default; under ``ANIRA_LOG_DRAIN_MANUAL`` and on the web the host pumps
   ``anira_drain_log`` instead (:doc:`logging`).
 
 How an idle inference thread waits is the context's wait strategy (``context.threads(n, wait)``,
-``anira_context_config_set_threads``):
+``anira_context_config_set_threads``), and only that: how the driver thread waits for a result is
+the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
 
-- ``ANIRA_WAIT_SPIN_BACKOFF`` (the default) polls the job queue with an exponential backoff, a
-  short hot spin, then a yield and sleep loop of about 100 µs: the lowest pickup latency when work
-  arrives within microseconds of the thread going idle, at the cost of wake-ups while idle.
-- ``ANIRA_WAIT_BLOCKING`` blocks on the queue's semaphore, which an enqueue signals when a thread
-  sleeps (one bounded, non-blocking signal on the submitting thread, the kind audio servers issue
-  every cycle): no idle CPU.
+- ``ANIRA_WAIT_BLOCKING`` (the default natively) spins through the backoff schedule's immediate
+  and paused looks (:ref:`usage-backoff`; a few microseconds, no sleep), then sleeps on the job
+  queue's semaphore, which counts the jobs: a call that submits jobs wakes the threads asleep there
+  once (one bounded, non-blocking signal, a system call on the submitting thread, on Apple
+  platforms one ``semaphore_signal`` per thread woken, the kind audio servers issue every cycle,
+  outside RealtimeSanitizer's scope), and a job that comes right behind
+  the last one is taken in the spin. Almost no idle CPU (a wake-up
+  every 5 ms that looks for a stop). The driver thread's ``BLOCKING`` wait for a result is the same
+  wait: the spin on the result's completion word, then its semaphore.
+- ``ANIRA_WAIT_SPIN_BACKOFF`` (the default on WebAssembly) polls the job queue with the backoff:
+  the same spin, then sleeps from 10 µs doubling to 100 µs: a submit signals nothing, so the
+  driver thread makes no system call, at the cost of wake-ups while idle. On Windows, where a
+  sleep would end at the next tick of the system's timer (15.6 ms), each inference thread sleeps
+  on a high-resolution timer of its own (Windows 10 1803 and later), which ends within about half
+  a millisecond of the sleep's time.
 
-For models whose inference dominates the round trip the two have the same throughput: choose
-``BLOCKING`` to remove the idle CPU and power, ``SPIN_BACKOFF`` when sub-microsecond pickup
-matters. On WebAssembly an idle Worker parks on the core's wake word under either strategy
-(``BLOCKING`` is coerced to ``SPIN_BACKOFF`` with a warning).
+For models whose inference dominates the round trip the two have the same throughput:
+``BLOCKING`` removes the idle CPU and power; choose ``SPIN_BACKOFF`` to keep the driver thread
+free of system calls. On WebAssembly an idle Worker parks on the core's wake word under either
+strategy (a ``BLOCKING`` that is set is coerced to ``SPIN_BACKOFF`` with a warning).
 
 Instances and dispatch
 ----------------------
@@ -163,7 +180,11 @@ with run-time state; a load shares only what is immutable during a run:
        process-wide weight cache (a workspace and an unpacked copy of the weights per executor), and
        every call runs inline on the inference thread
 
-Each engine makes the executors of the shared instances at load and one more for an exclusive
-handler at its prepare, and runs one inference over its own scratch on every executor it makes, so
-none is handed out cold. A registered engine should draw the same line between its ``Loaded`` and
-its ``Prepared`` (:doc:`custom_engines`).
+Each engine makes the executors of the shared instances at load and one more for a handler whose
+prepare asks for an executor of its own (``ANIRA_PREPARE_OWN_EXECUTOR``: a stateful handler
+in this release, beside ``ANIRA_PREPARE_EXCLUSIVE``, which says only that its inferences run one at
+a time and in order with a reset at every stream start), never one of the shared instances; a call
+carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` runs on it, every other call on the shared instance it
+names. Each runs one inference over its own scratch on every executor it makes, so none is handed
+out cold. A registered engine should draw the same line between its ``Loaded`` and its
+``Prepared`` (:doc:`custom_engines`).
