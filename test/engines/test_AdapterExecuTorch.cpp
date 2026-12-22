@@ -399,4 +399,30 @@ TEST(AdapterExecuTorch, TheEngineInitLeavesTheRuntimesThreadPoolWithoutWorkers) 
         << "the calling thread alone, no worker threads";
 }
 
+// An ExecuTorch method runs at or below the bound its export planned (the double variant's:
+// [1, 1, 65536]): a template without a bound on an axis (an unbounded Time extent) is
+// NOT_SUPPORTED at prepare, naming the engine, the slot, the axis and the export's bound. One
+// above the bound is CONFIG (TheMethodMetasPlannedBoundsAreTheCheck).
+TEST(AdapterExecuTorch, AnUnboundedTemplateIsRefusedNamingTheExportsBound) {
+    Model model = anira_test::variant_gain_double_record(ANIRA_ENGINE_EXECUTORCH,
+                                                         "pte",
+                                                         anira_test::k_call_min,
+                                                         anira_test::k_call_max);
+    for (anira::engine::TensorInfo* tensor : {&model.m_inputs[0], &model.m_outputs[0]}) {
+        tensor->m_dims[2] = -1;
+        tensor->m_num_elements = 0;
+    }
+    try {
+        executorch_adapter()->prepare(model);
+        FAIL() << "an unbounded template loaded";
+    } catch (const anira::StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_NOT_SUPPORTED);
+        const std::string message = error.what();
+        EXPECT_NE(message.find("executorch: input slot 0: the template has no bound on axis 2"),
+                  std::string::npos)
+            << message;
+        EXPECT_NE(message.find("the export plans 65536 there"), std::string::npos) << message;
+    }
+}
+
 #endif  // USE_EXECUTORCH

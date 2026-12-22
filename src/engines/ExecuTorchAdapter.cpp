@@ -6,12 +6,16 @@
  * method's inputs and outputs by position (the method meta carries no tensor names) and
  * checked against its tensor metas at load (the meta reports the planned upper bound of every
  * axis and marks no axis dynamic, so an extent at or below the bound matches), and every slot
- * handed over by the memory plan's rule: the executor keeps one tensor per input slot and
- * re-points its data at the descriptor's memory per call, which set_input aliases for an input
- * the plan leaves out and copies into the plan's memory for a planned one (the one copy, the
- * runtime's); an output the plan leaves out is bound to the descriptor's memory per call
- * (set_output_data_ptr) where the slot holds the output's capacity, and a planned one is
- * copied out of the plan's memory into the descriptor's. The XNNPACK
+ * handed over by the memory plan's rule, at the extents its descriptor carries (a Time extent
+ * up to the template's, which the export's planned bound caps, ANIRA_ENGINE_FLAG_DYNAMIC_TIME:
+ * CallSlot): the executor keeps one tensor per input slot, re-points its data at the
+ * descriptor's memory per call and resizes it in place to the call's extents (within the
+ * template it was made at), which set_input aliases for an input the plan leaves out and copies
+ * into the plan's memory for a planned one (the one copy, the runtime's); an output the plan
+ * leaves out is bound to the descriptor's memory per call (set_output_data_ptr) where the call's
+ * memory holds the output's capacity, and a planned one is copied out of the plan's memory into
+ * the descriptor's. A template without a bound (an unbounded Time extent) is refused at load: a
+ * method runs at or below the bound its export planned. The XNNPACK
  * delegate of every method is loaded with its runtime options set to no shared workspace and
  * no weight cache (the process-wide mutexes the prebuilt runtime otherwise takes around every
  * call), and it captures its thread pool at that load under NoThreadPoolGuard, so every call
@@ -37,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -68,6 +73,7 @@
 #include "executorch/runtime/core/error.h"
 #include "executorch/runtime/core/evalue.h"
 #include "executorch/runtime/core/exec_aten/exec_aten.h"
+#include "executorch/runtime/core/exec_aten/util/tensor_util.h"
 #include "executorch/runtime/core/result.h"
 #include "executorch/runtime/core/span.h"
 #include "executorch/runtime/core/tag.h"
@@ -414,20 +420,26 @@ public:
     /// unplanned output whose slot holds its capacity, COPY with the reason else.
     Loaded::SlotEdge slot_edge(bool is_input, size_t slot) const noexcept;
 
-    /// The FIXED warm-up of the record over the executor's own blocks (zeros); a failing
-    /// execute is StatusError(ANIRA_ERROR_ENGINE) with the error named.
+    /// The FIXED warm-up of the record over the executor's own blocks (zeros) at the template
+    /// (the plan holds the bound from the load on: no length asks for more afterwards); a
+    /// failing execute is StatusError(ANIRA_ERROR_ENGINE) with the error named.
     void warm_up(uint32_t iterations) override;
 
-    /// One inference over the context's descriptors: ANIRA_ERROR_INVALID_ARGUMENT for a
-    /// descriptor this adapter cannot hand the engine, ANIRA_ERROR_ENGINE for a failing
-    /// execute or a result of another shape than the record's.
+    /// One inference over the context's descriptors, each at the extents it carries:
+    /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
+    /// ANIRA_ERROR_ENGINE for a failing execute or a result of another size than its
+    /// descriptor.
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
 private:
-    /// Re-points every input tensor at its descriptor's memory, binds every unplanned output
-    /// (the slot's memory, or the executor's block of the output's capacity), executes, and
-    /// copies every result that did not land in its descriptor's memory; throws StatusError.
+    /// Re-points every input tensor at its descriptor's memory and resizes it to the call's
+    /// extents, binds every unplanned output (the call's memory where it holds the output's
+    /// capacity, else the executor's block of it), executes, and copies every result that did
+    /// not land in its descriptor's memory; throws StatusError.
     void run(const anira_engine_ctx& ctx);
+    /// Re-points input slot `slot`'s kept tensor at `data` and resizes it to `dims` where its
+    /// element count differs (in place, within the template it was made at).
+    void point_input(size_t slot, void* data, std::span<const int64_t> dims);
     /// Whether the plan owns each tensor of a side, and an output's capacity (its meta's bytes,
     /// the planned upper bound), from the method's meta.
     std::vector<bool> planned(bool is_input);
@@ -444,20 +456,21 @@ private:
 
     std::vector<ChunkBlock> m_input_blocks;  ///< per input slot: the executor's own memory
     /// Per input slot: kept, re-pointed per call at the descriptor's memory (TensorImpl's data,
-    /// no allocation).
+    /// no allocation) and resized to the call's extents in place.
     std::vector<executorch::extension::TensorPtr> m_input_tensors;
     std::vector<executorch::runtime::EValue> m_input_values;  ///< the reusable argument list,
                                                               ///< in the method's order
-    std::vector<size_t> m_input_elements;
-    std::vector<anira_dtype> m_input_dtypes;  ///< per input slot: the record's dtype
-    std::vector<bool> m_input_planned;        ///< per input slot: set_input copies into the plan
-    std::vector<size_t> m_result_of_slot;     ///< per output slot: the result's index
-    std::vector<size_t> m_output_elements;
-    std::vector<anira_dtype> m_output_dtypes;
-    std::vector<bool> m_output_planned;  ///< per output slot: the plan owns the result
-    /// Per output slot the plan leaves out: whether the slot holds the output's capacity (bound
-    /// in place), the executor's block of that capacity and the kept tensor set_output takes.
+    std::vector<CallSlot> m_input_slots;                      ///< per input slot: the call's memory
+    std::vector<bool> m_input_planned;     ///< per input slot: set_input copies into the plan
+    std::vector<size_t> m_result_of_slot;  ///< per output slot: the result's index
+    std::vector<CallSlot> m_output_slots;  ///< per output slot: the call's memory
+    std::vector<CallSlot::Memory> m_output_memory;  ///< per output slot: this call's
+    std::vector<bool> m_output_planned;             ///< per output slot: the plan owns the result
+    /// Per output slot the plan leaves out: whether the template's slot holds the output's
+    /// capacity (its edge), the capacity a call's memory must hold to be bound in place, the
+    /// executor's block of that capacity and the kept tensor set_output takes.
     std::vector<bool> m_output_bindable;
+    std::vector<size_t> m_output_capacity;
     std::vector<ChunkBlock> m_output_blocks;
     std::vector<executorch::extension::TensorPtr> m_output_tensors;
 };
@@ -592,46 +605,45 @@ void Instance::bind(const Model& model,
     m_input_blocks.clear();
     m_input_tensors.clear();
     m_input_values.clear();
-    m_input_elements.clear();
-    m_input_dtypes.clear();
+    m_input_slots.clear();
     m_input_planned.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         const TensorInfo& tensor = model.m_inputs[slot];
         std::vector<executorch::aten::SizesType> sizes(tensor.m_dims.begin(), tensor.m_dims.end());
-        m_input_blocks.emplace_back(host_chunk_storage(),
-                                    tensor.m_num_elements * tensor_run::dtype_size(tensor.m_dtype),
-                                    Loaded::k_default_buffer_alignment);
+        m_input_blocks.emplace_back(
+            host_chunk_storage(),
+            tensor.template_elements() * tensor_run::dtype_size(tensor.m_dtype),
+            Loaded::k_default_buffer_alignment);
         m_input_tensors.push_back(
             executorch::extension::from_blob(m_input_blocks.back().data(),
                                              std::move(sizes),
                                              executorch_type_of(tensor.m_dtype)));
         m_input_values.emplace_back(*m_input_tensors.back());
-        m_input_elements.push_back(tensor.m_num_elements);
-        m_input_dtypes.push_back(tensor.m_dtype);
+        m_input_slots.emplace_back(tensor, k_engine, "input", slot);
         m_input_planned.push_back(inputs[slot].m_index >= inputs_planned.size() ||
                                   inputs_planned[inputs[slot].m_index]);
     }
     m_result_of_slot.clear();
-    m_output_elements.clear();
-    m_output_dtypes.clear();
+    m_output_slots.clear();
     m_output_planned.clear();
     m_output_bindable.clear();
+    m_output_capacity.clear();
     m_output_blocks.clear();
     m_output_tensors.clear();
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         const TensorInfo& tensor = model.m_outputs[slot];
         const size_t index = outputs[slot].m_index;
-        const size_t bytes = tensor.m_num_elements * tensor_run::dtype_size(tensor.m_dtype);
+        const size_t bytes = tensor.template_elements() * tensor_run::dtype_size(tensor.m_dtype);
         m_result_of_slot.push_back(index);
-        m_output_elements.push_back(tensor.m_num_elements);
-        m_output_dtypes.push_back(tensor.m_dtype);
+        m_output_slots.emplace_back(tensor, k_engine, "output", slot);
         const bool is_planned = index >= outputs_planned.size() || outputs_planned[index];
         m_output_planned.push_back(is_planned);
         // An output the plan leaves out has no memory until set_output gives it some: a block of
         // the output's capacity (the runtime refuses a smaller one), its memory until a call
-        // binds the slot's; the slot is bound in place when it holds that capacity.
+        // binds the slot's; a call's memory is bound in place when it holds that capacity.
         const size_t capacity = index < capacities.size() ? capacities[index] : 0;
         m_output_bindable.push_back(!is_planned && capacity <= bytes);
+        m_output_capacity.push_back(capacity);
         if (is_planned) {
             m_output_blocks.emplace_back();
             m_output_tensors.emplace_back();
@@ -643,6 +655,7 @@ void Instance::bind(const Model& model,
                                      Loaded::k_default_buffer_alignment);
         m_output_tensors.push_back(executorch::extension::from_blob(
             m_output_blocks.back().data(),
+            // NOLINTNEXTLINE(clang-analyzer-core.DivideZero) every dtype carries() takes is bytes
             {static_cast<executorch::aten::SizesType>(capacity / element)},
             executorch_type_of(tensor.m_dtype)));
         executorch_check(m_module->set_output(m_method, *m_output_tensors.back(), index),
@@ -650,6 +663,19 @@ void Instance::bind(const Model& model,
                          ANIRA_ERROR_MODEL_LOAD,
                          m_shared->m_where);
     }
+    m_output_memory.assign(outputs.size(), CallSlot::Memory{});
+}
+
+void Instance::point_input(size_t slot, void* data, std::span<const int64_t> dims) {
+    const executorch::extension::TensorPtr& tensor = m_input_tensors[slot];
+    tensor->unsafeGetTensorImpl()->set_data(data);
+    size_t elements = 1;
+    for (const int64_t extent : dims) { elements *= static_cast<size_t>(extent); }
+    if (std::cmp_equal(tensor->numel(), elements)) { return; }
+    executorch_check(executorch::runtime::resize_tensor(
+                         *tensor,
+                         executorch::aten::ArrayRef<int64_t>(dims.data(), dims.size())),
+                     "resize_tensor (input)");
 }
 
 void Instance::warm_up(uint32_t iterations) {
@@ -661,48 +687,32 @@ void Instance::warm_up(uint32_t iterations) {
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {
-    if (ctx.inputs == nullptr || ctx.outputs == nullptr ||
-        ctx.num_inputs != m_input_elements.size() || ctx.num_outputs != m_result_of_slot.size()) {
+    if (ctx.inputs == nullptr || ctx.outputs == nullptr || ctx.num_inputs != m_input_slots.size() ||
+        ctx.num_outputs != m_result_of_slot.size()) {
         throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
                           std::string(k_engine) + ": the context carries " +
                               std::to_string(ctx.num_inputs) + " inputs and " +
                               std::to_string(ctx.num_outputs) + " outputs for a model of " +
-                              std::to_string(m_input_elements.size()) + " and " +
+                              std::to_string(m_input_slots.size()) + " and " +
                               std::to_string(m_result_of_slot.size()));
     }
-    const auto packed = [](const anira_tensor& tensor,
-                           anira_dtype dtype,
-                           size_t elements,
-                           const char* side,
-                           size_t slot) {
-        void* data = host_packed(tensor, dtype, elements);
-        if (data == nullptr) {
-            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                              std::string(k_engine) + ": " + side + " slot " +
-                                  std::to_string(slot) + " is not a packed " +
-                                  capi::dtype_word(dtype) + " host block of " +
-                                  std::to_string(elements) + " elements");
-        }
-        return data;
-    };
-    // In: every kept input tensor re-pointed at its descriptor's memory, which set_input
-    // aliases for an input the plan leaves out and copies into the plan's memory for a planned
-    // one (the runtime's copy, not the adapter's: nothing counted).
-    for (size_t slot = 0; slot < m_input_elements.size(); ++slot) {
-        void* data =
-            packed(ctx.inputs[slot], m_input_dtypes[slot], m_input_elements[slot], "input", slot);
-        m_input_tensors[slot]->unsafeGetTensorImpl()->set_data(data);
+    // In: every kept input tensor re-pointed at its descriptor's memory at the call's extents,
+    // which set_input aliases for an input the plan leaves out and copies into the plan's memory
+    // for a planned one (the runtime's copy, not the adapter's: nothing counted).
+    for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
+        const CallSlot::Memory memory = m_input_slots[slot].memory_of(ctx.inputs[slot]);
+        point_input(slot, memory.m_data, memory.m_dims);
     }
-    // Out: every output the plan leaves out bound to the slot's memory where it holds the
-    // output's capacity, else to the executor's block.
+    // Out: every slot's memory at the call's extents; every output the plan leaves out bound to
+    // it where it holds the output's capacity, else to the executor's block.
     for (size_t slot = 0; slot < m_result_of_slot.size(); ++slot) {
+        m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
         if (m_output_planned[slot]) { continue; }
-        void* target = m_output_bindable[slot] ? packed(ctx.outputs[slot],
-                                                        m_output_dtypes[slot],
-                                                        m_output_elements[slot],
-                                                        "output",
-                                                        slot)
-                                               : m_output_blocks[slot].data();
+        const CallSlot::Memory& memory = m_output_memory[slot];
+        const size_t bytes =
+            memory.m_elements * tensor_run::dtype_size(m_output_slots[slot].record().m_dtype);
+        void* target =
+            m_output_capacity[slot] <= bytes ? memory.m_data : m_output_blocks[slot].data();
         m_output_tensors[slot]->unsafeGetTensorImpl()->set_data(target);
         executorch_check(
             m_module->set_output(m_method, *m_output_tensors[slot], m_result_of_slot[slot]),
@@ -728,22 +738,22 @@ void Instance::run(const anira_engine_ctx& ctx) {
                                   " of " + std::to_string(outputs.size()) + ")");
         }
         const executorch::aten::Tensor& tensor = outputs[index].toTensor();
-        const anira_dtype dtype = m_output_dtypes[slot];
+        const CallSlot::Memory& memory = m_output_memory[slot];
+        const anira_dtype dtype = m_output_slots[slot].record().m_dtype;
         if (tensor.scalar_type() != executorch_type_of(dtype) ||
-            std::cmp_not_equal(tensor.numel(), m_output_elements[slot])) {
+            std::cmp_not_equal(tensor.numel(), memory.m_elements)) {
             throw StatusError(ANIRA_ERROR_ENGINE,
                               std::string(k_engine) + ": output slot " + std::to_string(slot) +
                                   ": the method returned " + std::to_string(tensor.numel()) +
                                   " elements of scalar type " +
                                   std::to_string(static_cast<int>(tensor.scalar_type())) +
-                                  " for the spec's " + std::to_string(m_output_elements[slot]) +
-                                  " " + capi::dtype_word(dtype) + " elements");
+                                  " for the call's " + std::to_string(memory.m_elements) + " " +
+                                  capi::dtype_word(dtype) + " elements");
         }
-        void* data = packed(ctx.outputs[slot], dtype, m_output_elements[slot], "output", slot);
-        if (tensor.const_data_ptr() == data) { continue; }
-        std::memcpy(data,
+        if (tensor.const_data_ptr() == memory.m_data) { continue; }
+        std::memcpy(memory.m_data,
                     tensor.const_data_ptr(),
-                    m_output_elements[slot] * tensor_run::dtype_size(dtype));
+                    memory.m_elements * tensor_run::dtype_size(dtype));
         count_copy_out();
     }
 }
@@ -895,6 +905,10 @@ protected:
                                       ExtentRule::UpperBound,
                                       k_engine,
                                       "output");
+        // A method runs at or below the bound its export planned: a template without one (an
+        // unbounded Time extent) cannot be served.
+        require_bounded(model.m_inputs, inputs, m_input_bindings, "input");
+        require_bounded(model.m_outputs, outputs, m_output_bindings, "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
         m_input_edges.clear();
         m_output_edges.clear();
@@ -921,6 +935,32 @@ protected:
     }
 
 private:
+    /// StatusError(ANIRA_ERROR_NOT_SUPPORTED) naming the engine, the slot and the export's
+    /// planned bound for a slot whose template has an axis without a positive extent (an
+    /// unbounded Time extent).
+    static void require_bounded(const std::vector<TensorInfo>& slots,
+                                const std::vector<EngineTensor>& tensors,
+                                const std::vector<SlotBinding>& bindings,
+                                const char* side) {
+        for (size_t slot = 0; slot < slots.size() && slot < bindings.size(); ++slot) {
+            const std::vector<int64_t>& dims = slots[slot].m_dims;
+            for (size_t axis = 0; axis < dims.size(); ++axis) {
+                if (dims[axis] > 0) { continue; }
+                const EngineTensor& tensor = tensors[bindings[slot].m_index];
+                const std::string planned = axis < tensor.m_dims.size()
+                                                ? std::to_string(tensor.m_dims[axis])
+                                                : std::string("no extent");
+                throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                                  std::string(k_engine) + ": " + side + " slot " +
+                                      std::to_string(slot) +
+                                      ": the template has no bound on axis " +
+                                      std::to_string(axis) + ", and the export plans " + planned +
+                                      " there: an ExecuTorch method runs at or below the bound "
+                                      "its export planned, so the window needs a maximum");
+            }
+        }
+    }
+
     std::shared_ptr<const SharedProgram> m_shared;  ///< freed with the last executor over it
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
