@@ -60,10 +60,11 @@ inline constexpr float k_weight = 2.0F;
 
 /// The legal range of the bounded template: its smallest and largest window. The three extents of
 /// the record are P3's (the digest's probe of ONNX Runtime 1.26 in Python): the smallest, one in
-/// the middle and the largest.
-inline constexpr int64_t k_min = 37;
+/// the middle and the largest (the per-call cases' range, anira_test::k_call_min and
+/// k_call_max).
+inline constexpr int64_t k_min = anira_test::k_call_min;
 inline constexpr int64_t k_mid = 512;
-inline constexpr int64_t k_max = 4096;
+inline constexpr int64_t k_max = anira_test::k_call_max;
 inline constexpr std::array<int64_t, 3> k_record_extents{k_mid, k_min, k_max};
 
 /// Legal lengths inside [k_min, k_max] that no warm-up runs: "any legal length" (D33). k_mid is
@@ -147,6 +148,8 @@ struct ExtentRecord {
     /// Unbounded: the first call at k_min, k_mid and k_max (in that order, no warm-up), and a
     /// call when each runs again.
     std::array<CallCost, 3> m_first{};
+    /// After creation (probe_first_call): the first call at k_max after the runner's own warm-up.
+    CallCost m_first_call;
     CallCost m_again;
 };
 
@@ -275,13 +278,13 @@ inline ExtentRecord probe_after_creation(ExtentRunner& runner) {
     return record;
 }
 
-/// The first call after creation at k_max, counted (m_first[2]), then k_fixed_calls more at it,
+/// The first call after creation at k_max, counted (m_first_call), then k_fixed_calls more at it,
 /// counted as steady: what a fixed record's runner asks of its executor's own warm-up.
 inline ExtentRecord probe_first_call(ExtentRunner& runner) {
     ExtentRecord record;
     AlignedFloats input;
     AlignedFloats output;
-    call(runner, k_max, input, output, record, &record.m_first[2]);
+    call(runner, k_max, input, output, record, &record.m_first_call);
     for (int n = 0; n < k_fixed_calls; ++n) {
         call(runner, k_max, input, output, record, &record.m_steady);
     }

@@ -38,16 +38,16 @@ bool Model::operator==(const Model& other) const {
 }
 
 bool Model::time_varies() const noexcept {
-    const auto varies = [](const TensorInfo& tensor) { return engine::time_varies(tensor); };
+    const auto varies = [](const TensorInfo& tensor) { return tensor.time_varies(); };
     return std::ranges::any_of(m_inputs, varies) || std::ranges::any_of(m_outputs, varies);
 }
 
 // ---- Call extents ---------------------------------------------------------------------------
 
-bool time_varies(const TensorInfo& tensor) noexcept {
+bool TensorInfo::time_varies() const noexcept {
     // A smallest extent below 1 is 1 (call_extents reads it so).
-    return tensor.m_time.has_value() && tensor.m_time->m_index < tensor.m_dims.size() &&
-           std::max<int64_t>(tensor.m_time->m_min, 1) < tensor.m_dims[tensor.m_time->m_index];
+    return m_time.has_value() && m_time->m_index < m_dims.size() &&
+           std::max<int64_t>(m_time->m_min, 1) < m_dims[m_time->m_index];
 }
 
 size_t call_extents(const TensorInfo& slot,
@@ -56,19 +56,20 @@ size_t call_extents(const TensorInfo& slot,
     if (dims.size() < slot.m_dims.size()) { return 0; }
     const size_t elements = anira_tensor_num_elements(&call);
     if (elements == 0) { return 0; }
+    // The template's element count, from its own extents (every one positive: an unbounded or
+    // empty extent fits no call), so the dims handed on always multiply to the call's count.
+    size_t count = 1;
+    for (const int64_t extent : slot.m_dims) {
+        if (extent <= 0 || count > SIZE_MAX / static_cast<size_t>(extent)) { return 0; }
+        count *= static_cast<size_t>(extent);
+    }
     std::ranges::copy(slot.m_dims, dims.begin());
-    if (elements == slot.m_num_elements) { return elements; }
+    if (elements == count) { return elements; }
     if (!slot.m_time.has_value() || slot.m_time->m_index >= slot.m_dims.size()) { return 0; }
     const size_t index = slot.m_time->m_index;
     const int64_t largest = slot.m_dims[index];
-    if (largest <= 0) { return 0; }
     // The product of the other extents, which a call never changes.
-    size_t others = 1;
-    for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
-        if (axis == index) { continue; }
-        if (slot.m_dims[axis] <= 0) { return 0; }
-        others *= static_cast<size_t>(slot.m_dims[axis]);
-    }
+    const size_t others = count / static_cast<size_t>(largest);
     if (elements % others != 0) { return 0; }
     const auto extent = static_cast<int64_t>(elements / others);
     if (extent < std::max<int64_t>(slot.m_time->m_min, 1) || extent > largest) { return 0; }
@@ -94,10 +95,10 @@ std::string call_extents_refusal(const char* engine,
     std::string message = std::string(engine) + ": " + side + " slot " + std::to_string(slot) +
                           " carries " + std::to_string(elements) + " elements, which its extents " +
                           extents + " do not give";
-    if (tensor.m_time.has_value() && time_varies(tensor)) {
+    if (tensor.m_time.has_value() && tensor.time_varies()) {
         const TensorInfo::TimeAxis& time = *tensor.m_time;
         message += " for any Time extent (axis " + std::to_string(time.m_index) + ") from " +
-                   std::to_string(time.m_min) + " to " +
+                   std::to_string(std::max<int64_t>(time.m_min, 1)) + " to " +
                    std::to_string(tensor.m_dims[time.m_index]);
     }
     return message;
@@ -105,16 +106,25 @@ std::string call_extents_refusal(const char* engine,
 
 }  // namespace
 
-size_t SlotExtents::read(const anira_tensor& call,
-                         const char* engine,
-                         const char* side,
-                         size_t slot) {
+size_t SlotExtents::read(const anira_tensor& call) {
     const size_t elements = call_extents(*m_record, call, m_dims);
     if (elements == 0) {
         throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                          call_extents_refusal(engine, side, slot, *m_record, call));
+                          call_extents_refusal(m_engine, m_side, m_slot, *m_record, call));
     }
     return elements;
+}
+
+void* SlotExtents::packed_memory(const anira_tensor& call, size_t elements) const {
+    void* data = host_packed(call, m_record->m_dtype, elements);
+    if (data == nullptr) {
+        throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
+                          std::string(m_engine) + ": " + m_side + " slot " +
+                              std::to_string(m_slot) + " is not a packed " +
+                              capi::dtype_word(m_record->m_dtype) + " host block of " +
+                              std::to_string(elements) + " elements");
+    }
+    return data;
 }
 
 void warm_up_scratch(const TensorInfo& record,
@@ -123,7 +133,7 @@ void warm_up_scratch(const TensorInfo& record,
                      anira_tensor& tensor) {
     bytes.assign(record.m_num_elements * tensor_run::dtype_size(record.m_dtype), std::byte{0});
     std::vector<int64_t> dims = record.m_dims;
-    if (at_smallest && record.m_time.has_value() && time_varies(record)) {
+    if (at_smallest && record.m_time.has_value() && record.time_varies()) {
         dims[record.m_time->m_index] = std::max<int64_t>(record.m_time->m_min, 1);
     }
     anira_tensor_init_host(&tensor,

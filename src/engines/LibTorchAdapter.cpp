@@ -16,7 +16,6 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/lifecycle.h>
 #include <anira/abi/status.h>
-#include <anira/abi/tensor.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -315,14 +314,14 @@ void Instance::bind(const Model& model,
     m_output_extents.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_argument_of_slot.push_back(inputs[slot].m_index);
-        m_input_extents.emplace_back(model.m_inputs[slot]);
+        m_input_extents.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
         m_input_options.push_back(torch::TensorOptions()
                                       .dtype(torch_type_of(model.m_inputs[slot].m_dtype))
                                       .requires_grad(false));
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         m_result_of_slot.push_back(outputs[slot].m_index);
-        m_output_extents.emplace_back(model.m_outputs[slot]);
+        m_output_extents.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
     }
 }
 
@@ -341,19 +340,11 @@ c10::IValue Instance::execute(const anira_engine_ctx& ctx) {
     // this call: nothing is copied in, nothing is owned, and the pointers are read anew every
     // time.
     for (size_t slot = 0; slot < m_argument_of_slot.size(); ++slot) {
-        const size_t elements =
-            m_input_extents[slot].read(ctx.inputs[slot], k_engine, "input", slot);
-        const anira_dtype dtype = dtype_of(m_input_options[slot].dtype().toScalarType());
-        void* data = host_packed(ctx.inputs[slot], dtype, elements);
-        if (data == nullptr) {
-            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                              std::string(k_engine) + ": input slot " + std::to_string(slot) +
-                                  " is not a packed " + capi::dtype_word(dtype) +
-                                  " host block of " + std::to_string(elements) + " elements");
-        }
+        SlotExtents& extents = m_input_extents[slot];
+        const size_t elements = extents.read(ctx.inputs[slot]);
         m_inputs[m_argument_of_slot[slot]] =
-            torch::from_blob(data,
-                             c10::IntArrayRef(m_input_extents[slot].dims()),
+            torch::from_blob(extents.packed_memory(ctx.inputs[slot], elements),
+                             c10::IntArrayRef(extents.dims()),
                              m_input_options[slot]);
     }
     if (!m_method.has_value()) {
@@ -388,7 +379,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         // The output at the extent its descriptor carries (its time ratio's, for a call whose
         // Time extent is not the template's).
         SlotExtents& extents = m_output_extents[slot];
-        const size_t elements = extents.read(ctx.outputs[slot], k_engine, "output", slot);
+        const size_t elements = extents.read(ctx.outputs[slot]);
         const anira_dtype dtype = extents.record().m_dtype;
         if (tensor.scalar_type() != torch_type_of(dtype) ||
             std::cmp_not_equal(tensor.numel(), elements)) {
@@ -399,13 +390,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
                                   sizes_text(tensor.sizes()) + " for the call's engine dims " +
                                   sizes_text(c10::IntArrayRef(extents.dims())));
         }
-        void* data = host_packed(ctx.outputs[slot], dtype, elements);
-        if (data == nullptr) {
-            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                              std::string(k_engine) + ": output slot " + std::to_string(slot) +
-                                  " is not a packed " + capi::dtype_word(dtype) +
-                                  " host block of " + std::to_string(elements) + " elements");
-        }
+        void* data = extents.packed_memory(ctx.outputs[slot], elements);
         // The result is the engine's own tensor: one copy into the descriptor's memory,
         // straight when the result is contiguous, through a view over the memory else.
         if (tensor.is_contiguous()) {
@@ -428,65 +413,43 @@ static_assert(ExecutorLoaded::k_creation_warm_up > 0,
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0 || m_record == nullptr) { return; }
     const Model& model = *m_record;
-    // Scratch of the record's element counts and dtypes: zeros in, the results discarded. First
-    // at the template (the largest Time extent), at least the graph executor's two calls, then,
-    // for a record whose calls vary in length, at the smallest: once both ends ran, no length
-    // allocates more than a call at a steady one (#322).
-    std::vector<std::vector<std::byte>> input_scratch(m_argument_of_slot.size());
-    std::vector<std::vector<std::byte>> output_scratch(m_result_of_slot.size());
-    std::vector<anira_tensor> inputs(input_scratch.size());
-    std::vector<anira_tensor> outputs(output_scratch.size());
-    const auto describe = [&](bool at_smallest) {
-        for (size_t slot = 0; slot < inputs.size(); ++slot) {
-            warm_up_scratch(model.m_inputs[slot], at_smallest, input_scratch[slot], inputs[slot]);
-        }
-        for (size_t slot = 0; slot < outputs.size(); ++slot) {
-            warm_up_scratch(model.m_outputs[slot],
-                            at_smallest,
-                            output_scratch[slot],
-                            outputs[slot]);
-        }
-    };
-    describe(false);
-    anira_engine_ctx ctx{};
-    ctx.num_inputs = static_cast<uint32_t>(inputs.size());
-    ctx.num_outputs = static_cast<uint32_t>(outputs.size());
-    ctx.ticket = ANIRA_TICKET_INVALID;
-    ctx.inputs = inputs.data();
-    ctx.outputs = outputs.data();
-    const uint32_t at_template = std::max(iterations, k_graph_executor_calls);
-    const uint32_t calls = at_template + (model.time_varies() ? iterations : 0U);
-    for (uint32_t i = 0; i < calls; ++i) {
-        if (i == at_template) { describe(true); }
-        c10::IValue result;
-        try {
-            result = execute(ctx);
-        } catch (const c10::Error& e) {
-            // A warm-up that fails fails prepare: the model cannot run.
-            throw StatusError(ANIRA_ERROR_ENGINE,
-                              model_file::message(k_engine, "warm-up", e.what_without_backtrace()));
-        }
-        if (i == 0) {
-            // The check of the binding rule on the output side, on the first result: the
-            // schema carries no shapes, so this is where a result's dtype and shape meet the
-            // record, at load.
-            for (size_t slot = 0; slot < m_result_of_slot.size(); ++slot) {
-                const at::Tensor tensor = result_of(result, slot);
-                const std::vector<int64_t> sizes(tensor.sizes().begin(), tensor.sizes().end());
-                EngineTensor engine_tensor;
-                engine_tensor.m_dims = sizes;
-                engine_tensor.m_dtype = dtype_of(tensor.scalar_type());
-                engine_tensor.m_type_word = c10::toString(tensor.scalar_type());
-                engine_tensor.m_quantised = tensor.is_quantized();
-                check_engine_tensor(model.m_outputs[slot],
-                                    engine_tensor,
-                                    ExtentRule::Exact,
-                                    k_engine,
-                                    "output");
+    // At the template (the largest Time extent), at least the graph executor's two calls, then,
+    // for a record whose calls vary in length, at the smallest (#322).
+    warm_up_over_scratch(
+        model,
+        std::max(iterations, k_graph_executor_calls),
+        iterations,
+        [this, &model](const anira_engine_ctx& ctx, bool first) {
+            c10::IValue result;
+            try {
+                result = execute(ctx);
+            } catch (const c10::Error& e) {
+                // A warm-up that fails fails prepare: the model cannot run.
+                throw StatusError(
+                    ANIRA_ERROR_ENGINE,
+                    model_file::message(k_engine, "warm-up", e.what_without_backtrace()));
             }
-        }
-        deliver(result, ctx);
-    }
+            if (first) {
+                // The check of the binding rule on the output side, on the first result at the
+                // template: the schema carries no shapes, so this is where a result's dtype and
+                // shape meet the record, at load.
+                for (size_t slot = 0; slot < m_result_of_slot.size(); ++slot) {
+                    const at::Tensor tensor = result_of(result, slot);
+                    const std::vector<int64_t> sizes(tensor.sizes().begin(), tensor.sizes().end());
+                    EngineTensor engine_tensor;
+                    engine_tensor.m_dims = sizes;
+                    engine_tensor.m_dtype = dtype_of(tensor.scalar_type());
+                    engine_tensor.m_type_word = c10::toString(tensor.scalar_type());
+                    engine_tensor.m_quantised = tensor.is_quantized();
+                    check_engine_tensor(model.m_outputs[slot],
+                                        engine_tensor,
+                                        ExtentRule::Exact,
+                                        k_engine,
+                                        "output");
+                }
+            }
+            deliver(result, ctx);
+        });
 }
 
 anira_status Instance::process(const anira_engine_ctx& ctx) noexcept {

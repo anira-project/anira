@@ -1110,7 +1110,7 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
         << "below the smallest";
     EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max + 1), dims), 0U)
         << "above the template";
-    EXPECT_TRUE(anira::engine::time_varies(slot));
+    EXPECT_TRUE(slot.time_varies());
 
     // Two channels: a count the other extents do not divide fits nothing.
     anira::engine::TensorInfo stereo = slot;
@@ -1125,28 +1125,51 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
     anira::engine::TensorInfo fixed = slot;
     fixed.m_time.reset();
     EXPECT_EQ(anira::engine::call_extents(fixed, call_of(500), dims), 0U);
-    EXPECT_FALSE(anira::engine::time_varies(fixed));
+    EXPECT_FALSE(fixed.time_varies());
     fixed.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = k_max};
-    EXPECT_FALSE(anira::engine::time_varies(fixed));
+    EXPECT_FALSE(fixed.time_varies());
     EXPECT_EQ(anira::engine::call_extents(fixed, call_of(500), dims), 0U);
     anira::engine::TensorInfo single = slot;
     single.m_dims = {1, 1, 1};
     single.m_num_elements = 1;
     single.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 0};
-    EXPECT_FALSE(anira::engine::time_varies(single));
+    EXPECT_FALSE(single.time_varies());
+    // A Time axis whose smallest extent is left unset never varies: the template's is its only one.
+    anira::engine::TensorInfo unset = slot;
+    unset.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2};
+    EXPECT_FALSE(unset.time_varies());
+    EXPECT_EQ(anira::engine::call_extents(unset, call_of(500), dims), 0U);
+
+    // A template without a positive Time extent (an unbounded one, D3's pass-through, which no
+    // record carries yet: the adapters need the largest extent a call carries) fits no other
+    // count, and neither does one whose other extent is not positive.
+    anira::engine::TensorInfo unbounded = slot;
+    unbounded.m_dims = {1, 1, -1};
+    unbounded.m_num_elements = 0;
+    EXPECT_EQ(anira::engine::call_extents(unbounded, call_of(500), dims), 0U);
+    anira::engine::TensorInfo empty_channel = slot;
+    empty_channel.m_dims = {1, 0, k_max};
+    empty_channel.m_num_elements = 0;
+    EXPECT_EQ(anira::engine::call_extents(empty_channel, call_of(500), dims), 0U);
 
     // Storage too short for the template's rank: nothing written, nothing fits.
     std::array<int64_t, 2> short_dims{};
     EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max), short_dims), 0U);
 
-    // An executor's slot: the extents of the last call read, a refusal naming the slot, the
-    // call's count and the range.
-    anira::engine::SlotExtents extents(slot);
+    // An executor's slot: the extents of the last call read, its memory as a packed block, and
+    // refusals naming the engine, the side and the slot (the call's count and the range; the
+    // block it is not).
+    anira::engine::SlotExtents extents(slot, "engine", "input", 3);
     EXPECT_EQ(extents.dims(), slot.m_dims) << "the template's before the first read";
-    EXPECT_EQ(extents.read(call_of(100), "engine", "input", 3), 100U);
+    EXPECT_EQ(extents.read(call_of(100)), 100U);
     EXPECT_EQ(extents.dims(), (std::vector<int64_t>{1, 1, 100}));
+    std::vector<float> memory(100);
+    const std::array<int64_t, 2> shape{1, 100};
+    anira_tensor packed{};
+    anira_tensor_init_host(&packed, memory.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    EXPECT_EQ(extents.packed_memory(packed, 100), memory.data());
     try {
-        extents.read(call_of(k_max + 1), "engine", "input", 3);
+        extents.read(call_of(k_max + 1));
         ADD_FAILURE() << "a call above the template was read";
     } catch (const StatusError& e) {
         EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
@@ -1154,6 +1177,15 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
         EXPECT_NE(message.find("engine: input slot 3 carries 4097 elements"), std::string::npos)
             << message;
         EXPECT_NE(message.find("from 37 to 4096"), std::string::npos) << message;
+    }
+    try {
+        static_cast<void>(extents.packed_memory(call_of(100), 100));
+        ADD_FAILURE() << "a descriptor without memory was handed out";
+    } catch (const StatusError& e) {
+        EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
+        const std::string message = e.what();
+        EXPECT_NE(message.find("engine: input slot 3 is not a packed"), std::string::npos)
+            << message;
     }
 }
 

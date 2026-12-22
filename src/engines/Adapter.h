@@ -45,6 +45,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -66,9 +67,13 @@ struct TensorInfo {
     /// applied) and the smallest Time extent a call carries on it; the template's extent there
     /// (m_dims) is the largest. A call between the two runs at its own extent on an engine that
     /// sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (call_extents), every other axis at the template's.
+    /// Every tensor's smallest extent of a record belongs to one call the model makes: the
+    /// record builder derives them all from one smallest window (a time ratio's extent on each
+    /// tensor), so the warm-up at the smallest extents is a call the model can run. Unset, the
+    /// smallest extent is no extent: the template's is the only one (time_varies is false).
     struct TimeAxis {
         size_t m_index = 0;
-        int64_t m_min = 1;
+        int64_t m_min = std::numeric_limits<int64_t>::max();
 
         bool operator==(const TimeAxis& other) const = default;
     };
@@ -80,12 +85,12 @@ struct TensorInfo {
     size_t m_num_elements = 0;
     std::optional<TimeAxis> m_time;  ///< none for a tensor without a Time axis
 
+    /// Whether a call may carry another Time extent than the template's: the tensor has a Time
+    /// axis whose smallest extent (1 for one below 1) lies below the template's.
+    bool time_varies() const noexcept;
+
     bool operator==(const TensorInfo& other) const = default;
 };
-
-/// Whether a call may carry another Time extent than the template's on `tensor`: it has a Time
-/// axis whose smallest extent lies below the template's.
-bool time_varies(const TensorInfo& tensor) noexcept;
 
 /// The engine extents of one call's tensor on a slot of the record, read from the call (the
 /// engine rule): the template's (`slot.m_dims`) where the call carries the template's element
@@ -105,10 +110,12 @@ size_t call_extents(const TensorInfo& slot,
 /// a built-in adapter's executor keeps per slot. The extents are read from each call's
 /// descriptor (call_extents) into storage of the template's rank made here, so a call allocates
 /// nothing for them. Points at the record's tensor, which the loaded model keeps for the life of
-/// every executor it makes (Loaded::model).
+/// every executor it makes (Loaded::model); `engine` and `side` ("input" or "output") are static
+/// strings, what a refusal names with the slot's index.
 class SlotExtents {
 public:
-    explicit SlotExtents(const TensorInfo& record) : m_record(&record), m_dims(record.m_dims) {}
+    SlotExtents(const TensorInfo& record, const char* engine, const char* side, size_t slot)
+        : m_record(&record), m_engine(engine), m_side(side), m_slot(slot), m_dims(record.m_dims) {}
 
     /// The record's tensor of the slot: its template, dtype and Time axis.
     const TensorInfo& record() const noexcept { return *m_record; }
@@ -117,20 +124,28 @@ public:
 
     /// Reads the engine extents of `call` (call_extents) into dims() and returns its element
     /// count. A call that fits no extent is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT)
-    /// naming `engine`, the `side` and `slot`, the call's element count and what the slot takes
+    /// naming the engine, the side and slot, the call's element count and what the slot takes
     /// (the template's extents and, for a Time axis that varies, the range of its extent); that
     /// failure path allocates, the read itself does not.
-    size_t read(const anira_tensor& call, const char* engine, const char* side, size_t slot);
+    size_t read(const anira_tensor& call);
+
+    /// The memory of `call` as one packed host block of `elements` elements of the record's dtype
+    /// (host_packed); a descriptor that is none is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT)
+    /// naming the engine, the side and slot (a failure path: it allocates).
+    void* packed_memory(const anira_tensor& call, size_t elements) const;
 
 private:
     const TensorInfo* m_record;
+    const char* m_engine;
+    const char* m_side;
+    size_t m_slot;
     std::vector<int64_t> m_dims;
 };
 
 /// Zeroed scratch of `record`'s template element count and dtype in `bytes`, described by
 /// `tensor` at the template's extents (the largest Time extent), or with `at_smallest` at the
 /// smallest Time extent a call carries on it (the template's for a tensor whose Time axis does
-/// not vary, time_varies): what a built-in adapter's warm-up runs over.
+/// not vary, TensorInfo::time_varies): what warm_up_over_scratch runs over.
 void warm_up_scratch(const TensorInfo& record,
                      bool at_smallest,
                      std::vector<std::byte>& bytes,
@@ -244,9 +259,49 @@ struct Model {
     bool operator==(const Model& other) const;
 
     /// Whether a call may carry another Time extent than the template's on any tensor of
-    /// either side (time_varies of a TensorInfo): a load whose calls vary in length.
+    /// either side (TensorInfo::time_varies): a load whose calls vary in length.
     bool time_varies() const noexcept;
 };
+
+/// The warm-up of a built-in adapter's executor over scratch of its own (warm_up_scratch: zeros
+/// in, the results discarded), one context over every slot of `model`: `at_template` calls at
+/// the template's extents, then, for a record whose calls vary in length (Model::time_varies),
+/// `at_smallest` calls at the smallest extents, so that from the executor's first call on no
+/// length a call carries asks the runtime for more than a steady one (#322). `call(ctx, first)`
+/// runs one inference over the context; `first` is true for the first call at the template.
+template <typename Call>
+void warm_up_over_scratch(const Model& model,
+                          uint32_t at_template,
+                          uint32_t at_smallest,
+                          Call&& call) {
+    std::vector<std::vector<std::byte>> input_scratch(model.m_inputs.size());
+    std::vector<std::vector<std::byte>> output_scratch(model.m_outputs.size());
+    std::vector<anira_tensor> inputs(model.m_inputs.size());
+    std::vector<anira_tensor> outputs(model.m_outputs.size());
+    const auto describe = [&](bool smallest) {
+        for (size_t slot = 0; slot < inputs.size(); ++slot) {
+            warm_up_scratch(model.m_inputs[slot], smallest, input_scratch[slot], inputs[slot]);
+        }
+        for (size_t slot = 0; slot < outputs.size(); ++slot) {
+            warm_up_scratch(model.m_outputs[slot], smallest, output_scratch[slot], outputs[slot]);
+        }
+    };
+    anira_engine_ctx ctx{};
+    ctx.num_inputs = static_cast<uint32_t>(inputs.size());
+    ctx.num_outputs = static_cast<uint32_t>(outputs.size());
+    ctx.ticket = ANIRA_TICKET_INVALID;
+    ctx.inputs = inputs.data();
+    ctx.outputs = outputs.data();
+    describe(false);
+    for (uint32_t i = 0; i < at_template; ++i) {
+        call(static_cast<const anira_engine_ctx&>(ctx), i == 0);
+    }
+    if (at_smallest == 0 || !model.time_varies()) { return; }
+    describe(true);
+    for (uint32_t i = 0; i < at_smallest; ++i) {
+        call(static_cast<const anira_engine_ctx&>(ctx), false);
+    }
+}
 
 /// How load bound every slot of a loaded model to the engine's tensors
 /// (anira_plan_slot.binding of the plan report): one anira_binding per slot of either side.
@@ -328,8 +383,11 @@ public:
     /// is ever reset); nothing by default.
     virtual void reset(const anira_engine_ctx& ctx) noexcept { static_cast<void>(ctx); }
     /// Inferences over this executor's own scratch (zeros in, the results discarded), on the
-    /// control thread right after it was made (ExecutorLoaded::k_creation_warm_up of them: no
-    /// executor is handed out cold); throws anira::StatusError(ANIRA_ERROR_ENGINE) with the
+    /// control thread right after it was made (`iterations` is ExecutorLoaded::k_creation_warm_up:
+    /// no executor is handed out cold). `iterations` is the calls per point of the warm-up; a
+    /// built-in adapter runs them at the template and, for a record whose calls vary in length,
+    /// at the smallest extents (warm_up_over_scratch), and may run more where its runtime needs
+    /// them (LibTorch's graph executor). Throws anira::StatusError(ANIRA_ERROR_ENGINE) with the
     /// engine's text for an inference that fails. Nothing by default. The contract's warm-up is
     /// not this: it runs at prepare, through the session (Core::warm_up_plan).
     virtual void warm_up(uint32_t iterations) { static_cast<void>(iterations); }
@@ -716,15 +774,16 @@ public:
     /// The engine object's init, once per object (BuiltinEngine::ensure_init).
     void init(const anira_init_info& info) override { m_engine->ensure_init(info); }
 
-    /// The adapter's promises on the record's provider (builtin_flags), the same before and
-    /// after load.
+    /// The adapter's promises on the record's provider (builtin_flags): before load, on the
+    /// default record's (the CPU path).
     uint32_t flags() const noexcept override;
 
     /// The executor of a shared slot; the slot is below num_instances().
     Executor& executor(uint32_t instance) const noexcept { return *m_shared[instance]; }
 
-    /// The inferences every executor runs over its own scratch when it is made (Executor::
-    /// warm_up): its first-run cost (allocations, a runtime's first-call work) is paid at load or
+    /// The inferences per warm-up point every executor runs over its own scratch when it is made
+    /// (Executor::warm_up's `iterations`; an adapter may run more): its first-run cost
+    /// (allocations, a runtime's first-call work) is paid at load or
     /// at the prepare of a session with an executor of its own, never by a stream's first
     /// chunk, and a record whose outputs the runtime cannot produce is refused there. A constant
     /// of the engine room, not the contract's warm-up.

@@ -151,11 +151,11 @@ TEST(ExtentsLibTorch, TheAdaptersFirstCallOnAFixedRecordIsPastTheGraphExecutors)
     std::printf(
         "[extents] libtorch adapter, fixed record: the first call after creation %llu "
         "allocation requests, a steady call %llu\n",
-        static_cast<unsigned long long>(record.m_first[2].m_requests),
+        static_cast<unsigned long long>(record.m_first_call.m_requests),
         static_cast<unsigned long long>(record.m_steady.m_requests));
     anira_test::extents::expect_every_extent(record, false);
     anira_test::extents::expect_the_counter_sees_the_runtime(record);
-    EXPECT_LE(record.m_first[2].m_requests, record.m_steady.m_requests);
+    EXPECT_LE(record.m_first_call.m_requests, record.m_steady.m_requests);
 }
 
 // The same with a chained module, whose intermediates the runtime allocates at the call's extent.
