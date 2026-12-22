@@ -6,11 +6,15 @@
  * file without signatures, keyed by the tensor names), the slots bound to the signature's
  * inputs and outputs by name where the entry's tensors record or the canonical name matches a
  * key and by its key order (the names sorted) otherwise, checked against the signature tensors'
- * ranked types at load, and one managed host buffer per signature tensor in the signature's
- * index order (what LiteRtRunCompiledModel takes), filled from and read into the descriptors'
- * memory through a lock and a memcpy per call (the managed buffers need LiteRT's own
- * alignment; binding anira's memory in place waits for the aligned chunk storage). File-local
- * over anira::engine::Model: nothing of LiteRT enters a public header.
+ * ranked types at load. Every call hands LiteRtRunCompiledModel one tensor buffer per signature
+ * tensor, typed at the extents its descriptor carries (a Time extent up to the template's,
+ * ANIRA_ENGINE_FLAG_DYNAMIC_TIME: CallSlot; LiteRT plans the call's shape again at every change
+ * of length): one over the descriptor's memory where it is on LiteRT's boundary, kept per memory
+ * and extent, else a managed host buffer (the template's at the template's extents, one at the
+ * call's otherwise) filled from or read into the descriptor's memory through a lock and a
+ * memcpy. A buffer of the template's dims is never handed to a shorter call: its layout would
+ * make the call run the template's extent. File-local over anira::engine::Model: nothing of
+ * LiteRT enters a public header.
  */
 #ifdef USE_LITERT
 
@@ -28,6 +32,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -272,7 +277,7 @@ bool carries(anira_dtype dtype) noexcept {
 // A ranked tensor type of the record's engine dims and dtype: what a buffer over a slot's
 // memory, or a managed one, is created with (the signature's dynamic extents resolved to the
 // pinned window's).
-LiteRtRankedTensorType ranked_type_of(const std::vector<int64_t>& dims, anira_dtype dtype) {
+LiteRtRankedTensorType ranked_type_of(std::span<const int64_t> dims, anira_dtype dtype) {
     LiteRtRankedTensorType type{};
     type.element_type = litert_type_of(dtype);
     const size_t rank = dims.size() < LITERT_TENSOR_MAX_RANK ? dims.size() : LITERT_TENSOR_MAX_RANK;
@@ -504,12 +509,14 @@ public:
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
 
-    /// The FIXED warm-up of the record over the managed buffers (zeros in); a failing run is
-    /// StatusError(ANIRA_ERROR_ENGINE) with the status named.
+    /// The FIXED warm-up of the record over the managed buffers (zeros in) at the template
+    /// (every change of length plans the shape again: no warm-up at another extent saves a call
+    /// one); a failing run is StatusError(ANIRA_ERROR_ENGINE) with the status named.
     void warm_up(uint32_t iterations) override;
 
-    /// One inference over the context's descriptors: ANIRA_ERROR_INVALID_ARGUMENT for a
-    /// descriptor this adapter cannot hand the engine, ANIRA_ERROR_ENGINE for a failing call.
+    /// One inference over the context's descriptors, each at the extents it carries:
+    /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
+    /// ANIRA_ERROR_ENGINE for a failing call.
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
 private:
@@ -517,15 +524,16 @@ private:
     /// Binds every descriptor in place (a tensor buffer over its memory) or, where it cannot,
     /// copies through the slot's managed buffer; runs. Throws StatusError.
     void run(const anira_engine_ctx& ctx);
-    /// The buffer of one slot for this call: one over the descriptor's memory where it is a
-    /// packed host block of the record's dtype on LiteRT's boundary
-    /// (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT), kept for that memory's next call; else the
-    /// managed one (an input copied into it here). On the CPU path and on an accelerator alike:
-    /// every buffer this executor hands the compiled model, the warm-up's managed ones included,
-    /// is of LiteRT's host-memory type, so the warm-up, the in-place runs and the off-boundary
-    /// fallback follow one another in any order (a compiled model refuses a run over another
-    /// buffer type than its first run's, probe P2g). Throws StatusError for a descriptor neither
-    /// can take.
+    /// The buffer of one slot for this call, typed at the call's extents: one over the
+    /// descriptor's memory where it is a packed host block of the record's dtype on LiteRT's
+    /// boundary (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT), kept for that memory's next call at the
+    /// same extents; else a managed one (the template's at the template's count, the slot's
+    /// buffer at the call's extent otherwise; an input copied into it here). On the CPU path and on
+    /// an accelerator alike: every buffer this executor hands the compiled model, the warm-up's
+    /// managed ones included, is of LiteRT's host-memory type, so the warm-up, the in-place runs
+    /// and the off-boundary fallback follow one another in any order (a compiled model refuses a
+    /// run over another buffer type than its first run's, probe P2g). Throws StatusError for a
+    /// descriptor neither can take.
     LiteRtTensorBuffer buffer_for(const anira_tensor& tensor, size_t slot, bool is_input);
     /// Destroys every kept buffer over a slot's memory (no-op on empty entries).
     void drop_kept() noexcept;
@@ -540,6 +548,7 @@ private:
     /// again; it is destroyed when its entry is reused.
     struct KeptBuffer {
         const void* m_data = nullptr;
+        size_t m_elements = 0;  ///< the call's element count the buffer's type was made at
         LiteRtTensorBuffer m_buffer = nullptr;
     };
     /// Per slot: the kept buffers, the oldest replaced on a miss. More memories than entries
@@ -554,24 +563,30 @@ private:
     std::shared_ptr<const SharedModel> m_shared;  ///< the environment, the model, the options
     LiteRtCompiledModel m_compiled_model = nullptr;
 
-    std::vector<LiteRtTensorBuffer> m_input_buffers;     ///< in the signature's index order
-    std::vector<LiteRtTensorBuffer> m_output_buffers;    ///< likewise
-    std::vector<size_t> m_buffer_of_input_slot;          ///< per input slot: its buffer's index
-    std::vector<size_t> m_buffer_of_output_slot;         ///< per output slot
-    std::vector<size_t> m_input_elements;                ///< per input slot
-    std::vector<size_t> m_output_elements;               ///< per output slot
-    std::vector<anira_dtype> m_input_dtypes;             ///< per input slot: the record's dtype
-    std::vector<anira_dtype> m_output_dtypes;            ///< per output slot
-    std::vector<LiteRtRankedTensorType> m_input_types;   ///< per input slot: dims and dtype
-    std::vector<LiteRtRankedTensorType> m_output_types;  ///< per output slot
-    std::vector<KeptTable> m_kept_inputs;                ///< per input slot
-    std::vector<KeptTable> m_kept_outputs;               ///< per output slot
+    std::vector<LiteRtTensorBuffer> m_input_buffers;   ///< in the signature's index order
+    std::vector<LiteRtTensorBuffer> m_output_buffers;  ///< likewise
+    std::vector<size_t> m_buffer_of_input_slot;        ///< per input slot: its buffer's index
+    std::vector<size_t> m_buffer_of_output_slot;       ///< per output slot
+    std::vector<CallSlot> m_input_slots;    ///< per input slot: the call's memory
+    std::vector<CallSlot> m_output_slots;   ///< per output slot
+    std::vector<KeptTable> m_kept_inputs;   ///< per input slot
+    std::vector<KeptTable> m_kept_outputs;  ///< per output slot
+    /// Per slot: a managed buffer at the extent of the slot's last off-boundary call at another
+    /// extent than the template's, kept until a call at another one replaces it.
+    struct ExtentBuffer {
+        size_t m_elements = 0;
+        LiteRtTensorBuffer m_buffer = nullptr;
+    };
+    std::vector<ExtentBuffer> m_input_extent_buffers;
+    std::vector<ExtentBuffer> m_output_extent_buffers;
+    /// Per output slot: this call's memory, and the managed buffer it is copied out of after
+    /// the run (null where the result lands in the memory itself).
+    std::vector<CallSlot::Memory> m_output_memory;
+    std::vector<LiteRtTensorBuffer> m_output_copied_from;
     /// The buffers of one call, in the signature's index order (a kept one over the slot's
-    /// memory, or the managed one).
+    /// memory, or a managed one).
     std::vector<LiteRtTensorBuffer> m_call_inputs;
     std::vector<LiteRtTensorBuffer> m_call_outputs;
-    /// Per output slot, whether this call's buffer is the managed one (copied out after it).
-    std::vector<bool> m_output_copied;
 };
 
 Instance::Instance(std::shared_ptr<const SharedModel> shared) : m_shared(std::move(shared)) {
@@ -594,6 +609,12 @@ void Instance::drop_kept() noexcept {
                 kept = KeptBuffer{};
             }
             table.m_next = 0;
+        }
+    }
+    for (std::vector<ExtentBuffer>* buffers : {&m_input_extent_buffers, &m_output_extent_buffers}) {
+        for (ExtentBuffer& buffer : *buffers) {
+            if (buffer.m_buffer) { LiteRtDestroyTensorBuffer(buffer.m_buffer); }
+            buffer = ExtentBuffer{};
         }
     }
 }
@@ -652,12 +673,8 @@ void Instance::bind(const Model& model,
     m_output_buffers.assign(outputs.size(), nullptr);
     m_buffer_of_input_slot.clear();
     m_buffer_of_output_slot.clear();
-    m_input_elements.clear();
-    m_output_elements.clear();
-    m_input_dtypes.clear();
-    m_output_dtypes.clear();
-    m_input_types.clear();
-    m_output_types.clear();
+    m_input_slots.clear();
+    m_output_slots.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         const TensorInfo& tensor = model.m_inputs[slot];
         const LiteRtRankedTensorType type = ranked_type_of(tensor.m_dims, tensor.m_dtype);
@@ -665,13 +682,11 @@ void Instance::bind(const Model& model,
                          m_shared->m_env,
                          kLiteRtTensorBufferTypeHostMemory,
                          &type,
-                         tensor.m_num_elements * tensor_run::dtype_size(tensor.m_dtype),
+                         tensor.template_elements() * tensor_run::dtype_size(tensor.m_dtype),
                          &m_input_buffers[inputs[slot].m_index]),
                      "LiteRtCreateManagedTensorBuffer (input)");
         m_buffer_of_input_slot.push_back(inputs[slot].m_index);
-        m_input_elements.push_back(tensor.m_num_elements);
-        m_input_dtypes.push_back(tensor.m_dtype);
-        m_input_types.push_back(type);
+        m_input_slots.emplace_back(tensor, k_engine, "input", slot);
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         const TensorInfo& tensor = model.m_outputs[slot];
@@ -680,65 +695,85 @@ void Instance::bind(const Model& model,
                          m_shared->m_env,
                          kLiteRtTensorBufferTypeHostMemory,
                          &type,
-                         tensor.m_num_elements * tensor_run::dtype_size(tensor.m_dtype),
+                         tensor.template_elements() * tensor_run::dtype_size(tensor.m_dtype),
                          &m_output_buffers[outputs[slot].m_index]),
                      "LiteRtCreateManagedTensorBuffer (output)");
         m_buffer_of_output_slot.push_back(outputs[slot].m_index);
-        m_output_elements.push_back(tensor.m_num_elements);
-        m_output_dtypes.push_back(tensor.m_dtype);
-        m_output_types.push_back(type);
+        m_output_slots.emplace_back(tensor, k_engine, "output", slot);
     }
     m_call_inputs.assign(m_input_buffers.size(), nullptr);
     m_call_outputs.assign(m_output_buffers.size(), nullptr);
-    m_output_copied.assign(outputs.size(), false);
     drop_kept();
     m_kept_inputs.assign(inputs.size(), KeptTable{});
     m_kept_outputs.assign(outputs.size(), KeptTable{});
+    m_input_extent_buffers.assign(inputs.size(), ExtentBuffer{});
+    m_output_extent_buffers.assign(outputs.size(), ExtentBuffer{});
+    m_output_memory.assign(outputs.size(), CallSlot::Memory{});
+    m_output_copied_from.assign(outputs.size(), nullptr);
 }
 
 LiteRtTensorBuffer Instance::buffer_for(const anira_tensor& tensor, size_t slot, bool is_input) {
-    const anira_dtype dtype = is_input ? m_input_dtypes[slot] : m_output_dtypes[slot];
-    const size_t elements = is_input ? m_input_elements[slot] : m_output_elements[slot];
-    const size_t bytes = elements * tensor_run::dtype_size(dtype);
-    void* data = host_packed(tensor, dtype, elements);
-    if (data == nullptr) {
-        throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                          std::string(k_engine) + ": " + (is_input ? "input" : "output") +
-                              " slot " + std::to_string(slot) + " is not a packed " +
-                              capi::dtype_word(dtype) + " host block of " +
-                              std::to_string(elements) + " elements");
+    CallSlot& call_slot = is_input ? m_input_slots[slot] : m_output_slots[slot];
+    const CallSlot::Memory memory = call_slot.memory_of(tensor);
+    const anira_dtype dtype = call_slot.record().m_dtype;
+    const size_t bytes = memory.m_elements * tensor_run::dtype_size(dtype);
+    if (!is_input) {
+        m_output_memory[slot] = memory;
+        m_output_copied_from[slot] = nullptr;
     }
     // In place: a tensor buffer over the descriptor's memory, the caller's (no deallocator),
-    // where it starts on LiteRT's boundary, as a chunk's buffer always does; the one kept for
-    // the memory, or a new one in the table's oldest entry.
-    if (aligned_to(data, LITERT_HOST_MEMORY_BUFFER_ALIGNMENT)) {
-        if (!is_input) { m_output_copied[slot] = false; }
+    // typed at the call's extents, where it starts on LiteRT's boundary, as a chunk's buffer
+    // always does; the one kept for the memory at those extents, or a new one in the table's
+    // oldest entry.
+    if (aligned_to(memory.m_data, LITERT_HOST_MEMORY_BUFFER_ALIGNMENT)) {
         KeptTable& table = is_input ? m_kept_inputs[slot] : m_kept_outputs[slot];
         for (const KeptBuffer& kept : table.m_entries) {
-            if (kept.m_data == data) { return kept.m_buffer; }
+            if (kept.m_data == memory.m_data && kept.m_elements == memory.m_elements) {
+                return kept.m_buffer;
+            }
         }
         LiteRtTensorBuffer made = nullptr;
-        const LiteRtRankedTensorType& type = is_input ? m_input_types[slot] : m_output_types[slot];
-        litert_check(LiteRtCreateTensorBufferFromHostMemory(&type, data, bytes, nullptr, &made),
-                     "LiteRtCreateTensorBufferFromHostMemory");
+        const LiteRtRankedTensorType type = ranked_type_of(memory.m_dims, dtype);
+        litert_check(
+            LiteRtCreateTensorBufferFromHostMemory(&type, memory.m_data, bytes, nullptr, &made),
+            "LiteRtCreateTensorBufferFromHostMemory");
         KeptBuffer& entry = table.m_entries[table.m_next];
         table.m_next = (table.m_next + 1) % k_kept_buffers;
         if (entry.m_buffer) { LiteRtDestroyTensorBuffer(entry.m_buffer); }
-        entry = KeptBuffer{.m_data = data, .m_buffer = made};
+        entry =
+            KeptBuffer{.m_data = memory.m_data, .m_elements = memory.m_elements, .m_buffer = made};
         return made;
     }
-    // Else through the slot's managed buffer: an input copied in now, an output after the run.
+    // Else through a managed buffer of the call's extents: the template's at the template's
+    // count, the slot's own at another (made at the first call at that extent); an input copied
+    // in now, an output after the run.
     LiteRtTensorBuffer managed = is_input ? m_input_buffers[m_buffer_of_input_slot[slot]]
                                           : m_output_buffers[m_buffer_of_output_slot[slot]];
+    if (memory.m_elements != call_slot.record().template_elements()) {
+        ExtentBuffer& own = is_input ? m_input_extent_buffers[slot] : m_output_extent_buffers[slot];
+        if (own.m_elements != memory.m_elements) {
+            if (own.m_buffer) { LiteRtDestroyTensorBuffer(own.m_buffer); }
+            own = ExtentBuffer{};
+            const LiteRtRankedTensorType type = ranked_type_of(memory.m_dims, dtype);
+            litert_check(LiteRtCreateManagedTensorBuffer(m_shared->m_env,
+                                                         kLiteRtTensorBufferTypeHostMemory,
+                                                         &type,
+                                                         bytes,
+                                                         &own.m_buffer),
+                         "LiteRtCreateManagedTensorBuffer (the call's extent)");
+            own.m_elements = memory.m_elements;
+        }
+        managed = own.m_buffer;
+    }
     if (is_input) {
         void* host = nullptr;
         litert_check(LiteRtLockTensorBuffer(managed, &host, kLiteRtTensorBufferLockModeWrite),
                      "LiteRtLockTensorBuffer (input)");
-        std::memcpy(host, data, bytes);
+        std::memcpy(host, memory.m_data, bytes);
         litert_check(LiteRtUnlockTensorBuffer(managed), "LiteRtUnlockTensorBuffer (input)");
         count_copy_in();
     } else {
-        m_output_copied[slot] = true;
+        m_output_copied_from[slot] = managed;
     }
     return managed;
 }
@@ -750,7 +785,8 @@ void Instance::warm_up(uint32_t iterations) {
         LiteRtTensorBuffer buffer = m_input_buffers[m_buffer_of_input_slot[slot]];
         litert_check(LiteRtLockTensorBuffer(buffer, &host, kLiteRtTensorBufferLockModeWrite),
                      "LiteRtLockTensorBuffer (warm-up)");
-        std::memset(host, 0, m_input_elements[slot] * tensor_run::dtype_size(m_input_dtypes[slot]));
+        const TensorInfo& record = m_input_slots[slot].record();
+        std::memset(host, 0, record.template_elements() * tensor_run::dtype_size(record.m_dtype));
         litert_check(LiteRtUnlockTensorBuffer(buffer), "LiteRtUnlockTensorBuffer (warm-up)");
     }
     for (uint32_t i = 0; i < iterations; ++i) {
@@ -792,15 +828,16 @@ void Instance::run(const anira_engine_ctx& ctx) {
 
     // Out of a managed buffer, where the slot's memory could not be bound.
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
-        if (!m_output_copied[slot]) { continue; }
-        void* data = host_packed(ctx.outputs[slot], m_output_dtypes[slot], m_output_elements[slot]);
-        LiteRtTensorBuffer buffer = m_output_buffers[m_buffer_of_output_slot[slot]];
+        LiteRtTensorBuffer buffer = m_output_copied_from[slot];
+        if (buffer == nullptr) { continue; }
+        const CallSlot::Memory& memory = m_output_memory[slot];
         void* host = nullptr;
         litert_check(LiteRtLockTensorBuffer(buffer, &host, kLiteRtTensorBufferLockModeRead),
                      "LiteRtLockTensorBuffer (output)");
-        std::memcpy(data,
-                    host,
-                    m_output_elements[slot] * tensor_run::dtype_size(m_output_dtypes[slot]));
+        std::memcpy(
+            memory.m_data,
+            host,
+            memory.m_elements * tensor_run::dtype_size(m_output_slots[slot].record().m_dtype));
         litert_check(LiteRtUnlockTensorBuffer(buffer), "LiteRtUnlockTensorBuffer (output)");
         count_copy_out();
     }
