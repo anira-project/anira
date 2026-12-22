@@ -611,8 +611,10 @@ pre-release; its fields are declared, stored and read back.
 
 - **Deadline** (``deadline``; C ``anira_contract_async_set_deadline`` /
   ``anira_contract_async_deadline``, milliseconds, a negative value for none; ``"deadline_ms"``):
-  the time a job has from its submit. ``std::nullopt``, the default, is none. A NaN or an infinite
-  deadline is ``ANIRA_ERROR_INVALID_ARGUMENT``.
+  the time a job has from its submit. ``std::nullopt``, the default, is none. A deadline above
+  9223372036854 ms (about 292 years: the range of a signed 64-bit count of nanoseconds, which the
+  read-back holds it in), a NaN or an infinite one is ``ANIRA_ERROR_INVALID_ARGUMENT``
+  (``ANIRA_ERROR_JSON`` in a contract file).
 - **Late policy** (``on_late``; ``"on_late"``: ``"finish"`` or ``"drop"``): ``ANIRA_LATE_FINISH``,
   the default, runs a job past its deadline to its end and ends it ``ANIRA_TICKET_LATE``;
   ``ANIRA_LATE_DROP`` cancels it at its next chunk boundary, or at admission when the plan's

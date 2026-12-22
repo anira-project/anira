@@ -138,7 +138,9 @@ export type AsyncContractOptions = {
   /**
    * The per-job deadline in milliseconds, the clock starting at submit
    * (`anira::Async::deadline`, `anira_contract_async_set_deadline`, the contract file's
-   * `"deadline_ms"`). Left out (the default): none, the offline posture.
+   * `"deadline_ms"`), at most 9223372036854 (about 292 years); a larger one, a NaN or an infinite
+   * one throws an `AniraError` with `ANIRA_ERROR_INVALID_ARGUMENT`. Left out (the default): none,
+   * the offline posture.
    */
   deadlineMs?: number
   /**

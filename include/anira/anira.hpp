@@ -1049,7 +1049,9 @@ struct Hard {
 /// prepare in this pre-release; ContractHandle::async() reads one back.
 struct Async {
     /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
-    /// the contract file's "deadline_ms"); std::nullopt, the default, is none.
+    /// the contract file's "deadline_ms"); std::nullopt, the default, is none. At most
+    /// 9223372036854 ms (about 292 years), a little below std::chrono::nanoseconds::max(): a
+    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}.
     std::optional<std::chrono::nanoseconds> deadline;
     /// What a job past its deadline does (the contract file's "on_late"): ANIRA_LATE_FINISH, the
     /// default, runs it to its end; ANIRA_LATE_DROP cancels it at a chunk boundary or at
@@ -1375,8 +1377,8 @@ public:
         return *this;
     }
     /// The per-job deadline of an Async contract (anira_contract_async_set_deadline; see
-    /// Async::deadline); std::nullopt = none. @throws Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard
-    /// handle.
+    /// Async::deadline); std::nullopt = none. @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a
+    /// deadline above 9223372036854 ms, Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
     ContractHandle& async_deadline(std::optional<std::chrono::nanoseconds> deadline) {
         detail::check(
             anira_contract_async_set_deadline(m_contract,
