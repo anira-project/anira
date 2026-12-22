@@ -175,6 +175,73 @@ test('an engine is built and initialised at the boot, before its first call', as
   assert.equal(infer(registry, key, record(16, {}, 1)), anira_status.ANIRA_OK)
 })
 
+// A failed init fails the Worker's boot (em_worker.cpp records the boot's error, which
+// Context.ready() and a prepare report), naming the engine; the other engines' inits still run to
+// their end, and the failed engine's load, which the Worker's loop would reach for every call,
+// throws the init's error instead of running the engine's own load on an engine never
+// initialised.
+test('an engine whose init fails makes the boot reject naming it, and its load throws the cause', async () => {
+  const registry = new Registry()
+  const { module, record, infer } = sharedMemory()
+  const cause = new TypeError(
+    'Content-Length header of network response exceeds response Body'
+  )
+  let loads = 0
+  const failing = registry.defineEngine('org.example.failing', () => ({
+    async init() {
+      throw cause
+    },
+    load: () => {
+      loads++
+      return { process: () => anira_status.ANIRA_OK }
+    },
+  }))
+  let slowInitialised = false
+  const slow = registry.defineEngine('org.example.slow', () => ({
+    async init() {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      slowInitialised = true
+    },
+    load: () => ({ process: () => anira_status.ANIRA_OK }),
+  }))
+  await assert.rejects(registry.boot(module), (error: Error) => {
+    assert.equal(
+      error.message,
+      "the JavaScript engine 'org.example.failing' failed its init: TypeError: " +
+        'Content-Length header of network response exceeds response Body'
+    )
+    assert.equal(error.cause, cause)
+    return true
+  })
+  assert.equal(slowInitialised, true, "the other engine's init ran to its end first")
+  assert.throws(
+    () => infer(registry, failing, record(16, {}, 1)),
+    (error: Error) => {
+      assert.equal(
+        error.message,
+        "the JavaScript engine 'org.example.failing' failed its init in this inference " +
+          'Worker: TypeError: Content-Length header of network response exceeds response Body'
+      )
+      assert.equal(error.cause, cause)
+      return true
+    }
+  )
+  assert.equal(loads, 0, "the engine's own load is never reached")
+  assert.equal(infer(registry, slow, record(64, {}, 2)), anira_status.ANIRA_OK)
+})
+
+test('a factory that throws fails the boot the same way', async () => {
+  const registry = new Registry()
+  const { module } = sharedMemory()
+  registry.defineEngine('org.example.unbuildable', () => {
+    throw new Error('no GPU')
+  })
+  await assert.rejects(
+    registry.boot(module),
+    /^Error: the JavaScript engine 'org.example.unbuildable' failed its init: no GPU$/
+  )
+})
+
 test("an engine's load receives its model entry at the first call for the model, once", () => {
   // Row 2 with four bytes and no path, serial 1; row 0 with a path and no bytes, serial 2.
   const { memory, record, infer } = sharedMemory()
