@@ -1219,7 +1219,7 @@ TEST(AbiState, FailedInferenceKeepsState) {
 
 // A model that calls itself stateless, with a pair: the session is session-exclusive, and
 // several inferences submitted at once run one at a time and in order (anira_plan_info has no
-// lanes field to read this from). Out of order, or overlapping, the closed form would break.
+// field that says so). Out of order, or overlapping, the closed form would break.
 TEST(AbiState, StatePairForcesStateful) {
     ModelConfig model = accumulator_model();
     model.state(ANIRA_MODEL_STATELESS);
