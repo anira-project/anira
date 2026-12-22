@@ -143,7 +143,8 @@ export class ContractHandle {
 
   /**
    * Fetch and parse a `*.contract.json` (`anira_contract_from_json`). A download that fails is
-   * tried again as {@link download} says.
+   * tried again (the web guide "Custom Inference Engines", section "ONNX Runtime Web", states
+   * when and how often).
    */
   static async fromUrl(
     anira: WithAbi,

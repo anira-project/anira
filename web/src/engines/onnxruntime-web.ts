@@ -52,8 +52,9 @@ export type OnnxRuntimeWebOptions = {
    * session, created from the model entry (its bytes, which `ModelConfig.fromUrl` attached on
    * the main thread, so the model is fetched once; or its path, fetched synchronously by the
    * Worker, absolute or relative to the module's glue) and released when the model is unloaded.
-   * A fetch that fails is tried again as {@link download} says. A model the init cannot fetch
-   * fails the init, and `Context.ready()` rejects with the error, naming the engine.
+   * A fetch that fails is tried again (the web guide "Custom Inference Engines", section "ONNX
+   * Runtime Web", states when and how often). A model the init cannot fetch fails the init, and
+   * `Context.ready()` rejects with the error, naming the engine.
    */
   model?: string | URL | Uint8Array
   /**

@@ -2,7 +2,7 @@
 // (`ModelConfig.fromUrl`, `ContractHandle.fromUrl`), the model files `ModelConfig` attaches, and
 // the ONNX Runtime Web engine's model (fetched in its init, or synchronously at a Worker's load).
 // The retry policy is `download`'s; its numbers live here, in the user guides and in the
-// CHANGELOG, and the other TSDoc links to `download`.
+// CHANGELOG, and the callers' TSDoc points to the guide.
 import type { AniraBindings } from './abi/bindings'
 import { anira_log_level } from './abi/enums'
 import { errorText } from './errorText'

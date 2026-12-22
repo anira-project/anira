@@ -44,8 +44,9 @@ export type ModelConfigLoadOptions = {
    */
   fetchModel?: (entry: ModelEntry) => boolean
   /**
-   * The fetch the files are read with, each download tried again as {@link download} says;
-   * default `globalThis.fetch`.
+   * The fetch the files are read with, a failed download tried again (the web guide "Custom
+   * Inference Engines", section "ONNX Runtime Web", states when and how often); default
+   * `globalThis.fetch`.
    */
   fetch?: Fetcher
 }
@@ -108,7 +109,8 @@ export class ModelConfig {
 
   /**
    * Fetch a `*.model.json` and its model files; relative paths resolve against `url`. A download
-   * that fails is tried again as {@link download} says.
+   * that fails is tried again (the web guide "Custom Inference Engines", section "ONNX Runtime
+   * Web", states when and how often).
    */
   static async fromUrl(
     anira: WithAbi,
