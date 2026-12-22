@@ -8,9 +8,11 @@
  * graph's inputs and outputs by name where the entry's tensors record or the canonical name
  * matches one and by graph position otherwise, checked against the graph's shapes at load,
  * and every tensor of a call bound over anira's memory: Ort::Value tensors created per call
- * over the descriptors of the context, the outputs pre-created over the output descriptors'
- * memory and handed to Session::Run, so no result is copied. File-local over
- * anira::engine::Model: nothing of ONNX Runtime enters a public header.
+ * over the descriptors of the context at the extents each carries (a Time extent up to the
+ * template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME: call_extents), the outputs pre-created over the
+ * output descriptors' memory and handed to Session::Run, so no result is copied. A load whose
+ * calls vary in length runs without memory patterns. File-local over anira::engine::Model:
+ * nothing of ONNX Runtime enters a public header.
  */
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -300,6 +302,12 @@ SharedEnvironment::SharedEnvironment(std::shared_ptr<const OnnxRuntimeEngine> en
                                      const Model& model)
     : m_engine(std::move(engine)) {
     m_options.SetIntraOpNumThreads(1);
+    // A load whose calls vary in length runs without memory patterns: with them, the first run
+    // at each new shape plans and caches that shape's pattern, so a stream allocates at every
+    // length it has not run before and keeps one entry per length; without them, a length
+    // allocates no more than a steady call once the warm-up ran both ends (#322's probe,
+    // test_ExtentsOnnxRuntime.cpp). A fixed load keeps the runtime's default.
+    if (model.time_varies()) { m_options.DisableMemPattern(); }
     append_provider(m_options, model);
 }
 
@@ -319,9 +327,10 @@ public:
     std::vector<EngineTensor> inputs() { return side_of(*m_session, true, m_allocator); }
     std::vector<EngineTensor> outputs() { return side_of(*m_session, false, m_allocator); }
 
-    /// Keeps, per slot, the name of the graph tensor it binds to and the engine dims of the
-    /// record: Session::Run matches every value to the name beside it, so the call keeps the
-    /// slot order on both sides.
+    /// Keeps, per slot, the name of the graph tensor it binds to and the record's tensor (its
+    /// template, dtype and Time axis), and makes the slot's dims of a call at the template's
+    /// rank: Session::Run matches every value to the name beside it, so the call keeps the slot
+    /// order on both sides.
     void bind(const Model& model,
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
@@ -331,8 +340,10 @@ public:
     /// Runtime's text.
     void warm_up(uint32_t iterations) override;
 
-    /// One inference over the context's descriptors: ANIRA_ERROR_INVALID_ARGUMENT for a
-    /// descriptor this adapter cannot hand the engine, ANIRA_ERROR_ENGINE for a failing run.
+    /// One inference over the context's descriptors, each at the extents it carries
+    /// (call_extents: a Time extent up to the template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME):
+    /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
+    /// ANIRA_ERROR_ENGINE for a failing run.
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
 private:
@@ -348,12 +359,12 @@ private:
     std::vector<Ort::AllocatedStringPtr> m_name_store;  ///< every graph name, owned
     std::vector<const char*> m_input_names;             ///< per input slot: its graph name
     std::vector<const char*> m_output_names;            ///< per output slot
-    std::vector<std::vector<int64_t>> m_input_dims;     ///< per input slot: the engine dims
-    std::vector<std::vector<int64_t>> m_output_dims;
-    std::vector<size_t> m_input_elements;
-    std::vector<size_t> m_output_elements;
-    std::vector<anira_dtype> m_input_dtypes;  ///< per input slot: the record's dtype
-    std::vector<anira_dtype> m_output_dtypes;
+    std::vector<TensorInfo> m_input_slots;              ///< per input slot: the record's tensor
+    std::vector<TensorInfo> m_output_slots;
+    /// Per input slot: the engine dims of the call that runs, written by call_extents into
+    /// storage of the template's rank made at bind (a call allocates nothing for them).
+    std::vector<std::vector<int64_t>> m_input_call_dims;
+    std::vector<std::vector<int64_t>> m_output_call_dims;
     std::vector<Ort::Value> m_inputs;   ///< per input slot, created over the descriptor per call
     std::vector<Ort::Value> m_outputs;  ///< per output slot, likewise
 };
@@ -402,29 +413,25 @@ void Instance::bind(const Model& model,
     m_name_store.clear();
     m_input_names.clear();
     m_output_names.clear();
-    m_input_dims.clear();
-    m_output_dims.clear();
-    m_input_elements.clear();
-    m_output_elements.clear();
-    m_input_dtypes.clear();
-    m_output_dtypes.clear();
+    m_input_slots.clear();
+    m_output_slots.clear();
+    m_input_call_dims.clear();
+    m_output_call_dims.clear();
     m_inputs.clear();
     m_outputs.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_name_store.push_back(m_session->GetInputNameAllocated(inputs[slot].m_index, m_allocator));
         m_input_names.push_back(m_name_store.back().get());
-        m_input_dims.push_back(model.m_inputs[slot].m_dims);
-        m_input_elements.push_back(model.m_inputs[slot].m_num_elements);
-        m_input_dtypes.push_back(model.m_inputs[slot].m_dtype);
+        m_input_slots.push_back(model.m_inputs[slot]);
+        m_input_call_dims.push_back(model.m_inputs[slot].m_dims);
         m_inputs.emplace_back(nullptr);
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         m_name_store.push_back(
             m_session->GetOutputNameAllocated(outputs[slot].m_index, m_allocator));
         m_output_names.push_back(m_name_store.back().get());
-        m_output_dims.push_back(model.m_outputs[slot].m_dims);
-        m_output_elements.push_back(model.m_outputs[slot].m_num_elements);
-        m_output_dtypes.push_back(model.m_outputs[slot].m_dtype);
+        m_output_slots.push_back(model.m_outputs[slot]);
+        m_output_call_dims.push_back(model.m_outputs[slot].m_dims);
         m_outputs.emplace_back(nullptr);
     }
 }
@@ -438,15 +445,21 @@ void Instance::run(const anira_engine_ctx& ctx) {
                 " inputs and " + std::to_string(ctx.num_outputs) + " outputs for a model of " +
                 std::to_string(m_inputs.size()) + " and " + std::to_string(m_outputs.size()));
     }
-    // Every tensor over the memory of its descriptor, read on this call: the inputs as the
-    // engine reads them, the outputs as the values the engine writes into.
+    // Every tensor over the memory of its descriptor at the extents it carries, read on this
+    // call: the inputs as the engine reads them, the outputs as the values the engine writes
+    // into (each at the extent its time ratio gives, which the descriptor carries).
     // Typed by the record (the spec's dtype): the value names its element type and its bytes.
     const auto value_over = [this](const anira_tensor& tensor,
-                                   anira_dtype dtype,
-                                   size_t elements,
-                                   const std::vector<int64_t>& dims,
+                                   const TensorInfo& info,
+                                   std::vector<int64_t>& dims,
                                    const char* side,
                                    size_t slot) {
+        const size_t elements = call_extents(info, tensor, dims);
+        if (elements == 0) {
+            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
+                              call_extents_refusal(k_engine, side, slot, info, tensor));
+        }
+        const anira_dtype dtype = info.m_dtype;
         void* data = host_packed(tensor, dtype, elements);
         if (data == nullptr) {
             throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
@@ -464,17 +477,15 @@ void Instance::run(const anira_engine_ctx& ctx) {
     };
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
         m_inputs[slot] = value_over(ctx.inputs[slot],
-                                    m_input_dtypes[slot],
-                                    m_input_elements[slot],
-                                    m_input_dims[slot],
+                                    m_input_slots[slot],
+                                    m_input_call_dims[slot],
                                     "input",
                                     slot);
     }
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
         m_outputs[slot] = value_over(ctx.outputs[slot],
-                                     m_output_dtypes[slot],
-                                     m_output_elements[slot],
-                                     m_output_dims[slot],
+                                     m_output_slots[slot],
+                                     m_output_call_dims[slot],
                                      "output",
                                      slot);
     }
@@ -489,31 +500,26 @@ void Instance::run(const anira_engine_ctx& ctx) {
 
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0) { return; }
-    // Scratch of the record's element counts and dtypes, described as the engine dims: zeros
-    // in, the results discarded.
+    // Scratch of the record's element counts and dtypes, described as the engine dims of the
+    // template (the largest Time extent): zeros in, the results discarded.
     std::vector<std::vector<std::byte>> input_scratch(m_inputs.size());
     std::vector<std::vector<std::byte>> output_scratch(m_outputs.size());
     std::vector<anira_tensor> inputs(m_inputs.size());
     std::vector<anira_tensor> outputs(m_outputs.size());
+    const auto scratch_over =
+        [](const TensorInfo& info, std::vector<std::byte>& bytes, anira_tensor& tensor) {
+            bytes.assign(info.m_num_elements * tensor_run::dtype_size(info.m_dtype), std::byte{0});
+            anira_tensor_init_host(&tensor,
+                                   bytes.data(),
+                                   info.m_dtype,
+                                   static_cast<uint32_t>(info.m_dims.size()),
+                                   info.m_dims.data());
+        };
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
-        input_scratch[slot].assign(
-            m_input_elements[slot] * tensor_run::dtype_size(m_input_dtypes[slot]),
-            std::byte{0});
-        anira_tensor_init_host(&inputs[slot],
-                               input_scratch[slot].data(),
-                               m_input_dtypes[slot],
-                               static_cast<uint32_t>(m_input_dims[slot].size()),
-                               m_input_dims[slot].data());
+        scratch_over(m_input_slots[slot], input_scratch[slot], inputs[slot]);
     }
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        output_scratch[slot].assign(
-            m_output_elements[slot] * tensor_run::dtype_size(m_output_dtypes[slot]),
-            std::byte{0});
-        anira_tensor_init_host(&outputs[slot],
-                               output_scratch[slot].data(),
-                               m_output_dtypes[slot],
-                               static_cast<uint32_t>(m_output_dims[slot].size()),
-                               m_output_dims[slot].data());
+        scratch_over(m_output_slots[slot], output_scratch[slot], outputs[slot]);
     }
     anira_engine_ctx ctx{};
     ctx.num_inputs = static_cast<uint32_t>(inputs.size());
