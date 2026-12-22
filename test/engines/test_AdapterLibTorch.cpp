@@ -449,12 +449,15 @@ TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
 }
 
 // An output descriptor the adapter cannot take (another dtype than the record's, no memory) fails
-// the call with ANIRA_ERROR_INVALID_ARGUMENT: nothing is copied into it and no copy is counted.
+// the call with ANIRA_ERROR_INVALID_ARGUMENT: nothing is copied into it and no copy is counted. The
+// descriptor is checked before the method's result: a call whose result does not fit either (an
+// input of 512 beside an output of 4096) is the descriptor's refusal, not ANIRA_ERROR_ENGINE. The
+// same session then takes an output it can, with one copy.
 TEST(AdapterLibTorch, AnOutputDescriptorTheAdapterCannotTakeFailsTheCall) {
     const anira_test::OwnExecutorSession session(
         anira_test::variant_gain_double_record(ANIRA_ENGINE_LIBTORCH,
                                                "pt",
-                                               anira_test::k_call_max,
+                                               anira_test::k_call_min,
                                                anira_test::k_call_max));
     ASSERT_NE(session.loaded(), nullptr);
     ASSERT_NE(session.own(), nullptr);
@@ -472,6 +475,19 @@ TEST(AdapterLibTorch, AnOutputDescriptorTheAdapterCannotTakeFailsTheCall) {
     anira_tensor_init_host(&outputs[0], nullptr, ANIRA_DTYPE_F32, 3, dims.data());
     EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(session.own()->copies_out(), copies_out) << "a refused output counted a copy";
+
+    const std::array<int64_t, 3> short_dims{1, 1, 512};
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, short_dims.data());
+    anira_tensor_init_host(&outputs[0], wrong_dtype.data(), ANIRA_DTYPE_F64, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_INVALID_ARGUMENT)
+        << "the descriptor's refusal comes before the result's";
+
+    std::vector<float> output(count, -1.F);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_OK);
+    EXPECT_EQ(output, std::vector<float>(count, 1.F));
+    EXPECT_EQ(session.own()->copies_out(), copies_out + 1);
 }
 
 // A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
