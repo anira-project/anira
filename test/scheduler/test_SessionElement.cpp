@@ -941,10 +941,14 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
     // the plan's slot until its worker side is done.
     {
         const std::optional<SessionElement::PlanLease> lease = session->claim_plans();
-        ASSERT_TRUE(lease.has_value());
-        ASSERT_EQ(lease.value().data().m_slots.size(), 1U);
+        if (!lease.has_value()) {
+            ADD_FAILURE() << "no lease on a table nobody reads";
+            Core::release_session(session);
+            return;
+        }
+        ASSERT_EQ(lease->data().m_slots.size(), 1U);
         SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
-        session->stamp_selected_plan(chunk, lease.value().data());
+        session->stamp_selected_plan(chunk, lease->data());
         EXPECT_EQ(chunk.m_plan, 0U);
         EXPECT_EQ(chunk.m_slot, session->m_plans.front().get());
         EXPECT_EQ(session->m_plans.front()->active_chunks(), 1U);
@@ -1027,8 +1031,12 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
     SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
     {
         const std::optional<SessionElement::PlanLease> lease = session->claim_plans();
-        ASSERT_TRUE(lease.has_value());
-        session->stamp_selected_plan(chunk, lease.value().data());
+        if (!lease.has_value()) {
+            ADD_FAILURE() << "no lease on a table nobody reads";
+            Core::release_session(session);
+            return;
+        }
+        session->stamp_selected_plan(chunk, lease->data());
     }
     chunk.m_dispatch_generation = session->m_generation.load();
     chunk.m_state_epoch = session->stamp_state_epoch(chunk.m_variant);
