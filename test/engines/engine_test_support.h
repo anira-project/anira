@@ -19,10 +19,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <ios>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -306,18 +308,47 @@ inline constexpr int64_t k_call_max = 4096;
 inline constexpr std::array<int64_t, 7>
     k_call_extents{k_call_min, 512, k_call_max, 100, 4095, 38, 1000};
 
+/// `count` floats on anira's chunk alignment (Loaded::k_default_buffer_alignment), as a chunk's
+/// buffer is: memory every built-in adapter binds in place where its runtime takes it.
+class AlignedFloats {
+public:
+    explicit AlignedFloats(size_t count)
+        : m_count(count)
+        , m_data(static_cast<float*>(std::aligned_alloc(
+              k_alignment,
+              (count * sizeof(float) + k_alignment - 1) / k_alignment * k_alignment))) {
+        if (m_data == nullptr) { throw std::bad_alloc(); }
+    }
+    float* data() noexcept { return m_data.get(); }
+    const float* data() const noexcept { return m_data.get(); }
+    size_t size() const noexcept { return m_count; }
+    float& operator[](size_t index) noexcept { return m_data.get()[index]; }
+    float operator[](size_t index) const noexcept { return m_data.get()[index]; }
+
+private:
+    static constexpr size_t k_alignment = anira::engine::Loaded::k_default_buffer_alignment;
+    struct Free {
+        void operator()(float* data) const noexcept { std::free(data); }
+    };
+    size_t m_count;
+    std::unique_ptr<float, Free> m_data;
+};
+
 /// One call of `session` (a record of the double variant) at Time extent `extent` over a ramp,
-/// the output buffer longer than the call with a guard value past its extent. Returns the
-/// call's status; `doubled` says whether the output is twice the input and the guard untouched.
+/// on buffers of anira's chunk alignment, the output buffer longer than the call with a guard
+/// value past its extent. Returns the call's status; `doubled` says whether the output is twice
+/// the input and the guard untouched.
 inline anira_status run_double_at(const OwnExecutorSession& session,
                                   int64_t extent,
                                   bool& doubled) {
-    std::vector<float> input(static_cast<size_t>(extent));
-    for (size_t n = 0; n < input.size(); ++n) {
+    const auto count = static_cast<size_t>(extent);
+    AlignedFloats input(count);
+    for (size_t n = 0; n < count; ++n) {
         input[n] = static_cast<float>(static_cast<int64_t>(n % 64) - 32) * 0.5F;
     }
     constexpr float k_guard = -1234.5F;
-    std::vector<float> output(static_cast<size_t>(extent) + 16, k_guard);
+    AlignedFloats output(count + 16);
+    for (size_t n = 0; n < output.size(); ++n) { output[n] = k_guard; }
     const std::array<int64_t, 3> dims{1, 1, extent};
     std::vector<anira_tensor> inputs(1);
     std::vector<anira_tensor> outputs(1);
@@ -325,10 +356,8 @@ inline anira_status run_double_at(const OwnExecutorSession& session,
     anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
     const anira_status status = session.run(inputs, outputs);
     doubled = true;
-    for (size_t n = 0; n < input.size(); ++n) { doubled = doubled && output[n] == 2.0F * input[n]; }
-    for (size_t n = input.size(); n < output.size(); ++n) {
-        doubled = doubled && output[n] == k_guard;
-    }
+    for (size_t n = 0; n < count; ++n) { doubled = doubled && output[n] == 2.0F * input[n]; }
+    for (size_t n = count; n < output.size(); ++n) { doubled = doubled && output[n] == k_guard; }
     return status;
 }
 

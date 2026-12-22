@@ -78,9 +78,6 @@ inline constexpr int k_fixed_calls = 8;
 inline constexpr size_t k_guard = 64;
 inline constexpr float k_guard_value = -1234.5F;
 
-/// anira's chunk alignment: what every built-in engine binds a chunk's buffer at.
-inline constexpr size_t k_alignment = anira::engine::Loaded::k_default_buffer_alignment;
-
 /// One engine's call at an extent of the caller's choosing, over the caller's memory.
 class ExtentRunner {
 public:
@@ -98,25 +95,11 @@ public:
     virtual bool run(int64_t extent, const float* input, float* output) = 0;
 };
 
-/// A 64-byte aligned float buffer of k_max + k_guard elements.
-class AlignedFloats {
+/// A float buffer of k_max + k_guard elements on anira's chunk alignment
+/// (anira_test::AlignedFloats).
+class AlignedFloats : public anira_test::AlignedFloats {
 public:
-    AlignedFloats() : m_data(static_cast<float*>(std::aligned_alloc(k_alignment, k_bytes))) {
-        if (m_data == nullptr) { throw std::bad_alloc(); }
-    }
-    float* data() noexcept { return m_data.get(); }
-    const float* data() const noexcept { return m_data.get(); }
-    float& operator[](size_t index) noexcept { return m_data.get()[index]; }
-    float operator[](size_t index) const noexcept { return m_data.get()[index]; }
-
-private:
-    // A multiple of the alignment, as aligned_alloc takes it.
-    static constexpr size_t k_bytes =
-        ((k_max + k_guard) * sizeof(float) + k_alignment - 1) / k_alignment * k_alignment;
-    struct Free {
-        void operator()(float* data) const noexcept { std::free(data); }
-    };
-    std::unique_ptr<float, Free> m_data;
+    AlignedFloats() : anira_test::AlignedFloats(static_cast<size_t>(k_max) + k_guard) {}
 };
 
 /// The most allocation requests (of the process: every thread) and bytes one call of a group asked
