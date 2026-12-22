@@ -33,6 +33,7 @@
 #include "../support/log_record_collector.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Logger.h"
@@ -520,7 +521,7 @@ TEST(AbiDriverRatio, ACallThatRequestsNoStreamedOutputNeverWaits) {
     EXPECT_LT(Clock::now() - start, std::chrono::seconds(5)) << "none of them waited";
     EXPECT_EQ(semaphore_waits(session), 0U);
     EXPECT_EQ(rig.ratio_waits(), 0U) << "none took the ratio's wait";
-    EXPECT_EQ(session.m_time_stamps.size(), 2U) << "both chunks still in flight";
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 2U) << "both chunks still in flight";
     rig.m_gate.m_open.store(true);
     ASSERT_TRUE(settle(session));
     // The pop that requests the stream collects them, in order: the latency is 0.
@@ -788,7 +789,7 @@ TEST(AbiDriverRatio, ATwinRefusesANegativeTimeoutOtherThanForever) {
                   ANIRA_ERROR_INVALID_ARGUMENT);
         EXPECT_EQ(anira_handler_pop_data_multi_wait(rig.h(), &tensor, 1, &delivered, timeout_ms),
                   ANIRA_ERROR_INVALID_ARGUMENT);
-        EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing moved";
+        EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing moved";
     }
     anira_handler_reset(rig.h());
     size_t delivered = 0;

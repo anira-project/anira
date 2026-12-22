@@ -30,6 +30,7 @@
 #include "capi/handles.h"
 #include "capi/validate.h"
 #include "fixtures.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
 #include "utils/StatusError.h"

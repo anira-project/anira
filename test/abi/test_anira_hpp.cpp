@@ -48,6 +48,7 @@
 #include "handler_support.h"
 #include "memory_support.h"
 #include "platform/memory_probe.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 
@@ -3707,7 +3708,7 @@ TEST(AbiCxx, AHardWithItsHostBlocksAlonePreparesWithTheDefaults) {
     }
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler.native());
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->m_budget_ms, slowest);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, slowest);
 }
 
 // The Hard entries over one slot and over every slot, the push/pop pair and the _wait twins

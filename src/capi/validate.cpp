@@ -17,8 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "../scheduler/HardStream.h"
 #include "../scheduler/LatencyCalculator.h"
-#include "../scheduler/SessionElement.h"
 #include "../utils/StatusError.h"
 #include "ext_registry.h"
 #include "handles.h"

@@ -159,9 +159,9 @@ public:
      *
      * The host blocks are the contract's own, in double precision: a fractional host_block_max
      * reaches rationalize() as the host stated it. The inference time @p budget_ms is what a
-     * session is sized for (SessionElement::m_budget_ms), the measured figure of a warm-up pass
+     * session is sized for (HardStream::m_budget_ms), the measured figure of a warm-up pass
      * under a MEASURED budget, which the contract does not hold. The pickup @p pickup_ms is the
-     * session's margin (SessionElement::m_pickup_margin_ms), a delay of every job's start that the
+     * session's margin (HardStream::m_pickup_margin_ms), a delay of every job's start that the
      * latency counts once (@f$\tau_\mu@f$ in @f$d_m@f$), not part of @f$T@f$: it moves no
      * feasibility and no worker verdict (a hybrid verdict counts it in the driver thread's share,
      * hybrid_driver_share()). Both are explicit: no caller sizes without the margin unawares.
@@ -437,8 +437,8 @@ public:
      * @param hard The contract's Hard half (its host blocks and host rate)
      * @param parallel k, the hybrid session's parallel inferences
      * @param time_ms The inference time @f$T@f$ in ms: the plan's figure (a verdict), or the
-     * budget the session is sized for (SessionElement::m_budget_ms)
-     * @param pickup_ms The pickup @f$\mu@f$ in ms (SessionElement::m_pickup_margin_ms), 0 for
+     * budget the session is sized for (HardStream::m_budget_ms)
+     * @param pickup_ms The pickup @f$\mu@f$ in ms (HardStream::m_pickup_margin_ms), 0 for
      * none
      * @return The share; 0 for an anchor without a stream
      */
@@ -465,8 +465,8 @@ public:
      * non-decreasing in the share, so the worst block is hybrid_driver_share()'s, over the same
      * blocks. What the measurement record of a hybrid plan prints; the latency itself is the
      * calculator's worker term at @f$n = k@f$ (the constructor), for the same @f$T@f$ and
-     * @f$\mu@f$: a hybrid session's budget and pickup margin (SessionElement::m_budget_ms,
-     * SessionElement::m_pickup_margin_ms).
+     * @f$\mu@f$: a hybrid session's budget and pickup margin (HardStream::m_budget_ms,
+     * HardStream::m_pickup_margin_ms).
      *
      * @param derived What the validator derived (the anchor and its hop, the finest stream)
      * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)

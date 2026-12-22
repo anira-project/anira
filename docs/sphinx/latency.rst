@@ -1,7 +1,7 @@
 Latency
 =======
 
-anira computes the latency of every session in closed form, together with the number of inference slots the session allocates and the sizes of its ring buffers. The calculation lives in ``anira::LatencyCalculator``; ``anira::SessionElement`` applies its result in ``prepare()`` (both private classes of the scheduler, ``src/scheduler/``).
+anira computes the latency of every session in closed form, together with the number of inference slots the session allocates and the sizes of its ring buffers. The calculation lives in ``anira::LatencyCalculator``; ``anira::HardStream``, the Hard stream's part of a session (``anira::SessionElement``), applies its result in ``prepare()`` (private classes of the scheduler, ``src/scheduler/``).
 
 The model behind the formulas is the scheduler's actual worst case:
 

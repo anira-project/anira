@@ -18,6 +18,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "Core.h"
+#include "HardStream.h"
 #include "InstanceWaitList.h"
 #include "SessionElement.h"
 
@@ -561,12 +562,14 @@ void InferenceThread::process_dequeued_inference() {
     engine::Loaded* loaded = nullptr;
     InstanceWaitList* const waiting = wait_list_of(job, loaded);
     if (waiting == nullptr) {
-        // This thread names the executor: a gated session's own (the gate makes this thread its
-        // one caller), any other job's the claim loop on the shared slots, never an own
-        // executor beside them, which is the driver thread's.
-        process_job(job,
-                    job.m_session->has_dispatch_gate() ? Core::k_own : Core::k_unclaimed,
-                    nullptr);
+        // This thread names the executor: a stateful worker session's own (its chunks run one at a
+        // time: a Hard stream's gate makes this thread its one caller, a session without one has
+        // one chunk), any other job's the claim loop on the shared slots, never an own executor
+        // beside them, which is the driver thread's.
+        process_job(
+            job,
+            job.m_session->inference_threads_run_own_executor() ? Core::k_own : Core::k_unclaimed,
+            nullptr);
         return;
     }
     InstanceHold hold{.m_waiting = waiting, .m_loaded = loaded};
@@ -860,7 +863,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
             // pending task to the pool. Only one task per session is ever in flight, keeping
             // execution in order and mutually exclusive with no spinning.
             if (session->has_dispatch_gate()) {
-                session->release_dispatch(gate_token);
+                session->hard_stream().release_dispatch(gate_token);
                 dispatch_next_pending(session);
             }
         } else {
@@ -885,7 +888,9 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
             // behind the drain, which waits for the job.
             session->complete_with_zeros(thread_safe_struct);
             signalled = true;
-            if (session->has_dispatch_gate()) { session->release_dispatch(gate_token); }
+            if (session->has_dispatch_gate()) {
+                session->hard_stream().release_dispatch(gate_token);
+            }
         }
     } catch (...) {
         // Last resort (Core::run_inference catches what the model throws): a struct is never
@@ -899,7 +904,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
         if (!signalled) {
             session->complete_with_zeros(thread_safe_struct);
             if (session->has_dispatch_gate()) {
-                session->release_dispatch(gate_token);
+                session->hard_stream().release_dispatch(gate_token);
                 if (session->m_initialized.load(std::memory_order::seq_cst)) {
                     dispatch_next_pending(session);
                 }
@@ -917,13 +922,13 @@ void InferenceThread::dispatch_next_pending(const std::shared_ptr<SessionElement
     // Until a chunk is in the inference queue (the gate stays busy with it) or nothing is
     // parked: a chunk the queue refuses is dropped, the gate freed, and the pending queue looked
     // at again, which is what every release of the gate owes while the session runs
-    // (SessionElement::try_acquire_next_dispatch). To leave behind the freed gate would keep
+    // (HardStream::try_acquire_next_dispatch). To leave behind the freed gate would keep
     // the chunks behind the dropped one parked until the driver thread's next call. One turn
     // per parked chunk. Their number is not fixed at the entry here, as it is when the driver
     // thread runs this loop (Core::try_dispatch_stateful): that thread can park more while
     // this one loops. Never more than the struct pool holds at once, though: it forms a chunk
     // only in a free struct, and gets a dropped chunk's struct back only by collecting it.
-    while (auto next = session->try_acquire_next_dispatch()) {
+    while (auto next = session->hard_stream().try_acquire_next_dispatch()) {
         // The gate's token, ahead of the chunk's done signal on the drop path below.
         const uint64_t gate_token = next->m_dispatch_epoch;
         // Safe to use the session's producer token here: the dispatch gate
@@ -948,7 +953,7 @@ void InferenceThread::dispatch_next_pending(const std::shared_ptr<SessionElement
                                 "Could not enqueue next inference! "
                                 "Dropping the inference and zero-filling its output.");
         session->complete_with_zeros(next);
-        session->release_dispatch(gate_token);
+        session->hard_stream().release_dispatch(gate_token);
     }
 }
 

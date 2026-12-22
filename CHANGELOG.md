@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Hybrid execution (#314):** the chunks a hybrid call offers to the inference threads are offered chunks (an offer names one) in the design document, `GLOSSARY.md`, `anira_handler_process`'s doc, the tests and their seams, so that "ticket" is left to the Async contract's handle of a submitted job; the scheduler's queue item keeps its old name until the run list replaces it.
+- **Internal (#315):** a session's contract-neutral part (the plan table, the chunk pool, the executors, the generation and the state epoch, the counts) is apart from its Hard stream (`HardStream`, `src/scheduler/HardStream.{h,cpp}`: the latency, the rings' sizing, the collection order, the fills of dropped hops and the dispatch gate), and `Core::create_session` takes the Hard half as an optional part, so a session can be built and prepared without a Hard contract. `src/capi/handler.cpp` is split by job: `control.cpp` (the pipeline and the handler's control entries), `hard.cpp` (the Hard entries), `selection.cpp` (the plan query and the selection entries), with `entry.h` holding the refusals they share and `ticket.{h,cpp}` reserved for the Async contract's ticket entries. No behaviour change.
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 

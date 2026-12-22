@@ -45,6 +45,7 @@
 #include "capi/words.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 #include "utils/RtLatch.h"
@@ -1256,9 +1257,11 @@ TEST(AbiProcessor, CtxPerPhase) {
         const bool post = phase == ANIRA_PHASE_POST_PROCESS;
         const bool inputs = pre || phase == ANIRA_PHASE_BEFORE_INFERENCE;
         EXPECT_EQ(probe.m_input_ring_status.at(phase).at(0), pre ? ANIRA_OK : k_not_asked);
-        EXPECT_EQ(probe.m_input_rings.at(phase).at(0), pre ? &session->send_ring(0) : nullptr);
+        EXPECT_EQ(probe.m_input_rings.at(phase).at(0),
+                  pre ? &session->hard_stream().send_ring(0) : nullptr);
         EXPECT_EQ(probe.m_output_ring_status.at(phase).at(0), post ? ANIRA_OK : k_not_asked);
-        EXPECT_EQ(probe.m_output_rings.at(phase).at(0), post ? &session->receive_ring(0) : nullptr);
+        EXPECT_EQ(probe.m_output_rings.at(phase).at(0),
+                  post ? &session->hard_stream().receive_ring(0) : nullptr);
         EXPECT_EQ(probe.m_input_ring_status.at(phase).at(1), k_not_asked);
         EXPECT_EQ(probe.m_output_ring_status.at(phase).at(1), k_not_asked);
         EXPECT_EQ(probe.m_input_rings.at(phase).at(1), nullptr);
@@ -2254,7 +2257,7 @@ TEST(AbiProcessor, APreProcessThatPopsNothingIsRepairedAndRecorded) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_EQ(session->send_ring(0).available(0), 0U) << "every hop was given up";
+    EXPECT_EQ(session->hard_stream().send_ring(0).available(0), 0U) << "every hop was given up";
     expect_same_stream(stream.m_out, std::vector<float>(stream.m_in.size(), 0.0F));
     anira_drain_log();
 #ifdef ENABLE_LOGGING

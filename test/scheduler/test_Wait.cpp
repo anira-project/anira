@@ -26,6 +26,7 @@
 #include "gtest/gtest.h"
 #include "scheduler/CompletionWord.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Backoff.h"
@@ -131,7 +132,7 @@ struct WaitRig {
     /// The struct of the chunk `age` places behind the oldest in flight (0: the collection's
     /// next one), or none.
     SessionElement::ThreadSafeStruct* in_flight(size_t age = 0) const {
-        const std::vector<unsigned long>& stamps = m_session->m_time_stamps;
+        const std::vector<unsigned long>& stamps = m_session->hard_stream().m_time_stamps;
         if (stamps.size() <= age) { return nullptr; }
         const unsigned long stamp = stamps[stamps.size() - 1 - age];
         for (const auto& chunk : m_session->m_struct_pool) {

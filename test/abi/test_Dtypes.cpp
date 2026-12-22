@@ -38,6 +38,7 @@
 #include "engines/Adapters.h"
 #include "handler_support.h"
 #include "platform/memory_probe.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -177,8 +178,9 @@ TEST(AbiDtypes, AModelOfEveryDtypeStreamsWithoutARingSetting) {
             << handler.m_err.message;
         anira_handler* h = handler.m_handler;
         const anira::SessionElement& session = *anira_test::session_of(h);
-        EXPECT_EQ(session.send_ring(0).dtype(), dtype) << "the ring streams the spec's dtype";
-        EXPECT_EQ(session.receive_ring(0).dtype(), dtype);
+        EXPECT_EQ(session.hard_stream().send_ring(0).dtype(), dtype)
+            << "the ring streams the spec's dtype";
+        EXPECT_EQ(session.hard_stream().receive_ring(0).dtype(), dtype);
         // The report names both dtypes; a registered engine is handed the chunk's buffer.
         for (const bool inputs : {true, false}) {
             const anira_plan_slot row = slot_row(h, inputs);
@@ -302,7 +304,8 @@ TEST(AbiDtypes, AHostTensorOfAnotherDtypeIsRefusedPerCallAndLeavesTheStream) {
     EXPECT_EQ(anira_handler_pop_data(refused.m_handler, &float_sink, 0, nullptr),
               ANIRA_ERROR_CONFIG);
     EXPECT_EQ(anira_handler_rt_error(refused.m_handler), ANIRA_ERROR_CONFIG);
-    EXPECT_EQ(anira_test::session_of(refused.m_handler)->send_ring(0).available(0), 0U);
+    EXPECT_EQ(anira_test::session_of(refused.m_handler)->hard_stream().send_ring(0).available(0),
+              0U);
 
     EXPECT_EQ(run_stream(refused.m_handler, ANIRA_DTYPE_I16),
               run_stream(twin.m_handler, ANIRA_DTYPE_I16));

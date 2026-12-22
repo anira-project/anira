@@ -39,6 +39,7 @@
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/CompletionWord.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
@@ -526,7 +527,7 @@ TEST_P(DriverWaitCombination, ForeverCollectsEveryInference) {
     EXPECT_TRUE(opener.in_time());
     EXPECT_EQ(block.m_status, ANIRA_OK);
     EXPECT_EQ(block.m_out, pushed);
-    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing left in flight";
     EXPECT_EQ(rig.m_gate.m_calls.load(), 2);
     if (combination.m_driver == ANIRA_WAIT_SPIN_BACKOFF) {
         EXPECT_EQ(rig.waits() + rig.releases(), 0U);
@@ -677,7 +678,7 @@ TEST_P(DriverWaitCombination, TheNonRealTimeModeCollectsEveryInference) {
     }();
     EXPECT_TRUE(opener.in_time()) << "the driver thread was in its wait when the gate opened";
     EXPECT_EQ(block.m_status, ANIRA_OK);
-    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing left in flight";
     EXPECT_EQ(rig.m_gate.m_calls.load(), 1);
     if (combination.m_driver == ANIRA_WAIT_BLOCKING) {
         EXPECT_GT(rig.waits(), 0U);
@@ -902,7 +903,7 @@ TEST_P(HybridDriverWaitCombination, ForeverCollectsEveryChunk) {
     EXPECT_TRUE(opener.in_time());
     EXPECT_EQ(block.m_status, ANIRA_OK);
     EXPECT_EQ(block.m_out, hybrid_block(1));
-    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing left in flight";
     EXPECT_EQ(rig.m_gate.m_calls.load(), 4);
     if (combination.m_driver == ANIRA_WAIT_SPIN_BACKOFF) {
         EXPECT_EQ(rig.waits() + rig.releases(), 0U);

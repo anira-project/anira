@@ -1,7 +1,7 @@
 // The variants of a handler's inference stage, changed at run time: anira_handler_add_variant
 // builds and measures the plans of one more model of the stage's form beside the playing stream
 // and appends them to the plan table, and anira_handler_remove_variant takes a variant's plans
-// out and frees its models (src/capi/handler.cpp, "the variants of a handler"). What the suite
+// out and frees its models (src/capi/control.cpp, "the variants of a handler"). What the suite
 // pins:
 //
 //   the add             the stream stays ordered and complete while a variant is added; the new
