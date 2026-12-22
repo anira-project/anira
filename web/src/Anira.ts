@@ -2,6 +2,7 @@ import AniraWebFactory from '../wasm/AniraWeb'
 import { AniraBindings, type AbiModule } from './abi/bindings'
 import { anira_log_level, anira_status } from './abi/enums'
 import { AniraError } from './AniraError'
+import { requireCrossOriginIsolation } from './isolation'
 import { scopeRegistry, type LogRecord } from './registry'
 
 /** The module's shared memory, in bytes (rounded up to 64 KiB WebAssembly pages). */
@@ -130,19 +131,7 @@ export class Anira {
    * `crossOriginIsolated` is undefined (Node) nothing is checked.
    */
   static async create(options: AniraOptions = {}): Promise<Anira> {
-    if ((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === false) {
-      throw new AniraError(
-        anira_status.ANIRA_ERROR_NOT_SUPPORTED,
-        'anira: Anira.create: this page is not cross-origin isolated (crossOriginIsolated is ' +
-          'false), and anira shares its memory with its Workers and its audio worklet, which ' +
-          'a browser allows only on such a page. Serve the page with the headers ' +
-          'Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: ' +
-          'require-corp. On a host that cannot set headers (GitHub Pages) register ' +
-          'coi-serviceworker; Safari does not support COEP credentialless, which ' +
-          'coi-serviceworker 0.1.7 sends to every browser but Chrome and Firefox, so configure ' +
-          'it for require-corp before it loads: window.coi = { coepCredentialless: () => false }'
-      )
-    }
+    requireCrossOriginIsolation()
     const memory = sharedMemory(options.memory)
     const module = (await AniraWebFactory({
       wasmMemory: memory,
