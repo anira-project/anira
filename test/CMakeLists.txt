@@ -338,6 +338,7 @@ if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_
         engines/test_ExtentsTFLite.cpp
         engines/test_ExtentsExecuTorch.cpp
         support/malloc_probe.cpp
+        support/test_MallocProbe.cpp
     )
     set_target_properties(test_engine_extents PROPERTIES ENABLE_EXPORTS ON)
     # anira_link_backends' engines, in the plain signature anira_add_test_binary links with.
