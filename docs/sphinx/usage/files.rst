@@ -139,15 +139,17 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``ring_dtypes``, ``latencies``
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``
-     - ``deadline_ms``, ``on_late``, ``priority``, ``lanes``, ``max_in_flight``, ``delivery``
+     - The root of an Async contract (:ref:`usage-async`): ``deadline_ms`` (a number, milliseconds
+       from a job's submit; no key: none), ``on_late`` (``"finish"`` or ``"drop"``), ``parallel``
+       and ``max_tickets`` (counts; 0 or no key: auto). ``ContractHandle::async()`` reads it back
    * - ``edge_cost``
      - ``"zero_copy"``, ``"copy"``, ``"unified_transfer"`` or ``"dedicated_transfer"``; no key: no
        limit
    * - ``host_domains``
      - ``{ "audio_in": "host" }``, the lower-case words of ``anira_domain``
 
-The contract has no writer: write a ``{"hard": ...}`` file by hand from what
-``ContractHandle::hard()`` reads back.
+The contract has no writer: write a ``{"hard": ...}`` or ``{"async": ...}`` file by hand from what
+``ContractHandle::hard()`` or ``ContractHandle::async()`` reads back.
 
 The context file
 ----------------

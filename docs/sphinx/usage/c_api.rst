@@ -52,7 +52,9 @@ The conventions every entry follows:
   ``anira_contract_hard_budget``, ``anira_context_config_threads``). A count, a pointer or an enum is
   the return value, with a no-value answer for a ``NULL`` handle (0, ``NULL``, ``ANIRA_ENGINE_NONE``,
   a ``_FORCE32`` constant); anything else comes through out-parameters behind a status, written on
-  success only (the Hard getters answer ``ANIRA_ERROR_WRONG_CONTRACT`` on an Async contract). What
+  success only (the Hard getters answer ``ANIRA_ERROR_WRONG_CONTRACT`` on an Async contract, and
+  the Async getters, ``anira_contract_async_deadline`` and ``anira_contract_async_policy``, on a
+  Hard one). What
   comes back is the handle's: a spec pointer from ``anira_model_config_input`` lives until the
   config's next ``add_input`` or ``add_output``.
 - **Enumerations** (the plan report's rows, the capabilities, the latencies) are stride-explicit:

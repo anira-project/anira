@@ -32,6 +32,14 @@ argument of ``hardHostBlocks``, the contract file's ``"host_block_step"``) is th
 blocks of the range, in anchor elements; left out, none is declared
 (:ref:`usage-fractional-blocks`).
 
+``ContractHandle.async(anira, options)`` builds an Async contract from an ``AsyncContractOptions``
+(``deadlineMs``, ``onLate``, ``parallel``, ``maxTickets``, ``edgeCost``; the twin of
+``anira::Async``, :ref:`usage-async`), ``asyncDeadline`` and ``asyncPolicy`` set it on a handle, and
+a handle's ``async()`` reads an Async contract back into those options, a loaded file's alike:
+``ContractHandle.async(anira, contract.async())`` gives an equal contract. An Async contract is
+refused at prepare in this pre-release; the Async calls on a Hard contract, and the Hard ones on an
+Async contract, throw ``ANIRA_ERROR_WRONG_CONTRACT``.
+
 .. js:autoclass:: ContractHandle.ContractHandle
    :short-name:
-   :members: fromUrl, fromJson, hard, hardHostBlocks, hardHostBlockStep, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, edgeCost, native, destroy
+   :members: fromUrl, fromJson, hard, async, hardHostBlocks, hardHostBlockStep, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, asyncDeadline, asyncPolicy, edgeCost, native, destroy
