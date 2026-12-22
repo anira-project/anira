@@ -28,7 +28,7 @@ import {
   anira_status,
 } from '../abi/enums'
 import { dtypeBytes } from '../dtype'
-import { download, downloadSync } from '../download'
+import { download, downloadSync, logWarning } from '../download'
 import {
   engineTensors,
   type Engine,
@@ -53,7 +53,7 @@ export type OnnxRuntimeWebOptions = {
    * the main thread, so the model is fetched once; or its path, fetched synchronously by the
    * Worker, absolute or relative to the module's glue) and released when the model is unloaded.
    * A fetch that fails on its way (a network error, a body cut short) or with 408, 429 or a 5xx
-   * is tried again, 4 attempts in all, 0.5, 1 and 2 s apart, each retry warned on the console;
+   * is tried again, 4 attempts in all, 0.5, 1 and 2 s apart, each retry a Warning record through anira's log;
    * another status (a 404) is final at once. A model the init cannot fetch fails the init, and
    * `Context.ready()` rejects with the error, naming the engine.
    */
@@ -167,14 +167,25 @@ const startRuntime = async (numThreads: number): Promise<OrtWasmModule> => {
 
 // A model file read on an inference Worker whose event loop does not run (its C loop blocks):
 // a synchronous request, which a Worker may make, tried again as every download of the package
-// is (download.ts). Absolute, or relative to the module's glue.
-const fetchSync = (path: string): Uint8Array =>
-  downloadSync(new URL(path, globalThis.location.href).href, 'onnxruntime-web')
+// is (download.ts), each retry a Warning record through `env`'s module. Absolute, or relative to
+// the module's glue.
+const fetchSync = (env: ScopeEnv, path: string): Uint8Array =>
+  downloadSync(
+    new URL(path, globalThis.location.href).href,
+    'onnxruntime-web',
+    logWarning(env.abi)
+  )
 
 // The model of `options.model`, fetched in the engine's init (tried again as every download of
-// the package is, download.ts) unless it is the bytes.
-const readModel = async (model: string | URL | Uint8Array): Promise<Uint8Array> =>
-  model instanceof Uint8Array ? model : download(model, 'onnxruntime-web')
+// the package is, download.ts, each retry a Warning record through `env`'s module) unless it is
+// the bytes.
+const readModel = async (
+  env: ScopeEnv,
+  model: string | URL | Uint8Array
+): Promise<Uint8Array> =>
+  model instanceof Uint8Array
+    ? model
+    : download(model, 'onnxruntime-web', logWarning(env.abi))
 
 /** Replace a single dynamic dim (-1) by what the element count leaves for it. */
 const resolveDims = (dims: number[], elements: number): number[] => {
@@ -455,7 +466,9 @@ class OnnxRuntimeWebEngine implements Engine {
           `engine of the same worker module asked for ${numThreads}`
       )
     }
-    const bytes = this.options.model ? await readModel(this.options.model) : null
+    const bytes = this.options.model
+      ? await readModel(this.env, this.options.model)
+      : null
     ortRuntime ??= { module: startRuntime(numThreads), numThreads }
     this.ort = await ortRuntime.module
     if (bytes) this.own = new OnnxRuntimeWebLoaded(this.env, this.ort, bytes, warmup)
@@ -472,7 +485,8 @@ class OnnxRuntimeWebEngine implements Engine {
     const own = this.own
     if (own) return { process: (ctx) => own.process(ctx) }
     const bytes =
-      info.modelBytes ?? (info.modelPath !== null ? fetchSync(info.modelPath) : null)
+      info.modelBytes ??
+      (info.modelPath !== null ? fetchSync(this.env, info.modelPath) : null)
     if (!bytes) {
       throw new Error(
         `onnxruntime-web: model entry ${info.row} has neither bytes nor a path, and no ` +

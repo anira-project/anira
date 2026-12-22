@@ -204,10 +204,12 @@ Every download the package makes (this engine's ``model`` in its ``init``, its s
 of an entry's path, and :js:meth:`ModelConfig.fromUrl`'s and :js:meth:`ContractHandle.fromUrl`'s
 fetches) is tried again when the request or the reading of its body fails (a network error, a body
 shorter than its ``Content-Length``) or the status is 408, 429 or 5xx: 4 attempts in all, 0.5, 1
-and 2 s apart, each retry a ``console.warn`` naming the URL, the attempt and the cause. Any other
-status (a 404) fails at once. The last failure throws an error naming the URL, the number of
-attempts and the last cause; in an ``init`` it fails the Worker's boot, and
-:js:meth:`Context.ready` rejects with it.
+and 2 s apart, each retry a Warning record through anira's log (group ``anira.web``, written with
+``anira_log``, so it reaches the sinks the host set, :doc:`../logging`) naming the URL, the
+attempt and the cause. Any other status (a 404) fails at once. The last failure throws an error
+naming the URL, the number of attempts and the last cause; in an ``init`` it fails the Worker's
+boot, and :js:meth:`Context.ready` rejects with it.
+
 The page registers ``ONNXRUNTIME_WEB_ENGINE_ID``, with the id from the root entry (``import {
 ONNXRUNTIME_WEB_ENGINE_ID } from '@anira-project/anira'``; ``pipeline.addEngine(ONNXRUNTIME_WEB_ENGINE_ID)``).
 Under that id ``addEngine`` states the engine's edges by default, a copy of every slot within host

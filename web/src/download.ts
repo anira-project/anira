@@ -3,10 +3,29 @@
 // the ONNX Runtime Web engine's model (fetched in its init, or synchronously at a Worker's load).
 // An attempt that fails on its way (the request or the body read throws: a network error, a body
 // shorter than its Content-Length) or with a status a server answers for a passing condition (408,
-// 429, 5xx) is made again, 4 attempts in all, 0.5, 1 and 2 s apart, each retry warned on the
-// console; any other status (a 404) is final at once.
+// 429, 5xx) is made again, 4 attempts in all, 0.5, 1 and 2 s apart; any other status (a 404) is
+// final at once. Each retry is one Warning record through anira's log (`logWarning`: the host's
+// sinks, `anira.setLogSink`, the platform sink unless a context's
+// ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK holds it off), never a console call of its own.
+import type { AniraBindings } from './abi/bindings'
+import { anira_log_level } from './abi/enums'
 import { errorText } from './AniraError'
 import type { Fetcher } from './ModelConfig'
+
+/** What a retry's warning is written with: one line, one record. */
+export type DownloadWarn = (message: string) => void
+
+/** The log group of the retries' records. */
+export const DOWNLOAD_LOG_GROUP = 'anira.web'
+
+/**
+ * A `DownloadWarn` that writes a Warning record through anira's log (`anira_log`, group
+ * `anira.web`), so it reaches the sinks the host set as every record of anira's does.
+ */
+export const logWarning =
+  (abi: Pick<AniraBindings, 'anira_log'>): DownloadWarn =>
+  (message) =>
+    abi.anira_log(anira_log_level.ANIRA_LOG_WARNING, DOWNLOAD_LOG_GROUP, message)
 
 /** The waits before the second, third and fourth attempt of a download, in milliseconds. */
 export const DOWNLOAD_RETRY_DELAYS_MS: readonly number[] = [500, 1000, 2000]
@@ -21,11 +40,13 @@ const finalStatus = (label: string, href: string, status: number): Error =>
 
 /**
  * After failed attempt `attempt` of `delaysMs.length + 1`: the wait before the next one, warned
- * once; past the last, the Error naming the URL, the attempts and the last cause (its `cause`).
+ * once through `warn`; past the last, the Error naming the URL, the attempts and the last cause
+ * (its `cause`).
  */
 const retryDelay = (
   label: string,
   href: string,
+  warn: DownloadWarn,
   attempt: number,
   delaysMs: readonly number[],
   cause: unknown
@@ -38,7 +59,7 @@ const retryDelay = (
     )
   }
   const delay = delaysMs[attempt - 1]
-  console.warn(
+  warn(
     `${label}: fetching ${href} failed (attempt ${attempt} of ${attempts}: ` +
       `${errorText(cause)}); trying again in ${delay} ms`
   )
@@ -47,11 +68,13 @@ const retryDelay = (
 
 /**
  * The bytes at `url`, read with `fetcher` (default `globalThis.fetch`) and tried again as the
- * file comment says. `label` starts every message ("anira", "onnxruntime-web").
+ * file comment says, each retry warned through `warn` (`logWarning(abi)`). `label` starts every
+ * message ("anira", "onnxruntime-web").
  */
 export const download = async (
   url: string | URL,
   label: string,
+  warn: DownloadWarn,
   fetcher: Fetcher = globalThis.fetch,
   delaysMs: readonly number[] = DOWNLOAD_RETRY_DELAYS_MS
 ): Promise<Uint8Array> => {
@@ -69,7 +92,7 @@ export const download = async (
       if (!transient(response.status)) throw finalStatus(label, href, response.status)
       cause = new Error(`HTTP ${response.status}`)
     }
-    const delay = retryDelay(label, href, attempt, delaysMs, cause)
+    const delay = retryDelay(label, href, warn, attempt, delaysMs, cause)
     await new Promise((resolve) => setTimeout(resolve, delay))
   }
 }
@@ -82,6 +105,7 @@ export const download = async (
 export const downloadSync = (
   url: string,
   label: string,
+  warn: DownloadWarn,
   delaysMs: readonly number[] = DOWNLOAD_RETRY_DELAYS_MS
 ): Uint8Array => {
   for (let attempt = 1; ; attempt++) {
@@ -103,7 +127,7 @@ export const downloadSync = (
       if (status !== 0 && !transient(status)) throw finalStatus(label, url, status)
       cause = new Error(status === 0 ? 'the request did not complete' : `HTTP ${status}`)
     }
-    const delay = retryDelay(label, url, attempt, delaysMs, cause)
+    const delay = retryDelay(label, url, warn, attempt, delaysMs, cause)
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay)
   }
 }
