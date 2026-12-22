@@ -1,18 +1,26 @@
 // A failed boot of the inference Workers, and a slow one (#247). A Worker imports its context's
 // worker module and awaits its engines' init before its loop; when either fails it records the
 // failure (anira_em_inference_thread_boot_failure) and enters its loop all the same.
-// Context.ready() rejects with what it recorded as soon as it is there, and a prepare on the
-// context is refused with the same text, until the context (the last one) is destroyed and the
-// pool stopped. Four contexts, one after the other, each destroyed before the next:
+// Context.ready() rejects with what it recorded as soon as it is there, and a prepare of a session
+// on the inference threads is refused with the same text, until the context (the last one) is
+// destroyed and the pool stopped. Contexts one after the other, each destroyed before the next:
 //
 // 1. boot-failure-init-worker.js, an engine whose init rejects: ready() rejects with an
 //    AniraError naming the worker module, the engine and the init's error; a prepare is refused
-//    with it, with or without a warm-up; destroying the context forgets it.
+//    with it, with or without a warm-up, while an inline session (the bundled gain model on the
+//    module's own ONNX Runtime engine) prepares beside the record; destroying the context forgets
+//    it.
 // 2. boot-failure-import-worker.js, a module that throws at its import: ready() rejects naming
 //    the module and its error.
-// 3. boot-slow-worker.js, an engine whose init takes 11 s: ready() (no time limit) resolves
+// 3. boot-failure-timed-worker.js on two Workers that fail 300 ms apart with texts of their own:
+//    the record keeps the first, also once the second Worker failed and entered its loop.
+// 4. The same module on one Worker, its context destroyed while the engine's init waits: the
+//    stop cancels the boot, and the failure that follows records nothing.
+// 5. The same module failing with a text longer than the record (1023 bytes) whose last
+//    character would straddle the end: the record is cut before that character, never inside it.
+// 6. boot-slow-worker.js, an engine whose init takes 11 s: ready() (no time limit) resolves
 //    after it, and the handler prepares and warms up on the Workers.
-// 4. boot-truncated-worker.js, the ONNX Runtime Web engine whose model URL the test server cuts
+// 7. boot-truncated-worker.js, the ONNX Runtime Web engine whose model URL the test server cuts
 //    short once (run.mjs): the engine fetches it again, ready() resolves, the handler prepares
 //    and warms up on it; the server saw the URL twice.
 //
@@ -26,6 +34,7 @@ import {
   InferenceHandler,
   ModelConfig,
   Pipeline,
+  anira_execution,
   anira_status,
   anira_warmup_mode,
 } from '../../dist/index.js'
@@ -52,6 +61,32 @@ const streamed = (name) => ({
 
 const requests = async (pathname) =>
   (await (await fetch('/__requests')).json())[pathname] ?? 0
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// The bytes of `text` in UTF-8, as the record holds it.
+const utf8Bytes = (text) => new TextEncoder().encode(text).length
+
+// A word of the module's memory for the timed worker module's counter, zeroed; freed by `free`.
+const counterOn = (anira) => {
+  const address = anira.module._malloc(4)
+  Atomics.store(new Int32Array(anira.memory.buffer), address >> 2, 0)
+  return {
+    address,
+    value: () => Atomics.load(new Int32Array(anira.memory.buffer), address >> 2),
+    free: () => anira.module._free(address),
+  }
+}
+
+// Poll `condition` every 10 ms for at most `ms`: whether it held.
+const within = async (ms, condition) => {
+  const deadline = performance.now() + ms
+  while (!condition()) {
+    if (performance.now() > deadline) return false
+    await sleep(10)
+  }
+  return true
+}
 
 // A model config over a JavaScript engine that needs no model file.
 const engineModel = (anira, engine) =>
@@ -139,6 +174,37 @@ const initRejects = async (anira, check, workerModule) => {
       anira.abi.anira_em_inference_thread_boot_failure() === recorded,
       'anira_em_inference_thread_boot_failure returns the same text'
     )
+    // An inline session runs no inference on the Workers: it prepares beside the record, its
+    // warm-up on this thread.
+    const gain = await ModelConfig.fromUrl(
+      anira,
+      new URL('../../extras/models/model-pool/gain.model.json', import.meta.url)
+    )
+    const pipeline = Pipeline.create(anira).addInference(gain)
+    const contract = ContractHandle.hard(anira, {
+      hostBlockMin: QUANTUM,
+      hostRate: 48000,
+      execution: anira_execution.ANIRA_EXECUTION_INLINE,
+    })
+    const inline = InferenceHandler.create(context, pipeline)
+    let inlineError = null
+    try {
+      inline.prepare(contract)
+    } catch (error) {
+      inlineError = error
+    }
+    check(
+      inlineError === null &&
+        inline.getExecution() === anira_execution.ANIRA_EXECUTION_INLINE &&
+        inline.planReport().plans()[0].warmupIterations > 0 &&
+        anira.abi.anira_em_inference_thread_boot_failure() === recorded,
+      `an inline session prepares while the failure is recorded, its warm-up on this thread ` +
+        `(${inlineError?.message ?? 'prepared'})`
+    )
+    inline.destroy()
+    contract.destroy()
+    pipeline.destroy()
+    gain.destroy()
   } finally {
     context.destroy()
     model.destroy()
@@ -169,7 +235,87 @@ const importThrows = async (anira, check, workerModule) => {
   }
 }
 
-// 3. An engine's init takes 11 s.
+// 3. Two Workers fail with texts of their own, 300 ms apart: the first record stays.
+const firstFailureStays = async (anira, check, workerModule) => {
+  const counter = counterOn(anira)
+  const url = `${workerModule}?counter=${counter.address}&step=300`
+  const context = Context.create(anira, { threads: 2, workerModule: url })
+  try {
+    const first =
+      `the inference Worker module ${url} failed its boot: the JavaScript engine ` +
+      "'org.anira-test.timed-failure' failed its init: Worker 0 failed its init (test)"
+    const ready = await readyOf(context)
+    check(
+      ready.error?.message === `anira: ${first}`,
+      `two Workers fail: ready() rejects with the first failure (${ready.error?.message})`
+    )
+    const bothFailed = await within(5000, () => {
+      return counter.value() === 2 && anira.abi.anira_em_inference_threads_in_loop() === 2
+    })
+    check(
+      bothFailed && anira.abi.anira_em_inference_thread_boot_failure() === first,
+      `once the second Worker failed with its own text and entered its loop, the record is the ` +
+        `first's (both failed: ${bothFailed}; ` +
+        `${anira.abi.anira_em_inference_thread_boot_failure()})`
+    )
+  } finally {
+    context.destroy()
+    counter.free()
+  }
+}
+
+// 4. A boot cancelled by the stop records nothing when its init then fails.
+const cancelledRecordsNothing = async (anira, check, workerModule) => {
+  const counter = counterOn(anira)
+  const url = `${workerModule}?counter=${counter.address}&step=400`
+  const context = Context.create(anira, { threads: 1, workerModule: url })
+  const inInit = await within(5000, () => counter.value() === 1)
+  context.destroy() // the pool stops while the engine's init waits: the boot is cancelled
+  await sleep(1500) // the init fails 400 ms after it began, the Worker finishes its boot
+  check(
+    inInit && anira.abi.anira_em_inference_thread_boot_failure() === null,
+    `a boot the stop cancelled records nothing when its init then fails (in its init: ` +
+      `${inInit}; ${anira.abi.anira_em_inference_thread_boot_failure()})`
+  )
+  counter.free()
+}
+
+// 5. A text longer than the record is cut at a character's boundary.
+const longFailureCut = async (anira, check, workerModule) => {
+  const RECORD = 1023 // bytes of text the record holds before its NUL
+  const textOf = (url, pad, long) =>
+    `the inference Worker module ${url} failed its boot: the JavaScript engine ` +
+    "'org.anira-test.timed-failure' failed its init: Worker 0 failed its init (test)" +
+    `${'x'.repeat(pad)}${'€'.repeat(long)}`
+  // The ASCII padding that leaves 1 byte of the record to a three-byte character: the cut falls
+  // inside it unless it keeps to the boundary. The URL's length does not depend on the pad digit.
+  const urlOf = (pad) => `${workerModule}?pad=${pad}&long=400`
+  const head = utf8Bytes(textOf(urlOf(0), 0, 0))
+  const pad = (((RECORD - head - 1) % 3) + 3) % 3
+  const url = urlOf(pad)
+  const full = textOf(url, pad, 400)
+  const kept = head + pad + 3 * Math.floor((RECORD - head - pad) / 3)
+  const context = Context.create(anira, { threads: 1, workerModule: url })
+  try {
+    const ready = await readyOf(context)
+    const recorded = anira.abi.anira_em_inference_thread_boot_failure() ?? ''
+    check(
+      ready.error?.message === `anira: ${recorded}` &&
+        utf8Bytes(full) > RECORD &&
+        (RECORD - head - pad) % 3 === 1 &&
+        utf8Bytes(recorded) === kept &&
+        full.startsWith(recorded) &&
+        !recorded.includes('\uFFFD'),
+      `a ${utf8Bytes(full)}-byte failure is cut to ${utf8Bytes(recorded)} bytes (want ${kept}, ` +
+        `the last whole character within ${RECORD}), a prefix of the text without a broken ` +
+        `character`
+    )
+  } finally {
+    context.destroy()
+  }
+}
+
+// 6. An engine's init takes 11 s.
 const slowInit = async (anira, check, workerModule) => {
   const engine = 'org.anira-test.slow-init'
   const model = await engineModel(anira, engine)
@@ -201,7 +347,7 @@ const slowInit = async (anira, check, workerModule) => {
   }
 }
 
-// 4. The engine's model download is cut short once.
+// 7. The engine's model download is cut short once.
 const downloadCutShort = async (anira, check, workerModule) => {
   const model = await ModelConfig.fromUrl(anira, './ort-gain.model.json', {
     fetchModel: () => false, // the engine runs its own model
@@ -249,6 +395,9 @@ const run = async () => {
   for (const [scenario, file] of [
     [initRejects, './boot-failure-init-worker.js'],
     [importThrows, './boot-failure-import-worker.js'],
+    [firstFailureStays, './boot-failure-timed-worker.js'],
+    [cancelledRecordsNothing, './boot-failure-timed-worker.js'],
+    [longFailureCut, './boot-failure-timed-worker.js'],
     [slowInit, './boot-slow-worker.js'],
     [downloadCutShort, './boot-truncated-worker.js'],
   ]) {
