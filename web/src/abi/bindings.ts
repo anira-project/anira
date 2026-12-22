@@ -161,6 +161,8 @@ export interface AbiModule {
   _anira_contract_hard_latency(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_hard_variant_state(_0: number, _1: number): number
   _anira_contract_hard_execution(_0: number, _1: number): number
+  _anira_contract_async_deadline(_0: number, _1: number): number
+  _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_edge_cost(_0: number): number
   _anira_context_config_threads(_0: number, _1: number, _2: number): number
   _anira_context_config_log(_0: number, _1: number): number
@@ -4380,6 +4382,64 @@ export class AniraBindings {
         'anira_contract_hard_execution'
       )
       return heap(m).HEAPU32[execution_ >>> 2]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The per-job deadline as anira_contract_async_set_deadline or the contract file's
+   * "deadline_ms" stored it: -1 (none, the offline posture) when never set.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to deadline_ms. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_deadline(contract: number): number {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const deadline_ms_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_deadline(contract, deadline_ms_),
+        'anira_contract_async_deadline'
+      )
+      return heap(m).HEAPF64[deadline_ms_ >>> 3]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The scheduling policy as anira_contract_async_set_policy or the contract file's
+   * "on_late", "parallel" and "max_tickets" stored it: ANIRA_LATE_FINISH, 0 and 0 when
+   * never set. An auto value stays 0 here: a prepare resolves it.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to on_late, parallel, max_tickets. A failed status
+   *   throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_policy(
+    contract: number
+  ): { on_late: number; parallel: number; max_tickets: number } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const on_late_ = stackSlot(m)
+      const parallel_ = stackSlot(m)
+      const max_tickets_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_policy(contract, on_late_, parallel_, max_tickets_),
+        'anira_contract_async_policy'
+      )
+      return {
+        on_late: heap(m).HEAPU32[on_late_ >>> 2],
+        parallel: heap(m).HEAPU32[parallel_ >>> 2],
+        max_tickets: heap(m).HEAPU32[max_tickets_ >>> 2],
+      }
     } finally {
       m.stackRestore(sp)
     }

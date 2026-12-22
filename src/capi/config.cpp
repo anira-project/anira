@@ -1617,6 +1617,32 @@ anira_status ANIRA_CALL anira_contract_hard_latency(const anira_contract* contra
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+// The Async read-back: what the setters or the contract file's async object stored.
+anira_status ANIRA_CALL anira_contract_async_deadline(const anira_contract* contract,
+                                                      double* deadline_ms) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || deadline_ms == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *deadline_ms = async_part->m_deadline_ms;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contract,
+                                                    anira_late_policy* on_late,
+                                                    uint32_t* parallel,
+                                                    uint32_t* max_tickets) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || on_late == nullptr || parallel == nullptr ||
+        max_tickets == nullptr) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *on_late = async_part->m_on_late;
+    *parallel = async_part->m_parallel;
+    *max_tickets = async_part->m_max_tickets;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
 anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contract* contract)
     ANIRA_NOEXCEPT {
     return contract == nullptr ? ANIRA_EDGE_UNKNOWN : contract->m_edge_cost;

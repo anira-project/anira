@@ -2575,6 +2575,39 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_execution(const anira_cont
                                                                 anira_execution* execution) ANIRA_NOEXCEPT;
 
 /**
+ * @brief The per-job deadline as anira_contract_async_set_deadline or the contract file's
+ * "deadline_ms" stored it: -1 (none, the offline posture) when never set.
+ * @param contract An Async contract.
+ * @param deadline_ms Receives the relative deadline in milliseconds as stored; a negative value
+ *        is none.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
+ *         for a NULL contract or a NULL out-parameter.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_deadline(const anira_contract* contract,
+                                                                double* deadline_ms) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The scheduling policy as anira_contract_async_set_policy or the contract file's
+ * "on_late", "parallel" and "max_tickets" stored it: ANIRA_LATE_FINISH, 0 and 0 when
+ * never set. An auto value stays 0 here: a prepare resolves it.
+ * @param contract An Async contract.
+ * @param on_late Receives the late policy.
+ * @param parallel Receives parallel as stored; 0 (auto) when never set.
+ * @param max_tickets Receives max_tickets as stored; 0 (auto) when never set.
+ * @return As anira_contract_async_deadline.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contract,
+                                                              anira_late_policy* on_late,
+                                                              uint32_t* parallel,
+                                                              uint32_t* max_tickets) ANIRA_NOEXCEPT;
+
+/**
  * @brief The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may
  * take, ANIRA_EDGE_UNKNOWN for no limit (even unknown edges allowed).
  * @param contract Either contract kind.

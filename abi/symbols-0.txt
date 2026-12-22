@@ -31,6 +31,8 @@ anira_context_config_to_json
 anira_context_create
 anira_context_destroy
 anira_context_probe
+anira_contract_async_deadline
+anira_contract_async_policy
 anira_contract_async_set_deadline
 anira_contract_async_set_policy
 anira_contract_create_async

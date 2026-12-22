@@ -12,7 +12,7 @@
  *
  * Scope at this pre-release: the configuration half (tensor specs, model, context and
  * contract configuration, job options) with their read-back (SpecView, the ModelConfig
- * getters, ContractHandle::hard()), the Context over the core, the
+ * getters, ContractHandle::hard() and ContractHandle::async()), the Context over the core, the
  * pipeline half of section 6 (Pipeline: add_inference, add_processor, add_engine; PlanReport), the
  * handler half of section 6 (InferenceHandler over anira/abi/handler.h: prepare returning the
  * PlanReport, the Hard entries and their _wait twins over Tensor, the Static pair, the latencies,
@@ -38,7 +38,8 @@
  * chains (the document's returns void); add_model_bytes and set_model_bytes carry the
  * (release, ctx) pair of the C entry and have custom-engine twins; JobOptions has no
  * on_end yet (it arrives with Ticket); a contract file loads into a ContractHandle,
- * patched with hard_host_blocks and the other setters, which hard() reads back into a Hard;
+ * patched with hard_host_blocks and the other setters, which hard() reads back into a Hard
+ * and async() into an Async;
  * Tensor has data(DType) beside data_f32, and from_host_planar / plane<T> for planar host
  * memory (typed by the element, which the document does not have); from_metal, from_iosurface,
  * from_ahardwarebuffer and from_d3d12 are not declared and there is no anira_all.hpp (the draft
@@ -1045,7 +1046,7 @@ struct Hard {
 };
 
 /// Jobs without a real-time deadline: the offline posture. An Async contract is refused at
-/// prepare in this pre-release.
+/// prepare in this pre-release; ContractHandle::async() reads one back.
 struct Async {
     /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
     /// the contract file's "deadline_ms"); std::nullopt, the default, is none.
@@ -1479,6 +1480,36 @@ public:
         }
         detail::check(anira_contract_hard_variant_state(m_contract, &out.variant_state),
                       "anira_contract_hard_variant_state");
+        if (const anira_edge_class limit = anira_contract_edge_cost(m_contract);
+            limit != ANIRA_EDGE_UNKNOWN) {
+            out.edge_cost = limit;
+        }
+        return out;
+    }
+
+    /// The Async aggregate this handle holds, minted or loaded from a contract file alike: every
+    /// field the read-back of anira/abi/config.h answers (anira_contract_async_deadline,
+    /// anira_contract_async_policy, anira_contract_edge_cost), a negative stored deadline as
+    /// std::nullopt and a deadline rounded to the nanosecond (the handle stores double
+    /// milliseconds; std::chrono::round, as hard() reads the budget). An auto parallel or
+    /// max_tickets reads 0, as stored. Minting the result gives an equal contract.
+    /// @throws Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle,
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty one.
+    Async async() const {
+        if (m_contract == nullptr) {
+            throw Error(ANIRA_ERROR_INVALID_ARGUMENT, "anira_contract_async_deadline");
+        }
+        double deadline_ms = -1.0;
+        detail::check(anira_contract_async_deadline(m_contract, &deadline_ms),
+                      "anira_contract_async_deadline");
+        Async out{};
+        if (deadline_ms >= 0.0) {
+            out.deadline = std::chrono::round<std::chrono::nanoseconds>(
+                std::chrono::duration<double, std::milli>(deadline_ms));
+        }
+        detail::check(
+            anira_contract_async_policy(m_contract, &out.on_late, &out.parallel, &out.max_tickets),
+            "anira_contract_async_policy");
         if (const anira_edge_class limit = anira_contract_edge_cost(m_contract);
             limit != ANIRA_EDGE_UNKNOWN) {
             out.edge_cost = limit;

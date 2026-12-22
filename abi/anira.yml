@@ -3006,6 +3006,30 @@ headers:
         doc: "The execution as anira_contract_hard_set_execution or the JSON key \"execution\" stored it; ANIRA_EXECUTION_AUTO when never set. What a prepared handler runs is anira_handler_get_execution's to say."
         return_doc: "As anira_contract_hard_host_blocks."
       - kind: function
+        name: anira_contract_async_deadline
+        returns: anira_status
+        params:
+          - {type: const anira_contract*, name: contract, doc: "An Async contract."}
+          - {type: double*, name: deadline_ms, doc: "Receives the relative deadline in milliseconds as stored; a negative value is none."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The per-job deadline as anira_contract_async_set_deadline or the contract file's \"deadline_ms\" stored it: -1 (none, the offline posture) when never set."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a NULL out-parameter."
+      - kind: function
+        name: anira_contract_async_policy
+        returns: anira_status
+        params:
+          - {type: const anira_contract*, name: contract, doc: "An Async contract."}
+          - {type: anira_late_policy*, name: on_late, doc: "Receives the late policy."}
+          - {type: uint32_t*, name: parallel, doc: "Receives parallel as stored; 0 (auto) when never set."}
+          - {type: uint32_t*, name: max_tickets, doc: "Receives max_tickets as stored; 0 (auto) when never set."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The scheduling policy as anira_contract_async_set_policy or the contract file's \"on_late\", \"parallel\" and \"max_tickets\" stored it: ANIRA_LATE_FINISH, 0 and 0 when never set. An auto value stays 0 here: a prepare resolves it."
+        return_doc: "As anira_contract_async_deadline."
+      - kind: function
         name: anira_contract_edge_cost
         returns: anira_edge_class
         params:
