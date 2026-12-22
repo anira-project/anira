@@ -82,9 +82,14 @@ table second, so every index a thread can select has a slot in the table the dri
 Threads
 -------
 
-- **The driver thread** is the host's. anira never blocks it unless the host calls a ``_wait``
-  twin: the bare Hard entries are ``ANIRA_NONBLOCKING`` and talk to the inference threads through
-  lock-free queues and atomics.
+- **The driver thread** is the host's. The bare Hard entries are ``ANIRA_NONBLOCKING`` and talk to
+  the inference threads through lock-free queues and atomics. anira makes the driver thread wait
+  only where the host asks for it: a ``_wait`` twin, and ``process`` / ``pop_data`` under a
+  ``driver_ratio`` above 0, which wait that share of the block for its inference
+  (:ref:`usage-ratio-wait`). Under the context's default ``ANIRA_WAIT_BLOCKING`` a call that
+  submits inferences also wakes the inference threads asleep on the job queue, once, with a system
+  call (on Apple platforms one ``semaphore_signal`` per thread woken); under
+  ``ANIRA_WAIT_SPIN_BACKOFF`` it makes none.
 - **The inference threads** are the core's pool: one per process for every handler of this copy of
   anira, sized by the first context (``ANIRA_THREADS_AUTO``: half the hardware threads, at least
   one; a later context can shrink it, never grow it), built with the first handler (its threads

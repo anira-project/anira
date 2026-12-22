@@ -15,11 +15,16 @@ Which engines are supported?
    ONNX Runtime Web engine.
 
 How does anira stay real-time safe?
-   The ``ANIRA_NONBLOCKING`` entries never allocate, lock or wait: the audio thread copies into and
-   out of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must
-   keep the processor's real-time promise) and enqueues chunks into a lock-free queue. The
-   inferences run on the context's inference threads, one pool per process for every handler. Only
-   a ``_wait`` twin waits, and only when the host calls it (:doc:`architecture`).
+   The ``ANIRA_NONBLOCKING`` entries never allocate or lock: the driver thread copies into and out
+   of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must keep
+   the processor's real-time promise) and enqueues chunks into a lock-free queue. Under worker
+   execution, what ``auto`` chooses for every built-in engine, the inferences run on the context's
+   inference threads, one pool per process for every handler (:ref:`usage-execution` for inline
+   and hybrid). The driver thread waits only where the host asks for it: in a ``_wait`` twin, and
+   in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0 (:ref:`usage-ratio-wait`). Under
+   the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands sleeping inference threads work
+   wakes them with one system call (on Apple platforms one ``semaphore_signal`` per thread woken);
+   ``ANIRA_WAIT_SPIN_BACKOFF`` makes none (:doc:`architecture`).
 
 What latency can I get?
    The figure anira computes from the host blocks, the model, the contract's inference budget and
