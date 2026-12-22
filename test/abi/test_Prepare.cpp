@@ -53,6 +53,7 @@
 #include "scheduler/HardStream.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
+#include "utils/Logger.h"
 
 namespace {
 
@@ -251,6 +252,43 @@ TEST(AbiPrepare, AQuantumAsWideAsTheRangeIsItsTwoEnds) {
     ASSERT_EQ(anira_contract_hard_set_host_block_quantum(contract.native(), 32.0), ANIRA_OK);
     EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
 }
+
+#ifdef ENABLE_LOGGING
+// D28's default quantum below one anchor element: a range whose smallest block is a fraction of an
+// anchor element and that declares no quantum is counted in steps of that block, and its prepare
+// logs one Warning naming the step and the field to set; a declared quantum, a smallest block of a
+// whole element and a fixed fractional block log none.
+TEST(AbiPrepare, ASubElementMinimumWithoutAQuantumWarnsOnce) {
+    const Context context(2, anira_test::k_default_wait, ANIRA_LOG_WARNING);
+    const ModelConfig model = gain_with_custom();
+    const std::vector<anira_backend_id> candidates = custom_candidates();
+    Handler handler(context, model, candidates);
+    anira_error err = ANIRA_ERROR_INIT;
+    const anira_log_level previous = anira::get_log_level();
+    anira::set_log_level(ANIRA_LOG_WARNING);
+    const auto warnings = [&](double block_min, double block_max, double quantum) {
+        Hard hard{.host_block_min = block_min,
+                  .host_block_max = block_max,
+                  .host_block_quantum = quantum,
+                  .host_rate = 48000.0,
+                  .budget = std::chrono::milliseconds(5)};
+        hard.warmup = ANIRA_WARMUP_FIXED;
+        anira_test::RecordCollector collector;
+        EXPECT_EQ(handler.prepare(ContractHandle(hard), &err), ANIRA_OK) << err.message;
+        anira_drain_log();
+        return count_records(collector,
+                             "host blocks counted in steps of host_block_min (1/32 of an anchor "
+                             "element); declare host_block_quantum if the host's blocks are finer",
+                             "native");
+    };
+    EXPECT_EQ(warnings(1.0 / 32.0, 512.0, 0.0), 1U);
+    EXPECT_EQ(warnings(1.0 / 32.0, 512.0, 1.0 / 2048.0), 0U) << "a declared quantum";
+    EXPECT_EQ(warnings(1.0 / 32.0, 512.0, 1.0 / 32.0), 0U) << "the same quantum, declared";
+    EXPECT_EQ(warnings(1.0, 512.0, 0.0), 0U) << "a smallest block of one anchor element";
+    EXPECT_EQ(warnings(1.0 / 32.0, 1.0 / 32.0, 0.0), 0U) << "a fixed block: no steps";
+    anira::set_log_level(previous);
+}
+#endif
 
 TEST(AbiPrepare, RingDtypeRulesAreConfigAtPrepare) {
     const Context context;

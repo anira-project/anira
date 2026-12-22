@@ -317,6 +317,33 @@ void check_host_blocks(const anira::capi::HardContract& hard) {
     }
 }
 
+// The one record of D28's default quantum below one anchor element: a range that declares no
+// host_block_quantum and whose smallest block is below one element of the anchor is counted in
+// steps of that smallest block (LatencyCalculator::block_grid), which a host whose blocks are finer
+// (a 64-sample host's 1/32 of a control-rate frame, yet 65/2048 occurs) must declare instead. A
+// declared quantum, a fixed contract and a smallest block of one element or more log nothing. After
+// validate and check_host_blocks: the blocks are set and representable.
+void warn_default_quantum([[maybe_unused]] const anira::capi::HardContract& hard,
+                          [[maybe_unused]] const anira::capi::Derived& derived) {
+#ifdef ENABLE_LOGGING
+    if (hard.m_host_block_quantum > 0.0 || !(hard.m_host_block_min > 0.0) ||
+        !(hard.m_host_block_min < 1.0)) {
+        return;
+    }
+    const anira::LatencyCalculator::BlockGrid grid =
+        anira::LatencyCalculator::block_grid(derived, hard);
+    if (grid.m_first == grid.m_last) { return; }  // one block: no steps to count
+    const anira::LatencyCalculator::Rational minimum =
+        anira::LatencyCalculator::rationalize(hard.m_host_block_min);
+    ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                      "anira_handler_prepare: host blocks counted in steps of host_block_min "
+                      "(%lld/%lld of an anchor element); declare host_block_quantum if the host's "
+                      "blocks are finer",
+                      static_cast<long long>(minimum.m_numerator),
+                      static_cast<long long>(minimum.m_denominator));
+#endif
+}
+
 // The CALLBACK rule of prepare: the policy needs its function (the two setters work in either
 // order, and a contract file cannot carry one, so the question is asked here).
 // The BYPASS rules of prepare, after validate (the rule is the Hard driver's, so it lives here
@@ -3149,6 +3176,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     check_realtime_phases(processor, hard);
     const anira::RingDtypes ring_dtypes = anira::capi::ring_dtypes_of(snapshot, model);
     check_host_blocks(hard);
+    warn_default_quantum(hard, derived);
     check_miss_policy(hard, model, derived, ring_dtypes);
     // The plans' providers against what their engines serve, as at create, variant by variant:
     // a built-in engine's runtime as the context reports it now (a context probed again since is

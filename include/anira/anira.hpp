@@ -967,8 +967,8 @@ struct Hard {
     /// blocks 32 and 64). For a range of fractional blocks: audio blocks of 1 to 512 samples over
     /// a control-rate anchor at 1/2048 of the audio rate are `.host_block_min = 1 / 2048.0,
     /// .host_block_max = 512 / 2048.0, .host_block_quantum = 1 / 2048.0`. 0, the default,
-    /// declares none: one anchor element, or host_block_min where that is smaller (a host with
-    /// finer blocks declares them). A fixed block ignores it.
+    /// declares none: one anchor element, or host_block_min where that is smaller (prepare logs a
+    /// Warning then; a host with finer blocks declares them). A fixed block ignores it.
     double host_block_quantum = 0;
     /// The anchor's elements per second the host runs at: the sample rate for an audio anchor,
     /// sample_rate / 2048.0 for a control-rate one. The contract file's "host_rate".

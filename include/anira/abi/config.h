@@ -564,14 +564,15 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
  * varies the block can need more (issue #228); inline, a varying sequence never misses.
  * 0, the default, declares none: the quantum is then one anchor element, or
  * host_block_min where that is smaller (the blocks of a range from 1/2048 are its
- * multiples), counted from host_block_min on every figure. Known limit: a host whose
- * blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a
- * control-rate frame, where 65/2048 occurs) is under-counted, which anira cannot detect:
- * it declares its quantum. A fixed contract (host_block_min == host_block_max), and two
- * ends a relative 1e-6 apart, have one block whatever the quantum. Read at prepare,
- * which refuses a quantum whose blocks share no common denominator of at most 2^31 per
- * hop with the anchor's hop (ANIRA_ERROR_CONFIG). The contract file's
- * "host_block_quantum".
+ * multiples), counted from host_block_min on every figure; a range whose host_block_min
+ * is below one anchor element logs one Warning at anira_handler_prepare naming that step
+ * and this field. Known limit: a host whose blocks are finer than such a minimum (a
+ * 64-sample host's range from 1/32 of a control-rate frame, where 65/2048 occurs) is
+ * under-counted, which anira cannot detect: it declares its quantum. A fixed contract
+ * (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one block
+ * whatever the quantum. Read at prepare, which refuses a quantum whose blocks share no
+ * common denominator of at most 2^31 per hop with the anchor's hop (ANIRA_ERROR_CONFIG).
+ * The contract file's "host_block_quantum".
  * @param contract A Hard contract.
  * @param host_block_quantum The quantum of the host block range, in Time-axis elements of the
  *        anchor tensor, finite and > 0; 0 (the default) declares none.
