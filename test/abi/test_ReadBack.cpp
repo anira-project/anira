@@ -1448,6 +1448,16 @@ TEST(AbiReadBackCxx, TheDeadlineRoundTripsToTheNanosecond) {
         const anira::ContractHandle handle(anira::Async{.deadline = value});
         EXPECT_EQ(handle.async().deadline, std::optional<nanoseconds>(value)) << value.count();
     }
+    // A deadline past the bound (std::chrono::nanoseconds::max() is 9223372036854.775807 ms) is
+    // refused by the handle, minted or set.
+    EXPECT_EQ(status_of([] {
+                  const anira::ContractHandle refused(anira::Async{.deadline = nanoseconds::max()});
+              }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    anira::ContractHandle set(anira::Async{});
+    EXPECT_EQ(status_of([&] { set.async_deadline(nanoseconds::max()); }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_FALSE(set.async().deadline.has_value()) << "the refusal left none";
     // The largest deadline the setter takes reads back within the duration's range: positive, and
     // within the double's spacing there (2048 ns) of the figure.
     anira::ContractHandle largest(anira::Async{});

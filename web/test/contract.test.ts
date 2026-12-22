@@ -104,6 +104,10 @@ const fakes = () => {
     _anira_contract_async_set_deadline: (contract: number, deadlineMs: number) => {
       calls.push(`deadline ${contract} ${deadlineMs}`)
       if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      // The library's rule: finite and at most the range of a 64-bit count of nanoseconds.
+      if (!Number.isFinite(deadlineMs) || deadlineMs > 9223372036854) {
+        return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+      }
       asyncFields.deadlineMs = deadlineMs
       return anira_status.ANIRA_OK
     },
@@ -429,4 +433,28 @@ test('an Async contract whose field is refused throws and destroys the handle it
       error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT
   )
   assert.deepEqual(destroyed, [ASYNC], 'no handle leaks from a refused field')
+})
+
+test('an Async deadline past the bound, NaN or infinite throws INVALID_ARGUMENT and leaves the stored one', () => {
+  const { abi, destroyed, ASYNC } = fakes()
+  const invalid = (call: () => unknown) =>
+    assert.throws(
+      call,
+      (error: unknown) =>
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+    )
+  invalid(() => ContractHandle.async({ abi }, { deadlineMs: 1e13 }))
+  assert.deepEqual(destroyed, [ASYNC], 'the refused contract is destroyed')
+  const contract = ContractHandle.async({ abi }, { deadlineMs: 40 })
+  invalid(() => contract.asyncDeadline(Number.NaN))
+  invalid(() => contract.asyncDeadline(Number.POSITIVE_INFINITY))
+  invalid(() => contract.asyncDeadline(9223372036855))
+  assert.equal(contract.async().deadlineMs, 40, 'the refusals left the deadline')
+  assert.equal(
+    contract.asyncDeadline(9223372036854),
+    contract,
+    'the bound itself is taken'
+  )
+  contract.destroy()
 })
