@@ -172,13 +172,16 @@ export const keyOf = (name: string): number => {
 }
 
 /**
- * A processor or an engine a scope defined, its instance once built and, for an engine, what its
- * init threw in this scope's boot (null while none failed).
+ * A processor or an engine a scope defined, and its instance once built.
  */
 type Entry<F, T> = {
   name: string
   factory: F
   instance: T | null
+}
+
+/** An engine's entry, which also keeps what its init threw in this scope's boot (null: none). */
+type EngineEntry = Entry<EngineFactory, Engine> & {
   initFailure: { cause: unknown } | null
 }
 
@@ -195,29 +198,37 @@ export class Registry {
   /** @hidden */
   private readonly processors = new Map<number, Entry<ProcessorFactory, Processor>>()
   /** @hidden */
-  private readonly engines = new Map<number, Entry<EngineFactory, Engine>>()
+  private readonly engines = new Map<number, EngineEntry>()
   private env: ScopeEnv | null = null
   /** The scope's log sink (`anira_em_set_log_hook`); none: the records are not shown here. */
   logSink: ((record: LogRecord) => void) | null = null
 
   defineProcessor(name: string, factory: ProcessorFactory): number {
-    return this.define(this.processors, name, factory)
+    return this.define(this.processors, { name, factory, instance: null })
   }
 
   defineEngine(id: string, factory: EngineFactory): number {
-    return this.define(this.engines, id, factory)
+    return this.define(this.engines, {
+      name: id,
+      factory,
+      instance: null,
+      initFailure: null,
+    })
   }
 
   /** @hidden */
-  private define<F, T>(map: Map<number, Entry<F, T>>, name: string, factory: F): number {
-    const key = keyOf(name)
+  private define<E extends Entry<unknown, unknown>>(
+    map: Map<number, E>,
+    entry: E
+  ): number {
+    const key = keyOf(entry.name)
     const existing = map.get(key)
-    if (existing && existing.name !== name) {
+    if (existing && existing.name !== entry.name) {
       throw new Error(
-        `anira: '${name}' and '${existing.name}' share the key ${key}; rename one`
+        `anira: '${entry.name}' and '${existing.name}' share the key ${key}; rename one`
       )
     }
-    map.set(key, { name, factory, instance: null, initFailure: null })
+    map.set(key, entry)
     return key
   }
 
