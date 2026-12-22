@@ -1,5 +1,11 @@
 import type { AniraBindings } from './abi/bindings'
-import { ANIRA_THREADS_AUTO, anira_log_drain, anira_wait_strategy } from './abi/enums'
+import {
+  ANIRA_THREADS_AUTO,
+  anira_log_drain,
+  anira_status,
+  anira_wait_strategy,
+} from './abi/enums'
+import { AniraError } from './AniraError'
 import type { WithAbi } from './ModelConfig'
 
 /** The fields of a context `Context.create` sets; the rest keep their defaults. */
@@ -106,13 +112,30 @@ export class Context {
    * the page's own threads is. Await it before a prepare whose contract warms up (the default:
    * its pass runs on the Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits
    * for its inferences (an `OfflineAudioContext`).
+   *
+   * It rejects with an `Error` once `timeoutMs` (10 s by default) passed, and with an `AniraError`
+   * (`ANIRA_ERROR_INVALID_STATE`) as soon as a Worker's boot failed
+   * (`anira_em_inference_thread_boot_failure`): the message names the worker module and, when an
+   * engine's `init` threw, the engine, with the original error. A prepare on the context is then
+   * refused with the same message, until the context (the last one) is destroyed.
    */
   async ready(timeoutMs = 10000): Promise<void> {
     const deadline = performance.now() + timeoutMs
     const wanted = Math.max(this.numInferenceThreads(), 1)
-    while (this.abi.anira_em_inference_threads_in_loop() < wanted) {
+    while (true) {
+      // The count first: a Worker records its failure before it enters its loop, so the
+      // failure of every Worker counted is read below.
+      const inLoop = this.abi.anira_em_inference_threads_in_loop()
+      const failure = this.abi.anira_em_inference_thread_boot_failure()
+      if (failure !== null) {
+        throw new AniraError(anira_status.ANIRA_ERROR_INVALID_STATE, `anira: ${failure}`)
+      }
+      if (inLoop >= wanted) return
       if (performance.now() > deadline) {
-        throw new Error('anira: the inference Workers did not start in time')
+        throw new Error(
+          `anira: the inference Workers did not start in time: ${inLoop} of ${wanted} in ` +
+            `their loops after ${timeoutMs} ms`
+        )
       }
       await new Promise((resolve) => setTimeout(resolve, 5))
     }
