@@ -239,10 +239,10 @@ private:
 
     std::vector<c10::IValue> m_inputs;                  ///< the call's arguments, in argument order
     std::vector<size_t> m_argument_of_slot;             ///< per input slot: the argument it feeds
-    std::vector<SlotExtents> m_input_extents;           ///< per input slot: the call's extents
+    std::vector<CallSlot> m_input_slots;                ///< per input slot: the call's binding
     std::vector<torch::TensorOptions> m_input_options;  ///< per input slot: the record's dtype
-    std::vector<size_t> m_result_of_slot;       ///< per output slot: the result tensor's index
-    std::vector<SlotExtents> m_output_extents;  ///< per output slot: the call's extents
+    std::vector<size_t> m_result_of_slot;  ///< per output slot: the result tensor's index
+    std::vector<CallSlot> m_output_slots;  ///< per output slot: the call's binding
 };
 
 Instance::Instance(const Model& model) {
@@ -308,20 +308,20 @@ void Instance::bind(const Model& model,
     m_record = &model;
     m_inputs.assign(inputs.size(), c10::IValue());
     m_argument_of_slot.clear();
-    m_input_extents.clear();
+    m_input_slots.clear();
     m_input_options.clear();
     m_result_of_slot.clear();
-    m_output_extents.clear();
+    m_output_slots.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_argument_of_slot.push_back(inputs[slot].m_index);
-        m_input_extents.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
+        m_input_slots.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
         m_input_options.push_back(torch::TensorOptions()
                                       .dtype(torch_type_of(model.m_inputs[slot].m_dtype))
                                       .requires_grad(false));
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         m_result_of_slot.push_back(outputs[slot].m_index);
-        m_output_extents.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
+        m_output_slots.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
     }
 }
 
@@ -340,12 +340,10 @@ c10::IValue Instance::execute(const anira_engine_ctx& ctx) {
     // this call: nothing is copied in, nothing is owned, and the pointers are read anew every
     // time.
     for (size_t slot = 0; slot < m_argument_of_slot.size(); ++slot) {
-        SlotExtents& extents = m_input_extents[slot];
-        const size_t elements = extents.read(ctx.inputs[slot]);
-        m_inputs[m_argument_of_slot[slot]] =
-            torch::from_blob(extents.packed_memory(ctx.inputs[slot], elements),
-                             c10::IntArrayRef(extents.dims()),
-                             m_input_options[slot]);
+        CallSlot& input = m_input_slots[slot];
+        m_inputs[m_argument_of_slot[slot]] = torch::from_blob(input.bind(ctx.inputs[slot]).m_data,
+                                                              c10::IntArrayRef(input.dims()),
+                                                              m_input_options[slot]);
     }
     if (!m_method.has_value()) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
@@ -378,9 +376,9 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         const at::Tensor tensor = result_of(result, slot);
         // The output at the extent its descriptor carries (its time ratio's, for a call whose
         // Time extent is not the template's).
-        SlotExtents& extents = m_output_extents[slot];
-        const size_t elements = extents.read(ctx.outputs[slot]);
-        const anira_dtype dtype = extents.record().m_dtype;
+        CallSlot& output = m_output_slots[slot];
+        const auto [data, elements] = output.bind(ctx.outputs[slot]);
+        const anira_dtype dtype = output.record().m_dtype;
         if (tensor.scalar_type() != torch_type_of(dtype) ||
             std::cmp_not_equal(tensor.numel(), elements)) {
             throw StatusError(ANIRA_ERROR_ENGINE,
@@ -388,18 +386,17 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
                                   ": the method returned a " +
                                   std::string(c10::toString(tensor.scalar_type())) + " tensor " +
                                   sizes_text(tensor.sizes()) + " for the call's engine dims " +
-                                  sizes_text(c10::IntArrayRef(extents.dims())));
+                                  sizes_text(c10::IntArrayRef(output.dims())));
         }
-        void* data = extents.packed_memory(ctx.outputs[slot], elements);
         // The result is the engine's own tensor: one copy into the descriptor's memory,
         // straight when the result is contiguous, through a view over the memory else.
         if (tensor.is_contiguous()) {
             std::memcpy(data, tensor.const_data_ptr(), elements * tensor_run::dtype_size(dtype));
         } else {
             torch::from_blob(data,
-                             c10::IntArrayRef(extents.dims()),
+                             c10::IntArrayRef(output.dims()),
                              torch::TensorOptions().dtype(torch_type_of(dtype)))
-                .copy_(tensor.reshape(c10::IntArrayRef(extents.dims())));
+                .copy_(tensor.reshape(c10::IntArrayRef(output.dims())));
         }
         count_copy_out();
     }

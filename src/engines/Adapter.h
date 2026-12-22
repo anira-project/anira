@@ -61,7 +61,9 @@ namespace anira::engine {
 /// name where the entry's tensors record names the slot (empty otherwise: the slot then binds
 /// by its canonical name where the engine's side has one, else by its position), the engine's
 /// extents (the entry's layout applied to the spec's) at
-/// the pinned window, the spec's dtype and the element count.
+/// the pinned window, the spec's dtype and the element count as the record's builder states it
+/// (the product of the extents; a call's extents and the warm-up's scratch count with
+/// template_elements, from the extents themselves).
 struct TensorInfo {
     /// The Time axis of the engine's tensor: its index among the engine's extents (the layout
     /// applied) and the smallest Time extent a call carries on it; the template's extent there
@@ -89,6 +91,10 @@ struct TensorInfo {
     /// axis whose smallest extent (1 for one below 1) lies below the template's.
     bool time_varies() const noexcept;
 
+    /// The template's element count, the product of m_dims: 0 where an extent is not positive
+    /// (an unbounded or an empty one) or the product does not fit a size_t.
+    size_t template_elements() const noexcept;
+
     bool operator==(const TensorInfo& other) const = default;
 };
 
@@ -100,39 +106,45 @@ struct TensorInfo {
 /// so the call's own shape, in the spec's order, need not be the engine's), between the axis's
 /// smallest extent and the template's. Written into the first `slot.m_dims.size()` entries of
 /// `dims`, which holds at least that many (nothing allocates). Returns the call's element count,
-/// 0 where the call fits neither (another count without a Time axis, a Time extent outside the
-/// axis's range, a count the other extents do not divide, a negative extent).
+/// 0 where the call fits neither (a call of no element, another count without a Time axis, a
+/// Time extent outside the axis's range, a count the other extents do not divide) and for a
+/// template without an element count (template_elements: an extent that is not positive, or a
+/// product past a size_t).
 size_t call_extents(const TensorInfo& slot,
                     const anira_tensor& call,
                     std::span<int64_t> dims) noexcept;
 
-/// One slot of a loaded model's record and the engine extents of the call that runs on it: what
-/// a built-in adapter's executor keeps per slot. The extents are read from each call's
-/// descriptor (call_extents) into storage of the template's rank made here, so a call allocates
-/// nothing for them. Points at the record's tensor, which the loaded model keeps for the life of
-/// every executor it makes (Loaded::model); `engine` and `side` ("input" or "output") are static
-/// strings, what a refusal names with the slot's index.
-class SlotExtents {
+/// One slot of a built-in adapter's executor: the loaded model's record of the slot, and what
+/// the call that runs on it hands the engine, bound from the call's descriptor: its memory, its
+/// element count and its engine extents (call_extents, into storage of the template's rank made
+/// here, so a call allocates nothing for them). Points at the record's tensor, which the loaded
+/// model keeps for the life of every executor it makes (Loaded::model); `engine` and `side`
+/// ("input" or "output") are static strings, what a refusal names with the slot's index.
+class CallSlot {
 public:
-    SlotExtents(const TensorInfo& record, const char* engine, const char* side, size_t slot)
+    CallSlot(const TensorInfo& record, const char* engine, const char* side, size_t slot)
         : m_record(&record), m_engine(engine), m_side(side), m_slot(slot), m_dims(record.m_dims) {}
+
+    /// A call's memory on the slot: one packed host block of `m_elements` elements of the
+    /// record's dtype.
+    struct Bound {
+        void* m_data = nullptr;
+        size_t m_elements = 0;
+    };
 
     /// The record's tensor of the slot: its template, dtype and Time axis.
     const TensorInfo& record() const noexcept { return *m_record; }
-    /// The engine extents of the last call read; the template's before the first.
+    /// The engine extents of the last call bound; the template's before the first (after a
+    /// refused call, unspecified until the next call binds).
     const std::vector<int64_t>& dims() const noexcept { return m_dims; }
 
-    /// Reads the engine extents of `call` (call_extents) into dims() and returns its element
-    /// count. A call that fits no extent is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT)
-    /// naming the engine, the side and slot, the call's element count and what the slot takes
-    /// (the template's extents and, for a Time axis that varies, the range of its extent); that
-    /// failure path allocates, the read itself does not.
-    size_t read(const anira_tensor& call);
-
-    /// The memory of `call` as one packed host block of `elements` elements of the record's dtype
-    /// (host_packed); a descriptor that is none is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT)
-    /// naming the engine, the side and slot (a failure path: it allocates).
-    void* packed_memory(const anira_tensor& call, size_t elements) const;
+    /// Binds `call`: its engine extents (call_extents) into dims(), its memory as one packed host
+    /// block of its element count (host_packed). A call that fits no extent, or whose descriptor
+    /// is no such block, is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT) naming the engine,
+    /// the side and slot (with the call's element count and what the slot takes: the template's
+    /// extents and, for a Time axis that varies, the range of its extent); that failure path
+    /// allocates, a bind does not.
+    Bound bind(const anira_tensor& call);
 
 private:
     const TensorInfo* m_record;
@@ -293,14 +305,10 @@ void warm_up_over_scratch(const Model& model,
     ctx.inputs = inputs.data();
     ctx.outputs = outputs.data();
     describe(false);
-    for (uint32_t i = 0; i < at_template; ++i) {
-        call(static_cast<const anira_engine_ctx&>(ctx), i == 0);
-    }
-    if (at_smallest == 0 || !model.time_varies()) { return; }
+    for (uint32_t i = 0; i < at_template; ++i) { call(std::as_const(ctx), i == 0); }
+    if (!model.time_varies()) { return; }
     describe(true);
-    for (uint32_t i = 0; i < at_smallest; ++i) {
-        call(static_cast<const anira_engine_ctx&>(ctx), false);
-    }
+    for (uint32_t i = 0; i < at_smallest; ++i) { call(std::as_const(ctx), false); }
 }
 
 /// How load bound every slot of a loaded model to the engine's tensors

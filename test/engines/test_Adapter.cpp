@@ -3,7 +3,7 @@
 // under several threads, the exclusive path, a session's own executor beside the shared slots
 // (on every built-in engine of the build too), the float32 helpers of the built-in adapters, the
 // 2.x plan table as requests, the copies the legacy adapter makes around a descriptor that names
-// other memory than the struct's buffer, and a call's engine extents (call_extents, SlotExtents,
+// other memory than the struct's buffer, and a call's engine extents (call_extents, CallSlot,
 // the built-in engines' ANIRA_ENGINE_FLAG_DYNAMIC_TIME, ONNX Runtime at each call's extent).
 
 #include <anira/abi/engine.h>
@@ -1152,41 +1152,57 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
     empty_channel.m_num_elements = 0;
     EXPECT_EQ(anira::engine::call_extents(empty_channel, call_of(500), dims), 0U);
 
+    // A template whose extents multiply past the largest element count fits nothing (no
+    // wrapped product: the division by the other extents would be by zero).
+    anira::engine::TensorInfo huge = slot;
+    huge.m_dims = {int64_t{1} << 40, int64_t{1} << 40, k_max};
+    huge.m_num_elements = 0;
+    EXPECT_EQ(anira::engine::call_extents(huge, call_of(500), dims), 0U);
+
+    // A call of no element fits nothing.
+    const std::array<int64_t, 2> no_elements{1, 0};
+    anira_tensor empty_call{};
+    anira_tensor_init_host(&empty_call, nullptr, ANIRA_DTYPE_F32, 2, no_elements.data());
+    EXPECT_EQ(anira::engine::call_extents(slot, empty_call, dims), 0U);
+
     // Storage too short for the template's rank: nothing written, nothing fits.
     std::array<int64_t, 2> short_dims{};
     EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max), short_dims), 0U);
 
-    // An executor's slot: the extents of the last call read, its memory as a packed block, and
-    // refusals naming the engine, the side and the slot (the call's count and the range; the
-    // block it is not).
-    anira::engine::SlotExtents extents(slot, "engine", "input", 3);
-    EXPECT_EQ(extents.dims(), slot.m_dims) << "the template's before the first read";
-    EXPECT_EQ(extents.read(call_of(100)), 100U);
-    EXPECT_EQ(extents.dims(), (std::vector<int64_t>{1, 1, 100}));
+    // An executor's slot: a call bound is its memory as a packed block of its count, at the
+    // engine extents dims() then carries; a refusal names the engine, the side and the slot (the
+    // call's count and the range, with the effective smallest extent; the block it is not).
+    anira::engine::CallSlot input(slot, "engine", "input", 3);
+    EXPECT_EQ(input.dims(), slot.m_dims) << "the template's before the first bind";
     std::vector<float> memory(100);
     const std::array<int64_t, 2> shape{1, 100};
     anira_tensor packed{};
     anira_tensor_init_host(&packed, memory.data(), ANIRA_DTYPE_F32, 2, shape.data());
-    EXPECT_EQ(extents.packed_memory(packed, 100), memory.data());
-    try {
-        extents.read(call_of(k_max + 1));
-        ADD_FAILURE() << "a call above the template was read";
-    } catch (const StatusError& e) {
-        EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
-        const std::string message = e.what();
-        EXPECT_NE(message.find("engine: input slot 3 carries 4097 elements"), std::string::npos)
-            << message;
-        EXPECT_NE(message.find("from 37 to 4096"), std::string::npos) << message;
-    }
-    try {
-        static_cast<void>(extents.packed_memory(call_of(100), 100));
-        ADD_FAILURE() << "a descriptor without memory was handed out";
-    } catch (const StatusError& e) {
-        EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
-        const std::string message = e.what();
-        EXPECT_NE(message.find("engine: input slot 3 is not a packed"), std::string::npos)
-            << message;
-    }
+    const anira::engine::CallSlot::Bound bound = input.bind(packed);
+    EXPECT_EQ(bound.m_data, memory.data());
+    EXPECT_EQ(bound.m_elements, 100U);
+    EXPECT_EQ(input.dims(), (std::vector<int64_t>{1, 1, 100}));
+    const auto refusal_of = [](anira::engine::CallSlot& call_slot, const anira_tensor& call) {
+        try {
+            static_cast<void>(call_slot.bind(call));
+        } catch (const StatusError& e) {
+            EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
+            return std::string(e.what());
+        }
+        ADD_FAILURE() << "the call was bound";
+        return std::string();
+    };
+    std::string message = refusal_of(input, call_of(k_max + 1));
+    EXPECT_NE(message.find("engine: input slot 3 carries 4097 elements"), std::string::npos)
+        << message;
+    EXPECT_NE(message.find("from 37 to 4096"), std::string::npos) << message;
+    message = refusal_of(input, call_of(100));
+    EXPECT_NE(message.find("engine: input slot 3 is not a packed"), std::string::npos) << message;
+    anira::engine::TensorInfo from_zero = slot;
+    from_zero.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 0};
+    anira::engine::CallSlot output(from_zero, "engine", "output", 0);
+    message = refusal_of(output, call_of(k_max + 1));
+    EXPECT_NE(message.find("from 1 to 4096"), std::string::npos) << message;
 }
 
 // The flags as built (#323): ONNX Runtime and LibTorch promise per-call extents on the CPU path

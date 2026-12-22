@@ -328,7 +328,7 @@ public:
     std::vector<EngineTensor> outputs() { return side_of(*m_session, false, m_allocator); }
 
     /// Keeps, per slot, the name of the graph tensor it binds to and the slot's extents over
-    /// the record's tensor (SlotExtents): Session::Run matches every value to the name beside
+    /// the record's tensor (CallSlot): Session::Run matches every value to the name beside
     /// it, so the call keeps the slot order on both sides. `model` is the loaded model's record,
     /// which outlives this instance.
     void bind(const Model& model,
@@ -360,8 +360,8 @@ private:
     std::vector<Ort::AllocatedStringPtr> m_name_store;  ///< every graph name, owned
     std::vector<const char*> m_input_names;             ///< per input slot: its graph name
     std::vector<const char*> m_output_names;            ///< per output slot
-    std::vector<SlotExtents> m_input_extents;           ///< per input slot: the call's extents
-    std::vector<SlotExtents> m_output_extents;          ///< per output slot, likewise
+    std::vector<CallSlot> m_input_slots;                ///< per input slot: the call's binding
+    std::vector<CallSlot> m_output_slots;               ///< per output slot, likewise
     /// The record bind was given (the loaded model's, which outlives this executor): what the
     /// warm-up runs over.
     const Model* m_record = nullptr;
@@ -413,22 +413,22 @@ void Instance::bind(const Model& model,
     m_name_store.clear();
     m_input_names.clear();
     m_output_names.clear();
-    m_input_extents.clear();
-    m_output_extents.clear();
+    m_input_slots.clear();
+    m_output_slots.clear();
     m_record = &model;
     m_inputs.clear();
     m_outputs.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_name_store.push_back(m_session->GetInputNameAllocated(inputs[slot].m_index, m_allocator));
         m_input_names.push_back(m_name_store.back().get());
-        m_input_extents.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
+        m_input_slots.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
         m_inputs.emplace_back(nullptr);
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         m_name_store.push_back(
             m_session->GetOutputNameAllocated(outputs[slot].m_index, m_allocator));
         m_output_names.push_back(m_name_store.back().get());
-        m_output_extents.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
+        m_output_slots.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
         m_outputs.emplace_back(nullptr);
     }
 }
@@ -446,21 +446,21 @@ void Instance::run(const anira_engine_ctx& ctx) {
     // call: the inputs as the engine reads them, the outputs as the values the engine writes
     // into (each at the extent its time ratio gives, which the descriptor carries).
     // Typed by the record (the spec's dtype): the value names its element type and its bytes.
-    const auto value_over = [this](const anira_tensor& tensor, SlotExtents& extents) {
-        const size_t elements = extents.read(tensor);
-        const anira_dtype dtype = extents.record().m_dtype;
+    const auto value_over = [this](const anira_tensor& tensor, CallSlot& slot) {
+        const CallSlot::Bound bound = slot.bind(tensor);
+        const anira_dtype dtype = slot.record().m_dtype;
         return Ort::Value::CreateTensor(m_memory_info,
-                                        extents.packed_memory(tensor, elements),
-                                        elements * tensor_run::dtype_size(dtype),
-                                        extents.dims().data(),
-                                        extents.dims().size(),
+                                        bound.m_data,
+                                        bound.m_elements * tensor_run::dtype_size(dtype),
+                                        slot.dims().data(),
+                                        slot.dims().size(),
                                         onnx_type_of(dtype));
     };
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
-        m_inputs[slot] = value_over(ctx.inputs[slot], m_input_extents[slot]);
+        m_inputs[slot] = value_over(ctx.inputs[slot], m_input_slots[slot]);
     }
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        m_outputs[slot] = value_over(ctx.outputs[slot], m_output_extents[slot]);
+        m_outputs[slot] = value_over(ctx.outputs[slot], m_output_slots[slot]);
     }
     m_session->Run(Ort::RunOptions{nullptr},
                    m_input_names.data(),
