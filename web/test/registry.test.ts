@@ -242,6 +242,48 @@ test('a factory that throws fails the boot the same way', async () => {
   )
 })
 
+// Two engines fail: the boot names the one defined first, though the other failed earlier, and
+// each failed engine's load throws its own init's error.
+test('of two failed inits the boot names the engine defined first, not the one that failed first', async () => {
+  const registry = new Registry()
+  const { module, record, infer } = sharedMemory()
+  const late = new Error('the first engine failed late')
+  const early = new Error('the second engine failed early')
+  const first = registry.defineEngine('org.example.first', () => ({
+    async init() {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      throw late
+    },
+    load: () => ({ process: () => anira_status.ANIRA_OK }),
+  }))
+  const second = registry.defineEngine('org.example.second', () => ({
+    async init() {
+      throw early
+    },
+    load: () => ({ process: () => anira_status.ANIRA_OK }),
+  }))
+  await assert.rejects(registry.boot(module), (error: Error) => {
+    assert.equal(
+      error.message,
+      "the JavaScript engine 'org.example.first' failed its init: the first engine failed late"
+    )
+    assert.equal(error.cause, late)
+    return true
+  })
+  assert.throws(
+    () => infer(registry, first, record(16, {}, 1)),
+    (error: Error) => error.cause === late
+  )
+  assert.throws(
+    () => infer(registry, second, record(64, {}, 2)),
+    (error: Error) =>
+      error.cause === early &&
+      error.message ===
+        "the JavaScript engine 'org.example.second' failed its init in this inference Worker: " +
+          'the second engine failed early'
+  )
+})
+
 test("an engine's load receives its model entry at the first call for the model, once", () => {
   // Row 2 with four bytes and no path, serial 1; row 0 with a path and no bytes, serial 2.
   const { memory, record, infer } = sharedMemory()
