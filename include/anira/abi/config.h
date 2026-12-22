@@ -910,10 +910,12 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_execution(anira_contra
  * async object); an absolute per-job override is the deadline_ms argument of
  * anira_handler_submit. A refusal leaves the deadline as it was.
  * @param contract An Async contract.
- * @param deadline_ms The relative deadline in milliseconds, the clock starting at submit; < 0
- *        (the default) = none, the offline posture. Finite.
+ * @param deadline_ms The relative deadline in milliseconds, the clock starting at submit, at
+ *        most 9223372036854 (about 292 years, the range of a signed 64-bit count of
+ *        nanoseconds); < 0 (the default) = none, the offline posture.
  * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
- *         for a NULL contract or a deadline that is NaN or infinite.
+ *         for a NULL contract, or a deadline that is NaN, infinite or above 9223372036854 ms
+ *         (no read-back could hold it).
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.1

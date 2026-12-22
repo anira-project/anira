@@ -222,6 +222,16 @@ std::string host_block_step_refusal(double host_block_min,
 /// neither).
 bool valid_driver_ratio(double ratio) noexcept;
 
+/// The largest Async deadline in milliseconds: the range of a signed 64-bit count of nanoseconds
+/// (std::chrono::nanoseconds, which anira::ContractHandle::async() reads a deadline back into),
+/// about 292 years.
+inline constexpr double k_max_async_deadline_ms = 9223372036854.0;
+
+/// The deadline rule of anira_contract_async_set_deadline, shared by the C setter and the JSON
+/// loader: a negative value (none) or a finite one up to k_max_async_deadline_ms; NaN and the
+/// infinities are refused, since no read-back could mint them again.
+bool valid_async_deadline(double deadline_ms) noexcept;
+
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
 /// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
 /// execution, where the ordinary entries then wait for nothing, and 0.5 under inline and hybrid

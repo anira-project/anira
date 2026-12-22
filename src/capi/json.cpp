@@ -64,11 +64,9 @@ Json parse_text(const char* utf8, size_t len) {
         Json document = Json::parse(std::string_view(utf8, len));
         if (!document.is_object()) { fail_json("", "the document is not a JSON object"); }
         return document;
-    } catch (const Json::parse_error& e) {
-        fail_json("", std::string("malformed JSON: ") + e.what());
-    } catch (const Json::out_of_range& e) {
-        // A number the parser cannot hold (1e999 overflows a double): the text's fault, as a
-        // malformed one is, never an internal error.
+    } catch (const Json::exception& e) {
+        // A parse error, or a number the parser cannot hold (1e999 overflows a double,
+        // out_of_range): the text's fault either way, never an internal error.
         fail_json("", std::string("malformed JSON: ") + e.what());
     }
 }
@@ -858,9 +856,17 @@ void load_async_v3(const Json& node,
     for (const auto& [key, value] : node.items()) {
         const std::string key_path = child(path, key.c_str());
         if (key == "deadline_ms") {
-            // Finite, as the setter wants it: JSON has no NaN or infinity, and parse_text refuses a
-            // number that overflows (ANIRA_ERROR_JSON).
-            async_part.m_deadline_ms = require_number(value, key_path);
+            // The setter's rule (valid_async_deadline): JSON has no NaN or infinity and parse_text
+            // refuses a number that overflows, but a finite one may lie past the bound.
+            const double deadline_ms = require_number(value, key_path);
+            if (!anira::capi::valid_async_deadline(deadline_ms)) {
+                fail_json(
+                    key_path,
+                    "a deadline of at most " +
+                        std::to_string(static_cast<int64_t>(anira::capi::k_max_async_deadline_ms)) +
+                        " ms is required, got " + value.dump());
+            }
+            async_part.m_deadline_ms = deadline_ms;
         } else if (key == "on_late") {
             async_part.m_on_late = vocabulary(value, key_path, k_late);
         } else if (key == "parallel") {

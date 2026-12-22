@@ -916,15 +916,21 @@ TEST(AbiContract, HardAndAsyncGateTheirSetters) {
     EXPECT_EQ(anira_contract_hard_set_host_blocks(async_contract, 1, 1, 1.0),
               ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_async_set_deadline(async_contract, 10.0), ANIRA_OK);
-    // A NaN or an infinite deadline is refused and leaves the stored one.
+    // A NaN, an infinite deadline and one past the range of a 64-bit count of nanoseconds are
+    // refused and leave the stored one; the bound itself and a huge negative value (none) pass.
     EXPECT_EQ(anira_contract_async_set_deadline(async_contract, std::nan("")),
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_contract_async_set_deadline(async_contract, HUGE_VAL),
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_contract_async_set_deadline(async_contract, -HUGE_VAL),
               ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract, 9223372036855.0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_contract_async_set_deadline(nullptr, 10.0), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(async_contract->asynchronous()->m_deadline_ms, 10.0);
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract, 9223372036854.0), ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract, -1e300), ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract, 10.0), ANIRA_OK);
     EXPECT_EQ(anira_contract_async_set_policy(async_contract, ANIRA_LATE_DROP, 2, 3), ANIRA_OK);
     EXPECT_EQ(async_contract->asynchronous()->m_parallel, 2u);
     EXPECT_EQ(async_contract->asynchronous()->m_max_tickets, 3u);

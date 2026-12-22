@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -190,6 +191,12 @@ std::string host_block_step_refusal(double host_block_min,
 
 bool valid_driver_ratio(double ratio) noexcept {
     return ratio == ANIRA_DRIVER_RATIO_AUTO || (ratio >= 0.0 && ratio <= 1.0);
+}
+
+bool valid_async_deadline(double deadline_ms) noexcept {
+    // A negative deadline is none, whatever its size; NaN fails both comparisons.
+    return deadline_ms >= -std::numeric_limits<double>::max() &&
+           deadline_ms <= k_max_async_deadline_ms;
 }
 
 double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
@@ -548,8 +555,7 @@ anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contract* contra
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::AsyncContract* async_part = contract->asynchronous();
     if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    // A NaN or an infinity is no deadline a read-back could mint again.
-    if (!std::isfinite(deadline_ms)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    if (!anira::capi::valid_async_deadline(deadline_ms)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     async_part->m_deadline_ms = deadline_ms;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }

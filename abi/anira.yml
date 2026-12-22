@@ -1842,12 +1842,12 @@ headers:
         returns: anira_status
         params:
           - {type: anira_contract*, name: contract, doc: "An Async contract."}
-          - {type: double, name: deadline_ms, doc: "The relative deadline in milliseconds, the clock starting at submit; < 0 (the default) = none, the offline posture. Finite."}
+          - {type: double, name: deadline_ms, doc: "The relative deadline in milliseconds, the clock starting at submit, at most 9223372036854 (about 292 years, the range of a signed 64-bit count of nanoseconds); < 0 (the default) = none, the offline posture."}
         thread: main-thread
         status: promised
         since: "0.1"
         doc: "The per-job deadline of an Async contract (the contract file's \"deadline_ms\" of the async object); an absolute per-job override is the deadline_ms argument of anira_handler_submit. A refusal leaves the deadline as it was."
-        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a deadline that is NaN or infinite."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a deadline that is NaN, infinite or above 9223372036854 ms (no read-back could hold it)."
       - kind: function
         name: anira_contract_async_set_policy
         returns: anira_status

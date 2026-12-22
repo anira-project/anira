@@ -1448,6 +1448,15 @@ TEST(AbiReadBackCxx, TheDeadlineRoundTripsToTheNanosecond) {
         const anira::ContractHandle handle(anira::Async{.deadline = value});
         EXPECT_EQ(handle.async().deadline, std::optional<nanoseconds>(value)) << value.count();
     }
+    // The largest deadline the setter takes reads back within the duration's range: positive, and
+    // within the double's spacing there (2048 ns) of the figure.
+    anira::ContractHandle largest(anira::Async{});
+    ASSERT_EQ(anira_contract_async_set_deadline(largest.native(), 9223372036854.0), ANIRA_OK);
+    const std::optional<nanoseconds> back = largest.async().deadline;
+    ASSERT_TRUE(back.has_value());
+    EXPECT_NEAR(static_cast<double>(back.value_or(nanoseconds{}).count()),
+                9.223372036854e18,
+                2048.0);
 }
 
 // A contract file reads back into the aggregate, and minting that gives an equal contract; a

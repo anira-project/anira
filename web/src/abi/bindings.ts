@@ -1785,10 +1785,12 @@ export class AniraBindings {
    *
    * @param contract An Async contract.
    * @param deadline_ms The relative deadline in milliseconds, the clock starting at
-   *   submit; < 0 (the default) = none, the offline posture. Finite.
+   *   submit, at most 9223372036854 (about 292 years, the range of a signed 64-bit count of
+   *   nanoseconds); < 0 (the default) = none, the offline posture.
    * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
-   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a deadline that is NaN or
-   *   infinite. A failed status throws an AniraError.
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a deadline that is NaN, infinite
+   *   or above 9223372036854 ms (no read-back could hold it). A failed status throws an
+   *   AniraError.
    * Thread: [main-thread]
    */
   anira_contract_async_set_deadline(contract: number, deadline_ms: number): number {

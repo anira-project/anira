@@ -821,6 +821,7 @@ TEST(AbiJsonContract, Rejections) {
         {R"({"async": {"parallel": "two"}})", "async.parallel"},
         {R"({"async": {"max_tickets": -1}})", "async.max_tickets"},
         {R"({"async": {"deadline_ms": "soon"}})", "async.deadline_ms"},
+        {R"({"async": {"deadline_ms": 1e13}})", "a deadline of at most 9223372036854 ms"},
         // A number that overflows a double is the text's fault, never an infinite deadline.
         {R"({"async": {"deadline_ms": 1e999}})", "number overflow"},
         // The names before the decided ones are unknown keys.
