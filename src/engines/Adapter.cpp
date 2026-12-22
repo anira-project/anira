@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../capi/words.h"
+#include "../scheduler/TensorRun.h"
 #include "../utils/Backoff.h"
 #include "../utils/StatusError.h"
 #include "Adapters.h"
@@ -44,8 +45,9 @@ bool Model::time_varies() const noexcept {
 // ---- Call extents ---------------------------------------------------------------------------
 
 bool time_varies(const TensorInfo& tensor) noexcept {
+    // A smallest extent below 1 is 1 (call_extents reads it so).
     return tensor.m_time.has_value() && tensor.m_time->m_index < tensor.m_dims.size() &&
-           tensor.m_time->m_min < tensor.m_dims[tensor.m_time->m_index];
+           std::max<int64_t>(tensor.m_time->m_min, 1) < tensor.m_dims[tensor.m_time->m_index];
 }
 
 size_t call_extents(const TensorInfo& slot,
@@ -61,14 +63,22 @@ size_t call_extents(const TensorInfo& slot,
     const int64_t largest = slot.m_dims[index];
     if (largest <= 0) { return 0; }
     // The product of the other extents, which a call never changes.
-    const size_t others = slot.m_num_elements / static_cast<size_t>(largest);
-    if (others == 0 || elements % others != 0) { return 0; }
+    size_t others = 1;
+    for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
+        if (axis == index) { continue; }
+        if (slot.m_dims[axis] <= 0) { return 0; }
+        others *= static_cast<size_t>(slot.m_dims[axis]);
+    }
+    if (elements % others != 0) { return 0; }
     const auto extent = static_cast<int64_t>(elements / others);
     if (extent < std::max<int64_t>(slot.m_time->m_min, 1) || extent > largest) { return 0; }
     dims[index] = extent;
     return elements;
 }
 
+namespace {
+
+// The text of an adapter's refusal of a call call_extents fits on no extent.
 std::string call_extents_refusal(const char* engine,
                                  const char* side,
                                  size_t slot,
@@ -91,6 +101,36 @@ std::string call_extents_refusal(const char* engine,
                    std::to_string(tensor.m_dims[time.m_index]);
     }
     return message;
+}
+
+}  // namespace
+
+size_t SlotExtents::read(const anira_tensor& call,
+                         const char* engine,
+                         const char* side,
+                         size_t slot) {
+    const size_t elements = call_extents(*m_record, call, m_dims);
+    if (elements == 0) {
+        throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
+                          call_extents_refusal(engine, side, slot, *m_record, call));
+    }
+    return elements;
+}
+
+void warm_up_scratch(const TensorInfo& record,
+                     bool at_smallest,
+                     std::vector<std::byte>& bytes,
+                     anira_tensor& tensor) {
+    bytes.assign(record.m_num_elements * tensor_run::dtype_size(record.m_dtype), std::byte{0});
+    std::vector<int64_t> dims = record.m_dims;
+    if (at_smallest && record.m_time.has_value() && time_varies(record)) {
+        dims[record.m_time->m_index] = std::max<int64_t>(record.m_time->m_min, 1);
+    }
+    anira_tensor_init_host(&tensor,
+                           bytes.data(),
+                           record.m_dtype,
+                           static_cast<uint32_t>(dims.size()),
+                           dims.data());
 }
 
 // ---- Loaded ---------------------------------------------------------------------------------

@@ -194,8 +194,10 @@ public:
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
 
-    /// The FIXED warm-up of the record over this instance's own scratch memory at the template,
-    /// through the process path, at least k_graph_executor_calls calls; the first result is
+    /// The FIXED warm-up of the record over this instance's own scratch memory through the
+    /// process path: at least k_graph_executor_calls calls at the template and, for a record
+    /// whose calls vary in length (Model::time_varies), `iterations` more at the smallest
+    /// extents; the first result is
     /// checked against the record (the schema carries no shapes: this is where an output's
     /// dtype and shape are known at load), a mismatch StatusError(ANIRA_ERROR_CONFIG) naming
     /// the slot and both shapes, a failing inference StatusError(ANIRA_ERROR_ENGINE) with
@@ -209,9 +211,11 @@ public:
     /// call's output descriptor.
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
-    /// The calls a warm-up makes at least: TorchScript's graph executor profiles a method's
-    /// first call and optimises at its second, thousands of allocations each whatever the
-    /// extents (#322's probe), so no executor is handed out before both ran.
+    /// The calls at the template a warm-up makes at least: TorchScript's graph executor profiles
+    /// a method's first call and optimises at its second, thousands of allocations each (#322's
+    /// probe, on the one-Conv gain module and a chained one, at any extent), so no executor is
+    /// handed out before both ran (every executor warms up when it is made, with at least one
+    /// iteration: the static_assert below).
     static constexpr uint32_t k_graph_executor_calls = 2;
 
 private:
@@ -231,19 +235,15 @@ private:
     std::vector<Argument> m_arguments;
     std::optional<size_t> m_num_returns;
     /// The record bind was given (the loaded model's, which outlives this executor): what the
-    /// warm-up checks the first result against.
+    /// warm-up checks the first result against, and what every slot's extents point at.
     const Model* m_record = nullptr;
 
     std::vector<c10::IValue> m_inputs;                  ///< the call's arguments, in argument order
     std::vector<size_t> m_argument_of_slot;             ///< per input slot: the argument it feeds
-    std::vector<TensorInfo> m_input_slots;              ///< per input slot: the record's tensor
+    std::vector<SlotExtents> m_input_extents;           ///< per input slot: the call's extents
     std::vector<torch::TensorOptions> m_input_options;  ///< per input slot: the record's dtype
-    std::vector<size_t> m_result_of_slot;    ///< per output slot: the result tensor's index
-    std::vector<TensorInfo> m_output_slots;  ///< per output slot: the record's tensor
-    /// Per slot: the engine dims of the call that runs, written by call_extents into storage of
-    /// the template's rank made at bind (a call allocates nothing for them).
-    std::vector<std::vector<int64_t>> m_input_call_dims;
-    std::vector<std::vector<int64_t>> m_output_call_dims;
+    std::vector<size_t> m_result_of_slot;       ///< per output slot: the result tensor's index
+    std::vector<SlotExtents> m_output_extents;  ///< per output slot: the call's extents
 };
 
 Instance::Instance(const Model& model) {
@@ -309,24 +309,20 @@ void Instance::bind(const Model& model,
     m_record = &model;
     m_inputs.assign(inputs.size(), c10::IValue());
     m_argument_of_slot.clear();
-    m_input_slots.clear();
-    m_input_call_dims.clear();
+    m_input_extents.clear();
     m_input_options.clear();
     m_result_of_slot.clear();
-    m_output_slots.clear();
-    m_output_call_dims.clear();
+    m_output_extents.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_argument_of_slot.push_back(inputs[slot].m_index);
-        m_input_slots.push_back(model.m_inputs[slot]);
-        m_input_call_dims.push_back(model.m_inputs[slot].m_dims);
+        m_input_extents.emplace_back(model.m_inputs[slot]);
         m_input_options.push_back(torch::TensorOptions()
                                       .dtype(torch_type_of(model.m_inputs[slot].m_dtype))
                                       .requires_grad(false));
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         m_result_of_slot.push_back(outputs[slot].m_index);
-        m_output_slots.push_back(model.m_outputs[slot]);
-        m_output_call_dims.push_back(model.m_outputs[slot].m_dims);
+        m_output_extents.emplace_back(model.m_outputs[slot]);
     }
 }
 
@@ -346,15 +342,7 @@ c10::IValue Instance::execute(const anira_engine_ctx& ctx) {
     // time.
     for (size_t slot = 0; slot < m_argument_of_slot.size(); ++slot) {
         const size_t elements =
-            call_extents(m_input_slots[slot], ctx.inputs[slot], m_input_call_dims[slot]);
-        if (elements == 0) {
-            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                              call_extents_refusal(k_engine,
-                                                   "input",
-                                                   slot,
-                                                   m_input_slots[slot],
-                                                   ctx.inputs[slot]));
-        }
+            m_input_extents[slot].read(ctx.inputs[slot], k_engine, "input", slot);
         const anira_dtype dtype = dtype_of(m_input_options[slot].dtype().toScalarType());
         void* data = host_packed(ctx.inputs[slot], dtype, elements);
         if (data == nullptr) {
@@ -365,7 +353,7 @@ c10::IValue Instance::execute(const anira_engine_ctx& ctx) {
         }
         m_inputs[m_argument_of_slot[slot]] =
             torch::from_blob(data,
-                             c10::IntArrayRef(m_input_call_dims[slot]),
+                             c10::IntArrayRef(m_input_extents[slot].dims()),
                              m_input_options[slot]);
     }
     if (!m_method.has_value()) {
@@ -399,17 +387,9 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         const at::Tensor tensor = result_of(result, slot);
         // The output at the extent its descriptor carries (its time ratio's, for a call whose
         // Time extent is not the template's).
-        const size_t elements =
-            call_extents(m_output_slots[slot], ctx.outputs[slot], m_output_call_dims[slot]);
-        if (elements == 0) {
-            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                              call_extents_refusal(k_engine,
-                                                   "output",
-                                                   slot,
-                                                   m_output_slots[slot],
-                                                   ctx.outputs[slot]));
-        }
-        const anira_dtype dtype = m_output_slots[slot].m_dtype;
+        SlotExtents& extents = m_output_extents[slot];
+        const size_t elements = extents.read(ctx.outputs[slot], k_engine, "output", slot);
+        const anira_dtype dtype = extents.record().m_dtype;
         if (tensor.scalar_type() != torch_type_of(dtype) ||
             std::cmp_not_equal(tensor.numel(), elements)) {
             throw StatusError(ANIRA_ERROR_ENGINE,
@@ -417,7 +397,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
                                   ": the method returned a " +
                                   std::string(c10::toString(tensor.scalar_type())) + " tensor " +
                                   sizes_text(tensor.sizes()) + " for the call's engine dims " +
-                                  sizes_text(c10::IntArrayRef(m_output_call_dims[slot])));
+                                  sizes_text(c10::IntArrayRef(extents.dims())));
         }
         void* data = host_packed(ctx.outputs[slot], dtype, elements);
         if (data == nullptr) {
@@ -432,45 +412,52 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
             std::memcpy(data, tensor.const_data_ptr(), elements * tensor_run::dtype_size(dtype));
         } else {
             torch::from_blob(data,
-                             c10::IntArrayRef(m_output_call_dims[slot]),
+                             c10::IntArrayRef(extents.dims()),
                              torch::TensorOptions().dtype(torch_type_of(dtype)))
-                .copy_(tensor.reshape(c10::IntArrayRef(m_output_call_dims[slot])));
+                .copy_(tensor.reshape(c10::IntArrayRef(extents.dims())));
         }
         count_copy_out();
     }
 }
 
+// The floor of k_graph_executor_calls rides on the creation warm-up: a warm-up of 0 iterations
+// runs nothing.
+static_assert(ExecutorLoaded::k_creation_warm_up > 0,
+              "every LibTorch executor must warm up when it is made (the graph executor's calls)");
+
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0 || m_record == nullptr) { return; }
     const Model& model = *m_record;
-    // Scratch of the record's element counts and dtypes at the template (the largest Time
-    // extent): zeros in, the results discarded.
+    // Scratch of the record's element counts and dtypes: zeros in, the results discarded. First
+    // at the template (the largest Time extent), at least the graph executor's two calls, then,
+    // for a record whose calls vary in length, at the smallest: once both ends ran, no length
+    // allocates more than a call at a steady one (#322).
     std::vector<std::vector<std::byte>> input_scratch(m_argument_of_slot.size());
     std::vector<std::vector<std::byte>> output_scratch(m_result_of_slot.size());
     std::vector<anira_tensor> inputs(input_scratch.size());
     std::vector<anira_tensor> outputs(output_scratch.size());
-    const auto scratch_over =
-        [](const TensorInfo& info, std::vector<std::byte>& bytes, anira_tensor& tensor) {
-            bytes.assign(info.m_num_elements * tensor_run::dtype_size(info.m_dtype), std::byte{0});
-            anira_tensor_init_host(&tensor,
-                                   bytes.data(),
-                                   info.m_dtype,
-                                   static_cast<uint32_t>(info.m_dims.size()),
-                                   info.m_dims.data());
-        };
-    for (size_t slot = 0; slot < inputs.size(); ++slot) {
-        scratch_over(m_input_slots[slot], input_scratch[slot], inputs[slot]);
-    }
-    for (size_t slot = 0; slot < outputs.size(); ++slot) {
-        scratch_over(m_output_slots[slot], output_scratch[slot], outputs[slot]);
-    }
+    const auto describe = [&](bool at_smallest) {
+        for (size_t slot = 0; slot < inputs.size(); ++slot) {
+            warm_up_scratch(model.m_inputs[slot], at_smallest, input_scratch[slot], inputs[slot]);
+        }
+        for (size_t slot = 0; slot < outputs.size(); ++slot) {
+            warm_up_scratch(model.m_outputs[slot],
+                            at_smallest,
+                            output_scratch[slot],
+                            outputs[slot]);
+        }
+    };
+    describe(false);
     anira_engine_ctx ctx{};
     ctx.num_inputs = static_cast<uint32_t>(inputs.size());
     ctx.num_outputs = static_cast<uint32_t>(outputs.size());
     ctx.ticket = ANIRA_TICKET_INVALID;
     ctx.inputs = inputs.data();
     ctx.outputs = outputs.data();
-    for (uint32_t i = 0; i < std::max(iterations, k_graph_executor_calls); ++i) {
+    const uint32_t at_template = std::max(iterations, k_graph_executor_calls);
+    const uint32_t calls = at_template + (model.time_varies() ? iterations : 0U);
+    for (uint32_t i = 0; i < calls; ++i) {
+        if (i == at_template) { describe(true); }
         c10::IValue result;
         try {
             result = execute(ctx);

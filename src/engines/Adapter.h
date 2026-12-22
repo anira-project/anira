@@ -101,14 +101,40 @@ size_t call_extents(const TensorInfo& slot,
                     const anira_tensor& call,
                     std::span<int64_t> dims) noexcept;
 
-/// The text of an adapter's refusal of a call call_extents fits on no extent: the engine, the
-/// side and slot, the call's element count and what the slot takes (the template's extents and,
-/// for a Time axis, the range of its extent). A failure path: it allocates.
-std::string call_extents_refusal(const char* engine,
-                                 const char* side,
-                                 size_t slot,
-                                 const TensorInfo& tensor,
-                                 const anira_tensor& call);
+/// One slot of a loaded model's record and the engine extents of the call that runs on it: what
+/// a built-in adapter's executor keeps per slot. The extents are read from each call's
+/// descriptor (call_extents) into storage of the template's rank made here, so a call allocates
+/// nothing for them. Points at the record's tensor, which the loaded model keeps for the life of
+/// every executor it makes (Loaded::model).
+class SlotExtents {
+public:
+    explicit SlotExtents(const TensorInfo& record) : m_record(&record), m_dims(record.m_dims) {}
+
+    /// The record's tensor of the slot: its template, dtype and Time axis.
+    const TensorInfo& record() const noexcept { return *m_record; }
+    /// The engine extents of the last call read; the template's before the first.
+    const std::vector<int64_t>& dims() const noexcept { return m_dims; }
+
+    /// Reads the engine extents of `call` (call_extents) into dims() and returns its element
+    /// count. A call that fits no extent is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT)
+    /// naming `engine`, the `side` and `slot`, the call's element count and what the slot takes
+    /// (the template's extents and, for a Time axis that varies, the range of its extent); that
+    /// failure path allocates, the read itself does not.
+    size_t read(const anira_tensor& call, const char* engine, const char* side, size_t slot);
+
+private:
+    const TensorInfo* m_record;
+    std::vector<int64_t> m_dims;
+};
+
+/// Zeroed scratch of `record`'s template element count and dtype in `bytes`, described by
+/// `tensor` at the template's extents (the largest Time extent), or with `at_smallest` at the
+/// smallest Time extent a call carries on it (the template's for a tensor whose Time axis does
+/// not vary, time_varies): what a built-in adapter's warm-up runs over.
+void warm_up_scratch(const TensorInfo& record,
+                     bool at_smallest,
+                     std::vector<std::byte>& bytes,
+                     anira_tensor& tensor);
 
 /// The physical memory a record's provider computes in, against the host's, and why: what the
 /// handler's context established for the provider's device (src/capi/memory.h, the
