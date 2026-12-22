@@ -871,15 +871,20 @@ typedef enum anira_wait_strategy {
     /**
      * Polling with a backoff: a few retries at once, then retries behind a CPU pause hint, then
      * a sleep before every retry (the measured schedule of the usage guide); a driver thread's
-     * wait never sleeps past its deadline, and on WebAssembly it spins without a sleep. The
-     * context's default, and driver_wait's on WebAssembly.
+     * wait never sleeps past its deadline, and on WebAssembly it spins without a sleep. A
+     * submit signals nothing: the context's strategy for a host that keeps its driver thread
+     * free of system calls. The default of both waits on WebAssembly.
      */
     ANIRA_WAIT_SPIN_BACKOFF = 0,
     /**
-     * Asleep on a semaphore: an idle inference thread on the job queue's, which every submit
-     * signals; the driver thread on the chunk's, which a completion releases only for a
-     * registered waiter. driver_wait's default natively; on WebAssembly neither the driver
-     * thread nor an inference thread blocks.
+     * The backoff schedule's immediate and paused looks (a few microseconds, no sleep), then
+     * asleep on a semaphore: an idle inference thread on the job queue's, which counts the
+     * jobs, so that a call that submits inferences wakes the threads asleep there once, a
+     * system call on the submitting thread (on Apple platforms one semaphore_signal per thread
+     * woken; the driver thread, outside RealtimeSanitizer's scope); the driver thread on the
+     * chunk's, which a completion releases only for a registered waiter. The default of both
+     * waits natively (the context's and driver_wait); on WebAssembly neither the driver thread
+     * nor an inference thread blocks.
      */
     ANIRA_WAIT_BLOCKING = 1,
     ANIRA_WAIT_STRATEGY_FORCE32 = 0x7fffffff

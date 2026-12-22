@@ -7,9 +7,12 @@
  *
  * A shape is a detail::BackoffSchedule, spelled on the command line as
  * immediate:paused:yield:first_sleep_us:factor:cap_us (the library's own is
- * "library"), or "blocking": the reference, an inference thread on ANIRA_WAIT_BLOCKING and a
- * driver-thread wait under driver_wait ANIRA_WAIT_BLOCKING (asleep on the chunk's semaphore,
- * anira::Semaphore), or "std": the driver-thread wait on the standard library's
+ * "library"), or "blocking": the library's ANIRA_WAIT_BLOCKING, an inference thread waiting
+ * for work and a driver-thread wait under driver_wait ANIRA_WAIT_BLOCKING, each the one wait of
+ * #302 (detail::spin_then_block): the library schedule's immediate and paused retries, then
+ * asleep on the job queue's semaphore (detail::JobQueue) or the chunk's (anira::Semaphore);
+ * "blocking:immediate:paused" is the same wait with another spin ("blocking:0:0": the
+ * semaphore alone), or "std": the driver-thread wait on the standard library's
  * std::binary_semaphore instead, which backed anira::Semaphore on Linux and Apple platforms
  * before #281 (completion, driver_cpu and deadline alone, and with libstdc++ the std_spin
  * metric).
@@ -59,7 +62,6 @@
  * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
-#include <concurrentqueue.h>
 #include <tanh/core/threading/Thread.h>
 
 #include <algorithm>
@@ -327,8 +329,26 @@ Shape blocking_shape() {
     return Shape{.m_name = "blocking", .m_blocking = true};
 }
 
+/// The BLOCKING wait with the spin "blocking:immediate:paused" spells: the library schedule's
+/// sleeps (which the wait never takes) behind the given retries.
+std::optional<Shape> parse_blocking(const std::string& text) {
+    const std::vector<std::string> fields = split(text, ':');
+    if (fields.size() != 3) { return std::nullopt; }
+    const std::optional<double> immediate = parse_number(fields[1]);
+    const std::optional<double> paused = parse_number(fields[2]);
+    if (!immediate || !paused) { return std::nullopt; }
+    BackoffSchedule schedule = anira::detail::k_backoff_schedule;
+    schedule.m_immediate = static_cast<int>(*immediate);
+    schedule.m_paused = static_cast<int>(*paused);
+    return Shape{.m_name = "blocking:" + std::to_string(schedule.m_immediate) + ":" +
+                           std::to_string(schedule.m_paused),
+                 .m_blocking = true,
+                 .m_schedule = schedule};
+}
+
 std::optional<Shape> parse_shape(const std::string& text) {
     if (text == "blocking") { return blocking_shape(); }
+    if (text.starts_with("blocking:")) { return parse_blocking(text); }
 #if defined(__cpp_lib_semaphore)
     if (text == "std") { return Shape{.m_name = "std", .m_blocking = true, .m_std = true}; }
 #endif
@@ -473,7 +493,7 @@ public:
                                                      m_derived,
                                                      m_hard,
                                                      1,
-                                                     moodycamel::ProducerToken(queue))) {}
+                                                     queue.make_producer_token())) {}
 
     /// Reserves the producer's blocks: one placeholder, which a running inference thread takes.
     bool reserve() {
@@ -909,12 +929,13 @@ void usage() {
         stderr,
         "usage: anira_backoff_probe [--shape S]... [options]\n"
         "  --shape S          immediate:paused:yield:first_sleep_us:factor:cap_us, 'library'\n"
-        "                     (the library's schedule), 'blocking' (the reference) or 'std'\n"
-        "                     (the driver-thread wait on std::binary_semaphore);\n"
+        "                     (the library's schedule), 'blocking' (ANIRA_WAIT_BLOCKING's spin\n"
+        "                     and sleep), 'blocking:immediate:paused' (its sleep behind another\n"
+        "                     spin) or 'std' (the driver-thread wait on std::binary_semaphore);\n"
         "                     default: library and blocking\n"
         "  --metrics LIST     of pickup,completion,deadline,idle (default all)\n"
         "  --gaps MS,...      pickup's idle gaps (default 0,0.1,1,10,100,1000)\n"
-        "  --after MS,...     completion's delays (default 0.01,0.1,1,10)\n"
+        "  --after MS,...     completion's delays (default 0.002,0.01,0.1,1,10)\n"
         "  --deadlines MS,... deadline's timeouts (default 1,10)\n"
         "  --idle-threads N,..  idle_cpu's thread counts, 0 = the library's default (default "
         "1,4,0)\n"
@@ -936,7 +957,7 @@ struct Options {
     bool m_deadline = true;
     bool m_idle = true;
     std::vector<double> m_gaps{0.0, 0.1, 1.0, 10.0, 100.0, 1000.0};
-    std::vector<double> m_after{0.01, 0.1, 1.0, 10.0};
+    std::vector<double> m_after{0.002, 0.01, 0.1, 1.0, 10.0};
     std::vector<double> m_deadlines{1.0, 10.0};
     std::vector<unsigned int> m_idle_threads{1, 4, 0};
     double m_idle_seconds = 10.0;

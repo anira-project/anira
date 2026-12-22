@@ -231,7 +231,7 @@ TEST(AbiDriverRatio, TheCxxHandlerAnswersTheResolvedRatio) {
 // submitted it.
 TEST(AbiDriverRatio, TheLatencyIsSizedWithTheResolvedRatio) {
     const Context context;
-    const double budget_ms = anira_test::by_pickup(5.0, 4.6);
+    const double budget_ms = anira_test::by_pickup(anira_test::k_default_wait, 5.0, 4.6);
     const auto latency_at = [&](double ratio) {
         Handler handler(context, mono_stream_model());
         EXPECT_EQ(
@@ -713,7 +713,10 @@ TEST(AbiDriverRatio, TheOrdinaryEntryWaitsForAHostThreadLentThroughExecute) {
 // 5.3 ms, which covers the budget and the pickup margin (5 ms and 0.1 ms; Windows: 4.6 ms and
 // 0.5 ms): no latency.
 TEST(AbiDriverRatio, WithoutAnyInferenceThreadTheOrdinaryEntryMissesAtItsDeadline) {
-    const RatioRig rig(k_rate, anira_test::by_pickup(5.0, 4.6), 0.5, /*threads=*/0);
+    const RatioRig rig(k_rate,
+                       anira_test::by_pickup(anira_test::k_default_wait, 5.0, 4.6),
+                       0.5,
+                       /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_num_inference_threads(), 0U);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U) << "the ratio covers the budget";

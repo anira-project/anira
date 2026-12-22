@@ -2030,7 +2030,7 @@ TEST(AbiCompat, PopDataWithDeadlineReturnsByTheDeadline) {
 // records nothing.
 TEST(AbiCompat, TheBlockingProcessIsTheOrdinaryEntry) {
     Arguments args = gain_custom_arguments(0.5F);
-    args.m_max_inference_time = anira_test::by_pickup(5.F, 4.6F);
+    args.m_max_inference_time = anira_test::by_pickup(ANIRA_WAIT_SPIN_BACKOFF, 5.F, 4.6F);
     v2::InferenceConfig config = make_shim(args);
     v2::PrePostProcessor pp(config);
     v2::InferenceHandler handler(pp, config, shim_context_config(0));

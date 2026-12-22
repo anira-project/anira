@@ -1,15 +1,11 @@
 #ifndef ANIRA_SESSIONELEMENT_H
 #define ANIRA_SESSIONELEMENT_H
 
-#include <concurrentqueue.h>
-#ifndef __EMSCRIPTEN__
-#include <blockingconcurrentqueue.h>
-#endif
-
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <concurrentqueue.h>
 #include <tanh/core/threading/RCU.h>
 
 #include <atomic>
@@ -28,6 +24,7 @@
 #include "../utils/RtLatch.h"
 #include "ChunkStorage.h"
 #include "CompletionWord.h"
+#include "JobQueue.h"
 #include "LatencyCalculator.h"
 #if defined(_WIN32)
 #include "../utils/HighResolutionTimer.h"
@@ -1345,24 +1342,19 @@ struct InferenceData {
 /**
  * @brief Queue type used for passing InferenceData to the inference threads
  *
- * On native builds this is a moodycamel::BlockingConcurrentQueue so that
- * inference threads can optionally block on the queue's semaphore instead of
- * polling (see anira_wait_strategy). The blocking queue is a strict superset of the
- * plain ConcurrentQueue API, and as long as no consumer ever blocks, its
- * enqueue never makes a syscall — so context configs on
- * ANIRA_WAIT_SPIN_BACKOFF keep the exact lock-free behavior of the plain
- * queue, at the cost of one extra atomic operation per enqueue/dequeue.
+ * A moodycamel::ConcurrentQueue whose jobs a detail::NativeSemaphore counts natively
+ * (detail::JobQueue, #302), so that an idle inference thread under ANIRA_WAIT_BLOCKING sleeps
+ * on the semaphore until a job comes, after the backoff schedule's spin (detail::spin_then_block).
+ * Every enqueue adds one unit per job at once, and a call that enqueues wakes once for all of its
+ * jobs: an atomic add and a load while no thread sleeps there, which under
+ * ANIRA_WAIT_SPIN_BACKOFF none ever does; one wake, a system call on the producer's thread (on
+ * Apple platforms one semaphore_signal per thread woken), when one sleeps.
  *
- * On WebAssembly builds the plain ConcurrentQueue is used: the pool's threads
- * are Wasm Workers on the module's shared memory, and an idle Worker parks on
- * the core's wake word (memory.atomic.wait32, notified by every enqueue)
- * instead of a semaphore, under either wait strategy.
+ * On WebAssembly the queue has no count: the pool's threads are Wasm Workers on the module's
+ * shared memory, and an idle Worker parks on the core's wake word (memory.atomic.wait32,
+ * notified by every enqueue) instead of a semaphore, under either wait strategy.
  */
-#ifdef __EMSCRIPTEN__
-using InferenceQueue = moodycamel::ConcurrentQueue<InferenceData>;
-#else
-using InferenceQueue = moodycamel::BlockingConcurrentQueue<InferenceData>;
-#endif
+using InferenceQueue = detail::JobQueue<InferenceData>;
 
 }  // namespace anira
 

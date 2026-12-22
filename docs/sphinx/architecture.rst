@@ -101,21 +101,26 @@ How an idle inference thread waits is the context's wait strategy (``context.thr
 ``anira_context_config_set_threads``), and only that: how the driver thread waits for a result is
 the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
 
-- ``ANIRA_WAIT_SPIN_BACKOFF`` (the default) polls the job queue with an exponential backoff, a
-  spin of a few microseconds, then sleeps from 10 µs doubling to 100 µs (the measured schedule of
-  :ref:`usage-backoff`): the lowest pickup latency when work arrives within microseconds of the
-  thread going idle, at the cost of wake-ups while idle. On Windows, where a sleep would end at
-  the next tick of the system's timer (15.6 ms), each inference thread sleeps on a
-  high-resolution timer of its own (Windows 10 1803 and later), which ends within about half a
-  millisecond of the sleep's time.
-- ``ANIRA_WAIT_BLOCKING`` blocks on the queue's semaphore, which an enqueue signals when a thread
-  sleeps (one bounded, non-blocking signal on the submitting thread, the kind audio servers issue
-  every cycle): almost no idle CPU (a wake-up every 5 ms that looks for a stop).
+- ``ANIRA_WAIT_BLOCKING`` (the default natively) spins through the backoff schedule's immediate
+  and paused looks (:ref:`usage-backoff`; a few microseconds, no sleep), then sleeps on the job
+  queue's semaphore, which counts the jobs: a call that submits jobs wakes the threads asleep there
+  once (one bounded, non-blocking signal, a system call on the submitting thread, on Apple
+  platforms one ``semaphore_signal`` per thread woken, the kind audio servers issue every cycle,
+  outside RealtimeSanitizer's scope), and a job that comes right behind
+  the last one is taken in the spin. Almost no idle CPU (a wake-up
+  every 5 ms that looks for a stop). The driver thread's ``BLOCKING`` wait for a result is the same
+  wait: the spin on the result's completion word, then its semaphore.
+- ``ANIRA_WAIT_SPIN_BACKOFF`` (the default on WebAssembly) polls the job queue with the backoff:
+  the same spin, then sleeps from 10 µs doubling to 100 µs: a submit signals nothing, so the
+  driver thread makes no system call, at the cost of wake-ups while idle. On Windows, where a
+  sleep would end at the next tick of the system's timer (15.6 ms), each inference thread sleeps
+  on a high-resolution timer of its own (Windows 10 1803 and later), which ends within about half
+  a millisecond of the sleep's time.
 
-For models whose inference dominates the round trip the two have the same throughput: choose
-``BLOCKING`` to remove the idle CPU and power, ``SPIN_BACKOFF`` when sub-microsecond pickup
-matters. On WebAssembly an idle Worker parks on the core's wake word under either strategy
-(``BLOCKING`` is coerced to ``SPIN_BACKOFF`` with a warning).
+For models whose inference dominates the round trip the two have the same throughput:
+``BLOCKING`` removes the idle CPU and power; choose ``SPIN_BACKOFF`` to keep the driver thread
+free of system calls. On WebAssembly an idle Worker parks on the core's wake word under either
+strategy (a ``BLOCKING`` that is set is coerced to ``SPIN_BACKOFF`` with a warning).
 
 Instances and dispatch
 ----------------------

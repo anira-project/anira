@@ -110,13 +110,16 @@ struct ModelEntry {
     }
 };
 
-/// driver_wait's default, the platform's (anira_contract_create_hard stores it): BLOCKING
-/// natively, SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's
-/// main thread) may not block.
+/// The platform's default wait strategy, of both waits: an idle inference thread's for work (the
+/// context's, anira_context_config_create stores it) and the driver thread's for a result
+/// (driver_wait, anira_contract_create_hard stores it). BLOCKING natively (#302: the backoff's
+/// spin, then a sleep on a semaphore); SPIN_BACKOFF on WebAssembly, where the driver thread (the
+/// audio worklet, the page's main thread) may not block and an idle Wasm Worker parks on the
+/// core's wake word under either.
 #ifdef __EMSCRIPTEN__
-inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_SPIN_BACKOFF;
+inline constexpr anira_wait_strategy k_default_wait = ANIRA_WAIT_SPIN_BACKOFF;
 #else
-inline constexpr anira_wait_strategy k_default_driver_wait = ANIRA_WAIT_BLOCKING;
+inline constexpr anira_wait_strategy k_default_wait = ANIRA_WAIT_BLOCKING;
 #endif
 
 /// The Hard (real-time) half of a contract: the host blocks, the budget, the warmup, the miss
@@ -165,10 +168,10 @@ struct HardContract {
     /// chose inline. Meaningful in a handler's snapshot alone; a contract's own is the default.
     anira_execution m_requested_execution = ANIRA_EXECUTION_AUTO;
     /// How the driver thread waits for a result (anira_contract_hard_set_driver_wait, the JSON
-    /// key "driver_wait"): the platform's default (k_default_driver_wait) until a setter or a
+    /// key "driver_wait"): the platform's default (k_default_wait) until a setter or a
     /// contract file sets it. The handler's snapshot holds it resolved (resolved_driver_wait),
     /// which Core::wait_for_chunk reads through the session and the plan slots report.
-    anira_wait_strategy m_driver_wait = k_default_driver_wait;
+    anira_wait_strategy m_driver_wait = k_default_wait;
     /// What the model's state is when the stream moves to a plan of another variant
     /// (anira_contract_hard_set_variant_state, the JSON key "variant_state"): FRESH, the
     /// default, re-initialises the declared State pairs and resets the plan's exclusive engine
@@ -384,7 +387,7 @@ struct anira_model_config {
 
 struct anira_context_config {
     uint32_t m_num_threads = ANIRA_THREADS_AUTO;
-    anira_wait_strategy m_wait = ANIRA_WAIT_SPIN_BACKOFF;
+    anira_wait_strategy m_wait = anira::capi::k_default_wait;  ///< the platform's default
     anira_log_level m_log_level = ANIRA_LOG_WARNING;
     anira_log_drain m_log_drain = ANIRA_LOG_DRAIN_THREAD;
     uint32_t m_drain_interval_ms = 10;

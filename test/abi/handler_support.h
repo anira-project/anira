@@ -43,6 +43,7 @@
 #include "../support/file_contracts.h"
 #include "../support/log_record_collector.h"
 #include "capi/handler.h"
+#include "capi/handles.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
@@ -59,22 +60,31 @@ constexpr const char* k_custom = "anira.v2.custom";
 
 // ---- the pickup margin -------------------------------------------------------------------------
 
-/// Whether this platform's pickup margin under ANIRA_WAIT_SPIN_BACKOFF, the tests' strategy, is
-/// Windows' 0.5 ms rather than the 0.1 ms of every other platform
-/// (scheduler::InferenceThread::worst_pickup; ANIRA_WAIT_BLOCKING's is 0.1 ms everywhere). The one
-/// switch of the hand-set figures the margin moves (by_pickup).
+/// The wait strategy of a Context's pool unless a test sets one: the library's default
+/// (capi::k_default_wait), ANIRA_WAIT_BLOCKING natively and ANIRA_WAIT_SPIN_BACKOFF on
+/// WebAssembly. What a session's pickup margin is taken for wherever the test's context is the
+/// core's first user (a test binary started per case; Core::create_session).
+inline constexpr anira_wait_strategy k_default_wait = anira::capi::k_default_wait;
+
+/// Whether this platform's pickup margin under ANIRA_WAIT_SPIN_BACKOFF is Windows' 0.5 ms rather
+/// than the 0.1 ms of every other platform (scheduler::InferenceThread::worst_pickup;
+/// ANIRA_WAIT_BLOCKING's is 0.1 ms everywhere). The one switch of the hand-set figures the margin
+/// moves (by_pickup).
 #if defined(_WIN32)
 inline constexpr bool k_windows_pickup = true;
 #else
 inline constexpr bool k_windows_pickup = false;
 #endif
 
-/// A hand-set figure that the pickup margin moves: `elsewhere` at the 0.1 ms margin, `windows` at
-/// Windows' 0.5 ms (k_windows_pickup). Both are stated, neither computed, so that a case checks the
+/// A hand-set figure that the pickup margin of a pool waiting by `wait` moves: `windows` at
+/// Windows' 0.5 ms (ANIRA_WAIT_SPIN_BACKOFF where k_windows_pickup), `elsewhere` at the 0.1 ms
+/// margin of every other platform and of ANIRA_WAIT_BLOCKING on every platform. `wait` is the
+/// strategy the test's pool runs: its context's (k_default_wait unless the test sets one), or a
+/// 2.x shim's SpinBackoff. Both figures are stated, neither computed, so that a case checks the
 /// sizing rather than itself.
 template <typename T>
-T by_pickup(T elsewhere, T windows) {
-    return k_windows_pickup ? windows : elsewhere;
+T by_pickup(anira_wait_strategy wait, T elsewhere, T windows) {
+    return k_windows_pickup && wait == ANIRA_WAIT_SPIN_BACKOFF ? windows : elsewhere;
 }
 
 /// The pickup margin under `wait` as the records print it ("0.100 ms"): worst_pickup_ms's value,
@@ -95,7 +105,7 @@ inline std::string pickup_text(anira_wait_strategy wait) {
 struct Context {
     /// `queue_capacity` 0 keeps the config's default capacity of the real-time log queue.
     explicit Context(uint32_t threads = 2,
-                     anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF,
+                     anira_wait_strategy wait = k_default_wait,
                      anira_log_level level = ANIRA_LOG_ERROR,
                      anira_log_drain drain = ANIRA_LOG_DRAIN_MANUAL,
                      uint32_t interval_ms = 10,
@@ -680,7 +690,7 @@ struct Handler {
 /// contract, so that a session (and with it the pool) exists.
 struct Instance {
     explicit Instance(uint32_t threads = 2,
-                      anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF,
+                      anira_wait_strategy wait = k_default_wait,
                       anira_log_level level = ANIRA_LOG_ERROR,
                       anira_log_drain drain = ANIRA_LOG_DRAIN_MANUAL,
                       uint32_t interval_ms = 10,

@@ -35,6 +35,7 @@
 
 using namespace anira;
 using anira_test::by_pickup;
+using anira_test::k_default_wait;
 using anira_test::SizingHostBlocks;
 using anira_test::SizingResult;
 using anira_test::SizingSession;
@@ -329,10 +330,11 @@ SizingHostBlocks anchored(double block, double host_rate, bool smaller, size_t i
 }  // namespace
 
 // The sessions run on the inference threads: each is sized for an idle thread's pickup under the
-// context's SPIN_BACKOFF (0.1 ms; 0.5 ms on Windows), once per call, which moves the latencies
-// whose budget lies within it below an edge a block later (of the smaller blocks, where the
-// contract allows them). Where the two margins size a case apart, the row states both (by_pickup:
-// the 0.1 ms figure, then Windows').
+// context's default strategy (k_default_wait: BLOCKING natively, 0.1 ms on every platform; under
+// SPIN_BACKOFF 0.5 ms on Windows), once per call, which moves the latencies whose budget lies
+// within it below an edge a block later (of the smaller blocks, where the contract allows them).
+// Where the two margins size a case apart, the row states both (by_pickup: the 0.1 ms figure,
+// then Windows' under SPIN_BACKOFF).
 INSTANTIATE_TEST_SUITE_P(
     LatencyStructAndRingbuffers,
     SessionElementTest,
@@ -347,19 +349,19 @@ INSTANTIATE_TEST_SUITE_P(
             mono(2048),
             20.0,
             0.5,
-            {by_pickup(3976U, 4014U)},
+            {by_pickup(k_default_wait, 3976U, 4014U)},
             4,
             {4095},
-            {by_pickup<size_t>(12168, 12206)}),
+            {by_pickup<size_t>(k_default_wait, 12168, 12206)}),
         row({2048, 48000, true},
             mono(2048),
             mono(2048),
             10.0,
             0.5,
-            {by_pickup(3016U, 3054U)},
+            {by_pickup(k_default_wait, 3016U, 3054U)},
             2,
             {4095},
-            {by_pickup<size_t>(7112, 7150)}),
+            {by_pickup<size_t>(k_default_wait, 7112, 7150)}),
         row({2048, 48000, true}, mono(2048), mono(2048), 19.0, 0.0, {4095}, 4, {4095}, {12287}),
         row({1, 48000.0 / 2048, true}, mono(1), mono(2048), 20.0, 0.0, {4095}, 4, {1}, {12287}),
         row({1, 48000.0 / 2048}, mono(1), mono(2048), 50.0, 0.0, {4096}, 6, {1}, {16384}),
@@ -378,10 +380,10 @@ INSTANTIATE_TEST_SUITE_P(
             mono(2048),
             40.0,
             0.0,
-            {by_pickup(3975U, 3993U)},
+            {by_pickup(k_default_wait, 3975U, 3993U)},
             2,
             {1},
-            {by_pickup<size_t>(8071, 8089)}),
+            {by_pickup<size_t>(k_default_wait, 8071, 8089)}),
         row({1., 48000. / 2048.},
             {{.m_elements = 16, .m_channels = 16}},
             {{.m_elements = 2048}, {.m_elements = 512, .m_channels = 2}},
@@ -418,10 +420,10 @@ INSTANTIATE_TEST_SUITE_P(
             mono(2048),
             13.0,
             0.0,
-            {by_pickup(2759U, 2783U)},
+            {by_pickup(k_default_wait, 2759U, 2783U)},
             2,
             {2147},
-            {by_pickup<size_t>(6855, 6879)}),
+            {by_pickup<size_t>(k_default_wait, 6855, 6879)}),
         row({300, 44100}, mono(1024), mono(1024), 40.0, 0.0, {2820}, 6, {1320}, {8964}),
         row({2.5, 48000. / 2048., true},
             {{.m_elements = 8, .m_channels = 8}},
@@ -437,20 +439,20 @@ INSTANTIATE_TEST_SUITE_P(
             mono(1024),
             4.0,
             0.5,
-            {by_pickup(1416U, 1454U)},
+            {by_pickup(k_default_wait, 1416U, 1454U)},
             6,
             {3},
-            {by_pickup<size_t>(7560, 7598)}),
+            {by_pickup<size_t>(k_default_wait, 7560, 7598)}),
         // A window of 10000 samples moving 2048 per inference.
         row({2048, 48000, true},
             {{.m_elements = 10000, .m_hop = 2048}},
             mono(2048),
             21.0,
             0.0,
-            {by_pickup(4095U, 4109U)},
+            {by_pickup(k_default_wait, 4095U, 4109U)},
             4,
             {12047},
-            {by_pickup<size_t>(12287, 12301)}),
+            {by_pickup<size_t>(k_default_wait, 12287, 12301)}),
         // Edge cases with very small buffer sizes. 30 ms of inference per 11.6 ms hop on
         // two processors exceeds the pool's capacity (LatencyCalculator::is_feasible);
         // the values size one host block on an idle pool.
@@ -459,10 +461,10 @@ INSTANTIATE_TEST_SUITE_P(
             mono(512),
             30.0,
             0.0,
-            {by_pickup(1839U, 1857U)},
+            {by_pickup(k_default_wait, 1839U, 1857U)},
             6,
             {512},
-            {by_pickup<size_t>(4911, 4929)}),
+            {by_pickup<size_t>(k_default_wait, 4911, 4929)}),
         // Test with large buffer sizes
         row({4096, 96000}, mono(1024), mono(1024), 20.0, 0.0, {4096}, 16, {4096}, {20480}),
         // Test with very short inference times

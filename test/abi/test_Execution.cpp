@@ -53,6 +53,7 @@
 #include "float_face.h"
 #include "handler_support.h"
 #include "realtime_run.h"
+#include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
@@ -1528,25 +1529,318 @@ TEST(AbiExecution, TheRegisteredEnginesThatPromiseTakeTheInlineRun) {
 }
 
 // Worker's ordinary entries under a driver ratio above 0 wait for their block outside the scope
-// and run the rest of the call inside it, under either driver_wait: the run on worker at a ratio
-// of 0.5 on a context with a pool (the inference hooks run on its threads), without the twins,
-// whose wait a nonblocking caller would bring into the scope. The run proves the waits happened
-// (drive_every_shape): calls took the ratio's wait, asleep on a chunk's semaphore under BLOCKING
-// and polling a chunk's word under SPIN_BACKOFF.
+// and run the rest of the call inside it, under either driver_wait and on a pool of either
+// strategy: the run on worker at a ratio of 0.5 on a context with a pool (the inference hooks run
+// on its threads), without the twins, whose wait a nonblocking caller would bring into the scope.
+// The run proves the waits happened (drive_every_shape): calls took the ratio's wait, polling no
+// word under BLOCKING and polling a chunk's word under SPIN_BACKOFF. On the default pool
+// (ANIRA_WAIT_BLOCKING natively, #302) a submit wakes an inference thread asleep on the job
+// queue's semaphore, the wake outside the scope
+// (ASubmitWakesASleepingInferenceThreadOutsideTheScope); on a SPIN_BACKOFF pool no thread ever
+// sleeps there and the whole entry but the ratio's wait is inside it.
 TEST(AbiExecution, AWorkerRunWaitsOutsideTheScopeUnderARatio) {
+    for (const anira_wait_strategy pool : {anira_test::k_default_wait, ANIRA_WAIT_SPIN_BACKOFF}) {
+        SCOPED_TRACE(pool == ANIRA_WAIT_BLOCKING ? "pool blocking" : "pool spin");
+        ASSERT_TRUE(anira_test::fresh_core());
+        const Context context(2, pool);
+        const anira_test::RealtimeEngine engine;
+        anira_test::PhaseCounts counts;
+        anira::Pipeline pipeline;
+        anira_test::add_engine(pipeline.native(), engine.engine());
+        anira_test::RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
+        const uint64_t blocking = anira::scheduler::InferenceThread::num_blocking_waits();
+        for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
+            SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
+            take_the_run(handler,
+                         {.m_execution = ANIRA_EXECUTION_WORKER,
+                          .m_driver_ratio = 0.5,
+                          .m_driver_wait = wait});
+        }
+        EXPECT_GT(engine.m_calls.load(), 0);
+        if (pool == ANIRA_WAIT_SPIN_BACKOFF) {
+            EXPECT_EQ(anira::scheduler::InferenceThread::num_blocking_waits(), blocking)
+                << "a thread of a spinning pool waited on the job queue's semaphore";
+            EXPECT_EQ(anira::Core::num_queue_sleepers(), 0U);
+        }
+    }
+}
+
+// A BLOCKING ratio wait whose chunk is not done when its spin ends sleeps on the chunk's semaphore,
+// outside the scope (#302): worker execution at a ratio of 0.5 under driver_wait BLOCKING, four
+// hops per call (the wait's share is 21 ms), on an engine whose gate holds every inference (the
+// session's latency is 0: each call needs the chunks it forms itself). Before each call nothing is
+// in flight and the gate is closed; a second thread opens it once a chunk's semaphore counts a
+// wait, or once the call returned without one. No chunk of the call can be done before the gate
+// opens, so its wait cannot end in the spin, and every call slept on a chunk's semaphore (unless
+// the deadline passed inside the spin, 21 ms after the call began: not on a machine that runs the
+// suite). The calls took the ratio's wait and polled no word; under RealtimeSanitizer the whole
+// entry but that wait is inside the scope, and nothing is reported. drive_every_shape says nothing
+// of whether a run's BLOCKING waits sleep (the pass-through takes no time); this case does.
+TEST(AbiExecution, ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope) {
+    ASSERT_TRUE(anira_test::fresh_core());
     const Context context(2);
     const anira_test::RealtimeEngine engine;
     anira_test::PhaseCounts counts;
     anira::Pipeline pipeline;
     anira_test::add_engine(pipeline.native(), engine.engine());
     anira_test::RunHandler handler(context, pipeline, anira_test::k_realtime_engine_id, counts);
-    for (const anira_wait_strategy wait : {ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}) {
-        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "driver_wait blocking" : "driver_wait spin");
-        take_the_run(
-            handler,
-            {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.5, .m_driver_wait = wait});
+    constexpr int k_hops = 4;
+    constexpr size_t k_call_block = k_hops * k_block;
+    const anira_test::BlockShape four_hops{.m_name = "four hops",
+                                           .m_min = k_call_block,
+                                           .m_max = k_call_block,
+                                           .m_blocks = {k_call_block}};
+    ASSERT_EQ(handler.prepare(anira_test::run_contract(four_hops,
+                                                       {.m_execution = ANIRA_EXECUTION_WORKER,
+                                                        .m_driver_ratio = 0.5,
+                                                        .m_driver_wait = ANIRA_WAIT_BLOCKING,
+                                                        .m_budget_ms = 1.0})),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U)
+        << "a call would need a chunk of an earlier call, done before it waits";
+    const std::shared_ptr<anira::SessionElement> session =
+        anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    if (session->m_hard.m_driver_wait != ANIRA_WAIT_BLOCKING) {
+        GTEST_SKIP() << "the prepare resolved BLOCKING to SPIN_BACKOFF: the driver thread may not "
+                        "block here (WebAssembly)";
     }
-    EXPECT_GT(engine.m_calls.load(), 0);
+    const uint64_t ratio_waits = handler.m_handler->m_manager->ratio_waits();
+    const uint32_t polls = anira::CompletionWord::polls();
+    std::vector<float> block(k_call_block, 0.25F);
+    const std::array<float*, 1> planes{block.data()};
+    const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+    constexpr int k_calls = 32;
+    for (int call = 0; call < k_calls; ++call) {
+        SCOPED_TRACE(call);
+        const int exits = engine.m_exits.load();
+        const uint32_t sleeps = anira_test::semaphore_waits(*session);
+        engine.close_gate();
+        std::atomic<bool> returned{false};
+        std::thread opener([&] {
+            while (!returned.load() && anira_test::semaphore_waits(*session) == sleeps) {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+            engine.open_gate();
+        });
+        size_t delivered = 0;
+        const anira_status status =
+            anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+        returned.store(true);
+        opener.join();
+        EXPECT_FALSE(ANIRA_FAILED(status)) << status;
+        EXPECT_GT(anira_test::semaphore_waits(*session), sleeps)
+            << "the call's BLOCKING wait did not sleep on a chunk's semaphore";
+        // Nothing in flight before the next call: its four inferences left the engine.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (engine.m_exits.load() < exits + k_hops &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        ASSERT_GE(engine.m_exits.load(), exits + k_hops) << "the call's inferences never ran";
+    }
+    EXPECT_EQ(engine.m_gate_timeouts.load(), 0);
+    EXPECT_EQ(handler.m_handler->m_manager->ratio_waits() - ratio_waits,
+              static_cast<uint64_t>(k_calls))
+        << "a call did not take the ratio's wait";
+    EXPECT_EQ(anira::CompletionWord::polls(), polls) << "a blocking wait polled";
+}
+
+// The default pool waits for work by ANIRA_WAIT_BLOCKING (natively, #302): an idle inference
+// thread spins briefly and then sleeps on the job queue's semaphore, and the submit that hands it
+// a job wakes it, a system call on the driver thread inside the ordinary entry. The wake alone
+// runs outside RealtimeSanitizer's scope (detail::JobQueue::wake), as the ratio's wait does; the
+// add to the count before it and the rest of the call stay inside. Every call here
+// is made while the pool's one thread sleeps there (Core::num_queue_sleepers), so every submit
+// wakes it: on an RTSan build a wake inside the scope ends the process. Worker execution at a
+// driver ratio of 0, whose entries never wait.
+TEST(AbiExecution, ASubmitWakesASleepingInferenceThreadOutsideTheScope) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(1);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context,
+                                   pipeline,
+                                   anira_test::k_realtime_engine_id,
+                                   counts,
+                                   /*with_state=*/false);
+    const anira_test::BlockShape one_hop{.m_name = "one hop",
+                                         .m_min = k_block,
+                                         .m_max = k_block,
+                                         .m_blocks = {k_block}};
+    ASSERT_EQ(handler.prepare(anira_test::run_contract(
+                  one_hop,
+                  {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.0})),
+              ANIRA_OK)
+        << handler.m_err.message;
+    if (anira_test::k_default_wait != ANIRA_WAIT_BLOCKING) {
+        GTEST_SKIP() << "no inference thread sleeps on the job queue here (WebAssembly)";
+    }
+    const auto until = [](const auto& condition) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (!condition()) {
+            if (std::chrono::steady_clock::now() > deadline) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return true;
+    };
+    std::vector<float> block(k_block, 0.25F);
+    const std::array<float*, 1> planes{block.data()};
+    const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+    const int ran = engine.m_calls.load();
+    constexpr int k_calls = 16;
+    for (int call = 0; call < k_calls; ++call) {
+        SCOPED_TRACE(call);
+        ASSERT_TRUE(until([] { return anira::Core::num_queue_sleepers() == 1U; }))
+            << "the idle inference thread never slept on the job queue";
+        size_t delivered = 0;
+        const anira_status status =
+            anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+        EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
+        ASSERT_TRUE(until([&] { return engine.m_calls.load() > ran + call; }))
+            << "the woken thread never ran the call's inference";
+    }
+}
+
+// A call that forms several chunks wakes the inference threads asleep on the job queue once, not
+// once per chunk (#302): each job is counted at once and the call wakes behind its formation loop
+// (detail::JobQueue::try_enqueue_unwoken, wake). A wake per job would call the kernel again for a
+// thread the first wake woke already, since a woken thread deregisters only once it runs. The
+// pool's one thread sleeps before every call of four hops; a call makes one wake call, or none
+// where the thread's slice ended during the call and it took the jobs awake.
+TEST(AbiExecution, ACallOfSeveralChunksWakesTheSleepersOnce) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(1);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context,
+                                   pipeline,
+                                   anira_test::k_realtime_engine_id,
+                                   counts,
+                                   /*with_state=*/false);
+    constexpr uint32_t k_hops = 4;
+    const anira_test::BlockShape four_hops{.m_name = "four hops",
+                                           .m_min = k_hops * k_block,
+                                           .m_max = k_hops * k_block,
+                                           .m_blocks = {k_hops * k_block}};
+    ASSERT_EQ(handler.prepare(anira_test::run_contract(
+                  four_hops,
+                  {.m_execution = ANIRA_EXECUTION_WORKER, .m_driver_ratio = 0.0})),
+              ANIRA_OK)
+        << handler.m_err.message;
+    if (anira_test::k_default_wait != ANIRA_WAIT_BLOCKING) {
+        GTEST_SKIP() << "no inference thread sleeps on the job queue here (WebAssembly)";
+    }
+    const auto until = [](const auto& condition) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (!condition()) {
+            if (std::chrono::steady_clock::now() > deadline) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return true;
+    };
+    std::vector<float> block(size_t{k_hops} * k_block, 0.25F);
+    const std::array<float*, 1> planes{block.data()};
+    const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+    const int ran = engine.m_calls.load();
+    uint32_t woken = 0;
+    constexpr int k_calls = 16;
+    for (int call = 0; call < k_calls; ++call) {
+        SCOPED_TRACE(call);
+        ASSERT_TRUE(until([] { return anira::Core::num_queue_sleepers() == 1U; }))
+            << "the idle inference thread never slept on the job queue";
+        const uint32_t before = anira::Core::num_queue_wake_calls();
+        size_t delivered = 0;
+        const anira_status status =
+            anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+        EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
+        const uint32_t wakes = anira::Core::num_queue_wake_calls() - before;
+        EXPECT_LE(wakes, 1U) << "a wake per chunk";
+        woken += wakes;
+        ASSERT_TRUE(until([&] {
+            return engine.m_calls.load() >= ran + (call + 1) * static_cast<int>(k_hops);
+        })) << "the woken thread never ran the call's inferences";
+    }
+    EXPECT_GE(woken, 1U) << "no call woke the sleeping thread";
+}
+
+// A hybrid call's tickets wake the inference threads asleep on the job queue once, as a worker
+// call's jobs do (#302): each ticket is counted at once and the call wakes behind its loop
+// (Core::enqueue_tickets). The pool's three threads sleep before every call of four hops, whose
+// three tickets would otherwise wake them three times, once per ticket. A call makes one wake
+// call, or none where every thread's slice ended during the call.
+TEST(AbiExecution, AHybridCallsTicketsWakeTheSleepersOnce) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    constexpr uint32_t k_threads = 3;
+    const Context context(k_threads);
+    const anira_test::RealtimeEngine engine;
+    anira_test::PhaseCounts counts;
+    anira::Pipeline pipeline;
+    anira_test::add_engine(pipeline.native(), engine.engine());
+    anira_test::RunHandler handler(context,
+                                   pipeline,
+                                   anira_test::k_realtime_engine_id,
+                                   counts,
+                                   /*with_state=*/false);
+    constexpr uint32_t k_hops = 4;
+    const anira_test::BlockShape four_hops{.m_name = "four hops",
+                                           .m_min = k_hops * k_block,
+                                           .m_max = k_hops * k_block,
+                                           .m_blocks = {k_hops * k_block}};
+    ASSERT_EQ(handler.prepare(anira_test::run_contract(
+                  four_hops,
+                  {.m_execution = ANIRA_EXECUTION_HYBRID, .m_driver_ratio = 0.0})),
+              ANIRA_OK)
+        << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+    if (anira_test::k_default_wait != ANIRA_WAIT_BLOCKING) {
+        GTEST_SKIP() << "no inference thread sleeps on the job queue here (WebAssembly)";
+    }
+    const auto until = [](const auto& condition) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+        while (!condition()) {
+            if (std::chrono::steady_clock::now() > deadline) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return true;
+    };
+    std::vector<float> block(size_t{k_hops} * k_block, 0.25F);
+    const std::array<float*, 1> planes{block.data()};
+    const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
+    const uint64_t tickets = anira::scheduler::InferenceThread::num_tickets_served() +
+                             anira::scheduler::InferenceThread::num_tickets_dropped();
+    uint32_t woken = 0;
+    constexpr int k_calls = 16;
+    for (int call = 0; call < k_calls; ++call) {
+        SCOPED_TRACE(call);
+        ASSERT_TRUE(until([] { return anira::Core::num_queue_sleepers() == k_threads; }))
+            << "the idle inference threads never all slept on the job queue";
+        const uint32_t before = anira::Core::num_queue_wake_calls();
+        size_t delivered = 0;
+        const anira_status status =
+            anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
+        EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
+        const uint32_t wakes = anira::Core::num_queue_wake_calls() - before;
+        EXPECT_LE(wakes, 1U) << "a wake per ticket";
+        woken += wakes;
+        // Every ticket of the call is taken (served, or dropped for a chunk the driver thread
+        // claimed first) before the threads are asked to sleep again.
+        ASSERT_TRUE(until([&] {
+            return anira::scheduler::InferenceThread::num_tickets_served() +
+                       anira::scheduler::InferenceThread::num_tickets_dropped() >=
+                   tickets + static_cast<uint64_t>(call + 1) * (k_hops - 1);
+        })) << "the woken threads never took the call's tickets";
+    }
+    EXPECT_GE(woken, 1U) << "no call woke the sleeping threads";
 }
 
 // Hybrid execution (#260) is inside the scope up to its wait: the run without the State pair (a

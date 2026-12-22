@@ -392,6 +392,29 @@ public:
     static bool has_core();
 
     /**
+     * @brief How many inference threads sleep on the job queue's semaphore now
+     *
+     * The threads of an ANIRA_WAIT_BLOCKING pool past their spin (detail::JobQueue::sleepers):
+     * the ones a submit wakes, with a system call on the submitting thread. 0 without a core,
+     * under ANIRA_WAIT_SPIN_BACKOFF and on WebAssembly. Diagnostic; used by the tests.
+     *
+     * @return The sleepers, a relaxed snapshot
+     */
+    static uint32_t num_queue_sleepers();
+
+    /**
+     * @brief How many wakes of the job queue's sleepers called into the kernel so far
+     *
+     * One per call of the driver thread that enqueued jobs while an inference thread slept on
+     * the queue (detail::JobQueue::wake), one per other enqueue that found a sleeper. Counted in a
+     * build with tests (ANIRA_TEST_SEAMS); 0 in any other, without a core and on WebAssembly.
+     * Diagnostic; used by the tests.
+     *
+     * @return The wakes, a relaxed snapshot, wrapping
+     */
+    static uint32_t num_queue_wake_calls();
+
+    /**
      * @brief The core's engine object of a built-in engine of this build, one per engine
      * while anything holds it
      *
@@ -777,8 +800,10 @@ public:
      * not run it), for which no wait starts (Deadline). Otherwise it kicks a gated session's
      * dispatch chain (no submission comes while this thread waits) and waits by the handler's
      * driver_wait as the prepare resolved it (the session's contract): the one place the driver
-     * thread's primitive is chosen. ANIRA_WAIT_BLOCKING sleeps on the chunk's semaphore
-     * (CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
+     * thread's primitive is chosen. ANIRA_WAIT_BLOCKING spins on the word through the backoff
+     * schedule's immediate and paused looks and then sleeps on the chunk's semaphore
+     * (detail::spin_then_block, the inference threads' wait for work too;
+     * CompletionWord::wait_until, which touches the semaphore only as the chunk's registered
      * waiter), in slices of at most k_wait_slice; ANIRA_WAIT_SPIN_BACKOFF polls the word with
      * the backoff, every sleep no longer than the time the deadline leaves
      * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for; on Windows on the
@@ -796,8 +821,9 @@ public:
      * any other point waits until it passes (one in the past reads the word once more)
      * @param waiter Whose wait (Waiter): what no inference thread in a loop means, and whether
      * the wait is outside RealtimeSanitizer's scope
-     * @param schedule The backoff of a SPIN_BACKOFF wait: the library's (every caller in the
-     * library); another one is the seam of anira_backoff_probe, which measures this wait
+     * @param schedule The backoff of a SPIN_BACKOFF wait, and whose spin a BLOCKING wait spins
+     * before it sleeps: the library's (every caller in the library); another one is the seam of
+     * anira_backoff_probe, which measures this wait
      * @return Done, Deadline (not done at the deadline), or NoThread (an Explicit wait only)
      *
      * @note Not real-time safe for as long as it waits. A DriverRatio wait runs outside
@@ -1229,12 +1255,16 @@ private:
      *
      * @param session Shared pointer to the session to preprocess
      * @param plans The published plan table the chunk is stamped from (new_data_submitted's)
+     * @param unwoken The jobs the call enqueued without a wake so far, which the chunk's job adds
+     * to when it goes into the inference queue (enqueue_inference_or_drop): the call wakes the
+     * threads asleep there once, for all of them, after its formation loop
      * @return The chunk formed (completed as zeros already when its pre_process failed), or
      * nullptr when no struct of the pool is free
      */
     static SessionElement::ThreadSafeStruct* pre_process(
         const std::shared_ptr<SessionElement>& session,
-        const SessionElement::PlanTable& plans);
+        const SessionElement::PlanTable& plans,
+        size_t& unwoken);
 
     /**
      * @brief The batch runner: the inferences of the chunks one call formed, on the driver
@@ -1281,16 +1311,17 @@ private:
      * For each of the call's chunks 1 to count - 1 that is UNCLAIMED, a ticket
      * (InferenceData::Ticket: the chunk's plan slot, entry and claim sequence) into the inference
      * queue through the session's producer token, counted on the slot and on the session's
-     * active inferences before the enqueue, as a job is; one notify_work behind them. No
+     * active inferences before the enqueue, as a job is; one wake and one notify_work behind
+     * them. No
      * precedence: a ticket waits in the queue's order behind other handlers' jobs. A ticket the
      * reservation has no room for is not enqueued (its counts go back), and its chunk and every
      * later one stay the driver thread's. An inference thread serves a ticket only when it can
      * start at once (InferenceThread, on a free shared slot with nobody waiting), else drops it.
      *
-     * Driver thread, before its claims (run_batch()). Wait-free: the counts, a try_enqueue that
-     * never allocates, and a semaphore signal, which may enter the kernel when an inference
-     * thread is parked on the queue under the context's ANIRA_WAIT_BLOCKING, as every worker
-     * submit does.
+     * Driver thread, before its claims (run_batch()). Wait-free: the counts, enqueues that never
+     * allocate, and one wake for all the tickets (detail::JobQueue::wake), which enters the
+     * kernel once when an inference thread sleeps on the queue under the context's
+     * ANIRA_WAIT_BLOCKING, as a worker call's submit does, outside RealtimeSanitizer's scope.
      *
      * @param session The hybrid session, on the driver thread
      * @param count The chunks the call formed (SessionElement::m_batch's first entries)
@@ -1397,11 +1428,16 @@ private:
      *
      * @param session Shared pointer to the session that owns the task
      * @param thread_safe_struct The prepared task to enqueue
+     * @param unwoken Null: the enqueue wakes a thread asleep on the queue. Otherwise the jobs the
+     * caller enqueued without a wake, which an enqueued task adds to: the caller wakes once for
+     * all of them (detail::JobQueue::wake), one wake per call of the driver thread (one system
+     * call; on Apple platforms one semaphore_signal per thread woken)
      * @return True if the task was enqueued, false if it was dropped
      */
     static bool enqueue_inference_or_drop(
         const std::shared_ptr<SessionElement>& session,
-        const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct);
+        const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct,
+        size_t* unwoken = nullptr);
 
     /**
      * @brief Performs postprocessing for a session

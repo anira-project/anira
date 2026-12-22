@@ -18,6 +18,7 @@
 namespace {
 
 using anira::detail::BasicNativeSemaphore;
+using anira::detail::DeadlineAccuracy;
 using anira::detail::KernelWait;
 using anira::detail::KernelWaitEnd;
 using anira::detail::NativeSemaphore;
@@ -31,32 +32,41 @@ constexpr auto k_woken_within = std::chrono::seconds(5);
 // How long a test lets its waiters fall asleep in the kernel.
 constexpr auto k_fall_asleep = std::chrono::milliseconds(20);
 
-// The real kernel wait, counting the wakes and the waits.
+// The real kernel wait, counting the wakes (the calls, and the waiters they were for) and the
+// waits.
 class CountingKernel {
 public:
-    void wake_one(std::atomic<uint32_t>& word) noexcept {
-        m_wakes.fetch_add(1);
-        m_kernel.wake_one(word);
+    void wake(std::atomic<uint32_t>& word, uint32_t count) noexcept {
+        m_wake_calls.fetch_add(1);
+        m_wakes.fetch_add(count);
+        m_kernel.wake(word, count);
     }
-    KernelWaitEnd wait(std::atomic<uint32_t>& word, const Clock::time_point* until) noexcept {
+    KernelWaitEnd wait(std::atomic<uint32_t>& word,
+                       const Clock::time_point* until,
+                       DeadlineAccuracy accuracy) noexcept {
         m_waits.fetch_add(1);
-        return m_kernel.wait(word, until);
+        return m_kernel.wait(word, until, accuracy);
     }
+    /// The waiters the wakes were for, summed.
     [[nodiscard]] uint32_t wakes() const noexcept { return m_wakes.load(); }
+    /// The calls into the kernel to wake.
+    [[nodiscard]] uint32_t wake_calls() const noexcept { return m_wake_calls.load(); }
     [[nodiscard]] uint32_t waits() const noexcept { return m_waits.load(); }
 
 private:
     KernelWait m_kernel;
     std::atomic<uint32_t> m_wakes{0};
+    std::atomic<uint32_t> m_wake_calls{0};
     std::atomic<uint32_t> m_waits{0};
 };
 
 // A kernel that refuses every wait (as a futex a seccomp filter forbids), counting them.
 class RefusingKernel {
 public:
-    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept {}
+    void wake(std::atomic<uint32_t>& /*word*/, uint32_t /*count*/) noexcept {}
     KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/,
-                       const Clock::time_point* /*until*/) noexcept {
+                       const Clock::time_point* /*until*/,
+                       DeadlineAccuracy /*accuracy*/) noexcept {
         m_waits.fetch_add(1);
         return KernelWaitEnd::Refused;
     }
@@ -70,9 +80,10 @@ private:
 class UnavailableKernel {
 public:
     UnavailableKernel() { throw std::bad_alloc(); }
-    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept {}
+    void wake(std::atomic<uint32_t>& /*word*/, uint32_t /*count*/) noexcept {}
     KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/,
-                       const Clock::time_point* /*until*/) noexcept {
+                       const Clock::time_point* /*until*/,
+                       DeadlineAccuracy /*accuracy*/) noexcept {
         return KernelWaitEnd::Refused;
     }
 };
@@ -83,13 +94,14 @@ public:
 // hands out its kernel as const (kernel()).
 class SteppedKernel {
 public:
-    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept {
+    void wake(std::atomic<uint32_t>& /*word*/, uint32_t /*count*/) noexcept {
         m_wake_entered.store(true);
         while (!m_wake_may_go.load()) { std::this_thread::yield(); }
         m_wakes.fetch_add(1);
     }
     KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/,
-                       const Clock::time_point* /*until*/) noexcept {
+                       const Clock::time_point* /*until*/,
+                       DeadlineAccuracy /*accuracy*/) noexcept {
         m_waits.fetch_add(1);
         while (!m_timer_fired.load()) { std::this_thread::yield(); }
         return KernelWaitEnd::Returned;
@@ -221,6 +233,118 @@ TEST(NativeSemaphoreTest, TwoWaitersTakeTwoReleases) {
 
     EXPECT_FALSE(sem.try_acquire());
     EXPECT_EQ(sem.kernel().wakes(), 2U);
+    EXPECT_EQ(sem.waiters(), 0U);
+}
+
+// A release of several units adds them at once and wakes one sleeper per unit, no more than are
+// registered, in one call into the kernel (#302: the job queue's bulk enqueue releases its count
+// once): three waiters asleep without a deadline, a release of 2 wakes two of them with one
+// system call, a release of 5 the third with one more, and four units stay for later acquires.
+// A release of 0 does nothing.
+TEST(NativeSemaphoreTest, AReleaseOfSeveralUnitsWakesOneSleeperPerUnit) {
+    CountingSemaphore sem{0};
+    std::atomic<int> acquired{0};
+    std::vector<std::thread> waiters;
+    waiters.reserve(3);
+    for (int i = 0; i < 3; ++i) {
+        waiters.emplace_back([&] {
+            sem.acquire();
+            acquired.fetch_add(1);
+        });
+    }
+    until_waiters_sleep(sem, 3);
+    sem.release(0);
+    EXPECT_EQ(sem.kernel().wakes(), 0U);
+    sem.release(2);
+    while (acquired.load() < 2) { std::this_thread::yield(); }
+    EXPECT_EQ(sem.kernel().wakes(), 2U) << "one wake per unit";
+    EXPECT_EQ(sem.kernel().wake_calls(), 1U) << "in one call";
+    until_waiters_sleep(sem, 1);
+    EXPECT_EQ(acquired.load(), 2) << "two units, two waiters";
+    sem.release(5);
+    for (std::thread& waiter : waiters) { waiter.join(); }
+    EXPECT_EQ(sem.kernel().wakes(), 3U) << "no more wakes than registered waiters";
+    EXPECT_EQ(sem.kernel().wake_calls(), 2U);
+    EXPECT_EQ(sem.wake_calls(), 2U) << "the seam counts the calls";
+    EXPECT_EQ(sem.waiters(), 0U);
+    int left = 0;
+    while (sem.try_acquire()) { ++left; }
+    EXPECT_EQ(left, 4);
+}
+
+// Units added one at a time (add) wake nobody, and the wake owed for them is one call for the
+// sleeper (#302: a call of the driver thread that forms several jobs): a sleeper takes one of
+// the units at once once woken, the others wait for later acquires.
+TEST(NativeSemaphoreTest, AddedUnitsOweOneWakeForTheirSleepers) {
+    CountingSemaphore sem{0};
+    std::atomic<bool> acquired{false};
+    std::thread waiter([&] {
+        sem.acquire();
+        acquired.store(true);
+    });
+    until_waiters_sleep(sem, 1);
+    sem.add(1);
+    sem.add(1);
+    sem.add(1);
+    EXPECT_EQ(sem.kernel().wake_calls(), 0U) << "an add wakes nobody";
+    EXPECT_TRUE(sem.wake(3));
+    waiter.join();
+    EXPECT_TRUE(acquired.load());
+    EXPECT_EQ(sem.kernel().wake_calls(), 1U);
+    EXPECT_EQ(sem.kernel().wakes(), 1U) << "one sleeper, one woken";
+    EXPECT_FALSE(sem.wake(2)) << "nobody sleeps: no call";
+    EXPECT_EQ(sem.kernel().wake_calls(), 1U);
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_FALSE(sem.try_acquire());
+}
+
+// Without a waiter a release of several units makes no system call either.
+TEST(NativeSemaphoreTest, AReleaseOfSeveralUnitsWithoutAWaiterMakesNoSystemCall) {
+    CountingSemaphore sem{0};
+    sem.release(3);
+    EXPECT_EQ(sem.kernel().wakes(), 0U);
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_TRUE(sem.try_acquire());
+    EXPECT_FALSE(sem.try_acquire());
+}
+
+// A loose deadline (an idle inference thread's slice) ends no earlier than the deadline, and a
+// release still wakes its waiter at once, on the real kernel wait.
+TEST(NativeSemaphoreTest, ALooseDeadlineEndsNoEarlierAndAReleaseWakesItAtOnce) {
+    NativeSemaphore sem{0};
+    const auto deadline = Clock::now() + std::chrono::milliseconds(2);
+    EXPECT_FALSE(sem.try_acquire_until(deadline, DeadlineAccuracy::Loose));
+    EXPECT_GE(Clock::now(), deadline);
+    EXPECT_EQ(sem.waiters(), 0U);
+
+    const auto start = Clock::now();
+    bool acquired = false;
+    std::thread waiter(
+        [&] { acquired = sem.try_acquire_until(start + k_far, DeadlineAccuracy::Loose); });
+    until_waiters_sleep(sem, 1);
+    sem.release();
+    waiter.join();
+    EXPECT_TRUE(acquired);
+    EXPECT_LT(Clock::now() - start, k_woken_within);
+}
+
+// A loose wait longer than a second ends at its deadline and no earlier: on Apple platforms its
+// one sleep's timeout carries whole seconds (mach_timespec_t's tv_sec) beside the nanoseconds.
+// Apple platforms alone: the other kernels keep a loose deadline as a tight one.
+TEST(NativeSemaphoreTest, ALooseWaitLongerThanASecondEndsAtItsDeadline) {
+#if !defined(__APPLE__)
+    GTEST_SKIP() << "the seconds of a Mach timeout: Apple platforms only";
+#endif
+    NativeSemaphore sem{0};
+    const auto start = Clock::now();
+    const auto deadline = start + std::chrono::milliseconds(1100);
+    EXPECT_FALSE(sem.try_acquire_until(deadline, DeadlineAccuracy::Loose));
+    const auto end = Clock::now();
+    EXPECT_GE(end, deadline);
+    // The kernel coalesces a long timeout (milliseconds late); a second off is a broken timeout.
+    EXPECT_LT(end - deadline, std::chrono::milliseconds(500));
     EXPECT_EQ(sem.waiters(), 0U);
 }
 

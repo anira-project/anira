@@ -613,17 +613,24 @@ TEST(AbiCxx, ContextConfigSettersLandInTheHandle) {
     ContextConfig context;
     const anira_context_config& defaults = *context.native();
     EXPECT_EQ(defaults.m_num_threads, ANIRA_THREADS_AUTO);
-    EXPECT_EQ(defaults.m_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(defaults.m_wait, ANIRA_WAIT_BLOCKING) << "the native default (#302)";
     EXPECT_EQ(defaults.m_log_level, ANIRA_LOG_WARNING);
     EXPECT_FALSE(context.upgraded());
 
-    context.threads(2, ANIRA_WAIT_BLOCKING)
+    // threads() without a strategy sets the platform's default, BLOCKING natively.
+    context.threads(4, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    context.threads(3);
+    EXPECT_EQ(context.native()->m_num_threads, 3u);
+    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_BLOCKING) << "the default argument";
+
+    context.threads(2, ANIRA_WAIT_SPIN_BACKOFF)
         .log_level(ANIRA_LOG_ERROR)
         .log_drain(ANIRA_LOG_DRAIN_MANUAL, 25)
         .log_queue_capacity(1024);
     const anira_context_config& fields = *context.native();
     EXPECT_EQ(fields.m_num_threads, 2u);
-    EXPECT_EQ(fields.m_wait, ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(fields.m_wait, ANIRA_WAIT_SPIN_BACKOFF);
     EXPECT_EQ(fields.m_log_level, ANIRA_LOG_ERROR);
     EXPECT_EQ(fields.m_log_drain, ANIRA_LOG_DRAIN_MANUAL);
     EXPECT_EQ(fields.m_drain_interval_ms, 25u);

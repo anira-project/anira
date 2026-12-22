@@ -1577,15 +1577,16 @@ export class AniraBindings {
    * How the driver thread waits for a result: the ordinary Hard entries under a
    * driver_ratio above 0, the _wait twins, the non-real-time mode of the 2.x class, the
    * warm-up pass of a prepare and of anira_handler_add_variant (on the thread that calls
-   * them). ANIRA_WAIT_BLOCKING: asleep on the chunk's semaphore, which a completion
-   * releases only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling the chunk's
-   * completion word with the backoff the inference threads use, no sleep past the
-   * deadline. A call that does not wait reads the completion words alone under either. A
-   * completion ends a BLOCKING wait at once; a timed one ends as late as the kernel's
-   * timer allows on Linux, Android and Apple platforms (the operating system's own wait:
-   * a futex, a Mach semaphore), and on Windows on a high-resolution timer of the
-   * semaphore's, about half a millisecond past its deadline, where a SPIN_BACKOFF wait
-   * sleeps on its session's (the usage guide lists the measured limits). Default
+   * them). ANIRA_WAIT_BLOCKING: the backoff schedule's immediate and paused looks at the
+   * chunk's completion word (no sleep), then asleep on the chunk's semaphore, which a
+   * completion releases only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling
+   * the chunk's completion word with the backoff the inference threads use, no sleep past
+   * the deadline. A call that does not wait reads the completion words alone under
+   * either. A completion ends a BLOCKING wait at once; a timed one ends as late as the
+   * kernel's timer allows on Linux, Android and Apple platforms (the operating system's
+   * own wait: a futex, a Mach semaphore), and on Windows on a high-resolution timer of
+   * the semaphore's, about half a millisecond past its deadline, where a SPIN_BACKOFF
+   * wait sleeps on its session's (the usage guide lists the measured limits). Default
    * BLOCKING; SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet,
    * the page's main thread) may not block: there a BLOCKING that is set resolves to
    * SPIN_BACKOFF when the handler is prepared, with an Info record, and a wait spins
@@ -2002,8 +2003,9 @@ export class AniraBindings {
 
   /**
    * Creates a context config with the defaults: ANIRA_THREADS_AUTO threads that wait for
-   * work by SPIN_BACKOFF, log level WARNING, the drain thread every 10 ms, a 512-record
-   * queue, no sink, no device blocks.
+   * work by the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly), log
+   * level WARNING, the drain thread every 10 ms, a 512-record queue, no sink, no device
+   * blocks.
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -2037,8 +2039,10 @@ export class AniraBindings {
    * @param config The config.
    * @param num_threads Pool size; ANIRA_THREADS_AUTO = the library default, 0 = bring
    *   your own threads.
-   * @param wait How an idle inference thread waits for work: SPIN_BACKOFF (default) or
-   *   BLOCKING.
+   * @param wait How an idle inference thread waits for work: BLOCKING (the default
+   *   natively; a call that submits inferences wakes the threads asleep on the job queue
+   *   once, a system call on the driver thread) or SPIN_BACKOFF (the default on
+   *   WebAssembly; a submit signals nothing).
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown wait strategy. A
    *   failed status throws an AniraError.
    * Thread: [main-thread]
@@ -3469,7 +3473,9 @@ export class AniraBindings {
    * Loads a context config from JSON text (section 8.2). Device blocks in JSON imply
    * ANIRA_OWNERSHIP_OWNED; borrowed handles are code-only and patched afterwards with the
    * device setters. A version 2 document is upgraded (context_config; the bare log_level
-   * key becomes log.level) and returns ANIRA_SUCCESS_UPGRADED.
+   * key becomes log.level; one that names no wait_strategy keeps 2.x's default,
+   * spin_backoff, where a version 3 file reads the platform's) and returns
+   * ANIRA_SUCCESS_UPGRADED.
    *
    * @param utf8 The document text (a v3 context file, or a v2 document with a
    *   context_config root).
@@ -4446,8 +4452,9 @@ export class AniraBindings {
    * here and kept while a context or a handler's session lives (natively the pool starts
    * at a session's prepare); a Worker enters its loop only once the main thread yields,
    * which a prepare that warms up needs (anira_em_inference_threads_in_loop,
-   * Context.ready() of the web package); ANIRA_WAIT_BLOCKING and ANIRA_LOG_DRAIN_THREAD
-   * are coerced to SPIN_BACKOFF and MANUAL with a warning.
+   * Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the
+   * default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF
+   * and MANUAL with a warning.
    *
    * @param config The context config; copied, destroyable right after.
    * @returns What the entry writes to out. A failed status throws an AniraError with the
@@ -6687,9 +6694,17 @@ export class AniraBindings {
    * over all of them (anira_handler_process_multi); separate single-slot calls per stream
    * keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the
    * anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other
-   * call by the block the last anchored call moved. The wait: at a resolved driver_ratio
-   * of 0 (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0
-   * under worker execution) the call never waits and reads no clock. Above 0, a call that
+   * call by the block the last anchored call moved. The submit: a call that submits
+   * inferences to the inference threads (worker execution, a hybrid call's shared chunks)
+   * wakes the threads asleep on the context's job queue once, for all of them, under the
+   * pool's ANIRA_WAIT_BLOCKING (the context's default natively,
+   * anira_context_config_set_threads): a system call on the driver thread while an
+   * inference thread sleeps there (on Apple platforms one semaphore_signal per thread
+   * woken), made outside RealtimeSanitizer's scope (the wake alone); under
+   * ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no
+   * system call. The wait: at a resolved driver_ratio of 0
+   * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
+   * worker execution) the call never waits and reads no clock. Above 0, a call that
    * requests a Streamed output (shape[1] of out above 0) waits for its block from the
    * call's start, at most the ratio's share of the call's block's period (shape[1] of the
    * anchored tensor at the contract's host_rate; a call that does not carry the anchored
@@ -6699,25 +6714,25 @@ export class AniraBindings {
    * that wait, so a block the inference completes within it is delivered and not missed.
    * The wait follows the chunks' completion words by the contract's driver_wait
    * (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the
-   * wait alone; the non-real-time mode's wait is not exempt), and is bounded by its
-   * deadline whether or not an inference thread is inside its loop: a host thread that
-   * lends itself through anira_inference_thread_execute may complete the block meanwhile
-   * (on a context that starts no inference threads of its own anira_handler_prepare logs
-   * a Warning for a ratio above 0). Each handler's ratio is its own: several handlers on
-   * one driver thread may each spend their share of every block. The entry stays
-   * ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of that share of
-   * each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE) never waits: the
-   * call runs the inferences it completes on the handler's own executor, after every
-   * pre_process of the call and before it collects, so the block it pops is its own
-   * inferences' and nothing it does reads a clock on success; it takes their time on the
-   * host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler
-   * (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks
-   * to the inference threads; at a driver_ratio above 0 a call whose block is not
-   * deliverable then waits for the chunks it needs, from its start, at most the ratio's
-   * share of its block's period, by the block rule and the contract's driver_wait,
-   * outside RealtimeSanitizer's scope, and only where a wait can come (a chunk of an
-   * earlier call in flight, or chunks this call shared): a call that runs everything
-   * itself reads no clock.
+   * wait alone, and the submit's wake below; the non-real-time mode's wait is not
+   * exempt), and is bounded by its deadline whether or not an inference thread is inside
+   * its loop: a host thread that lends itself through anira_inference_thread_execute may
+   * complete the block meanwhile (on a context that starts no inference threads of its
+   * own anira_handler_prepare logs a Warning for a ratio above 0). Each handler's ratio
+   * is its own: several handlers on one driver thread may each spend their share of every
+   * block. The entry stays ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a
+   * wait of that share of each block on its thread. An inline handler
+   * (ANIRA_EXECUTION_INLINE) never waits: the call runs the inferences it completes on
+   * the handler's own executor, after every pre_process of the call and before it
+   * collects, so the block it pops is its own inferences' and nothing it does reads a
+   * clock on success; it takes their time on the host's thread instead (the plan's
+   * verdict, anira_rt_verdict). A hybrid handler (ANIRA_EXECUTION_HYBRID) runs its share
+   * the same way and hands a call's other chunks to the inference threads; at a
+   * driver_ratio above 0 a call whose block is not deliverable then waits for the chunks
+   * it needs, from its start, at most the ratio's share of its block's period, by the
+   * block rule and the contract's driver_wait, outside RealtimeSanitizer's scope, and
+   * only where a wait can come (a chunk of an earlier call in flight, or chunks this call
+   * shared): a call that runs everything itself reads no clock.
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot: a host tensor of the logical shape [channels,
@@ -6846,10 +6861,11 @@ export class AniraBindings {
   /**
    * Pushes one block into the input ring of the slot and submits the inferences that are
    * due; nothing is popped (anira_handler_pop_data). Never waits, whatever the
-   * driver_ratio: a later call collects the inferences. Accepts a planar tensor. A Static
-   * slot is refused (its single form is anira_handler_set_static_input) and so is a State
-   * slot, which no Hard entry carries, so a generator (no streamed input) has no slot
-   * this entry takes.
+   * driver_ratio: a later call collects the inferences. The submit wakes a sleeping
+   * inference thread as anira_handler_process's does (a system call under the pool's
+   * ANIRA_WAIT_BLOCKING). Accepts a planar tensor. A Static slot is refused (its single
+   * form is anira_handler_set_static_input) and so is a State slot, which no Hard entry
+   * carries, so a generator (no streamed input) has no slot this entry takes.
    *
    * @param handler The handler.
    * @param in_ The input block of the slot, as in anira_handler_process.
@@ -6896,14 +6912,15 @@ export class AniraBindings {
 
   /**
    * Collects the completed inferences and pops one block from the output ring of the
-   * slot; on a generator the request also pulls the next inference. At a resolved
-   * driver_ratio of 0 it never waits and reads no clock; above 0 a request (shape[1]
-   * above 0) waits for its block as anira_handler_process does, at most the ratio's share
-   * of the call's block's period from the call's start: the pop's own request on the
-   * anchored output of a generator, else the block the last push or process carried on
-   * the anchored input (at most host_block_max). Accepts a planar tensor. A missed block
-   * follows the miss policy and returns ANIRA_MISSED, where ANIRA_MISS_BYPASS delivers
-   * zeros (a pop has no input block to pass through).
+   * slot; on a generator the request also pulls the next inference, whose submit wakes a
+   * sleeping inference thread as anira_handler_process's does. At a resolved driver_ratio
+   * of 0 it never waits and reads no clock; above 0 a request (shape[1] above 0) waits
+   * for its block as anira_handler_process does, at most the ratio's share of the call's
+   * block's period from the call's start: the pop's own request on the anchored output of
+   * a generator, else the block the last push or process carried on the anchored input
+   * (at most host_block_max). Accepts a planar tensor. A missed block follows the miss
+   * policy and returns ANIRA_MISSED, where ANIRA_MISS_BYPASS delivers zeros (a pop has no
+   * input block to pass through).
    *
    * @param handler The handler.
    * @param out The output block of the slot, as in anira_handler_process; shape[1] is the
@@ -7211,20 +7228,21 @@ export class AniraBindings {
    * without a Streamed output) waits until the inferences it submitted itself are
    * collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this call's
    * included. Each inference is waited for on its completion word by the contract's
-   * driver_wait (anira_contract_hard_set_driver_wait): asleep on its semaphore under
-   * ANIRA_WAIT_BLOCKING, the native default, or polling the word with a backoff whose
-   * every sleep ends at the deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block
-   * not completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry,
-   * ANIRA_MISSED. Without an inference thread inside its loop
-   * (anira_inference_thread_run_loop, or the core's pool) the call does what the
-   * ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
-   * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
-   * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not
-   * counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from
-   * the driver thread only if the host accepts a wait there; on WebAssembly every wait
-   * spins. Whatever thread calls it is the handler's driver thread for the length of the
-   * call, the wait included: a _wait twin never overlaps another driver-thread entry or
-   * _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
+   * driver_wait (anira_contract_hard_set_driver_wait): the backoff schedule's immediate
+   * and paused looks and then asleep on its semaphore under ANIRA_WAIT_BLOCKING, the
+   * native default, or polling the word with a backoff whose every sleep ends at the
+   * deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the
+   * timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without
+   * an inference thread inside its loop (anira_inference_thread_run_loop, or the core's
+   * pool) the call does what the ANIRA_NONBLOCKING entry does, records
+   * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
+   * leaving during a wait is noticed within 10 ms. A host that pumps
+   * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
+   * entries. Accepts a planar tensor. Legal from the driver thread only if the host
+   * accepts a wait there; on WebAssembly every wait spins. Whatever thread calls it is
+   * the handler's driver thread for the length of the call, the wait included: a _wait
+   * twin never overlaps another driver-thread entry or _wait twin of the same handler
+   * (ANIRA_ERROR_CONCURRENT_CALL).
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot, as in anira_handler_process.

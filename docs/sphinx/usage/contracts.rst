@@ -379,8 +379,9 @@ driver thread and the inference threads:
   ratio's deadline (a finite one by the block rule, ``ANIRA_WAIT_FOREVER`` for every chunk in
   flight).
 - **The threads.** Offering chunks wakes an inference thread asleep on the queue's semaphore under
-  ``ANIRA_WAIT_BLOCKING``: the call then posts that semaphore, a system call on the host's thread,
-  as every worker submission does. The inference threads run at real-time priority (Linux: FIFO
+  ``ANIRA_WAIT_BLOCKING``, the context's default natively: the call then posts that semaphore, a
+  system call on the host's thread, as every worker submission does (``ANIRA_WAIT_SPIN_BACKOFF``
+  posts nothing, :doc:`context`). The inference threads run at real-time priority (Linux: FIFO
   50; macOS and iOS: the time-constraint policy, :ref:`usage-thread-scheduling`): where ``k``
   exceeds the cores the host's audio thread does not need, they can preempt the driver thread
   inside its own call.
@@ -546,7 +547,8 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost
 - **Driver wait** (``driver_wait``, ``hard_driver_wait``; ``"driver_wait"`` in the file:
   ``"blocking"`` or ``"spin_backoff"``): how the driver thread waits for a result, under a driver
   ratio above 0, in a ``_wait`` twin and in the warm-up pass (:ref:`usage-driver-wait`).
-  ``ANIRA_WAIT_BLOCKING``, the default natively, sleeps on the inference's semaphore, in the
+  ``ANIRA_WAIT_BLOCKING``, the default natively, spins through the backoff schedule's immediate
+  and paused looks at the inference's completion word and then sleeps on its semaphore, in the
   operating system's own wait on Linux, Android and Apple platforms (a completion ends it at
   once, the deadline as late as the kernel's timer allows), on Windows on a high-resolution
   timer of the semaphore's, about half a millisecond past its deadline.

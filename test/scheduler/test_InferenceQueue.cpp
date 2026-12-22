@@ -215,7 +215,7 @@ TEST(InferenceQueue, AReservedProducerTakesItsCapacityAtEveryTailOffset) {
                                   size_t{512},
                                   size_t{513}}) {
         InferenceQueue queue(0);
-        moodycamel::ProducerToken token(queue);
+        moodycamel::ProducerToken token = queue.make_producer_token();
         std::atomic<bool> stop{false};
         std::atomic<size_t> taken{0};
         std::vector<std::thread> consumers;
@@ -249,7 +249,7 @@ TEST(InferenceQueue, AReservedProducerTakesItsCapacityAtEveryTailOffset) {
 
         if (capacity < 2) { continue; }
         InferenceQueue short_queue(0);
-        moodycamel::ProducerToken short_token(short_queue);
+        moodycamel::ProducerToken short_token = short_queue.make_producer_token();
         ASSERT_TRUE(detail::reserve_capacity(short_queue, short_token, count - 1, InferenceData{}));
         while (short_queue.try_dequeue(data)) {}
         size_t short_failures = 0;
@@ -801,7 +801,7 @@ private:
 
         std::shared_ptr<SessionElement> m_session;  ///< none once lifted
         InferenceQueue m_queue{0};                  ///< no block in its pool
-        moodycamel::ProducerToken m_no_room{m_queue};
+        moodycamel::ProducerToken m_no_room = m_queue.make_producer_token();
         std::weak_ptr<Chunk> m_lifting;  ///< the control block of lifting()'s pointer
     };
 

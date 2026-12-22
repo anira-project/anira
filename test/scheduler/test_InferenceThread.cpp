@@ -195,14 +195,15 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> run_one_timed_job(
 // ANIRA_WAIT_BLOCKING, 100 us on every platform; worst_pickup_ms gives them in milliseconds, what
 // a session's sizing reads.
 TEST(InferenceThreadTiming, EachWaitStrategyHasItsPickupMargin) {
-    EXPECT_EQ(
-        scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_SPIN_BACKOFF),
-        anira_test::by_pickup(std::chrono::microseconds(100), std::chrono::microseconds(500)));
-    EXPECT_EQ(scheduler::InferenceThread::worst_pickup(ANIRA_WAIT_BLOCKING),
-              std::chrono::microseconds(100));
-    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF),
-                     anira_test::by_pickup(0.1, 0.5));
-    EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_BLOCKING), 0.1);
+    for (const anira_wait_strategy wait : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+        SCOPED_TRACE(wait == ANIRA_WAIT_BLOCKING ? "blocking" : "spin with backoff");
+        EXPECT_EQ(scheduler::InferenceThread::worst_pickup(wait),
+                  anira_test::by_pickup(wait,
+                                        std::chrono::microseconds(100),
+                                        std::chrono::microseconds(500)));
+        EXPECT_DOUBLE_EQ(scheduler::InferenceThread::worst_pickup_ms(wait),
+                         anira_test::by_pickup(wait, 0.1, 0.5));
+    }
 }
 
 // A warm-up pass's job records its time on the inference thread in its chunk (the hooks and the
@@ -518,5 +519,26 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
     ASSERT_GE(engine.m_calls.load(), 1) << "no job ran";
     EXPECT_EQ(engine.m_without_timer.load(), 0);
     if (no_pool) { EXPECT_GE(engine.m_on_caller.load(), 1) << "execute() ran no job"; }
+}
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+// An inference thread under ANIRA_WAIT_BLOCKING sleeps on the queue between jobs and sees its
+// stop within a slice of its wait (5 ms, as late as the kernel's own timeout allows): a stop of a
+// thread asleep there joins long before any job comes.
+TEST(InferenceThreadWait, ABlockingThreadAsleepOnTheQueueStops) {
+    InferenceQueue queue(0);
+    scheduler::InferenceThread thread(queue, ANIRA_WAIT_BLOCKING);
+    ASSERT_TRUE(thread.start());
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+    while (queue.sleepers() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(queue.sleepers(), 1U) << "the idle thread sleeps on the queue's semaphore";
+    const auto stop = std::chrono::steady_clock::now();
+    thread.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - stop, std::chrono::seconds(1));
+    EXPECT_EQ(queue.sleepers(), 0U);
 }
 #endif

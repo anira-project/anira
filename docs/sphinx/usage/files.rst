@@ -164,11 +164,11 @@ The context file
     }
 
 ``num_threads`` (absent: ``ANIRA_THREADS_AUTO``; ``0``: the host brings its own threads),
-``wait_strategy``, the ``log`` block, the device blocks ``cuda``, ``gl``, ``vulkan``, ``metal``,
-``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed handle is set in code, with the
-device setter after loading), and the
-``provider_options`` extension (:ref:`usage-context`). The 2.x top-level ``log_level`` is refused:
-write ``log.level``.
+``wait_strategy`` (absent: the platform's default, ``"blocking"`` natively and ``"spin_backoff"``
+on WebAssembly; :ref:`usage-context`), the ``log`` block, the device blocks ``cuda``, ``gl``,
+``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed handle
+is set in code, with the device setter after loading), and the ``provider_options`` extension
+(:ref:`usage-context`). The 2.x top-level ``log_level`` is refused: write ``log.level``.
 
 In C
 ----

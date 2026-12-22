@@ -2166,9 +2166,8 @@ void append_report_rows(anira_plan_report& report,
     // How the driver thread waits for a completion on a host edge: the handler's driver_wait as
     // the prepare resolved it into the snapshot (the inference threads' strategy is the
     // context's, which no slot reports).
-    const anira_wait_strategy wait = snapshot.hard() != nullptr
-                                         ? snapshot.hard()->m_driver_wait
-                                         : anira::capi::k_default_driver_wait;
+    const anira_wait_strategy wait =
+        snapshot.hard() != nullptr ? snapshot.hard()->m_driver_wait : anira::capi::k_default_wait;
     const anira_model_config& model = handler.m_pipeline.m_variants[plan.m_variant];
     const anira::capi::Derived& derived = handler.m_variant_derived[plan.m_variant];
     report.m_plans.push_back(plan.m_info);

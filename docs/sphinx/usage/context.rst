@@ -10,7 +10,7 @@ many inference threads there are, how idle ones wait, and how anira logs.
 .. code-block:: cpp
 
     anira::ContextConfig config;
-    config.threads(4, ANIRA_WAIT_BLOCKING)        // four inference threads; idle ones block
+    config.threads(4)                              // four inference threads; idle ones sleep
         .log_level(ANIRA_LOG_WARNING)
         .log_drain(ANIRA_LOG_DRAIN_THREAD, 10);   // the drain thread, every 10 ms
     anira::Context context(config);                // anira_context_create
@@ -28,10 +28,15 @@ The configuration
 -----------------
 
 - **Threads:** ``threads(n, wait)``. ``ANIRA_THREADS_AUTO`` (the default) is half the hardware
-  threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy
-  (``ANIRA_WAIT_SPIN_BACKOFF``, the default, or ``ANIRA_WAIT_BLOCKING``) is what an idle inference
-  thread does, and nothing else: :doc:`../architecture` compares the two, and
-  :ref:`usage-backoff` says how the first one backs off. How the driver thread waits for a result
+  threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy is
+  what an idle inference thread does, and nothing else: ``ANIRA_WAIT_BLOCKING``, the default
+  natively, spins through the backoff schedule's immediate and paused looks and then sleeps on the
+  job queue's semaphore, so that a call that hands sleeping threads jobs wakes them once, a system
+  call on the driver thread (on Apple platforms one ``semaphore_signal`` per thread woken);
+  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, backs off
+  (:ref:`usage-backoff`) and the driver thread signals nothing. A host that keeps its audio
+  callback free of system calls sets ``ANIRA_WAIT_SPIN_BACKOFF``. ``threads(n)`` sets the
+  platform's default; :doc:`../architecture` compares the two. How the driver thread waits for a result
   is the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`). The threads run at real-time
   priority where the system grants it (:ref:`usage-thread-scheduling`).
 - **Logging:** ``log_level``, ``log_drain``, ``log_queue_capacity``, ``log_flags``,
@@ -74,9 +79,10 @@ Every inference thread anira starts natively, the pool's and one a host starts w
 
 On macOS and iOS the kernel has a fail-safe: a real-time thread that runs for about a second
 without blocking is demoted to the timeshare band for about two seconds. Both wait strategies block
-between jobs (``ANIRA_WAIT_BLOCKING`` on the queue's semaphore, ``ANIRA_WAIT_SPIN_BACKOFF`` in the
-sleeps of its last phase, below), so a pool that keeps up is never demoted. A pool under sustained
-overload, whose queue never runs dry, blocks in neither and can be demoted while the overload lasts.
+between jobs after a few microseconds of spinning (``ANIRA_WAIT_BLOCKING`` on the queue's
+semaphore, ``ANIRA_WAIT_SPIN_BACKOFF`` in the sleeps of its last phase, below), so a pool that
+keeps up is never demoted. A pool under sustained overload, whose queue never runs dry, blocks in
+neither and can be demoted while the overload lasts.
 
 .. _usage-backoff:
 
@@ -87,12 +93,15 @@ Under ``ANIRA_WAIT_SPIN_BACKOFF`` an idle inference thread looks for a job, and 
 looks it backs off by one schedule (``src/utils/Backoff.h``), which the driver thread's wait under
 ``driver_wait`` ``ANIRA_WAIT_SPIN_BACKOFF`` (every sleep no longer than the time left to its
 deadline), the engine room's wait for a free instance of a model and anira's short spin locks
-share:
+share. ``ANIRA_WAIT_BLOCKING``, an idle inference thread's and the driver thread's alike, spins
+through the schedule's immediate and paused looks and then sleeps on a semaphore instead of the
+sleeps:
 
-1. 16 looks at once, then 128 with a CPU pause hint before each: a few microseconds of spinning,
-   which takes a job that comes right behind the last one;
-2. then a sleep before every look, without a yield: 10, 20, 40 and 80 µs, and 100 µs from there
-   on until a job comes.
+1. The immediate and paused looks: 16 looks at once, then 128 with a CPU pause hint before each,
+   a few microseconds of spinning, no sleep, which takes a job that comes right behind the last
+   one;
+2. the sleeps: a sleep before every look, without a yield: 10, 20, 40 and 80 µs, and 100 µs from
+   there on until a job comes.
 
 The thread starts the schedule over after every job. The schedule was chosen by measurement
 (``anira_backoff_probe``, :ref:`contributing-backoff-probe`, on the build server and on five CI
@@ -103,11 +112,17 @@ CPU on an idle machine, and on a loaded one it gave the thread's CPU away, so th
 milliseconds.
 
 p99 in µs (the idle CPU as the mean, in % of one core, of one idle thread); before = the earlier
-schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING``. The pickup is from an enqueue to
+schedule, after = this one, blocking = ``ANIRA_WAIT_BLOCKING`` as it waited before #302 (the job
+queue's moodycamel semaphore, up to 10,000 looks at its count before the sleep, and the chunk's
+semaphore without a spin), blocking (#302) = ``ANIRA_WAIT_BLOCKING`` since, the one wait of #302:
+the schedule's immediate and paused looks, then the job queue's semaphore or the chunk's (the
+probe's ``blocking`` shape, :ref:`contributing-backoff-probe`). The pickup is from an enqueue to
 the dequeue after an idle gap; the overshoot is a driver-thread wait's past a completion 0.01 ms
 after the wait began, ``Core::wait_for_chunk`` itself under ``driver_wait`` ``SPIN_BACKOFF`` with
 the schedule (``BLOCKING`` for the blocking rows). CI's rows are run 50841701910 of
-``build_benchmark`` (1addebf5), with tanh-lib v0.8.0's scheduling of the inference threads
+``build_benchmark`` (1addebf5), the blocking (#302) rows run 50903905813 (9eaa551e; macOS its
+second attempt), with
+tanh-lib v0.8.0's scheduling of the inference threads
 (:ref:`usage-thread-scheduling`; the probe's own driving thread keeps
 ``QOS_CLASS_USER_INTERACTIVE`` on macOS, #255), and on Windows with the high-resolution timers
 below and the CPU counted by cycles. The build server's rows are an earlier run, before tanh-lib
@@ -168,6 +183,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 32
      - 22
      - 0.32
+   * - Linux x86_64 (CI)
+     - blocking (#302)
+     - 25
+     - 28
+     - 204
+     - 12
+     - 0.24
    * - Linux x86_64 (CI, RT)
      - before
      - 103
@@ -189,6 +211,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 161
      - 3.6
      - 0.41
+   * - Linux x86_64 (CI, RT)
+     - blocking (#302)
+     - 4.1
+     - 5.7
+     - 156
+     - 3.8
+     - 0.36
    * - Linux arm64 (CI)
      - before
      - 104
@@ -210,6 +239,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 115
      - 11
      - 0.13
+   * - Linux arm64 (CI)
+     - blocking (#302)
+     - 9.0
+     - 14
+     - 90
+     - 6.0
+     - 0.07
    * - Linux arm64 (CI, RT)
      - before
      - 104
@@ -231,6 +267,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 20
      - 7.3
      - 0.13
+   * - Linux arm64 (CI, RT)
+     - blocking (#302)
+     - 9.1
+     - 12
+     - 20
+     - 6.6
+     - 0.05
    * - macOS arm64 (CI)
      - before
      - 178
@@ -252,6 +295,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 79
      - 51
      - 0.42
+   * - macOS arm64 (CI)
+     - blocking (#302)
+     - 185
+     - 396
+     - 68
+     - 4.9
+     - 0.30
    * - Windows x86_64 (CI)
      - before
      - 521
@@ -273,6 +323,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 42
      - 18
      - 0.17
+   * - Windows x86_64 (CI)
+     - blocking (#302)
+     - 33
+     - 42
+     - 42
+     - 28
+     - 0.13
    * - Windows arm64 (CI)
      - before
      - 474
@@ -294,6 +351,13 @@ rank schedules and promise no latency; "RT" is the probe under ``sudo``, where i
      - 115
      - 10
      - 0.10
+   * - Windows arm64 (CI)
+     - blocking (#302)
+     - 9.9
+     - 12
+     - 85
+     - 8.2
+     - 0.02
 
 What the numbers say beyond the choice:
 
@@ -341,6 +405,16 @@ What the numbers say beyond the choice:
   ``src/utils/NativeSemaphore.h`` says why): :ref:`the table below <usage-semaphore-wait>`
   compares the two. On Windows the semaphore's own high-resolution timer ends it about half a
   millisecond past its deadline (#282, above; :ref:`usage-driver-wait`).
+- **ANIRA_WAIT_BLOCKING since #302** (run 50903905813, the CI legs of the blocking (#302) rows):
+  the spin in front of the semaphore ends a wait whose completion comes within it, 2 µs after
+  the wait began, 0.10 to 0.38 µs past the completion (p99), where the semaphore alone (the
+  probe's ``blocking:0:0``) took 6.5 to 37 µs. A completion 10 µs in ends 3.8 to 28 µs past it,
+  about as with the semaphore alone (3.8 to 72 µs). An idle thread picks a job up within 5.7 to
+  42 µs after 1 ms idle (p99) on Linux and on Windows, where the shipped schedule under
+  ``ANIRA_WAIT_SPIN_BACKOFF`` takes 0.50 to 0.54 ms. On macOS (three hardware threads) the p99
+  scatters from 68 to 400 µs over the idle gaps, against 146 to 598 µs for that schedule, with
+  medians of 26 to 39 µs against 40 to 111 µs. Idle, it costs 0.02 to 0.36 % of a core, against
+  0.35 to 5.6 % for that schedule in the same run.
 - **The price** of the spin and the short first sleeps is CPU in the first milliseconds of an
   idle period: with a job every millisecond, the busy thread's CPU rose from 6.8 to 9.7 % of a
   core (CI Linux x86_64), 2.3 to 2.9 % (arm64) and 6.4 to 7.8 % (macOS); with jobs 10 ms apart it
@@ -518,8 +592,9 @@ so it notices a completion up to one sleep, and the platform's overshoot, late. 
 host's callback time and never a miss: every sleep ends at the wait's deadline at the latest, and
 the wait looks at the chunk before it looks at the deadline, so a chunk done in time is collected
 by that call (:ref:`usage-driver-wait`). Under ``ANIRA_WAIT_BLOCKING``, the native default, the
-chunk's semaphore wakes the driver thread at the completion; on WebAssembly it spins and has no
-such delay.
+driver thread spins through the schedule's immediate and paused looks at the word and then sleeps
+on the chunk's semaphore, which wakes it at the completion; on WebAssembly it spins and has no such
+delay.
 
 One core, many contexts
 -----------------------

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <vector>
 
 #include "../support/timed_waits.h"
@@ -14,6 +15,7 @@ using anira::detail::Backoff;
 using anira::detail::BackoffSchedule;
 using anira::detail::k_backoff_schedule;
 using std::chrono::microseconds;
+using std::chrono::milliseconds;
 using std::chrono::nanoseconds;
 
 // The steps of a Backoff by counts: how many pauses each phase takes and the sleeps of the last
@@ -143,4 +145,126 @@ TEST(Backoff, TheLastPhaseSleepsNoLongerThanTheDeadlineLeaves) {
     backoff.pause(nanoseconds(1));
     EXPECT_EQ(backoff.next_sleep(), microseconds(80)) << "the step after the first, at the cap";
     EXPECT_EQ(backoff.sleep_within(microseconds(30)), microseconds(30));
+}
+
+// ---- the spin-then-block wait (#302) -------------------------------------------------------
+
+using anira::detail::spin_then_block;
+using anira::detail::WaitEnd;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+// A slice longer than any case runs: one sleep is the whole wait.
+constexpr Clock::duration k_long_slice = std::chrono::seconds(10);
+}  // namespace
+
+// The spin of ANIRA_WAIT_BLOCKING is the schedule's immediate and paused looks alone: a look
+// before each and one after the last, then the sleep; its length comes from the schedule and
+// nothing else (the library's and another one).
+TEST(SpinThenBlock, TheSpinIsTheSchedulesImmediateAndPausedLooks) {
+    for (const BackoffSchedule& schedule :
+         {k_backoff_schedule,
+          BackoffSchedule{.m_immediate = 3, .m_paused = 5, .m_first_sleep = microseconds(10)},
+          BackoffSchedule{.m_first_sleep = microseconds(10)}}) {
+        int looks = 0;
+        int sleeps = 0;
+        const WaitEnd end = spin_then_block(
+            [&looks] {
+                ++looks;
+                return false;
+            },
+            [&sleeps](Clock::time_point /*until*/) {
+                ++sleeps;
+                return true;
+            },
+            [] { return false; },
+            Clock::time_point::max(),
+            k_long_slice,
+            schedule);
+        EXPECT_EQ(end, WaitEnd::Done) << "what the sleep returned";
+        EXPECT_EQ(looks, schedule.m_immediate + schedule.m_paused + 1);
+        EXPECT_EQ(sleeps, 1);
+    }
+}
+
+// What comes within the spin ends the wait there, without a sleep.
+TEST(SpinThenBlock, ALookThatFindsItEndsTheWaitWithoutASleep) {
+    int looks = 0;
+    int sleeps = 0;
+    EXPECT_EQ(spin_then_block([&looks] { return ++looks == 7; },
+                              [&sleeps](Clock::time_point /*until*/) {
+                                  ++sleeps;
+                                  return true;
+                              },
+                              [] { return true; },
+                              Clock::time_point::max(),
+                              k_long_slice),
+              WaitEnd::Done);
+    EXPECT_EQ(looks, 7);
+    EXPECT_EQ(sleeps, 0);
+}
+
+// The sleeps last a slice each, the deadline's rest at most, and a slice that ends without what
+// the wait is for asks whether the wait was stopped: a stop ends it (Stopped) after that slice;
+// without a deadline the slices go on until one.
+TEST(SpinThenBlock, EverySliceThatEndsEmptyAsksForAStop) {
+    int sleeps = 0;
+    int asked = 0;
+    EXPECT_EQ(spin_then_block([] { return false; },
+                              [&sleeps](Clock::time_point until) {
+                                  ++sleeps;
+                                  const Clock::time_point now = Clock::now();
+                                  EXPECT_GT(until, now - milliseconds(1)) << "a slice ahead";
+                                  EXPECT_LE(until - now, milliseconds(5)) << "a slice at most";
+                                  return false;
+                              },
+                              [&asked] { return ++asked == 3; },
+                              Clock::time_point::max(),
+                              milliseconds(5)),
+              WaitEnd::Stopped);
+    EXPECT_EQ(sleeps, 3) << "a stop is asked after each slice";
+    EXPECT_EQ(asked, 3);
+}
+
+// A bounded wait whose deadline passed ends in the spin, at its next look, never in a sleep; one
+// with a deadline ahead sleeps up to it, its last slice cut to the deadline, and ends there
+// (Deadline) once the stop it asks about says no.
+TEST(SpinThenBlock, ABoundedWaitEndsAtItsDeadline) {
+    int looks = 0;
+    int sleeps = 0;
+    EXPECT_EQ(spin_then_block(
+                  [&looks] {
+                      ++looks;
+                      return false;
+                  },
+                  [&sleeps](Clock::time_point /*until*/) {
+                      ++sleeps;
+                      return true;
+                  },
+                  [] { return true; },
+                  Clock::now() - microseconds(1),
+                  k_long_slice),
+              WaitEnd::Deadline);
+    EXPECT_EQ(looks, 1) << "one look, then the deadline";
+    EXPECT_EQ(sleeps, 0);
+
+    const Clock::time_point ahead = Clock::now() + milliseconds(3);
+    std::vector<Clock::time_point> ends;
+    int asked = 0;
+    EXPECT_EQ(spin_then_block([] { return false; },
+                              [&ends](Clock::time_point until) {
+                                  ends.push_back(until);
+                                  std::this_thread::sleep_until(until);
+                                  return false;
+                              },
+                              [&asked] {
+                                  ++asked;
+                                  return false;
+                              },
+                              ahead,
+                              k_long_slice),
+              WaitEnd::Deadline);
+    ASSERT_EQ(ends.size(), 1U) << "one slice, cut to the deadline";
+    EXPECT_EQ(ends.front(), ahead);
+    EXPECT_EQ(asked, 1);
 }

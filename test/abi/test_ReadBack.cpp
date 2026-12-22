@@ -935,14 +935,15 @@ TEST(AbiReadBack, TheVariantStateIsFreshUnlessSet) {
 TEST(AbiReadBack, ContextConfigThreadsAndLog) {
     const ContextConfig config;
     uint32_t num_threads = 0;
-    anira_wait_strategy wait = ANIRA_WAIT_BLOCKING;
+    anira_wait_strategy wait = ANIRA_WAIT_STRATEGY_FORCE32;
     EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
     EXPECT_EQ(num_threads, ANIRA_THREADS_AUTO) << "unset";
-    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
-    ASSERT_EQ(anira_context_config_set_threads(config.m_config, 3, ANIRA_WAIT_BLOCKING), ANIRA_OK);
+    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING) << "unset: the native default (#302)";
+    ASSERT_EQ(anira_context_config_set_threads(config.m_config, 3, ANIRA_WAIT_SPIN_BACKOFF),
+              ANIRA_OK);
     EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
     EXPECT_EQ(num_threads, 3u);
-    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
 
     // The defaults read back as the record's initializer spells them.
     anira_log_desc desc = ANIRA_LOG_DESC_INIT;

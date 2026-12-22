@@ -45,15 +45,35 @@
  * deadline). After every return from the kernel the waiter looks at the count and then at its
  * clock. The kernel ends the sleep at the deadline, as late as its timer allows (on Linux about
  * 50 us for a thread in the normal scheduling class, none in a real-time class). A release adds
- * one to the count and wakes one sleeper (FUTEX_WAKE, semaphore_signal, ReleaseSemaphore) only
- * when a waiter is registered: without one it is an atomic add and a load, no lock and no system
- * call. Nothing spins on another thread's progress: a waiter that gives up at its deadline leaves
- * without waiting for a release in flight.
+ * its units to the count and wakes as many sleepers as it added units, at most as many as are
+ * registered, in one call into the kernel (FUTEX_WAKE and ReleaseSemaphore take the number; on
+ * Apple platforms one semaphore_signal per sleeper), and only when a waiter is registered:
+ * without one it is an atomic add and a load, no lock and no system call. A producer of several
+ * units in a row adds each at once and owes one wake for all of them (add(), then wake()): the
+ * job queue's driver thread, which forms several jobs in one call. Nothing spins on another
+ * thread's progress: a waiter that gives up at its deadline leaves without waiting for a release
+ * in flight.
  *
- * Why no wake is lost: the release's add to the count and its load of m_waiters, and the
+ * Two accuracies of a deadline (DeadlineAccuracy). A tight one, a driver thread's wait for a
+ * chunk, ends as above. A loose one only bounds how late a waiter sees something the semaphore
+ * does not count (an idle inference thread's wait for work in slices, which end so that it sees
+ * its pool's stop): there one sleep in the kernel's own timeout covers it, the full time left in
+ * semaphore_timedwait on Apple platforms (the kernel coalesces it, ending it milliseconds late)
+ * and WaitForSingleObject's timeout on Windows (the system timer's tick, 15.6 ms), so that a
+ * thread idle for a long time wakes once per slice and no thread arms the semaphore's timer,
+ * which on Windows is one for every waiter. Linux keeps either deadline alike.
+ *
+ * The wake is a system call on the releasing thread, inside RealtimeSanitizer's scope here: the
+ * one release a real-time thread makes to a sleeper (the driver thread posting jobs for an
+ * inference thread asleep on the job queue, under the pool's ANIRA_WAIT_BLOCKING) leaves the
+ * scope around that wake alone, in the job queue (JobQueue.h).
+ *
+ * Why no wake is lost: the release's add to the count and its later load of m_waiters, and the
  * waiter's add to m_waiters and its load of the count, are sequentially consistent, so of the
  * two loads at least one sees the other side's add. Either the waiter sees the count and takes
- * it, or the release sees the waiter and wakes it. A wake that comes before the waiter sleeps is
+ * it, or the release sees the waiter and wakes it; a wake owed for several adds (wake() after
+ * add()) loads m_waiters after the last of them, so it sees every waiter that missed one of
+ * them. A wake that comes before the waiter sleeps is
  * kept by the kernel: the futex compares the count with the waiter's expected 0 under its own
  * lock and returns at once when it moved, and a Mach semaphore and a Windows kernel semaphore
  * count a signal nobody waited for, so the waiter's next sleep returns at once.
@@ -78,7 +98,7 @@
  * Lifetime: release() reads m_waiters, and may wake a sleeper, after it published the count, so
  * the releasing thread keeps the semaphore alive until release() returns, as for
  * std::counting_semaphore. A chunk's completer does: its job holds the session, and with it the
- * chunk's struct.
+ * chunk's struct. So does the job queue's producer: the queue lives as long as the core.
  */
 #ifndef ANIRA_UTILS_NATIVESEMAPHORE_H
 #define ANIRA_UTILS_NATIVESEMAPHORE_H
@@ -118,8 +138,20 @@ enum class KernelWaitEnd : uint8_t {
     Refused,
 };
 
-/// The longest one sleep of a timed wait lasts on Apple platforms (timed_sleep): a longer wait is
-/// a chain of such sleeps, each ended at once by a signal.
+/// How closely a timed wait keeps its deadline (see the file's comment).
+enum class DeadlineAccuracy : uint8_t {
+    /// As soon after the deadline as the kernel's timer allows: on Apple platforms a chain of
+    /// sleeps of k_longest_timed_sleep at most, on Windows a sleep beside the semaphore's
+    /// high-resolution timer. A driver thread's wait for a chunk.
+    Tight,
+    /// The kernel's own timeout, which may end milliseconds past the deadline: one sleep per
+    /// deadline and no timer of the semaphore's. A wait whose deadline only bounds how late the
+    /// waiter sees something the count does not say (an idle inference thread's slice).
+    Loose,
+};
+
+/// The longest one sleep of a tight timed wait lasts on Apple platforms (timed_sleep): a longer
+/// wait is a chain of such sleeps, each ended at once by a signal.
 inline constexpr std::chrono::microseconds k_longest_timed_sleep{100};
 
 /**
@@ -167,25 +199,31 @@ public:
     KernelWait(KernelWait&&) = delete;
     KernelWait& operator=(KernelWait&&) = delete;
 
-    /// Wakes one waiter, or lets the next wait return at once.
-    void wake_one(std::atomic<uint32_t>& /*word*/) noexcept { semaphore_signal(m_semaphore); }
+    /// Wakes `count` waiters, or lets as many next waits return at once: one signal each.
+    void wake(std::atomic<uint32_t>& /*word*/, uint32_t count) noexcept {
+        for (uint32_t signal = 0; signal < count; ++signal) { semaphore_signal(m_semaphore); }
+    }
 
-    /// One sleep until a signal, or until `until` at most (none: no deadline): of a timed wait,
-    /// the timed_sleep of the time left, so that the waiter, which looks at its clock after
-    /// every return, chains such sleeps up to the deadline.
-    KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/, const Clock::time_point* until) noexcept {
+    /// One sleep until a signal, or until `until` at most (none: no deadline): of a tight timed
+    /// wait, the timed_sleep of the time left, so that the waiter, which looks at its clock after
+    /// every return, chains such sleeps up to the deadline; of a loose one, the time left.
+    KernelWaitEnd wait(std::atomic<uint32_t>& /*word*/,
+                       const Clock::time_point* until,
+                       DeadlineAccuracy accuracy) noexcept {
         kern_return_t result = KERN_SUCCESS;
         if (until == nullptr) {
             result = semaphore_wait(m_semaphore);
         } else {
             const std::chrono::nanoseconds left = *until - Clock::now();
             if (left.count() <= 0) { return KernelWaitEnd::Returned; }
-            const std::chrono::nanoseconds sleep = timed_sleep(left);
-            static_assert(k_longest_timed_sleep < std::chrono::seconds(1),
-                          "a timed sleep fills the timeout's nanoseconds alone");
+            const std::chrono::nanoseconds sleep =
+                accuracy == DeadlineAccuracy::Tight ? timed_sleep(left) : left;
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(sleep);
             mach_timespec_t timeout{};
-            timeout.tv_sec = 0;
-            timeout.tv_nsec = static_cast<clock_res_t>(sleep.count());
+            timeout.tv_sec = static_cast<unsigned int>(
+                std::min<std::chrono::seconds::rep>(seconds.count(),
+                                                    std::numeric_limits<unsigned int>::max()));
+            timeout.tv_nsec = static_cast<clock_res_t>((sleep - seconds).count());
             result = semaphore_timedwait(m_semaphore, timeout);
         }
         if (result == KERN_SUCCESS || result == KERN_OPERATION_TIMED_OUT ||
@@ -217,19 +255,23 @@ public:
     KernelWait(KernelWait&&) = delete;
     KernelWait& operator=(KernelWait&&) = delete;
 
-    /// Wakes one waiter, or lets the next wait return at once (ReleaseSemaphore).
-    void wake_one(std::atomic<uint32_t>& word) noexcept;
+    /// Wakes `count` waiters, or lets as many next waits return at once: one ReleaseSemaphore.
+    void wake(std::atomic<uint32_t>& word, uint32_t count) noexcept;
 
-    /// One sleep until a signal, or until `until` at most (none: no deadline): on the kernel
-    /// semaphore and the timer armed for the time left at once, so that the deadline ends the
-    /// sleep within the timer's resolution.
-    KernelWaitEnd wait(std::atomic<uint32_t>& word, const Clock::time_point* until) noexcept;
+    /// One sleep until a signal, or until `until` at most (none: no deadline): of a tight timed
+    /// wait on the kernel semaphore and the timer armed for the time left at once, so that the
+    /// deadline ends the sleep within the timer's resolution; of a loose one on the kernel
+    /// semaphore alone, with the time left as its timeout (the system timer's tick).
+    KernelWaitEnd wait(std::atomic<uint32_t>& word,
+                       const Clock::time_point* until,
+                       DeadlineAccuracy accuracy) noexcept;
 
 private:
     void* m_semaphore = nullptr;  ///< the kernel semaphore (a HANDLE)
-    /// The timer of the timed sleeps. One per semaphore: the semaphore of a chunk has one waiter,
-    /// its session's driver thread; several waiters stay correct, each sleeping again after a
-    /// return its own deadline did not cause.
+    /// The timer of the tight timed sleeps. One per semaphore: the semaphore of a chunk has one
+    /// waiter, its session's driver thread; several waiters stay correct, each sleeping again
+    /// after a return its own deadline did not cause. The job queue's waiters, many, wait loose
+    /// and never arm it.
     HighResolutionTimer m_timer;
 };
 #else
@@ -239,14 +281,19 @@ class KernelWait {
 public:
     using Clock = std::chrono::steady_clock;
 
-    /// Wakes one waiter sleeping on `word`.
-    void wake_one(std::atomic<uint32_t>& word) noexcept {
+    /// Wakes `count` waiters sleeping on `word`: one FUTEX_WAKE.
+    void wake(std::atomic<uint32_t>& word, uint32_t count) noexcept {
+        const int waking =
+            static_cast<int>(std::min<uint32_t>(count, std::numeric_limits<int>::max()));
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) syscall() is the futex's only entry
-        syscall(SYS_futex, futex_word(word), FUTEX_WAKE_PRIVATE, 1);
+        syscall(SYS_futex, futex_word(word), FUTEX_WAKE_PRIVATE, waking);
     }
 
     /// One sleep while `word` is 0, until a wake, or until `until` at most (none: no deadline).
-    KernelWaitEnd wait(std::atomic<uint32_t>& word, const Clock::time_point* until) noexcept {
+    /// The futex keeps a loose deadline as it keeps a tight one.
+    KernelWaitEnd wait(std::atomic<uint32_t>& word,
+                       const Clock::time_point* until,
+                       DeadlineAccuracy /*accuracy*/) noexcept {
         KernelTimespec deadline{};
         if (until != nullptr) { deadline = kernel_time(*until); }
         // FUTEX_WAIT_BITSET's timeout is absolute, and without FUTEX_CLOCK_REALTIME it is a
@@ -324,27 +371,51 @@ public:
     BasicNativeSemaphore(BasicNativeSemaphore&&) = delete;
     BasicNativeSemaphore& operator=(BasicNativeSemaphore&&) = delete;
 
-    /// Adds one to the count and wakes one sleeping waiter. Without a registered waiter an
-    /// atomic add and a load: no lock, no system call. The caller keeps the semaphore alive
+    /// Adds `count` to the count and wakes as many sleeping waiters, at most as many as are
+    /// registered, in one call into the kernel (on Apple platforms one semaphore_signal per
+    /// sleeper woken): add(), then wake(). Without a registered waiter
+    /// an atomic add and a load: no lock, no system call. The caller keeps the semaphore alive
     /// until this returns (see the file's comment).
-    void release() noexcept {
-        m_count.fetch_add(1, std::memory_order::seq_cst);
-        if (m_waiters.load(std::memory_order::seq_cst) != 0) { m_kernel.wake_one(m_count); }
+    void release(uint32_t count = 1) noexcept {
+        add(count);
+        static_cast<void>(wake(count));
+    }
+
+    /// Adds `count` to the count and wakes nobody: a waiter that looks takes a unit at once, and
+    /// one asleep sleeps on until the wake() the caller owes for its adds.
+    void add(uint32_t count) noexcept { m_count.fetch_add(count, std::memory_order::seq_cst); }
+
+    /// The wake owed for `count` units added (add()) since the caller's last wake: as many
+    /// sleeping waiters as that, at most as many as are registered, in one call into the kernel
+    /// (on Apple platforms one semaphore_signal per sleeper woken), and none without a
+    /// registered waiter (a load). Whether it called into the kernel.
+    bool wake(uint32_t count) noexcept {
+        if (count == 0) { return false; }
+        const uint32_t waiters = m_waiters.load(std::memory_order::seq_cst);
+        if (waiters == 0) { return false; }
+#ifdef ANIRA_TEST_SEAMS
+        m_wake_calls.fetch_add(1, std::memory_order::relaxed);
+#endif
+        m_kernel.wake(m_count, std::min(count, waiters));
+        return true;
     }
 
     /// Takes one from the count if it is above 0, without waiting: no system call, no yield.
     [[nodiscard]] bool try_acquire() noexcept { return take(std::memory_order::relaxed); }
 
     /// Waits until the count is above 0 and takes one.
-    void acquire() noexcept { (void)wait_for_unit(nullptr); }
+    void acquire() noexcept { (void)wait_for_unit(nullptr, DeadlineAccuracy::Tight); }
 
     /// Takes one from the count, waiting for a release until `until` at most; whether it took
-    /// one. Returns false no earlier than `until`, and as soon after it as the kernel's timer
-    /// allows; a deadline that passed already makes it a try_acquire().
-    [[nodiscard]] bool try_acquire_until(Clock::time_point until) noexcept {
+    /// one. Returns false no earlier than `until`: under DeadlineAccuracy::Tight as soon after
+    /// it as the kernel's timer allows, under Loose by the kernel's own timeout (see the file's
+    /// comment); a deadline that passed already makes it a try_acquire().
+    [[nodiscard]] bool try_acquire_until(
+        Clock::time_point until,
+        DeadlineAccuracy accuracy = DeadlineAccuracy::Tight) noexcept {
         if (take(std::memory_order::relaxed)) { return true; }
         if (Clock::now() >= until) { return false; }
-        return wait_for_unit(&until);
+        return wait_for_unit(&until, accuracy);
     }
 
     /// How many waiters are registered (a test seam).
@@ -353,6 +424,11 @@ public:
     }
     /// The kernel wait (a test seam: a test's kernel counts its calls).
     [[nodiscard]] const Kernel& kernel() const noexcept { return m_kernel; }
+    /// How many wakes called into the kernel (a test seam, counted in a build with tests,
+    /// ANIRA_TEST_SEAMS; 0 in any other). Relaxed, wrapping.
+    [[nodiscard]] uint32_t wake_calls() const noexcept {
+        return m_wake_calls.load(std::memory_order::relaxed);
+    }
 
 private:
     bool take(std::memory_order load_order) noexcept {
@@ -369,8 +445,8 @@ private:
     }
 
     /// Registers as a waiter and sleeps in the kernel until it can take one from the count, or
-    /// until `until` passes (none: no deadline). Whether it took one.
-    bool wait_for_unit(const Clock::time_point* until) noexcept {
+    /// until `until` passes (none: no deadline), kept as `accuracy` says. Whether it took one.
+    bool wait_for_unit(const Clock::time_point* until, DeadlineAccuracy accuracy) noexcept {
         m_waiters.fetch_add(1, std::memory_order::seq_cst);
         bool taken = false;
         while (true) {
@@ -378,7 +454,7 @@ private:
             taken = take(std::memory_order::seq_cst);
             if (taken) { break; }
             if (until != nullptr && Clock::now() >= *until) { break; }
-            if (m_kernel.wait(m_count, until) == KernelWaitEnd::Refused) {
+            if (m_kernel.wait(m_count, until, accuracy) == KernelWaitEnd::Refused) {
                 pause_after_refusal(until);
             }
         }
@@ -403,6 +479,9 @@ private:
 #endif
     std::atomic<uint32_t> m_count;
     std::atomic<uint32_t> m_waiters{0};
+    /// The wake_calls() seam: a member in every build, so that the layout does not depend on
+    /// ANIRA_TEST_SEAMS.
+    std::atomic<uint32_t> m_wake_calls{0};
 };
 
 /// anira::Semaphore's backend on Linux, Android, Apple platforms and Windows.

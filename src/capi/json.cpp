@@ -1338,6 +1338,9 @@ void upgrade_model_v2(const Json& root, const char* base_dir, anira_model_config
 }
 
 void upgrade_context_v2(const Json& root, anira_context_config& context_config) {
+    // 2.x's default strategy, which a version 2 document that names none keeps, as the 2.x
+    // shim's ContextConfig does: 3.x's is the platform's (k_default_wait, BLOCKING natively).
+    context_config.m_wait = ANIRA_WAIT_SPIN_BACKOFF;
     const auto context = root.find("context_config");
     if (context == root.end()) {
         context_config.m_upgraded = true;  // a document with only inference_config: the defaults

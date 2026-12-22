@@ -28,6 +28,7 @@
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
+#include "utils/Backoff.h"
 #include "utils/StatusError.h"
 
 #if defined(_WIN32)
@@ -290,6 +291,44 @@ TEST(WaitForChunkSemaphore, ASleepingWaitNoticesAThreadThatLeftItsLoop) {
     EXPECT_TRUE(loop.has_exited());
     EXPECT_FALSE(second->m_completion.done()) << "the thread left without the second chunk";
     EXPECT_EQ(rig.m_gate.m_entered.load(), 1) << "the held chunk alone ran";
+}
+
+// A completion that comes within a BLOCKING wait's spin ends the wait there (#302): the wait
+// returns Done and never registers on the chunk's semaphore, so neither side calls it. The case
+// gives the wait a spin of immediate looks long enough to outlast the gate (the library's spin
+// lasts microseconds), starts it on a chunk held on the gate and opens the gate meanwhile.
+TEST(WaitForChunkSemaphore, ACompletionWithinTheSpinEndsTheWaitWithoutTheSemaphore) {
+    WaitRig rig(ANIRA_WAIT_BLOCKING);
+    ASSERT_NE(rig.m_session, nullptr);
+    rig.m_gate.m_open.store(false);
+    ASSERT_FALSE(ANIRA_FAILED(rig.push()));
+    SessionElement::ThreadSafeStruct* const chunk = rig.in_flight();
+    ASSERT_NE(chunk, nullptr);
+    ASSERT_TRUE(spin_until([&] { return rig.m_gate.m_entered.load() == 1; }))
+        << "no inference thread took the chunk";
+    // A spin of looks at once, far longer than the case: no sleep, no semaphore, until the word.
+    constexpr anira::detail::BackoffSchedule k_long_spin{
+        .m_immediate = 1 << 30,
+        .m_first_sleep = std::chrono::microseconds(10)};
+    std::atomic<bool> started{false};
+    Core::WaitOutcome outcome = Core::WaitOutcome::Deadline;
+    std::thread driver([&] {
+        started.store(true);
+        outcome = Core::wait_for_chunk(rig.m_session,
+                                       *chunk,
+                                       Clock::now() + k_long,
+                                       Core::Waiter::Explicit,
+                                       k_long_spin);
+    });
+    while (!started.load()) { std::this_thread::yield(); }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));  // the wait spins meanwhile
+    EXPECT_FALSE(chunk->m_completion.done()) << "the gate holds the chunk";
+    rig.m_gate.m_open.store(true);
+    driver.join();
+    EXPECT_EQ(outcome, Core::WaitOutcome::Done);
+    EXPECT_EQ(chunk->m_completion.semaphore().waits(), 0U) << "the wait reached the semaphore";
+    EXPECT_EQ(chunk->m_completion.semaphore().releases(), 0U) << "a completion released it";
+    EXPECT_EQ(Core::collect_next(rig.m_session, Core::k_no_wait), Core::Collect::Collected);
 }
 
 // A warm-up pass whose inference threads leave while it waits fails at once with
