@@ -160,6 +160,7 @@ TEST(ExtentsExecuTorch, AnUnboundedTemplateRunsEveryExtentBelowTheExportsBound) 
     const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
     anira_test::extents::print_unbounded("executorch", "planned export", record);
     anira_test::extents::expect_every_extent(record, false);
+    EXPECT_GT(record.m_again.m_requests, 0U) << "the counting malloc saw no request of the runtime";
     for (const anira_test::extents::CallCost& first : record.m_first) {
         EXPECT_LE(first.m_requests, record.m_again.m_requests);
     }

@@ -1,16 +1,21 @@
 // The counting malloc of the engine extent probes (support/malloc_probe.h), tested on its own: each
-// interposed entry is counted with the bytes it asked for, a realloc to 0 bytes is not, a request
+// interposed entry is counted with the bytes it asked for, a realloc to 0 bytes and a refused
+// request (EINVAL, an overflowing array) are not, a request
 // made inside a shared library (libstdc++'s operator new, the C library's strdup) is, another
 // thread's request is the process's and not the counting thread's, and two counters at once abort.
 // A count the probes compare against would otherwise hold for nothing if the interposition missed.
 
-// posix_memalign and strdup are POSIX: declared by the C headers alone, not by <cstdlib> and
-// <cstring> in namespace std.
+// posix_memalign, reallocarray and strdup are POSIX or GNU: declared by the C headers alone, not by
+// <cstdlib> and <cstring> in namespace std; memalign, valloc and pvalloc by <malloc.h>.
+#include <malloc.h>
 #include <stdlib.h>  // NOLINT(modernize-deprecated-headers)
 #include <string.h>  // NOLINT(modernize-deprecated-headers)
 
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <thread>
@@ -56,6 +61,49 @@ TEST(MallocProbe, CountsEveryEntryWithItsBytes) {
     EXPECT_EQ(process.m_bytes, 100U + 100U + 10U + 200U + 128U + 128U);
     EXPECT_EQ(thread.m_requests, process.m_requests);
     EXPECT_EQ(thread.m_bytes, process.m_bytes);
+}
+
+TEST(MallocProbe, CountsTheArrayAndTheObsoleteEntries) {
+    MallocCount process;
+    {
+        const MallocCounter counter;
+        escape_and_free(reallocarray(nullptr, 4, 25));
+        escape_and_free(memalign(64, 128));
+        escape_and_free(valloc(128));
+        escape_and_free(pvalloc(128));
+        process = counter.process();
+    }
+    EXPECT_EQ(process.m_requests, 4U);
+    EXPECT_EQ(process.m_bytes, 100U + 128U + 128U + 128U);  // what was asked, before any rounding
+}
+
+TEST(MallocProbe, ARefusedRequestIsNotCounted) {
+    // Through volatile objects, so that no compiler sees the bad arguments as constants.
+    const volatile std::size_t not_a_power_of_two = 3;
+    const volatile std::size_t below_a_pointer = 2;
+    const volatile std::size_t huge = SIZE_MAX;
+    int posix_odd = 0;
+    int posix_small = 0;
+    void* aligned_odd = nullptr;
+    void* array_overflow = nullptr;
+    MallocCount process;
+    {
+        const MallocCounter counter;
+        void* block = nullptr;
+        posix_odd = posix_memalign(&block, not_a_power_of_two, 16);
+        posix_small = posix_memalign(&block, below_a_pointer, 16);
+        aligned_odd = std::aligned_alloc(not_a_power_of_two, 16);
+        array_overflow = reallocarray(nullptr, huge, 2);
+        process = counter.process();
+    }
+    EXPECT_EQ(posix_odd, EINVAL);
+    EXPECT_EQ(posix_small, EINVAL);
+    // The errno of aligned_alloc and reallocarray (EINVAL, ENOMEM) is not observable in an
+    // optimised build: a compiler takes an allocator to touch no memory of its caller's, errno
+    // included, and keeps a 0 stored before the call. The refusal is the null block.
+    EXPECT_EQ(aligned_odd, nullptr);
+    EXPECT_EQ(array_overflow, nullptr);
+    EXPECT_EQ(process.m_requests, 0U);
 }
 
 TEST(MallocProbe, AReallocToZeroBytesFreesAndIsNotCounted) {
