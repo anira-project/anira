@@ -1,5 +1,10 @@
 import type { AniraBindings } from './abi/bindings'
-import { anira_budget_kind, anira_edge_class, anira_warmup_mode } from './abi/enums'
+import {
+  anira_budget_kind,
+  anira_edge_class,
+  anira_late_policy,
+  anira_warmup_mode,
+} from './abi/enums'
 import type { Fetcher, WithAbi } from './ModelConfig'
 
 /**
@@ -124,12 +129,53 @@ export type HardContractOptions = {
 }
 
 /**
+ * The fields of an Async contract, the web's `anira::Async`: what `ContractHandle.async` sets and
+ * what a handle's `async()` reads back, the same fields (camelCase) and the same defaults, with
+ * the deadline in milliseconds (`std::chrono` on the C++ side). Jobs without a real-time
+ * deadline, the offline posture; an Async contract is refused at prepare in this pre-release.
+ */
+export type AsyncContractOptions = {
+  /**
+   * The per-job deadline in milliseconds, the clock starting at submit
+   * (`anira::Async::deadline`, `anira_contract_async_set_deadline`, the contract file's
+   * `"deadline_ms"`). Left out (the default): none, the offline posture.
+   */
+  deadlineMs?: number
+  /**
+   * What a job past its deadline does (`anira::Async::on_late`; an `anira_late_policy` value):
+   * `ANIRA_LATE_FINISH` (the default, also when left out) runs it to its end, `ANIRA_LATE_DROP`
+   * cancels it at a chunk boundary or at admission.
+   */
+  onLate?: number
+  /**
+   * The most inferences of the handler that run at once (`anira::Async::parallel`,
+   * `anira_contract_async_set_policy`, the contract file's `"parallel"`): 0 (the default, also
+   * when left out) is auto, the instance count of the load the handler runs on; a stateful
+   * handler runs one at a time.
+   */
+  parallel?: number
+  /**
+   * The most tickets the handler holds open, from submit to close (`anira::Async::max_tickets`,
+   * the contract file's `"max_tickets"`): 0 (the default, also when left out) is auto,
+   * `parallel + 1` under a deadline and 64 without.
+   */
+  maxTickets?: number
+  /**
+   * The worst edge class a plan may take for any slot, as `HardContractOptions.edgeCost`
+   * (`anira::Async::edge_cost`). Left out (the default): no limit.
+   */
+  edgeCost?: number
+}
+
+/**
  * A contract (`anira_contract`), the web twin of `anira::ContractHandle`: the host's terms for a
  * handler's prepare, from the same `*.contract.json` a native host loads or built field by
- * field. A Hard contract file may leave the host blocks to the host (the bundled `extras/models`
- * ones do): `hardHostBlocks` gives the host blocks and the host rate the audio context runs at.
- * Where the web differs: `fromUrl` fetches the file (`from_file` reads a path), and the handle is
- * destroyed with `destroy()` after the prepare that takes it (no RAII).
+ * field (`ContractHandle.hard`, `ContractHandle.async`). A Hard contract file may leave the host
+ * blocks to the host (the bundled `extras/models` ones do): `hardHostBlocks` gives the host
+ * blocks and the host rate the audio context runs at. `async()` reads an Async contract back into
+ * its options, as `anira::ContractHandle::async()` does. Where the web differs: `fromUrl` fetches
+ * the file (`from_file` reads a path), and the handle is destroyed with `destroy()` after the
+ * prepare that takes it (no RAII).
  */
 export class ContractHandle {
   readonly abi: AniraBindings
@@ -194,6 +240,29 @@ export class ContractHandle {
       }
       if (options.variantState !== undefined)
         contract.hardVariantState(options.variantState)
+      if (options.edgeCost !== undefined) contract.edgeCost(options.edgeCost)
+    } catch (error) {
+      contract.destroy()
+      throw error
+    }
+    return contract
+  }
+
+  /**
+   * An Async contract (`anira_contract_create_async`) with the given fields, the twin of
+   * `anira::ContractHandle(anira::Async{...})`; the library's defaults where the options leave a
+   * field out. `ContractHandle.async(anira, contract.async())` gives an equal contract.
+   */
+  static async(anira: WithAbi, options: AsyncContractOptions = {}): ContractHandle {
+    const { abi } = anira
+    const contract = new ContractHandle(abi, abi.anira_contract_create_async())
+    try {
+      if (options.deadlineMs !== undefined) contract.asyncDeadline(options.deadlineMs)
+      contract.asyncPolicy(
+        options.onLate ?? anira_late_policy.ANIRA_LATE_FINISH,
+        options.parallel ?? 0,
+        options.maxTickets ?? 0
+      )
       if (options.edgeCost !== undefined) contract.edgeCost(options.edgeCost)
     } catch (error) {
       contract.destroy()
@@ -328,6 +397,47 @@ export class ContractHandle {
   hardVariantState(state: number): this {
     this.abi.anira_contract_hard_set_variant_state(this.contract, state)
     return this
+  }
+
+  /**
+   * The per-job deadline of this Async contract in milliseconds
+   * (`anira_contract_async_set_deadline`, `anira::ContractHandle::async_deadline`); `undefined`
+   * restores none. See `AsyncContractOptions.deadlineMs`.
+   */
+  asyncDeadline(deadlineMs: number | undefined): this {
+    this.abi.anira_contract_async_set_deadline(this.contract, deadlineMs ?? -1)
+    return this
+  }
+
+  /**
+   * The scheduling policy of this Async contract (`anira_contract_async_set_policy`,
+   * `anira::ContractHandle::async_policy`): an `anira_late_policy`, `parallel` and `maxTickets`,
+   * 0 for auto. See `AsyncContractOptions`.
+   */
+  asyncPolicy(onLate: number, parallel: number, maxTickets: number): this {
+    this.abi.anira_contract_async_set_policy(this.contract, onLate, parallel, maxTickets)
+    return this
+  }
+
+  /**
+   * The Async contract this handle holds, read back into its options
+   * (`anira_contract_async_deadline`, `anira_contract_async_policy`, `anira_contract_edge_cost`;
+   * `anira::ContractHandle::async()`), a loaded one alike: every field present, an auto
+   * `parallel` or `maxTickets` as 0, and `deadlineMs` and `edgeCost` `undefined` for none and no
+   * limit. Passing it to `ContractHandle.async` gives an equal contract. Throws an `AniraError`
+   * with `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract.
+   */
+  async(): AsyncContractOptions {
+    const deadlineMs = this.abi.anira_contract_async_deadline(this.contract)
+    const policy = this.abi.anira_contract_async_policy(this.contract)
+    const edgeCost = this.abi.anira_contract_edge_cost(this.contract)
+    return {
+      deadlineMs: deadlineMs < 0 ? undefined : deadlineMs,
+      onLate: policy.on_late,
+      parallel: policy.parallel,
+      maxTickets: policy.max_tickets,
+      edgeCost: edgeCost === anira_edge_class.ANIRA_EDGE_UNKNOWN ? undefined : edgeCost,
+    }
   }
 
   /**

@@ -19,8 +19,11 @@
 // likewise: left out none is declared (the setter is never called), given it reaches
 // anira_contract_hard_set_host_block_step as given, ContractHandle.hardHostBlockStep sets it on a
 // handle, and hardHostBlocks sets it after the blocks when it is given, as the four-argument
-// anira::ContractHandle::hard_host_blocks does. A stand-in module with the few exports the
-// contract calls.
+// anira::ContractHandle::hard_host_blocks does. An Async contract, anira::Async's twin:
+// ContractHandle.async reaches the deadline's setter only when it is given and the policy's always,
+// asyncDeadline and asyncPolicy set them on a handle, and async() reads the contract back into
+// options that mint an equal contract (anira::ContractHandle::async()); on a Hard contract each
+// throws WRONG_CONTRACT. A stand-in module with the few exports the contract calls.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -28,6 +31,7 @@ import {
   ANIRA_DRIVER_RATIO_AUTO,
   anira_edge_class,
   anira_execution,
+  anira_late_policy,
   anira_status,
   anira_variant_state,
   anira_wait_strategy,
@@ -44,6 +48,13 @@ const fakes = () => {
   const calls: string[] = []
   // The host blocks the stand-in stores (min, max, rate), as anira_contract_create_hard does.
   const blocks = [0, 0, 0]
+  // The Async contract the stand-in stores (handle 78; 77 is the Hard one), with the library's
+  // defaults and its rules: the Async entries are WRONG_CONTRACT on the Hard handle, an on_late
+  // the enum does not name INVALID_ARGUMENT; the edge cost is common to both kinds.
+  const HARD = 77
+  const ASYNC = 78
+  const asyncFields = { deadlineMs: -1, onLate: 0, parallel: 0, maxTickets: 0 }
+  const edgeCosts = new Map<number, number>()
   const buffer = new ArrayBuffer(1 << 16)
   const u8 = new Uint8Array(buffer)
   let sp = buffer.byteLength
@@ -72,6 +83,56 @@ const fakes = () => {
     _anira_contract_hard_set_warmup: () => anira_status.ANIRA_OK,
     _anira_contract_set_edge_cost: (contract: number, worstAllowed: number) => {
       costs.push([contract, worstAllowed])
+      edgeCosts.set(contract, worstAllowed)
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_edge_cost: (contract: number) =>
+      edgeCosts.get(contract) ?? anira_edge_class.ANIRA_EDGE_UNKNOWN,
+    // Each create is a fresh contract on the one handle: the defaults again.
+    _anira_contract_create_async: (out: number) => {
+      Object.assign(asyncFields, {
+        deadlineMs: -1,
+        onLate: 0,
+        parallel: 0,
+        maxTickets: 0,
+      })
+      edgeCosts.delete(ASYNC)
+      module.HEAPU32[out >>> 2] = ASYNC
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_async_set_deadline: (contract: number, deadlineMs: number) => {
+      calls.push(`deadline ${contract} ${deadlineMs}`)
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      asyncFields.deadlineMs = deadlineMs
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_async_set_policy: (
+      contract: number,
+      onLate: number,
+      parallel: number,
+      maxTickets: number
+    ) => {
+      calls.push(`policy ${contract} ${onLate} ${parallel} ${maxTickets}`)
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      if (onLate !== 0 && onLate !== 1) return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+      Object.assign(asyncFields, { onLate, parallel, maxTickets })
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_async_deadline: (contract: number, deadlineMs: number) => {
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      module.HEAPF64[deadlineMs >>> 3] = asyncFields.deadlineMs
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_async_policy: (
+      contract: number,
+      onLate: number,
+      parallel: number,
+      maxTickets: number
+    ) => {
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      module.HEAPU32[onLate >>> 2] = asyncFields.onLate
+      module.HEAPU32[parallel >>> 2] = asyncFields.parallel
+      module.HEAPU32[maxTickets >>> 2] = asyncFields.maxTickets
       return anira_status.ANIRA_OK
     },
     _anira_contract_hard_set_variant_state: (contract: number, state: number) => {
@@ -122,6 +183,8 @@ const fakes = () => {
   }
   return {
     abi: new AniraBindings(module as unknown as AbiModule),
+    HARD,
+    ASYNC,
     costs,
     states,
     ratios,
@@ -274,4 +337,81 @@ test("a Hard contract's edge cost reaches the setter; left out, no limit stays",
     'undefined: no limit'
   )
   contract.destroy()
+})
+
+test("an Async contract's fields reach the setters; left out, the library's defaults stay", () => {
+  const { abi, calls, costs, ASYNC } = fakes()
+  ContractHandle.async({ abi }).destroy()
+  assert.deepEqual(
+    calls,
+    [`policy ${ASYNC} 0 0 0`],
+    'no deadline: its setter is not called; FINISH and auto parallel and max_tickets'
+  )
+  assert.deepEqual(costs, [], 'no edge cost: the setter is not called')
+
+  const contract = ContractHandle.async(
+    { abi },
+    {
+      deadlineMs: 16.6,
+      onLate: anira_late_policy.ANIRA_LATE_DROP,
+      parallel: 2,
+      maxTickets: 3,
+      edgeCost: anira_edge_class.ANIRA_EDGE_COPY,
+    }
+  )
+  assert.deepEqual(calls.slice(1), [
+    `deadline ${ASYNC} 16.6`,
+    `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_DROP} 2 3`,
+  ])
+  assert.deepEqual(costs, [[ASYNC, anira_edge_class.ANIRA_EDGE_COPY]])
+  assert.equal(contract.asyncDeadline(undefined), contract)
+  assert.equal(calls[3], `deadline ${ASYNC} -1`, 'undefined: none')
+  assert.equal(contract.asyncPolicy(anira_late_policy.ANIRA_LATE_FINISH, 1, 4), contract)
+  assert.equal(calls[4], `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_FINISH} 1 4`)
+  contract.destroy()
+})
+
+test('an Async contract reads back into its options, and minting them gives an equal contract', () => {
+  const { abi } = fakes()
+  const options = {
+    deadlineMs: 33.3,
+    onLate: anira_late_policy.ANIRA_LATE_DROP,
+    parallel: 2,
+    maxTickets: 3,
+    edgeCost: anira_edge_class.ANIRA_EDGE_ZERO_COPY,
+  }
+  const contract = ContractHandle.async({ abi }, options)
+  const back = contract.async()
+  assert.deepEqual(back, options)
+  contract.destroy()
+  const again = ContractHandle.async({ abi }, back)
+  assert.deepEqual(again.async(), options, 'minted from the read-back: the same contract')
+  again.destroy()
+
+  // The defaults read back with every field present: none and no limit as undefined, auto as 0.
+  const offline = ContractHandle.async({ abi })
+  assert.deepEqual(offline.async(), {
+    deadlineMs: undefined,
+    onLate: anira_late_policy.ANIRA_LATE_FINISH,
+    parallel: 0,
+    maxTickets: 0,
+    edgeCost: undefined,
+  })
+  offline.destroy()
+})
+
+test("an Async contract's read-back and setters on a Hard contract throw WRONG_CONTRACT", () => {
+  const { abi } = fakes()
+  const hard = ContractHandle.hard({ abi }, { hostBlockMin: 128, hostRate: 48000 })
+  const wrong = (call: () => unknown) =>
+    assert.throws(
+      call,
+      (error: unknown) =>
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_WRONG_CONTRACT
+    )
+  wrong(() => hard.async())
+  wrong(() => hard.asyncDeadline(5))
+  wrong(() => hard.asyncPolicy(anira_late_policy.ANIRA_LATE_FINISH, 0, 0))
+  hard.destroy()
 })
