@@ -50,12 +50,13 @@ device (``hard_host_blocks``).
   execution a host that changes the size between calls can still miss a block in rare sequences (a
   full block right after a short one that completed a hop, `#228
   <https://github.com/anira-project/anira/issues/228>`_).
-- The blocks of a range: without ``host_block_step`` (the default) today's grids, the two ends and
-  every whole sample of the finest stream (the stream of the largest hop) between them, from one
-  sample for the worker's latency; with a declared step the two ends and every block
-  ``host_block_min + k * host_block_step`` between them, on every path alike
-  (:ref:`usage-fractional-blocks`). The latency, the inline load and its verdict, hybrid's figures
-  and ``auto``'s time rule count those blocks.
+- The blocks of a range: the two ends and every multiple of the range's quantum between them. The
+  quantum is ``host_block_quantum`` where the contract declares one; else one anchor element, or
+  ``host_block_min`` where that is smaller (:ref:`usage-fractional-blocks`). The blocks are counted
+  from ``host_block_min``: a host that may pass a block below its announced minimum announces a
+  smaller one (``host_block_min = 1``). One grid serves every figure: the latency and the inference
+  slots, the inline load and its verdict, hybrid's figures and ``auto``'s time rule count exactly
+  those blocks.
 - The blocks are doubles, both 0 (unset) or both finite and above 0 with ``min <= max``; anything
   else is ``ANIRA_ERROR_INVALID_ARGUMENT``. Unset blocks are legal on the contract and refused at
   prepare (``ANIRA_ERROR_CONFIG``, "Hard host blocks missing"). ``host_block_max`` is also the most
@@ -93,14 +94,14 @@ Fractional blocks
 A model with no stream at the host rate (a control-rate model whose streams move one frame per 2048
 audio samples) has an anchor whose block is a fraction of a sample. Anchor on a stream at the host
 rate whenever the model has one; the fractional block is for the model that has none. Its host may
-hold one block or vary it, as a plugin's does: a range of fractional blocks declares the step
-between two of its blocks, ``host_block_step``, since no grid of whole samples finds them (audio
-blocks of 1 to 512 samples are anchor blocks of 1/2048 to 1/4 on a grid of 1/2048: a range from 64
-audio samples has the smallest block 1/32, yet 65/2048 occurs).
+hold one block or vary it, as a plugin's does: a range of fractional blocks declares its quantum,
+``host_block_quantum``, the finest step its blocks take (audio blocks of 1 to 512 samples are
+anchor blocks of 1/2048 to 1/4 on the quantum 1/2048: a range from 64 audio samples has the
+smallest block 1/32, yet 65/2048 occurs).
 
 .. code-block:: cpp
 
-    // audio blocks of 1 to max_block samples at sample_rate, a step of one audio sample
+    // audio blocks of 1 to max_block samples at sample_rate, a quantum of one audio sample
     const double sample = 1 / 2048.0;
     contract.hard_host_blocks(sample, max_block * sample, sample_rate * sample, sample);
     // or one block the host holds: contract.hard_host_blocks(block * sample, block * sample, ...)
@@ -121,30 +122,34 @@ computed for the sample arriving on the last call of its accumulation. ``ceil`` 
 refused with ``ANIRA_ERROR_INVALID_ARGUMENT`` before anything moves; a pop within the bound that
 the stream cannot cover returns ``ANIRA_MISSED``.
 
-Which blocks a range counts:
+Which blocks a range counts: its two ends, as they are, and every multiple of its quantum between
+them (the multiples rule of a tensor's window quantum), on every path alike: the worker's latency
+and inference slots, the inline load and its verdict, hybrid's delay and verdict, ``auto``'s time
+rule.
 
-- **No step** (``host_block_step`` 0, the default): today's grids. The blocks between the two ends
-  are whole samples of the finest stream (the stream of the largest hop), and the worker's latency
-  counts every such block from one sample up to the largest, whatever the smallest is. A range of
-  fractional blocks without a step counts its two ends and the whole samples between them only.
-- **A declared step**: the two ends, as they are, and every block ``host_block_min + k *
-  host_block_step`` between them, on every path alike: the worker's latency and inference slots,
-  the inline load and its verdict, hybrid's delay and verdict, ``auto``'s time rule. Where the
-  anchor is the finest stream, a step of one sample over a range from one sample gives the figures
-  of no step; from a larger smallest block the worker's latency counts from that block, and may be
-  lower.
+- **A declared quantum** (``host_block_quantum``): its multiples. The ends need not be multiples:
+  a quantum of 64 over 32 to 64 is the blocks 32 and 64, and a quantum wider than the range leaves
+  its two ends alone.
+- **No quantum** (0, the default): one anchor element, or ``host_block_min`` where that is smaller.
+  A range of whole samples counts every whole sample from its smallest block; a range from 1/32 of a
+  frame counts the multiples of 1/32, and its prepare logs one Warning naming the step it assumed
+  and ``host_block_quantum``. Streams faster than the anchor add no blocks: anchor on the stream at
+  the host rate, or declare the quantum.
 
-What the latency guarantees is the same with or without a step. Inline, a varying sequence of the
-range's blocks never misses (:ref:`usage-execution`). Under worker execution the latency covers
+The default has a limit anira cannot see, since the host's rate is in neither the model nor the
+contract: a host whose blocks are finer than a fractional minimum (the 64-sample host above, whose
+range starts at 1/32 yet passes 65/2048) is under-counted. Such a host declares its quantum.
+
+What the latency guarantees is the same with or without a quantum. Inline, a varying sequence of
+the range's blocks never misses (:ref:`usage-execution`). Under worker execution the latency covers
 each block of the range held from call to call; a sequence that varies the block can need more,
 a hop completed late by a short block and needed soon after (`#228
 <https://github.com/anira-project/anira/issues/228>`_, which a fractional range shares).
 
-The step is in anchor elements, finite, above 0 and at most the range's width
-(``ANIRA_ERROR_INVALID_ARGUMENT`` from the setter, ``ANIRA_ERROR_JSON`` from a contract file,
-``ANIRA_ERROR_CONFIG`` at prepare for a range patched narrower since, or for blocks and a step
-without a common denominator of at most 2^31 per hop); a fixed block, and two ends a relative 1e-6
-apart, ignore it.
+The quantum is in anchor elements, finite and above 0 (``ANIRA_ERROR_INVALID_ARGUMENT`` from the
+setter, ``ANIRA_ERROR_JSON`` from a contract file), whatever the blocks; prepare refuses blocks
+and a quantum, declared or the default, without a common denominator of at most 2^31 per hop
+(``ANIRA_ERROR_CONFIG``). A fixed block, and two ends a relative 1e-6 apart, ignore it.
 
 A flexible window under a fractional block gets the smallest anchor hop the windows and time ratios
 allow: a latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an
@@ -432,9 +437,9 @@ chose and why (:doc:`../logging`).
 - **The whole block range counts,** ``host_block_min`` included: the inline load is the largest
   share of a block's period the inferences that block completes take, over every block from
   ``host_block_min`` to ``host_block_max``. The blocks of a range are those the worker's latency
-  counts: the declared ``host_block_step``'s (:ref:`usage-fractional-blocks`), else whole samples,
-  of the stream with the largest hop where the streams differ; the two ends count as the blocks
-  they are, a fractional one included. A range from 1 sample makes it the
+  counts: the multiples of its quantum, the declared ``host_block_quantum`` or the default
+  (:ref:`usage-fractional-blocks`); the two ends count as the blocks they are, a fractional one
+  included. A range from 1 sample makes it the
   inference time over one sample's period, the inference time times the host rate, whatever the hop:
   at 48 kHz auto takes inline for a model below 10.4 µs at the default ratio, and an inline plan of
   20.8 µs or more is not real-time. Over hop 512 at 48 kHz and a 5 ms budget a fixed block of 512 is
