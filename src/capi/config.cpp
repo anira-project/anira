@@ -13,7 +13,6 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -194,9 +193,8 @@ bool valid_driver_ratio(double ratio) noexcept {
 }
 
 bool valid_async_deadline(double deadline_ms) noexcept {
-    // A negative deadline is none, whatever its size; NaN fails both comparisons.
-    return deadline_ms >= -std::numeric_limits<double>::max() &&
-           deadline_ms <= k_max_async_deadline_ms;
+    // A negative deadline is none, whatever its size.
+    return std::isfinite(deadline_ms) && deadline_ms <= k_max_async_deadline_ms;
 }
 
 double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
