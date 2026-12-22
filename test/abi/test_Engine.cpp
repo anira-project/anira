@@ -36,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@
 #include "capi/context.h"
 #include "capi/engine.h"
 #include "engines/Adapter.h"
+#include "engines/Adapters.h"
 #include "float_face.h"
 #include "handler_support.h"
 #include "memory_support.h"
@@ -4016,7 +4018,9 @@ TEST(AbiEngine, ADetachedHandleNamesTheEngineWhileSomethingHoldsIt) {
 }
 
 // The engine's flags travel into anira_plan_info.engine_flags of every plan of the engine; a
-// plan that is no registered engine's reads 0, and ANIRA_PLAN_INFO_INIT's tail is 0.
+// built-in engine's plan reads its adapter's promises on the plan's provider
+// (engine::builtin_flags: ANIRA_ENGINE_FLAG_DYNAMIC_TIME for ONNX Runtime and LibTorch on the CPU
+// path, nothing else), and ANIRA_PLAN_INFO_INIT's tail is 0.
 TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
     const anira_plan_info init = ANIRA_PLAN_INFO_INIT;
     EXPECT_EQ(init.engine_flags, 0U);
@@ -4064,7 +4068,7 @@ TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
     EXPECT_EQ(plans[1].engine_flags, 0U);
     anira_handler_destroy(handler);
 
-    // A built-in engine's plan reads 0 as well, where this build has one.
+    // A built-in engine's plan reads its adapter's promises, where this build has one.
     if (!anira_test::oracle_engines().empty()) {
         const anira_test::Handler bundled(context, anira_test::gain_with_custom());
         ASSERT_NE(bundled.m_handler, nullptr);
@@ -4075,7 +4079,21 @@ TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
             << bundled_err.message;
         const std::vector<anira_plan_info> rows = plan_rows(bundled.m_handler);
         ASSERT_GE(rows.size(), 2U);
-        for (const anira_plan_info& row : rows) { EXPECT_EQ(row.engine_flags, 0U); }
+        for (const anira_plan_info& row : rows) {
+            const uint32_t promised =
+                row.engine == ANIRA_ENGINE_CUSTOM
+                    ? 0U
+                    : anira::engine::builtin_flags(static_cast<anira_engine>(row.engine),
+                                                   static_cast<anira_provider>(row.provider));
+            EXPECT_EQ(row.engine_flags, promised) << "engine " << static_cast<int>(row.engine);
+#if !defined(__EMSCRIPTEN__)  // a WebAssembly build's built-in plans report no flag
+            if (row.provider == ANIRA_PROVIDER_CPU &&
+                (row.engine == ANIRA_ENGINE_ONNXRUNTIME || row.engine == ANIRA_ENGINE_LIBTORCH)) {
+                EXPECT_EQ(row.engine_flags, static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME))
+                    << "engine " << static_cast<int>(row.engine);
+            }
+#endif
+        }
     }
 }
 
@@ -4202,6 +4220,19 @@ TEST(AbiEngine, ProcessSeesTheEngineSideExtentsOfALayoutRow) {
     EXPECT_EQ(kept.m_outputs[0].shape[1], 1);
     EXPECT_EQ(kept.m_outputs[0].shape[2], 1);
     EXPECT_EQ(kept.m_outputs[0].shape[3], static_cast<int64_t>(k_hop));
+    // The load record names the Time axis in the engine's order (the layouts take the spec's
+    // axis 2 to the input's axis 1 and to the output's axis 3), with the pinned window as both
+    // its largest and its smallest extent: no call of a Hard handler varies in length.
+    const anira::engine::Model& record =
+        anira_test::session_of(handler)->m_plans.at(0)->m_loaded->model();
+    using TimeAxis = anira::engine::TensorInfo::TimeAxis;
+    EXPECT_EQ(
+        record.m_inputs.at(0).m_time,
+        (std::optional<TimeAxis>{TimeAxis{.m_index = 1, .m_min = static_cast<int64_t>(k_hop)}}));
+    EXPECT_EQ(
+        record.m_outputs.at(0).m_time,
+        (std::optional<TimeAxis>{TimeAxis{.m_index = 3, .m_min = static_cast<int64_t>(k_hop)}}));
+    EXPECT_FALSE(record.time_varies());
     ASSERT_NO_FATAL_FAILURE(run_ramp(handler, 4));
     EXPECT_EQ(gain.m_processed.load(), 4);
     EXPECT_EQ(gain.m_bad_counts.load(), 0U);

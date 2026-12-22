@@ -23,9 +23,15 @@
 // Every call allocates (#273): what a length adds is the question here. "In place": the runner
 // hands the runtime an output value over the caller's memory and copies nothing; check_call
 // (extent_probe.h) proves the result arrived there.
+//
+// anira's adapter over it (#323, ANIRA_ENGINE_FLAG_DYNAMIC_TIME): a record whose Time axis varies
+// loads without memory patterns, and every executor warms up at both ends of the range when it is
+// made; from its first call on, every length runs in place and none asks for more allocations than
+// a call at a steady length.
 
 #ifdef USE_ONNXRUNTIME
 
+#include <anira/abi/enums.h>
 #include <onnxruntime_c_api.h>
 #include <onnxruntime_cxx_api.h>
 
@@ -119,6 +125,19 @@ TEST(ExtentsOnnxRuntime, ABoundedTemplateRunsEveryExtentInPlaceWithoutMemoryPatt
     anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
+}
+
+// anira's adapter over the runtime, a record whose Time axis varies (k_min to k_max), counted from
+// the first call after the executor's own warm-up: every length runs in place, and none asks for
+// more allocations than a call at a steady length (the load runs without memory patterns).
+TEST(ExtentsOnnxRuntime, TheAdapterRunsEveryLengthInPlaceAndNoneAllocatesMore) {
+    anira_test::extents::AdapterRunner runner(ANIRA_ENGINE_ONNXRUNTIME, "onnx");
+    ASSERT_TRUE(runner.ready());
+    const ExtentRecord record = anira_test::extents::probe_after_creation(runner);
+    anira_test::extents::print_bounded("onnxruntime", "adapter after creation", record);
+    anira_test::extents::expect_every_extent(record, true);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    anira_test::extents::expect_no_length_allocates_more(record);
 }
 
 // Memory patterns on (the runtime's default): the first call at each new length allocates more

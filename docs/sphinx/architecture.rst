@@ -185,6 +185,7 @@ prepare asks for an executor of its own (``ANIRA_PREPARE_OWN_EXECUTOR``: a state
 in this release, beside ``ANIRA_PREPARE_EXCLUSIVE``, which says only that its inferences run one at
 a time and in order with a reset at every stream start), never one of the shared instances; a call
 carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` runs on it, every other call on the shared instance it
-names. Each runs one inference over its own scratch on every executor it makes, so none is handed
-out cold. A registered engine should draw the same line between its ``Loaded`` and its
+names. Each warms every executor it makes up over its own scratch (one inference at the template's
+extents, LibTorch's two, and one more at the smallest extents for a model whose calls vary in
+length), so none is handed out cold. A registered engine should draw the same line between its ``Loaded`` and its
 ``Prepared`` (:doc:`custom_engines`).

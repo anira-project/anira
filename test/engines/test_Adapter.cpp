@@ -2,8 +2,9 @@
 // legacy adapter over the 2.x virtual, driven directly: no core, no session. The claim loop
 // under several threads, the exclusive path, a session's own executor beside the shared slots
 // (on every built-in engine of the build too), the float32 helpers of the built-in adapters, the
-// 2.x plan table as requests, and the copies the legacy adapter makes around a descriptor that
-// names other memory than the struct's buffer.
+// 2.x plan table as requests, the copies the legacy adapter makes around a descriptor that names
+// other memory than the struct's buffer, and a call's engine extents (call_extents, CallSlot,
+// the built-in engines' ANIRA_ENGINE_FLAG_DYNAMIC_TIME, ONNX Runtime at each call's extent).
 
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -1080,6 +1082,146 @@ TEST(Adapter, MakeBuiltInEngineAndLoadedAnswerTheEnginesOfTheBuild) {
 #endif
 }
 
+// call_extents (#323): a call of the template's element count gets the template's extents; one of
+// another count gets the template's with its Time extent where the slot's axis takes it; anything
+// else fits nothing. The call's own shape is the spec's (here [1, T], a layout inserting the
+// engine's unit axis), never read for more than its element count.
+TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
+    constexpr int64_t k_min = 37;
+    constexpr int64_t k_max = 4096;
+    anira::engine::TensorInfo slot;
+    slot.m_dims = {1, 1, k_max};
+    slot.m_num_elements = k_max;
+    slot.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = k_min};
+    std::array<int64_t, ANIRA_MAX_RANK> dims{};
+    const auto call_of = [](int64_t extent) {
+        const std::array<int64_t, 2> shape{1, extent};
+        anira_tensor tensor{};
+        anira_tensor_init_host(&tensor, nullptr, ANIRA_DTYPE_F32, 2, shape.data());
+        return tensor;
+    };
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max), dims), static_cast<size_t>(k_max));
+    EXPECT_EQ((std::array<int64_t, 3>{dims[0], dims[1], dims[2]}),
+              (std::array<int64_t, 3>{1, 1, k_max}));
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(500), dims), 500U);
+    EXPECT_EQ((std::array<int64_t, 3>{dims[0], dims[1], dims[2]}),
+              (std::array<int64_t, 3>{1, 1, 500}));
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_min), dims), static_cast<size_t>(k_min));
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_min - 1), dims), 0U)
+        << "below the smallest";
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max + 1), dims), 0U)
+        << "above the template";
+    EXPECT_TRUE(slot.time_varies());
+
+    // Two channels: a count the other extents do not divide fits nothing.
+    anira::engine::TensorInfo stereo = slot;
+    stereo.m_dims = {1, 2, k_max};
+    stereo.m_num_elements = 2 * k_max;
+    EXPECT_EQ(anira::engine::call_extents(stereo, call_of(501), dims), 0U);
+    EXPECT_EQ(anira::engine::call_extents(stereo, call_of(1000), dims), 1000U);
+    EXPECT_EQ(dims[2], 500);
+
+    // No Time axis, or one that never varies: the template's count alone. A smallest extent below
+    // 1 is 1, so a template of extent 1 never varies.
+    anira::engine::TensorInfo fixed = slot;
+    fixed.m_time.reset();
+    EXPECT_EQ(anira::engine::call_extents(fixed, call_of(500), dims), 0U);
+    EXPECT_FALSE(fixed.time_varies());
+    fixed.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = k_max};
+    EXPECT_FALSE(fixed.time_varies());
+    EXPECT_EQ(anira::engine::call_extents(fixed, call_of(500), dims), 0U);
+    anira::engine::TensorInfo single = slot;
+    single.m_dims = {1, 1, 1};
+    single.m_num_elements = 1;
+    single.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 0};
+    EXPECT_FALSE(single.time_varies());
+    // A Time axis whose smallest extent is left unset never varies: the template's is its only one.
+    anira::engine::TensorInfo unset = slot;
+    unset.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2};
+    EXPECT_FALSE(unset.time_varies());
+    EXPECT_EQ(anira::engine::call_extents(unset, call_of(500), dims), 0U);
+
+    // A template without a positive Time extent (an unbounded one, D3's pass-through, which no
+    // record carries yet: the adapters need the largest extent a call carries) fits no other
+    // count, and neither does one whose other extent is not positive.
+    anira::engine::TensorInfo unbounded = slot;
+    unbounded.m_dims = {1, 1, -1};
+    unbounded.m_num_elements = 0;
+    EXPECT_EQ(anira::engine::call_extents(unbounded, call_of(500), dims), 0U);
+    anira::engine::TensorInfo empty_channel = slot;
+    empty_channel.m_dims = {1, 0, k_max};
+    empty_channel.m_num_elements = 0;
+    EXPECT_EQ(anira::engine::call_extents(empty_channel, call_of(500), dims), 0U);
+
+    // A template whose extents multiply past the largest element count fits nothing. Wrapped,
+    // this one's product would be k_max, and a call of 500 would run at [max, max, 500].
+    anira::engine::TensorInfo huge = slot;
+    huge.m_dims = {std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max(), k_max};
+    huge.m_num_elements = 0;
+    EXPECT_EQ(anira::engine::call_extents(huge, call_of(500), dims), 0U);
+
+    // A call of no element fits nothing.
+    const std::array<int64_t, 2> no_elements{1, 0};
+    anira_tensor empty_call{};
+    anira_tensor_init_host(&empty_call, nullptr, ANIRA_DTYPE_F32, 2, no_elements.data());
+    EXPECT_EQ(anira::engine::call_extents(slot, empty_call, dims), 0U);
+
+    // Storage too short for the template's rank: nothing written, nothing fits.
+    std::array<int64_t, 2> short_dims{};
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max), short_dims), 0U);
+
+    // An executor's slot: a call taken is its memory as a packed block of its count, at its
+    // engine extents; a refusal names the engine, the side and the slot (the call's count and the
+    // range, with the effective smallest extent; the block it is not).
+    anira::engine::CallSlot input(slot, "engine", "input", 3);
+    std::vector<float> memory(100);
+    const std::array<int64_t, 2> shape{1, 100};
+    anira_tensor packed{};
+    anira_tensor_init_host(&packed, memory.data(), ANIRA_DTYPE_F32, 2, shape.data());
+    const anira::engine::CallSlot::Memory taken = input.memory_of(packed);
+    EXPECT_EQ(taken.m_data, memory.data());
+    EXPECT_EQ(taken.m_elements, 100U);
+    EXPECT_EQ(std::vector<int64_t>(taken.m_dims.begin(), taken.m_dims.end()),
+              (std::vector<int64_t>{1, 1, 100}));
+    const auto refusal_of = [](anira::engine::CallSlot& call_slot, const anira_tensor& call) {
+        try {
+            static_cast<void>(call_slot.memory_of(call));
+        } catch (const StatusError& e) {
+            EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
+            return std::string(e.what());
+        }
+        ADD_FAILURE() << "the call was taken";
+        return std::string();
+    };
+    std::string message = refusal_of(input, call_of(k_max + 1));
+    EXPECT_NE(message.find("engine: input slot 3 carries 4097 elements"), std::string::npos)
+        << message;
+    EXPECT_NE(message.find("from 37 to 4096"), std::string::npos) << message;
+    message = refusal_of(input, call_of(100));
+    EXPECT_NE(message.find("engine: input slot 3 is not a packed"), std::string::npos) << message;
+    anira::engine::TensorInfo from_zero = slot;
+    from_zero.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 0};
+    anira::engine::CallSlot output(from_zero, "engine", "output", 0);
+    message = refusal_of(output, call_of(k_max + 1));
+    EXPECT_NE(message.find("from 1 to 4096"), std::string::npos) << message;
+}
+
+// The flags as built (#323): ONNX Runtime and LibTorch promise per-call extents on the CPU path
+// alone, no other engine does, and no provider beyond the CPU earns it before a probe runs it.
+TEST(Adapter, OnlyOnnxRuntimeAndLibTorchRunEachCallAtItsExtentsOnTheCpu) {
+    for (const anira_engine engine : {ANIRA_ENGINE_ONNXRUNTIME,
+                                      ANIRA_ENGINE_LIBTORCH,
+                                      ANIRA_ENGINE_TFLITE,
+                                      ANIRA_ENGINE_LITERT,
+                                      ANIRA_ENGINE_EXECUTORCH}) {
+        const bool dynamic = engine == ANIRA_ENGINE_ONNXRUNTIME || engine == ANIRA_ENGINE_LIBTORCH;
+        EXPECT_EQ(anira::engine::builtin_flags(engine, ANIRA_PROVIDER_CPU),
+                  dynamic ? static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME) : 0U)
+            << "engine " << static_cast<int>(engine);
+        EXPECT_EQ(anira::engine::builtin_flags(engine, ANIRA_PROVIDER_CUDA), 0U);
+    }
+}
+
 // A built-in engine's init is its object's, once: the first loaded model's init runs it with
 // the record, every later one finds it done, and load refuses to run before it (what load
 // builds runs over what init built). A refused init is not remembered, so the next init runs
@@ -1461,6 +1603,19 @@ TEST(AdapterOnnxRuntime, ADescriptorTheAdapterCannotBindFailsTheCall) {
 TEST(AdapterOnnxRuntime, AnOwnExecutorRunsBesideTheSharedSlots) {
     anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_ONNXRUNTIME,
                                                         onnx_gain_model());
+}
+
+// Per-call extents (#323): a record whose Time axis varies runs every call at the extents its
+// descriptors carry, from the smallest to the template's, both sides bound in place (no copy
+// either way); a call outside the range is refused.
+TEST(AdapterOnnxRuntime, EachCallRunsAtItsOwnTimeExtentInPlace) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_ONNXRUNTIME, "onnx", 0);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterOnnxRuntime, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_ONNXRUNTIME, "onnx");
 }
 
 #endif  // USE_ONNXRUNTIME

@@ -3,10 +3,10 @@
 
 // The shared part of the engine extent probes (#322, the first ticket of M3-B, digest D3, D4, D31,
 // D33): what every built-in engine's runtime does with a Time extent that changes from call to
-// call, asked of the runtime itself through its own API (the adapters run the fixed dims of their
-// load record until M3-B's later tickets), over memory of the caller's, as an adapter binds a
-// chunk's. Each test file (test_Extents<Engine>.cpp) implements an ExtentRunner for its runtime and
-// runs the two procedures below on it:
+// call, asked of the runtime itself through its own API, over memory of the caller's, as an adapter
+// binds a chunk's; and, for the engines whose adapter sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (#323),
+// asked of anira's adapter over it (AdapterRunner). Each test file (test_Extents<Engine>.cpp)
+// implements an ExtentRunner for its runtime and runs the procedures below on it:
 //
 // - a bounded template (the effective maximum k_max is known at load, as prepare knows it for a
 //   finite window): the runner is told the maximum at load and warmed at both ends of the legal
@@ -16,7 +16,10 @@
 //   allocating after a warm-up at both ends, is whether the last three allocate more than the
 //   first;
 // - an unbounded template (no maximum at load, D3's pass-through case): no warm-up, the three
-//   extents in increasing order, then each again.
+//   extents in increasing order, then each again;
+// - after creation (the adapter's runner, whose executor warmed up when it was made, at both ends
+//   of a record whose Time axis varies): no warm-up of the probe's own, the same kinds of call as
+//   the bounded procedure counted from the first call on.
 //
 // Every call is checked (the model doubles its input, exactly in float32, and writes nothing past
 // the call's extent) and its allocation requests are counted with support/malloc_probe.h. What a
@@ -35,32 +38,33 @@
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "../support/malloc_probe.h"
+#include "engine_test_support.h"
 #include "engines/Adapter.h"
 #include "gtest/gtest.h"
 
 namespace anira_test::extents {
 
 /// The model every engine runs: the "double" variant of the bundled VariantGainNetwork
-/// (processed_data = 2 * data, one input data [1, 1, N] and one output [1, 1, N], float32), whose
-/// Time axis N is dynamic in every format; the ExecuTorch export bounds it at 65536 (its memory
+/// (anira_test::variant_gain_double_path: processed_data = 2 * data, [1, 1, N] in and out,
+/// float32, N dynamic in every format; the ExecuTorch export bounds it at 65536, its memory
 /// plan's upper bound). Every product is exact in float32.
 inline std::string model_path(const char* extension) {
-    return std::string(ANIRA_EXTRAS_MODELS_DIR) +
-           "/model-pool/example-models/VariantGainNetwork/models/"
-           "variant_gain_network_double_mono." +
-           extension;
+    return anira_test::variant_gain_double_path(extension);
 }
 inline constexpr float k_weight = 2.0F;
 
 /// The legal range of the bounded template: its smallest and largest window. The three extents of
 /// the record are P3's (the digest's probe of ONNX Runtime 1.26 in Python): the smallest, one in
-/// the middle and the largest.
-inline constexpr int64_t k_min = 37;
+/// the middle and the largest (the per-call cases' range, anira_test::k_call_min and
+/// k_call_max).
+inline constexpr int64_t k_min = anira_test::k_call_min;
 inline constexpr int64_t k_mid = 512;
-inline constexpr int64_t k_max = 4096;
+inline constexpr int64_t k_max = anira_test::k_call_max;
 inline constexpr std::array<int64_t, 3> k_record_extents{k_mid, k_min, k_max};
 
 /// Legal lengths inside [k_min, k_max] that no warm-up runs: "any legal length" (D33). k_mid is
@@ -144,6 +148,8 @@ struct ExtentRecord {
     /// Unbounded: the first call at k_min, k_mid and k_max (in that order, no warm-up), and a
     /// call when each runs again.
     std::array<CallCost, 3> m_first{};
+    /// After creation (probe_first_call): the first call at k_max after the runner's own warm-up.
+    CallCost m_first_call;
     CallCost m_again;
 };
 
@@ -248,6 +254,79 @@ inline ExtentRecord probe_unbounded(ExtentRunner& runner) {
     return record;
 }
 
+/// The procedure after creation: the runner's own warm-up ran when it was made (an adapter's
+/// executor), and the probe runs none. The first call at each end (k_min, then k_max), counted as
+/// changes; each unseen length once, counted, then each once more, counted; one call at k_max,
+/// then k_fixed_calls more at it, counted as steady.
+inline ExtentRecord probe_after_creation(ExtentRunner& runner) {
+    ExtentRecord record;
+    AlignedFloats input;
+    AlignedFloats output;
+    for (const int64_t extent : {k_min, k_max}) {
+        call(runner, extent, input, output, record, &record.m_change);
+    }
+    for (const int64_t extent : k_unseen_extents) {
+        call(runner, extent, input, output, record, &record.m_unseen);
+    }
+    for (const int64_t extent : k_unseen_extents) {
+        call(runner, extent, input, output, record, &record.m_unseen_again);
+    }
+    call(runner, k_max, input, output, record);
+    for (int n = 0; n < k_fixed_calls; ++n) {
+        call(runner, k_max, input, output, record, &record.m_steady);
+    }
+    return record;
+}
+
+/// The first call after creation at k_max, counted (m_first_call), then k_fixed_calls more at it,
+/// counted as steady: what a fixed record's runner asks of its executor's own warm-up.
+inline ExtentRecord probe_first_call(ExtentRunner& runner) {
+    ExtentRecord record;
+    AlignedFloats input;
+    AlignedFloats output;
+    call(runner, k_max, input, output, record, &record.m_first_call);
+    for (int n = 0; n < k_fixed_calls; ++n) {
+        call(runner, k_max, input, output, record, &record.m_steady);
+    }
+    return record;
+}
+
+/// anira's adapter of a built-in engine over the double variant, as the inference thread drives
+/// it: the record's template at k_max and its Time axis from `smallest` (k_min: a record whose
+/// calls vary in length; k_max: one whose calls do not, as a Hard prepare makes every record
+/// today; anira_test::variant_gain_double_record), its loaded model, and a session with an
+/// executor of its own (anira_test::OwnExecutorSession); every call is Prepared::run_own over
+/// descriptors of [1, 1, extent] kept here. A result is in place where the executor counted no
+/// copy of it.
+class AdapterRunner final : public ExtentRunner {
+public:
+    AdapterRunner(anira_engine engine, const char* extension, int64_t smallest = k_min)
+        : m_session(anira_test::variant_gain_double_record(engine, extension, smallest, k_max)) {}
+
+    /// Whether the engine is in the build and the session has its own executor.
+    bool ready() const noexcept { return m_session.own() != nullptr; }
+
+    bool run(int64_t extent, const float* input, float* output) override {
+        const std::array<int64_t, 3> dims{1, 1, extent};
+        anira_tensor_init_host(&m_inputs[0],
+                               const_cast<float*>(input),
+                               ANIRA_DTYPE_F32,
+                               3,
+                               dims.data());
+        anira_tensor_init_host(&m_outputs[0], output, ANIRA_DTYPE_F32, 3, dims.data());
+        const uint64_t copies = m_session.own()->copies_out();
+        if (m_session.run(m_inputs, m_outputs) != ANIRA_OK) {
+            throw std::runtime_error("the adapter refused a call at " + std::to_string(extent));
+        }
+        return m_session.own()->copies_out() == copies;
+    }
+
+private:
+    anira_test::OwnExecutorSession m_session;
+    std::vector<anira_tensor> m_inputs = std::vector<anira_tensor>(1);
+    std::vector<anira_tensor> m_outputs = std::vector<anira_tensor>(1);
+};
+
 /// The record's line in the test log: "[extents] <engine> <case> bounded: ...".
 inline void print_bounded(const char* engine, const char* label, const ExtentRecord& record) {
     const auto requests = [](const CallCost& cost) {
@@ -304,6 +383,14 @@ inline void expect_every_extent(const ExtentRecord& record, bool in_place) {
     EXPECT_GT(record.m_calls, 0U);
     EXPECT_EQ(record.m_in_place_calls, in_place ? record.m_calls : 0U)
         << (in_place ? "a result was not in the caller's memory" : "a result was in place");
+}
+
+/// The relation an adapter's record pins: a change of length, a length no call ran before and
+/// those lengths again ask for no more allocations than a call at a steady length.
+inline void expect_no_length_allocates_more(const ExtentRecord& record) {
+    EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
+    EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
+    EXPECT_LE(record.m_unseen_again.m_requests, record.m_steady.m_requests);
 }
 
 /// That the counting malloc sees the runtime: a call at a steady length allocates on every engine

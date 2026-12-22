@@ -201,6 +201,7 @@ anira_add_test_binary(test_engines WHITE_BOX
 	engines/test_ExecuTorchModelFunction.cpp
 	engines/test_AdapterExecuTorch.cpp
 	engines/test_AdapterLibTorch.cpp
+	engines/test_DescriptorAdapter.cpp
 )
 # The engine room (src/engines/Adapter.h and the adapters) for test_Adapter.
 # test_AdapterLibTorch looks OpenBLAS up with dlsym; glibc before 2.34 keeps it in libdl
@@ -317,12 +318,13 @@ if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_
 endif()
 
 # What each built-in engine's runtime does with a Time extent that changes per call and with an
-# output whose extent the model decides (engines/extent_probe.h, #322): an executable of its own,
+# output whose extent the model decides (engines/extent_probe.h, #322), and what anira's adapter
+# over it adds where the adapter sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (#323): an executable of its own,
 # because support/malloc_probe.cpp defines the C library's allocation entries (malloc and its
 # siblings), which count every request of the process while a probe counts and forward to glibc's
 # own allocator; ELF symbol interposition binds every runtime's shared library to them
-# (ENABLE_EXPORTS puts them into the dynamic symbol table). The probes ask the runtimes themselves,
-# not anira's adapters, so the binary links every engine's anira::<engine> target for its headers,
+# (ENABLE_EXPORTS puts them into the dynamic symbol table). The probes ask the runtimes themselves
+# through their own APIs, so the binary links every engine's anira::<engine> target for its headers,
 # as a consumer whose own code calls an engine does (anira_link_backends' list), beside the
 # library's objects (WHITE_BOX: the same closure of engine libraries as test_engines). Built:
 #   - on Linux alone: the interposition is ELF's and the forwarding glibc's (__libc_malloc);

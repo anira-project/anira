@@ -19,8 +19,15 @@
 //   which the caller reads back and copies (D4's capacity rule).
 // Every call allocates (the view, the result, the executor's frames; #274): what a length adds is
 // the question here.
+//
+// anira's adapter over it (#323, ANIRA_ENGINE_FLAG_DYNAMIC_TIME): every executor warms up with the
+// graph executor's two calls, and at both ends of the range for a record whose Time axis varies,
+// when it is made; from its first call on, every length runs (the output copied once) and none
+// asks for more allocations than a call at a steady length.
 
 #ifdef USE_LIBTORCH
+
+#include <anira/abi/enums.h>
 
 // LibTorch headers trigger many warnings; disabled for them alone, as the adapter does.
 #if defined(__GNUC__) || defined(__clang__)
@@ -116,6 +123,39 @@ TEST(ExtentsLibTorch, ABoundedTemplateRunsEveryExtent) {
     anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
+}
+
+// anira's adapter over the runtime, a record whose Time axis varies (k_min to k_max), counted from
+// the first call after the executor's own warm-up: every length runs, its output copied once, and
+// none asks for more allocations than a call at a steady length (so the first call is past the
+// graph executor's two).
+TEST(ExtentsLibTorch, TheAdapterRunsEveryLengthAndNoneAllocatesMore) {
+    anira_test::extents::AdapterRunner runner(ANIRA_ENGINE_LIBTORCH, "pt");
+    ASSERT_TRUE(runner.ready());
+    const ExtentRecord record = anira_test::extents::probe_after_creation(runner);
+    anira_test::extents::print_bounded("libtorch", "adapter after creation", record);
+    anira_test::extents::expect_every_extent(record, false);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    anira_test::extents::expect_no_length_allocates_more(record);
+}
+
+// A record whose calls do not vary (every record a Hard prepare makes today): the executor's
+// warm-up runs the graph executor's two calls at the template when it is made, so its first call
+// asks for no more allocations than a steady one.
+TEST(ExtentsLibTorch, TheAdaptersFirstCallOnAFixedRecordIsPastTheGraphExecutors) {
+    anira_test::extents::AdapterRunner runner(ANIRA_ENGINE_LIBTORCH,
+                                              "pt",
+                                              anira_test::extents::k_max);
+    ASSERT_TRUE(runner.ready());
+    const ExtentRecord record = anira_test::extents::probe_first_call(runner);
+    std::printf(
+        "[extents] libtorch adapter, fixed record: the first call after creation %llu "
+        "allocation requests, a steady call %llu\n",
+        static_cast<unsigned long long>(record.m_first_call.m_requests),
+        static_cast<unsigned long long>(record.m_steady.m_requests));
+    anira_test::extents::expect_every_extent(record, false);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    EXPECT_LE(record.m_first_call.m_requests, record.m_steady.m_requests);
 }
 
 // The same with a chained module, whose intermediates the runtime allocates at the call's extent.

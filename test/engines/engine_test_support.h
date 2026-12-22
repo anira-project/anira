@@ -5,8 +5,10 @@
 // room's interface (no Context, no threads): the record of a model as a session's prepare
 // hands it over, the buffers of a chunk, the descriptors over them and the context of one
 // call an adapter's run takes, checking the buffers, reading a model file into memory for
-// the "model as bytes" paths, and the check of a session's own executor beside the shared
-// slots that every built-in engine of the build runs.
+// the "model as bytes" paths, the check of a session's own executor beside the shared
+// slots that every built-in engine of the build runs, and the per-call Time extent cases of the
+// engines that set ANIRA_ENGINE_FLAG_DYNAMIC_TIME (a record of the bundled VariantGainNetwork
+// whose Time axis varies, run through a session's own executor).
 
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -14,6 +16,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -227,6 +230,151 @@ inline void expect_own_executor_beside_shared_slots(anira_engine engine,
     EXPECT_EQ(copies_of(*own), own_copies) << "the claimed call ran on the own executor";
     loaded->release(second);
     loaded->release(first);
+}
+
+/// The bundled VariantGainNetwork's "double" variant (processed_data = 2 * data, one input and
+/// one output [1, 1, N], float32, its Time axis N dynamic in every format; the ExecuTorch export
+/// bounds it at 65536) in the format of `extension`. Every product is exact in float32.
+inline std::string variant_gain_double_path(const char* extension) {
+    return std::string(ANIRA_EXTRAS_MODELS_DIR) +
+           "/model-pool/example-models/VariantGainNetwork/models/"
+           "variant_gain_network_double_mono." +
+           extension;
+}
+
+/// The record of the double variant for `engine`: its template [1, 1, largest] on both sides
+/// and its Time axis (axis 2) taking any extent from `smallest` to `largest` per call. Equal,
+/// they make a record whose calls do not vary in length, as a Hard prepare hands every record
+/// today.
+inline anira::engine::Model variant_gain_double_record(anira_engine engine,
+                                                       const char* extension,
+                                                       int64_t smallest,
+                                                       int64_t largest) {
+    anira::engine::Model model = model_record(engine,
+                                              variant_gain_double_path(extension),
+                                              {{1, 1, largest}},
+                                              {{1, 1, largest}});
+    for (anira::engine::TensorInfo* tensor : {&model.m_inputs[0], &model.m_outputs[0]}) {
+        tensor->m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = smallest};
+    }
+    return model;
+}
+
+/// A built-in engine's loaded model of a record, initialised and loaded, and one session over it
+/// with an executor of its own: run() is the call an inference thread, or the driver thread
+/// under inline execution, makes on it (Prepared::run_own). loaded() is null for an engine the
+/// build lacks.
+class OwnExecutorSession {
+public:
+    explicit OwnExecutorSession(const anira::engine::Model& model)
+        : m_loaded(anira::engine::make_builtin_loaded(
+              anira::engine::make_builtin_engine(model.m_engine))) {
+        if (m_loaded == nullptr) { return; }
+        anira_init_info info = ANIRA_INIT_INFO_INIT;
+        info.log_level = static_cast<uint32_t>(anira::get_log_level());
+        m_loaded->init(info);
+        m_loaded->load(model);
+        m_session = m_loaded->prepare(anira::engine::PrepareRequest{.m_exclusive = false,
+                                                                    .m_own_executor = true,
+                                                                    .m_info = nullptr});
+        const auto* prepared =
+            dynamic_cast<const anira::engine::ExecutorPrepared*>(m_session.get());
+        m_own = prepared != nullptr ? prepared->own() : nullptr;
+    }
+
+    const std::shared_ptr<anira::engine::Loaded>& loaded() const noexcept { return m_loaded; }
+    /// The session's own executor, whose copy counters every call of run() moves.
+    const anira::engine::Executor* own() const noexcept { return m_own; }
+
+    /// One call over `inputs` and `outputs` on the session's own executor.
+    anira_status run(const std::vector<anira_tensor>& inputs,
+                     std::vector<anira_tensor>& outputs) const {
+        return m_session->run_own(context_of(inputs, outputs), false);
+    }
+
+private:
+    std::shared_ptr<anira::engine::Loaded> m_loaded;
+    std::unique_ptr<anira::engine::Prepared> m_session;
+    const anira::engine::Executor* m_own = nullptr;
+};
+
+/// The smallest and the largest Time extent of the per-call cases, and the extents their calls
+/// run at: the record's three (the smallest, one in the middle, the template's), then lengths
+/// between them in no order.
+inline constexpr int64_t k_call_min = 37;
+inline constexpr int64_t k_call_max = 4096;
+inline constexpr std::array<int64_t, 7>
+    k_call_extents{k_call_min, 512, k_call_max, 100, 4095, 38, 1000};
+
+/// One call of `session` (a record of the double variant) at Time extent `extent` over a ramp,
+/// the output buffer longer than the call with a guard value past its extent. Returns the
+/// call's status; `doubled` says whether the output is twice the input and the guard untouched.
+inline anira_status run_double_at(const OwnExecutorSession& session,
+                                  int64_t extent,
+                                  bool& doubled) {
+    std::vector<float> input(static_cast<size_t>(extent));
+    for (size_t n = 0; n < input.size(); ++n) {
+        input[n] = static_cast<float>(static_cast<int64_t>(n % 64) - 32) * 0.5F;
+    }
+    constexpr float k_guard = -1234.5F;
+    std::vector<float> output(static_cast<size_t>(extent) + 16, k_guard);
+    const std::array<int64_t, 3> dims{1, 1, extent};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    const anira_status status = session.run(inputs, outputs);
+    doubled = true;
+    for (size_t n = 0; n < input.size(); ++n) { doubled = doubled && output[n] == 2.0F * input[n]; }
+    for (size_t n = input.size(); n < output.size(); ++n) {
+        doubled = doubled && output[n] == k_guard;
+    }
+    return status;
+}
+
+/// A record of the double variant whose Time axis varies (k_call_min to k_call_max) on
+/// `engine`: the loaded model promises ANIRA_ENGINE_FLAG_DYNAMIC_TIME, every call of
+/// k_call_extents runs at its own extent and doubles its input, no input is copied, each output
+/// is copied `copies_out_per_call` times (the engine's stated mover), and a call above the
+/// template or below the smallest extent is refused (ANIRA_ERROR_INVALID_ARGUMENT).
+inline void expect_each_call_runs_at_its_time_extent(anira_engine engine,
+                                                     const char* extension,
+                                                     uint64_t copies_out_per_call) {
+    const OwnExecutorSession session(
+        variant_gain_double_record(engine, extension, k_call_min, k_call_max));
+    ASSERT_NE(session.loaded(), nullptr)
+        << "engine " << static_cast<int>(engine) << " is not in the build";
+    ASSERT_NE(session.own(), nullptr);
+    EXPECT_NE(session.loaded()->flags() & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME),
+              0U);
+    const uint64_t copies_in = session.own()->copies_in();
+    const uint64_t copies_out = session.own()->copies_out();
+    for (const int64_t extent : k_call_extents) {
+        bool doubled = false;
+        EXPECT_EQ(run_double_at(session, extent, doubled), ANIRA_OK) << "extent " << extent;
+        EXPECT_TRUE(doubled) << "extent " << extent;
+    }
+    EXPECT_EQ(session.own()->copies_in(), copies_in) << "an input was copied";
+    EXPECT_EQ(session.own()->copies_out() - copies_out,
+              copies_out_per_call * k_call_extents.size());
+    for (const int64_t extent : {k_call_max + 1, k_call_min - 1}) {
+        bool doubled = false;
+        EXPECT_EQ(run_double_at(session, extent, doubled), ANIRA_ERROR_INVALID_ARGUMENT)
+            << "extent " << extent;
+    }
+}
+
+/// A record of the double variant whose Time axis does not vary (its smallest extent the
+/// template's) refuses a call below the template on `engine`.
+inline void expect_a_fixed_record_refuses_a_shorter_call(anira_engine engine,
+                                                         const char* extension) {
+    const OwnExecutorSession session(
+        variant_gain_double_record(engine, extension, k_call_max, k_call_max));
+    ASSERT_NE(session.loaded(), nullptr);
+    bool doubled = false;
+    EXPECT_EQ(run_double_at(session, k_call_max, doubled), ANIRA_OK);
+    EXPECT_TRUE(doubled);
+    EXPECT_EQ(run_double_at(session, 512, doubled), ANIRA_ERROR_INVALID_ARGUMENT);
 }
 
 }  // namespace anira_test

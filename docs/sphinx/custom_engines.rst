@@ -414,8 +414,9 @@ the tensor accessors are ``ANIRA_NONBLOCKING``, so a body made of them keeps it.
 Flags and the engine in the report
 ----------------------------------
 
-The flags are reported in ``anira_plan_info.engine_flags`` of every plan of the engine (0 for a
-built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMENT`` at create.
+The flags are reported in ``anira_plan_info.engine_flags`` of every plan of the engine (a
+built-in one's are its own, below); a bit the header does not define is
+``ANIRA_ERROR_INVALID_ARGUMENT`` at create.
 
 - ``ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL``: an entry may have no source, neither path nor bytes
   (``ModelConfig::add_model(id)``, a NULL path in C, a JSON entry without ``"path"``); the load reads
@@ -434,11 +435,16 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
   :ref:`usage-execution`); a handler with a plan on an engine without it runs worker. Which
   engines anira ships promise it: :ref:`engines-realtime`.
 - ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: ``process`` accepts a Time extent that varies per call at or
-  below the template's. Reported.
+  below the template's: it reads each call's extents from that call's tensors, as the engine rule
+  says. Reported.
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
-No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
+Of the built-in engines, ONNX Runtime and LibTorch set ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the
+CPU path of a native build, not under WebAssembly, where no probe ran them (every input in place
+at the call's extent; ONNX Runtime's outputs in place too, LibTorch's copied once, as at a fixed
+extent); none sets another.
+``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the
 pair is ``ANIRA_ENGINE_CUSTOM`` with the id and the plan's provider beside it (``ANIRA_PROVIDER_CUSTOM``

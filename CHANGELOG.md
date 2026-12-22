@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Tests (#322):** `test_engine_extents` (Linux, not under ASan, TSan, LSan or RTSan; `contributing/testing.rst`) pins what each built-in engine's runtime does with a Time extent that changes per call and with an output whose extent the data decides, and counts every call's allocations with a counting `malloc` (`test/support/malloc_probe.h`).
+- **ONNX Runtime and LibTorch run each call at its own Time extent (#323):** both set `ANIRA_ENGINE_FLAG_DYNAMIC_TIME` on the CPU path of a native build (not under WebAssembly, where no probe ran them). Every inference reads its extents from that call's tensors, a Time extent from the load record's smallest up to its template's (the template is the largest a call carries); the inputs stay bound in place, ONNX Runtime's outputs too, and LibTorch copies each output once, as at a fixed extent. A load whose calls vary in length runs ONNX Runtime without memory patterns, and each of its executors warms up at both ends of the range when it is made (the template's extents, then the smallest), so from an executor's first call on no length asks for more allocations than a call at a steady length (`test_engine_extents`: `ExtentsOnnxRuntime.TheAdapterRunsEveryLengthInPlaceAndNoneAllocatesMore`, `ExtentsLibTorch.TheAdapterRunsEveryLengthAndNoneAllocatesMore`). The handlers' records keep the Hard contract's pinned window as both their template and their smallest extent, so no handler varies a call's length yet; M3's per-call windows and Async are what lower it.
+
+### Changed
+
+- **`anira_plan_info.engine_flags` of a built-in plan (#323):** reads the engine's promises on the plan's provider, `ANIRA_ENGINE_FLAG_DYNAMIC_TIME` for ONNX Runtime and LibTorch on the CPU path of a native build, where it read 0 for every built-in plan.
+- **LibTorch's creation warm-up (#323):** every LibTorch executor, a fixed load's included, makes at least two warm-up calls at the template when it is made (it made one): the TorchScript graph executor profiles a method's first call and optimises at its second, thousands of allocations each, which no longer land on an inference thread's first calls. A module that keeps state in its own attributes starts its first stream two zero-input calls deep instead of one.
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 

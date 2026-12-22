@@ -1349,8 +1349,10 @@ typedef enum anira_phase {
 /**
  * @brief anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies
  * per call, at or below the template's of its load record; a Time extent below the
- * template is legal only under this bit. Reported in anira_plan_info.engine_flags; no
- * built-in engine sets it.
+ * template is legal only under this bit. Reported in anira_plan_info.engine_flags. ONNX
+ * Runtime and LibTorch set it on the CPU path of a native build (not under WebAssembly,
+ * where no probe ran them): each call runs at the extents its tensors carry, bound in
+ * place where the engine binds the slot in place; no other built-in engine sets it.
  */
 #define ANIRA_ENGINE_FLAG_DYNAMIC_TIME 4u
 
