@@ -46,6 +46,7 @@ const fakes = () => {
   const waits: [number, number][] = []
   const executions: [number, number][] = []
   const calls: string[] = []
+  const destroyed: number[] = []
   // The host blocks the stand-in stores (min, max, rate), as anira_contract_create_hard does.
   const blocks = [0, 0, 0]
   // The Async contract the stand-in stores (handle 78; 77 is the Hard one), with the library's
@@ -179,12 +180,15 @@ const fakes = () => {
       module.HEAPF64[rate >>> 3] = blocks[2]
       return anira_status.ANIRA_OK
     },
-    _anira_contract_destroy: () => {},
+    _anira_contract_destroy: (contract: number) => {
+      destroyed.push(contract)
+    },
   }
   return {
     abi: new AniraBindings(module as unknown as AbiModule),
     HARD,
     ASYNC,
+    destroyed,
     costs,
     states,
     ratios,
@@ -414,4 +418,15 @@ test("an Async contract's read-back and setters on a Hard contract throw WRONG_C
   wrong(() => hard.asyncDeadline(5))
   wrong(() => hard.asyncPolicy(anira_late_policy.ANIRA_LATE_FINISH, 0, 0))
   hard.destroy()
+})
+
+test('an Async contract whose field is refused throws and destroys the handle it made', () => {
+  const { abi, destroyed, ASYNC } = fakes()
+  assert.throws(
+    () => ContractHandle.async({ abi }, { onLate: 7 }),
+    (error: unknown) =>
+      error instanceof AniraError &&
+      error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+  )
+  assert.deepEqual(destroyed, [ASYNC], 'no handle leaks from a refused field')
 })
