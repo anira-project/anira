@@ -158,8 +158,8 @@ export type AsyncContractOptions = {
   parallel?: number
   /**
    * The most tickets the handler holds open, from submit to close (`anira::Async::max_tickets`,
-   * the contract file's `"max_tickets"`): 0 (the default, also when left out) is auto,
-   * `parallel + 1` under a deadline and 64 without.
+   * `anira_contract_async_set_policy`, the contract file's `"max_tickets"`): 0 (the default, also
+   * when left out) is auto, `parallel + 1` under a deadline and 64 without.
    */
   maxTickets?: number
   /**

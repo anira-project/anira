@@ -140,8 +140,9 @@ decoder files add ``"on_miss": "zeros"``):
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``
      - The root of an Async contract (:ref:`usage-async`): ``deadline_ms`` (a number, milliseconds
-       from a job's submit, at most 9223372036854; a negative one or no key: none), ``on_late`` (``"finish"`` or ``"drop"``), ``parallel``
-       and ``max_tickets`` (counts; 0 or no key: auto). ``ContractHandle::async()`` reads it back
+       from a job's submit, at most 9223372036854; a negative one or no key: none), ``on_late``
+       (``"finish"`` or ``"drop"``), ``parallel`` and ``max_tickets`` (counts; 0 or no key: auto).
+       ``ContractHandle::async()`` reads it back.
    * - ``edge_cost``
      - ``"zero_copy"``, ``"copy"``, ``"unified_transfer"`` or ``"dedicated_transfer"``; no key: no
        limit
