@@ -441,8 +441,9 @@ built-in one's are its own, below); a bit the header does not define is
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
 Of the built-in engines, ONNX Runtime and LibTorch set ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the
-CPU path (every input in place at the call's extent; ONNX Runtime's outputs in place too,
-LibTorch's copied once, as at a fixed extent); none sets another.
+CPU path of a native build, not under WebAssembly, where no probe ran them (every input in place
+at the call's extent; ONNX Runtime's outputs in place too, LibTorch's copied once, as at a fixed
+extent); none sets another.
 ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the

@@ -81,7 +81,8 @@ std::vector<ProviderInfo> builtin_providers(anira_engine engine);
 /// and provider and never per model: what every loaded model of it answers (ExecutorLoaded::
 /// flags) and what a prepare reads before anything loads (ANIRA_EXECUTION_AUTO's promise
 /// check). None earns ANIRA_ENGINE_FLAG_REALTIME_SAFE (#269; issues #273 to #277); ONNX Runtime
-/// and LibTorch set ANIRA_ENGINE_FLAG_DYNAMIC_TIME on the CPU path.
+/// and LibTorch set ANIRA_ENGINE_FLAG_DYNAMIC_TIME on the CPU path of a native build (not
+/// under WebAssembly, where no probe ran them).
 uint32_t builtin_flags(anira_engine engine, anira_provider provider) noexcept;
 
 /// The built-in adapters, one engine-object factory and one loaded-model factory each, each

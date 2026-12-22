@@ -874,7 +874,7 @@ headers:
       - kind: define
         name: ANIRA_ENGINE_FLAG_DYNAMIC_TIME
         value: "4u"
-        doc: "anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies per call, at or below the template's of its load record; a Time extent below the template is legal only under this bit. Reported in anira_plan_info.engine_flags. ONNX Runtime and LibTorch set it on the CPU path: each call runs at the extents its tensors carry, bound in place where the engine binds the slot in place; no other built-in engine sets it."
+        doc: "anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies per call, at or below the template's of its load record; a Time extent below the template is legal only under this bit. Reported in anira_plan_info.engine_flags. ONNX Runtime and LibTorch set it on the CPU path of a native build (not under WebAssembly, where no probe ran them): each call runs at the extents its tensors carry, bound in place where the engine binds the slot in place; no other built-in engine sets it."
       - kind: define
         name: ANIRA_ENGINE_FLAG_STATE_ALIAS
         value: "8u"
@@ -4463,7 +4463,7 @@ headers:
           - {name: provider, type: uint32_t, doc: "anira_provider of the plan; ANIRA_PROVIDER_CUSTOM beside a provider_id."}
           - {name: engine_id, type: const char*, doc: "NULL for a built-in engine; the registered name of a custom engine, valid while the report is."}
           - {name: budget_ms, type: double, doc: "The per-inference budget of this plan in milliseconds: its warm-up figure under a MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's figure under an EXPLICIT one."}
-          - {name: engine_flags, type: uint32_t, doc: "The promises of the plan's engine (the ANIRA_ENGINE_FLAG_* bits) as its loaded model answers them: a custom engine's descriptor's (anira_engine_desc.flags), a built-in engine's own (ANIRA_ENGINE_FLAG_DYNAMIC_TIME for ONNX Runtime and LibTorch on the CPU path; no other flag of a built-in engine in this pre-release). A tail field: a caller whose header ends before it gets its rows without it."}
+          - {name: engine_flags, type: uint32_t, doc: "The promises of the plan's engine (the ANIRA_ENGINE_FLAG_* bits) as its loaded model answers them: a custom engine's descriptor's (anira_engine_desc.flags), a built-in engine's own (ANIRA_ENGINE_FLAG_DYNAMIC_TIME for ONNX Runtime and LibTorch on the CPU path of a native build; no other flag of a built-in engine, and none under WebAssembly, in this pre-release). A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: reserved, type: uint32_t, doc: "0."}
           - {name: provider_id, type: const char*, doc: "NULL for a provider the enum names; the name of the plan's custom provider (anira_provider), valid while the report is. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: memory_kind, type: uint32_t, doc: "anira_memory_kind: the physical memory the plan's provider computes in, as the handler's context probed it at the prepare that loaded the plan's model (anira_edge_info.memory_kind): the fact a device provider's slot classes follow. ANIRA_MEMORY_UNIFIED on a provider that runs over host memory. A tail field: a caller whose header ends before it gets its rows without it."}

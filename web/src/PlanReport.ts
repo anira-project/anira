@@ -49,8 +49,9 @@ export type PlanInfo = {
    */
   budgetMs: number
   /**
-   * The `ANIRA_ENGINE_FLAG_*` promises of the plan's engine: a custom engine's descriptor's, a
-   * built-in engine's own (`ANIRA_ENGINE_FLAG_DYNAMIC_TIME` for ONNX Runtime on the CPU path).
+   * The `ANIRA_ENGINE_FLAG_*` promises of the plan's engine: a custom engine's descriptor's; 0 for
+   * a built-in engine on the web (natively, ONNX Runtime and LibTorch set
+   * `ANIRA_ENGINE_FLAG_DYNAMIC_TIME` on the CPU path; no probe ran them under WebAssembly).
    */
   engineFlags: number
   /** The name of the plan's custom provider, null for one the enum names. */

@@ -2105,7 +2105,7 @@
           "kind": "define",
           "name": "ANIRA_ENGINE_FLAG_DYNAMIC_TIME",
           "value": "4u",
-          "doc": "anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies per call, at or below the template's of its load record; a Time extent below the template is legal only under this bit. Reported in anira_plan_info.engine_flags. ONNX Runtime and LibTorch set it on the CPU path: each call runs at the extents its tensors carry, bound in place where the engine binds the slot in place; no other built-in engine sets it."
+          "doc": "anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies per call, at or below the template's of its load record; a Time extent below the template is legal only under this bit. Reported in anira_plan_info.engine_flags. ONNX Runtime and LibTorch set it on the CPU path of a native build (not under WebAssembly, where no probe ran them): each call runs at the extents its tensors carry, bound in place where the engine binds the slot in place; no other built-in engine sets it."
         },
         {
           "kind": "define",
@@ -9602,7 +9602,7 @@
             {
               "name": "engine_flags",
               "type": "uint32_t",
-              "doc": "The promises of the plan's engine (the ANIRA_ENGINE_FLAG_* bits) as its loaded model answers them: a custom engine's descriptor's (anira_engine_desc.flags), a built-in engine's own (ANIRA_ENGINE_FLAG_DYNAMIC_TIME for ONNX Runtime and LibTorch on the CPU path; no other flag of a built-in engine in this pre-release). A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The promises of the plan's engine (the ANIRA_ENGINE_FLAG_* bits) as its loaded model answers them: a custom engine's descriptor's (anira_engine_desc.flags), a built-in engine's own (ANIRA_ENGINE_FLAG_DYNAMIC_TIME for ONNX Runtime and LibTorch on the CPU path of a native build; no other flag of a built-in engine, and none under WebAssembly, in this pre-release). A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "reserved",

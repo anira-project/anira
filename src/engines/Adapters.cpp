@@ -63,14 +63,20 @@ uint32_t builtin_flags(anira_engine engine, anira_provider provider) noexcept {
     // An adapter that earns a flag gets it here, for its engine and provider. None promises
     // real-time safety (issues #273 to #277 say what each would have to change). ONNX Runtime
     // and LibTorch run a call at its own Time extent (ANIRA_ENGINE_FLAG_DYNAMIC_TIME) on the CPU
-    // path, the path the probes of test_engine_extents ran (#322); their other providers earn it
-    // when a probe runs them.
+    // path of a native build, the path the probes of test_engine_extents ran (#322); their other
+    // providers, and the WebAssembly build, earn it when a probe runs them there.
+#if defined(__EMSCRIPTEN__)
+    static_cast<void>(engine);
+    static_cast<void>(provider);
+    return 0;
+#else
     if (provider != ANIRA_PROVIDER_CPU) { return 0; }
     switch (engine) {
         case ANIRA_ENGINE_ONNXRUNTIME:
         case ANIRA_ENGINE_LIBTORCH: return ANIRA_ENGINE_FLAG_DYNAMIC_TIME;
         default: return 0;
     }
+#endif
 }
 
 }  // namespace anira::engine
