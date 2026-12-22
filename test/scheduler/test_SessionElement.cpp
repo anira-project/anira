@@ -5,9 +5,14 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include "capi/context.h"
+#include "capi/handler.h"
 #include "capi/validate.h"
+#include "engines/Adapters.h"
+#include "engines/DescriptorAdapter.h"
 #include "scheduler/ChunkStorage.h"
 #include "scheduler/CompletionWord.h"
+#include "scheduler/Core.h"
 #include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
@@ -854,4 +859,101 @@ TEST(OneSidedStreamingPrepareStandalone, InvalidReferenceIsRefused) {
                                                      {{.m_elements = 1, .m_hop = 0}},
                                                      2)),
               ANIRA_ERROR_CONFIG);
+}
+
+// The contract-neutral part of a session on its own (#315): the core builds and prepares a
+// session without a Hard half, over the form, the processor runner and the plan of a prepared
+// handler's session. It has no Hard stream, runs on the inference threads, publishes its plan
+// table, builds one chunk per instance and stamps a chunk from the table; the core releases it.
+TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
+    const anira_test::Context context(2);
+    anira_test::Handler handler(context, anira_test::mono_stream_model());
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    anira_handler& prepared = *handler.m_handler;
+    const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
+    ASSERT_NE(hard_session, nullptr);
+    ASSERT_TRUE(hard_session->has_hard_stream());
+    ASSERT_FALSE(hard_session->m_plans.empty());
+    const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
+    ASSERT_TRUE(hard_plan.m_registered) << "the pass-through engine is the pipeline's own";
+    ASSERT_FALSE(prepared.m_pipeline.m_engines.empty());
+
+    // One plan over the handler's engine with the record of its first plan, as the handler asks
+    // for it: the core's pool serves it from the loaded model of the Hard session.
+    engine::PlanRequest request;
+    request.m_source = engine::Source::Registered;
+    request.m_variant = hard_plan.m_variant;
+    request.m_model = hard_plan.m_loaded->model();
+    request.m_carrier = prepared.m_pipeline.m_engines.front();
+    request.m_context = prepared.m_context;
+    request.m_loaded = std::make_shared<engine::DescriptorLoaded>(
+        request.m_carrier,
+        0U,
+        std::make_shared<const anira_model_config>(
+            capi::clone_model_config(prepared.m_pipeline.m_variants.front())));
+    std::vector<engine::PlanRequest> requests;
+    requests.push_back(std::move(request));
+    const VariantBounds bounds{
+        .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
+        .m_max_instances = 2};
+
+    const std::shared_ptr<SessionElement> session =
+        Core::create_session(*prepared.m_pp,
+                             bounds,
+                             prepared.m_derived,
+                             nullptr,
+                             std::move(requests),
+                             prepared.m_context->m_config);
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(Core::get_num_sessions(), 2);
+    EXPECT_FALSE(session->has_hard_stream());
+    EXPECT_EQ(session->execution(), ANIRA_EXECUTION_WORKER);
+    EXPECT_TRUE(session->uses_inference_threads());
+    EXPECT_FALSE(session->on_driver_thread());
+    EXPECT_FALSE(session->has_dispatch_gate());
+    EXPECT_FALSE(session->own_executor());
+    EXPECT_EQ(session->m_num_instances, 2U);
+    ASSERT_EQ(session->m_plans.size(), 1U);
+    EXPECT_EQ(session->m_plans.front()->m_loaded, hard_plan.m_loaded)
+        << "the pool serves the record the Hard session loaded";
+
+    Core::prepare_session(session);
+    EXPECT_TRUE(session->m_initialized.load());
+    // One chunk per instance, each over the form's tensors, free, at its entry.
+    EXPECT_EQ(session->m_num_structs, size_t{session->m_num_instances});
+    ASSERT_EQ(session->m_struct_pool.size(), session->m_num_structs);
+    for (size_t entry = 0; entry < session->m_struct_pool.size(); ++entry) {
+        const SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool[entry];
+        EXPECT_EQ(chunk.m_entry, entry);
+        EXPECT_TRUE(chunk.m_free.load());
+        ASSERT_EQ(chunk.m_input_tensors.size(), session->num_inputs());
+        ASSERT_EQ(chunk.m_output_tensors.size(), session->num_outputs());
+        const std::vector<int64_t>& dims = prepared.m_derived.m_inputs.front().m_dims;
+        ASSERT_EQ(chunk.m_input_tensors.front().ndim, dims.size());
+        for (size_t axis = 0; axis < dims.size(); ++axis) {
+            EXPECT_EQ(chunk.m_input_tensors.front().shape[axis], dims[axis]) << "axis " << axis;
+        }
+        EXPECT_NE(chunk.m_input_tensors.front().handle.host.ptr, nullptr);
+    }
+
+    // The published plan table: a chunk is stamped from it with the selected plan and counts on
+    // the plan's slot until its worker side is done.
+    {
+        const std::optional<SessionElement::PlanLease> lease = session->claim_plans();
+        ASSERT_TRUE(lease.has_value());
+        ASSERT_EQ(lease->data().m_slots.size(), 1U);
+        SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+        session->stamp_selected_plan(chunk, lease->data());
+        EXPECT_EQ(chunk.m_plan, 0U);
+        EXPECT_EQ(chunk.m_slot, session->m_plans.front().get());
+        EXPECT_EQ(session->m_plans.front()->active_chunks(), 1U);
+        chunk.leave_slot();
+        EXPECT_EQ(session->m_plans.front()->active_chunks(), 0U);
+    }
+    // Without a Hard stream a switch to another variant starts the state over.
+    EXPECT_EQ(session->stamp_state_epoch(0), 0U);
+    EXPECT_EQ(session->stamp_state_epoch(1), 1U);
+
+    Core::release_session(session);
+    EXPECT_EQ(Core::get_num_sessions(), 1);
 }
