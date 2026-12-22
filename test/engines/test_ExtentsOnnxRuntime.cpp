@@ -6,16 +6,21 @@
 // The answers, ONNX Runtime 1.26.0, pinned below (M3-B's tickets 2 and 4 rest on them):
 // - the model's Time axis is symbolic (-1): the session knows no bound and no quantum, and nothing
 //   at load depends on a template;
-// - every extent runs, in place on both sides, bounded or unbounded;
+// - every extent runs, its result in the caller's memory, bounded or unbounded;
 // - with memory patterns off (SessionOptions::DisableMemPattern), a call at a length no call ran
-//   before allocates no more than a call at a steady length, once the warm-up ran both ends; with
-//   them on (the runtime's default), the first call at each new length allocates more and the
-//   second at it does not: the pattern is kept per shape, so it seems one entry stays for each
-//   distinct length a stream runs (read from the counts; the retained memory is not measured);
+//   before allocates no more than a call at a steady length, once the warm-up ran both ends: on
+//   the bundled one-Conv model, whose only Time-sized tensors are the caller's, and on a chained
+//   graph whose two intermediate tensors are the runtime's own, at the call's extent, in its arena;
+//   with memory patterns on (the runtime's default), the first call at each new length allocates
+//   more and the second at it does not: the pattern is kept per shape, so it seems one entry stays
+//   for each distinct length a stream runs (read from the counts; the retained memory is not
+//   measured);
 // - a data-dependent output (NonZero) cannot be bound to a destination larger than the produced
 //   extent ("shape verification failed"): left unbound, the runtime allocates it at the produced
 //   shape, which the caller reads back and copies (D4's capacity rule).
-// Every call allocates (#273): what a length adds is the question here.
+// Every call allocates (#273): what a length adds is the question here. "In place": the runner
+// hands the runtime an output value over the caller's memory and copies nothing; check_call
+// (extent_probe.h) proves the result arrived there.
 
 #ifdef USE_ONNXRUNTIME
 
@@ -26,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "extent_probe.h"
@@ -51,14 +57,19 @@ Ort::SessionOptions session_options(bool memory_patterns) {
     return options;
 }
 
-/// One session of the variant gain model.
+/// A session of the bundled variant gain model (one Conv: data [1, 1, N] to processed_data).
+Ort::Session gain_session(bool memory_patterns) {
+    return {environment(),
+            anira_test::extents::model_path("onnx").c_str(),
+            session_options(memory_patterns)};
+}
+
+/// One session whose graph takes data [1, 1, N] and returns processed_data = 2 * data.
 class OnnxRuntimeRunner final : public ExtentRunner {
 public:
-    explicit OnnxRuntimeRunner(bool memory_patterns)
+    explicit OnnxRuntimeRunner(Ort::Session session)
         : m_memory(Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU))
-        , m_session(environment(),
-                    anira_test::extents::model_path("onnx").c_str(),
-                    session_options(memory_patterns)) {}
+        , m_session(std::move(session)) {}
 
     bool run(int64_t extent, const float* input, float* output) override {
         const std::array<int64_t, 3> dims{1, 1, extent};
@@ -74,7 +85,7 @@ public:
                                                    dims.data(),
                                                    dims.size());
         m_session.Run(Ort::RunOptions{nullptr}, &k_input, &m_input, 1, &k_output, &m_output, 1);
-        // In place where the output value the run left still holds the caller's memory.
+        // The output value the runner made over the caller's memory: nothing is copied after.
         return m_output.GetTensorData<float>() == output;
     }
 
@@ -89,19 +100,17 @@ private:
 
 // The model's own word on its Time axis: symbolic, no bound, no quantum.
 TEST(ExtentsOnnxRuntime, TheTimeAxisIsSymbolicInTheModel) {
-    const Ort::Session session(environment(),
-                               anira_test::extents::model_path("onnx").c_str(),
-                               session_options(true));
+    const Ort::Session session = gain_session(true);
     const std::vector<int64_t> shape =
         session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
     EXPECT_EQ(shape, (std::vector<int64_t>{1, 1, -1}));
 }
 
-// Per-call extents, bounded, memory patterns off: warmed at both ends, every legal length runs in
-// place, and neither a change of length nor a length no call ran before allocates more than a
-// call at a steady length.
+// Per-call extents, bounded, memory patterns off: warmed at both ends, every legal length runs
+// into the caller's memory, and neither a change of length nor a length no call ran before
+// allocates more than a call at a steady length.
 TEST(ExtentsOnnxRuntime, ABoundedTemplateRunsEveryExtentInPlaceWithoutMemoryPatterns) {
-    OnnxRuntimeRunner runner(false);
+    OnnxRuntimeRunner runner(gain_session(false));
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("onnxruntime", "memory patterns off", record);
     anira_test::extents::expect_every_extent(record, true);
@@ -111,9 +120,9 @@ TEST(ExtentsOnnxRuntime, ABoundedTemplateRunsEveryExtentInPlaceWithoutMemoryPatt
 }
 
 // Memory patterns on (the runtime's default): the first call at each new length allocates more
-// than a steady call (the shape's pattern), the second does not (cached per shape).
+// than a steady call (the shape's pattern), the second does not.
 TEST(ExtentsOnnxRuntime, MemoryPatternsAllocateAtEachNewExtent) {
-    OnnxRuntimeRunner runner(true);
+    OnnxRuntimeRunner runner(gain_session(true));
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("onnxruntime", "memory patterns on", record);
     anira_test::extents::expect_every_extent(record, true);
@@ -125,7 +134,7 @@ TEST(ExtentsOnnxRuntime, MemoryPatternsAllocateAtEachNewExtent) {
 // Per-call extents, unbounded: no template at load, every extent runs in place all the same.
 TEST(ExtentsOnnxRuntime, AnUnboundedTemplateRunsEveryExtentInPlace) {
     for (const bool memory_patterns : {true, false}) {
-        OnnxRuntimeRunner runner(memory_patterns);
+        OnnxRuntimeRunner runner(gain_session(memory_patterns));
         const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
         anira_test::extents::print_unbounded(
             "onnxruntime",
@@ -134,11 +143,75 @@ TEST(ExtentsOnnxRuntime, AnUnboundedTemplateRunsEveryExtentInPlace) {
         anira_test::extents::expect_every_extent(record, true);
     }
 }
-
 // The model editor came with API 22 (ONNX Runtime 1.22); the static package's headers are API 16's
-// (the library is 1.26), so the static trees build without the data-dependent case: the shared
-// trees (Linux, macOS, Windows legs) run it.
+// (the library is 1.26), so the static trees build without the two cases below, which build their
+// models in memory with it: the shared trees (Linux, macOS, Windows legs) run them.
 #if ORT_API_VERSION >= 22
+
+/// A float32 tensor type of shape [1, 1, N], N symbolic.
+Ort::TypeInfo stream_type() {
+    const std::vector<std::string> axes{"", "", "N"};
+    const Ort::TensorTypeAndShapeInfo shape(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 1, -1}, &axes);
+    return Ort::TypeInfo::CreateTensorInfo(shape.GetConst());
+}
+
+/// A chained graph, built in memory with the runtime's model editor (no file): data [1, 1, N] in,
+/// twice = data + data, once = twice - data, processed_data = once + data out. The two
+/// intermediate tensors (twice, once) are the runtime's own, at the call's extent, in its arena,
+/// which the one-Conv bundled model never fills; every value is exact in float32.
+Ort::Session chained_session(bool memory_patterns) {
+    const Ort::TypeInfo type = stream_type();
+    std::vector<Ort::ValueInfo> inputs;
+    inputs.emplace_back("data", type.GetConst());
+    std::vector<Ort::ValueInfo> outputs;
+    outputs.emplace_back("processed_data", type.GetConst());
+    Ort::Graph graph;
+    graph.SetInputs(inputs);
+    graph.SetOutputs(outputs);
+    Ort::Node twice("Add", "", "twice", {"data", "data"}, {"twice"});
+    graph.AddNode(twice);
+    Ort::Node once("Sub", "", "once", {"twice", "data"}, {"once"});
+    graph.AddNode(once);
+    Ort::Node result("Add", "", "result", {"once", "data"}, {"processed_data"});
+    graph.AddNode(result);
+    Ort::Model model({{"", 17}});
+    model.AddGraph(graph);
+    return {environment(), model, session_options(memory_patterns)};
+}
+
+// A graph with intermediate tensors, memory patterns off: every legal length runs into the
+// caller's memory, and neither a change of length nor a length no call ran before allocates more
+// than a call at a steady length once the warm-up ran both ends: the arena holds the largest
+// intermediates from the warm-up on.
+TEST(ExtentsOnnxRuntime, AChainedGraphRunsEveryExtentWithoutMemoryPatterns) {
+    OnnxRuntimeRunner runner(chained_session(false));
+    const ExtentRecord record = anira_test::extents::probe_bounded(runner);
+    anira_test::extents::print_bounded("onnxruntime", "chained, memory patterns off", record);
+    anira_test::extents::expect_every_extent(record, true);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
+    EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
+}
+
+// The chained graph with memory patterns on, and unbounded: printed beside the one-Conv model's.
+TEST(ExtentsOnnxRuntime, AChainedGraphWithMemoryPatternsOrUnbounded) {
+    {
+        OnnxRuntimeRunner runner(chained_session(true));
+        const ExtentRecord record = anira_test::extents::probe_bounded(runner);
+        anira_test::extents::print_bounded("onnxruntime", "chained, memory patterns on", record);
+        anira_test::extents::expect_every_extent(record, true);
+        anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    }
+    for (const bool memory_patterns : {true, false}) {
+        OnnxRuntimeRunner runner(chained_session(memory_patterns));
+        const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
+        anira_test::extents::print_unbounded(
+            "onnxruntime",
+            memory_patterns ? "chained, memory patterns on" : "chained, memory patterns off",
+            record);
+        anira_test::extents::expect_every_extent(record, true);
+    }
+}
 
 /// A NonZero model, built in memory with the runtime's model editor (no file): data [1, T] float32
 /// in, indices [2, N] int64 out, N the count of nonzero elements, decided by the data.

@@ -10,9 +10,11 @@
 // - every extent runs, the input in place; the output is the module's own tensor at any extent, so
 //   the adapter copies it, as it does at a fixed extent;
 // - once the warm-up ran both ends, neither a change of length nor a length no call ran before
-//   allocates more than a call at a steady length; the first two calls of a module are the graph
-//   executor's (it profiles the first and optimises at the second, thousands of requests each),
-//   whatever their extents, so a warm-up makes at least two calls;
+//   allocates more than a call at a steady length: on the bundled one-Conv model and on a chained
+//   module whose two intermediate tensors are the runtime's own (LibTorch allocates every
+//   intermediate in every call, at the call's extent); the first two calls of a module are the
+//   graph executor's (it profiles the first and optimises at the second, thousands of requests
+//   each), whatever their extents, so a warm-up makes at least two calls;
 // - a data-dependent output (torch.nonzero) is the module's own tensor at the produced shape,
 //   which the caller reads back and copies (D4's capacity rule).
 // Every call allocates (the view, the result, the executor's frames; #274): what a length adds is
@@ -42,6 +44,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "extent_probe.h"
@@ -52,10 +55,29 @@ namespace {
 using anira_test::extents::ExtentRecord;
 using anira_test::extents::ExtentRunner;
 
-/// The variant gain module, run as the adapter runs it (one intra-op thread: the engine's init).
+/// The bundled variant gain module (one Conv1d: data [1, 1, N] to 2 * data).
+torch::jit::Module gain_module() {
+    return torch::jit::load(anira_test::extents::model_path("pt"));
+}
+
+/// A chained module compiled in memory from TorchScript source (no file): twice = data + data,
+/// once = twice - data, returns once + data. Its two intermediate tensors are the runtime's own,
+/// at the call's extent; every value is exact in float32.
+torch::jit::Module chained_module() {
+    torch::jit::Module module("ChainedGain");
+    module.define(
+        "def forward(self, data):\n"
+        "    twice = data + data\n"
+        "    once = twice - data\n"
+        "    return once + data\n");
+    return module;
+}
+
+/// A module whose forward takes data [1, 1, N] and returns 2 * data, run as the adapter runs it
+/// (one intra-op thread: the engine's init).
 class LibTorchRunner final : public ExtentRunner {
 public:
-    LibTorchRunner() : m_module(torch::jit::load(anira_test::extents::model_path("pt"))) {
+    explicit LibTorchRunner(torch::jit::Module module) : m_module(std::move(module)) {
         torch::set_num_threads(1);
         m_module.eval();
         m_arguments.resize(1);
@@ -87,9 +109,20 @@ private:
 // Per-call extents, bounded: warmed at both ends, every legal length runs, the output copied (a
 // module returns its own tensors), and no length allocates more than a steady call.
 TEST(ExtentsLibTorch, ABoundedTemplateRunsEveryExtent) {
-    LibTorchRunner runner;
+    LibTorchRunner runner(gain_module());
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("libtorch", "forward", record);
+    anira_test::extents::expect_every_extent(record, false);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
+    EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
+}
+
+// The same with a chained module, whose intermediates the runtime allocates at the call's extent.
+TEST(ExtentsLibTorch, AChainedModuleRunsEveryExtent) {
+    LibTorchRunner runner(chained_module());
+    const ExtentRecord record = anira_test::extents::probe_bounded(runner);
+    anira_test::extents::print_bounded("libtorch", "chained", record);
     anira_test::extents::expect_every_extent(record, false);
     anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
@@ -99,13 +132,13 @@ TEST(ExtentsLibTorch, ABoundedTemplateRunsEveryExtent) {
 // Per-call extents, unbounded: no template at load, every extent runs all the same; after the
 // graph executor's two calls, a call at a new, larger extent allocates as a steady one.
 TEST(ExtentsLibTorch, AnUnboundedTemplateRunsEveryExtent) {
-    LibTorchRunner runner;
+    LibTorchRunner runner(gain_module());
     const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
     anira_test::extents::print_unbounded("libtorch", "forward", record);
     anira_test::extents::expect_every_extent(record, false);
+    EXPECT_GT(record.m_again.m_requests, 0U) << "the counting malloc saw no request of the runtime";
     EXPECT_LE(record.m_first[2].m_requests, record.m_again.m_requests);
 }
-
 // A data-dependent output: a module compiled in memory from TorchScript source (no file) returns
 // torch.nonzero of its input, [N, 2] int64 for a [1, T] input, N the data's. The result is the
 // module's own tensor at the produced shape.
