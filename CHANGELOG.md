@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Tests (#322):** `test_engine_extents` (Linux, no sanitizer; `contributing/testing.rst`) asks ONNX Runtime 1.26.0, LibTorch 2.12.0, LiteRT 2.1.5, TensorFlow Lite 2.17.0 and ExecuTorch 1.3.1 themselves what they do with a Time extent that changes per call, over the caller's memory, with a bounded and an unbounded template, and counts the allocation requests of every call with a counting `malloc` (`test/support/malloc_probe.h`). Every engine runs every extent of the bundled VariantGainNetwork; once a warm-up ran both ends of the range, a change of extent allocates no more than a steady call on ONNX Runtime (memory patterns off; on, the first call at each new extent caches a pattern), LibTorch and ExecuTorch, and more on LiteRT and TensorFlow Lite, which plan the new shape again at every change. An ExecuTorch export's bound is the engine's (an extent above it is refused), a LiteRT buffer's dims are the extent the call runs, and an ONNX Runtime output whose extent the data decides is refused in a destination larger than it and allocated by the runtime when left unbound.
+- **Tests (#322):** `test_engine_extents` (Linux, no sanitizer; `contributing/testing.rst`) pins what each built-in engine's runtime does with a Time extent that changes per call and with an output whose extent the data decides, and counts every call's allocations with a counting `malloc` (`test/support/malloc_probe.h`).
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 

@@ -25,6 +25,8 @@ directory decides the binary (``test/CMakeLists.txt``).
 
 - ``scheduler/``, ``utils/`` and ``engines/`` (the adapters) map one to one; ``test/abi/`` covers
   the C ABI (``include/anira/abi/``, implemented under ``src/capi/``) and holds the header gates.
+  The exception is ``test/engines/test_Extents<Engine>.cpp``: they probe the runtimes behind the
+  adapters, not an adapter (``test_engine_extents`` below).
 - The ``anira.hpp`` handler (``test_InferenceHandler``), the 2.x face (``test_InferenceHandlerApi``)
   and the cross-unit suites (``test_OneSidedStreaming``) are root-level ``test_*.cpp`` files. A
   file's binary follows the API it targets: the white-box cases of a black-box suite go to a
@@ -74,9 +76,10 @@ directory decides the binary (``test/CMakeLists.txt``).
   more than a call at a steady length once a warm-up ran both ends of the range. It is a binary of
   its own because it defines the C library's allocation entries (``test/support/malloc_probe.h``:
   ``malloc`` and its siblings, which count every request of the process while a probe counts and
-  forward to glibc's allocator). For the engines' headers it links each engine's
-  ``anira::<engine>`` target, as a consumer whose own code calls an engine does. Each
-  case pins a relation between kinds of call and prints its counts (``[extents]`` lines). It is
+  forward to glibc's allocator; ``test/support/test_MallocProbe.cpp`` tests the counter itself).
+  For the engines' headers it links each engine's ``anira::<engine>`` target, as a consumer whose
+  own code calls an engine does. Each case pins a relation between kinds of call, checks that
+  the counter saw the runtime's steady call, and prints its counts (``[extents]`` lines). It is
   built on Linux alone (ELF interposition and glibc's ``__libc_malloc``), and not under a
   sanitizer, whose runtime defines these entries itself; the shared, static and tflite legs run
   its five engines between them.
