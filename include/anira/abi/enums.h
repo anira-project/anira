@@ -540,10 +540,10 @@ typedef enum anira_hook_source {
  * driver thread, over every block of the contract's range (rt_factor * max over the
  * blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a
  * range's two ends as they are and every block between them the worker latency counts,
- * host_block_min + k * host_block_step under a declared step, else every whole sample of
- * the finest stream, of the largest hop H, a step of P / H; rt_factor * ceil(rho) / rho
- * for a fixed block of rho hops, and for a range from 1 sample the inference time over
- * one sample's period), against the resolved driver_ratio. An estimate at prepare,
+ * every multiple of host_block_quantum under a declared quantum, else every whole sample
+ * of the finest stream, of the largest hop H, a step of P / H; rt_factor * ceil(rho) /
+ * rho for a fixed block of rho hops, and for a range from 1 sample the inference time
+ * over one sample's period), against the resolved driver_ratio. An estimate at prepare,
  * measured under that moment's load: below the limit a likelihood, above it a certainty.
  * anira owns the thresholds, so every host applies the same rule; an offline render,
  * which does not run against the clock, is never gated by it.
@@ -686,9 +686,9 @@ typedef enum anira_execution {
      * host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO:
      * 0.5). A range from 1 sample makes the inline load the inference time times the host rate:
      * at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The blocks
-     * of a range are those the worker latency counts: its two ends and every block
-     * host_block_min + k * host_block_step between them under a declared step
-     * (anira_contract_hard_set_host_block_step), else whole samples of the stream with the
+     * of a range are those the worker latency counts: its two ends and every multiple of
+     * host_block_quantum between them under a declared quantum
+     * (anira_contract_hard_set_host_block_quantum), else whole samples of the stream with the
      * largest hop. The figure is the plan's warm-up figure, the hooks included; without a
      * warm-up the explicit budget. Before anything is built every figure already known decides:
      * the explicit budget, or a plan's inline figure in the model's figure index (an earlier

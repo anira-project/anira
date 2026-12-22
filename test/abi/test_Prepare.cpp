@@ -232,9 +232,10 @@ TEST(AbiPrepare, MissingHostBlocksAreConfig) {
     EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
 }
 
-// A step stored beside unset host blocks, which the host then patches into a range narrower than
-// the step, is refused at prepare, naming both; the step within the range prepares.
-TEST(AbiPrepare, AStepWiderThanTheRangeIsConfig) {
+// A quantum stored beside unset host blocks, which the host then patches into a range no wider
+// than the quantum, prepares: the multiples rule makes the range its two ends, 32 and 64 (the step
+// of 0.4 refused this pair as "wider than the range"). A quantum of half the range prepares too.
+TEST(AbiPrepare, AQuantumAsWideAsTheRangeIsItsTwoEnds) {
     const Context context;
     const ModelConfig model = gain_with_custom();
     const std::vector<anira_backend_id> candidates = custom_candidates();
@@ -244,12 +245,10 @@ TEST(AbiPrepare, AStepWiderThanTheRangeIsConfig) {
     Hard hard{.budget = std::chrono::milliseconds(5)};
     hard.warmup = ANIRA_WARMUP_FIXED;
     ContractHandle contract(hard);
-    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 64.0), ANIRA_OK);
+    ASSERT_EQ(anira_contract_hard_set_host_block_quantum(contract.native(), 64.0), ANIRA_OK);
     contract.hard_host_blocks(32, 64, 48000.0);
-    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_ERROR_CONFIG);
-    expect_contains(err.message,
-                    "contract: host_block_step 64 exceeds the width of the range 32 to 64");
-    ASSERT_EQ(anira_contract_hard_set_host_block_step(contract.native(), 32.0), ANIRA_OK);
+    EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
+    ASSERT_EQ(anira_contract_hard_set_host_block_quantum(contract.native(), 32.0), ANIRA_OK);
     EXPECT_EQ(handler.prepare(contract, &err), ANIRA_OK) << err.message;
 }
 

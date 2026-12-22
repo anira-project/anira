@@ -108,18 +108,17 @@ struct HardContract;
  * intervals are bounded by @f$((m+1)\kappa + \kappa_\mu)\, c / (c - 1 + \beta)@f$.
  * This replaces the former countdown over every block size.
  *
- * @par A declared step
- * A contract that declares host_block_step @f$s@f$ (in samples of the reference stream) names
- * the blocks of its range: the two ends as they are and every block
- * @f$b_{min} + k s@f$ between them (block_grid()). Those blocks take the place of the grid above,
- * the largest included: in units of @f$1/G@f$ hops, @f$G@f$ the least common denominator of the
- * three in hops, the same breakpoint evaluation runs over the progression @f$M + kS@f$ up to the
- * largest block @f$X@f$, which counts as well, and the adaptation is @f$(G - 1)/G@f$: sums of
- * those blocks reach every position @f$1/G@f$ apart within a hop (@f$\gcd(M, S, X, G) = 1@f$ for
- * a least common denominator; @f$(H - 1)/H@f$ above is the case @f$M = S = 1@f$). Without a
- * step (0, the default) the grid above applies, as before the step existed. The inline load and
- * hybrid execution's figures count the same blocks (inline_load_factor(), hybrid_driver_share(),
- * hybrid_delay()).
+ * @par A declared quantum
+ * A contract that declares host_block_quantum @f$s@f$ (in samples of the reference stream) names
+ * the blocks of its range: the two ends as they are and every multiple @f$k s@f$ between them
+ * (block_grid()). Those blocks take the place of the grid above: in units of @f$1/G@f$ hops,
+ * @f$G@f$ the least common denominator of the blocks in hops, the same breakpoint evaluation
+ * runs over the smallest block @f$M@f$, the progression of multiples @f$kS@f$ and the largest
+ * block @f$X@f$, and the adaptation is @f$(G - 1)/G@f$: sums of those blocks reach every position
+ * @f$1/G@f$ apart within a hop (the greatest common divisor of @f$G@f$ and the blocks is 1 for a
+ * least common denominator; @f$(H - 1)/H@f$ above is the case @f$M = S = 1@f$). Without a
+ * quantum (0, the default) the grid above applies. The inline load and hybrid execution's
+ * figures count the same blocks (inline_load_factor(), hybrid_driver_share(), hybrid_delay()).
  *
  * All of this is computed once, in the constructor; the getters are trivial. The class
  * is public so that the formulas can be unit-tested against a brute-force simulation.
@@ -135,22 +134,29 @@ public:
     };
 
     /**
-     * @brief The blocks of a host block range under a declared step, in exact integers
+     * @brief The blocks of a host block range under its quantum, in exact integers
      *
-     * In units of @f$1/G@f$ hops of the reference stream: the progression @f$M + kS@f$ from the
-     * smallest block up to the largest, @f$X@f$, which counts as the block it is whether or not
-     * the progression reaches it.
+     * In units of @f$1/G@f$ hops of the reference stream: the smallest block @f$M@f$ and the
+     * largest @f$X@f$, each the block it is, and every multiple @f$kS@f$ of the quantum strictly
+     * between them (the multiples rule). @f$G@f$ is the least common denominator of the blocks
+     * present: the greatest common divisor of @f$G@f$ and every block is 1, so sums of the
+     * blocks reach every position @f$1/G@f$ apart within a hop. Where one multiple or none lies
+     * between the ends, @f$S@f$ is that multiple or @f$X@f$, the same blocks.
      */
     struct BlockGrid {
-        int64_t m_first = 1;  ///< The smallest block, host_block_min, @f$M@f$
-        int64_t m_step = 1;   ///< The step, host_block_step, @f$S@f$
-        int64_t m_last = 1;   ///< The largest block, host_block_max, @f$X@f$
-        int64_t m_hop = 1;    ///< Units per hop, @f$G@f$
+        int64_t m_first = 1;    ///< The smallest block, host_block_min, @f$M@f$
+        int64_t m_quantum = 1;  ///< The quantum, host_block_quantum, @f$S@f$
+        int64_t m_last = 1;     ///< The largest block, host_block_max, @f$X@f$
+        int64_t m_hop = 1;      ///< Units per hop, @f$G@f$
 
-        /// The largest block of the progression, @f$M + \lfloor (X - M)/S \rfloor S@f$.
-        int64_t last_of_progression() const noexcept {
-            return m_first + ((m_last - m_first) / m_step * m_step);
-        }
+        /// The smallest multiple of the quantum above the smallest block,
+        /// @f$(\lfloor M/S \rfloor + 1) S@f$.
+        int64_t first_multiple() const noexcept { return (m_first / m_quantum + 1) * m_quantum; }
+        /// The largest multiple of the quantum below the largest block,
+        /// @f$\lfloor (X - 1)/S \rfloor S@f$.
+        int64_t last_multiple() const noexcept { return (m_last - 1) / m_quantum * m_quantum; }
+        /// Whether a multiple of the quantum lies strictly between the two ends.
+        bool has_multiples() const noexcept { return first_multiple() <= last_multiple(); }
     };
 
     /**
@@ -170,13 +176,13 @@ public:
      * count of every tensor, its extents (the history an input peeks at), the anchor
      * @param hard The contract's Hard half: host_block_max and host_rate (samples of the anchor's
      * stream), host_block_min (below host_block_max: the smaller-block grid applies, or the blocks
-     * of host_block_step where it is declared) and the resolved driver ratio; its budget is not
+     * of host_block_quantum where it is declared) and the resolved driver ratio; its budget is not
      * read
      * @param num_instances The session's instance count, @f$n@f$ (at least 1 is used)
      * @param budget_ms The inference time @f$T@f$ in ms
      * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none (an inline session)
      * @throws std::invalid_argument if the anchor has no stream, if host_block_max or host_rate
-     * is not positive or the block too small to represent, or if a declared step's blocks share
+     * is not positive or the block too small to represent, or if a declared quantum's blocks share
      * no grid block_grid() can represent
      */
     LatencyCalculator(const capi::Derived& derived,
@@ -297,21 +303,22 @@ public:
     static double pass_sizing_ms(const capi::HardContract& hard);
 
     /**
-     * @brief The blocks of the contract's range under its declared step, or none
+     * @brief The blocks of the contract's range under its declared quantum, or none
      *
-     * host_block_min, host_block_step and host_block_max over the reference stream's hop
-     * @f$R@f$, each the rational rationalize() recovers from it in hops, on their least common
-     * denominator @f$G@f$: the progression from the smallest block by the step and the largest
-     * block (BlockGrid). None for a contract without a step (host_block_step 0, the default:
-     * the blocks are whole samples of the finest stream, as before the step existed), for a fixed
-     * contract (host_block_min equal to host_block_max, whose one block the step does not
-     * change) and for an anchor without a stream.
+     * host_block_min, host_block_quantum and host_block_max over the reference stream's hop
+     * @f$R@f$, each the rational rationalize() recovers from it in hops, on a common denominator:
+     * the two ends and every multiple of the quantum between them (BlockGrid), on the least
+     * common denominator @f$G@f$ of those blocks. None for a contract without a quantum
+     * (host_block_quantum 0, the default: the blocks are whole samples of the finest stream), for
+     * a fixed contract (host_block_min equal to host_block_max, whose one block the quantum does
+     * not change) and for an anchor without a stream.
      *
      * @param derived What the validator derived (the anchor and its hop)
-     * @param hard The contract's Hard half (its host blocks and step)
+     * @param hard The contract's Hard half (its host blocks and quantum)
      * @return The grid, or std::nullopt
-     * @throws std::invalid_argument when @f$G@f$ would exceed @f$2^{31}@f$ units per hop, or a
-     * figure is too small to represent (the validator refuses such a contract at prepare)
+     * @throws std::invalid_argument when the three's common denominator would exceed @f$2^{31}@f$
+     * units per hop, or a figure is too small to represent (the validator refuses such a contract
+     * at prepare)
      */
     static std::optional<BlockGrid> block_grid(const capi::Derived& derived,
                                                const capi::HardContract& hard);
@@ -330,35 +337,35 @@ public:
      * equal to host_block_max) or the blocks of a range from host_block_min to host_block_max.
      * A fixed block and the two ends of a range count as the blocks they are, a fractional one
      * included (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$ the block in hops as rationalize()
-     * recovers it). Between the ends, a declared step's blocks @f$b_{min} + k s@f$ count
-     * (block_grid(), inline_load_factor(const BlockGrid&)); without a step the blocks count as
+     * recovers it). Between the ends, a declared quantum's multiples @f$k s@f$ count
+     * (block_grid(), inline_load_factor(const BlockGrid&)); without a quantum the blocks count as
      * whole samples of the finest stream (the stream of the largest hop; the reference stream
      * where every stream has its hop), the grid the worker's latency counts a range's smaller
      * blocks on then.
      *
      * @param derived What the validator derived (the anchor and its hop)
-     * @param hard The contract's Hard half (its host blocks and step)
+     * @param hard The contract's Hard half (its host blocks and quantum)
      * @return The factor, at least 1; 1 for an anchor without a stream
      */
     static double inline_load_factor(const capi::Derived& derived, const capi::HardContract& hard);
 
     /**
-     * @brief inline_load_factor() over the blocks of a declared step: @f$\max_b G \lceil b/G
-     * \rceil / b@f$ over the progression and the largest block of @p grid
+     * @brief inline_load_factor() over the blocks of a grid: @f$\max_b G \lceil b/G \rceil / b@f$
+     * over the two ends and the multiples of @p grid
      *
      * On each stretch of blocks that complete the same number of hops the share falls as the
      * block grows, so only the first block of a stretch can be the maximum: the smallest block,
-     * the largest, and the first block of the progression past each hop edge. That first block
-     * lies at least @f$r@f$ past its edge, @f$r@f$ the smallest positive distance the progression
-     * keeps from a multiple of @f$G@f$ (@f$M \bmod \gcd(S, G)@f$, or the gcd itself), so every
-     * stretch after the @f$c@f$-th has a share of at most @f$(c + 1) G / (c G + r)@f$; the walk
-     * over the stretches stops once the maximum found reaches that bound, which is no later than
-     * one period of the distances: about @f$\min(S, E) / \gcd(S, E)@f$ visited stretches, never
-     * more than the range has (@f$E = G@f$ here, @f$E = kG@f$ for hybrid's figures). Every share
-     * is a quotient of exact integers. One walk serves every range: the grid of whole
-     * samples without a step (@f$S = 1@f$, which stops at its first block), and hybrid's figures
-     * over stretches of @f$k@f$ hops, each stretch an inference time and every block one pickup
-     * more, which keeps both arguments (hybrid_driver_share(), hybrid_delay()).
+     * the largest, and the first multiple past each hop edge. That first multiple lies at least
+     * @f$r@f$ past its edge, @f$r@f$ the smallest positive distance the multiples keep from a
+     * multiple of @f$G@f$ (@f$\gcd(S, G)@f$), so every stretch after the @f$c@f$-th has a share of
+     * at most @f$(c + 1) G / (c G + r)@f$; the walk over the stretches stops once the maximum
+     * found reaches that bound, which is no later than one period of the distances: about
+     * @f$\min(S, E) / \gcd(S, E)@f$ visited stretches, never more than the range has (@f$E = G@f$
+     * here, @f$E = kG@f$ for hybrid's figures). Every share is a quotient of exact integers. One
+     * walk serves every range: the grid of whole samples (@f$S = 1@f$, which stops at its first
+     * block), and hybrid's figures over stretches of @f$k@f$ hops, each stretch an inference time
+     * and every block one pickup more, which keeps both arguments (hybrid_driver_share(),
+     * hybrid_delay()).
      *
      * @param grid The blocks (block_grid())
      * @return The factor, at least 1
@@ -425,8 +432,8 @@ public:
      * calls. It no longer factors into the real-time factor times a factor of the blocks: the
      * pickup weighs more in a smaller block. Over a range the blocks are those
      * inline_load_factor() and the worker's latency count: the two ends as the blocks they are and
-     * between them every block of the declared step (block_grid()) or, without a step, every whole
-     * sample of the finest stream (the largest hop @f$H@f$, a step of @f$1/H@f$ hops). The share
+     * between them every multiple of the declared quantum (block_grid()) or, without a quantum,
+     * every whole sample of the finest stream (the largest hop @f$H@f$, @f$1/H@f$ hops). The share
      * falls as the block grows at a fixed @f$\lceil c/k \rceil@f$, so between the ends only the
      * first block past a multiple of @f$k@f$ hops can decide, the one the walk of
      * inline_load_factor() finds over stretches of @f$k@f$ hops, each stretch @f$\kappa@f$ and
@@ -655,8 +662,9 @@ private:
      * @brief Worst case over the blocks @f$j / H@f$ hops of the progression
      * @f$j = M, M + S, \ldots \le J@f$
      *
-     * The grid of whole samples of the finest stream is @f$M = S = 1@f$; a declared step's blocks
-     * are its BlockGrid's progression (@f$H = G@f$).
+     * The grid of whole samples of the finest stream is @f$M = S = 1@f$; a declared quantum's
+     * multiples are its BlockGrid's progression (@f$H = G@f$), beside its two ends, each a
+     * progression of one block.
      *
      * @param first_block Smallest block of the progression, @f$M \ge 1@f$
      * @param block_step Its step, @f$S \ge 1@f$
@@ -691,7 +699,7 @@ private:
     double m_beta = 0.0;                  ///< Driver ratio
     int64_t m_n = 1;                      ///< Parallel processors
     int64_t m_max_hop = 1;                ///< Largest streamable hop, @f$H@f$
-    int64_t m_grid_hop = 1;  ///< Units per hop of the grid: @f$H@f$, or a step's @f$G@f$
+    int64_t m_grid_hop = 1;  ///< Units per hop of the grid: @f$H@f$, or a quantum's @f$G@f$
     bool m_feasible = true;  ///< @f$\kappa < n@f$
     bool m_allow_smaller_buffers = false;     ///< Whether the smaller-block grid applies
     int64_t m_latency_numerator = 0;          ///< Fixed block: @f$\Lambda = numerator / q@f$

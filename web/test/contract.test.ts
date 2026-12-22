@@ -15,10 +15,10 @@
 // handle. The execution, anira::Hard::execution's twin, likewise: left out it stays the library's
 // default, ANIRA_EXECUTION_AUTO (the setter is never called), each of the four values reaches
 // anira_contract_hard_set_execution as given, and ContractHandle.hardExecution sets it on a
-// handle. The step between two blocks of the range, anira::Hard::host_block_step's twin,
-// likewise: left out none is declared (the setter is never called), given it reaches
-// anira_contract_hard_set_host_block_step as given, ContractHandle.hardHostBlockStep sets it on a
-// handle, and hardHostBlocks sets it after the blocks when it is given, as the four-argument
+// handle. The quantum of the range, anira::Hard::host_block_quantum's twin, likewise: left out
+// none is declared (the setter is never called), given it reaches
+// anira_contract_hard_set_host_block_quantum as given, ContractHandle.hardHostBlockQuantum sets it
+// on a handle, and hardHostBlocks sets it after the blocks when it is given, as the four-argument
 // anira::ContractHandle::hard_host_blocks does. An Async contract, anira::Async's twin:
 // ContractHandle.async reaches the deadline's setter only when it is given and the policy's always,
 // asyncDeadline and asyncPolicy set them on a handle, and async() reads the contract back into
@@ -166,12 +166,12 @@ const fakes = () => {
       blocks.splice(0, 3, min, max, rate)
       return anira_status.ANIRA_OK
     },
-    // The library's rule: a step wider than a stored range is refused.
-    _anira_contract_hard_set_host_block_step: (contract: number, step: number) => {
-      calls.push(`step ${contract} ${step}`)
-      return blocks[0] < blocks[1] && step > blocks[1] - blocks[0]
-        ? anira_status.ANIRA_ERROR_INVALID_ARGUMENT
-        : anira_status.ANIRA_OK
+    // The library's rule: a quantum that is not finite, or below 0, is refused.
+    _anira_contract_hard_set_host_block_quantum: (contract: number, quantum: number) => {
+      calls.push(`quantum ${contract} ${quantum}`)
+      return Number.isFinite(quantum) && quantum >= 0
+        ? anira_status.ANIRA_OK
+        : anira_status.ANIRA_ERROR_INVALID_ARGUMENT
     },
     _anira_contract_hard_host_blocks: (
       _contract: number,
@@ -202,7 +202,7 @@ const fakes = () => {
   }
 }
 
-test("a Hard contract's host block step reaches the setter; left out, none is declared", () => {
+test("a Hard contract's host block quantum reaches the setter; left out, none is declared", () => {
   const { abi, calls } = fakes()
   const options = {
     hostBlockMin: 1 / 2048,
@@ -210,29 +210,32 @@ test("a Hard contract's host block step reaches the setter; left out, none is de
     hostRate: 48000 / 2048,
   }
   ContractHandle.hard({ abi }, options).destroy()
-  assert.deepEqual(calls, [], 'no step: the setter is not called')
+  assert.deepEqual(calls, [], 'no quantum: the setter is not called')
 
-  const contract = ContractHandle.hard({ abi }, { ...options, hostBlockStep: 1 / 2048 })
-  assert.deepEqual(calls, [`step 77 ${1 / 2048}`])
-  assert.equal(contract.hardHostBlockStep(0), contract)
-  assert.deepEqual(calls[1], 'step 77 0')
+  const contract = ContractHandle.hard(
+    { abi },
+    { ...options, hostBlockQuantum: 1 / 2048 }
+  )
+  assert.deepEqual(calls, [`quantum 77 ${1 / 2048}`])
+  assert.equal(contract.hardHostBlockQuantum(0), contract)
+  assert.deepEqual(calls[1], 'quantum 77 0')
   assert.equal(contract.hardHostBlocks(1, 512, 48000), contract)
   assert.deepEqual(
     calls.slice(2),
     ['blocks 77 1 512 48000'],
-    'without a step: the blocks alone'
+    'without a quantum: the blocks alone'
   )
-  contract.hardHostBlocks(64, 512, 48000, 64)
+  contract.hardHostBlocks(32, 64, 48000, 64)
   assert.deepEqual(
     calls.slice(3),
-    ['blocks 77 64 512 48000', 'step 77 64'],
-    'with a step: the blocks, then the step'
+    ['blocks 77 32 64 48000', 'quantum 77 64'],
+    'with a quantum: the blocks, then the quantum, which may be as wide as the range'
   )
-  assert.throws(() => contract.hardHostBlocks(1, 2, 44100, 4), AniraError)
+  assert.throws(() => contract.hardHostBlocks(1, 2, 44100, -4), AniraError)
   assert.deepEqual(
     calls.slice(5),
-    ['blocks 77 1 2 44100', 'step 77 4', 'blocks 77 64 512 48000'],
-    'a refused step puts the blocks back: the four-argument form is atomic'
+    ['blocks 77 1 2 44100', 'quantum 77 -4', 'blocks 77 32 64 48000'],
+    'a refused quantum puts the blocks back: the four-argument form is atomic'
   )
   contract.destroy()
 })

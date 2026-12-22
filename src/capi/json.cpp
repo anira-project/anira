@@ -749,14 +749,17 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
             fail_json(key_path, renamed);
         }
         if (key == "wait_ratio") { fail_json(key_path, R"("wait_ratio" is now "driver_ratio")"); }
+        if (key == "host_block_step") {
+            fail_json(key_path, R"("host_block_step" is now "host_block_quantum")");
+        }
         if (key == "host_block_min") {
             // Any number: a fractional block is legal (host_blocks_refusal below).
             hard.m_host_block_min = require_number(value, key_path);
         } else if (key == "host_block_max") {
             hard.m_host_block_max = require_number(value, key_path);
-        } else if (key == "host_block_step") {
-            // The setter's rule against the file's blocks (host_block_step_refusal below).
-            hard.m_host_block_step = require_number(value, key_path);
+        } else if (key == "host_block_quantum") {
+            // The setter's rule (host_block_quantum_refusal below).
+            hard.m_host_block_quantum = require_number(value, key_path);
         } else if (key == "host_rate") {
             hard.m_host_rate = require_number(value, key_path);
             if (hard.m_host_rate < 0.0) { fail_json(key_path, "must not be negative"); }
@@ -843,10 +846,9 @@ void load_hard_v3(const Json& node, const std::string& path, anira::capi::HardCo
                                                                  hard.m_host_block_max,
                                                                  hard.m_host_rate);
     if (!refusal.empty()) { fail_json(path, refusal); }
-    const std::string step_refusal = anira::capi::host_block_step_refusal(hard.m_host_block_min,
-                                                                          hard.m_host_block_max,
-                                                                          hard.m_host_block_step);
-    if (!step_refusal.empty()) { fail_json(child(path, "host_block_step"), step_refusal); }
+    const std::string quantum_refusal =
+        anira::capi::host_block_quantum_refusal(hard.m_host_block_quantum);
+    if (!quantum_refusal.empty()) { fail_json(child(path, "host_block_quantum"), quantum_refusal); }
 }
 
 void load_async_v3(const Json& node,

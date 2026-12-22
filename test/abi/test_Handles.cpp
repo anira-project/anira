@@ -1013,12 +1013,11 @@ TEST(AbiContract, TheHostBlockRules) {
     anira_contract_destroy(hard);
 }
 
-// host_block_step: 0 (none declared, the default) or finite and > 0, and at most the width of the
-// stored range where the host blocks are set and differ (a fixed contract's one block takes any,
-// unset blocks check nothing); read back as stored, and a refused step leaves the stored one. A
-// later patch of the blocks does not look at the step: prepare checks the pair
-// (AbiPrepare.AStepWiderThanTheRangeIsConfig).
-TEST(AbiContract, TheHostBlockStepRules) {
+// host_block_quantum: 0 (none declared, the default) or finite and > 0, whatever the host blocks
+// (a quantum wider than the range, a fixed contract's one block and unset blocks take any: the
+// multiples between the ends are the blocks, none for a quantum wider than the range); read back as
+// stored, and a refused quantum leaves the stored one.
+TEST(AbiContract, TheHostBlockQuantumRules) {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
     const double sample = 1.0 / 2048.0;
@@ -1026,41 +1025,46 @@ TEST(AbiContract, TheHostBlockStepRules) {
     ASSERT_EQ(anira_contract_create_hard(sample, 512.0 * sample, 48000.0 / 2048.0, &hard, nullptr),
               ANIRA_OK);
     const auto stored = [hard] {
-        double step = -1.0;
-        EXPECT_EQ(anira_contract_hard_host_block_step(hard, &step), ANIRA_OK);
-        return step;
+        double quantum = -1.0;
+        EXPECT_EQ(anira_contract_hard_host_block_quantum(hard, &quantum), ANIRA_OK);
+        return quantum;
     };
     EXPECT_EQ(stored(), 0.0) << "none declared by default";
-    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, sample), ANIRA_OK);
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, sample), ANIRA_OK);
     EXPECT_EQ(stored(), sample);
-    for (const double refused : {nan, inf, -sample, 0.25}) {
+    for (const double refused : {nan, inf, -inf, -sample}) {
         SCOPED_TRACE(refused);
-        EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, refused),
+        EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, refused),
                   ANIRA_ERROR_INVALID_ARGUMENT);
         EXPECT_EQ(stored(), sample) << "untouched";
     }
-    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 511.0 * sample), ANIRA_OK)
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 511.0 * sample), ANIRA_OK)
         << "the range's width itself";
-    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 0.0), ANIRA_OK) << "none again";
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 0.25), ANIRA_OK)
+        << "wider than the range: its two ends alone";
+    EXPECT_EQ(stored(), 0.25);
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 0.0), ANIRA_OK) << "none again";
     EXPECT_EQ(stored(), 0.0);
 
     ASSERT_EQ(anira_contract_hard_set_host_blocks(hard, 0.25, 0.25, 93.75), ANIRA_OK);
-    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 4.0), ANIRA_OK) << "a fixed block";
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 4.0), ANIRA_OK) << "a fixed block";
     ASSERT_EQ(anira_contract_hard_set_host_blocks(hard, 0.0, 0.0, 0.0), ANIRA_OK);
-    EXPECT_EQ(anira_contract_hard_set_host_block_step(hard, 1000.0), ANIRA_OK) << "blocks unset";
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 1000.0), ANIRA_OK) << "blocks unset";
     EXPECT_EQ(anira_contract_hard_set_host_blocks(hard, 1.0, 2.0, 48000.0), ANIRA_OK)
-        << "the blocks' patch does not look at the step";
+        << "the blocks' patch does not look at the quantum";
     EXPECT_EQ(stored(), 1000.0);
 
-    double step = 0.0;
-    EXPECT_EQ(anira_contract_hard_set_host_block_step(nullptr, 1.0), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_contract_hard_host_block_step(nullptr, &step), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_contract_hard_host_block_step(hard, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
+    double quantum = 0.0;
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(nullptr, 1.0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_host_block_quantum(nullptr, &quantum),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_hard_host_block_quantum(hard, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
     anira_contract* async_contract = nullptr;
     ASSERT_EQ(anira_contract_create_async(&async_contract, nullptr), ANIRA_OK);
-    EXPECT_EQ(anira_contract_hard_set_host_block_step(async_contract, 1.0),
+    EXPECT_EQ(anira_contract_hard_set_host_block_quantum(async_contract, 1.0),
               ANIRA_ERROR_WRONG_CONTRACT);
-    EXPECT_EQ(anira_contract_hard_host_block_step(async_contract, &step),
+    EXPECT_EQ(anira_contract_hard_host_block_quantum(async_contract, &quantum),
               ANIRA_ERROR_WRONG_CONTRACT);
     anira_contract_destroy(async_contract);
     anira_contract_destroy(hard);

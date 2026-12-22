@@ -132,13 +132,13 @@ struct HardContract {
     /// fractional ones included (host_blocks_refusal).
     double m_host_block_min = 0.0;
     double m_host_block_max = 0.0;
-    /// The step between two blocks of the host block range, in elements of the anchor tensor
-    /// (anira_contract_hard_set_host_block_step, the JSON key "host_block_step"): 0, the default,
-    /// declares none, and a range's blocks are whole samples of the finest stream as before the
-    /// step existed; above 0 they are the range's two ends and every block host_block_min +
-    /// k * step between them (LatencyCalculator::block_grid). A fixed contract's one block is
-    /// what it is, whatever the step (host_block_step_refusal).
-    double m_host_block_step = 0.0;
+    /// The quantum of the host block range, in elements of the anchor tensor
+    /// (anira_contract_hard_set_host_block_quantum, the JSON key "host_block_quantum"): 0, the
+    /// default, declares none, and a range's blocks are whole samples of the finest stream; above
+    /// 0 they are the range's two ends and every multiple of the quantum between them
+    /// (LatencyCalculator::block_grid). A fixed contract's one block is what it is, whatever the
+    /// quantum (host_block_quantum_refusal).
+    double m_host_block_quantum = 0.0;
     double m_host_rate = 0.0;
     anira_budget_kind m_budget = ANIRA_BUDGET_MEASURED;
     double m_budget_ms = 0.0;
@@ -208,14 +208,12 @@ struct HardContract {
 /// legal.
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate);
 
-/// The host_block_step rule of anira_contract_hard_set_host_block_step, shared by the C setter,
-/// the JSON loader and the validator: 0 (no step declared), or finite and > 0 and, where the host
-/// blocks are set and form a range (host_block_min < host_block_max), at most its width,
-/// host_block_max - host_block_min. The broken rule as a message naming the values (without a
-/// "contract: " prefix), or the empty string when the step is legal beside those blocks.
-std::string host_block_step_refusal(double host_block_min,
-                                    double host_block_max,
-                                    double host_block_step);
+/// The host_block_quantum rule of anira_contract_hard_set_host_block_quantum, shared by the C
+/// setter and the JSON loader: 0 (no quantum declared), or finite and > 0, whatever the host
+/// blocks (the ends need not be multiples, and a quantum wider than the range leaves its two ends
+/// alone). The broken rule as a message naming the value (without a "contract: " prefix), or the
+/// empty string when the quantum is legal.
+std::string host_block_quantum_refusal(double host_block_quantum);
 
 /// The driver_ratio rule of anira_contract_hard_set_driver_ratio, shared by the C setter, the
 /// JSON loader and the validator: ANIRA_DRIVER_RATIO_AUTO, or a share from 0 to 1 (NaN is
