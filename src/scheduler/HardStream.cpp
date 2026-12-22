@@ -380,7 +380,7 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
     const auto refuse = [](const char* side, size_t slot, anira_dtype dtype) {
         std::array<char, 16> code{};
         (void)std::snprintf(code.data(), code.size(), "0x%x", static_cast<unsigned>(dtype));
-        throw std::invalid_argument(std::string("SessionElement::prepare: the ring dtype ") +
+        throw std::invalid_argument(std::string("HardStream::prepare: the ring dtype ") +
                                     code.data() + " of " + side + " " + std::to_string(slot) +
                                     " is not a scalar dtype the rings store (float32, float16, "
                                     "bfloat16, int8, uint8, bool8, int16, int32 or int64)");

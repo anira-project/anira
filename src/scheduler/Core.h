@@ -558,7 +558,7 @@ public:
      * (run_batch): no inference thread is needed, and the figure stands in for the driver
      * thread's. Every other session's pass runs as follows.
      *
-     * The contract's warm-up (the session's HardContract: UNTIL_STABLE or FIXED n) decides how
+     * The contract's warm-up (the Hard stream's HardContract: UNTIL_STABLE or FIXED n) decides how
      * many, WarmupEstimator when to stop. Each inference is one job: a free struct of the
      * session's pool stamped with @p plan and the session's generation, its inputs the pool's
      * zero-filled storage (no pre_process), submitted as pre_process() submits a chunk (a shared
@@ -821,7 +821,8 @@ public:
      * wait waits on to its deadline. The context's strategy, the inference threads' wait for
      * work, plays no part.
      *
-     * @param session The session the chunk belongs to
+     * @param session The session the chunk belongs to; it has a Hard stream (the driver_wait and,
+     * on Windows, the timer are its)
      * @param chunk The chunk, formed and in flight
      * @param deadline Until when: k_no_wait reads the word once, k_forever waits without limit,
      * any other point waits until it passes (one in the past reads the word once more)
@@ -1449,9 +1450,10 @@ private:
      * @brief Performs postprocessing for a session
      *
      * Executes the postprocessing pipeline for the specified session, transforming
-     * inference results into the final output format.
+     * inference results into the final output format, and moves the chunk's owed fills to the
+     * Hard stream (HardStream::m_pending_fills): the Hard stream's collection step.
      *
-     * @param session Shared pointer to the session to postprocess
+     * @param session Shared pointer to the session to postprocess; it has a Hard stream
      * @param next_buffer Shared pointer to thread-safe data structures for the session
      */
     static void post_process(const std::shared_ptr<SessionElement>& session,
