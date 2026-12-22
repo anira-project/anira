@@ -567,10 +567,10 @@ private:
     std::vector<LiteRtTensorBuffer> m_output_buffers;  ///< likewise
     std::vector<size_t> m_buffer_of_input_slot;        ///< per input slot: its buffer's index
     std::vector<size_t> m_buffer_of_output_slot;       ///< per output slot
-    std::vector<CallSlot> m_input_slots;    ///< per input slot: the call's memory
-    std::vector<CallSlot> m_output_slots;   ///< per output slot
-    std::vector<KeptTable> m_kept_inputs;   ///< per input slot
-    std::vector<KeptTable> m_kept_outputs;  ///< per output slot
+    std::vector<CallSlot> m_input_slots;               ///< per input slot: the call's memory
+    std::vector<CallSlot> m_output_slots;              ///< per output slot
+    std::vector<KeptTable> m_kept_inputs;              ///< per input slot
+    std::vector<KeptTable> m_kept_outputs;             ///< per output slot
     /// Per slot: a managed buffer at the extent of the slot's last off-boundary call at another
     /// extent than the template's, kept until a call at another one replaces it.
     struct ExtentBuffer {
