@@ -113,8 +113,11 @@ the ruleset in the repository settings):
 - **A macOS runner that never comes:** on a pull request, ``build_test result`` and
   ``mobile result`` pass when the only job that did not succeed is a macOS leg (or the iOS job)
   that GitHub cancelled before it started because no hosted runner picked it up (ci-actions'
-  ``aggregate-result``, ``TOLERATE_UNSTARTED_LABELS``). In the merge queue, a dispatched run and
-  ``on_tag``, every job must succeed.
+  ``aggregate-result``, ``TOLERATE_UNSTARTED_LABELS``). In the merge queue the same holds for
+  every ``<name> result`` with a macOS leg (``build_test``, ``mobile``, ``examples``,
+  ``install``, ``benchmark``): a macOS leg that ran must pass, one that never started does not
+  hold the merge. A dispatched run and ``on_tag`` require every job to succeed, so a release
+  is never built without its macOS legs.
 
 Sanitizers
 ----------
