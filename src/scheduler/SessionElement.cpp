@@ -346,8 +346,7 @@ bool SessionElement::stateful() const noexcept {
 
 anira_execution SessionElement::execution() const noexcept {
     // The execution the handler's prepare resolved, in the snapshot the Hard stream reads.
-    return m_hard_stream != nullptr ? m_hard_stream->m_contract.m_execution
-                                    : ANIRA_EXECUTION_WORKER;
+    return execution_under(m_hard_stream != nullptr ? &m_hard_stream->m_contract : nullptr);
 }
 
 anira_execution SessionElement::execution_under(const capi::HardContract* hard) noexcept {
@@ -362,8 +361,12 @@ bool SessionElement::uses_inference_threads() const noexcept {
     return capi::uses_inference_threads(execution());
 }
 
+bool SessionElement::inference_threads_run_own_executor() const noexcept {
+    return stateful() && !on_driver_thread();
+}
+
 bool SessionElement::has_dispatch_gate() const noexcept {
-    return m_hard_stream != nullptr && stateful() && !on_driver_thread();
+    return m_hard_stream != nullptr && inference_threads_run_own_executor();
 }
 
 size_t SessionElement::queue_capacity() const noexcept {

@@ -562,12 +562,14 @@ void InferenceThread::process_dequeued_inference() {
     engine::Loaded* loaded = nullptr;
     InstanceWaitList* const waiting = wait_list_of(job, loaded);
     if (waiting == nullptr) {
-        // This thread names the executor: a gated session's own (the gate makes this thread its
-        // one caller), any other job's the claim loop on the shared slots, never an own
-        // executor beside them, which is the driver thread's.
-        process_job(job,
-                    job.m_session->has_dispatch_gate() ? Core::k_own : Core::k_unclaimed,
-                    nullptr);
+        // This thread names the executor: a stateful worker session's own (its chunks run one at a
+        // time: a Hard stream's gate makes this thread its one caller, a session without one has
+        // one chunk), any other job's the claim loop on the shared slots, never an own executor
+        // beside them, which is the driver thread's.
+        process_job(
+            job,
+            job.m_session->inference_threads_run_own_executor() ? Core::k_own : Core::k_unclaimed,
+            nullptr);
         return;
     }
     InstanceHold hold{.m_waiting = waiting, .m_loaded = loaded};

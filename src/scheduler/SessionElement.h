@@ -283,11 +283,17 @@ public:
     /// inference queue and starts the pool (Core::prepare_session); an inline session's call
     /// collects every chunk it forms, and nothing of it enters the inference queue.
     bool uses_inference_threads() const noexcept;
+    /// Whether the inference threads run the session's chunks on its own executor
+    /// (Core::k_own) instead of the claim loop on the shared slots: a stateful session under
+    /// worker execution, stateful() && !on_driver_thread(), whatever its contract. Its chunks run
+    /// one at a time and in order: a Hard stream's dispatch gate keeps that (has_dispatch_gate);
+    /// a session without one holds one chunk in its pool (one instance).
+    bool inference_threads_run_own_executor() const noexcept;
     /// Whether the session's chunks pass the dispatch gate of its Hard stream, which lets one job
-    /// of the session be queued or running at a time (a gated session): a stateful session with
-    /// a Hard stream under worker execution, has_hard_stream() && stateful() &&
-    /// !on_driver_thread(). The gate's pending queue, its token and its continuation on the
-    /// inference threads exist for such a session alone.
+    /// of the session be queued or running at a time (a gated session): a session with a Hard
+    /// stream whose chunks the inference threads run on its own executor, has_hard_stream() &&
+    /// inference_threads_run_own_executor(). The gate's pending queue, its token and its
+    /// continuation on the inference threads exist for such a session alone.
     bool has_dispatch_gate() const noexcept;
     /// The most jobs of the session the inference queue can hold at once, what prepare reserves
     /// for it there (Core::reserve_inference_capacity): one for a session with the dispatch gate
@@ -298,9 +304,10 @@ public:
     /// loaded models (engine::PrepareRequest::m_own_executor, ANIRA_PREPARE_OWN_EXECUTOR at the
     /// engines' prepare): stateful() || on_driver_thread(). A stateful session's
     /// calls claim no shared slot, and the driver thread of an inline or hybrid session runs every
-    /// call it claims there; the inference threads call the shared slots alone (a gated
-    /// session's job excepted, the own executor's one caller then), a hybrid session's helpers
-    /// at once with the driver thread's own calls.
+    /// call it claims there; the inference threads call the shared slots alone (the job of a
+    /// stateful worker session excepted, inference_threads_run_own_executor(), the own
+    /// executor's one caller then), a hybrid session's helpers at once with the driver thread's
+    /// own calls.
     bool own_executor() const noexcept;
     /** @} */
 

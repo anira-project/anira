@@ -8,6 +8,7 @@
 #include "capi/context.h"
 #include "capi/handler.h"
 #include "capi/validate.h"
+#include "engines/Adapter.h"
 #include "engines/Adapters.h"
 #include "engines/DescriptorAdapter.h"
 #include "scheduler/ChunkStorage.h"
@@ -953,6 +954,93 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
     // Without a Hard stream a switch to another variant starts the state over.
     EXPECT_EQ(session->stamp_state_epoch(0), 0U);
     EXPECT_EQ(session->stamp_state_epoch(1), 1U);
+
+    // The wait-free clear resets the free chunks alone: there is no stream to clear.
+    SessionElement::ThreadSafeStruct& used = *session->m_struct_pool.front();
+    used.m_time_stamp = 7;
+    used.m_completion.complete();
+    session->clear();
+    EXPECT_EQ(used.m_time_stamp, 0U);
+    EXPECT_FALSE(used.m_completion.done());
+
+    Core::release_session(session);
+    EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// The executors of a session without a Hard half (#315): the inference threads run a stateful
+// one's chunks on its own executor, as they run a gated Hard session's, though it has no dispatch
+// gate. Built and prepared through the core over a prepared stateful handler's form, processor
+// runner and plan record; its plan's handle is prepared with an own executor as the handler
+// prepares a registered engine's, and one chunk runs there.
+TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
+    const anira_test::Context context(2);
+    anira::ModelConfig model = anira_test::mono_stream_model();
+    model.state(ANIRA_MODEL_STATEFUL);
+    anira_test::Handler handler(context, model);
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    anira_handler& prepared = *handler.m_handler;
+    const std::shared_ptr<SessionElement> hard_session = anira_test::session_of(&prepared);
+    ASSERT_NE(hard_session, nullptr);
+    ASSERT_TRUE(hard_session->has_dispatch_gate()) << "a stateful worker Hard session is gated";
+    const SessionElement::PlanSlot& hard_plan = *hard_session->m_plans.front();
+
+    engine::PlanRequest request;
+    request.m_source = engine::Source::Registered;
+    request.m_variant = hard_plan.m_variant;
+    request.m_model = hard_plan.m_loaded->model();
+    request.m_carrier = prepared.m_pipeline.m_engines.front();
+    request.m_context = prepared.m_context;
+    request.m_loaded = std::make_shared<engine::DescriptorLoaded>(
+        request.m_carrier,
+        0U,
+        std::make_shared<const anira_model_config>(
+            capi::clone_model_config(prepared.m_pipeline.m_variants.front())));
+    std::vector<engine::PlanRequest> requests;
+    requests.push_back(std::move(request));
+    const VariantBounds bounds{
+        .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
+        .m_max_instances = ANIRA_INSTANCES_AUTO};
+    const std::shared_ptr<SessionElement> session =
+        Core::create_session(*prepared.m_pp,
+                             bounds,
+                             prepared.m_derived,
+                             nullptr,
+                             std::move(requests),
+                             prepared.m_context->m_config);
+    ASSERT_NE(session, nullptr);
+    EXPECT_FALSE(session->has_hard_stream());
+    EXPECT_TRUE(session->stateful());
+    EXPECT_TRUE(session->own_executor());
+    EXPECT_TRUE(session->inference_threads_run_own_executor());
+    EXPECT_FALSE(session->has_dispatch_gate()) << "the gate is the Hard stream's";
+    EXPECT_EQ(session->m_num_instances, 1U);
+
+    // The registered plan's handle, with the session's own executor (the C handler's step).
+    SessionElement::PlanSlot& plan = *session->m_plans.front();
+    plan.m_prepared = plan.m_loaded->prepare(
+        engine::PrepareRequest{.m_exclusive = true, .m_own_executor = true, .m_info = nullptr});
+    Core::prepare_session(session);
+    ASSERT_EQ(session->m_struct_pool.size(), 1U) << "one chunk: one inference at a time";
+
+    // One chunk of the session, stamped from the published table, run on its own executor: the
+    // engine runs (a stateful plan has no shared slot, so the claim loop would fail it).
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+    {
+        const std::optional<SessionElement::PlanLease> lease = session->claim_plans();
+        ASSERT_TRUE(lease.has_value());
+        session->stamp_selected_plan(chunk, lease->data());
+    }
+    chunk.m_dispatch_generation = session->m_generation.load();
+    chunk.m_state_epoch = session->stamp_state_epoch(chunk.m_variant);
+    chunk.m_completed_as_zeros = false;
+    SessionElement::PlanSlot* const slot = chunk.take_slot();
+    ASSERT_EQ(slot, &plan);
+    Core::run_inference(session, chunk, slot, Core::k_own, engine::StopSignal{});
+    slot->release_chunk();
+    EXPECT_FALSE(chunk.m_completed_as_zeros) << "the own executor ran the engine";
+    EXPECT_EQ(session->m_rt->rt_error(), ANIRA_OK);
+    EXPECT_EQ(plan.m_engine_generation, chunk.m_dispatch_generation)
+        << "the plan's first inference of the stream reset its engine and adopted the stamp";
 
     Core::release_session(session);
     EXPECT_EQ(Core::get_num_sessions(), 1);
