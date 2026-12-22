@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Tests (#322):** `test_engine_extents` (Linux, no sanitizer; `contributing/testing.rst`) pins what each built-in engine's runtime does with a Time extent that changes per call and with an output whose extent the data decides, and counts every call's allocations with a counting `malloc` (`test/support/malloc_probe.h`).
+- **Tests (#322):** `test_engine_extents` (Linux, not under ASan, TSan, LSan or RTSan; `contributing/testing.rst`) pins what each built-in engine's runtime does with a Time extent that changes per call and with an output whose extent the data decides, and counts every call's allocations with a counting `malloc` (`test/support/malloc_probe.h`).
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 
