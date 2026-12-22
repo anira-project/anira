@@ -50,7 +50,7 @@ export type PlanInfo = {
   budgetMs: number
   /**
    * The `ANIRA_ENGINE_FLAG_*` promises of the plan's engine: a custom engine's descriptor's; 0 for
-   * a built-in engine on the web (natively, ONNX Runtime and LibTorch set
+   * a built-in engine on the web (natively, every built-in engine sets
    * `ANIRA_ENGINE_FLAG_DYNAMIC_TIME` on the CPU path; no probe ran them under WebAssembly).
    */
   engineFlags: number

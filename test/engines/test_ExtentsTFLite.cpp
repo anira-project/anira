@@ -17,9 +17,14 @@
 // A data-dependent output needs a model with one, which no bundled file has: #322's record ran one
 // (WHERE) outside the suite: the output is a dynamic tensor, refused as a custom allocation and
 // allocated by the interpreter at the produced shape in every invoke.
+//
+// anira's adapter over it (#324, ANIRA_ENGINE_FLAG_DYNAMIC_TIME on worker execution alone: D33
+// pairs per-call lengths with the real-time promise only where no length allocates): every length
+// runs in place, and every change of length allocates, as the runtime's own calls do.
 
 #ifdef USE_TFLITE
 
+#include <anira/abi/enums.h>
 #include <tensorflow/lite/core/c/c_api.h>
 #include <tensorflow/lite/core/c/c_api_types.h>
 #include <tensorflow/lite/core/c/common.h>
@@ -166,6 +171,19 @@ TEST(ExtentsTFLite, ABoundedTemplateRunsEveryExtentInPlace) {
     TFLiteRunner runner(true);
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("tflite", "resize + custom allocations", record);
+    anira_test::extents::expect_every_extent(record, true);
+    EXPECT_GT(record.m_change.m_requests, record.m_steady.m_requests);
+    EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests);
+}
+
+// anira's adapter over the runtime, a record whose Time axis varies (k_min to k_max), counted from
+// the first call after the executor's own warm-up: every length runs in place, and every change
+// of length allocates more than a call at a steady length (the resize and AllocateTensors).
+TEST(ExtentsTFLite, TheAdapterRunsEveryLengthInPlaceAndEveryChangeAllocates) {
+    anira_test::extents::AdapterRunner runner(ANIRA_ENGINE_TFLITE, "tflite");
+    ASSERT_TRUE(runner.ready());
+    const ExtentRecord record = anira_test::extents::probe_after_creation(runner);
+    anira_test::extents::print_bounded("tflite", "adapter after creation", record);
     anira_test::extents::expect_every_extent(record, true);
     EXPECT_GT(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests);

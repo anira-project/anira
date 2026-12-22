@@ -399,6 +399,20 @@ TEST(AdapterExecuTorch, TheEngineInitLeavesTheRuntimesThreadPoolWithoutWorkers) 
         << "the calling thread alone, no worker threads";
 }
 
+// Per-call extents (#324): a record whose Time axis varies runs every call at the extents its
+// descriptors carry (the kept input re-pointed and resized in place, within the export's planned
+// bound); the planned input is set_input's copy (the runtime's, not counted) and the planned
+// output the adapter's one copy; a call outside the range is refused.
+TEST(AdapterExecuTorch, EachCallRunsAtItsOwnTimeExtentWithTheOutputCopied) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_EXECUTORCH, "pte", 1);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterExecuTorch, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_EXECUTORCH, "pte");
+}
+
 // An ExecuTorch method runs at or below the bound its export planned (the double variant's:
 // [1, 1, 65536]): a template without a bound on an axis (an unbounded Time extent) is
 // NOT_SUPPORTED at prepare, naming the engine, the slot, the axis and the export's bound. One

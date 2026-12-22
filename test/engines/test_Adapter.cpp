@@ -1206,19 +1206,19 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
     EXPECT_NE(message.find("from 1 to 4096"), std::string::npos) << message;
 }
 
-// The flags as built (#323): ONNX Runtime and LibTorch promise per-call extents on the CPU path
-// alone, no other engine does, and no provider beyond the CPU earns it before a probe runs it.
-TEST(Adapter, OnlyOnnxRuntimeAndLibTorchRunEachCallAtItsExtentsOnTheCpu) {
+// The flags as built (#323, #324): every built-in engine promises per-call extents on the CPU
+// path, and no provider beyond it earns them before a probe runs it.
+TEST(Adapter, EveryBuiltinEngineRunsEachCallAtItsExtentsOnTheCpu) {
     for (const anira_engine engine : {ANIRA_ENGINE_ONNXRUNTIME,
                                       ANIRA_ENGINE_LIBTORCH,
                                       ANIRA_ENGINE_TFLITE,
                                       ANIRA_ENGINE_LITERT,
                                       ANIRA_ENGINE_EXECUTORCH}) {
-        const bool dynamic = engine == ANIRA_ENGINE_ONNXRUNTIME || engine == ANIRA_ENGINE_LIBTORCH;
         EXPECT_EQ(anira::engine::builtin_flags(engine, ANIRA_PROVIDER_CPU),
-                  dynamic ? static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME) : 0U)
+                  static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME))
             << "engine " << static_cast<int>(engine);
         EXPECT_EQ(anira::engine::builtin_flags(engine, ANIRA_PROVIDER_CUDA), 0U);
+        EXPECT_EQ(anira::engine::builtin_flags(engine, ANIRA_PROVIDER_XNNPACK), 0U);
     }
 }
 
@@ -1813,6 +1813,44 @@ void expect_bound_on_the_boundary(Rig& adapter,
     run_over(first, 5.F, 0);
 }
 
+/// Per-call extents off the runtime's boundary (#324): a record of the double variant whose Time
+/// axis varies, its calls at 512, 100, 512 and the template's 4096 over memory one float past an
+/// aligned block, so neither side can be bound in place. Every call doubles its input and costs
+/// one copy each way, at the call's extent (TFLite: the executor's block as the tensors'
+/// allocation; LiteRT: a managed buffer of the call's extents, never the template's).
+void expect_off_boundary_calls_copied_at_their_extent(anira_engine engine) {
+    const anira_test::OwnExecutorSession session(
+        anira_test::variant_gain_double_record(engine,
+                                               "tflite",
+                                               anira_test::k_call_min,
+                                               anira_test::k_call_max));
+    ASSERT_NE(session.loaded(), nullptr);
+    ASSERT_NE(session.own(), nullptr);
+    for (const int64_t extent :
+         {int64_t{512}, int64_t{100}, int64_t{512}, anira_test::k_call_max}) {
+        const auto count = static_cast<size_t>(extent);
+        anira_test::AlignedFloats input(count + 1);
+        anira_test::AlignedFloats output(count + 1);
+        for (size_t n = 0; n < count; ++n) {
+            input[n + 1] = static_cast<float>(static_cast<int64_t>(n % 64) - 32) * 0.5F;
+            output[n + 1] = -1.F;
+        }
+        const std::array<int64_t, 3> dims{1, 1, extent};
+        std::vector<anira_tensor> inputs(1);
+        std::vector<anira_tensor> outputs(1);
+        anira_tensor_init_host(&inputs[0], input.data() + 1, ANIRA_DTYPE_F32, 3, dims.data());
+        anira_tensor_init_host(&outputs[0], output.data() + 1, ANIRA_DTYPE_F32, 3, dims.data());
+        const uint64_t copies_in = session.own()->copies_in();
+        const uint64_t copies_out = session.own()->copies_out();
+        ASSERT_EQ(session.run(inputs, outputs), ANIRA_OK) << "extent " << extent;
+        for (size_t n = 0; n < count; ++n) {
+            ASSERT_EQ(output[n + 1], 2.F * input[n + 1]) << "extent " << extent << " sample " << n;
+        }
+        EXPECT_EQ(session.own()->copies_in() - copies_in, 1U) << "extent " << extent;
+        EXPECT_EQ(session.own()->copies_out() - copies_out, 1U) << "extent " << extent;
+    }
+}
+
 }  // namespace
 
 #endif  // USE_TFLITE || USE_LITERT
@@ -1923,6 +1961,27 @@ TEST(AdapterTFLite, AnAlignedSlotIsBoundInPlaceAndAnotherCopied) {
 TEST(AdapterTFLite, AnOwnExecutorRunsBesideTheSharedSlots) {
     anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_TFLITE,
                                                         tensorflow_gain_model(ANIRA_ENGINE_TFLITE));
+}
+
+// Per-call extents (#324): a record whose Time axis varies runs every call at the extents its
+// descriptors carry (the input resized where the extent changed, the call's memory each
+// tensor's allocation), both sides bound in place (no copy either way); a call outside the
+// range is refused.
+TEST(AdapterTFLite, EachCallRunsAtItsOwnTimeExtentInPlace) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_TFLITE, "tflite", 0);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterTFLite, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_TFLITE, "tflite");
+}
+
+// Off TFLite's boundary, a call at another extent than the template's is copied through the
+// executor's block at the call's bytes, after the resize: every call doubles its input, each side
+// copied once.
+TEST(AdapterTFLite, AnOffBoundaryCallAtAShorterExtentIsCopiedAtItsExtent) {
+    expect_off_boundary_calls_copied_at_their_extent(ANIRA_ENGINE_TFLITE);
 }
 
 #endif  // USE_TFLITE
@@ -2064,6 +2123,26 @@ TEST(AdapterLiteRt, AnAlignedSlotIsBoundInPlaceAndAnotherCopied) {
 TEST(AdapterLiteRt, AnOwnExecutorRunsBesideTheSharedSlots) {
     anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_LITERT,
                                                         tensorflow_gain_model(ANIRA_ENGINE_LITERT));
+}
+
+// Per-call extents (#324): a record whose Time axis varies runs every call at the extents its
+// descriptors carry (a tensor buffer typed at the call's extents over each memory), both sides
+// bound in place (no copy either way); a call outside the range is refused.
+TEST(AdapterLiteRt, EachCallRunsAtItsOwnTimeExtentInPlace) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_LITERT, "tflite", 0);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterLiteRt, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_LITERT, "tflite");
+}
+
+// Off LiteRT's boundary, a call at another extent than the template's goes through a managed
+// buffer of its own extent (never the template's, whose layout would run the template's extent):
+// every call doubles its input, each side copied once.
+TEST(AdapterLiteRt, AnOffBoundaryCallAtAShorterExtentRunsThroughABufferOfItsExtent) {
+    expect_off_boundary_calls_copied_at_their_extent(ANIRA_ENGINE_LITERT);
 }
 
 // On a GPU accelerator, where the runtime registers one (a LiteRT -gpu package: the WebGPU

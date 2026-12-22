@@ -4,8 +4,8 @@
 // The shared part of the engine extent probes (#322, the first ticket of M3-B, digest D3, D4, D31,
 // D33): what every built-in engine's runtime does with a Time extent that changes from call to
 // call, asked of the runtime itself through its own API, over memory of the caller's, as an adapter
-// binds a chunk's; and, for the engines whose adapter sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (#323),
-// asked of anira's adapter over it (AdapterRunner). Each test file (test_Extents<Engine>.cpp)
+// binds a chunk's; and asked of anira's adapter over it (AdapterRunner; every built-in adapter
+// sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, #323 and #324). Each test file (test_Extents<Engine>.cpp)
 // implements an ExtentRunner for its runtime and runs the procedures below on it:
 //
 // - a bounded template (the effective maximum k_max is known at load, as prepare knows it for a

@@ -25,6 +25,8 @@
 
 #ifdef USE_LITERT
 
+#include <anira/abi/enums.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -293,6 +295,21 @@ TEST(ExtentsLiteRt, ABoundedTemplateRunsEveryExtentInPlaceWithABufferPerCall) {
         EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests)
             << binding_word(binding);
     }
+}
+
+// anira's adapter over the runtime (#324), a record whose Time axis varies (k_min to k_max),
+// counted from the first call after the executor's own warm-up: every length runs in place over a
+// tensor buffer typed at the call's extents, and every change of length allocates more than a call
+// at a steady length (a buffer at the new extents, the shape planned again).
+TEST(ExtentsLiteRt, TheAdapterRunsEveryLengthInPlaceAndEveryChangeAllocates) {
+    anira_test::extents::AdapterRunner runner(ANIRA_ENGINE_LITERT, "tflite");
+    ASSERT_TRUE(runner.ready());
+    const ExtentRecord record = anira_test::extents::probe_after_creation(runner);
+    anira_test::extents::print_bounded("litert", "adapter after creation", record);
+    anira_test::extents::expect_every_extent(record, true);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    EXPECT_GT(record.m_change.m_requests, record.m_steady.m_requests);
+    EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests);
 }
 
 // Per-call extents, unbounded: likewise, with nothing sized at load.

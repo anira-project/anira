@@ -440,10 +440,16 @@ built-in one's are its own, below); a bit the header does not define is
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
-Of the built-in engines, ONNX Runtime and LibTorch set ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the
-CPU path of a native build, not under WebAssembly, where no probe ran them (every input in place
-at the call's extent; ONNX Runtime's outputs in place too, LibTorch's copied once, as at a fixed
-extent); none sets another.
+Every built-in engine sets ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the CPU path of a native build,
+not on another provider nor under WebAssembly, where no probe ran them; none sets another. Each
+call runs at its own extents, every slot bound as at a fixed extent: in place on ONNX Runtime,
+TensorFlow Lite and LiteRT (on their boundaries), LibTorch's outputs copied once, ExecuTorch's
+planned slots copied by the plan's rule. ONNX Runtime, LibTorch and ExecuTorch ask for no more
+allocations at a new length than at a steady one once an executor warmed up; TensorFlow Lite and
+LiteRT plan the call's shape again at every change of length, so they never pair the flag with
+``ANIRA_ENGINE_FLAG_REALTIME_SAFE``. ExecuTorch runs at or below the bound its export planned:
+a template above it is ``ANIRA_ERROR_CONFIG``, one without a bound ``ANIRA_ERROR_NOT_SUPPORTED``,
+both at load.
 ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the

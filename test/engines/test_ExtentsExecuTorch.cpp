@@ -28,6 +28,8 @@
 
 #ifdef USE_EXECUTORCH
 
+#include <anira/abi/enums.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -151,6 +153,20 @@ TEST(ExtentsExecuTorch, ABoundedTemplateRunsEveryExtent) {
     anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
+}
+
+// anira's adapter over the runtime (#324), a record whose Time axis varies (k_min to k_max, below
+// the export's bound), counted from the first call after the executor's own warm-up: every length
+// runs, its planned output copied once, and none asks for more allocations than a call at a
+// steady length.
+TEST(ExtentsExecuTorch, TheAdapterRunsEveryLengthAndNoneAllocatesMore) {
+    anira_test::extents::AdapterRunner runner(ANIRA_ENGINE_EXECUTORCH, "pte");
+    ASSERT_TRUE(runner.ready());
+    const ExtentRecord record = anira_test::extents::probe_after_creation(runner);
+    anira_test::extents::print_bounded("executorch", "adapter after creation", record);
+    anira_test::extents::expect_every_extent(record, false);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    anira_test::extents::expect_no_length_allocates_more(record);
 }
 
 // Per-call extents, unbounded: the kept input at the export's own bound (the template has none),
