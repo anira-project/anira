@@ -115,7 +115,7 @@ size_t call_extents(const TensorInfo& slot,
                     std::span<int64_t> dims) noexcept;
 
 /// One slot of a built-in adapter's executor: the loaded model's record of the slot, and what
-/// the call that runs on it hands the engine, bound from the call's descriptor: its memory, its
+/// the call that runs on it hands the engine, taken from the call's descriptor: its memory, its
 /// element count and its engine extents (call_extents, into storage of the template's rank made
 /// here, so a call allocates nothing for them). Points at the record's tensor, which the loaded
 /// model keeps for the life of every executor it makes (Loaded::model); `engine` and `side`
@@ -126,10 +126,12 @@ public:
         : m_record(&record), m_engine(engine), m_side(side), m_slot(slot), m_dims(record.m_dims) {}
 
     /// A call's memory on the slot: one packed host block of `m_elements` elements of the
-    /// record's dtype.
+    /// record's dtype, at the engine extents `m_dims` (a view of the slot's storage, valid until
+    /// the slot takes its next call).
     struct Memory {
         void* m_data = nullptr;
         size_t m_elements = 0;
+        std::span<const int64_t> m_dims;
     };
 
     /// The record's tensor of the slot: its template, dtype and Time axis.
@@ -138,13 +140,13 @@ public:
     /// (after a refused call, unspecified until the next call is taken).
     const std::vector<int64_t>& dims() const noexcept { return m_dims; }
 
-    /// Takes `call` on the slot: its engine extents (call_extents) into dims(), its memory as one
-    /// packed host block of its element count (host_packed). A call that fits no extent, or whose
-    /// descriptor is no such block, is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT) naming
-    /// the engine, the side and slot (with the call's element count and what the slot takes: the
-    /// template's extents and, for a Time axis that varies, the range of its extent); that
-    /// failure path allocates, taking a call does not. (The slot's binding to the engine's
-    /// tensor is load's; this is the call's memory.)
+    /// Takes `call` on the slot: its memory as one packed host block of its element count
+    /// (host_packed), at its engine extents (call_extents, also what dims() then returns). A call
+    /// that fits no extent, or whose descriptor is no such block, is
+    /// anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT) naming the engine, the side and slot (with
+    /// the call's element count and what the slot takes: the template's extents and, for a Time
+    /// axis that varies, the range of its extent); that failure path allocates, taking a call does
+    /// not. (The slot's binding to the engine's tensor is load's; this is the call's memory.)
     Memory memory_of(const anira_tensor& call);
 
 private:

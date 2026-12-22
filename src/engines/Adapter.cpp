@@ -130,7 +130,7 @@ CallSlot::Memory CallSlot::memory_of(const anira_tensor& call) {
                               capi::dtype_word(m_record->m_dtype) + " host block of " +
                               std::to_string(elements) + " elements");
     }
-    return Memory{.m_data = data, .m_elements = elements};
+    return Memory{.m_data = data, .m_elements = elements, .m_dims = m_dims};
 }
 
 void warm_up_scratch(const TensorInfo& record,

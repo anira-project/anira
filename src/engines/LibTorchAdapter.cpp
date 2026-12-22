@@ -218,8 +218,8 @@ public:
     static constexpr uint32_t k_graph_executor_calls = 2;
 
 private:
-    /// Binds every input descriptor and runs the method; throws StatusError for a descriptor
-    /// it cannot bind and c10::Error for a failing run.
+    /// Takes every input descriptor's memory and runs the method; throws StatusError for a
+    /// descriptor it cannot take and c10::Error for a failing run.
     c10::IValue execute(const anira_engine_ctx& ctx);
     /// The result tensor of output slot `slot`, from a tuple, a tensor list or one tensor;
     /// throws StatusError(ANIRA_ERROR_ENGINE) when the result has no such tensor.
@@ -239,10 +239,10 @@ private:
 
     std::vector<c10::IValue> m_inputs;                  ///< the call's arguments, in argument order
     std::vector<size_t> m_argument_of_slot;             ///< per input slot: the argument it feeds
-    std::vector<CallSlot> m_input_slots;                ///< per input slot: the call's binding
+    std::vector<CallSlot> m_input_slots;                ///< per input slot: the call's memory
     std::vector<torch::TensorOptions> m_input_options;  ///< per input slot: the record's dtype
     std::vector<size_t> m_result_of_slot;  ///< per output slot: the result tensor's index
-    std::vector<CallSlot> m_output_slots;  ///< per output slot: the call's binding
+    std::vector<CallSlot> m_output_slots;  ///< per output slot: the call's memory
 };
 
 Instance::Instance(const Model& model) {
@@ -340,11 +340,9 @@ c10::IValue Instance::execute(const anira_engine_ctx& ctx) {
     // this call: nothing is copied in, nothing is owned, and the pointers are read anew every
     // time.
     for (size_t slot = 0; slot < m_argument_of_slot.size(); ++slot) {
-        CallSlot& input = m_input_slots[slot];
-        // Taken first: the view reads the extents the call leaves in dims().
-        const CallSlot::Memory memory = input.memory_of(ctx.inputs[slot]);
+        const CallSlot::Memory memory = m_input_slots[slot].memory_of(ctx.inputs[slot]);
         m_inputs[m_argument_of_slot[slot]] =
-            torch::from_blob(memory.m_data, c10::IntArrayRef(input.dims()), m_input_options[slot]);
+            torch::from_blob(memory.m_data, c10::IntArrayRef(memory.m_dims), m_input_options[slot]);
     }
     if (!m_method.has_value()) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
@@ -378,7 +376,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         // The output at the extent its descriptor carries (its time ratio's, for a call whose
         // Time extent is not the template's).
         CallSlot& output = m_output_slots[slot];
-        const auto [data, elements] = output.memory_of(ctx.outputs[slot]);
+        const auto [data, elements, dims] = output.memory_of(ctx.outputs[slot]);
         const anira_dtype dtype = output.record().m_dtype;
         if (tensor.scalar_type() != torch_type_of(dtype) ||
             std::cmp_not_equal(tensor.numel(), elements)) {
@@ -387,7 +385,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
                                   ": the method returned a " +
                                   std::string(c10::toString(tensor.scalar_type())) + " tensor " +
                                   sizes_text(tensor.sizes()) + " for the call's engine dims " +
-                                  sizes_text(c10::IntArrayRef(output.dims())));
+                                  sizes_text(c10::IntArrayRef(dims)));
         }
         // The result is the engine's own tensor: one copy into the descriptor's memory,
         // straight when the result is contiguous, through a view over the memory else.
@@ -395,9 +393,9 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
             std::memcpy(data, tensor.const_data_ptr(), elements * tensor_run::dtype_size(dtype));
         } else {
             torch::from_blob(data,
-                             c10::IntArrayRef(output.dims()),
+                             c10::IntArrayRef(dims),
                              torch::TensorOptions().dtype(torch_type_of(dtype)))
-                .copy_(tensor.reshape(c10::IntArrayRef(output.dims())));
+                .copy_(tensor.reshape(c10::IntArrayRef(dims)));
         }
         count_copy_out();
     }

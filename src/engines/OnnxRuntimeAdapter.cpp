@@ -360,7 +360,7 @@ private:
     std::vector<Ort::AllocatedStringPtr> m_name_store;  ///< every graph name, owned
     std::vector<const char*> m_input_names;             ///< per input slot: its graph name
     std::vector<const char*> m_output_names;            ///< per output slot
-    std::vector<CallSlot> m_input_slots;                ///< per input slot: the call's binding
+    std::vector<CallSlot> m_input_slots;                ///< per input slot: the call's memory
     std::vector<CallSlot> m_output_slots;               ///< per output slot, likewise
     /// The record bind was given (the loaded model's, which outlives this executor): what the
     /// warm-up runs over.
@@ -452,8 +452,8 @@ void Instance::run(const anira_engine_ctx& ctx) {
         return Ort::Value::CreateTensor(m_memory_info,
                                         memory.m_data,
                                         memory.m_elements * tensor_run::dtype_size(dtype),
-                                        slot.dims().data(),
-                                        slot.dims().size(),
+                                        memory.m_dims.data(),
+                                        memory.m_dims.size(),
                                         onnx_type_of(dtype));
     };
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
