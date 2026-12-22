@@ -317,8 +317,7 @@ inline void print_bounded(const char* engine, const char* label, const ExtentRec
     };
     std::printf(
         "[extents] %s %s bounded: correct %d, in place %u of %u calls; allocation requests per "
-        "call after the "
-        "warm-up at both ends: steady %llu, a change between run lengths %llu, an unseen length "
+        "call after the warm-up: steady %llu, a change between run lengths %llu, an unseen length "
         "%llu (%llu bytes), the unseen lengths again %llu; on other threads %d\n",
         engine,
         label,
