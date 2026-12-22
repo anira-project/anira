@@ -117,8 +117,10 @@ export class Context {
    * of each JavaScript engine it defines, a model the engine downloads there included (the ONNX
    * Runtime Web engine's `model`), so it has no time limit unless `timeoutMs` gives one; then it
    * rejects with an `Error` once that many milliseconds passed. It rejects with an `AniraError`
-   * (`ANIRA_ERROR_INVALID_STATE`) as soon as a Worker's boot failed
-   * (`anira_em_inference_thread_boot_failure`): the message names the worker module and, when an
+   * (`ANIRA_ERROR_INVALID_STATE`) once a Worker recorded a failed boot
+   * (`anira_em_inference_thread_boot_failure`), which it does when that Worker's boot has ended:
+   * at once for a module that fails its import, and for a failed engine `init` only after every
+   * engine `init` of that Worker has ended. The message names the worker module and, when an
    * engine's `init` threw, the engine, with the original error. A prepare on the context is then
    * refused with the same message, until the context (the last one) is destroyed.
    */

@@ -76,9 +76,10 @@ of the page's own threads is). A page with JavaScript engines names the module e
 imports first, ``workerModule`` (:doc:`custom_inference_backends`); the built-in engines need
 none. The wait includes that import and the engines' ``init``, a model download among them, so
 it has no time limit unless the page passes one (``context.ready(30000)`` rejects after 30 s).
-A Worker whose import or engine ``init`` fails makes it reject at once with an
-:js:class:`AniraError` (``ANIRA_ERROR_INVALID_STATE``) naming the module, the engine and the
-error, and a prepare on the context is refused with the same text until the context is destroyed.
+A Worker whose import or engine ``init`` fails records it once its boot has ended (every
+engine's ``init`` runs to its end), and the wait rejects then with an :js:class:`AniraError`
+(``ANIRA_ERROR_INVALID_STATE``) naming the module, the engine and the error; a prepare on the
+context is refused with the same text until the context is destroyed.
 
 3. Configs Once
 ---------------
