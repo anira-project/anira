@@ -118,8 +118,31 @@ export class Anira {
   /**
    * Instantiate the module on a shared memory (`options.memory`: 128 MiB growing to 2 GiB by
    * default) and boot the main thread's registry.
+   *
+   * The page must be cross-origin isolated: the memory is shared with the inference Workers and
+   * the audio worklet, which a browser allows only then. Where `crossOriginIsolated` is false,
+   * `create` throws an `AniraError` (`ANIRA_ERROR_NOT_SUPPORTED`) saying so, before anything is
+   * made (a browser would refuse later, Safari with "DataCloneError: The object can not be
+   * cloned" at the first message to a Worker). Serve the page with
+   * `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`;
+   * on a host that cannot set headers, register coi-serviceworker, configured for
+   * `require-corp` in Safari, which does not support `credentialless`. Where
+   * `crossOriginIsolated` is undefined (Node) nothing is checked.
    */
   static async create(options: AniraOptions = {}): Promise<Anira> {
+    if ((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === false) {
+      throw new AniraError(
+        anira_status.ANIRA_ERROR_NOT_SUPPORTED,
+        'anira: Anira.create: this page is not cross-origin isolated (crossOriginIsolated is ' +
+          'false), and anira shares its memory with its Workers and its audio worklet, which ' +
+          'a browser allows only on such a page. Serve the page with the headers ' +
+          'Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: ' +
+          'require-corp. On a host that cannot set headers (GitHub Pages) register ' +
+          'coi-serviceworker; Safari does not support COEP credentialless, which ' +
+          'coi-serviceworker 0.1.7 sends to every browser but Chrome and Firefox, so configure ' +
+          'it for require-corp before it loads: window.coi = { coepCredentialless: () => false }'
+      )
+    }
     const memory = sharedMemory(options.memory)
     const module = (await AniraWebFactory({
       wasmMemory: memory,
