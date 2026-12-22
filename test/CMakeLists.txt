@@ -201,6 +201,7 @@ anira_add_test_binary(test_engines WHITE_BOX
 	engines/test_ExecuTorchModelFunction.cpp
 	engines/test_AdapterExecuTorch.cpp
 	engines/test_AdapterLibTorch.cpp
+	engines/test_AdapterExtents.cpp
 )
 # The engine room (src/engines/Adapter.h and the adapters) for test_Adapter.
 # test_AdapterLibTorch looks OpenBLAS up with dlsym; glibc before 2.34 keeps it in libdl

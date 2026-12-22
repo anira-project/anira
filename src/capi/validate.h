@@ -191,6 +191,12 @@ std::vector<int64_t> engine_dims_of(const anira_tensor_spec& spec,
                                     const DerivedSpec& derived,
                                     const std::vector<uint32_t>& layout);
 
+/// The index of a slot's Time axis among the engine's extents of engine_dims_of: the spec's own
+/// index for a row without a layout for the slot, else the engine axis the layout takes it to.
+/// None for a spec without a Time axis, and for a layout that leaves it out.
+std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
+                                       const std::vector<uint32_t>& layout);
+
 /// The lower-case engine name of the JSON vocabulary, or the custom id.
 /// The row's engine in a message (words.h engine_label over its two fields).
 std::string engine_label(const ModelEntry& row);

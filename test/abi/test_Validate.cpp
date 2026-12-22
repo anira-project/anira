@@ -200,6 +200,17 @@ std::vector<int64_t> engine_dims(const anira::capi::ModelEntry& row,
         binding == row.m_tensors.end() ? std::vector<uint32_t>{} : binding->second.m_layout);
 }
 
+/// The index of a row's engine's Time axis for one tensor: the derived Time axis under the
+/// row's layout for it, if it has one.
+std::optional<size_t> engine_time_axis(const anira::capi::ModelEntry& row,
+                                       const anira_tensor_spec& spec,
+                                       const anira::capi::DerivedSpec& derived) {
+    const auto binding = row.m_tensors.find(spec.m_name);
+    return anira::capi::engine_time_axis(
+        derived,
+        binding == row.m_tensors.end() ? std::vector<uint32_t>{} : binding->second.m_layout);
+}
+
 void expect_contains(const std::string& message, std::string_view needle) {
     EXPECT_NE(message.find(needle), std::string::npos)
         << "expected \"" << needle << "\" in \"" << message << "\"";
@@ -661,8 +672,8 @@ TEST(AbiValidate, BytesAreBorrowedNotCopied) {
     EXPECT_EQ(row.m_bytes->size(), k_bytes.size());
 }
 
-// A layout on an entry reorders the extents its engine is handed; the derived extents stay the
-// spec's.
+// A layout on an entry reorders the extents its engine is handed, and its Time axis with them; the
+// derived extents stay the spec's.
 TEST(AbiValidate, ALayoutReordersTheEnginesExtents) {
     ModelConfig model;
     const uint32_t custom = model.add_model_path(k_custom, "model.custom");
@@ -681,6 +692,22 @@ TEST(AbiValidate, ALayoutReordersTheEnginesExtents) {
     EXPECT_EQ(engine_dims(row, native.m_outputs[0], cfg.m_outputs[0]),
               (std::vector<int64_t>{1, 1, 2048}));
     EXPECT_EQ(elements(cfg.m_inputs), (std::vector<size_t>{15380}));
+    EXPECT_EQ(engine_time_axis(row, native.m_inputs[0], cfg.m_inputs[0]), std::optional<size_t>{1});
+    EXPECT_EQ(engine_time_axis(row, native.m_outputs[0], cfg.m_outputs[0]),
+              std::optional<size_t>{2});
+}
+
+// The engine's Time axis under a layout that inserts unit axes is where the layout takes the
+// spec's; a spec without a Time axis has none.
+TEST(AbiValidate, TheEnginesTimeAxisFollowsTheLayout) {
+    anira::capi::DerivedSpec derived;
+    derived.m_time_axis = 1;
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {}), std::optional<size_t>{1});
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {ANIRA_AXIS_INSERT, 0, ANIRA_AXIS_INSERT, 1}),
+              std::optional<size_t>{3});
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {1, 0}), std::optional<size_t>{0});
+    derived.m_time_axis.reset();
+    EXPECT_EQ(anira::capi::engine_time_axis(derived, {1, 0}), std::nullopt);
 }
 
 #if !defined(__ANDROID__) && !defined(__APPLE__)

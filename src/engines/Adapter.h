@@ -47,6 +47,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -60,14 +62,53 @@ namespace anira::engine {
 /// extents (the entry's layout applied to the spec's) at
 /// the pinned window, the spec's dtype and the element count.
 struct TensorInfo {
+    /// The Time axis of the engine's tensor: its index among the engine's extents (the layout
+    /// applied) and the smallest Time extent a call carries on it; the template's extent there
+    /// (m_dims) is the largest. A call between the two runs at its own extent on an engine that
+    /// sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (call_extents), every other axis at the template's.
+    struct TimeAxis {
+        size_t m_index = 0;
+        int64_t m_min = 1;
+
+        bool operator==(const TimeAxis& other) const = default;
+    };
+
     std::string m_name;
     std::string m_export_name;
     std::vector<int64_t> m_dims;
     anira_dtype m_dtype = ANIRA_DTYPE_F32;
     size_t m_num_elements = 0;
+    std::optional<TimeAxis> m_time;  ///< none for a tensor without a Time axis
 
     bool operator==(const TensorInfo& other) const = default;
 };
+
+/// Whether a call may carry another Time extent than the template's on `tensor`: it has a Time
+/// axis whose smallest extent lies below the template's.
+bool time_varies(const TensorInfo& tensor) noexcept;
+
+/// The engine extents of one call's tensor on a slot of the record, read from the call (the
+/// engine rule): the template's (`slot.m_dims`) where the call carries the template's element
+/// count; where it carries another and the slot has a Time axis, the template's with the Time
+/// extent the call's, which is its element count over the product of the other extents (every
+/// other axis is the template's: a layout only reorders the spec's axes and inserts unit ones,
+/// so the call's own shape, in the spec's order, need not be the engine's), between the axis's
+/// smallest extent and the template's. Written into the first `slot.m_dims.size()` entries of
+/// `dims`, which holds at least that many (nothing allocates). Returns the call's element count,
+/// 0 where the call fits neither (another count without a Time axis, a Time extent outside the
+/// axis's range, a count the other extents do not divide, a negative extent).
+size_t call_extents(const TensorInfo& slot,
+                    const anira_tensor& call,
+                    std::span<int64_t> dims) noexcept;
+
+/// The text of an adapter's refusal of a call call_extents fits on no extent: the engine, the
+/// side and slot, the call's element count and what the slot takes (the template's extents and,
+/// for a Time axis, the range of its extent). A failure path: it allocates.
+std::string call_extents_refusal(const char* engine,
+                                 const char* side,
+                                 size_t slot,
+                                 const TensorInfo& tensor,
+                                 const anira_tensor& call);
 
 /// The physical memory a record's provider computes in, against the host's, and why: what the
 /// handler's context established for the provider's device (src/capi/memory.h, the
@@ -175,6 +216,10 @@ struct Model {
     DeviceMemory m_device_memory;
 
     bool operator==(const Model& other) const;
+
+    /// Whether a call may carry another Time extent than the template's on any tensor of
+    /// either side (time_varies of a TensorInfo): a load whose calls vary in length.
+    bool time_varies() const noexcept;
 };
 
 /// How load bound every slot of a loaded model to the engine's tensors

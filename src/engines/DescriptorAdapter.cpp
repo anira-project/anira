@@ -6,6 +6,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -267,24 +268,24 @@ DescriptorPrepared::~DescriptorPrepared() {
 
 namespace {
 
-// `dst` as the `count` descriptors at `src`, each with the extents of its slot of the record
-// where the element counts agree (a layout permutes the spec's axes and inserts unit axes, so
-// they always do; a slot the record does not know keeps the caller's shape). The strides stay
-// as the chunk's, all zero: packed, which a reshape of a packed block leaves packed.
+// `dst` as the `count` descriptors at `src`, each with the engine extents of the call on its
+// slot of the record (call_extents: the template's where the element counts agree, which a
+// layout keeps, since it reorders the spec's axes and inserts unit ones; the template's with the
+// call's Time extent where the slot's Time axis takes it). A slot the record does not know, and a
+// call call_extents fits on no extent, keep the caller's shape. The strides stay as the chunk's,
+// all zero: packed, which a reshape of a packed block leaves packed.
 void copy_with_engine_extents(std::vector<anira_tensor>& dst,
                               const anira_tensor* src,
                               uint32_t count,
                               const std::vector<TensorInfo>& slots) noexcept {
     for (size_t slot = 0; slot < dst.size() && slot < count; ++slot) {
         dst[slot] = src[slot];
-        if (slot >= slots.size() || slots[slot].m_dims.size() > ANIRA_MAX_RANK ||
-            anira_tensor_num_elements(&dst[slot]) != slots[slot].m_num_elements) {
-            continue;
-        }
-        const std::vector<int64_t>& dims = slots[slot].m_dims;
-        dst[slot].ndim = static_cast<uint32_t>(dims.size());
+        if (slot >= slots.size() || slots[slot].m_dims.size() > ANIRA_MAX_RANK) { continue; }
+        std::array<int64_t, ANIRA_MAX_RANK> dims{};
+        if (call_extents(slots[slot], src[slot], dims) == 0) { continue; }
+        dst[slot].ndim = static_cast<uint32_t>(slots[slot].m_dims.size());
         for (size_t axis = 0; axis < ANIRA_MAX_RANK; ++axis) {
-            dst[slot].shape[axis] = axis < dims.size() ? dims[axis] : 0;
+            dst[slot].shape[axis] = axis < dst[slot].ndim ? dims[axis] : 0;
         }
     }
 }
