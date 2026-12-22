@@ -113,14 +113,17 @@ export class Context {
    * its pass runs on the Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits
    * for its inferences (an `OfflineAudioContext`).
    *
-   * It rejects with an `Error` once `timeoutMs` (10 s by default) passed, and with an `AniraError`
+   * The wait includes the boot of every Worker: the import of the worker module and the `init`
+   * of each JavaScript engine it defines, a model the engine downloads there included (the ONNX
+   * Runtime Web engine's `model`), so it has no time limit unless `timeoutMs` gives one; then it
+   * rejects with an `Error` once that many milliseconds passed. It rejects with an `AniraError`
    * (`ANIRA_ERROR_INVALID_STATE`) as soon as a Worker's boot failed
    * (`anira_em_inference_thread_boot_failure`): the message names the worker module and, when an
    * engine's `init` threw, the engine, with the original error. A prepare on the context is then
    * refused with the same message, until the context (the last one) is destroyed.
    */
-  async ready(timeoutMs = 10000): Promise<void> {
-    const deadline = performance.now() + timeoutMs
+  async ready(timeoutMs?: number): Promise<void> {
+    const deadline = timeoutMs === undefined ? Infinity : performance.now() + timeoutMs
     const wanted = Math.max(this.numInferenceThreads(), 1)
     while (true) {
       // The count first: a Worker records its failure before it enters its loop, so the
