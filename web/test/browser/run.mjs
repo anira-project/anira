@@ -2,14 +2,15 @@
 // isolation (SharedArrayBuffer, the shared WebAssembly.Memory) needs, opens each page in a headless
 // browser (Playwright) and prints its checks: test/browser/index.html, ort.html, dtypes.html, config.html,
 // inline.html, warmup.html, plan-find.html, engine-loaded.html, variants.html, variant-set.html, streams.html,
-// boot-stop.html, boot-failure.html, not-isolated.html (served without the two headers),
-// concurrent.html, quanta.html, growth.html, memory.html and oom.html
+// boot-stop.html, boot-failure.html, download-retry.html, not-isolated.html (served without the
+// two headers), concurrent.html, quanta.html, growth.html, memory.html and oom.html
 // (the package as built) and the check pages of the two examples, processor-and-engine and model-file (as their
 // own Vite builds bundled them). The repository's extras/models is served at /extras/models/, so a
 // page fetches the bundled model configs and their model files (cmake -P extras/fetch-models.cmake
 // fetches those) the way a site serves its own. A path under /__truncate-once/ serves the file at
 // the rest of the path, but its first request is cut short: the Content-Length of the whole file,
-// half of the bytes, then the connection closed (boot-failure.html: a download tried again).
+// half of the bytes, then the connection closed (boot-failure.html, download-retry.html: a
+// download tried again).
 // Then the processor-and-engine check page once more
 // under Vite's dev server (vite's createServer over the example's config), whose transform of the
 // module's glue the worklet scope must survive (decision D2; cmake/wasm-glue-rewrite.cmake). Exit
@@ -111,6 +112,7 @@ const allPages = [
   'test/browser/streams.html',
   'test/browser/boot-stop.html',
   'test/browser/boot-failure.html',
+  'test/browser/download-retry.html',
   'test/browser/not-isolated.html',
   'test/browser/concurrent.html',
   'test/browser/quanta.html',
