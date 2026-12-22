@@ -202,7 +202,19 @@ test('without a pool, ready() waits for one thread of the page in its loop', asy
   inLoop = 1
   await ready
   assert.equal(resolved, true)
-  await assert.rejects(contextOn(0, () => 0).ready(50), /did not start in time/)
+  await assert.rejects(
+    contextOn(0, () => 0).ready(50),
+    /^Error: anira: the inference Workers did not start in time: 0 of 1 in their loops after 50 ms$/
+  )
+})
+
+// The time limit is the caller's: the rejection says how many Workers reached their loops of how
+// many, and after how long.
+test('ready(timeoutMs) rejects after the limit, saying how many Workers are in their loops', async () => {
+  await assert.rejects(
+    contextOn(3, () => 1).ready(40),
+    /^Error: anira: the inference Workers did not start in time: 1 of 3 in their loops after 40 ms$/
+  )
 })
 
 // A Worker records a failed boot (its module's import, an engine's init) and enters its loop all
