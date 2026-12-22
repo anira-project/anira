@@ -166,8 +166,7 @@ TEST(ExtentsTFLite, ABoundedTemplateRunsEveryExtentInPlace) {
     TFLiteRunner runner(true);
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("tflite", "resize + custom allocations", record);
-    EXPECT_TRUE(record.m_correct) << "extent " << record.m_failed_extent;
-    EXPECT_TRUE(record.m_in_place);
+    anira_test::extents::expect_every_extent(record, true);
     EXPECT_GT(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests);
 }
@@ -177,8 +176,7 @@ TEST(ExtentsTFLite, AnUnboundedTemplateRunsEveryExtentInPlace) {
     TFLiteRunner runner(false);
     const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
     anira_test::extents::print_unbounded("tflite", "resize + custom allocations", record);
-    EXPECT_TRUE(record.m_correct) << "extent " << record.m_failed_extent;
-    EXPECT_TRUE(record.m_in_place);
+    anira_test::extents::expect_every_extent(record, true);
 }
 
 }  // namespace

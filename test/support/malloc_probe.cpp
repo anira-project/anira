@@ -57,9 +57,12 @@ namespace anira_test {
 
 MallocCounter::MallocCounter() noexcept
     : m_thread_start{.m_requests = t_requests, .m_bytes = t_bytes} {
-    if (g_counting.exchange(true, std::memory_order_acq_rel)) { std::abort(); }
+    // The totals are cleared before counting starts, so that no request of another thread in
+    // between is lost to the clearing. Counters are made on one thread at a time (the tests').
+    if (g_counting.load(std::memory_order_acquire)) { std::abort(); }
     g_requests.store(0, std::memory_order_relaxed);
     g_bytes.store(0, std::memory_order_relaxed);
+    g_counting.store(true, std::memory_order_release);
 }
 
 MallocCounter::~MallocCounter() {

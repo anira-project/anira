@@ -36,6 +36,8 @@
 #include <string>
 
 #include "../support/malloc_probe.h"
+#include "engines/Adapter.h"
+#include "gtest/gtest.h"
 
 namespace anira_test::extents {
 
@@ -57,7 +59,7 @@ inline constexpr float k_weight = 2.0F;
 inline constexpr int64_t k_min = 37;
 inline constexpr int64_t k_mid = 512;
 inline constexpr int64_t k_max = 4096;
-inline constexpr std::array<int64_t, 3> k_three_extents{k_mid, k_min, k_max};
+inline constexpr std::array<int64_t, 3> k_record_extents{k_mid, k_min, k_max};
 
 /// Legal lengths inside [k_min, k_max] that no warm-up runs: "any legal length" (D33). k_mid is
 /// among them, unseen until the probe runs it.
@@ -70,9 +72,8 @@ inline constexpr int k_fixed_calls = 8;
 inline constexpr size_t k_guard = 64;
 inline constexpr float k_guard_value = -1234.5F;
 
-/// anira's chunk alignment (64 bytes for every built-in engine;
-/// Loaded::k_default_buffer_alignment).
-inline constexpr size_t k_alignment = 64;
+/// anira's chunk alignment: what every built-in engine binds a chunk's buffer at.
+inline constexpr size_t k_alignment = anira::engine::Loaded::k_default_buffer_alignment;
 
 /// One engine's call at an extent of the caller's choosing, over the caller's memory.
 class ExtentRunner {
@@ -94,8 +95,7 @@ public:
 /// A 64-byte aligned float buffer of k_max + k_guard elements.
 class AlignedFloats {
 public:
-    AlignedFloats()
-        : m_data(static_cast<float*>(std::aligned_alloc(k_alignment, k_bytes)), &std::free) {
+    AlignedFloats() : m_data(static_cast<float*>(std::aligned_alloc(k_alignment, k_bytes))) {
         if (m_data == nullptr) { throw std::bad_alloc(); }
     }
     float* data() noexcept { return m_data.get(); }
@@ -107,7 +107,10 @@ private:
     // A multiple of the alignment, as aligned_alloc takes it.
     static constexpr size_t k_bytes =
         ((k_max + k_guard) * sizeof(float) + k_alignment - 1) / k_alignment * k_alignment;
-    std::unique_ptr<float, void (*)(void*)> m_data;
+    struct Free {
+        void operator()(float* data) const noexcept { std::free(data); }
+    };
+    std::unique_ptr<float, Free> m_data;
 };
 
 /// The most allocation requests (of the process: every thread) and bytes one call of a group asked
@@ -117,7 +120,8 @@ struct CallCost {
     uint64_t m_bytes = 0;
     bool m_other_threads = false;
 
-    void add(const MallocCount& process, uint64_t thread_requests) noexcept {
+    /// Takes one call's counts into the group's maxima.
+    void note(const MallocCount& process, uint64_t thread_requests) noexcept {
         m_requests = std::max(m_requests, process.m_requests);
         m_bytes = std::max(m_bytes, process.m_bytes);
         m_other_threads = m_other_threads || process.m_requests > thread_requests;
@@ -126,9 +130,10 @@ struct CallCost {
 
 /// What one procedure found.
 struct ExtentRecord {
-    bool m_correct = true;   ///< every call doubled its input and wrote nothing past its extent
-    bool m_in_place = true;  ///< every call's result was written by the runtime into the output
-    int64_t m_failed_extent = 0;  ///< the first extent that failed the check, 0 for none
+    bool m_correct = true;  ///< every call doubled its input and wrote nothing past its extent
+    uint32_t m_calls = 0;   ///< the calls the procedure ran
+    uint32_t m_in_place_calls = 0;  ///< of them, the runtime wrote the result into the output
+    int64_t m_failed_extent = 0;    ///< the first extent that failed the check, 0 for none
     /// Bounded, after the warm-up at both ends:
     CallCost m_steady;        ///< a call at the length of the call before it
     CallCost m_change;        ///< a call at another length than the call before, one already run
@@ -183,8 +188,9 @@ inline void call(ExtentRunner& runner,
         process = counter.process();
         thread_requests = counter.this_thread().m_requests;
     }
-    if (cost != nullptr) { cost->add(process, thread_requests); }
-    record.m_in_place = record.m_in_place && in_place;
+    if (cost != nullptr) { cost->note(process, thread_requests); }
+    ++record.m_calls;
+    if (in_place) { ++record.m_in_place_calls; }
     if (!check_call(input, output, extent) && record.m_correct) {
         record.m_correct = false;
         record.m_failed_extent = extent;
@@ -218,7 +224,7 @@ inline ExtentRecord probe_bounded(ExtentRunner& runner) {
     for (const int64_t extent : k_unseen_extents) {
         call(runner, extent, input, output, record, &record.m_unseen_again);
     }
-    for (const int64_t extent : k_three_extents) { call(runner, extent, input, output, record); }
+    for (const int64_t extent : k_record_extents) { call(runner, extent, input, output, record); }
     return record;
 }
 
@@ -246,13 +252,15 @@ inline void print_bounded(const char* engine, const char* label, const ExtentRec
         return static_cast<unsigned long long>(cost.m_requests);
     };
     std::printf(
-        "[extents] %s %s bounded: correct %d, in place %d; allocation requests per call after the "
+        "[extents] %s %s bounded: correct %d, in place %u of %u calls; allocation requests per "
+        "call after the "
         "warm-up at both ends: steady %llu, a change between run lengths %llu, an unseen length "
         "%llu (%llu bytes), the unseen lengths again %llu; on other threads %d\n",
         engine,
         label,
         static_cast<int>(record.m_correct),
-        static_cast<int>(record.m_in_place),
+        record.m_in_place_calls,
+        record.m_calls,
         requests(record.m_steady),
         requests(record.m_change),
         requests(record.m_unseen),
@@ -265,13 +273,15 @@ inline void print_bounded(const char* engine, const char* label, const ExtentRec
 /// The record's line in the test log: "[extents] <engine> <case> unbounded: ...".
 inline void print_unbounded(const char* engine, const char* label, const ExtentRecord& record) {
     std::printf(
-        "[extents] %s %s unbounded: correct %d, in place %d; allocation requests of the first call "
+        "[extents] %s %s unbounded: correct %d, in place %u of %u calls; allocation requests of "
+        "the first call "
         "at %lld / %lld / %lld: %llu / %llu / %llu (%llu / %llu / %llu bytes), of a call again "
         "%llu\n",
         engine,
         label,
         static_cast<int>(record.m_correct),
-        static_cast<int>(record.m_in_place),
+        record.m_in_place_calls,
+        record.m_calls,
         static_cast<long long>(k_min),
         static_cast<long long>(k_mid),
         static_cast<long long>(k_max),
@@ -282,6 +292,25 @@ inline void print_unbounded(const char* engine, const char* label, const ExtentR
         static_cast<unsigned long long>(record.m_first[1].m_bytes),
         static_cast<unsigned long long>(record.m_first[2].m_bytes),
         static_cast<unsigned long long>(record.m_again.m_requests));
+}
+
+/// The expectations every engine's record takes: every call doubled its input and wrote nothing
+/// past its extent, and every result was written by the runtime into the caller's memory
+/// (`in_place`) or none was (the runner copied each from the runtime's own).
+inline void expect_every_extent(const ExtentRecord& record, bool in_place) {
+    EXPECT_TRUE(record.m_correct) << "extent " << record.m_failed_extent;
+    EXPECT_GT(record.m_calls, 0U);
+    EXPECT_EQ(record.m_in_place_calls, in_place ? record.m_calls : 0U)
+        << (in_place ? "a result was not in the caller's memory" : "a result was in place");
+}
+
+/// That the counting malloc sees the runtime: a call at a steady length allocates on every engine
+/// whose steady call this checks (#273 to #277), so a count of 0 means the interposition did not
+/// reach the runtime and every "no more than a steady call" below it would hold for nothing. When
+/// an engine's steady call stops allocating, this line fails and the record changes with it.
+inline void expect_the_counter_sees_the_runtime(const ExtentRecord& record) {
+    EXPECT_GT(record.m_steady.m_requests, 0U)
+        << "the counting malloc saw no request of the runtime's steady call";
 }
 
 }  // namespace anira_test::extents

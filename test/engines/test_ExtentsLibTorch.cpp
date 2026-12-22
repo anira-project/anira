@@ -72,7 +72,9 @@ public:
                                      std::to_string(result.numel()) + " elements for " +
                                      std::to_string(extent));
         }
-        // The module's own tensor: one copy into the caller's memory, the adapter's.
+        // In place only where the result is the caller's memory; else the module's own tensor, one
+        // copy into the caller's memory, the adapter's.
+        if (result.const_data_ptr() == output) { return true; }
         std::memcpy(output, result.const_data_ptr(), static_cast<size_t>(extent) * sizeof(float));
         return false;
     }
@@ -82,18 +84,14 @@ private:
     std::vector<c10::IValue> m_arguments;
 };
 
-void expect_runs_every_extent_with_one_output_copy(const ExtentRecord& record) {
-    EXPECT_TRUE(record.m_correct) << "extent " << record.m_failed_extent;
-    EXPECT_FALSE(record.m_in_place) << "a module returns its own tensors";
-}
-
-// Per-call extents, bounded: warmed at both ends, every legal length runs, the output copied, and
-// no length allocates more than a steady call.
+// Per-call extents, bounded: warmed at both ends, every legal length runs, the output copied (a
+// module returns its own tensors), and no length allocates more than a steady call.
 TEST(ExtentsLibTorch, ABoundedTemplateRunsEveryExtent) {
     LibTorchRunner runner;
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("libtorch", "forward", record);
-    expect_runs_every_extent_with_one_output_copy(record);
+    anira_test::extents::expect_every_extent(record, false);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
 }
@@ -104,7 +102,7 @@ TEST(ExtentsLibTorch, AnUnboundedTemplateRunsEveryExtent) {
     LibTorchRunner runner;
     const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
     anira_test::extents::print_unbounded("libtorch", "forward", record);
-    expect_runs_every_extent_with_one_output_copy(record);
+    anira_test::extents::expect_every_extent(record, false);
     EXPECT_LE(record.m_first[2].m_requests, record.m_again.m_requests);
 }
 

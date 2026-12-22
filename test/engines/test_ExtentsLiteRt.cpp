@@ -130,7 +130,7 @@ public:
             std::array<LiteRtTensorBuffer, 1> outputs{m_kept_output};
             litert_check(LiteRtRunCompiledModel(m_compiled, 0, 1, inputs.data(), 1, outputs.data()),
                          "LiteRtRunCompiledModel (kept buffers)");
-            return true;
+            return holds(m_kept_output, output);
         }
         const LiteRtRankedTensorType type = float_type(extent);
         std::array<LiteRtTensorBuffer, 1> inputs{};
@@ -147,11 +147,11 @@ public:
         litert_check(made, "LiteRtCreateTensorBufferFromHostMemory (output)");
         const LiteRtStatus ran =
             LiteRtRunCompiledModel(m_compiled, 0, 1, inputs.data(), 1, outputs.data());
+        const bool in_place = ran == kLiteRtStatusOk && holds(outputs[0], output);
         LiteRtDestroyTensorBuffer(inputs[0]);
         LiteRtDestroyTensorBuffer(outputs[0]);
         litert_check(ran, "LiteRtRunCompiledModel");
-        // A buffer over the caller's memory: the runtime wrote into it.
-        return true;
+        return in_place;
     }
 
 private:
@@ -209,6 +209,14 @@ private:
         m_options = nullptr;
         m_model = nullptr;
         m_env = nullptr;
+    }
+
+    /// Whether the buffer the run wrote is the caller's memory: in place, nothing copied after.
+    static bool holds(LiteRtTensorBuffer buffer, const float* memory) {
+        void* host = nullptr;
+        litert_check(LiteRtGetTensorBufferHostMemory(buffer, &host),
+                     "LiteRtGetTensorBufferHostMemory");
+        return host == memory;
     }
 
     void resize(int64_t extent) {
@@ -278,9 +286,9 @@ TEST(ExtentsLiteRt, ABoundedTemplateRunsEveryExtentInPlaceWithABufferPerCall) {
         ExtentRecord record;
         const std::string failure = probe(binding, true, record);
         ASSERT_TRUE(failure.empty()) << binding_word(binding) << ": " << failure;
-        EXPECT_TRUE(record.m_correct)
-            << binding_word(binding) << ", extent " << record.m_failed_extent;
-        EXPECT_TRUE(record.m_in_place);
+        SCOPED_TRACE(binding_word(binding));
+        anira_test::extents::expect_every_extent(record, true);
+        anira_test::extents::expect_the_counter_sees_the_runtime(record);
         EXPECT_GT(record.m_change.m_requests, record.m_steady.m_requests) << binding_word(binding);
         EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests)
             << binding_word(binding);
@@ -293,9 +301,8 @@ TEST(ExtentsLiteRt, AnUnboundedTemplateRunsEveryExtentInPlaceWithABufferPerCall)
         ExtentRecord record;
         const std::string failure = probe(binding, false, record);
         ASSERT_TRUE(failure.empty()) << binding_word(binding) << ": " << failure;
-        EXPECT_TRUE(record.m_correct)
-            << binding_word(binding) << ", extent " << record.m_failed_extent;
-        EXPECT_TRUE(record.m_in_place);
+        SCOPED_TRACE(binding_word(binding));
+        anira_test::extents::expect_every_extent(record, true);
     }
 }
 

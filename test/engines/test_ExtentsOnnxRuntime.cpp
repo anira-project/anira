@@ -9,8 +9,9 @@
 // - every extent runs, in place on both sides, bounded or unbounded;
 // - with memory patterns off (SessionOptions::DisableMemPattern), a call at a length no call ran
 //   before allocates no more than a call at a steady length, once the warm-up ran both ends; with
-//   them on (the runtime's default), the first call at each new length allocates more (the
-//   pattern of that shape, cached per shape, so the cache grows with every length a stream runs);
+//   them on (the runtime's default), the first call at each new length allocates more and the
+//   second at it does not: the pattern is kept per shape, so it seems one entry stays for each
+//   distinct length a stream runs (read from the counts; the retained memory is not measured);
 // - a data-dependent output (NonZero) cannot be bound to a destination larger than the produced
 //   extent ("shape verification failed"): left unbound, the runtime allocates it at the produced
 //   shape, which the caller reads back and copies (D4's capacity rule).
@@ -73,8 +74,8 @@ public:
                                                    dims.data(),
                                                    dims.size());
         m_session.Run(Ort::RunOptions{nullptr}, &k_input, &m_input, 1, &k_output, &m_output, 1);
-        // A pre-created output is written where it points: the caller's memory.
-        return true;
+        // In place where the output value the run left still holds the caller's memory.
+        return m_output.GetTensorData<float>() == output;
     }
 
 private:
@@ -85,11 +86,6 @@ private:
     Ort::Value m_input{nullptr};
     Ort::Value m_output{nullptr};
 };
-
-void expect_runs_every_extent_in_place(const ExtentRecord& record) {
-    EXPECT_TRUE(record.m_correct) << "extent " << record.m_failed_extent;
-    EXPECT_TRUE(record.m_in_place);
-}
 
 // The model's own word on its Time axis: symbolic, no bound, no quantum.
 TEST(ExtentsOnnxRuntime, TheTimeAxisIsSymbolicInTheModel) {
@@ -108,7 +104,8 @@ TEST(ExtentsOnnxRuntime, ABoundedTemplateRunsEveryExtentInPlaceWithoutMemoryPatt
     OnnxRuntimeRunner runner(false);
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("onnxruntime", "memory patterns off", record);
-    expect_runs_every_extent_in_place(record);
+    anira_test::extents::expect_every_extent(record, true);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
 }
@@ -119,7 +116,8 @@ TEST(ExtentsOnnxRuntime, MemoryPatternsAllocateAtEachNewExtent) {
     OnnxRuntimeRunner runner(true);
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("onnxruntime", "memory patterns on", record);
-    expect_runs_every_extent_in_place(record);
+    anira_test::extents::expect_every_extent(record, true);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_GT(record.m_unseen.m_requests, record.m_steady.m_requests);
     EXPECT_LE(record.m_unseen_again.m_requests, record.m_steady.m_requests);
 }
@@ -133,7 +131,7 @@ TEST(ExtentsOnnxRuntime, AnUnboundedTemplateRunsEveryExtentInPlace) {
             "onnxruntime",
             memory_patterns ? "memory patterns on" : "memory patterns off",
             record);
-        expect_runs_every_extent_in_place(record);
+        anira_test::extents::expect_every_extent(record, true);
     }
 }
 

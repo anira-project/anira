@@ -94,11 +94,7 @@ public:
     }
 
     bool run(int64_t extent, const float* input, float* output) override {
-        m_input->unsafeGetTensorImpl()->set_data(const_cast<float*>(input));
-        executorch_check(executorch::extension::resize_tensor_ptr(
-                             m_input,
-                             {1, 1, static_cast<executorch::aten::SizesType>(extent)}),
-                         "resize_tensor_ptr");
+        point_input_at(extent, input);
         const executorch::extension::threadpool::NoThreadPoolGuard no_threadpool;
         const auto result = m_module.execute("forward", m_values);
         executorch_check(result.error(), "Module::execute");
@@ -108,22 +104,35 @@ public:
                                      std::to_string(tensor.numel()) + " elements for " +
                                      std::to_string(extent));
         }
-        // The plan's memory: one copy into the caller's, the adapter's.
+        // In place only where the result is the caller's memory; else the plan's memory, one copy
+        // into the caller's, the adapter's.
+        if (tensor.const_data_ptr() == output) { return true; }
         std::memcpy(output, tensor.const_data_ptr(), static_cast<size_t>(extent) * sizeof(float));
         return false;
     }
 
+    /// The execute of one call at `extent` over `input`, its outputs dropped: the runtime's answer.
+    executorch::runtime::Error execute(int64_t extent, const float* input) {
+        point_input_at(extent, input);
+        const executorch::extension::threadpool::NoThreadPoolGuard no_threadpool;
+        return m_module.execute("forward", m_values).error();
+    }
+
 private:
+    /// The kept input re-pointed at `input` and resized to `extent` (within the block's capacity).
+    void point_input_at(int64_t extent, const float* input) {
+        m_input->unsafeGetTensorImpl()->set_data(const_cast<float*>(input));
+        executorch_check(executorch::extension::resize_tensor_ptr(
+                             m_input,
+                             {1, 1, static_cast<executorch::aten::SizesType>(extent)}),
+                         "resize_tensor_ptr");
+    }
+
     executorch::extension::Module m_module;
     std::vector<float> m_block;
     executorch::extension::TensorPtr m_input;
     std::vector<executorch::runtime::EValue> m_values;
 };
-
-void expect_runs_every_extent_with_one_output_copy(const ExtentRecord& record) {
-    EXPECT_TRUE(record.m_correct) << "extent " << record.m_failed_extent;
-    EXPECT_FALSE(record.m_in_place) << "a planned output lives in the plan's memory";
-}
 
 // The export's own word on its Time axis: the memory plan's upper bound, nothing else.
 TEST(ExtentsExecuTorch, TheTimeAxisIsTheExportsBoundInTheMeta) {
@@ -132,12 +141,14 @@ TEST(ExtentsExecuTorch, TheTimeAxisIsTheExportsBoundInTheMeta) {
 }
 
 // Per-call extents, bounded: the kept input at the template's maximum, warmed at both ends; every
-// legal length runs, and no length allocates more than a steady call.
+// legal length runs, the output copied (a planned output lives in the plan's memory), and no
+// length allocates more than a steady call.
 TEST(ExtentsExecuTorch, ABoundedTemplateRunsEveryExtent) {
     ExecuTorchRunner runner(anira_test::extents::k_max);
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
     anira_test::extents::print_bounded("executorch", "planned export", record);
-    expect_runs_every_extent_with_one_output_copy(record);
+    anira_test::extents::expect_every_extent(record, false);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
     EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
 }
@@ -148,26 +159,25 @@ TEST(ExtentsExecuTorch, AnUnboundedTemplateRunsEveryExtentBelowTheExportsBound) 
     ExecuTorchRunner runner(k_export_bound);
     const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
     anira_test::extents::print_unbounded("executorch", "planned export", record);
-    expect_runs_every_extent_with_one_output_copy(record);
+    anira_test::extents::expect_every_extent(record, false);
     for (const anira_test::extents::CallCost& first : record.m_first) {
         EXPECT_LE(first.m_requests, record.m_again.m_requests);
     }
 }
 
-// The export's bound is the engine's: an extent above it is refused by the runtime, so a template
-// above it (or none) cannot be served.
+// The export's bound is the engine's: Module::execute refuses an extent above it (NotSupported:
+// set_input cannot resize the planned input past its capacity), so a template above it (or none)
+// cannot be served. The kept input holds the extent; the refusal is the runtime's.
 TEST(ExtentsExecuTorch, AnExtentAboveTheExportsBoundIsRefused) {
     ExecuTorchRunner runner(k_export_bound + 1);
-    std::vector<float> input(static_cast<size_t>(k_export_bound + 1), 1.F);
-    std::vector<float> output(static_cast<size_t>(k_export_bound + 1), 0.F);
-    std::string refusal;
-    try {
-        runner.run(k_export_bound + 1, input.data(), output.data());
-    } catch (const std::runtime_error& e) { refusal = e.what(); }
-    std::printf("[extents] executorch above the export's bound (%lld): \"%s\"\n",
+    const std::vector<float> input(static_cast<size_t>(k_export_bound + 1), 1.F);
+    const executorch::runtime::Error refusal = runner.execute(k_export_bound + 1, input.data());
+    std::printf("[extents] executorch above the export's bound (%lld): Module::execute error %d\n",
                 static_cast<long long>(k_export_bound) + 1,
-                refusal.c_str());
-    EXPECT_FALSE(refusal.empty()) << "an extent above the memory plan's bound ran";
+                static_cast<int>(refusal));
+    EXPECT_EQ(refusal, executorch::runtime::Error::NotSupported);
+    EXPECT_EQ(runner.execute(k_export_bound, input.data()), executorch::runtime::Error::Ok)
+        << "the bound itself runs";
 }
 
 }  // namespace
