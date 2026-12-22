@@ -86,7 +86,10 @@ directory decides the binary (``test/CMakeLists.txt``).
   alone (ELF interposition and glibc's ``__libc_malloc``), and not under AddressSanitizer,
   ThreadSanitizer, LeakSanitizer or RealtimeSanitizer, whose runtimes define these entries
   themselves (an UndefinedBehaviorSanitizer tree builds it); the shared, static and tflite legs run
-  its five engines between them.
+  its five engines between them. ``test_ExtentsAdapters.cpp`` asks the same of anira's adapters for
+  the engines that set ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: a load record whose Time axis varies,
+  each call through the engine room's own-executor path, no length allocating more than a steady
+  one after the warm-up.
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.

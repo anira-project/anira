@@ -338,6 +338,7 @@ if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_
         engines/test_ExtentsLiteRt.cpp
         engines/test_ExtentsTFLite.cpp
         engines/test_ExtentsExecuTorch.cpp
+        engines/test_ExtentsAdapters.cpp
         support/malloc_probe.cpp
         support/test_MallocProbe.cpp
     )
