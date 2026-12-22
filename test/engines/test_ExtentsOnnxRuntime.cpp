@@ -9,8 +9,10 @@
 // - every extent runs, its result in the caller's memory, bounded or unbounded;
 // - with memory patterns off (SessionOptions::DisableMemPattern), a call at a length no call ran
 //   before allocates no more than a call at a steady length, once the warm-up ran both ends: on
-//   the bundled one-Conv model, whose only Time-sized tensors are the caller's, and on a chained
-//   graph whose two intermediate tensors are the runtime's own, at the call's extent, in its arena;
+//   the bundled one-Conv model, whose only Time-sized tensors are the caller's, on a chained graph
+//   whose two intermediates are the runtime's own (in its arena's first region at every extent),
+//   and on a wide graph whose widest intermediate (2 MiB at the largest extent) grows the arena:
+//   the warm-up at the largest extent grows it, and no later length grows it again;
 //   with memory patterns on (the runtime's default), the first call at each new length allocates
 //   more and the second at it does not: the pattern is kept per shape, so it seems one entry stays
 //   for each distinct length a stream runs (read from the counts; the retained memory is not
@@ -144,8 +146,8 @@ TEST(ExtentsOnnxRuntime, AnUnboundedTemplateRunsEveryExtentInPlace) {
     }
 }
 // The model editor came with API 22 (ONNX Runtime 1.22); the static package's headers are API 16's
-// (the library is 1.26), so the static trees build without the two cases below, which build their
-// models in memory with it: the shared trees (Linux, macOS, Windows legs) run them.
+// (the library is 1.26), so the static trees build without the cases below, whose models (chained,
+// wide, NonZero) it builds in memory: the shared Linux trees run them (the binary is Linux-only).
 #if ORT_API_VERSION >= 22
 
 /// A float32 tensor type of shape [1, 1, N], N symbolic.
@@ -179,10 +181,91 @@ Ort::Session chained_session(bool memory_patterns) {
     return {environment(), model, session_options(memory_patterns)};
 }
 
+/// The channels of the wide graph: its widest intermediate is k_wide_channels times the call's
+/// extent, 2 MiB at k_max, past the 1 MiB first region of the runtime's CPU arena.
+constexpr int64_t k_wide_channels = 128;
+
+/// The bytes of the wide graph's widest intermediate at `extent`.
+constexpr uint64_t wide_bytes(int64_t extent) {
+    return static_cast<uint64_t>(k_wide_channels * extent) * sizeof(float);
+}
+
+/// A wide graph, built in memory with the runtime's model editor: data [1, 1, N] in, wide =
+/// Concat of k_wide_channels copies of data on axis 1 ([1, 128, N]), back = ReduceMax of wide over
+/// axis 1 (keepdims: data again), processed_data = back + data out. Its widest intermediate grows
+/// the runtime's arena past its first region at the largest extents; every value is exact.
+Ort::Session wide_session(bool memory_patterns) {
+    const Ort::TypeInfo type = stream_type();
+    std::vector<Ort::ValueInfo> inputs;
+    inputs.emplace_back("data", type.GetConst());
+    std::vector<Ort::ValueInfo> outputs;
+    outputs.emplace_back("processed_data", type.GetConst());
+    Ort::Graph graph;
+    graph.SetInputs(inputs);
+    graph.SetOutputs(outputs);
+    const int64_t channel_axis = 1;
+    std::vector<Ort::OpAttr> concat_attributes;
+    concat_attributes.emplace_back("axis", &channel_axis, 1, ORT_OP_ATTR_INT);
+    Ort::Node wide("Concat",
+                   "",
+                   "wide",
+                   std::vector<std::string>(static_cast<size_t>(k_wide_channels), "data"),
+                   {"wide"},
+                   concat_attributes);
+    graph.AddNode(wide);
+    const std::array<int64_t, 1> axes{channel_axis};
+    const int64_t keep_dims = 1;
+    std::vector<Ort::OpAttr> reduce_attributes;
+    reduce_attributes.emplace_back("axes", axes.data(), 1, ORT_OP_ATTR_INTS);
+    reduce_attributes.emplace_back("keepdims", &keep_dims, 1, ORT_OP_ATTR_INT);
+    Ort::Node back("ReduceMax", "", "back", {"wide"}, {"back"}, reduce_attributes);
+    graph.AddNode(back);
+    Ort::Node result("Add", "", "result", {"back", "data"}, {"processed_data"});
+    graph.AddNode(result);
+    Ort::Model model({{"", 17}});
+    model.AddGraph(graph);
+    return {environment(), model, session_options(memory_patterns)};
+}
+
+// A graph whose widest intermediate outgrows the arena's first region, memory patterns off. The
+// warm-up at both ends grows the arena; after it, no change of length and no length no call ran
+// before allocates more than a steady call, and none asks for as much as one wide intermediate
+// (the arena grew no more). Unbounded, the first call at k_max asks for at least its wide
+// intermediate (the arena grows then), and the calls again ask for less than the smallest one:
+// the intermediates live in the arena, never in a call's own allocation.
+TEST(ExtentsOnnxRuntime, AWideGraphGrowsItsArenaAtTheWarmUpAndNotAfter) {
+    using anira_test::extents::k_max;
+    using anira_test::extents::k_min;
+    {
+        OnnxRuntimeRunner runner(wide_session(false));
+        const ExtentRecord record = anira_test::extents::probe_bounded(runner);
+        anira_test::extents::print_bounded("onnxruntime", "wide, memory patterns off", record);
+        anira_test::extents::expect_every_extent(record, true);
+        anira_test::extents::expect_the_counter_sees_the_runtime(record);
+        EXPECT_LE(record.m_change.m_requests, record.m_steady.m_requests);
+        EXPECT_LE(record.m_unseen.m_requests, record.m_steady.m_requests);
+        EXPECT_LT(record.m_unseen.m_bytes, wide_bytes(anira_test::extents::k_unseen_extents[0]));
+    }
+    {
+        OnnxRuntimeRunner runner(wide_session(false));
+        const ExtentRecord record = anira_test::extents::probe_unbounded(runner);
+        anira_test::extents::print_unbounded("onnxruntime", "wide, memory patterns off", record);
+        anira_test::extents::expect_every_extent(record, true);
+        EXPECT_GE(record.m_first[2].m_bytes, wide_bytes(k_max));
+        EXPECT_LT(record.m_again.m_bytes, wide_bytes(k_min));
+    }
+    {
+        OnnxRuntimeRunner runner(wide_session(true));
+        const ExtentRecord record = anira_test::extents::probe_bounded(runner);
+        anira_test::extents::print_bounded("onnxruntime", "wide, memory patterns on", record);
+        anira_test::extents::expect_every_extent(record, true);
+    }
+}
+
 // A graph with intermediate tensors, memory patterns off: every legal length runs into the
 // caller's memory, and neither a change of length nor a length no call ran before allocates more
-// than a call at a steady length once the warm-up ran both ends: the arena holds the largest
-// intermediates from the warm-up on.
+// than a call at a steady length once the warm-up ran both ends. Both intermediates fit the
+// arena's first region at every extent: the wide graph above is the one that grows it.
 TEST(ExtentsOnnxRuntime, AChainedGraphRunsEveryExtentWithoutMemoryPatterns) {
     OnnxRuntimeRunner runner(chained_session(false));
     const ExtentRecord record = anira_test::extents::probe_bounded(runner);
