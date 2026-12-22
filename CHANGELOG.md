@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Hybrid execution (#314):** the chunks a hybrid call offers to the inference threads are offered chunks (an offer names one) in the design document, `GLOSSARY.md`, `anira_handler_process`'s doc, the tests and their seams, so that "ticket" is left to the Async contract's handle of a submitted job; the scheduler's queue item keeps its old name until the run list replaces it.
+
 ## [v3.0.0-alpha.4] - 2026-12-22
 
 Model variants run: one inference stage takes several models of one form, switched while audio runs by plan, by variant (`anira_handler_set_variant`) or by backend (`anira_handler_set_backend`), and added or removed at run time (`anira_handler_add_variant` / `anira_handler_remove_variant`). A handler's inferences run on the inference threads, inline on the driver thread, or hybrid between the two (`execution`, default `auto`: inline where every engine and hook promises real-time safety and the inline load fits), with the driver thread's share (`driver_ratio`) and its wait (`driver_wait`) in the contract and an executor of the handler's own for inline and hybrid plans (`ANIRA_PREPARE_OWN_EXECUTOR`). The inference threads' wait for work and the driver thread's wait for a result are one wait, a short spin and then a semaphore, `ANIRA_WAIT_BLOCKING` by default natively for both (the inference threads' default was `ANIRA_WAIT_SPIN_BACKOFF`); every session on the inference threads is sized for the pool's worst pickup, counted once per call (0.1 ms; 0.5 ms under `ANIRA_WAIT_SPIN_BACKOFF` on Windows) and reported in `anira_plan_info.pickup_margin_ms` (ABI 0.4: 242 promised names, 4 draft, 12 Emscripten-only; `anira_check_abi` accepts the exact ABI version alone).
