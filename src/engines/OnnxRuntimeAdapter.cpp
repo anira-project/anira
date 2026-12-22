@@ -327,10 +327,10 @@ public:
     std::vector<EngineTensor> inputs() { return side_of(*m_session, true, m_allocator); }
     std::vector<EngineTensor> outputs() { return side_of(*m_session, false, m_allocator); }
 
-    /// Keeps, per slot, the name of the graph tensor it binds to and the slot's extents over
-    /// the record's tensor (CallSlot): Session::Run matches every value to the name beside
-    /// it, so the call keeps the slot order on both sides. `model` is the loaded model's record,
-    /// which outlives this instance.
+    /// Keeps, per slot, the name of the graph tensor it binds to and a CallSlot over the record's
+    /// tensor (what takes each call's memory and extents): Session::Run matches every value to the
+    /// name beside it, so the call keeps the slot order on both sides. `model` is the loaded
+    /// model's record, which outlives this instance.
     void bind(const Model& model,
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
@@ -447,11 +447,11 @@ void Instance::run(const anira_engine_ctx& ctx) {
     // into (each at the extent its time ratio gives, which the descriptor carries).
     // Typed by the record (the spec's dtype): the value names its element type and its bytes.
     const auto value_over = [this](const anira_tensor& tensor, CallSlot& slot) {
-        const CallSlot::Bound bound = slot.bind(tensor);
+        const CallSlot::Memory memory = slot.memory_of(tensor);
         const anira_dtype dtype = slot.record().m_dtype;
         return Ort::Value::CreateTensor(m_memory_info,
-                                        bound.m_data,
-                                        bound.m_elements * tensor_run::dtype_size(dtype),
+                                        memory.m_data,
+                                        memory.m_elements * tensor_run::dtype_size(dtype),
                                         slot.dims().data(),
                                         slot.dims().size(),
                                         onnx_type_of(dtype));

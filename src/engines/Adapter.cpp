@@ -116,7 +116,7 @@ std::string call_extents_refusal(const char* engine,
 
 }  // namespace
 
-CallSlot::Bound CallSlot::bind(const anira_tensor& call) {
+CallSlot::Memory CallSlot::memory_of(const anira_tensor& call) {
     const size_t elements = call_extents(*m_record, call, m_dims);
     if (elements == 0) {
         throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
@@ -130,7 +130,7 @@ CallSlot::Bound CallSlot::bind(const anira_tensor& call) {
                               capi::dtype_word(m_record->m_dtype) + " host block of " +
                               std::to_string(elements) + " elements");
     }
-    return Bound{.m_data = data, .m_elements = elements};
+    return Memory{.m_data = data, .m_elements = elements};
 }
 
 void warm_up_scratch(const TensorInfo& record,

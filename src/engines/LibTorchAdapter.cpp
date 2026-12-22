@@ -234,7 +234,7 @@ private:
     std::vector<Argument> m_arguments;
     std::optional<size_t> m_num_returns;
     /// The record bind was given (the loaded model's, which outlives this executor): what the
-    /// warm-up checks the first result against, and what every slot's extents point at.
+    /// warm-up checks the first result against, and what every CallSlot points into.
     const Model* m_record = nullptr;
 
     std::vector<c10::IValue> m_inputs;                  ///< the call's arguments, in argument order
@@ -341,9 +341,10 @@ c10::IValue Instance::execute(const anira_engine_ctx& ctx) {
     // time.
     for (size_t slot = 0; slot < m_argument_of_slot.size(); ++slot) {
         CallSlot& input = m_input_slots[slot];
-        m_inputs[m_argument_of_slot[slot]] = torch::from_blob(input.bind(ctx.inputs[slot]).m_data,
-                                                              c10::IntArrayRef(input.dims()),
-                                                              m_input_options[slot]);
+        // Taken first: the view reads the extents the call leaves in dims().
+        const CallSlot::Memory memory = input.memory_of(ctx.inputs[slot]);
+        m_inputs[m_argument_of_slot[slot]] =
+            torch::from_blob(memory.m_data, c10::IntArrayRef(input.dims()), m_input_options[slot]);
     }
     if (!m_method.has_value()) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
@@ -377,7 +378,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         // The output at the extent its descriptor carries (its time ratio's, for a call whose
         // Time extent is not the template's).
         CallSlot& output = m_output_slots[slot];
-        const auto [data, elements] = output.bind(ctx.outputs[slot]);
+        const auto [data, elements] = output.memory_of(ctx.outputs[slot]);
         const anira_dtype dtype = output.record().m_dtype;
         if (tensor.scalar_type() != torch_type_of(dtype) ||
             std::cmp_not_equal(tensor.numel(), elements)) {

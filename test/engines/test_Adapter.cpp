@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -1152,10 +1153,10 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
     empty_channel.m_num_elements = 0;
     EXPECT_EQ(anira::engine::call_extents(empty_channel, call_of(500), dims), 0U);
 
-    // A template whose extents multiply past the largest element count fits nothing (no
-    // wrapped product: the division by the other extents would be by zero).
+    // A template whose extents multiply past the largest element count fits nothing. Wrapped,
+    // this one's product would be k_max, and a call of 500 would run at [max, max, 500].
     anira::engine::TensorInfo huge = slot;
-    huge.m_dims = {int64_t{1} << 40, int64_t{1} << 40, k_max};
+    huge.m_dims = {std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max(), k_max};
     huge.m_num_elements = 0;
     EXPECT_EQ(anira::engine::call_extents(huge, call_of(500), dims), 0U);
 
@@ -1169,27 +1170,27 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
     std::array<int64_t, 2> short_dims{};
     EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max), short_dims), 0U);
 
-    // An executor's slot: a call bound is its memory as a packed block of its count, at the
+    // An executor's slot: a call taken is its memory as a packed block of its count, at the
     // engine extents dims() then carries; a refusal names the engine, the side and the slot (the
     // call's count and the range, with the effective smallest extent; the block it is not).
     anira::engine::CallSlot input(slot, "engine", "input", 3);
-    EXPECT_EQ(input.dims(), slot.m_dims) << "the template's before the first bind";
+    EXPECT_EQ(input.dims(), slot.m_dims) << "the template's before the first call";
     std::vector<float> memory(100);
     const std::array<int64_t, 2> shape{1, 100};
     anira_tensor packed{};
     anira_tensor_init_host(&packed, memory.data(), ANIRA_DTYPE_F32, 2, shape.data());
-    const anira::engine::CallSlot::Bound bound = input.bind(packed);
-    EXPECT_EQ(bound.m_data, memory.data());
-    EXPECT_EQ(bound.m_elements, 100U);
+    const anira::engine::CallSlot::Memory taken = input.memory_of(packed);
+    EXPECT_EQ(taken.m_data, memory.data());
+    EXPECT_EQ(taken.m_elements, 100U);
     EXPECT_EQ(input.dims(), (std::vector<int64_t>{1, 1, 100}));
     const auto refusal_of = [](anira::engine::CallSlot& call_slot, const anira_tensor& call) {
         try {
-            static_cast<void>(call_slot.bind(call));
+            static_cast<void>(call_slot.memory_of(call));
         } catch (const StatusError& e) {
             EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
             return std::string(e.what());
         }
-        ADD_FAILURE() << "the call was bound";
+        ADD_FAILURE() << "the call was taken";
         return std::string();
     };
     std::string message = refusal_of(input, call_of(k_max + 1));

@@ -127,24 +127,25 @@ public:
 
     /// A call's memory on the slot: one packed host block of `m_elements` elements of the
     /// record's dtype.
-    struct Bound {
+    struct Memory {
         void* m_data = nullptr;
         size_t m_elements = 0;
     };
 
     /// The record's tensor of the slot: its template, dtype and Time axis.
     const TensorInfo& record() const noexcept { return *m_record; }
-    /// The engine extents of the last call bound; the template's before the first (after a
-    /// refused call, unspecified until the next call binds).
+    /// The engine extents of the last call taken (memory_of); the template's before the first
+    /// (after a refused call, unspecified until the next call is taken).
     const std::vector<int64_t>& dims() const noexcept { return m_dims; }
 
-    /// Binds `call`: its engine extents (call_extents) into dims(), its memory as one packed host
-    /// block of its element count (host_packed). A call that fits no extent, or whose descriptor
-    /// is no such block, is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT) naming the engine,
-    /// the side and slot (with the call's element count and what the slot takes: the template's
-    /// extents and, for a Time axis that varies, the range of its extent); that failure path
-    /// allocates, a bind does not.
-    Bound bind(const anira_tensor& call);
+    /// Takes `call` on the slot: its engine extents (call_extents) into dims(), its memory as one
+    /// packed host block of its element count (host_packed). A call that fits no extent, or whose
+    /// descriptor is no such block, is anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT) naming
+    /// the engine, the side and slot (with the call's element count and what the slot takes: the
+    /// template's extents and, for a Time axis that varies, the range of its extent); that
+    /// failure path allocates, taking a call does not. (The slot's binding to the engine's
+    /// tensor is load's; this is the call's memory.)
+    Memory memory_of(const anira_tensor& call);
 
 private:
     const TensorInfo* m_record;
