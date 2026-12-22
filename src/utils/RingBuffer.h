@@ -149,8 +149,8 @@ public:
             m_storage);
     }
 
-    // ---- What a session tells its rings (SessionElement::prepare); a ring built elsewhere has
-    // a hop of 0 and no owner. ------------------------------------------------------------------
+    // ---- What a session's Hard stream tells its rings (HardStream::prepare); a ring built
+    // elsewhere has a hop of 0 and no owner. ----------------------------------------------------
 
     /// Sets the hop (the elements per channel one inference consumes from, or produces into,
     /// this ring) and the owning session's RingOwner.

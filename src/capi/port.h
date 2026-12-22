@@ -509,7 +509,7 @@ struct StreamPort {
     /// sized for. 0 before prepare.
     size_t m_max_samples = 0;
     /// The slot's ring: the port's for the handler's life, sized and re-initialised in place by
-    /// every session prepare (SessionElement::prepare), so its address never changes; empty
+    /// every session prepare (HardStream::prepare), so its address never changes; empty
     /// (no channel) before the first prepare. Mutable: the stream moves through it while the
     /// port itself (its arm, its fields) stays what prepare made it, so a const view of the
     /// ports (a processor frame's) still hands out the ring.
