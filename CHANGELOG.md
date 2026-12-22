@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v3.0.0-alpha.4] - 2026-12-22
+
+Model variants run: one inference stage takes several models of one form, switched while audio runs by plan, by variant (`anira_handler_set_variant`) or by backend (`anira_handler_set_backend`), and added or removed at run time (`anira_handler_add_variant` / `anira_handler_remove_variant`). A handler's inferences run on the inference threads, inline on the driver thread, or hybrid between the two (`execution`, default `auto`: inline where every engine and hook promises real-time safety and the inline load fits), with the driver thread's share (`driver_ratio`) and its wait (`driver_wait`) in the contract and an executor of the handler's own for inline and hybrid plans (`ANIRA_PREPARE_OWN_EXECUTOR`). The inference threads' wait for work and the driver thread's wait for a result are one wait, a short spin and then a semaphore, `ANIRA_WAIT_BLOCKING` by default natively for both (the inference threads' default was `ANIRA_WAIT_SPIN_BACKOFF`); every session on the inference threads is sized for the pool's worst pickup, counted once per call (0.1 ms; 0.5 ms under `ANIRA_WAIT_SPIN_BACKOFF` on Windows) and reported in `anira_plan_info.pickup_margin_ms` (ABI 0.4: 242 promised names, 4 draft, 12 Emscripten-only; `anira_check_abi` accepts the exact ABI version alone).
+
+Refused at prepare: the Async contract, a Buffer spec under a Hard contract, a host domain other than `ANIRA_DOMAIN_HOST`, a transposing tensor layout, hybrid execution on WebAssembly, inline execution over a JavaScript engine. Not run yet: device blocks (every context is Host-only), model tensors with quantisation parameters at the boundary (refused at load), State initial values (PR 7b, after M4, #296); no built-in engine promises real-time safety yet, so `auto` keeps them on worker. npm: `@anira-project/anira` 3.0.0-alpha.4 on `next`.
+
 ### Added
 
 - **Model variants:** `anira_pipeline_add_inference` takes several variants (was `ANIRA_ERROR_NOT_SUPPORTED`), models of one form loaded and measured together, one plan per variant, model entry and candidate; `anira_handler_set_plan` switches between them while audio runs, with no restart and the same latency; `anira_plan_info.variant`, `anira_processor_ctx.variant` and `anira_plan_report_find` by variant carry real values. C++ `anira::Pipeline::add_inference({variants}, candidates)`, TypeScript `Pipeline.addInference([models])`.
@@ -857,7 +863,8 @@ anira v2.3.0 is the last release of the 2.x line. Development continues on the v
 
 - Initial release (Version 0.0.1)
 
-[Unreleased]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.3...HEAD
+[Unreleased]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.4...HEAD
+[v3.0.0-alpha.4]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.3...v3.0.0-alpha.4
 [v3.0.0-alpha.3]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.2...v3.0.0-alpha.3
 [v3.0.0-alpha.2]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.1...v3.0.0-alpha.2
 [v3.0.0-alpha.1]: https://github.com/anira-project/anira/compare/v2.3.0...v3.0.0-alpha.1
