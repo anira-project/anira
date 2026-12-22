@@ -702,7 +702,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 // ---- the four combinations under hybrid --------------------------------------------------------
 // The same four combinations under hybrid execution (#260): a call of four hops on a pool of
-// three, its chunks offered to the inference threads, which those threads pick up by
+// three, every chunk but the first offered to the inference threads, which those threads pick up by
 // the context's strategy; the driver thread waits for the helpers' chunks its block needs by the
 // contract's driver_wait, the ordinary entry by the ratio (0.5 of a 40.96 s block at 50 Hz), a twin
 // by its timeout. A gate holds one helper's chunk (the driver thread's first chunk waits until a

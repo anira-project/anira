@@ -280,9 +280,9 @@ TEST(DrainAllocation, AHybridOfferItHasNoMemoryToSetAsideIsLetGo) {
     ASSERT_EQ(anira_handler_get_execution(hybrid.m_handler), ANIRA_EXECUTION_HYBRID);
     ASSERT_EQ(drained.prepare(anira_test::explicit_contract(k_hop)), ANIRA_OK)
         << drained.m_err.message;
-    const std::shared_ptr<SessionElement> offering = anira_test::session_of(hybrid.m_handler);
+    const std::shared_ptr<SessionElement> hybrid_session = anira_test::session_of(hybrid.m_handler);
     const std::shared_ptr<SessionElement> session = anira_test::session_of(drained.m_handler);
-    ASSERT_NE(offering, nullptr);
+    ASSERT_NE(hybrid_session, nullptr);
     ASSERT_NE(session, nullptr);
 
     busy_gate.m_open.store(false);
@@ -294,7 +294,8 @@ TEST(DrainAllocation, AHybridOfferItHasNoMemoryToSetAsideIsLetGo) {
     }
     ASSERT_EQ(busy_gate.m_entered.load(), static_cast<int>(k_pool)) << "the pool is held";
     process_block(hybrid.m_handler, 4 * k_hop);
-    ASSERT_EQ(offering->m_active_inferences->load(), 3) << "one offer per chunk but the first";
+    ASSERT_EQ(hybrid_session->m_active_inferences->load(), 3)
+        << "one offer per chunk but the first";
 
     session->m_initialized.store(false, std::memory_order::seq_cst);
     anira_test::RecordCollector collector;
@@ -308,15 +309,17 @@ TEST(DrainAllocation, AHybridOfferItHasNoMemoryToSetAsideIsLetGo) {
     });
     drainer.join();
     EXPECT_FALSE(threw) << "the stack's growth threw out of the drain";
-    EXPECT_EQ(offering->m_active_inferences->load(), 2) << "the dropped offer's count is back";
+    EXPECT_EQ(hybrid_session->m_active_inferences->load(), 2)
+        << "the dropped offer's count is back";
     EXPECT_EQ(anira_handler_rt_error(hybrid.m_handler), ANIRA_OK) << "an offer drops no hop";
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(anira_test::count_records(collector, "Could not set aside or requeue", "native"), 0U);
 #endif
     busy_gate.m_open.store(true);
     const auto back = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (offering->m_active_inferences->load() != 0 && std::chrono::steady_clock::now() < back) {
+    while (hybrid_session->m_active_inferences->load() != 0 &&
+           std::chrono::steady_clock::now() < back) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
-    EXPECT_EQ(offering->m_active_inferences->load(), 0) << "the requeued offers were let go";
+    EXPECT_EQ(hybrid_session->m_active_inferences->load(), 0) << "the requeued offers were let go";
 }

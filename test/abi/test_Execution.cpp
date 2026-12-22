@@ -1845,18 +1845,18 @@ TEST(AbiExecution, AHybridCallsOffersWakeTheSleepersOnce) {
 
 // Hybrid execution (#260) is inside the scope up to its wait: the run without the State pair (a
 // stateful model resolves to inline) on a context of three inference threads, whose calls of four
-// hops offer their chunks to the inference threads and run the rest on the driver
-// thread's own executor, the promising engine's calls inside the scope; the wait for the helpers'
-// chunks is outside it, under either driver_wait. With every batch inside half a call (5 ms, d = 0)
-// and with one call later (30 ms, d = 1). The twins are driven at a timeout of 0, whose wait ends
-// at its start and never sleeps: the twin's body, its chunks offered to the inference threads
-// included, is inside the scope in full (a longer twin's wait is the host's choice to block, which
-// the library does not exempt). Whether an inference thread serves one of the run's offers is
-// timing alone (the pass-through takes no time, so the driver thread often claims every chunk of a
-// call before an idle inference thread wakes, and where a sleep ends on the system's timer tick,
-// 15.6 ms on Windows, it always does); one more call of four hops makes it certain by order: its
-// first chunk waits on the driver thread until an inference thread has entered a chunk of the same
-// call.
+// hops offer every chunk but the first to the inference threads and run every chunk no inference
+// thread took on the driver thread's own executor, the promising engine's calls inside the scope;
+// the wait for the helpers' chunks is outside it, under either driver_wait. With every batch inside
+// half a call (5 ms, d = 0) and with one call later (30 ms, d = 1). The twins are driven at a
+// timeout of 0, whose wait ends at its start and never sleeps: the twin's body, its chunks offered
+// to the inference threads included, is inside the scope in full (a longer twin's wait is the
+// host's choice to block, which the library does not exempt). Whether an inference thread serves
+// one of the run's offers is timing alone (the pass-through takes no time, so the driver thread
+// often claims every chunk of a call before an idle inference thread wakes, and where a sleep ends
+// on the system's timer tick, 15.6 ms on Windows, it always does); one more call of four hops makes
+// it certain by order: its first chunk waits on the driver thread until an inference thread has
+// entered a chunk of the same call.
 TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
     const Context context(3);
     const anira_test::RealtimeEngine engine;

@@ -267,10 +267,10 @@ public:
     /**
      * @brief The hybrid offers the process's inference threads served and dropped (test seams)
      *
-     * num_offers_served() counts the offers whose chunk (the offered chunk) an inference thread
-     * claimed and ran; num_offers_dropped() those it dropped (the chunk claimed already or of
-     * another formation by then, its session not initialised, no shared slot free at once, or
-     * jobs of the model waiting for one). A dropped offer's chunk is the driver thread's to run.
+     * num_offers_served() counts the offers whose offered chunk an inference thread claimed and
+     * ran; num_offers_dropped() those it dropped (the chunk claimed already or of another
+     * formation by then, its session not initialised, no shared slot free at once, or jobs of
+     * the model waiting for one). A dropped offer's chunk is the driver thread's to run.
      * An offer never goes on a wait list; a drain's offer counts in neither. Counted in a build
      * with tests (ANIRA_TEST_SEAMS), 0 in a build without tests: one relaxed increment per offer.
      */
