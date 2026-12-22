@@ -32,6 +32,12 @@ Inline execution in which a call that completes several inferences shares them b
 thread and the inference threads, its results arriving in that call or in a later one.
 _Avoid_: hybrid mode, parallel inline
 
+**Offered chunk**:
+A chunk of a hybrid call that the driver thread offers to the inference threads: an inference thread
+takes it only if it can start at once, and the driver thread runs every offered chunk no inference
+thread took.
+_Avoid_: ticket (the Async contract's handle of a submitted job), shared chunk
+
 ## Latency
 
 **Pickup margin**:
