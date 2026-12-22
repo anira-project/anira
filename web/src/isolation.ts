@@ -21,7 +21,8 @@ export const requireCrossOriginIsolation = (
       'Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: ' +
       'require-corp. On a host that cannot set headers (GitHub Pages) register ' +
       'coi-serviceworker; Safari does not support COEP credentialless, which ' +
-      'coi-serviceworker 0.1.7 sends to every browser but Chrome and Firefox, so configure ' +
-      'it for require-corp before it loads: window.coi = { coepCredentialless: () => false }'
+      'coi-serviceworker sends by default to every browser but Chrome and Firefox, so ' +
+      'configure it for require-corp before it loads: ' +
+      'window.coi = { coepCredentialless: () => false }'
   )
 }
