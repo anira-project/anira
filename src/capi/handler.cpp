@@ -80,6 +80,7 @@
 #include "../platform/memory_probe.h"
 #include "../scheduler/Core.h"
 #include "../scheduler/FigureKey.h"
+#include "../scheduler/HardStream.h"
 #include "../scheduler/InferenceManager.h"
 #include "../scheduler/InferenceThread.h"
 #include "../scheduler/LatencyCalculator.h"
@@ -1869,12 +1870,12 @@ void append_plans(anira_handler& handler,
                   const anira::capi::HardContract& hard,
                   std::vector<anira::capi::Plan>& plans) {
     const anira_model_config& model = handler.m_pipeline.m_variants[variant];
-    // The pickup margin of the session the rows are built for (SessionElement::m_pickup_margin_ms,
+    // The pickup margin of the session the rows are built for (HardStream::m_pickup_margin_ms,
     // the one source; 0 for an inline session), the same in every row. At an add that is the
     // build's, which equals the playing stream's the added plans run in: both sessions come from
     // one core, whose pool keeps the wait strategy of its first user while the handler uses it, and
     // both run the handler's execution.
-    const double pickup_margin_ms = session.m_pickup_margin_ms;
+    const double pickup_margin_ms = session.hard_stream().m_pickup_margin_ms;
     size_t index = first;
     for (const anira::capi::PlanKey& key : handler.m_variant_derived[variant].m_plans) {
         const size_t row_index = key.m_row;
@@ -2570,7 +2571,7 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
                           "where they may allocate, lock or block, outside RealtimeSanitizer's "
                           "scope",
                           entry,
-                          anira::capi::execution_word(session.m_hard.m_execution),
+                          anira::capi::execution_word(session.execution()),
                           num_unpromised == 1 ? "an engine" : "engines",
                           num_unpromised == 1 ? "" : "s",
                           unpromised.c_str());
@@ -3185,7 +3186,7 @@ void log_plan_measurement(const std::string& subject,
 // and before the report's records. One per plan (log_plan_measurement), `measurements` holding
 // one entry per plan of the report; a pass that did not settle and an explicit budget below the
 // plan's measurement are a Warning each. Then one record for the session: its budget (the
-// slowest plan's under MEASURED), its pickup margin (SessionElement::m_pickup_margin_ms, counted
+// slowest plan's under MEASURED), its pickup margin (HardStream::m_pickup_margin_ms, counted
 // once per call), the worst verdict, the latency of every Streamed output and the entries;
 // Warning when the pool cannot keep up with the budget the session is sized for (one host
 // block's burst, so the stream misses blocks). An inline session is sized for no inference time
@@ -3259,7 +3260,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
     std::string latency;
     for (size_t i = 0; i < session.num_outputs(); ++i) {
         if (session.output_hop(i) == 0) { continue; }
-        latency += (latency.empty() ? "" : ", ") + std::to_string(session.m_latency[i]);
+        latency +=
+            (latency.empty() ? "" : ", ") + std::to_string(session.hard_stream().m_latency[i]);
     }
     const std::string budget = measured ? "measured (the slowest of " +
                                               std::to_string(report.m_plans.size()) +
@@ -3298,12 +3300,12 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                 "collected up to %lld calls later, ",
                 hard.m_driver_ratio,
                 session.m_num_instances,
-                static_cast<long long>(
-                    anira::LatencyCalculator::hybrid_delay(handler.m_derived,
-                                                           hard,
-                                                           session.m_num_instances,
-                                                           session.m_budget_ms,
-                                                           session.m_pickup_margin_ms))));
+                static_cast<long long>(anira::LatencyCalculator::hybrid_delay(
+                    handler.m_derived,
+                    hard,
+                    session.m_num_instances,
+                    session.hard_stream().m_budget_ms,
+                    session.hard_stream().m_pickup_margin_ms))));
             mode = words.data();
             break;
         }
@@ -3313,8 +3315,9 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
     }
     // The hop periods of the budget the session is sized for: the calculator's feasibility. The
     // pickup margin delays a job's start and costs no throughput.
-    const double kappa =
-        anira::LatencyCalculator::hop_periods(handler.m_derived, hard, session.m_budget_ms);
+    const double kappa = anira::LatencyCalculator::hop_periods(handler.m_derived,
+                                                               hard,
+                                                               session.hard_stream().m_budget_ms);
     if (kappa >= static_cast<double>(std::max<uint32_t>(session.m_num_instances, 1))) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, "
@@ -3323,9 +3326,9 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                           "%s samples and %u entries are sized for one host block's burst, and "
                           "the stream will miss blocks",
                           mode.c_str(),
-                          session.m_budget_ms,
+                          session.hard_stream().m_budget_ms,
                           budget.c_str(),
-                          session.m_pickup_margin_ms,
+                          session.hard_stream().m_pickup_margin_ms,
                           rt_verdict_word(worst),
                           kappa,
                           session.m_num_instances,
@@ -3338,9 +3341,9 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
                    "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, counted "
                    "once per call: %s; latency %s samples, %u entries",
                    mode.c_str(),
-                   session.m_budget_ms,
+                   session.hard_stream().m_budget_ms,
                    budget.c_str(),
-                   session.m_pickup_margin_ms,
+                   session.hard_stream().m_pickup_margin_ms,
                    rt_verdict_word(worst),
                    latency.c_str(),
                    handler.m_num_entries.load(std::memory_order_relaxed));
@@ -4107,7 +4110,7 @@ BuildOutcome build_handler(anira_handler& handler,
         // array stays the empty tensor, and its tensors are checked against the static port's
         // value. A State slot has neither a ring nor a value: its entry is an empty tensor
         // nothing ever replaces.
-        const anira::LatencyCalculator::Rational block_hops = session.m_block_hops;
+        const anira::LatencyCalculator::Rational block_hops = session.hard_stream().m_block_hops;
         const auto stream_of = [&block_hops](anira::capi::StreamPort& stream,
                                              const anira::capi::DerivedSpec& spec,
                                              anira_dtype ring_dtype) {
@@ -4693,11 +4696,12 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                                                            live.m_num_instances,
                                                            info.measured_ms,
                                                            info.pickup_margin_ms);
-                const int64_t sized = anira::LatencyCalculator::hybrid_delay(handler.m_derived,
-                                                                             hard,
-                                                                             live.m_num_instances,
-                                                                             live.m_budget_ms,
-                                                                             info.pickup_margin_ms);
+                const int64_t sized =
+                    anira::LatencyCalculator::hybrid_delay(handler.m_derived,
+                                                           hard,
+                                                           live.m_num_instances,
+                                                           live.hard_stream().m_budget_ms,
+                                                           info.pickup_margin_ms);
                 if (needed > sized) {
                     ANIRA_LOG_WARNING(anira::log_group::k_capi,
                                       "%s needs %.3f ms per inference, a call's batch collected "
@@ -4707,7 +4711,7 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                                       subject.c_str(),
                                       info.measured_ms,
                                       static_cast<long long>(needed),
-                                      live.m_budget_ms,
+                                      live.hard_stream().m_budget_ms,
                                       static_cast<long long>(sized));
                 }
                 break;
@@ -4715,13 +4719,13 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
             case ANIRA_EXECUTION_AUTO:
             case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
             case ANIRA_EXECUTION_WORKER:
-                if (info.measured_ms > live.m_budget_ms) {
+                if (info.measured_ms > live.hard_stream().m_budget_ms) {
                     ANIRA_LOG_WARNING(anira::log_group::k_capi,
                                       "%s needs %.3f ms per inference, the stream is sized for "
                                       "%.3f ms; expect misses on it until the next prepare",
                                       subject.c_str(),
                                       info.measured_ms,
-                                      live.m_budget_ms);
+                                      live.hard_stream().m_budget_ms);
                 }
                 break;
         }
@@ -4960,7 +4964,7 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     // an engine's handle prepared for that count sees no entry beyond it.
     if (figures.m_pass) {
         set_state_domains(build.m_ports.m_inputs, host_domains);
-        build.m_manager->set_budget(live.m_budget_ms);
+        build.m_manager->set_budget(live.hard_stream().m_budget_ms);
         build.m_manager->prepare(anira::capi::latencies_of(contract, model),
                                  anira::capi::ring_dtypes_of(contract, model));
         build.m_runner.bind(built);

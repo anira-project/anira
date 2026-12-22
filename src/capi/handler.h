@@ -410,7 +410,7 @@ namespace anira::capi {
 
 /// What breaks the invariant every reader of a ring relies on, for a derivation and the ports of
 /// a handler: one port per tensor on either side, and a stream port for every tensor with a
-/// stream (a hop above 0; SessionElement::send_ring / receive_ring reach the ring through it).
+/// stream (a hop above 0; HardStream::send_ring / receive_ring reach the ring through it).
 /// Empty when both hold, else the side and the slot. anira_handler_create and
 /// anira_handler_prepare refuse a derivation it names (ANIRA_ERROR_INTERNAL; an assertion in a
 /// debug build): validate gives a hop to a Streamed tensor alone and create gives every one a

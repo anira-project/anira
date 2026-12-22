@@ -419,6 +419,7 @@ target_sources(anira_objects
         src/scheduler/CompletionWord.cpp
         src/scheduler/Core.cpp
         src/scheduler/SessionElement.cpp
+        src/scheduler/HardStream.cpp
         src/scheduler/LatencyCalculator.cpp
         src/scheduler/Warmup.cpp
 

@@ -43,6 +43,7 @@
 #include "capi/port.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -256,7 +257,7 @@ TEST(AbiHandlerStatic, AvailableSamplesOnAStaticSlotCollectsFirst) {
     // Let the inference finish without any call that collects: the gate opens, and the test
     // waits on the session's own completion words until every submitted struct is done.
     const anira::SessionElement& session = rig.session();
-    ASSERT_FALSE(session.m_time_stamps.empty()) << "the block submitted an inference";
+    ASSERT_FALSE(session.hard_stream().m_time_stamps.empty()) << "the block submitted an inference";
     rig.gate().m_open.store(true);
     const auto start = std::chrono::steady_clock::now();
     const auto done = [&session] {
@@ -270,13 +271,13 @@ TEST(AbiHandlerStatic, AvailableSamplesOnAStaticSlotCollectsFirst) {
             << "the inference did not finish";
         std::this_thread::sleep_for(std::chrono::microseconds(10));
     }
-    EXPECT_FALSE(session.m_time_stamps.empty()) << "finished, not collected yet";
+    EXPECT_FALSE(session.hard_stream().m_time_stamps.empty()) << "finished, not collected yet";
     EXPECT_EQ(stored_output(handler), zeros) << "nothing collected the value yet";
 
     size_t available = k_unset;
     EXPECT_EQ(anira_handler_get_available_samples(handler, 1, 0, &available), ANIRA_OK);
     EXPECT_EQ(available, 0U) << "a Static slot has no ring";
-    EXPECT_TRUE(session.m_time_stamps.empty()) << "the call collected";
+    EXPECT_TRUE(session.hard_stream().m_time_stamps.empty()) << "the call collected";
     EXPECT_EQ(stored_output(handler), values_of(30.0F)) << "the new value is visible";
 
     available = k_unset;

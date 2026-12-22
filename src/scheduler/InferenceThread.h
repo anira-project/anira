@@ -311,7 +311,7 @@ public:
      * where a thread keeps the kernel's default (about 50 us) or Windows' timer tick (15.6 ms)
      * where Windows gives no high-resolution timer. The sizing of a worker or hybrid session counts
      * it once per call, as a delay of a job's start beside the inference time
-     * (SessionElement::m_pickup_margin_ms).
+     * (HardStream::m_pickup_margin_ms).
      *
      * @param wait The pool's wait strategy (the core's, the first context's)
      * @return The margin
@@ -320,7 +320,7 @@ public:
 
     /**
      * @brief worst_pickup() in milliseconds: the pickup margin a session on the inference
-     * threads is sized for (SessionElement::m_pickup_margin_ms, set by Core::create_session).
+     * threads is sized for (HardStream::m_pickup_margin_ms, set by Core::create_session).
      *
      * @param wait The pool's wait strategy (the core's, the first context's)
      * @return The margin in milliseconds

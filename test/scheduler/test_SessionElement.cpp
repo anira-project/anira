@@ -8,6 +8,7 @@
 #include "capi/validate.h"
 #include "scheduler/ChunkStorage.h"
 #include "scheduler/CompletionWord.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 #if defined(ANIRA_WITH_ASAN) || defined(ANIRA_WITH_LSAN)
@@ -176,29 +177,35 @@ struct RingDtypeSession {
 TEST(SessionElementRingDtypes, ASlotsRingHoldsItsRingDtype) {
     const RingDtypeSession floats(ANIRA_DTYPE_F32, ANIRA_DTYPE_F32);
     ASSERT_EQ(floats.m_status, ANIRA_OK) << floats.m_handler.m_err.message;
-    ASSERT_EQ(floats.session().send_ring(0).dtype(), ANIRA_DTYPE_F32);
-    ASSERT_EQ(floats.session().receive_ring(0).dtype(), ANIRA_DTYPE_F32);
+    ASSERT_EQ(floats.session().hard_stream().send_ring(0).dtype(), ANIRA_DTYPE_F32);
+    ASSERT_EQ(floats.session().hard_stream().receive_ring(0).dtype(), ANIRA_DTYPE_F32);
 
     const RingDtypeSession int16_in(ANIRA_DTYPE_I16, ANIRA_DTYPE_F32);
     ASSERT_EQ(int16_in.m_status, ANIRA_OK) << int16_in.m_handler.m_err.message;
-    EXPECT_EQ(int16_in.session().send_ring(0).dtype(), ANIRA_DTYPE_I16);
-    EXPECT_EQ(int16_in.session().receive_ring(0).dtype(), ANIRA_DTYPE_F32) << "not named: float32";
-    EXPECT_EQ(int16_in.session().m_send_buffer_size, floats.session().m_send_buffer_size);
-    EXPECT_EQ(int16_in.session().m_receive_buffer_size, floats.session().m_receive_buffer_size);
-    EXPECT_EQ(int16_in.session().send_ring(0).capacity(), floats.session().send_ring(0).capacity());
-    EXPECT_EQ(int16_in.session().send_ring(0).num_channels(),
-              floats.session().send_ring(0).num_channels());
+    EXPECT_EQ(int16_in.session().hard_stream().send_ring(0).dtype(), ANIRA_DTYPE_I16);
+    EXPECT_EQ(int16_in.session().hard_stream().receive_ring(0).dtype(), ANIRA_DTYPE_F32)
+        << "not named: float32";
+    EXPECT_EQ(int16_in.session().hard_stream().m_send_buffer_size,
+              floats.session().hard_stream().m_send_buffer_size);
+    EXPECT_EQ(int16_in.session().hard_stream().m_receive_buffer_size,
+              floats.session().hard_stream().m_receive_buffer_size);
+    EXPECT_EQ(int16_in.session().hard_stream().send_ring(0).capacity(),
+              floats.session().hard_stream().send_ring(0).capacity());
+    EXPECT_EQ(int16_in.session().hard_stream().send_ring(0).num_channels(),
+              floats.session().hard_stream().send_ring(0).num_channels());
 
     const RingDtypeSession int16_out(ANIRA_DTYPE_F32, ANIRA_DTYPE_I16);
     ASSERT_EQ(int16_out.m_status, ANIRA_OK) << int16_out.m_handler.m_err.message;
-    EXPECT_EQ(int16_out.session().receive_ring(0).dtype(), ANIRA_DTYPE_I16);
-    EXPECT_EQ(int16_out.session().receive_ring(0).capacity(),
-              floats.session().receive_ring(0).capacity());
-    EXPECT_EQ(int16_out.session().receive_ring(0).available(0),
-              floats.session().receive_ring(0).available(0))
+    EXPECT_EQ(int16_out.session().hard_stream().receive_ring(0).dtype(), ANIRA_DTYPE_I16);
+    EXPECT_EQ(int16_out.session().hard_stream().receive_ring(0).capacity(),
+              floats.session().hard_stream().receive_ring(0).capacity());
+    EXPECT_EQ(int16_out.session().hard_stream().receive_ring(0).available(0),
+              floats.session().hard_stream().receive_ring(0).available(0))
         << "the latency priming is the same element count, typed";
     int16_t primed = 7;
-    ASSERT_EQ(int16_out.session().receive_ring(0).pop_block(0, &primed, ANIRA_DTYPE_I16, 1), 1U);
+    ASSERT_EQ(
+        int16_out.session().hard_stream().receive_ring(0).pop_block(0, &primed, ANIRA_DTYPE_I16, 1),
+        1U);
     EXPECT_EQ(primed, 0);
 
     const RingDtypeSession lanes(ANIRA_MAKE_DTYPE(ANIRA_DTYPE_FLOAT, 32, 4), ANIRA_DTYPE_F32);

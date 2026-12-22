@@ -47,6 +47,7 @@
 #include "../support/log_record_collector.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -598,7 +599,7 @@ TEST(AbiHandlerTensor, AnEmptyTensorWithoutMemoryLeavesItsSlotOut) {
               ANIRA_OK);
     EXPECT_EQ(delivered[0], 0U);
     EXPECT_EQ(delivered[1], 0U);
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U);
     EXPECT_EQ(anira_handler_rt_error(rig.get()), ANIRA_OK);
 
     // One carried slot beside an empty one.
@@ -880,8 +881,9 @@ TEST(AbiHandlerTensor, EveryMalformedTensorIsRefusedBeforeAnythingIsPushed) {
                   refusal.m_status);
         EXPECT_EQ(anira_handler_pop_data_wait(h, &bad.tensor(), 0, nullptr, 0.0), refusal.m_status);
 
-        EXPECT_EQ(rig.session().send_ring(0).available(0), 0U) << "a refused call pushed samples";
-        EXPECT_EQ(rig.session().receive_ring(0).available(0), rig.latency())
+        EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U)
+            << "a refused call pushed samples";
+        EXPECT_EQ(rig.session().hard_stream().receive_ring(0).available(0), rig.latency())
             << "a refused call popped samples";
         for (size_t i = 0; i < k_hop; ++i) {
             ASSERT_EQ(good.at(0, i), stream_value(0, i)) << "a refused call wrote host memory";
@@ -920,7 +922,7 @@ TEST(AbiHandlerTensor, APlanarTensorIsCheckedPlaneByPlane) {
     device.flags |= 0x100U;
     anira_handler_reset(h);
     EXPECT_EQ(anira_handler_push_data(h, &device, 0), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U);
 }
 
 TEST(AbiHandlerTensor, TheCheckOrderIsPinnedByTensorsWrongInTwoWays) {
@@ -1004,7 +1006,7 @@ TEST(AbiHandlerTensor, AZeroedTensorInOneSlotRefusesTheWholeMultiCall) {
     EXPECT_EQ(delivered[0], 0U);
     EXPECT_EQ(delivered[1], 0U);
     EXPECT_EQ(anira_handler_push_data_multi(h, inputs.data(), 2), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U)
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U)
         << "slot 0 was pushed although slot 1 is malformed";
     for (size_t i = 0; i < k_hop; ++i) { ASSERT_EQ(stream_out.at(0, i), k_untouched); }
     // A zeroed output slot: nothing is pushed either.
@@ -1012,7 +1014,7 @@ TEST(AbiHandlerTensor, AZeroedTensorInOneSlotRefusesTheWholeMultiCall) {
     const std::array<anira_tensor, 2> bad_outputs{stream_out.tensor(), anira_tensor{}};
     EXPECT_EQ(anira_handler_process_multi(h, good_inputs.data(), 2, bad_outputs.data(), 2, nullptr),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U);
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_INVALID_ARGUMENT);
 }
 
@@ -1072,7 +1074,7 @@ TEST(AbiHandlerTensor, TheArgumentsAreRefused) {
               ANIRA_ERROR_INVALID_ARGUMENT);
 
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(rig.session().send_ring(0).available(0), 0U);
+    EXPECT_EQ(rig.session().hard_stream().send_ring(0).available(0), 0U);
 }
 
 TEST(AbiHandlerTensor, ARefusalIsLoggedOncePerKindAndNamesTheSlot) {
@@ -1150,7 +1152,8 @@ TEST(AbiHandlerTensor, AStreamedDtypeRefusalNamesBothRemedies) {
     const Block int16_block(Layout::Interleaved, 3, k_hop, ANIRA_DTYPE_I16);
     EXPECT_EQ(anira_handler_push_data(h, &int16_block.tensor(), 0), ANIRA_ERROR_CONFIG);
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_CONFIG);
-    EXPECT_EQ(anira_test::session_of(h)->send_ring(0).available(0), 0U) << "nothing staged";
+    EXPECT_EQ(anira_test::session_of(h)->hard_stream().send_ring(0).available(0), 0U)
+        << "nothing staged";
     anira_drain_log();
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(
@@ -1695,12 +1698,12 @@ TEST(AbiHandlerTensor, APushLandsEveryChannelInItsRing) {
             fill_input(block, 0);
             ASSERT_EQ(anira_handler_push_data(rig.get(), &block.tensor(), 0), ANIRA_OK);
             for (size_t channel = 0; channel < channels; ++channel) {
-                ASSERT_EQ(rig.session().send_ring(0).available(channel), k_count);
+                ASSERT_EQ(rig.session().hard_stream().send_ring(0).available(channel), k_count);
                 std::array<float, k_count> ring{};
-                rig.session().send_ring(0).pop_block(channel,
-                                                     ring.data(),
-                                                     ANIRA_DTYPE_F32,
-                                                     k_count);
+                rig.session().hard_stream().send_ring(0).pop_block(channel,
+                                                                   ring.data(),
+                                                                   ANIRA_DTYPE_F32,
+                                                                   k_count);
                 for (size_t i = 0; i < k_count; ++i) {
                     EXPECT_EQ(ring.at(i), stream_value(channel, i))
                         << "channel " << channel << ", sample " << i;
@@ -2240,7 +2243,8 @@ struct BoundRig {
     /// The samples waiting in the send ring and in the receive ring, read off the session:
     /// nothing collects.
     std::array<size_t, 2> levels() const {
-        return {m_session->send_ring(0).available(0), m_session->receive_ring(0).available(0)};
+        return {m_session->hard_stream().send_ring(0).available(0),
+                m_session->hard_stream().receive_ring(0).available(0)};
     }
 
 private:

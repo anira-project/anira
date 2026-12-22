@@ -54,6 +54,7 @@
 #include "handler_support.h"
 #include "realtime_run.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
@@ -936,17 +937,17 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             ASSERT_NE(session, nullptr);
             EXPECT_EQ(session->m_num_instances, stateful ? 1U : 2U);
             // The budget apart from the margin, in anira::Budget's whole nanoseconds.
-            EXPECT_NEAR(session->m_budget_ms, budget_ms, 1e-6);
-            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+            EXPECT_NEAR(session->hard_stream().m_budget_ms, budget_ms, 1e-6);
+            EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, margin_ms);
             const anira::LatencyCalculator alone(session->m_derived,
-                                                 session->m_hard,
+                                                 session->hard_stream().m_contract,
                                                  session->m_num_instances,
-                                                 session->m_budget_ms,
+                                                 session->hard_stream().m_budget_ms,
                                                  0.0);
             const anira::LatencyCalculator with_margin(session->m_derived,
-                                                       session->m_hard,
+                                                       session->hard_stream().m_contract,
                                                        session->m_num_instances,
-                                                       session->m_budget_ms,
+                                                       session->hard_stream().m_budget_ms,
                                                        margin_ms);
             EXPECT_TRUE(with_margin.is_feasible());
             EXPECT_EQ(alone.get_synced_output_latencies()[0], k_block)
@@ -971,7 +972,7 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             const std::shared_ptr<anira::SessionElement> session =
                 anira_test::session_of(handler.m_handler);
             ASSERT_NE(session, nullptr);
-            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+            EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, margin_ms);
             EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 2 * k_block)
                 << "the margin decides";
         }
@@ -989,7 +990,8 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             const std::shared_ptr<anira::SessionElement> session =
                 anira_test::session_of(handler.m_handler);
             ASSERT_NE(session, nullptr);
-            EXPECT_EQ(session->m_pickup_margin_ms, 0.0) << "an inline call picks up nothing";
+            EXPECT_EQ(session->hard_stream().m_pickup_margin_ms, 0.0)
+                << "an inline call picks up nothing";
             EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U)
                 << "a block of one hop: no buffer-adaptation delay, no queue term, no pickup";
         }
@@ -999,7 +1001,7 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
 // The margin is the pool's wait strategy's, and the pool's strategy is the core's first user's: a
 // context that asks for another one later (a Warning the core writes) gets the core's strategy for
 // its sessions, and the margin taken for it, both ways round. The session records the strategy
-// (SessionElement::m_pickup_wait), which tells the two apart where their margins are equal.
+// (HardStream::m_pickup_wait), which tells the two apart where their margins are equal.
 TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
     for (const auto& [first, later] : {std::pair{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING},
                                        std::pair{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}}) {
@@ -1014,15 +1016,15 @@ TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
         const std::shared_ptr<anira::SessionElement> session =
             anira_test::session_of(handler.m_handler);
         ASSERT_NE(session, nullptr);
-        EXPECT_EQ(session->m_pickup_wait, first) << "the core's strategy";
-        EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms,
+        EXPECT_EQ(session->hard_stream().m_pickup_wait, first) << "the core's strategy";
+        EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms,
                          anira::scheduler::InferenceThread::worst_pickup_ms(first))
             << "the margin taken for it";
     }
 }
 
 // Every row of a plan report says the pickup margin its plan's latency is sized with
-// (anira_plan_info.pickup_margin_ms, #303), the session's (SessionElement::m_pickup_margin_ms): the
+// (anira_plan_info.pickup_margin_ms, #303), the session's (HardStream::m_pickup_margin_ms): the
 // worst pickup of the pool's wait strategy for a worker plan, a stateful one included, and 0 for an
 // inline plan. Under both wait strategies, each set explicitly on a fresh core (the pool's strategy
 // is its first user's). The rows of a variant added at run time carry the playing stream's margin,
@@ -1062,8 +1064,9 @@ TEST(AbiExecution, EveryRowSaysThePickupMarginItsPlanIsSizedWith) {
                 const std::shared_ptr<anira::SessionElement> session =
                     anira_test::session_of(handler.m_handler);
                 ASSERT_NE(session, nullptr);
-                EXPECT_EQ(session->m_pickup_wait, wait);
-                EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, expected) << "the one source";
+                EXPECT_EQ(session->hard_stream().m_pickup_wait, wait);
+                EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, expected)
+                    << "the one source";
             }
             for (const anira_plan_info& row : rows_of(handler.m_handler)) {
                 EXPECT_EQ(row.execution, static_cast<uint32_t>(c.m_execution));
@@ -1602,7 +1605,7 @@ TEST(AbiExecution, ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    if (session->m_hard.m_driver_wait != ANIRA_WAIT_BLOCKING) {
+    if (session->hard_stream().m_contract.m_driver_wait != ANIRA_WAIT_BLOCKING) {
         GTEST_SKIP() << "the prepare resolved BLOCKING to SPIN_BACKOFF: the driver thread may not "
                         "block here (WebAssembly)";
     }

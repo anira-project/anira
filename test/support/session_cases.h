@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../abi/handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 
 namespace anira_test {
@@ -141,10 +142,10 @@ public:
     SizingResult measure() const {
         const std::shared_ptr<anira::SessionElement> session = session_of(m_handler.m_handler);
         if (session == nullptr) { return {}; }
-        return SizingResult{.m_latency = session->m_latency,
+        return SizingResult{.m_latency = session->hard_stream().m_latency,
                             .m_num_structs = session->m_num_structs,
-                            .m_send = session->m_send_buffer_size,
-                            .m_receive = session->m_receive_buffer_size};
+                            .m_send = session->hard_stream().m_send_buffer_size,
+                            .m_receive = session->hard_stream().m_receive_buffer_size};
     }
 
 private:

@@ -685,7 +685,7 @@ using Port = std::variant<StreamPort, StaticPort, StatePort, BufferPort>;
 /// list of that side. Made once, with its count, by anira_handler_create (which then sets each
 /// arm by the spec's role), and never resized, copied or moved: no port moves for the handler's
 /// life, so neither does the ring of a stream port or the value of a static or a state port,
-/// whose addresses the session (SessionElement::send_ring / receive_ring), the processor runner
+/// whose addresses the session (HardStream::send_ring / receive_ring), the processor runner
 /// and every processor frame hold across calls. The guarantee is the type's: nothing here
 /// resizes.
 class Ports {

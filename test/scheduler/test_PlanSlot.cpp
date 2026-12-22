@@ -39,6 +39,7 @@
 
 #include "../abi/handler_support.h"
 #include "gtest/gtest.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InstanceWaitList.h"
 #include "scheduler/SessionElement.h"
@@ -252,7 +253,7 @@ std::shared_ptr<Chunk> park_without_dispatch(SessionElement& session, uint32_t p
         if (!chunk->m_free.exchange(false)) { continue; }
         session.stamp_plan(*chunk, plan);
         chunk->m_dispatch_generation = session.m_generation.load();
-        session.enqueue_pending_dispatch(chunk);
+        session.hard_stream().enqueue_pending_dispatch(chunk);
         return chunk;
     }
     return nullptr;
@@ -644,7 +645,7 @@ TEST(PlanSlot, PendingChunksFlushedForAPrepareGiveTheirCountsBack) {
     ASSERT_NE(parked, nullptr);
     EXPECT_EQ(slot->active_chunks(), 1U);
 
-    session->force_reset_dispatch_chain();
+    session->hard_stream().force_reset_dispatch_chain();
     EXPECT_EQ(slot->active_chunks(), 0U);
     EXPECT_EQ(parked->m_slot, nullptr);
     // The flush leaves the struct to the rebuild a prepare does next: back to the pool by hand.

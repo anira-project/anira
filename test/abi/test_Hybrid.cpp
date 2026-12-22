@@ -63,6 +63,7 @@
 #include "handler_support.h"
 #include "scheduler/CompletionWord.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/InstanceWaitList.h"
@@ -805,10 +806,10 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
         ASSERT_NE(session, nullptr);
         EXPECT_EQ(session->m_num_instances, k_parallel);
         const anira::LatencyCalculator calculator(session->m_derived,
-                                                  session->m_hard,
+                                                  session->hard_stream().m_contract,
                                                   k_parallel,
                                                   c.m_budget_ms,
-                                                  session->m_pickup_margin_ms);
+                                                  session->hard_stream().m_pickup_margin_ms);
         EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
                   calculator.get_synced_output_latencies()[0]);
         EXPECT_EQ(anira_handler_num_entries(handler.m_handler), 2 * calculator.get_num_structs());
@@ -830,7 +831,7 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
     // share, one inference and one pickup per block of four hops, 4.9 blocks at least, whatever the
     // figure (NOT_REALTIME); at 1e-3 every figure is far below a hop (COMFORTABLE). The warm-up's
     // figure is reported (the pass on the preparing thread). The session is sized for the explicit
-    // budget of 1 ns and the margin once (SessionElement::m_pickup_margin_ms): a batch done 4.9
+    // budget of 1 ns and the margin once (HardStream::m_pickup_margin_ms): a batch done 4.9
     // blocks after its call, collected five calls later, 48 entries and a latency of five calls at
     // the fast rate. The margin is a time, so the rate stays moderate: at 1e12 the 0.1 ms margin is
     // 1e8 samples, a session of 390,640 entries and 4 GB, which the memory killer of the Android
@@ -855,8 +856,8 @@ TEST(AbiHybrid, TheLatencyIsTheWorkerTermWithTheDriverThreadAsOneMoreInference) 
         ASSERT_NE(session, nullptr);
         const double margin_hops =
             anira::LatencyCalculator::hop_periods(session->m_derived,
-                                                  session->m_hard,
-                                                  session->m_pickup_margin_ms);
+                                                  session->hard_stream().m_contract,
+                                                  session->hard_stream().m_pickup_margin_ms);
         if (rate > 1.0) {
             EXPECT_GE(margin_hops, 4.0) << "the margin alone fills the driver thread's block";
         }
@@ -901,7 +902,7 @@ TEST(AbiHybrid, TheWaitFollowsTheBlock) {
     EXPECT_EQ(one.m_out, line.next(first));
     EXPECT_EQ(semaphore_waits(*session), waits) << "the call did not wait for its own chunk";
     EXPECT_EQ(anira::CompletionWord::polls(), polls);
-    EXPECT_FALSE(session->m_time_stamps.empty()) << "the held chunk is in flight";
+    EXPECT_FALSE(session->hard_stream().m_time_stamps.empty()) << "the held chunk is in flight";
     // The next call needs it: it waits, and the gate opens once it does.
     Opener opener(engine, *session);
     const Call two = process(handler.m_handler, second);
@@ -938,14 +939,14 @@ TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
     // The short call needs none of its own chunks; the long call after it needs the second.
     ASSERT_GE(latency, k_short);
     ASSERT_GT(k_short + k_long - latency, k_block);
-    anira::capi::HardContract short_block = session->m_hard;
+    anira::capi::HardContract short_block = session->hard_stream().m_contract;
     short_block.m_host_block_min = k_short;
     short_block.m_host_block_max = k_short;
     ASSERT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      short_block,
                                                      k_parallel,
                                                      3.5 * k_hop_period_ms,
-                                                     session->m_pickup_margin_ms),
+                                                     session->hard_stream().m_pickup_margin_ms),
               2)
         << "a stamp would name the call two later";
     anira_test::DelayLine line(latency);
@@ -1016,7 +1017,7 @@ TEST(AbiHybrid, TheTwinsWaitByTheHostsTimeout) {
         process(handler.m_handler, ramp_from(k_call, k_call), ANIRA_WAIT_FOREVER);
     EXPECT_EQ(caught_up.m_status, ANIRA_OK);
     EXPECT_EQ(caught_up.m_out, ramp_from(k_call, k_call)) << "the late block discarded";
-    EXPECT_TRUE(session->m_time_stamps.empty()) << "forever: nothing left in flight";
+    EXPECT_TRUE(session->hard_stream().m_time_stamps.empty()) << "forever: nothing left in flight";
     // The twin, its chunk released 100 ms after the driver thread began to wait: a timeout of 20 s
     // that no timer tick reaches.
     hold_a_helper_chunk();
@@ -1242,7 +1243,7 @@ TEST(AbiHybrid, AResetMakesAHelpersChunkInFlightStale) {
         EXPECT_EQ(next.m_status, ANIRA_OK) << call;
         EXPECT_EQ(next.m_out, block) << call;
     }
-    EXPECT_TRUE(session->m_time_stamps.empty());
+    EXPECT_TRUE(session->hard_stream().m_time_stamps.empty());
     EXPECT_TRUE(std::ranges::all_of(session->m_struct_pool, [](const auto& chunk) {
         return chunk->m_free.load();
     })) << "the stale chunk's struct came back";
@@ -1379,7 +1380,7 @@ TEST(AbiHybrid, TheVerdictIsTheWorseOfTheStreamsAndTheDriverThreadsShare) {
         EXPECT_EQ(rows.size(), 1U);
         if (!rows.empty()) { measured.m_row = rows[0]; }
         if (const auto session = anira_test::session_of(handler.m_handler); session != nullptr) {
-            measured.m_margin_ms = session->m_pickup_margin_ms;
+            measured.m_margin_ms = session->hard_stream().m_pickup_margin_ms;
         }
         return measured;
     };
@@ -1468,9 +1469,9 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
         const std::shared_ptr<anira::SessionElement> session =
             anira_test::session_of(handler.m_handler);
         ASSERT_NE(session, nullptr);
-        EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+        EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, margin_ms);
         const anira::capi::Derived& derived = session->m_derived;
-        const anira::capi::HardContract& hard = session->m_hard;
+        const anira::capi::HardContract& hard = session->hard_stream().m_contract;
         const anira::LatencyCalculator alone(derived, hard, k_parallel, time_ms, 0.0);
         const anira::LatencyCalculator with_margin(derived, hard, k_parallel, time_ms, margin_ms);
         EXPECT_EQ(alone.get_synced_output_latencies()[0], 0U) << "the time alone fits the share";
@@ -1485,7 +1486,7 @@ TEST(AbiHybrid, ThePickupMarginSizesTheInferenceThreadsChunks) {
 }
 
 // Every row of a hybrid handler says the pickup margin the session is sized with
-// (anira_plan_info.pickup_margin_ms, #303, SessionElement::m_pickup_margin_ms): the worst pickup
+// (anira_plan_info.pickup_margin_ms, #303, HardStream::m_pickup_margin_ms): the worst pickup
 // of the pool's wait strategy, under both strategies, each set explicitly on a fresh core. A
 // variant added beside the stream carries it too, and its verdict reads it: the worse of the
 // worker's load and the driver thread's share, its one batch of a call of k hops and the row's
@@ -1515,8 +1516,9 @@ TEST(AbiHybrid, EveryRowSaysThePickupMarginTheSessionIsSizedWith) {
             const std::shared_ptr<anira::SessionElement> session =
                 anira_test::session_of(handler.m_handler);
             ASSERT_NE(session, nullptr);
-            EXPECT_EQ(session->m_pickup_wait, wait);
-            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms) << "the one source";
+            EXPECT_EQ(session->hard_stream().m_pickup_wait, wait);
+            EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, margin_ms)
+                << "the one source";
         }
         anira::ModelConfig variant;
         variant.add_model_path(k_custom, "custom-processor-variant");
@@ -1574,26 +1576,26 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     ASSERT_NE(session, nullptr);
     ASSERT_EQ(session->m_num_instances, k_parallel);
     const anira::LatencyCalculator calculator(session->m_derived,
-                                              session->m_hard,
+                                              session->hard_stream().m_contract,
                                               k_parallel,
-                                              session->m_budget_ms,
-                                              session->m_pickup_margin_ms);
+                                              session->hard_stream().m_budget_ms,
+                                              session->hard_stream().m_pickup_margin_ms);
     EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
               calculator.get_synced_output_latencies()[0]);
     EXPECT_EQ(anira_handler_num_entries(handler.m_handler), 2 * calculator.get_num_structs());
     EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 4 * k_block);
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
-                                                     session->m_hard,
+                                                     session->hard_stream().m_contract,
                                                      k_parallel,
-                                                     session->m_budget_ms,
-                                                     session->m_pickup_margin_ms),
+                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_pickup_margin_ms),
               1)
         << "the second batch";
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
-                                                     session->m_hard,
+                                                     session->hard_stream().m_contract,
                                                      8,
-                                                     session->m_budget_ms,
-                                                     session->m_pickup_margin_ms),
+                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_pickup_margin_ms),
               0)
         << "one batch would fit the ratio's half";
     const std::vector<size_t> blocks(16, k_eight);
@@ -1677,7 +1679,8 @@ TEST(AbiHybrid, AnOfferThatLosesItsChunkToTheDriverThreadGivesItsSlotBack) {
     PoolThread serving;
     const OfferSeam seam([&rig] {
         rig.m_engine.m_own_open.store(true);
-        const anira::SessionElement::ThreadSafeStruct& second = *rig.m_session->m_batch[1];
+        const anira::SessionElement::ThreadSafeStruct& second =
+            *rig.m_session->hard_stream().m_batch[1];
         EXPECT_TRUE(wait_until([&second] { return !second.m_completion.unclaimed(); }));
     });
     const uint64_t dropped = InferenceThread::num_offers_dropped();
@@ -1757,10 +1760,10 @@ TEST(AbiHybrid, AnOfferWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZer
     ASSERT_NE(session, nullptr);
     ASSERT_TRUE(busy.occupy());
     // The first call, variant 0: its offer stays queued, the driver thread runs both chunks.
-    const uint32_t sequence = session->m_claim_sequence;
+    const uint32_t sequence = session->hard_stream().m_claim_sequence;
     EXPECT_EQ(process(handler.m_handler, ramp_from(0, k_pair)).m_out, ramp_from(0, k_pair));
     ASSERT_EQ(anira_handler_set_variant(handler.m_handler, 1), ANIRA_OK);
-    session->m_claim_sequence = sequence;
+    session->hard_stream().m_claim_sequence = sequence;
     // The next call, variant 1, its first chunk held on the driver thread: a thread of the test
     // takes the oldest offer, the first call's, while the second chunk is unclaimed.
     Call call;
@@ -2011,7 +2014,7 @@ TEST(AbiHybrid, ThePopTwinWaitsForTheInferenceThreadsChunks) {
     const anira_tensor in = anira_test::planar_f32(in_planes.data(), 1, block.size());
     ASSERT_EQ(anira_handler_push_data(handler.m_handler, &in, 0), ANIRA_OK);
     EXPECT_FALSE(engine.m_shared_open.load()) << "the push returned with the chunk held";
-    EXPECT_FALSE(session->m_time_stamps.empty());
+    EXPECT_FALSE(session->hard_stream().m_time_stamps.empty());
     Opener opener(engine, *session);
     std::vector<float> out(k_call, -1.0F);
     const std::array<float*, 1> out_planes{out.data()};

@@ -491,7 +491,7 @@ public:
                                                      m_runner,
                                                      std::vector<size_t>{},
                                                      m_derived,
-                                                     m_hard,
+                                                     &m_hard,
                                                      1,
                                                      queue.make_producer_token())) {}
 

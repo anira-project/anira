@@ -34,7 +34,7 @@
 #include "handles.h"
 
 namespace anira {
-/// The ring dtype of every slot (include/anira/scheduler/SessionElement.h).
+/// The ring dtype of every slot (src/scheduler/HardStream.h).
 struct RingDtypes;
 /// A latency per output tensor replacing the computed one (the same header).
 struct CustomLatencies;
