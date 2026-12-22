@@ -1061,8 +1061,9 @@ struct Async {
     /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
     /// handler runs on; a stateful handler runs one at a time.
     uint32_t parallel = 0;
-    /// The most tickets the handler holds open, from submit to close (the contract file's
-    /// "max_tickets"): 0, the default, is auto, parallel + 1 under a deadline and 64 without.
+    /// The most tickets the handler holds open, from submit to close
+    /// (anira_contract_async_set_policy, the contract file's "max_tickets"): 0, the default, is
+    /// auto, parallel + 1 under a deadline and 64 without.
     uint32_t max_tickets = 0;
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).

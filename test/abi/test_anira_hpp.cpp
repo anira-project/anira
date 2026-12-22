@@ -909,6 +909,14 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     EXPECT_EQ(async_fields->m_max_tickets, 4u);
     async.async_deadline(std::nullopt);
     EXPECT_DOUBLE_EQ(async_fields->m_deadline_ms, -1.0);
+    // An on_late the enum does not name is INVALID_ARGUMENT and leaves the policy.
+    const Thrown unnamed = thrown_by([&] {
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): the value past the last
+        async.async_policy(static_cast<anira_late_policy>(2), 1, 1);
+    });
+    EXPECT_TRUE(unnamed.m_thrown);
+    EXPECT_EQ(unnamed.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_fields->m_parallel, 2u) << "the refusal left the policy";
     const Thrown wrong = thrown_by([&] { async.hard_warmup(ANIRA_WARMUP_NONE); });
     EXPECT_TRUE(wrong.m_thrown);
     EXPECT_EQ(wrong.m_status, ANIRA_ERROR_WRONG_CONTRACT);

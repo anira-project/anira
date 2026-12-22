@@ -108,6 +108,27 @@ const run = async () => {
       wrong.status === anira_status.ANIRA_ERROR_WRONG_CONTRACT,
     `a Hard contract's async() throws WRONG_CONTRACT (${wrong})`
   )
+  // The module's deadline rule: past 9223372036854 ms (the range of a 64-bit count of
+  // nanoseconds) and NaN are refused, the bound itself taken.
+  const bounded = ContractHandle.async(anira)
+  const refusalOf = (deadlineMs) => {
+    try {
+      bounded.asyncDeadline(deadlineMs)
+    } catch (error) {
+      return error instanceof AniraError ? error.status : `${error}`
+    }
+    return anira_status.ANIRA_OK
+  }
+  const past = refusalOf(9223372036855)
+  const nan = refusalOf(Number.NaN)
+  const atBound = refusalOf(9223372036854)
+  bounded.destroy()
+  check(
+    past === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
+      nan === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
+      atBound === anira_status.ANIRA_OK,
+    `the module refuses a deadline past the bound and NaN, and takes the bound (${past}, ${nan}, ${atBound})`
+  )
 
   // The file's warm-up runs at prepare on the pool's Workers, which start with the context:
   // ready() before the prepare.

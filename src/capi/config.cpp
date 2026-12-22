@@ -193,7 +193,7 @@ bool valid_driver_ratio(double ratio) noexcept {
 }
 
 bool valid_async_deadline(double deadline_ms) noexcept {
-    // A negative deadline is none, whatever its size.
+    // Any finite negative deadline is none, whatever its size; -infinity is refused with NaN.
     return std::isfinite(deadline_ms) && deadline_ms <= k_max_async_deadline_ms;
 }
 
