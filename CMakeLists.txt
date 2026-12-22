@@ -478,7 +478,9 @@ target_sources(anira_objects PRIVATE
     src/capi/providers.cpp
     src/capi/memory.cpp
     src/capi/version.cpp
-    src/capi/handler.cpp
+    src/capi/control.cpp
+    src/capi/hard.cpp
+    src/capi/selection.cpp
     src/capi/processor.cpp
     src/capi/engine.cpp
     src/capi/tensor.cpp

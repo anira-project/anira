@@ -7,7 +7,7 @@
  * (a descriptor without a list serves ANIRA_PROVIDER_CPU alone, one with a list exactly what
  * it lists). The query runs inside three entries only, on their caller's thread (each is
  * [main-thread]): anira_handler_create asks it for every plan's provider and every
- * provider_options set (handler.cpp check_providers, check_option_sets) and of every other
+ * provider_options set (control.cpp check_providers, check_option_sets) and of every other
  * engine of the pipeline that declares providers (a plan may reach it later), and keeps the
  * answers with the handler (QueryAnswers, engine.h), which anira_handler_prepare checks the
  * plans against again without asking; the pipeline's two capabilities entries ask it to build

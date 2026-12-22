@@ -2,7 +2,7 @@
 #define ANIRA_CAPI_ENUMERATE_H
 /*
  * The enumeration convention of section 6a, shared by the context's capabilities entries
- * (context.cpp) and the pipeline's (handler.cpp): out == NULL asks for the count, a short
+ * (context.cpp) and the pipeline's (control.cpp): out == NULL asks for the count, a short
  * buffer is filled as far as it goes and returns ANIRA_INCOMPLETE. Records are written at the
  * caller's stride, min(element_size, the library's record size) bytes each, so the row's
  * struct_size tells a newer caller how much of its record the library filled.

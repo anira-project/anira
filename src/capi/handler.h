@@ -123,7 +123,7 @@ struct SlotSignature {
 enum class AllocationScope : uint8_t {
     /// The part of anira_handler_add_variant or anira_handler_remove_variant that cannot fail
     /// and allocates nothing: it makes the call's result visible (commit_added_plans,
-    /// finish_removal in handler.cpp). The test counts the requests in here, which must be 0.
+    /// finish_removal in control.cpp). The test counts the requests in here, which must be 0.
     Commit,
     /// The JSON record of a registered engine's variant, which the pool tells two variants
     /// apart by (model_config_json). It is made with nlohmann::json, which allocates in the
@@ -374,7 +374,7 @@ struct anira_handler {
     /// anira_handler_get_available_samples; anira_handler_reset calls no callback and is not
     /// marked), the value-initialised identity while none is: stored by that entry behind its
     /// claim of the plan table's reader slot and cleared before it gives the slot back
-    /// (DriverEntry in handler.cpp), so one entry at a time writes it. A control entry called
+    /// (DriverEntry in hard.cpp), so one entry at a time writes it. A control entry called
     /// from inside such an entry (from a processor's phase or hook, or the miss callback, which
     /// run on the driver thread) finds itself there and is refused with
     /// ANIRA_ERROR_INVALID_STATE: it would wait for the slot this very thread holds (a removal),
