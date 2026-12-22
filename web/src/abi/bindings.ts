@@ -6695,9 +6695,9 @@ export class AniraBindings {
    * keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the
    * anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other
    * call by the block the last anchored call moved. The submit: a call that submits
-   * inferences to the inference threads (worker execution, a hybrid call's shared chunks)
-   * wakes the threads asleep on the context's job queue once, for all of them, under the
-   * pool's ANIRA_WAIT_BLOCKING (the context's default natively,
+   * inferences to the inference threads (worker execution, a hybrid call's offered
+   * chunks) wakes the threads asleep on the context's job queue once, for all of them,
+   * under the pool's ANIRA_WAIT_BLOCKING (the context's default natively,
    * anira_context_config_set_threads): a system call on the driver thread while an
    * inference thread sleeps there (on Apple platforms one semaphore_signal per thread
    * woken), made outside RealtimeSanitizer's scope (the wake alone); under
