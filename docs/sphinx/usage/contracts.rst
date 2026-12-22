@@ -201,8 +201,8 @@ four inferences; under an explicit budget the timings are only reported.
   ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()`` first), else
   ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10 s (a hang
   guard). An inference of the pass that fails fails the prepare with ``ANIRA_ERROR_ENGINE`` naming
-  the plan. A prepare never returns ``ANIRA_ERROR_DEADLINE`` (an Async job's, :ref:`usage-async`).
-  Apart from the pass, every executor of a built-in engine runs one inference over its own scratch
+  the plan. anira's prepare never answers ``ANIRA_ERROR_DEADLINE`` (an Async job's error,
+  :ref:`usage-async`) for a slow model. Apart from the pass, every executor of a built-in engine runs one inference over its own scratch
   when it is made (at load, or at an exclusive handler's prepare).
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass

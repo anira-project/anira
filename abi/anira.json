@@ -160,7 +160,7 @@
               "name": "ANIRA_ERROR_DEADLINE",
               "value": -13,
               "text": "the job's deadline cannot be met",
-              "doc": "An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP cancelled, at the first chunk boundary past the job's deadline or at admission, when the plan's measured figure says the job cannot end in time (the message carries the numbers). Never a prepare's: a prepare does not refuse a model for slowness, under either contract (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is, for one host block's burst, and its plan rows carry what the warm-up pass measured), and no Hard entry returns it."
+              "doc": "An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP cancelled, at the first chunk boundary past the job's deadline or at admission, when the plan's measured figure says the job cannot end in time (the message carries the numbers). anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model for slowness, under either contract (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is, for one host block's burst, and its plan rows carry what the warm-up pass measured); a processor's or an engine's own prepare that returns it fails the prepare with it, as with any status."
             },
             {
               "name": "ANIRA_ERROR_CAPACITY",
@@ -2699,7 +2699,7 @@
             }
           ],
           "thread": "thread-safe, !audio-thread",
-          "doc": "The release callback of a tensor. A function type, not a pointer type: the slot is ANIRA_PTR(anira_tensor_release_proc, release). It unmaps, unregisters, recycles or frees what the producer attached through manager_ctx. anira calls a non-NULL release exactly once per submitted copy: on an inference thread when the job reaches a terminal state, on the caller of the poll and wait entries under polled delivery, or on the caller of anira_handler_prepare or anira_handler_destroy for a job still outstanding then; never on the driver thread, and never for a tensor it did not receive through a submit or a bind. Not real-time: it may block and free. In this pre-release no entry point takes ownership of a tensor, so anira never calls it and the holder of a descriptor with a non-NULL release calls it once itself."
+          "doc": "The release callback of a tensor. A function type, not a pointer type: the slot is ANIRA_PTR(anira_tensor_release_proc, release). It unmaps, unregisters, recycles or frees what the producer attached through manager_ctx. No entry point takes ownership of a tensor, so anira never calls it: the holder of a descriptor with a non-NULL release calls it once itself, under an Async contract once the job's ticket has ended (anira no longer touches the memory then), or, for a ticket a wrapper closed while its job was pending, once the wrapper reaps it. Not real-time: it may block and free."
         },
         {
           "kind": "struct",
@@ -2761,7 +2761,7 @@
             {
               "name": "release",
               "ptr": "anira_tensor_release_proc",
-              "doc": "NULL = borrowed: the memory is the caller's and stays valid until the ticket is terminal (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees; see anira_tensor_release_proc."
+              "doc": "NULL = borrowed: the memory is the caller's and stays valid until the job's ticket has ended (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees; see anira_tensor_release_proc."
             },
             {
               "name": "acquire",
@@ -4496,7 +4496,7 @@
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.1",
+          "since": "0.5",
           "doc": "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which refuses an Async contract in this pre-release (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy does not name."
         },

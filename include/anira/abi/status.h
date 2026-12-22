@@ -91,10 +91,11 @@ typedef enum anira_status {
      * An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP
      * cancelled, at the first chunk boundary past the job's deadline or at admission, when the
      * plan's measured figure says the job cannot end in time (the message carries the numbers).
-     * Never a prepare's: a prepare does not refuse a model for slowness, under either contract
-     * (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is,
-     * for one host block's burst, and its plan rows carry what the warm-up pass measured), and
-     * no Hard entry returns it.
+     * anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model
+     * for slowness, under either contract (a model too slow for a Hard stream prepares, sized
+     * as an infeasible explicit budget is, for one host block's burst, and its plan rows carry
+     * what the warm-up pass measured); a processor's or an engine's own prepare that returns it
+     * fails the prepare with it, as with any status.
      */
     ANIRA_ERROR_DEADLINE = -13,
     ANIRA_ERROR_CAPACITY = -14,  /**< Real-time: no free ticket slot, or a ring is full. */
