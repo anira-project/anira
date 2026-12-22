@@ -1024,9 +1024,10 @@ void validate(const anira_model_config& model,
     }
     resolve_anchor(model, out);
     pin_anchor_hop(model, hard, out);
-    // A declared quantum's blocks in hops of the anchor need a common denominator the latency can
-    // count on (LatencyCalculator::block_grid).
-    if (hard != nullptr) {
+    // A range's blocks in hops of the anchor, under the declared quantum or the default one, need a
+    // common denominator the latency can count on (LatencyCalculator::block_grid). Unset host
+    // blocks have none to count: prepare refuses them by name (check_host_blocks).
+    if (hard != nullptr && hard->m_host_block_max > 0.0) {
         try {
             static_cast<void>(anira::LatencyCalculator::block_grid(out, *hard));
         } catch (const std::invalid_argument& error) { config_error(error.what()); }

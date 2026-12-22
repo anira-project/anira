@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -28,20 +27,6 @@ double anchor_hop(const capi::Derived& derived) noexcept {
                : 0.0;
 }
 
-/// The largest hop of the streams, the stream whose samples are the finest grid of time (every
-/// stream covers one inference's time per hop): the grid a range's smaller blocks lie on, as the
-/// worker's latency counts them (smaller_buffers_worst_case); 0 without a stream.
-double finest_hop(const capi::Derived& derived) noexcept {
-    double hop = 0.0;
-    for (const capi::DerivedSpec& spec : derived.m_inputs) {
-        hop = std::max(hop, static_cast<double>(spec.m_hop));
-    }
-    for (const capi::DerivedSpec& spec : derived.m_outputs) {
-        hop = std::max(hop, static_cast<double>(spec.m_hop));
-    }
-    return hop;
-}
-
 // Absolute tolerance for the ceilings of times measured in host blocks or hops. The
 // inputs are float milliseconds and sample rates, so anything closer to an integer than
 // this is that integer; it also keeps a value that is exactly one host block from being
@@ -60,9 +45,9 @@ int64_t ceil_with_epsilon(double value) {
     return static_cast<int64_t>(std::ceil(value - k_ceil_epsilon));
 }
 
-// The most units per hop a declared quantum's grid may take (LatencyCalculator::block_grid), 2^31
-// included: the figures the worst case forms over it (a block times its batch delay, the latency
-// numerator times an output's hop) stay far inside int64.
+// The most units per hop a grid may take (LatencyCalculator::block_grid), 2^31 included: the
+// figures the worst case forms over it (a block times its batch delay, the latency numerator times
+// an output's hop) stay far inside int64.
 constexpr int64_t k_max_grid_hop = int64_t{1} << 31;
 
 /// `grid` on the least common denominator of the blocks it holds: where one multiple of the quantum
@@ -87,12 +72,6 @@ LatencyCalculator::BlockGrid exact_units(LatencyCalculator::BlockGrid grid) {
     grid.m_last /= common;
     grid.m_hop /= common;
     return grid;
-}
-
-/// The hops a call of `block` samples completes at most (hop `hop`): its samples on top of a
-/// leftover of at most hop - 1, ceil(block / hop).
-int64_t hops_of_call(double block, double hop) {
-    return static_cast<int64_t>(std::ceil(block / hop - k_ceil_epsilon));
 }
 
 // The blocks whose figures the walks over a range evaluated in the process, largest_share()'s and
@@ -167,86 +146,38 @@ LargestShare largest_share(int64_t first,
 /// The largest share of a call's period the driver thread's figure takes over the blocks of a
 /// hybrid contract, (ceil(c / k) kappa + kappa_mu) / b: `c` the hops a call of the block completes
 /// at most, `b` the block in hops of the reference stream, `kappa` the inference time and `pickup`
-/// (kappa_mu) an idle inference thread's pickup, both in hop periods, k `parallel`. A range's
-/// blocks are those the inline load and the worker's latency count: its two ends as the blocks
-/// they are, and between them every multiple of the declared quantum (LatencyCalculator::
-/// block_grid) or, without one, every whole sample of the finest stream (the largest hop
-/// `finest`, 1 / finest hops). The share falls as the block grows at a fixed ceil(c / k), so of the
-/// blocks between the ends only the one largest_share() finds can decide, over stretches of k hops
-/// with kappa per stretch and kappa_mu per call. In integers of the grid (a rationalised double
-/// would lose the step once c * finest nears 1e6). A fixed contract is its one block. What hybrid
-/// execution's two figures read (LatencyCalculator::hybrid_driver_share, LatencyCalculator::
-/// hybrid_delay).
-double largest_hybrid_share(const capi::Derived& derived,
-                            const capi::HardContract& hard,
-                            double hop,
-                            double finest,
+/// (kappa_mu) an idle inference thread's pickup, both in hop periods, k `parallel`, over the blocks
+/// of `grid` (LatencyCalculator::block_grid), which the inline load and the worker's latency count:
+/// its two ends as the blocks they are and every multiple of the quantum between them. The share
+/// falls as the block grows at a fixed ceil(c / k), so of the multiples only the one
+/// largest_share() finds can decide, over stretches of k hops with kappa per stretch and kappa_mu
+/// per call. In integers of the grid. A fixed contract is its one block. What hybrid execution's
+/// two figures read (LatencyCalculator::hybrid_driver_share, LatencyCalculator::hybrid_delay).
+double largest_hybrid_share(const LatencyCalculator::BlockGrid& grid,
                             int64_t parallel,
                             double kappa,
                             double pickup) {
     double largest = 0.0;
     // Every block whose share is evaluated counts as a visit of the walk (walk_visits).
-    const auto visit = [&](int64_t chunks, double block_hops) {
+    const auto visit = [&](int64_t block) {
         count_walk_visit();
-        const auto batches = static_cast<double>(ceil_div(chunks, parallel));
+        const auto batches = static_cast<double>(ceil_div(ceil_div(block, grid.m_hop), parallel));
+        const double block_hops = static_cast<double>(block) / static_cast<double>(grid.m_hop);
         largest = std::max(largest, ((batches * kappa) + pickup) / block_hops);
     };
-    if (const std::optional<LatencyCalculator::BlockGrid> grid =
-            LatencyCalculator::block_grid(derived, hard)) {
-        const auto per_hop = static_cast<double>(grid->m_hop);
-        const auto visit_units = [&](int64_t block) {
-            visit(ceil_div(block, grid->m_hop), static_cast<double>(block) / per_hop);
-        };
-        visit_units(grid->m_first);
-        visit_units(grid->m_last);
-        if (grid->has_multiples()) {
-            visit_units(largest_share(grid->first_multiple(),
-                                      grid->m_quantum,
-                                      grid->last_multiple(),
-                                      grid->m_hop,
-                                      parallel * grid->m_hop,
-                                      0.0,
-                                      kappa,
-                                      pickup)
-                            .m_block);
-        }
-        return largest;
+    visit(grid.m_first);
+    visit(grid.m_last);
+    if (grid.has_multiples()) {
+        visit(largest_share(grid.first_multiple(),
+                            grid.m_quantum,
+                            grid.last_multiple(),
+                            grid.m_hop,
+                            parallel * grid.m_hop,
+                            0.0,
+                            kappa,
+                            pickup)
+                  .m_block);
     }
-    if (hard.m_host_block_quantum > 0.0 && hard.m_host_block_min > 0.0 &&
-        hard.m_host_block_min < hard.m_host_block_max) {
-        // A declared quantum over ends block_grid reads as one block (a relative 1e-6 apart): the
-        // fixed contract's block, as the worker's latency takes it.
-        const LatencyCalculator::Rational one =
-            LatencyCalculator::rationalize(hard.m_host_block_max / hop);
-        if (one.m_numerator > 0) {
-            visit(ceil_div(one.m_numerator, one.m_denominator),
-                  static_cast<double>(one.m_numerator) / static_cast<double>(one.m_denominator));
-        }
-        return largest;
-    }
-    const double block_max = hard.m_host_block_max;
-    const double block_min = hard.m_host_block_min > 0.0 && hard.m_host_block_min < block_max
-                                 ? hard.m_host_block_min
-                                 : block_max;
-    const auto visit_end = [&](double block) {
-        const int64_t chunks = hops_of_call(block, hop);
-        if (chunks > 0) { visit(chunks, block / hop); }
-    };
-    visit_end(block_min);
-    visit_end(block_max);
-    // The grid's blocks j / grid hops, from the first at or above the smallest block to the last
-    // at or below the largest.
-    const auto grid = std::max<int64_t>(std::llround(std::max(finest, hop)), 1);
-    const auto per_hop = static_cast<double>(grid);
-    const auto first = std::max<int64_t>(
-        static_cast<int64_t>(std::ceil((block_min / hop * per_hop) - (k_ceil_epsilon * per_hop))),
-        1);
-    const auto last =
-        static_cast<int64_t>(std::floor((block_max / hop * per_hop) + (k_ceil_epsilon * per_hop)));
-    if (first > last) { return largest; }
-    const int64_t block =
-        largest_share(first, 1, last, grid, parallel * grid, 0.0, kappa, pickup).m_block;
-    visit(ceil_div(block, grid), static_cast<double>(block) / per_hop);
     return largest;
 }
 
@@ -389,17 +320,17 @@ int64_t LatencyCalculator::num_structs(const Timing& timing) {
     return best;
 }
 
-void LatencyCalculator::smaller_buffers_worst_case(int64_t first_block,
-                                                   int64_t block_step,
-                                                   int64_t max_block,
-                                                   int64_t grid_hop,
-                                                   double kappa,
-                                                   double pickup,
-                                                   double beta,
-                                                   int64_t n,
-                                                   int64_t batch_cap,
-                                                   int64_t& latency_numerator,
-                                                   int64_t& structs) {
+void LatencyCalculator::grid_worst_case(int64_t first_block,
+                                        int64_t block_step,
+                                        int64_t max_block,
+                                        int64_t grid_hop,
+                                        double kappa,
+                                        double pickup,
+                                        double beta,
+                                        int64_t n,
+                                        int64_t batch_cap,
+                                        int64_t& latency_numerator,
+                                        int64_t& structs) {
     // Block j of the grid is rho' = j / H hops and takes (m+1) kappa H / j host blocks per
     // batch, its end delayed by the pickup's kappa_mu H / j once: ((m+1) kappa + kappa_mu) H / j
     // host blocks from the submission. Values are kept as numerators over H (latency) and as
@@ -481,8 +412,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                      const capi::HardContract& hard,
                                      uint32_t num_instances,
                                      double budget_ms,
-                                     double pickup_ms)
-    : m_allow_smaller_buffers(hard.m_host_block_min < hard.m_host_block_max) {
+                                     double pickup_ms) {
     // The hop of every tensor: its samples per inference, 0 for a tensor without a stream.
     m_input_sizes.reserve(derived.m_inputs.size());
     for (const capi::DerivedSpec& spec : derived.m_inputs) {
@@ -518,13 +448,6 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                                                  : 0);
     }
 
-    for (size_t const size : m_input_sizes) {
-        m_max_hop = std::max(m_max_hop, static_cast<int64_t>(size));
-    }
-    for (size_t const size : m_output_sizes) {
-        m_max_hop = std::max(m_max_hop, static_cast<int64_t>(size));
-    }
-
     m_rho = rationalize(hard.m_host_block_max / reference_size);
     if (m_rho.m_numerator <= 0) {
         throw std::invalid_argument("contract: host_block_max is too small to represent.");
@@ -555,53 +478,43 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     int64_t const fixed_structs = num_structs(capped);
     m_num_structs = static_cast<size_t>(std::max<int64_t>(fixed_structs, 1));
 
-    // The blocks a range counts, in units of 1/G hops: a declared quantum's (block_grid), or
-    // without one every whole sample of the finest stream from one up to floor(rho H), the
-    // progression M = S = 1 on G = H. Ends a declared quantum rationalises to one block are the
-    // fixed contract's.
-    std::optional<BlockGrid> grid;
-    if (m_allow_smaller_buffers) {
-        if (hard.m_host_block_quantum > 0.0) {
-            grid = block_grid(derived, hard);
-        } else if (int64_t const max_block = m_rho.m_numerator * m_max_hop / m_rho.m_denominator;
-                   max_block >= 1) {
-            grid = BlockGrid{.m_first = 1, .m_quantum = 1, .m_last = max_block, .m_hop = m_max_hop};
-        }
-        m_allow_smaller_buffers = grid.has_value();  // else no smaller block exists
-    }
-    if (grid) {
+    // The blocks the contract counts, in units of 1/G hops (block_grid): a range's two ends and the
+    // multiples of its quantum between them, the declared quantum's or the default's; a fixed
+    // contract's one block, the timing above.
+    const BlockGrid grid = block_grid(derived, hard);
+    m_is_range = grid.m_first < grid.m_last;
+    if (m_is_range) {
         // Sums of the grid's blocks reach every position 1/G apart within a hop (G is their least
         // common denominator), so the adaptation is (G - 1)/G. An infeasible configuration is
         // capped at the batches of the largest block's burst.
         int64_t const cap =
-            m_feasible ? 0
-                       : std::max<int64_t>(ceil_div(ceil_div(grid->m_last, grid->m_hop), m_n), 1);
+            m_feasible ? 0 : std::max<int64_t>(ceil_div(ceil_div(grid.m_last, grid.m_hop), m_n), 1);
         int64_t grid_latency = std::numeric_limits<int64_t>::min();
         int64_t grid_structs = std::numeric_limits<int64_t>::min();
         // The worst case over the progression from `first` by the quantum up to `last`.
         const auto worst_over = [&](int64_t first, int64_t last) {
             int64_t latency = 0;
             int64_t structs = 0;
-            smaller_buffers_worst_case(first,
-                                       grid->m_quantum,
-                                       last,
-                                       grid->m_hop,
-                                       m_kappa,
-                                       pickup,
-                                       m_beta,
-                                       m_n,
-                                       cap,
-                                       latency,
-                                       structs);
+            grid_worst_case(first,
+                            grid.m_quantum,
+                            last,
+                            grid.m_hop,
+                            m_kappa,
+                            pickup,
+                            m_beta,
+                            m_n,
+                            cap,
+                            latency,
+                            structs);
             grid_latency = std::max(grid_latency, latency);
             grid_structs = std::max(grid_structs, structs);
         };
         // The two ends, each the block it is, and the multiples between them.
-        worst_over(grid->m_first, grid->m_first);
-        worst_over(grid->m_last, grid->m_last);
-        if (grid->has_multiples()) { worst_over(grid->first_multiple(), grid->last_multiple()); }
-        m_grid_hop = grid->m_hop;
-        m_smaller_numerator = (grid->m_hop - 1) + grid_latency;
+        worst_over(grid.m_first, grid.m_first);
+        worst_over(grid.m_last, grid.m_last);
+        if (grid.has_multiples()) { worst_over(grid.first_multiple(), grid.last_multiple()); }
+        m_grid_hop = grid.m_hop;
+        m_grid_numerator = (grid.m_hop - 1) + grid_latency;
         m_num_structs = static_cast<size_t>(
             std::max<int64_t>(static_cast<int64_t>(m_num_structs), grid_structs));
     }
@@ -617,9 +530,8 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
         int64_t const block_numerator = m_rho.m_numerator * hop;
         bool const integer_block = block_numerator % m_rho.m_denominator == 0;
         int64_t const block = ceil_div(block_numerator, m_rho.m_denominator);
-        int64_t const leftover = (integer_block && !m_allow_smaller_buffers)
-                                     ? buffer_adaptation(block, hop)
-                                     : buffer_adaptation_flexible(hop);
+        int64_t const leftover = (integer_block && !m_is_range) ? buffer_adaptation(block, hop)
+                                                                : buffer_adaptation_flexible(hop);
         m_send_buffer_sizes.push_back(
             static_cast<size_t>(block + leftover + static_cast<int64_t>(m_input_history[i])));
     }
@@ -629,15 +541,14 @@ double LatencyCalculator::get_latency_hops() const {
     return static_cast<double>(m_latency_numerator) / static_cast<double>(m_rho.m_denominator);
 }
 
-double LatencyCalculator::get_latency_hops_smaller_buffers() const {
+double LatencyCalculator::get_latency_hops_over_grid() const {
     double const fixed = get_latency_hops();
-    if (!m_allow_smaller_buffers) { return fixed; }
-    return std::max(fixed,
-                    static_cast<double>(m_smaller_numerator) / static_cast<double>(m_grid_hop));
+    if (!m_is_range) { return fixed; }
+    return std::max(fixed, static_cast<double>(m_grid_numerator) / static_cast<double>(m_grid_hop));
 }
 
 std::vector<float> LatencyCalculator::get_output_latencies() const {
-    double const hops = get_latency_hops_smaller_buffers();
+    double const hops = get_latency_hops_over_grid();
     std::vector<float> result;
     result.reserve(m_output_sizes.size());
     for (size_t const output_size : m_output_sizes) {
@@ -662,8 +573,8 @@ std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const
         return sync_latencies(latencies, m_output_sizes);
     };
     std::vector<unsigned int> result = per_output(m_latency_numerator, m_rho.m_denominator);
-    if (m_allow_smaller_buffers) {
-        std::vector<unsigned int> const grid = per_output(m_smaller_numerator, m_grid_hop);
+    if (m_is_range) {
+        std::vector<unsigned int> const grid = per_output(m_grid_numerator, m_grid_hop);
         for (size_t i = 0; i < result.size(); ++i) { result[i] = std::max(result[i], grid[i]); }
     }
     return result;
@@ -692,25 +603,43 @@ double LatencyCalculator::pass_sizing_ms(const capi::HardContract& hard) {
     return std::max(clock_step_ms, 2.0 * instant_ms);
 }
 
-std::optional<LatencyCalculator::BlockGrid> LatencyCalculator::block_grid(
-    const capi::Derived& derived,
-    const capi::HardContract& hard) {
+LatencyCalculator::BlockGrid LatencyCalculator::block_grid(const capi::Derived& derived,
+                                                           const capi::HardContract& hard) {
     const double hop = anchor_hop(derived);
-    if (!(hop >= 1.0) || !(hard.m_host_block_quantum > 0.0) || !(hard.m_host_block_min > 0.0) ||
-        !(hard.m_host_block_min < hard.m_host_block_max)) {
-        return std::nullopt;
+    if (!(hop >= 1.0)) {
+        throw std::invalid_argument(
+            "LatencyCalculator: the anchor has no stream; the reference stream needs a "
+            "Streamed tensor.");
     }
-    // The three in hops, each the rational the latency recovers from a block (rationalize), on
-    // their least common denominator, at most k_max_grid_hop. Two ends a relative 1e-6 apart are
-    // one block: the fixed contract's, whatever the quantum.
-    const Rational first = rationalize(hard.m_host_block_min / hop);
+    if (!(hard.m_host_block_max > 0.0)) {
+        throw std::invalid_argument("contract: host_block_max must be positive to count blocks.");
+    }
+    // The ends in hops, each the rational the latency recovers from a block (rationalize). A fixed
+    // contract, an unset minimum and two ends a relative 1e-6 apart are one block, the largest,
+    // whatever the quantum.
     const Rational last = rationalize(hard.m_host_block_max / hop);
-    if (first.m_numerator > 0 && first.m_numerator == last.m_numerator &&
-        first.m_denominator == last.m_denominator) {
-        return std::nullopt;
+    if (last.m_numerator <= 0) {
+        throw std::invalid_argument("contract: host_block_max is too small to represent.");
     }
-    const Rational quantum = rationalize(hard.m_host_block_quantum / hop);
-    if (first.m_numerator <= 0 || quantum.m_numerator <= 0 || last.m_numerator <= 0) {
+    const BlockGrid one_block{.m_first = last.m_numerator,
+                              .m_quantum = last.m_numerator,
+                              .m_last = last.m_numerator,
+                              .m_hop = last.m_denominator};
+    if (!(hard.m_host_block_min > 0.0 && hard.m_host_block_min < hard.m_host_block_max)) {
+        return one_block;
+    }
+    const Rational first = rationalize(hard.m_host_block_min / hop);
+    if (first.m_numerator == last.m_numerator && first.m_denominator == last.m_denominator) {
+        return one_block;
+    }
+    // The quantum in hops: the declared one; else one anchor element, or host_block_min where that
+    // is smaller (a control-rate range's fractional blocks), the multiples of its smallest block.
+    const Rational element{.m_numerator = 1, .m_denominator = std::llround(hop)};
+    const Rational quantum = hard.m_host_block_quantum > 0.0
+                                 ? rationalize(hard.m_host_block_quantum / hop)
+                                 : (hard.m_host_block_min < 1.0 ? first : element);
+    // The three on their least common denominator, at most k_max_grid_hop.
+    if (first.m_numerator <= 0 || quantum.m_numerator <= 0) {
         throw std::invalid_argument(
             "contract: host_block_min, host_block_quantum or host_block_max is too small to "
             "represent.");
@@ -737,7 +666,7 @@ std::optional<LatencyCalculator::BlockGrid> LatencyCalculator::block_grid(
                          .m_last = in_units(last),
                          .m_hop = units};
     // Ends that rationalise out of order are one block as well.
-    if (grid.m_last <= grid.m_first) { return std::nullopt; }
+    if (grid.m_last <= grid.m_first) { return one_block; }
     return exact_units(grid);
 }
 
@@ -745,22 +674,7 @@ double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
                                              const capi::HardContract& hard) {
     const double hop = anchor_hop(derived);
     if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
-    // A declared quantum names the range's blocks.
-    if (const std::optional<BlockGrid> grid = block_grid(derived, hard)) {
-        return inline_load_factor(*grid);
-    }
-    // A range from host_block_min; a fixed block (or an unset minimum) is its largest block alone.
-    const double block_min =
-        hard.m_host_block_min > 0.0 && hard.m_host_block_min < hard.m_host_block_max
-            ? hard.m_host_block_min
-            : hard.m_host_block_max;
-    // Without a quantum the blocks of a range are whole samples of the finest stream, as the
-    // worker's latency counts them; the reference stream's own where every stream has the anchor's
-    // hop.
-    return inline_load_factor(hop,
-                              block_min,
-                              hard.m_host_block_max,
-                              std::max(finest_hop(derived), hop));
+    return inline_load_factor(block_grid(derived, hard));
 }
 
 double LatencyCalculator::inline_load_factor(const BlockGrid& grid) {
@@ -785,54 +699,6 @@ double LatencyCalculator::inline_load_factor(const BlockGrid& grid) {
                         .m_share);
 }
 
-double LatencyCalculator::inline_load_factor(double hop,
-                                             double block_min,
-                                             double block_max,
-                                             double finest_hop) {
-    if (!(hop >= 1.0) || !(block_min > 0.0)) { return 1.0; }
-    block_max = std::max(block_max, block_min);
-    // The share of one block: the hops it completes over the block in hops, ceil(rho) / rho, in
-    // exact integers over the rational the block in hops is (a fractional block included).
-    const auto share_of = [](const Rational& rho) {
-        if (rho.m_numerator <= 0) { return 1.0; }
-        return static_cast<double>(ceil_div(rho.m_numerator, rho.m_denominator) *
-                                   rho.m_denominator) /
-               static_cast<double>(rho.m_numerator);
-    };
-    // The two ends count as the blocks they are, a fractional one included.
-    const Rational rho_min = rationalize(block_min / hop);
-    const Rational rho_max = rationalize(block_max / hop);
-    double factor = share_of(rho_min);
-    // The hops the smallest block completes: every block of the range up to c hops completes as
-    // many, and its share falls as it grows.
-    const int64_t hops_min = ceil_div(rho_min.m_numerator, rho_min.m_denominator);
-    if (rho_max.m_numerator <= hops_min * rho_max.m_denominator) { return factor; }
-    // Past that edge: the largest block, and the first block of the grid, c hops and one sample of
-    // the finest stream (hop H), c + 1/H hops, whose share (c + 1) H / (c H + 1) is computed in
-    // integers (a rationalised double would lose the 1/H step once c H nears 1e6). It lies in the
-    // range when c + 1/H is at most the largest block; every later block of the grid has a smaller
-    // share, from one stretch of blocks that complete as many hops to the next.
-    factor = std::max(factor, share_of(rho_max));
-    // The grid's blocks from the first past that edge to the last at or below the largest block, in
-    // units of 1/H hops: largest_share's walk, which stops at its first block here.
-    const auto finest = std::max<int64_t>(std::llround(finest_hop), 1);
-    const int64_t first = (hops_min * finest) + 1;
-    const int64_t last = rho_max.m_numerator * finest / rho_max.m_denominator;
-    if (first <= last) {
-        factor = std::max(factor,
-                          largest_share(first,
-                                        1,
-                                        last,
-                                        finest,
-                                        finest,
-                                        factor,
-                                        /*per_stretch=*/1.0,
-                                        /*per_call=*/0.0)
-                              .m_share);
-    }
-    return factor;
-}
-
 int64_t LatencyCalculator::most_hops_per_call(const capi::Derived& derived,
                                               const capi::HardContract& hard) {
     const double hop = anchor_hop(derived);
@@ -850,10 +716,7 @@ double LatencyCalculator::hybrid_driver_share(const capi::Derived& derived,
     if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 0.0; }
     // A call of c hops over a block of b hops: its last batch ends ceil(c / k) inference times and
     // one pickup after the call, a share of its own block's period.
-    return largest_hybrid_share(derived,
-                                hard,
-                                hop,
-                                finest_hop(derived),
+    return largest_hybrid_share(block_grid(derived, hard),
                                 static_cast<int64_t>(std::max<uint32_t>(parallel, 1)),
                                 hop_periods(derived, hard, time_ms),
                                 hop_periods(derived, hard, pickup_ms));

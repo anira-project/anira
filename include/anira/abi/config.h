@@ -475,9 +475,11 @@ ANIRA_API void ANIRA_CALL anira_tensor_spec_destroy(anira_tensor_spec* spec) ANI
  * edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
  * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here)
  * or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
- * host_block_max allows every smaller block (whole samples of the finest stream, unless
- * anira_contract_hard_set_host_block_quantum declares the quantum whose multiples lie
- * between them). A block need not be whole: a fractional block (for a model with no
+ * host_block_max allows the blocks between them on the range's quantum
+ * (anira_contract_hard_set_host_block_quantum: its multiples; without one, every whole
+ * anchor element, or every multiple of host_block_min where that is below one anchor
+ * element, so a host that may pass blocks below its announced minimum announces a
+ * smaller one). A block need not be whole: a fractional block (for a model with no
  * stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is
  * taken as the rational the latency calculation recovers from it (1e-6 relative,
  * denominator at most 2^20), and the host moves an element of a stream only once a whole
@@ -560,12 +562,15 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
  * (anira_contract_create_hard). With a quantum or without, under worker execution the
  * latency covers each block of the range held from call to call, and a sequence that
  * varies the block can need more (issue #228); inline, a varying sequence never misses.
- * 0, the default, declares none: the blocks between the ends are whole samples of the
- * finest stream (the stream of the largest hop), and the worker latency counts every
- * such block from one sample up. A fixed contract (host_block_min == host_block_max),
- * and two ends a relative 1e-6 apart, have one block whatever the quantum. Read at
- * prepare, which refuses a quantum whose blocks share no common denominator of at most
- * 2^31 per hop with the anchor's hop (ANIRA_ERROR_CONFIG). The contract file's
+ * 0, the default, declares none: the quantum is then one anchor element, or
+ * host_block_min where that is smaller (the blocks of a range from 1/2048 are its
+ * multiples), counted from host_block_min on every figure. Known limit: a host whose
+ * blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a
+ * control-rate frame, where 65/2048 occurs) is under-counted, which anira cannot detect:
+ * it declares its quantum. A fixed contract (host_block_min == host_block_max), and two
+ * ends a relative 1e-6 apart, have one block whatever the quantum. Read at prepare,
+ * which refuses a quantum whose blocks share no common denominator of at most 2^31 per
+ * hop with the anchor's hop (ANIRA_ERROR_CONFIG). The contract file's
  * "host_block_quantum".
  * @param contract A Hard contract.
  * @param host_block_quantum The quantum of the host block range, in Time-axis elements of the

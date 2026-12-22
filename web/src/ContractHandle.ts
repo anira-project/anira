@@ -28,7 +28,8 @@ export type HardContractOptions = {
    * multiples. For a range of fractional blocks: audio blocks of 1 to 512 samples on a
    * control-rate anchor at 1/2048 of the audio rate are `hostBlockMin: 1 / 2048`,
    * `hostBlockMax: 512 / 2048`, `hostBlockQuantum: 1 / 2048`. Left out (the default), none is
-   * declared and no setter is called: whole samples of the finest stream. A fixed block ignores
+   * declared and no setter is called: one anchor element, or `hostBlockMin` where that is smaller
+   * (a host with finer blocks declares them). A fixed block ignores
    * it.
    */
   hostBlockQuantum?: number

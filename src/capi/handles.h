@@ -134,8 +134,8 @@ struct HardContract {
     double m_host_block_max = 0.0;
     /// The quantum of the host block range, in elements of the anchor tensor
     /// (anira_contract_hard_set_host_block_quantum, the JSON key "host_block_quantum"): 0, the
-    /// default, declares none, and a range's blocks are whole samples of the finest stream; above
-    /// 0 they are the range's two ends and every multiple of the quantum between them
+    /// default, declares none: the quantum is one anchor element, or host_block_min where that is
+    /// smaller. A range's blocks are its two ends and every multiple of the quantum between them
     /// (LatencyCalculator::block_grid). A fixed contract's one block is what it is, whatever the
     /// quantum (host_block_quantum_refusal).
     double m_host_block_quantum = 0.0;
