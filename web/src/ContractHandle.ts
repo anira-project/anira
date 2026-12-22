@@ -142,10 +142,8 @@ export class ContractHandle {
   }
 
   /**
-   * Fetch and parse a `*.contract.json` (`anira_contract_from_json`). A download that fails on
-   * its way (a network error, a body cut short) or with 408, 429 or a 5xx is tried again, 4
-   * attempts in all, 0.5, 1 and 2 s apart, each retry a Warning record through anira's log; another status is
-   * final at once.
+   * Fetch and parse a `*.contract.json` (`anira_contract_from_json`). A download that fails is
+   * tried again as {@link download} says.
    */
   static async fromUrl(
     anira: WithAbi,

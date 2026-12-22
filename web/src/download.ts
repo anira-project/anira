@@ -1,12 +1,8 @@
 // Every download the package makes goes through here: a model config's and a contract's JSON
 // (`ModelConfig.fromUrl`, `ContractHandle.fromUrl`), the model files `ModelConfig` attaches, and
 // the ONNX Runtime Web engine's model (fetched in its init, or synchronously at a Worker's load).
-// An attempt that fails on its way (the request or the body read throws: a network error, a body
-// shorter than its Content-Length) or with a status a server answers for a passing condition (408,
-// 429, 5xx) is made again, 4 attempts in all, 0.5, 1 and 2 s apart; any other status (a 404) is
-// final at once. Each retry is one Warning record through anira's log (`logWarning`: the host's
-// sinks, `anira.setLogSink`, the platform sink unless a context's
-// ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK holds it off), never a console call of its own.
+// The retry policy is `download`'s; its numbers live here, in the user guides and in the
+// CHANGELOG, and the other TSDoc links to `download`.
 import type { AniraBindings } from './abi/bindings'
 import { anira_log_level } from './abi/enums'
 import { errorText } from './AniraError'
@@ -67,9 +63,15 @@ const retryDelay = (
 }
 
 /**
- * The bytes at `url`, read with `fetcher` (default `globalThis.fetch`) and tried again as the
- * file comment says, each retry warned through `warn` (`logWarning(abi)`). `label` starts every
- * message ("anira", "onnxruntime-web").
+ * The bytes at `url`, read with `fetcher` (default `globalThis.fetch`). An attempt that fails on
+ * its way (the request or the body read throws: a network error, a body shorter than its
+ * Content-Length) or with a status a server answers for a passing condition (408, 429, 5xx) is
+ * made again, 4 attempts in all, 0.5, 1 and 2 s apart (`DOWNLOAD_RETRY_DELAYS_MS`); any other
+ * status (a 404) is final at once. Each retry is one warning through `warn`: `logWarning(abi)`, a
+ * Warning record through anira's log (the host's sinks, `anira.setLogSink`, the platform sink
+ * unless a context's ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK holds it off), never a console call of
+ * its own. After the last attempt it throws an Error naming the URL, the number of attempts and
+ * the last cause (its `cause`). `label` starts every message ("anira", "onnxruntime-web").
  */
 export const download = async (
   url: string | URL,

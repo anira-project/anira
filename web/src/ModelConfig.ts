@@ -44,8 +44,8 @@ export type ModelConfigLoadOptions = {
    */
   fetchModel?: (entry: ModelEntry) => boolean
   /**
-   * The fetch the files are read with, each download tried again as `fromUrl` says; default
-   * `globalThis.fetch`.
+   * The fetch the files are read with, each download tried again as {@link download} says;
+   * default `globalThis.fetch`.
    */
   fetch?: Fetcher
 }
@@ -107,10 +107,8 @@ export class ModelConfig {
   }
 
   /**
-   * Fetch a `*.model.json` and its model files; relative paths resolve against `url`. Each
-   * download that fails on its way (a network error, a body cut short) or with 408, 429 or a 5xx
-   * is tried again, 4 attempts in all, 0.5, 1 and 2 s apart, each retry a Warning record through anira's log;
-   * another status (a 404) is final at once.
+   * Fetch a `*.model.json` and its model files; relative paths resolve against `url`. A download
+   * that fails is tried again as {@link download} says.
    */
   static async fromUrl(
     anira: WithAbi,
