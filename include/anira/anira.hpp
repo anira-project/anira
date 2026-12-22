@@ -12,19 +12,19 @@
  *
  * Scope at this pre-release: the configuration half (tensor specs, model, context and
  * contract configuration, job options) with their read-back (SpecView, the ModelConfig
- * getters, ContractHandle::hard()), the Context over the core, the pipeline half of section 6
- * (Pipeline: add_inference, add_processor, add_engine; PlanReport), the handler half of section 6
- * (InferenceHandler over anira/abi/handler.h: prepare returning the PlanReport, the Hard
- * entries and their _wait twins over Tensor, the Static pair, the latencies, reset, rt_error,
- * set_plan / get_plan, set_variant / set_backend, add_variant / remove_variant; InferenceThread
- * over anira/abi/thread.h; log_rt), the processors and the
- * custom engines of section 7 (Processor, Processor::Prepared, ProcessorContext and RingView over
+ * getters, ContractHandle::hard()), the Context over the core, the
+ * pipeline half of section 6 (Pipeline: add_inference, add_processor, add_engine; PlanReport), the
+ * handler half of section 6 (InferenceHandler over anira/abi/handler.h: prepare returning the
+ * PlanReport, the Hard entries and their _wait twins over Tensor, the Static pair, the latencies,
+ * reset, rt_error, set_plan / get_plan, set_variant / set_backend, add_variant / remove_variant;
+ * InferenceThread over anira/abi/thread.h; log_rt), the processors and the custom engines of
+ * section 7 (Processor, Processor::Prepared, ProcessorContext and RingView over
  * anira/abi/processor.h; Engine, Engine::Loaded, Engine::Prepared, EngineLoadInfo and
  * EngineContext over anira/abi/engine.h, added through Pipeline::add_engine; InitInfo and
  * PrepareInfo, the records both share, over
  * anira/abi/lifecycle.h) and the runtime tensor of section 1: Tensor and SyncToken, the C
- * structs of anira/abi/tensor.h with factories on them. The Async entries (submit, poll,
- * Ticket) arrive with the Async pump.
+ * structs of anira/abi/tensor.h with factories on them. The Async entries (submit, Ticket, end
+ * and close) arrive with the Async pump.
  *
  * Deviations from the architecture document, section 6 (stated here and on the docs page):
  * anira::JsonConfigLoader is not declared (use ModelConfig::from_file,
@@ -37,7 +37,7 @@
  * ContractHandle, JobOptionsHandle and the upgraded() queries are additions; set_model_bytes
  * chains (the document's returns void); add_model_bytes and set_model_bytes carry the
  * (release, ctx) pair of the C entry and have custom-engine twins; JobOptions has no
- * on_complete yet (it arrives with Ticket); a contract file loads into a ContractHandle,
+ * on_end yet (it arrives with Ticket); a contract file loads into a ContractHandle,
  * patched with hard_host_blocks and the other setters, which hard() reads back into a Hard;
  * Tensor has data(DType) beside data_f32, and from_host_planar / plane<T> for planar host
  * memory (typed by the element, which the document does not have); from_metal, from_iosurface,
@@ -1044,14 +1044,23 @@ struct Hard {
     std::optional<anira_edge_class> edge_cost{};
 };
 
-/// Jobs without a real-time deadline: the offline posture.
+/// Jobs without a real-time deadline: the offline posture. An Async contract is refused at
+/// prepare in this pre-release.
 struct Async {
-    std::optional<std::chrono::nanoseconds> deadline;  ///< absent = no deadline
+    /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
+    /// the contract file's "deadline_ms"); std::nullopt, the default, is none.
+    std::optional<std::chrono::nanoseconds> deadline;
+    /// What a job past its deadline does (the contract file's "on_late"): ANIRA_LATE_FINISH, the
+    /// default, runs it to its end; ANIRA_LATE_DROP cancels it at a chunk boundary or at
+    /// admission.
     anira_late_policy on_late = ANIRA_LATE_FINISH;
-    anira_priority priority = ANIRA_PRIORITY_AUTO;
-    uint32_t lanes = 0;
-    uint32_t max_in_flight = 0;
-    anira_delivery delivery = ANIRA_DELIVERY_POLLED;
+    /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
+    /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
+    /// handler runs on; a stateful handler runs one at a time.
+    uint32_t parallel = 0;
+    /// The most tickets the handler holds open, from submit to close (the contract file's
+    /// "max_tickets"): 0, the default, is auto, parallel + 1 under a deadline and 64 without.
+    uint32_t max_tickets = 0;
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
     std::optional<anira_edge_class> edge_cost{};
@@ -1063,7 +1072,9 @@ using Contract = std::variant<Hard, Async>;
 struct JobOptions {
     std::vector<int64_t> head_trim;
     bool tail_flush = true;
-    anira_pad_policy below_min = ANIRA_PAD_REJECT;
+    /// What a job whose extent is no legal window does (anira_job_options_set_pad):
+    /// ANIRA_PAD_REJECT, the default, refuses it at submit; ANIRA_PAD_ZEROS pads it with zeros.
+    anira_pad_policy pad = ANIRA_PAD_REJECT;
 };
 
 // NOLINTEND(readability-identifier-naming)
@@ -1138,10 +1149,8 @@ inline anira_contract* mint(const Async& async) {
               "anira_contract_async_set_deadline");
         check(anira_contract_async_set_policy(contract,
                                               async.on_late,
-                                              async.priority,
-                                              async.lanes,
-                                              async.max_in_flight,
-                                              async.delivery),
+                                              async.parallel,
+                                              async.max_tickets),
               "anira_contract_async_set_policy");
         check(anira_contract_set_edge_cost(contract, async.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
@@ -1349,7 +1358,9 @@ public:
                       "anira_contract_hard_set_variant_state");
         return *this;
     }
-    /// The per-job deadline of an Async contract; nullopt = none.
+    /// The per-job deadline of an Async contract (anira_contract_async_set_deadline; see
+    /// Async::deadline); std::nullopt = none. @throws Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard
+    /// handle.
     ContractHandle& async_deadline(std::optional<std::chrono::nanoseconds> deadline) {
         detail::check(
             anira_contract_async_set_deadline(m_contract,
@@ -1357,17 +1368,14 @@ public:
             "anira_contract_async_set_deadline");
         return *this;
     }
+    /// The scheduling policy of an Async contract (anira_contract_async_set_policy): the late
+    /// policy, parallel and max_tickets, 0 for auto (see Async::parallel and
+    /// Async::max_tickets). @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for an on_late
+    /// anira_late_policy does not name, Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
     ContractHandle& async_policy(anira_late_policy on_late,
-                                 anira_priority priority,
-                                 uint32_t lanes,
-                                 uint32_t max_in_flight,
-                                 anira_delivery delivery) {
-        detail::check(anira_contract_async_set_policy(m_contract,
-                                                      on_late,
-                                                      priority,
-                                                      lanes,
-                                                      max_in_flight,
-                                                      delivery),
+                                 uint32_t parallel,
+                                 uint32_t max_tickets) {
+        detail::check(anira_contract_async_set_policy(m_contract, on_late, parallel, max_tickets),
                       "anira_contract_async_set_policy");
         return *this;
     }
@@ -4592,8 +4600,8 @@ public:
             }
             detail::check(anira_job_options_set_tail_flush(m_options, options.tail_flush ? 1u : 0u),
                           "anira_job_options_set_tail_flush");
-            detail::check(anira_job_options_set_below_min(m_options, options.below_min),
-                          "anira_job_options_set_below_min");
+            detail::check(anira_job_options_set_pad(m_options, options.pad),
+                          "anira_job_options_set_pad");
         } catch (...) {
             anira_job_options_destroy(m_options);
             throw;

@@ -192,15 +192,6 @@ const std::array<std::pair<const char*, anira_late_policy>, 2> k_late{{
     {"finish", ANIRA_LATE_FINISH},
     {"drop", ANIRA_LATE_DROP},
 }};
-const std::array<std::pair<const char*, anira_priority>, 3> k_priorities{{
-    {"auto", ANIRA_PRIORITY_AUTO},
-    {"interactive", ANIRA_PRIORITY_INTERACTIVE},
-    {"batch", ANIRA_PRIORITY_BATCH},
-}};
-const std::array<std::pair<const char*, anira_delivery>, 2> k_deliveries{{
-    {"polled", ANIRA_DELIVERY_POLLED},
-    {"immediate", ANIRA_DELIVERY_IMMEDIATE},
-}};
 const std::array<std::pair<const char*, anira_gl_threads>, 2> k_gl_threads{{
     {"caller_thread", ANIRA_GL_CALLER_THREAD},
     {"shared_context", ANIRA_GL_SHARED_CONTEXT},
@@ -863,17 +854,15 @@ void load_async_v3(const Json& node,
     for (const auto& [key, value] : node.items()) {
         const std::string key_path = child(path, key.c_str());
         if (key == "deadline_ms") {
+            // Finite, as the setter wants it: JSON has no NaN or infinity, and the parser refuses
+            // a number that overflows.
             async_part.m_deadline_ms = require_number(value, key_path);
         } else if (key == "on_late") {
             async_part.m_on_late = vocabulary(value, key_path, k_late);
-        } else if (key == "priority") {
-            async_part.m_priority = vocabulary(value, key_path, k_priorities);
-        } else if (key == "lanes") {
-            async_part.m_lanes = require_u32(value, key_path);
-        } else if (key == "max_in_flight") {
-            async_part.m_max_in_flight = require_u32(value, key_path);
-        } else if (key == "delivery") {
-            async_part.m_delivery = vocabulary(value, key_path, k_deliveries);
+        } else if (key == "parallel") {
+            async_part.m_parallel = require_u32(value, key_path);
+        } else if (key == "max_tickets") {
+            async_part.m_max_tickets = require_u32(value, key_path);
         } else {
             fail_json(key_path, "unknown async contract key");
         }

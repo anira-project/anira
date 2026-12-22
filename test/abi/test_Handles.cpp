@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -908,33 +909,30 @@ TEST(AbiContract, HardAndAsyncGateTheirSetters) {
               ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(hard->hard()->m_latencies.size(), 2u);
     EXPECT_EQ(anira_contract_async_set_deadline(hard, 10.0), ANIRA_ERROR_WRONG_CONTRACT);
-    EXPECT_EQ(anira_contract_async_set_policy(hard,
-                                              ANIRA_LATE_DROP,
-                                              ANIRA_PRIORITY_AUTO,
-                                              0,
-                                              0,
-                                              ANIRA_DELIVERY_POLLED),
+    EXPECT_EQ(anira_contract_async_set_policy(hard, ANIRA_LATE_DROP, 0, 0),
               ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_hard_set_budget(async_contract, ANIRA_BUDGET_EXPLICIT, 1.0),
               ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_hard_set_host_blocks(async_contract, 1, 1, 1.0),
               ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_async_set_deadline(async_contract, 10.0), ANIRA_OK);
-    EXPECT_EQ(anira_contract_async_set_policy(async_contract,
-                                              ANIRA_LATE_DROP,
-                                              ANIRA_PRIORITY_INTERACTIVE,
-                                              2,
-                                              3,
-                                              ANIRA_DELIVERY_IMMEDIATE),
-              ANIRA_OK);
-    EXPECT_EQ(async_contract->asynchronous()->m_lanes, 2u);
-    EXPECT_EQ(anira_contract_async_set_policy(async_contract,
-                                              bad_enum<anira_late_policy>(5),
-                                              ANIRA_PRIORITY_AUTO,
-                                              0,
-                                              0,
-                                              ANIRA_DELIVERY_POLLED),
+    // A NaN or an infinite deadline is refused and leaves the stored one.
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract, std::nan("")),
               ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract, HUGE_VAL),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_deadline(async_contract, -HUGE_VAL),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_deadline(nullptr, 10.0), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_contract->asynchronous()->m_deadline_ms, 10.0);
+    EXPECT_EQ(anira_contract_async_set_policy(async_contract, ANIRA_LATE_DROP, 2, 3), ANIRA_OK);
+    EXPECT_EQ(async_contract->asynchronous()->m_parallel, 2u);
+    EXPECT_EQ(async_contract->asynchronous()->m_max_tickets, 3u);
+    EXPECT_EQ(anira_contract_async_set_policy(async_contract, bad_enum<anira_late_policy>(5), 0, 0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_policy(nullptr, ANIRA_LATE_DROP, 0, 0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_contract->asynchronous()->m_parallel, 2u) << "a refusal leaves the policy";
     EXPECT_EQ(anira_contract_set_edge_cost(async_contract, ANIRA_EDGE_ZERO_COPY), ANIRA_OK);
     EXPECT_EQ(anira_contract_set_edge_cost(hard, bad_enum<anira_edge_class>(4)),
               ANIRA_ERROR_INVALID_ARGUMENT);
@@ -1157,9 +1155,12 @@ TEST(AbiJobOptions, ScalarsAndBorrowedExtensions) {
     EXPECT_EQ(anira_job_options_set_head_trim(options, 1, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_job_options_set_tail_flush(options, 0), ANIRA_OK);
     EXPECT_FALSE(options->m_tail_flush);
-    EXPECT_EQ(anira_job_options_set_below_min(options, ANIRA_PAD_ZEROS), ANIRA_OK);
-    EXPECT_EQ(anira_job_options_set_below_min(options, bad_enum<anira_pad_policy>(2)),
+    EXPECT_EQ(options->m_pad, ANIRA_PAD_REJECT) << "the default";
+    EXPECT_EQ(anira_job_options_set_pad(options, ANIRA_PAD_ZEROS), ANIRA_OK);
+    EXPECT_EQ(anira_job_options_set_pad(options, bad_enum<anira_pad_policy>(2)),
               ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(options->m_pad, ANIRA_PAD_ZEROS) << "a refusal leaves the policy";
+    EXPECT_EQ(anira_job_options_set_pad(nullptr, ANIRA_PAD_ZEROS), ANIRA_ERROR_INVALID_ARGUMENT);
     const anira_ext_entry first = ANIRA_EXT_ENTRY_INIT;
     const anira_ext_entry second = ANIRA_EXT_ENTRY_INIT;
     EXPECT_EQ(anira_job_options_set_ext(options, &first.header), ANIRA_OK);
@@ -1247,26 +1248,8 @@ TEST(AbiEnums, TheContractRefusesANegativeValue) {
             << value;
         EXPECT_EQ(anira_contract_async_set_policy(async_contract,
                                                   bad_enum<anira_late_policy>(value),
-                                                  ANIRA_PRIORITY_AUTO,
                                                   0,
-                                                  0,
-                                                  ANIRA_DELIVERY_POLLED),
-                  ANIRA_ERROR_INVALID_ARGUMENT)
-            << value;
-        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
-                                                  ANIRA_LATE_FINISH,
-                                                  bad_enum<anira_priority>(value),
-                                                  0,
-                                                  0,
-                                                  ANIRA_DELIVERY_POLLED),
-                  ANIRA_ERROR_INVALID_ARGUMENT)
-            << value;
-        EXPECT_EQ(anira_contract_async_set_policy(async_contract,
-                                                  ANIRA_LATE_FINISH,
-                                                  ANIRA_PRIORITY_AUTO,
-                                                  0,
-                                                  0,
-                                                  bad_enum<anira_delivery>(value)),
+                                                  0),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
         EXPECT_EQ(anira_contract_set_edge_cost(hard, bad_enum<anira_edge_class>(value)),
@@ -1385,7 +1368,7 @@ TEST(AbiEnums, TheJobOptionsRefuseANegativeValue) {
     anira_error err = ANIRA_ERROR_INIT;
     ASSERT_EQ(anira_job_options_create(&options, &err), ANIRA_OK);
     for (const int value : k_negative) {
-        EXPECT_EQ(anira_job_options_set_below_min(options, bad_enum<anira_pad_policy>(value)),
+        EXPECT_EQ(anira_job_options_set_pad(options, bad_enum<anira_pad_policy>(value)),
                   ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
     }

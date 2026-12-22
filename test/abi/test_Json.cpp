@@ -550,6 +550,8 @@ TEST(AbiJsonContract, HardAndAsyncFiles) {
     EXPECT_EQ(anira_contract_get_kind(async_contract), ANIRA_CONTRACT_ASYNC);
     EXPECT_DOUBLE_EQ(async_contract->asynchronous()->m_deadline_ms, 33.3);
     EXPECT_EQ(async_contract->asynchronous()->m_on_late, ANIRA_LATE_DROP);
+    EXPECT_EQ(async_contract->asynchronous()->m_parallel, 2u);
+    EXPECT_EQ(async_contract->asynchronous()->m_max_tickets, 3u);
     EXPECT_EQ(async_contract->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
     anira_contract_destroy(async_contract);
 
@@ -816,7 +818,14 @@ TEST(AbiJsonContract, Rejections) {
          "host_block_step 512 exceeds the width of the range 1 to 512"},
         {R"({"hard": {"host_block_step": -1}})", "host_block_step -1 must be finite and > 0"},
         {R"({"hard": {"host_block_step": "1/2048"}})", "hard.host_block_step"},
-        {R"({"async": {"lanes": "two"}})", "async.lanes"},
+        {R"({"async": {"parallel": "two"}})", "async.parallel"},
+        {R"({"async": {"max_tickets": -1}})", "async.max_tickets"},
+        {R"({"async": {"deadline_ms": "soon"}})", "async.deadline_ms"},
+        // The names before the decided ones are unknown keys.
+        {R"({"async": {"lanes": 2}})", "async.lanes"},
+        {R"({"async": {"max_in_flight": 2}})", "async.max_in_flight"},
+        {R"({"async": {"priority": "auto"}})", "async.priority"},
+        {R"({"async": {"delivery": "polled"}})", "async.delivery"},
         {R"({"async": {"deadline_ms": 1, "colour": 2}})", "async.colour"},
     };
     for (const auto& [text, fragment] : cases) {

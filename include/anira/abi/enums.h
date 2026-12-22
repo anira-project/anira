@@ -771,33 +771,6 @@ typedef enum anira_late_policy {
 } anira_late_policy;
 
 /**
- * @brief Scheduling priority of Async jobs.
- */
-#ifdef __cplusplus
-typedef enum anira_priority : int32_t {
-#else
-typedef enum anira_priority {
-#endif
-    ANIRA_PRIORITY_AUTO = 0,  /**< INTERACTIVE iff a deadline is set, else BATCH (default). */
-    ANIRA_PRIORITY_INTERACTIVE = 1,  /**< Interactive. */
-    ANIRA_PRIORITY_BATCH = 2,  /**< Batch. */
-    ANIRA_PRIORITY_FORCE32 = 0x7fffffff
-} anira_priority;
-
-/**
- * @brief Where an Async completion callback runs.
- */
-#ifdef __cplusplus
-typedef enum anira_delivery : int32_t {
-#else
-typedef enum anira_delivery {
-#endif
-    ANIRA_DELIVERY_POLLED = 0,  /**< In the caller of anira_handler_poll / ticket_wait (default). */
-    ANIRA_DELIVERY_IMMEDIATE = 1,  /**< On the inference thread. */
-    ANIRA_DELIVERY_FORCE32 = 0x7fffffff
-} anira_delivery;
-
-/**
  * @brief timeout_ms sentinel of the _wait twins: wait without limit, and for every inference in
  * flight, the call's own included (the v2 set_non_realtime behaviour).
  */
@@ -1085,8 +1058,9 @@ typedef enum anira_model_state {
 #endif
     ANIRA_MODEL_STATELESS = 0,  /**< Stateless (default). */
     /**
-     * Stateful: session-exclusive, lanes forced to 1; the v2 session_exclusive_processor. A
-     * model with a declared state pair (ANIRA_ROLE_STATE) runs this way whatever it says here.
+     * Stateful: session-exclusive, one inference at a time (an Async contract's parallel is 1);
+     * the v2 session_exclusive_processor. A model with a declared state pair (ANIRA_ROLE_STATE)
+     * runs this way whatever it says here.
      */
     ANIRA_MODEL_STATEFUL = 1,
     ANIRA_MODEL_STATE_FORCE32 = 0x7fffffff
@@ -1117,18 +1091,30 @@ typedef enum anira_bytes_ownership {
 #define ANIRA_AXIS_INSERT 0xffffffffu
 
 /**
- * @brief The state of an Async job.
+ * @brief The state of an Async job: PENDING from its submit until anira ends it, then one of
+ * the four end states, which is final (the job has ended: its outputs are written and
+ * anira no longer touches the host's memory).
  */
 #ifdef __cplusplus
 typedef enum anira_ticket_status : int32_t {
 #else
 typedef enum anira_ticket_status {
 #endif
-    ANIRA_TICKET_PENDING = 0,  /**< Not yet terminal. */
-    ANIRA_TICKET_MET = 1,  /**< Completed within the deadline. */
-    ANIRA_TICKET_LATE = 2,  /**< Completed past the deadline. */
-    ANIRA_TICKET_DROPPED = 3,  /**< Cancelled by the late policy. */
-    ANIRA_TICKET_FAILED = 4,  /**< Failed; anira_handler_ticket_error has the reason. */
+    ANIRA_TICKET_PENDING = 0,  /**< Submitted, not ended. */
+    ANIRA_TICKET_DONE = 1,  /**< Completed, within its deadline or without one. */
+    ANIRA_TICKET_LATE = 2,  /**< Completed past its deadline, under ANIRA_LATE_FINISH. */
+    /**
+     * Cancelled before it completed: by ANIRA_LATE_DROP at a chunk boundary or at admission
+     * (ANIRA_ERROR_DEADLINE), by the host's anira_handler_ticket_cancel, by the removal of its
+     * variant (ANIRA_ERROR_NOT_FOUND), or by a prepare or destroy of the handler with the job
+     * outstanding (ANIRA_ERROR_INVALID_STATE); anira_handler_ticket_error has the reason.
+     */
+    ANIRA_TICKET_CANCELLED = 3,
+    /**
+     * Failed: a processor phase, the engine or a refusal at run time;
+     * anira_handler_ticket_error has the reason.
+     */
+    ANIRA_TICKET_FAILED = 4,
     ANIRA_TICKET_STATUS_FORCE32 = 0x7fffffff
 } anira_ticket_status;
 

@@ -116,10 +116,10 @@ anira_inference_thread_start
 anira_inference_thread_stop
 anira_job_options_create
 anira_job_options_destroy
-anira_job_options_set_below_min
 anira_job_options_set_ext
 anira_job_options_set_ext_json
 anira_job_options_set_head_trim
+anira_job_options_set_pad
 anira_job_options_set_tail_flush
 anira_log
 anira_log_rt

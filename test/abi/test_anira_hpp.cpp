@@ -544,10 +544,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     const anira::Async with_deadline{
         .deadline = std::chrono::milliseconds{5},
         .on_late = ANIRA_LATE_DROP,
-        .priority = ANIRA_PRIORITY_INTERACTIVE,
-        .lanes = 2,
-        .max_in_flight = 4,
-        .delivery = ANIRA_DELIVERY_IMMEDIATE,
+        .parallel = 2,
+        .max_tickets = 4,
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
     };
     const ContractHandle handle(with_deadline);
@@ -556,10 +554,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     ASSERT_NE(fields, nullptr);
     EXPECT_DOUBLE_EQ(fields->m_deadline_ms, 5.0);
     EXPECT_EQ(fields->m_on_late, ANIRA_LATE_DROP);
-    EXPECT_EQ(fields->m_priority, ANIRA_PRIORITY_INTERACTIVE);
-    EXPECT_EQ(fields->m_lanes, 2u);
-    EXPECT_EQ(fields->m_max_in_flight, 4u);
-    EXPECT_EQ(fields->m_delivery, ANIRA_DELIVERY_IMMEDIATE);
+    EXPECT_EQ(fields->m_parallel, 2u);
+    EXPECT_EQ(fields->m_max_tickets, 4u);
     EXPECT_EQ(handle.native()->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
 
     const ContractHandle offline{anira::Async{}};
@@ -568,8 +564,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     ASSERT_NE(none, nullptr);
     EXPECT_DOUBLE_EQ(none->m_deadline_ms, -1.0) << "no deadline: the offline posture";
     EXPECT_EQ(none->m_on_late, ANIRA_LATE_FINISH);
-    EXPECT_EQ(none->m_priority, ANIRA_PRIORITY_AUTO);
-    EXPECT_EQ(none->m_delivery, ANIRA_DELIVERY_POLLED);
+    EXPECT_EQ(none->m_parallel, 0u) << "auto";
+    EXPECT_EQ(none->m_max_tickets, 0u) << "auto";
 
     const ContractHandle variant{
         anira::Contract{anira::Async{.deadline = std::chrono::microseconds{33300}}}};
@@ -663,14 +659,14 @@ TEST(AbiCxx, JobOptionsHandleLandsTheAggregate) {
     const JobOptionsHandle defaults;
     EXPECT_TRUE(defaults.native()->m_head_trim.empty());
     EXPECT_TRUE(defaults.native()->m_tail_flush);
-    EXPECT_EQ(defaults.native()->m_below_min, ANIRA_PAD_REJECT);
+    EXPECT_EQ(defaults.native()->m_pad, ANIRA_PAD_REJECT);
 
     const JobOptionsHandle options(
-        anira::JobOptions{.head_trim = {1, 2}, .tail_flush = false, .below_min = ANIRA_PAD_ZEROS});
+        anira::JobOptions{.head_trim = {1, 2}, .tail_flush = false, .pad = ANIRA_PAD_ZEROS});
     const anira_job_options& fields = *options.native();
     EXPECT_EQ(fields.m_head_trim, (std::vector<int64_t>{1, 2}));
     EXPECT_FALSE(fields.m_tail_flush);
-    EXPECT_EQ(fields.m_below_min, ANIRA_PAD_ZEROS);
+    EXPECT_EQ(fields.m_pad, ANIRA_PAD_ZEROS);
     EXPECT_TRUE(fields.m_borrowed_ext.empty());
 
     const Thrown below = thrown_by([] { JobOptionsHandle(anira::JobOptions{.head_trim = {-2}}); });
@@ -904,21 +900,27 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     EXPECT_EQ(fields->m_budget, ANIRA_BUDGET_MEASURED);
 
     ContractHandle async(anira::Async{});
-    async.async_deadline(std::chrono::milliseconds(3))
-        .async_policy(ANIRA_LATE_DROP, ANIRA_PRIORITY_BATCH, 2, 4, ANIRA_DELIVERY_IMMEDIATE);
+    async.async_deadline(std::chrono::milliseconds(3)).async_policy(ANIRA_LATE_DROP, 2, 4);
     const anira::capi::AsyncContract* async_fields = async.native()->asynchronous();
     ASSERT_NE(async_fields, nullptr);
     EXPECT_DOUBLE_EQ(async_fields->m_deadline_ms, 3.0);
     EXPECT_EQ(async_fields->m_on_late, ANIRA_LATE_DROP);
-    EXPECT_EQ(async_fields->m_priority, ANIRA_PRIORITY_BATCH);
-    EXPECT_EQ(async_fields->m_lanes, 2u);
-    EXPECT_EQ(async_fields->m_max_in_flight, 4u);
-    EXPECT_EQ(async_fields->m_delivery, ANIRA_DELIVERY_IMMEDIATE);
+    EXPECT_EQ(async_fields->m_parallel, 2u);
+    EXPECT_EQ(async_fields->m_max_tickets, 4u);
     async.async_deadline(std::nullopt);
     EXPECT_DOUBLE_EQ(async_fields->m_deadline_ms, -1.0);
     const Thrown wrong = thrown_by([&] { async.hard_warmup(ANIRA_WARMUP_NONE); });
     EXPECT_TRUE(wrong.m_thrown);
     EXPECT_EQ(wrong.m_status, ANIRA_ERROR_WRONG_CONTRACT);
+    // The Async setters on a Hard handle are the reverse.
+    const Thrown wrong_policy = thrown_by([&] { hard.async_policy(ANIRA_LATE_FINISH, 0, 0); });
+    EXPECT_TRUE(wrong_policy.m_thrown);
+    EXPECT_EQ(wrong_policy.m_status, ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_NE(wrong_policy.m_what.find("anira_contract_async_set_policy"), std::string::npos)
+        << wrong_policy.m_what;
+    const Thrown wrong_deadline =
+        thrown_by([&] { hard.async_deadline(std::chrono::milliseconds(3)); });
+    EXPECT_EQ(wrong_deadline.m_status, ANIRA_ERROR_WRONG_CONTRACT);
 }
 
 TEST(AbiCxx, HardRingDtypeLandsInTheHandle) {
@@ -1346,7 +1348,7 @@ enum class PrepareMode : uint8_t {
     ThrowRuntimeError,
     ThrowInt,
     ThrowBadAlloc,
-    ThrowBudget,
+    ThrowDeadline,
     ReturnNull
 };
 
@@ -1507,7 +1509,8 @@ public:
             case PrepareMode::ThrowInt:
                 throw 7;  // no std::exception: what the trampoline must survive too
             case PrepareMode::ThrowBadAlloc: throw std::bad_alloc();
-            case PrepareMode::ThrowBudget: throw anira::Error(ANIRA_ERROR_BUDGET, "over budget");
+            case PrepareMode::ThrowDeadline:
+                throw anira::Error(ANIRA_ERROR_DEADLINE, "past the deadline");
             case PrepareMode::ReturnNull: return nullptr;
             case PrepareMode::Ok: break;
         }
@@ -1855,8 +1858,8 @@ TEST(AbiCxx, AThrowingProcessorPrepareFailsTheHandlersPrepare) {
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
     processor->m_mode = PrepareMode::ThrowInt;
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
-    processor->m_mode = PrepareMode::ThrowBudget;
-    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_BUDGET);
+    processor->m_mode = PrepareMode::ThrowDeadline;
+    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_DEADLINE);
     processor->m_mode = PrepareMode::ReturnNull;
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
     EXPECT_NE(std::string_view(handler.m_err.message).find("the processor refused prepare"),
@@ -2476,7 +2479,8 @@ public:
             case PrepareMode::ThrowInt:
                 throw 7;  // no std::exception: what the trampoline must survive too
             case PrepareMode::ThrowBadAlloc: throw std::bad_alloc();
-            case PrepareMode::ThrowBudget: throw anira::Error(ANIRA_ERROR_BUDGET, "over budget");
+            case PrepareMode::ThrowDeadline:
+                throw anira::Error(ANIRA_ERROR_DEADLINE, "past the deadline");
             case PrepareMode::ReturnNull: return true;
             case PrepareMode::Ok: break;
         }
@@ -2775,8 +2779,8 @@ TEST(AbiCxx, AThrowingEngineLoadOrPrepareFailsTheHandlersPrepare) {
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
         engine->m_mode = PrepareMode::ThrowBadAlloc;
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_OUT_OF_MEMORY);
-        engine->m_mode = PrepareMode::ThrowBudget;
-        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_BUDGET);
+        engine->m_mode = PrepareMode::ThrowDeadline;
+        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_DEADLINE);
         engine->m_mode = PrepareMode::ReturnNull;
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
         EXPECT_NE(std::string_view(handler.m_err.message).find(refused), std::string_view::npos)

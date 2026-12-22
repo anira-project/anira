@@ -61,12 +61,6 @@ bool valid_variant_state(anira_variant_state state) {
 bool valid_late_policy(anira_late_policy policy) {
     return policy == ANIRA_LATE_FINISH || policy == ANIRA_LATE_DROP;
 }
-bool valid_priority(anira_priority priority) {
-    return priority >= ANIRA_PRIORITY_AUTO && priority <= ANIRA_PRIORITY_BATCH;
-}
-bool valid_delivery(anira_delivery delivery) {
-    return delivery == ANIRA_DELIVERY_POLLED || delivery == ANIRA_DELIVERY_IMMEDIATE;
-}
 bool valid_domain(anira_domain domain) {
     return domain >= ANIRA_DOMAIN_HOST && domain <= ANIRA_DOMAIN_FRAME;
 }
@@ -554,28 +548,23 @@ anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contract* contra
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::AsyncContract* async_part = contract->asynchronous();
     if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    // A NaN or an infinity is no deadline a read-back could mint again.
+    if (!std::isfinite(deadline_ms)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     async_part->m_deadline_ms = deadline_ms;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
 anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract* contract,
                                                         anira_late_policy on_late,
-                                                        anira_priority priority,
-                                                        uint32_t lanes,
-                                                        uint32_t max_in_flight,
-                                                        anira_delivery delivery) ANIRA_NOEXCEPT
-    try {
+                                                        uint32_t parallel,
+                                                        uint32_t max_tickets) ANIRA_NOEXCEPT try {
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::AsyncContract* async_part = contract->asynchronous();
     if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    if (!valid_late_policy(on_late) || !valid_priority(priority) || !valid_delivery(delivery)) {
-        return ANIRA_ERROR_INVALID_ARGUMENT;
-    }
+    if (!valid_late_policy(on_late)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     async_part->m_on_late = on_late;
-    async_part->m_priority = priority;
-    async_part->m_lanes = lanes;
-    async_part->m_max_in_flight = max_in_flight;
-    async_part->m_delivery = delivery;
+    async_part->m_parallel = parallel;
+    async_part->m_max_tickets = max_tickets;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1241,11 +1230,10 @@ anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_options* opti
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_job_options_set_below_min(anira_job_options* options,
-                                                        anira_pad_policy policy) ANIRA_NOEXCEPT
-    try {
+anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* options,
+                                                  anira_pad_policy policy) ANIRA_NOEXCEPT try {
     if (options == nullptr || !valid_pad_policy(policy)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    options->m_below_min = policy;
+    options->m_pad = policy;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
