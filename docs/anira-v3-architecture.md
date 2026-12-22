@@ -846,7 +846,7 @@ typedef struct anira_plan_info { uint32_t struct_size; uint32_t variant; uint32_
                                  double before_inference_ms; double after_inference_ms; uint32_t hook_source; uint32_t execution;
                                  double pickup_margin_ms; } anira_plan_info;   /* 136 bytes on LP64 and wasm32 */
                                  /* engine_id: NULL for a built-in engine, the custom engine's id beside ANIRA_ENGINE_CUSTOM; provider_id likewise beside ANIRA_PROVIDER_CUSTOM;
-                                    engine_flags: a custom engine's ANIRA_ENGINE_FLAG_*; budget_ms is the budget of that one plan (the contract's explicit figure, or
+                                    engine_flags: the engine's ANIRA_ENGINE_FLAG_* (a custom engine's descriptor's, a built-in engine's own); budget_ms is the budget of that one plan (the contract's explicit figure, or
                                     what the warm-up pass measured under a measured budget; the tail fields from warmup_iterations to rt_verdict say how,
                                     section 3), and the contract's Hard promise is the worst case across every plan (section 7); the tail field
                                     state is an anira_plan_state: ANIRA_PLAN_READY, or ANIRA_PLAN_REMOVED for a plan of a variant anira_handler_remove_variant

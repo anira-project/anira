@@ -201,8 +201,10 @@ four inferences; under an explicit budget the timings are only reported.
   ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10 s (a hang
   guard). An inference of the pass that fails fails the prepare with ``ANIRA_ERROR_ENGINE`` naming
   the plan. A Hard prepare never returns ``ANIRA_ERROR_BUDGET`` (the Async contract's). Apart from
-  the pass, every executor of a built-in engine runs one inference over its own scratch when it is
-  made (at load, or at an exclusive handler's prepare).
+  the pass, every executor of a built-in engine warms up over its own scratch when it is made (at
+  load, or at an exclusive handler's prepare): one inference at the template's extents (two for
+  LibTorch, whose graph executor profiles a method's first call and optimises at its second),
+  and one more at the smallest extents for a model whose calls vary in length.
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass
 measured, under either budget kind, keyed like its pool of loaded models (the engine, the provider
