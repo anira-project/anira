@@ -1507,9 +1507,7 @@ public:
     /// @throws Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle,
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty one.
     Async async() const {
-        if (m_contract == nullptr) {
-            throw Error(ANIRA_ERROR_INVALID_ARGUMENT, "anira_contract_async_deadline");
-        }
+        // An empty handle is the getter's INVALID_ARGUMENT, thrown by the first check.
         double deadline_ms = -1.0;
         detail::check(anira_contract_async_deadline(m_contract, &deadline_ms),
                       "anira_contract_async_deadline");
