@@ -264,6 +264,16 @@ using Clock = std::chrono::steady_clock;
 /// A hop of 512 samples at 50 Hz lasts 10.24 s: a ratio's deadline a passing run never reaches.
 constexpr double k_slow_rate = 50.0;
 
+/// Whether every chunk the session formed is done: its completion word set, or the struct free
+/// again. The gate's call count alone does not say so: GateEngine counts at the end of its own
+/// body, before anira marks the chunk done, so a call made once the count is reached can find its
+/// predecessor's chunk still unfinished (under ThreadSanitizer's slowdown, a miss).
+bool chunks_done(const anira::SessionElement& session) {
+    return std::ranges::all_of(session.m_struct_pool, [](const auto& chunk) {
+        return chunk->m_free.load() || chunk->m_completion.done();
+    });
+}
+
 /// One combination: the context's strategy, then the contract's driver_wait.
 struct Combination {
     anira_wait_strategy m_context;
@@ -532,10 +542,11 @@ TEST_P(DriverWaitCombination, TheNonWaitingPathCallsNoSemaphore) {
     ASSERT_TRUE(rig.m_fresh);
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), k_block) << "one block at ratio 0";
-    // Each call's inference is done before the next call (no hop is dropped for a struct).
+    // Each call's inference is done before the next call (no hop is dropped for a struct): the
+    // gate counted it, and anira marked its chunk done.
     const auto settled = [&rig](int calls) {
         const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
-        while (rig.m_gate.m_calls.load() < calls) {
+        while (rig.m_gate.m_calls.load() < calls || !chunks_done(*rig.m_session)) {
             if (Clock::now() > deadline) { return false; }
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
@@ -911,9 +922,12 @@ TEST_P(HybridDriverWaitCombination, TheNonWaitingPathCallsNoSemaphore) {
         const Block result = process(rig.h(), hybrid_block(index), std::nullopt);
         EXPECT_EQ(result.m_status, ANIRA_OK) << index;
         if (index > 1) { EXPECT_EQ(result.m_out, hybrid_block(index - 1)) << index; }
-        // Each call's chunks are done before the next call (nothing races the next block).
+        // Each call's chunks are done before the next call (nothing races the next block): the
+        // gate counted them, and anira marked them done.
         const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
-        while (rig.m_gate.m_calls.load() < static_cast<int>(4 * index) && Clock::now() < deadline) {
+        while ((rig.m_gate.m_calls.load() < static_cast<int>(4 * index) ||
+                !chunks_done(*rig.m_session)) &&
+               Clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
