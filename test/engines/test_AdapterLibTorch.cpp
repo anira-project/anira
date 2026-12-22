@@ -450,9 +450,9 @@ TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
 
 // An output descriptor the adapter cannot take (another dtype than the record's, no memory) fails
 // the call with ANIRA_ERROR_INVALID_ARGUMENT: nothing is copied into it and no copy is counted. The
-// descriptor is checked before the method's result: a call whose result does not fit either (an
-// input of 512 beside an output of 4096) is the descriptor's refusal, not ANIRA_ERROR_ENGINE. The
-// same session then takes an output it can, with one copy.
+// descriptor is taken before the result's dtype and size are checked: a call whose result does not
+// fit either (an input of 512 beside an output of 4096) is the descriptor's refusal, not
+// ANIRA_ERROR_ENGINE. The same session then takes an output it can, with one copy.
 TEST(AdapterLibTorch, AnOutputDescriptorTheAdapterCannotTakeFailsTheCall) {
     const anira_test::OwnExecutorSession session(
         anira_test::variant_gain_double_record(ANIRA_ENGINE_LIBTORCH,

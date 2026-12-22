@@ -342,7 +342,9 @@ c10::IValue Instance::execute(const anira_engine_ctx& ctx) {
     for (size_t slot = 0; slot < m_argument_of_slot.size(); ++slot) {
         const CallSlot::Memory memory = m_input_slots[slot].memory_of(ctx.inputs[slot]);
         m_inputs[m_argument_of_slot[slot]] =
-            torch::from_blob(memory.m_data, c10::IntArrayRef(memory.m_dims), m_input_options[slot]);
+            torch::from_blob(memory.m_data,
+                             c10::IntArrayRef(memory.m_dims.data(), memory.m_dims.size()),
+                             m_input_options[slot]);
     }
     if (!m_method.has_value()) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
@@ -385,7 +387,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
                                   ": the method returned a " +
                                   std::string(c10::toString(tensor.scalar_type())) + " tensor " +
                                   sizes_text(tensor.sizes()) + " for the call's engine dims " +
-                                  sizes_text(c10::IntArrayRef(dims)));
+                                  sizes_text(c10::IntArrayRef(dims.data(), dims.size())));
         }
         // The result is the engine's own tensor: one copy into the descriptor's memory,
         // straight when the result is contiguous, through a view over the memory else.
@@ -393,9 +395,9 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
             std::memcpy(data, tensor.const_data_ptr(), elements * tensor_run::dtype_size(dtype));
         } else {
             torch::from_blob(data,
-                             c10::IntArrayRef(dims),
+                             c10::IntArrayRef(dims.data(), dims.size()),
                              torch::TensorOptions().dtype(torch_type_of(dtype)))
-                .copy_(tensor.reshape(c10::IntArrayRef(dims)));
+                .copy_(tensor.reshape(c10::IntArrayRef(dims.data(), dims.size())));
         }
         count_copy_out();
     }

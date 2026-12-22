@@ -127,7 +127,7 @@ public:
 
     /// A call's memory on the slot: one packed host block of `m_elements` elements of the
     /// record's dtype, at the engine extents `m_dims` (a view of the slot's storage, valid until
-    /// the slot takes its next call).
+    /// the slot takes its next call or its executor binds anew).
     struct Memory {
         void* m_data = nullptr;
         size_t m_elements = 0;
@@ -136,12 +136,8 @@ public:
 
     /// The record's tensor of the slot: its template, dtype and Time axis.
     const TensorInfo& record() const noexcept { return *m_record; }
-    /// The engine extents of the last call taken (memory_of); the template's before the first
-    /// (after a refused call, unspecified until the next call is taken).
-    const std::vector<int64_t>& dims() const noexcept { return m_dims; }
-
     /// Takes `call` on the slot: its memory as one packed host block of its element count
-    /// (host_packed), at its engine extents (call_extents, also what dims() then returns). A call
+    /// (host_packed), at its engine extents (call_extents). A call
     /// that fits no extent, or whose descriptor is no such block, is
     /// anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT) naming the engine, the side and slot (with
     /// the call's element count and what the slot takes: the template's extents and, for a Time
