@@ -1087,6 +1087,21 @@ double milliseconds_of(const Duration& value) {
     return std::chrono::duration<double, std::milli>(value).count();
 }
 
+/// The inverse of milliseconds_of for a figure a contract stores as double milliseconds (a
+/// budget, a deadline): rounded to the nanosecond, since a duration_cast truncates whenever the
+/// product of the double and 1e6 falls just below the integer.
+inline std::chrono::nanoseconds nanoseconds_of(double milliseconds) {
+    return std::chrono::round<std::chrono::nanoseconds>(
+        std::chrono::duration<double, std::milli>(milliseconds));
+}
+
+/// A contract's edge cost as the aggregates hold it: std::nullopt for no limit
+/// (ANIRA_EDGE_UNKNOWN).
+inline std::optional<anira_edge_class> edge_cost_of(const anira_contract* contract) noexcept {
+    const anira_edge_class limit = anira_contract_edge_cost(contract);
+    return limit == ANIRA_EDGE_UNKNOWN ? std::nullopt : std::optional<anira_edge_class>(limit);
+}
+
 /// A Hard aggregate as a handle; the handle is destroyed before a throw.
 inline anira_contract* mint(const Hard& hard) {
     anira_error err{};
@@ -1438,8 +1453,7 @@ public:
         detail::check(anira_contract_hard_budget(m_contract, &budget_kind, &budget_ms),
                       "anira_contract_hard_budget");
         Hard out{.budget = budget_kind == ANIRA_BUDGET_EXPLICIT
-                               ? Budget(std::chrono::round<std::chrono::nanoseconds>(
-                                     std::chrono::duration<double, std::milli>(budget_ms)))
+                               ? Budget(detail::nanoseconds_of(budget_ms))
                                : Budget::measured()};
         detail::check(anira_contract_hard_host_blocks(m_contract,
                                                       &out.host_block_min,
@@ -1480,10 +1494,7 @@ public:
         }
         detail::check(anira_contract_hard_variant_state(m_contract, &out.variant_state),
                       "anira_contract_hard_variant_state");
-        if (const anira_edge_class limit = anira_contract_edge_cost(m_contract);
-            limit != ANIRA_EDGE_UNKNOWN) {
-            out.edge_cost = limit;
-        }
+        out.edge_cost = detail::edge_cost_of(m_contract);
         return out;
     }
 
@@ -1491,8 +1502,8 @@ public:
     /// field the read-back of anira/abi/config.h answers (anira_contract_async_deadline,
     /// anira_contract_async_policy, anira_contract_edge_cost), a negative stored deadline as
     /// std::nullopt and a deadline rounded to the nanosecond (the handle stores double
-    /// milliseconds; std::chrono::round, as hard() reads the budget). An auto parallel or
-    /// max_tickets reads 0, as stored. Minting the result gives an equal contract.
+    /// milliseconds; rounded as hard() rounds the budget). An auto parallel or max_tickets reads
+    /// 0, as stored. Minting the result gives an equal contract.
     /// @throws Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle,
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty one.
     Async async() const {
@@ -1503,17 +1514,11 @@ public:
         detail::check(anira_contract_async_deadline(m_contract, &deadline_ms),
                       "anira_contract_async_deadline");
         Async out{};
-        if (deadline_ms >= 0.0) {
-            out.deadline = std::chrono::round<std::chrono::nanoseconds>(
-                std::chrono::duration<double, std::milli>(deadline_ms));
-        }
+        if (deadline_ms >= 0.0) { out.deadline = detail::nanoseconds_of(deadline_ms); }
         detail::check(
             anira_contract_async_policy(m_contract, &out.on_late, &out.parallel, &out.max_tickets),
             "anira_contract_async_policy");
-        if (const anira_edge_class limit = anira_contract_edge_cost(m_contract);
-            limit != ANIRA_EDGE_UNKNOWN) {
-            out.edge_cost = limit;
-        }
+        out.edge_cost = detail::edge_cost_of(m_contract);
         return out;
     }
 
