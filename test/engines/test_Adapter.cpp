@@ -2,8 +2,9 @@
 // legacy adapter over the 2.x virtual, driven directly: no core, no session. The claim loop
 // under several threads, the exclusive path, a session's own executor beside the shared slots
 // (on every built-in engine of the build too), the float32 helpers of the built-in adapters, the
-// 2.x plan table as requests, and the copies the legacy adapter makes around a descriptor that
-// names other memory than the struct's buffer.
+// 2.x plan table as requests, the copies the legacy adapter makes around a descriptor that names
+// other memory than the struct's buffer, and a call's engine extents (call_extents, SlotExtents,
+// the built-in engines' ANIRA_ENGINE_FLAG_DYNAMIC_TIME, ONNX Runtime at each call's extent).
 
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -1080,6 +1081,98 @@ TEST(Adapter, MakeBuiltInEngineAndLoadedAnswerTheEnginesOfTheBuild) {
 #endif
 }
 
+// call_extents (#323): a call of the template's element count gets the template's extents; one of
+// another count gets the template's with its Time extent where the slot's axis takes it; anything
+// else fits nothing. The call's own shape is the spec's (here [1, T], a layout inserting the
+// engine's unit axis), never read for more than its element count.
+TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
+    constexpr int64_t k_min = 37;
+    constexpr int64_t k_max = 4096;
+    anira::engine::TensorInfo slot;
+    slot.m_dims = {1, 1, k_max};
+    slot.m_num_elements = k_max;
+    slot.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = k_min};
+    std::array<int64_t, ANIRA_MAX_RANK> dims{};
+    const auto call_of = [](int64_t extent) {
+        const std::array<int64_t, 2> shape{1, extent};
+        anira_tensor tensor{};
+        anira_tensor_init_host(&tensor, nullptr, ANIRA_DTYPE_F32, 2, shape.data());
+        return tensor;
+    };
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max), dims), static_cast<size_t>(k_max));
+    EXPECT_EQ((std::array<int64_t, 3>{dims[0], dims[1], dims[2]}),
+              (std::array<int64_t, 3>{1, 1, k_max}));
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(500), dims), 500U);
+    EXPECT_EQ((std::array<int64_t, 3>{dims[0], dims[1], dims[2]}),
+              (std::array<int64_t, 3>{1, 1, 500}));
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_min), dims), static_cast<size_t>(k_min));
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_min - 1), dims), 0U)
+        << "below the smallest";
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max + 1), dims), 0U)
+        << "above the template";
+    EXPECT_TRUE(anira::engine::time_varies(slot));
+
+    // Two channels: a count the other extents do not divide fits nothing.
+    anira::engine::TensorInfo stereo = slot;
+    stereo.m_dims = {1, 2, k_max};
+    stereo.m_num_elements = 2 * k_max;
+    EXPECT_EQ(anira::engine::call_extents(stereo, call_of(501), dims), 0U);
+    EXPECT_EQ(anira::engine::call_extents(stereo, call_of(1000), dims), 1000U);
+    EXPECT_EQ(dims[2], 500);
+
+    // No Time axis, or one that never varies: the template's count alone. A smallest extent below
+    // 1 is 1, so a template of extent 1 never varies.
+    anira::engine::TensorInfo fixed = slot;
+    fixed.m_time.reset();
+    EXPECT_EQ(anira::engine::call_extents(fixed, call_of(500), dims), 0U);
+    EXPECT_FALSE(anira::engine::time_varies(fixed));
+    fixed.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = k_max};
+    EXPECT_FALSE(anira::engine::time_varies(fixed));
+    EXPECT_EQ(anira::engine::call_extents(fixed, call_of(500), dims), 0U);
+    anira::engine::TensorInfo single = slot;
+    single.m_dims = {1, 1, 1};
+    single.m_num_elements = 1;
+    single.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 0};
+    EXPECT_FALSE(anira::engine::time_varies(single));
+
+    // Storage too short for the template's rank: nothing written, nothing fits.
+    std::array<int64_t, 2> short_dims{};
+    EXPECT_EQ(anira::engine::call_extents(slot, call_of(k_max), short_dims), 0U);
+
+    // An executor's slot: the extents of the last call read, a refusal naming the slot, the
+    // call's count and the range.
+    anira::engine::SlotExtents extents(slot);
+    EXPECT_EQ(extents.dims(), slot.m_dims) << "the template's before the first read";
+    EXPECT_EQ(extents.read(call_of(100), "engine", "input", 3), 100U);
+    EXPECT_EQ(extents.dims(), (std::vector<int64_t>{1, 1, 100}));
+    try {
+        extents.read(call_of(k_max + 1), "engine", "input", 3);
+        ADD_FAILURE() << "a call above the template was read";
+    } catch (const StatusError& e) {
+        EXPECT_EQ(e.status(), ANIRA_ERROR_INVALID_ARGUMENT);
+        const std::string message = e.what();
+        EXPECT_NE(message.find("engine: input slot 3 carries 4097 elements"), std::string::npos)
+            << message;
+        EXPECT_NE(message.find("from 37 to 4096"), std::string::npos) << message;
+    }
+}
+
+// The flags as built (#323): ONNX Runtime and LibTorch promise per-call extents on the CPU path
+// alone, no other engine does, and no provider beyond the CPU earns it before a probe runs it.
+TEST(Adapter, OnlyOnnxRuntimeAndLibTorchRunEachCallAtItsExtentsOnTheCpu) {
+    for (const anira_engine engine : {ANIRA_ENGINE_ONNXRUNTIME,
+                                      ANIRA_ENGINE_LIBTORCH,
+                                      ANIRA_ENGINE_TFLITE,
+                                      ANIRA_ENGINE_LITERT,
+                                      ANIRA_ENGINE_EXECUTORCH}) {
+        const bool dynamic = engine == ANIRA_ENGINE_ONNXRUNTIME || engine == ANIRA_ENGINE_LIBTORCH;
+        EXPECT_EQ(anira::engine::builtin_flags(engine, ANIRA_PROVIDER_CPU),
+                  dynamic ? static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME) : 0U)
+            << "engine " << static_cast<int>(engine);
+        EXPECT_EQ(anira::engine::builtin_flags(engine, ANIRA_PROVIDER_CUDA), 0U);
+    }
+}
+
 // A built-in engine's init is its object's, once: the first loaded model's init runs it with
 // the record, every later one finds it done, and load refuses to run before it (what load
 // builds runs over what init built). A refused init is not remembered, so the next init runs
@@ -1461,6 +1554,19 @@ TEST(AdapterOnnxRuntime, ADescriptorTheAdapterCannotBindFailsTheCall) {
 TEST(AdapterOnnxRuntime, AnOwnExecutorRunsBesideTheSharedSlots) {
     anira_test::expect_own_executor_beside_shared_slots(ANIRA_ENGINE_ONNXRUNTIME,
                                                         onnx_gain_model());
+}
+
+// Per-call extents (#323): a record whose Time axis varies runs every call at the extents its
+// descriptors carry, from the smallest to the template's, both sides bound in place (no copy
+// either way); a call outside the range is refused.
+TEST(AdapterOnnxRuntime, EachCallRunsAtItsOwnTimeExtentInPlace) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_ONNXRUNTIME, "onnx", 0);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterOnnxRuntime, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_ONNXRUNTIME, "onnx");
 }
 
 #endif  // USE_ONNXRUNTIME

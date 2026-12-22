@@ -3,8 +3,9 @@
 // hand: no Context, no threads), on the paths the end-to-end suites never take: a model handed
 // over as bytes instead of a path, a named entry (warm-up and steady state), a load failure, a
 // module returning a tuple of tensors, the inputs bound to the method's arguments by name, a
-// method with a defaulted argument, an output of another shape than the record's, and the
-// engine's init pinning OpenBLAS (the Linux aarch64 package's BLAS) to one thread.
+// method with a defaulted argument, an output of another shape than the record's, the
+// engine's init pinning OpenBLAS (the Linux aarch64 package's BLAS) to one thread, and each call
+// at its own Time extent.
 
 #ifdef USE_LIBTORCH
 
@@ -438,6 +439,19 @@ TEST(AdapterLibTorch, InitPinsOpenBlasToOneThread) {
 #else
     GTEST_SKIP() << "OpenBLAS ships with the Linux aarch64 LibTorch package alone";
 #endif
+}
+
+// Per-call extents (#323): a record whose Time axis varies runs every call at the extents its
+// descriptors carry, from the smallest to the template's, each input a view in place and each
+// output copied once (a module returns its own tensors); a call outside the range is refused.
+TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_LIBTORCH, "pt", 1);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterLibTorch, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_LIBTORCH, "pt");
 }
 
 #endif  // USE_LIBTORCH

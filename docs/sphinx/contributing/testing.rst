@@ -25,8 +25,9 @@ directory decides the binary (``test/CMakeLists.txt``).
 
 - ``scheduler/``, ``utils/`` and ``engines/`` (the adapters) map one to one; ``test/abi/`` covers
   the C ABI (``include/anira/abi/``, implemented under ``src/capi/``) and holds the header gates.
-  The exception is ``test/engines/test_Extents<Engine>.cpp``: they probe the runtimes behind the
-  adapters, not an adapter (``test_engine_extents`` below).
+  The exception is ``test/engines/test_Extents<Engine>.cpp``: they probe the runtime behind an
+  adapter, and the adapter over it where it runs each call at its own extents
+  (``test_engine_extents`` below).
 - The ``anira.hpp`` handler (``test_InferenceHandler``), the 2.x face (``test_InferenceHandlerApi``)
   and the cross-unit suites (``test_OneSidedStreaming``) are root-level ``test_*.cpp`` files. A
   file's binary follows the API it targets: the white-box cases of a black-box suite go to a
@@ -86,10 +87,10 @@ directory decides the binary (``test/CMakeLists.txt``).
   alone (ELF interposition and glibc's ``__libc_malloc``), and not under AddressSanitizer,
   ThreadSanitizer, LeakSanitizer or RealtimeSanitizer, whose runtimes define these entries
   themselves (an UndefinedBehaviorSanitizer tree builds it); the shared, static and tflite legs run
-  its five engines between them. ``test_ExtentsAdapters.cpp`` asks the same of anira's adapters for
-  the engines that set ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: a load record whose Time axis varies,
-  each call through the engine room's own-executor path, no length allocating more than a steady
-  one after the warm-up.
+  its five engines between them. For the engines whose adapter sets
+  ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` (ONNX Runtime, LibTorch), the engine's file also asks the same
+  of the adapter (``AdapterRunner``): a load record whose Time axis varies, every call through the
+  engine room's own-executor path, counted from the first call after the executor's own warm-up.
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.
