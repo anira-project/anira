@@ -50,14 +50,17 @@
 #include <comdef.h>
 #endif
 
-// TfLiteInterpreterResetVariableTensors, the tensor indices of the interpreter's inputs and
-// outputs and TfLiteInterpreterSetCustomAllocationForTensor live in
+// TfLiteInterpreterResetVariableTensors, TfLiteInterpreterGetVariableTensorCount, the tensor
+// indices of the interpreter's inputs and outputs and TfLiteInterpreterSetCustomAllocationForTensor
+// live in
 // tensorflow/lite/core/c/c_api_experimental.h, which includes tensorflow/lite/c/c_api_types.h,
 // a path the pinned 2.17 include tree does not carry; the symbols are exported by the prebuilt
 // library (checked with nm), so their prototypes are declared here as that header declares them.
 // NOLINTBEGIN(readability-identifier-naming) TFLite's C API spells the names
 extern "C" TFL_CAPI_EXPORT TfLiteStatus
     TfLiteInterpreterResetVariableTensors(TfLiteInterpreter* interpreter);
+extern "C" TFL_CAPI_EXPORT int32_t
+    TfLiteInterpreterGetVariableTensorCount(const TfLiteInterpreter* interpreter);
 extern "C" TFL_CAPI_EXPORT int32_t
     TfLiteInterpreterGetInputTensorIndex(const TfLiteInterpreter* interpreter, int32_t input_index);
 extern "C" TFL_CAPI_EXPORT int32_t
@@ -449,6 +452,18 @@ bool Instance::set_allocation(int index, void* memory, size_t bytes) {
 void Instance::bind(const Model& model,
                     const std::vector<SlotBinding>& inputs,
                     const std::vector<SlotBinding>& outputs) {
+    // A record whose calls vary in length plans the interpreter again at every change of
+    // length, and AllocateTensors zeroes the model's variable tensors whenever it plans (the
+    // state reset() zeroes at a stream's start): the stream would lose its state mid-way.
+    const int32_t variables = TfLiteInterpreterGetVariableTensorCount(m_interpreter);
+    if (model.time_varies() && variables > 0) {
+        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                          std::string(k_engine) + ": the model keeps its state in " +
+                              std::to_string(variables) +
+                              " variable tensors, which TensorFlow Lite zeroes whenever it plans "
+                              "a new length: a record whose calls vary in length needs a model "
+                              "without them");
+    }
     const std::vector<std::string> in_names = input_names();
     const std::vector<std::string> out_names = output_names();
     // Every input the record's engine dims differ from is resized to them (a dynamic extent
