@@ -643,8 +643,9 @@ anira_thread_policy thread_policy_of(const anira_context_config& shape,
 
 #ifndef __EMSCRIPTEN__
 /// Whether a thread got the policy it asked for: its level, and on Linux and Android its
-/// SCHED_FIFO priority, or its nice where it is no real-time thread (tanh-lib keeps the inherited
-/// nice it may not lower, whose band may be the level's own).
+/// SCHED_FIFO priority, or the nice of a SCHED_OTHER thread (tanh-lib keeps the inherited nice it
+/// may not lower, whose band may be the level's own); SCHED_IDLE is BACKGROUND's, any other
+/// policy (SCHED_BATCH, SCHED_DEADLINE) is not what anira asks for.
 bool granted_as_asked(const thl::core::ThreadState& state,
                       const thl::core::ThreadPolicy& asked) noexcept {
     if (state.m_priority != asked.m_priority) { return false; }
@@ -665,7 +666,8 @@ bool granted_as_asked(const thl::core::ThreadState& state,
 }
 
 /// The Info record of what a group's threads got once they applied their policy (one per group
-/// and start, the prepare's), and the level they asked for when the system refused it.
+/// and start, the prepare's): the policy they asked for, a time constraint the context set, and
+/// whether the system did not grant the policy (granted_as_asked).
 void log_threads_granted(scheduler::ThreadGroup group,
                          const std::vector<const scheduler::InferenceThread*>& started,
                          const std::optional<anira_thread_policy>& set) {

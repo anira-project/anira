@@ -585,6 +585,7 @@ TEST(AbiThreadGroups, ASetFifoPriorityIsWhatTheRealtimeThreadsAskFor) {
     ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
     EXPECT_TRUE(
         collector.has("under the policy RealTime (Linux: SCHED_FIFO 3, nice -10", "native"));
+    EXPECT_TRUE(collector.has("Apple's time constraint is the context's", "native"));
     ASSERT_EQ(count_settled("anira-realtime", 1U), 1U);
     const TaskClass thread = threads_named("anira-realtime").front();
     if (fifo_reachable(3)) {

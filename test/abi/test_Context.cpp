@@ -786,7 +786,7 @@ TEST(AbiContext, ANullPolicyUnsetsIt) {
     ASSERT_EQ(anira_context_config_set_realtime_thread_policy(config.m_config, &policy), ANIRA_OK);
     anira_context* context = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(anira_context_create(config.m_config, &context, &err), ANIRA_ERROR_CONFIG)
+    ASSERT_EQ(anira_context_create(config.m_config, &context, &err), ANIRA_ERROR_CONFIG)
         << "set, every field AUTO";
     ASSERT_EQ(anira_context_config_set_realtime_thread_policy(config.m_config, nullptr), ANIRA_OK);
     EXPECT_FALSE(config.m_config->m_realtime_thread_policy.has_value());

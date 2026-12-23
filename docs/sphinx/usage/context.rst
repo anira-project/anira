@@ -215,9 +215,9 @@ the field, the same on every platform, so a context file fails the same everywhe
 - a field the level does not read: the ``linux_fifo_priority`` and Apple times of ``REALTIME`` on
   another level, ``apple_relative_priority`` on ``REALTIME``;
 - a realtime level not strictly above the normal level, unless a group is
-  ``ANIRA_THREADS_SHARED``, so realtime work keeps its precedence (``SCHED_FIFO``) or the larger
-  share of a core (a lower nice) over background work. The level
-  alone counts: a ``linux_nice`` is outside the rule, and a realtime ``REALTIME`` that falls back
+  ``ANIRA_THREADS_SHARED``, so realtime work keeps its precedence (``SCHED_FIFO``) or, at the
+  levels' own nices, the larger share of a core over background work. The level alone counts: a
+  ``linux_nice`` is outside the rule, and a realtime ``REALTIME`` that falls back
   without ``rtprio`` runs at nice -10, level with a normal ``VERY_HIGH`` (keep the normal threads at
   ``HIGH`` or below where that matters);
 - a policy set on a group set to ``ANIRA_THREADS_SHARED``, one of every field AUTO included, as an
