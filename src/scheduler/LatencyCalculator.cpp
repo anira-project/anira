@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "../capi/handles.h"
@@ -296,19 +297,24 @@ void LatencyCalculator::windows_over_band(const capi::CallAnchorHops& calls,
                                           int64_t high,
                                           double pickup,
                                           WindowsWorstCase& worst) const {
-    const WindowsWorstCase band =
-        windows_worst_case(calls, low, high, grid.m_hop, m_kappa, pickup, m_beta, m_n);
-    // A band whose bound does not keep up while its blocks might is split, so that no block that
-    // keeps up is sized for a burst alone.
-    if (!band.m_feasible && low < high) {
-        const int64_t middle = ((low / grid.m_quantum) + (high / grid.m_quantum)) / 2;
-        windows_over_band(calls, grid, low, middle * grid.m_quantum, pickup, worst);
-        windows_over_band(calls, grid, (middle + 1) * grid.m_quantum, high, pickup, worst);
-        return;
+    // The bands still to bound: a band whose bound does not keep up while its blocks might is
+    // split in two, so that no block that keeps up is sized for a burst alone.
+    std::vector<std::pair<int64_t, int64_t>> bands{{low, high}};
+    while (!bands.empty()) {
+        const auto [first, last] = bands.back();
+        bands.pop_back();
+        const WindowsWorstCase band =
+            windows_worst_case(calls, first, last, grid.m_hop, m_kappa, pickup, m_beta, m_n);
+        if (!band.m_feasible && first < last) {
+            const int64_t middle = ((first / grid.m_quantum) + (last / grid.m_quantum)) / 2;
+            bands.emplace_back(first, middle * grid.m_quantum);
+            bands.emplace_back((middle + 1) * grid.m_quantum, last);
+            continue;
+        }
+        worst.m_delay = std::max(worst.m_delay, band.m_delay);
+        worst.m_structs = std::max(worst.m_structs, band.m_structs);
+        worst.m_feasible = worst.m_feasible && band.m_feasible;
     }
-    worst.m_delay = std::max(worst.m_delay, band.m_delay);
-    worst.m_structs = std::max(worst.m_structs, band.m_structs);
-    worst.m_feasible = worst.m_feasible && band.m_feasible;
 }
 
 int64_t LatencyCalculator::greatest_common_divisor(int64_t a, int64_t b) {
@@ -631,7 +637,9 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
     // reference stream's hop), so the leftover a call keeps (fewer than R) is counted on the units
     // of U = lcm(G, R) per hop, which count whole elements: the adaptation (U - 1) / U.
     const int64_t hop = calls.m_smallest;
-    const int64_t factor = hop / greatest_common_divisor(grid.m_hop, hop);
+    // Calls vary only over anchor hops from 1 up (CallAnchorHops::varies), so the factor is at
+    // least 1.
+    const int64_t factor = std::max<int64_t>(hop / greatest_common_divisor(grid.m_hop, hop), 1);
     if (factor > k_max_grid_units / grid.m_hop) {
         throw std::invalid_argument(
             "contract: the host blocks and the model's smallest anchor hop share no grid of at "

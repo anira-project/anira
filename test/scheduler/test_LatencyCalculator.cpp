@@ -1,6 +1,7 @@
 #include <anira/abi/enums.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2385,7 +2386,7 @@ VaryingResult simulate_varying(const VaryingCase& c, int64_t calls) {
             waiting -= hop;
             const size_t j = ends.size();
             int64_t start = (k * block) + pickup;
-            if (j >= static_cast<size_t>(c.m_n)) {
+            if (std::cmp_greater_equal(j, c.m_n)) {
                 start = std::max(start, ends[j - static_cast<size_t>(c.m_n)]);
             }
             ends.push_back(start + inference);

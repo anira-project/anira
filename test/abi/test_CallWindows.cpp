@@ -13,9 +13,10 @@
 // reads the overlap, and through ONNX Runtime and LibTorch over the bundled gain model, whose Time
 // axis is dynamic in every format.
 
-#include <anira/abi/config.h>
+#include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
@@ -29,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ratio>
 #include <span>
 #include <string>
 #include <utility>
@@ -199,12 +201,12 @@ ModelConfig custom_flexible_model(const Legal& legal, int64_t window_max, int64_
     ModelConfig model;
     model.add_model_path(anira_test::k_custom, "custom-processor");
     for (const bool input : {true, false}) {
-        TensorSpec spec = flexible_tensor(input ? "in" : "out",
-                                          false,
-                                          legal.m_first + legal.m_overlap,
-                                          window_max,
-                                          legal.m_overlap,
-                                          quantum);
+        const TensorSpec spec = flexible_tensor(input ? "in" : "out",
+                                                false,
+                                                legal.m_first + legal.m_overlap,
+                                                window_max,
+                                                legal.m_overlap,
+                                                quantum);
         if (input) {
             model.input(spec);
         } else {

@@ -2883,9 +2883,10 @@ std::vector<anira_tensor> model_end_templates(const std::vector<anira::capi::Der
         const uint32_t ndim = has_shape ? static_cast<uint32_t>(derived[slot].m_dims.size()) : 0U;
         const int64_t* extents = has_shape ? derived[slot].m_dims.data() : nullptr;
         anira_tensor_init_host(&templates[slot], nullptr, specs[slot].m_dtype, ndim, extents);
-        if (has_shape && calls.varies() && derived[slot].m_follow_den > 0 &&
-            derived[slot].m_time_axis.has_value()) {
-            templates[slot].shape[*derived[slot].m_time_axis] =
+        const std::optional<size_t> time =
+            has_shape ? derived[slot].m_time_axis : std::optional<size_t>{};
+        if (time.has_value() && calls.varies() && derived[slot].m_follow_den > 0) {
+            templates[slot].shape[*time] =
                 anira::capi::window_at_anchor_hop(derived[slot], calls.m_largest);
         }
         if (slot < domains.size()) {
