@@ -9,9 +9,9 @@
 //    AniraError naming the worker module, the engine and the init's error; a prepare is refused
 //    with it, with or without a warm-up, while an inline session (the bundled gain model on the
 //    module's own ONNX Runtime engine) prepares beside the record; destroying the context forgets
-//    it.
+//    it. Handed back, the failure is logged nowhere: no console message carries it.
 // 2. boot-failure-import-worker.js, a module that throws at its import: ready() rejects naming
-//    the module and its error.
+//    the module and its error, and no console message carries it.
 // 3. boot-failure-timed-worker.js on two Workers that fail 300 ms apart with texts of their own:
 //    the record keeps the first, also once the second Worker failed and entered its loop.
 // 4. The same module on one Worker, its context destroyed while the engine's init waits: the
@@ -153,6 +153,14 @@ const initRejects = async (anira, check, workerModule) => {
       `an engine whose init rejects: ready() rejects with an AniraError naming the module, ` +
         `the engine and the error (${ready.error?.message ?? 'resolved'})`
     )
+    // Handed back, so logged nowhere (logging.rst, "The rule"): no Worker writes it to the console.
+    const logged = (await anira_test_console()).filter(({ text }) =>
+      text.includes(recorded)
+    )
+    check(
+      logged.length === 0,
+      `and no console message carries the failure (${JSON.stringify(logged)})`
+    )
     for (const [what, options] of [
       ['with the default warm-up', {}],
       ['without a warm-up', { budgetMs: 2, warmup: anira_warmup_mode.ANIRA_WARMUP_NONE }],
@@ -233,6 +241,14 @@ const importThrows = async (anira, check, workerModule) => {
         message.includes('this worker module throws at its import (test)'),
       `a module that throws at its import: ready() rejects naming the module and its error ` +
         `(${message || 'resolved'})`
+    )
+    const failed = `${workerModule} failed to load`
+    const logged = (await anira_test_console()).filter(({ text }) =>
+      text.includes(failed)
+    )
+    check(
+      logged.length === 0,
+      `and no console message carries the failure (${JSON.stringify(logged)})`
     )
   } finally {
     context.destroy()
