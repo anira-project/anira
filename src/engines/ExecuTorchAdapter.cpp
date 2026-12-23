@@ -12,18 +12,19 @@
  * descriptor's memory per call and resizes it in place to the call's extents (within the
  * template it was made at), which set_input aliases for an input the plan leaves out and copies
  * into the plan's memory for a planned one (the one copy, the runtime's); an output the plan
- * leaves out is bound to the descriptor's memory per call (set_output_data_ptr), the method's own
- * output resized to the call's extents first (the runtime refuses a buffer smaller than the
- * output's current size), and a planned one is copied out of the plan's memory into the
- * descriptor's. A template without a bound (an unbounded Time extent) is refused at load: a
- * method runs at or below the bound its export planned. The XNNPACK
- * delegate of every method is loaded with its runtime options set to no shared workspace and
- * no weight cache (the process-wide mutexes the prebuilt runtime otherwise takes around every
- * call), and it captures its thread pool at that load under NoThreadPoolGuard, so every call
- * runs inline on the inference thread that made it. The runtime's process-wide thread pool, which
- * a kernel outside the delegate reaches through parallel_for whatever the guard says, is shrunk to
- * the calling thread at the engine's first init (shrink_thread_pool_of_the_process). File-local
- * over anira::engine::Model: nothing of ExecuTorch enters a public header.
+ * leaves out is bound to the descriptor's memory per call (set_output_data_ptr) where that memory
+ * holds the output's capacity (the export's bound: a kernel resizes its output within that bound
+ * and checks no other size, so a shorter buffer could be written past), else to the executor's
+ * block of the capacity and copied out, and a planned one is copied out of the plan's memory
+ * into the descriptor's. A template without a bound (an unbounded Time extent) is refused at load:
+ * a method runs at or below the bound its export planned. The XNNPACK delegate of every method is
+ * loaded with its runtime options set to no shared workspace and no weight cache (the process-wide
+ * mutexes the prebuilt runtime otherwise takes around every call), and it captures its thread pool
+ * at that load under NoThreadPoolGuard, so every call runs inline on the inference thread that made
+ * it. The runtime's process-wide thread pool, which a kernel outside the delegate reaches through
+ * parallel_for whatever the guard says, is shrunk to the calling thread at the engine's first init
+ * (shrink_thread_pool_of_the_process). File-local over anira::engine::Model: nothing of ExecuTorch
+ * enters a public header.
  */
 #ifdef USE_EXECUTORCH
 
@@ -411,14 +412,15 @@ public:
     /// the record's dtype and engine dims over an aligned block of the executor's own (zeros:
     /// the warm-up's input, until a call re-points it), and per output the plan leaves out one
     /// over a block of the output's capacity, which is the output's memory (set_output) until a
-    /// call binds the slot's, and the method's own tensor of that output (get_output), which a
-    /// call resizes to its extents. Reads per slot whether the plan owns the tensor.
+    /// call binds the slot's. Reads per slot whether the plan owns the tensor and whether an
+    /// unplanned output is bound in place at every call (the slot holds its capacity at the
+    /// template, and the record's calls do not vary in length).
     void bind(const Model& model,
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
 
-    /// The edge of a slot after bind: ZERO_COPY for an input or an output the plan leaves out,
-    /// COPY with the reason for one it owns.
+    /// The edge of a slot after bind: ZERO_COPY for an input the plan leaves out and for an
+    /// unplanned output bound in place at every call, COPY with the reason else.
     Loaded::SlotEdge slot_edge(bool is_input, size_t slot) const noexcept;
 
     /// The FIXED warm-up of the record over the executor's own blocks (zeros) at the template,
@@ -436,13 +438,15 @@ public:
 
 private:
     /// Re-points every input tensor at its descriptor's memory and resizes it to the call's
-    /// extents, binds every unplanned output to the call's memory (the method's output resized
-    /// to the call's extents first), executes, and copies every result that did not land in its
-    /// descriptor's memory; throws StatusError.
+    /// extents, binds every unplanned output (set_output_memory), executes, and copies every
+    /// result that did not land in its descriptor's memory; throws StatusError.
     void run(const anira_engine_ctx& ctx);
     /// Sets input slot `slot`'s kept tensor to the call's memory: its data, and its extents
     /// where the element count differs (resized in place, within the template it was made at).
     void set_input_memory(size_t slot, const CallSlot::Memory& memory);
+    /// Binds output slot `slot` (one the plan leaves out) to the call's memory where it holds the
+    /// output's capacity, else to the executor's block of it (set_output).
+    void set_output_memory(size_t slot, const CallSlot::Memory& memory);
     /// Whether the plan owns each tensor of a side, and an output's capacity (its meta's bytes,
     /// the planned upper bound), from the method's meta.
     std::vector<bool> planned(bool is_input);
@@ -472,13 +476,13 @@ private:
     std::vector<CallSlot> m_output_slots;  ///< per output slot: the call's memory
     std::vector<CallSlot::Memory> m_output_memory;  ///< per output slot: this call's
     std::vector<bool> m_output_planned;             ///< per output slot: the plan owns the result
-    /// Per output slot the plan leaves out: the executor's block of the output's capacity (its
-    /// memory until a call binds the slot's), the kept tensor set_output takes, and the
-    /// method's own output tensor, resized to a call's extents before set_output takes the
-    /// call's memory (null for a planned output).
+    /// Per output slot the plan leaves out: whether every call binds it in place (its edge), the
+    /// capacity a call's memory must hold to be bound in place, the executor's block of that
+    /// capacity and the kept tensor set_output takes.
+    std::vector<bool> m_output_bindable;
+    std::vector<size_t> m_output_capacity;
     std::vector<ChunkBlock> m_output_blocks;
     std::vector<executorch::extension::TensorPtr> m_output_tensors;
-    std::vector<executorch::aten::TensorImpl*> m_method_outputs;
 };
 
 Instance::Instance(std::shared_ptr<const SharedProgram> shared, const Model& model)
@@ -593,7 +597,12 @@ Loaded::SlotEdge Instance::slot_edge(bool is_input, size_t slot) const noexcept 
                 .m_moved_by = ANIRA_MOVER_ANIRA,
                 .m_reason = "executorch: the memory plan owns the output"};
     }
-    return {};
+    if (slot < m_output_bindable.size() && m_output_bindable[slot]) { return {}; }
+    return {.m_class = ANIRA_EDGE_COPY,
+            .m_moved_by = ANIRA_MOVER_ANIRA,
+            .m_reason =
+                "executorch: the output's capacity exceeds the slot's memory at a call, so that "
+                "call's result lands in a block of the executor's own"};
 }
 
 void Instance::bind(const Model& model,
@@ -628,32 +637,30 @@ void Instance::bind(const Model& model,
     m_result_of_slot.clear();
     m_output_slots.clear();
     m_output_planned.clear();
+    m_output_bindable.clear();
+    m_output_capacity.clear();
     m_output_blocks.clear();
     m_output_tensors.clear();
-    m_method_outputs.clear();
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         const TensorInfo& tensor = model.m_outputs[slot];
         const size_t index = outputs[slot].m_index;
+        const size_t bytes = tensor.template_elements() * tensor_run::dtype_size(tensor.m_dtype);
         m_result_of_slot.push_back(index);
         m_output_slots.emplace_back(tensor, k_engine, "output", slot);
         const bool is_planned = index >= outputs_planned.size() || outputs_planned[index];
         m_output_planned.push_back(is_planned);
         // An output the plan leaves out has no memory until set_output gives it some: a block of
         // the output's capacity (the runtime refuses a smaller one), its memory until a call
-        // binds the slot's, which it does after resizing the method's own output to its extents.
+        // binds the slot's, which it does where the call's memory holds that capacity. Every call
+        // does at a template that holds it, unless shorter calls come.
         const size_t capacity = index < capacities.size() ? capacities[index] : 0;
+        m_output_bindable.push_back(!is_planned && capacity <= bytes && !tensor.time_varies());
+        m_output_capacity.push_back(capacity);
         if (is_planned) {
             m_output_blocks.emplace_back();
             m_output_tensors.emplace_back();
-            m_method_outputs.push_back(nullptr);
             continue;
         }
-        const auto method_output = m_module->get_output(m_method, index);
-        executorch_check(method_output.error(),
-                         "Module::get_output",
-                         ANIRA_ERROR_MODEL_LOAD,
-                         m_shared->m_where);
-        m_method_outputs.push_back(method_output->toTensor().unsafeGetTensorImpl());
         const size_t element = tensor_run::dtype_size(tensor.m_dtype);
         m_output_blocks.emplace_back(host_chunk_storage(),
                                      capacity,
@@ -680,6 +687,16 @@ void Instance::set_input_memory(size_t slot, const CallSlot::Memory& memory) {
             *tensor,
             executorch::aten::ArrayRef<int64_t>(memory.m_dims.data(), memory.m_dims.size())),
         "resize_tensor (input)");
+}
+
+void Instance::set_output_memory(size_t slot, const CallSlot::Memory& memory) {
+    const size_t bytes =
+        memory.m_elements * tensor_run::dtype_size(m_output_slots[slot].record().m_dtype);
+    void* target = m_output_capacity[slot] <= bytes ? memory.m_data : m_output_blocks[slot].data();
+    m_output_tensors[slot]->unsafeGetTensorImpl()->set_data(target);
+    executorch_check(
+        m_module->set_output(m_method, *m_output_tensors[slot], m_result_of_slot[slot]),
+        "Module::set_output");
 }
 
 void Instance::warm_up(uint32_t iterations) {
@@ -714,33 +731,10 @@ void Instance::run(const anira_engine_ctx& ctx) {
         const CallSlot::Memory memory = m_input_slots[slot].memory_of(ctx.inputs[slot]);
         set_input_memory(slot, memory);
     }
-    // Out: every slot's memory at the call's extents; every output the plan leaves out bound to
-    // it, the method's own output resized to the call's extents first (set_output_data_ptr
-    // refuses a buffer smaller than the output's current size), and the kept tensor set_output
-    // takes re-pointed and resized to the call's count.
+    // Out: every slot's memory at the call's extents, every output the plan leaves out bound.
     for (size_t slot = 0; slot < m_result_of_slot.size(); ++slot) {
         m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
-        if (m_output_planned[slot]) { continue; }
-        const CallSlot::Memory& memory = m_output_memory[slot];
-        const executorch::aten::Tensor method_output(m_method_outputs[slot]);
-        if (std::cmp_not_equal(method_output.numel(), memory.m_elements)) {
-            executorch_check(executorch::runtime::resize_tensor(
-                                 method_output,
-                                 executorch::aten::ArrayRef<int64_t>(memory.m_dims.data(),
-                                                                     memory.m_dims.size())),
-                             "resize_tensor (output)");
-        }
-        const executorch::extension::TensorPtr& kept = m_output_tensors[slot];
-        kept->unsafeGetTensorImpl()->set_data(memory.m_data);
-        if (std::cmp_not_equal(kept->numel(), memory.m_elements)) {
-            const auto count = static_cast<int64_t>(memory.m_elements);
-            executorch_check(
-                executorch::runtime::resize_tensor(*kept,
-                                                   executorch::aten::ArrayRef<int64_t>(&count, 1)),
-                "resize_tensor (output)");
-        }
-        executorch_check(m_module->set_output(m_method, *kept, m_result_of_slot[slot]),
-                         "Module::set_output");
+        if (!m_output_planned[slot]) { set_output_memory(slot, m_output_memory[slot]); }
     }
 
     // Inline on this thread: the guard keeps every operator that asks for the thread pool
