@@ -854,8 +854,11 @@ std::vector<FormCase> form_cases() {
     cases.push_back({"the window minimum",
                      base,
                      [] {
+                         // A flexible window on a dynamic Time axis, at 512 beside the
+                         // output's fixed window, which its time ratio makes the anchor hop.
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 256, 512, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 256, 512, 0);
+                         parts.m_out.time_ratio(1, 1);
                          return parts.model();
                      },
                      "variants[1]: input slot 0 'in': the window minimum is 256, but 512 in "
@@ -864,7 +867,8 @@ std::vector<FormCase> form_cases() {
                      base,
                      [] {
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 512, 1024, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 512, 1024, 0);
+                         parts.m_out.time_ratio(1, 1);
                          return parts.model();
                      },
                      "variants[1]: input slot 0 'in': the window maximum is 1024, but 512 in "
@@ -877,22 +881,26 @@ std::vector<FormCase> form_cases() {
                          return parts.model();
                      },
                      "variants[1]: input slot 0 'in': the overlap is 128, but 0 in variants[0]"});
-    // One flexible window, [256, 512], pinned differently: the second variant's output declares
-    // a time ratio of 1/1, which fixes the anchor hop at its own window, 512; without it the
-    // window takes the smallest hop, 256.
-    cases.push_back({"the hop",
+    // One flexible window, [256, 1024], beside an output of the fixed window 256: the second
+    // variant's output declares a time ratio of 1/1, which fixes the anchor hop at 256; without it
+    // the output keeps its own hop and the calls may run 256 to 1024. Every tensor runs the same
+    // window (256), but the anchor hops differ.
+    cases.push_back({"the range of anchor hops",
                      [] {
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 256, 512, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 256, 1024, 0);
+                         parts.m_out = anira_test::stream_tensor("out", 1, 256, 256);
                          return parts.model();
                      },
                      [] {
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 256, 512, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 256, 1024, 0);
+                         parts.m_out = anira_test::stream_tensor("out", 1, 256, 256);
                          parts.m_out.time_ratio(1, 1);
                          return parts.model();
                      },
-                     "variants[1]: input slot 0 'in': the hop is 512, but 256 in variants[0]"});
+                     "variants[1]: the range of anchor hops is only 256, but 256 to 1024 in "
+                     "variants[0]"});
     // The same extents, [4, 4], with the Time tag on the other axis.
     cases.push_back({"the Time axis",
                      [] {

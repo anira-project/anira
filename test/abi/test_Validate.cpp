@@ -558,6 +558,39 @@ TEST(AbiValidate, TheAnchorHopsAreTheJointGridOfTheTimeRatios) {
               2);
 }
 
+// What a call can hold and the window it runs there stay inside int64_t: a window_min next to 2^63
+// clamps what a call holds to INT64_MAX, and a time ratio whose window there passes 2^63 saturates
+// (no load takes such a template).
+TEST(AbiValidate, TheWindowsACallCanRunStayInsideInt64) {
+    constexpr int64_t k_max = std::numeric_limits<int64_t>::max();
+    ModelConfig near_max;
+    near_max.add_model_path(k_custom, "model.custom");
+    near_max.input(flexible("in", k_max - 10));
+    near_max.output(flexible("out", 1));
+    const ContractHandle blocks(host_blocks(512));
+    Outcome outcome = derive_structural(near_max);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_anchor_hops.m_first, k_max - 10);
+    EXPECT_EQ(anira::capi::call_anchor_hops(outcome.m_derived, *blocks.native()->hard()).m_largest,
+              k_max);
+
+    ModelConfig steep;
+    steep.add_model_path(k_custom, "model.custom");
+    steep.input(flexible("in", 1));
+    steep.output(flexible("out", 1).time_ratio(int64_t{1} << 40, 1));
+    const ContractHandle large(host_blocks(1073741824.0));  // 2^30 anchor elements
+    outcome = derive(steep, large);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    const anira::capi::CallAnchorHops calls =
+        anira::capi::call_anchor_hops(outcome.m_derived, *large.native()->hard());
+    EXPECT_EQ(calls.m_largest, int64_t{1} << 30);
+    EXPECT_EQ(anira::capi::window_at_anchor_hop(outcome.m_derived.m_outputs[0], calls.m_largest),
+              k_max)
+        << "2^70 saturates";
+    EXPECT_EQ(anira::capi::window_at_anchor_hop(outcome.m_derived.m_outputs[0], 2),
+              int64_t{1} << 41);
+}
+
 // A fixed window without a declared time ratio keeps a hop of its own, its ratio derived from the
 // anchor hop; beside anchor hops that vary per call it has none to derive, and a Hard contract
 // refuses it, naming the tensor and the anchor hops. A fixed window on the anchor fixes them; the
@@ -981,10 +1014,7 @@ TEST(AbiValidate, WindowRules) {
         model.input(TensorSpec("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
                         .axis(0, ANIRA_AXIS_TIME, 512)
                         .window(window_min, window_max, context));
-        // The output follows the anchor hop (a fixed window without a time ratio beside anchor
-        // hops that vary is refused under a Hard contract:
-        // AFixedWindowOfItsOwnHopNeedsAFixedAnchorHop).
-        model.output(streamed("out").time_ratio(1, 1));
+        model.output(streamed("out"));
         return derive(model);
     };
     // No window (0, 0) is derived; an overlap needs one; a declared window_min is positive.
@@ -1004,7 +1034,22 @@ TEST(AbiValidate, WindowRules) {
     outcome = with_window(512, 512, 512);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message, "tensor 'in': overlap 512 must be below window_min 512");
-    EXPECT_EQ(with_window(512, ANIRA_UNBOUNDED, 511).m_status, ANIRA_OK);
+    // A flexible window runs any legal length per call (D31), which needs a dynamic Time axis: on
+    // the fixed extent 512 it is refused; on a dynamic axis an overlap of 511 below window_min 512
+    // is legal.
+    outcome = with_window(512, ANIRA_UNBOUNDED, 511);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(
+        outcome.m_message,
+        "tensor 'in': window [512, unbounded] is flexible on the fixed Time extent 512: "
+        "a flexible window runs any legal length per call, which a dynamic Time axis "
+        "(ANIRA_DYNAMIC) carries; declare one, or the fixed window");
+    ModelConfig dynamic;
+    dynamic.add_model_path(k_custom, "model.custom");
+    dynamic.input(flexible("in", 512, ANIRA_UNBOUNDED, 511));
+    dynamic.output(flexible("out", 1));
+    outcome = derive(dynamic);
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 }
 
 namespace {

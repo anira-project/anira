@@ -262,6 +262,15 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
                 config_error(where + "overlap " + std::to_string(spec.m_overlap) +
                              " must be below window_min " + std::to_string(spec.m_window_min));
             }
+            // A flexible Streamed window promises any legal length per call (D31), which a model
+            // of a fixed Time extent cannot take: its windows would differ from its extent.
+            const int64_t extent = out.m_dims[*time_axis];
+            if (streamed && spec.m_window_min != spec.m_window_max && extent != ANIRA_DYNAMIC) {
+                config_error(where + window_text(spec.m_window_min, spec.m_window_max) +
+                             " is flexible on the fixed Time extent " + std::to_string(extent) +
+                             ": a flexible window runs any legal length per call, which a dynamic "
+                             "Time axis (ANIRA_DYNAMIC) carries; declare one, or the fixed window");
+            }
             out.m_window_min = spec.m_window_min;
             out.m_window_max = spec.m_window_max;
             out.m_overlap = spec.m_overlap;
