@@ -264,10 +264,10 @@ std::string thread_groups_refusal(const anira_context_config& config) {
             return refusal;
         }
     }
-    // The kernel interrupts background work for realtime work only while the realtime threads
-    // stay above the normal threads (their level, and on Linux their nice). Checked unless the
-    // config sets a group SHARED (then one group's threads run both), so a context file fails the
-    // same on every platform.
+    // Realtime work keeps its precedence (SCHED_FIFO over the rest) or the larger share of a core
+    // (a lower nice) over background work only while the realtime level stays above the normal
+    // level. Checked unless the config sets a group SHARED (then one
+    // group's threads run both), so a context file fails the same on every platform.
     if (config.m_realtime_threads != ANIRA_THREADS_SHARED &&
         config.m_normal_threads != ANIRA_THREADS_SHARED) {
         return thread_policies_order_refusal(realtime, normal);

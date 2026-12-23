@@ -129,7 +129,7 @@ public:
     /// thread runs (Core::make_inference_thread).
     anira_wait_strategy wait_strategy() const noexcept { return m_wait_strategy; }
 
-    /// The OS policy start() applies, resolved (no AUTO field but linux_nice).
+    /// The OS policy start() applies, resolved (no AUTO field left).
     const anira_thread_policy& policy() const noexcept { return m_policy; }
 
     /// Whether the thread takes the queue's work, REALTIME work (every Hard handler's).

@@ -182,7 +182,8 @@ std::string thread_policy_refusal(const anira_thread_policy& policy, scheduler::
                                        std::pair{"apple_period_ms", policy.apple_period_ms}}) {
         if (value > k_max_apple_time_ms) {
             return name + "." + field + " " + number(value) + " ms is above " +
-                   number(k_max_apple_time_ms) + " ms, the longest the kernel's fields hold";
+                   number(k_max_apple_time_ms) +
+                   " ms, the longest every Mac's timebase fits in the kernel's fields";
         }
     }
     if (policy.apple_computation_ms != 0.0 &&
@@ -229,14 +230,6 @@ std::string thread_policies_order_refusal(const anira_thread_policy& realtime,
                ": the realtime threads' level must stay strictly above the normal threads' "
                "(auto is realtime and normal)";
     }
-    if (realtime_resolved.linux_nice >= normal_resolved.linux_nice) {
-        return "realtime_thread_policy.linux_nice " + std::to_string(realtime_resolved.linux_nice) +
-               " is not below normal_thread_policy.linux_nice " +
-               std::to_string(normal_resolved.linux_nice) +
-               ": on Linux the realtime threads' nice (realtime's is its fallback's, where "
-               "SCHED_FIFO is refused) must stay below the normal threads' (auto is the level's "
-               "own: very_high and realtime -10, high -5, normal 0, low 10, background 19)";
-    }
     return {};
 }
 
@@ -279,7 +272,7 @@ thl::core::ThreadPolicy to_thread_policy(const anira_thread_policy& resolved) no
         // Below REALTIME: tanh-lib refuses a relative priority on REALTIME.
         policy.m_apple.m_relative_priority = resolved.apple_relative_priority;
     }
-    if (resolved.linux_nice != ANIRA_NICE_AUTO) { policy.m_linux.m_nice = resolved.linux_nice; }
+    policy.m_linux.m_nice = resolved.linux_nice;  // the level's own when the context left it AUTO
     return policy;
 }
 #endif

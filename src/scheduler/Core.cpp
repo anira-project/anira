@@ -651,9 +651,13 @@ bool granted_as_asked(const thl::core::ThreadState& state,
 #if defined(__linux__)
     const thl::core::LinuxThreadState& linux_state = state.m_linux;
     if (linux_state.m_policy == SCHED_FIFO || linux_state.m_policy == SCHED_RR) {
-        return linux_state.m_fifo_priority == asked.m_linux.m_fifo_priority;
+        const int fifo = asked.m_linux.m_fifo_priority != 0
+                             ? asked.m_linux.m_fifo_priority
+                             : thl::core::LinuxThreadPolicy::k_default_fifo_priority;
+        return linux_state.m_fifo_priority == fifo;
     }
     if (linux_state.m_policy == SCHED_IDLE) { return true; }
+    if (linux_state.m_policy != SCHED_OTHER) { return false; }  // SCHED_BATCH, SCHED_DEADLINE
     return !asked.m_linux.m_nice.has_value() || linux_state.m_nice == *asked.m_linux.m_nice;
 #else
     return true;

@@ -40,9 +40,9 @@ export type ThreadPolicy = {
   linuxNice?: number
   /** Apple platforms, REALTIME only: the time constraint's computation, 0.05 to 50 ms. */
   appleComputationMs?: number
-  /** Apple platforms, REALTIME only: the constraint, at least the computation. */
+  /** Apple platforms, REALTIME only: the constraint, from the computation to 4294 ms. */
   appleConstraintMs?: number
-  /** Apple platforms, REALTIME only: the period, 0 (the default) for aperiodic. */
+  /** Apple platforms, REALTIME only: the period, 0 (the default, aperiodic) to 4294 ms. */
   applePeriodMs?: number
   /** Apple platforms, the levels below REALTIME: the QoS relative priority, -15 to 0. */
   appleRelativePriority?: number

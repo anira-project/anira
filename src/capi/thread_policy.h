@@ -31,9 +31,9 @@ static_assert(k_default_fifo_priority == thl::core::LinuxThreadPolicy::k_default
               "anira's realtime threads ask for tanh-lib's default SCHED_FIFO priority");
 #endif
 
-/// The longest Apple constraint and period anira takes, in milliseconds: what the kernel's
-/// 32-bit fields hold at the finest timebase (1 ns on Intel Macs); a longer one would be refused
-/// when a thread applies it (tanh-lib falls back to VeryHigh).
+/// The longest Apple constraint and period anira takes, in milliseconds: what every Mac's
+/// timebase fits in the kernel's 32-bit fields (Intel's 1 ns ticks are the finest); a longer one
+/// could be refused when a thread applies it (tanh-lib falls back to VeryHigh).
 inline constexpr double k_max_apple_time_ms = 4294.0;
 
 /// The fields every caller of anira_thread_policy fills, through apple_relative_priority: the
@@ -65,9 +65,7 @@ std::string differing_fields(const anira_thread_policy& first, const anira_threa
 std::string thread_policy_refusal(const anira_thread_policy& policy, scheduler::ThreadGroup group);
 
 /// Why the two groups' policies cannot run together, or empty: the realtime threads' level not
-/// strictly above the normal threads', or on Linux their nice (REALTIME's fallback's) not strictly
-/// below the normal threads' (where SCHED_FIFO is refused, a nice at or above theirs would put the
-/// realtime threads level with or below them). Only for two groups with threads of their own.
+/// strictly above the normal threads' (D16). Only for two groups with threads of their own.
 std::string thread_policies_order_refusal(const anira_thread_policy& realtime,
                                           const anira_thread_policy& normal);
 

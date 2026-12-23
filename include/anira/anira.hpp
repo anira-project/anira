@@ -2070,9 +2070,8 @@ private:
  *
  * ContextConfig::realtime_thread_policy and normal_thread_policy take it; the Context refuses
  * (ANIRA_ERROR_CONFIG, naming the field) a value out of its range, a field the level does not
- * read, the realtime threads not strictly above the normal threads (their level, and their nice:
- * each level's own when left empty, REALTIME's its fallback's) and a policy set on a group set to
- * ANIRA_THREADS_SHARED, the same on every platform. AUTO gives the realtime threads REALTIME
+ * read, a realtime level not strictly above the normal level and a policy set on a group set
+ * to ANIRA_THREADS_SHARED, the same on every platform. AUTO gives the realtime threads REALTIME
  * (SCHED_FIFO 4 on Linux, VERY_HIGH at nice -10 where refused; Apple's time-constraint policy at
  * 7.5 ms within 15 ms) and the normal threads NORMAL. Without effect on WebAssembly.
  */

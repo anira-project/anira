@@ -1167,12 +1167,10 @@ ANIRA_API void ANIRA_CALL anira_contract_destroy(anira_contract* contract) ANIRA
  * file refuse with ANIRA_ERROR_CONFIG, naming the field, the same on every platform: a
  * value out of its range, a field the level does not read (the REALTIME fields on
  * another level, apple_relative_priority on REALTIME), a realtime level not strictly
- * above the normal level or a realtime nice not strictly below the normal nice (each
- * level's own nice when AUTO; REALTIME's is its fallback's: where SCHED_FIFO is refused
- * the realtime threads would otherwise run level with or below the normal threads),
- * unless the config sets a group ANIRA_THREADS_SHARED, and a policy set on a group set
- * to ANIRA_THREADS_SHARED, every field AUTO included, as an idle wait set there. Applied
- * by each thread of the group, anira's and a host thread anira_inference_thread_start
+ * above the normal level (unless the config sets a group ANIRA_THREADS_SHARED; the level
+ * alone: a linux_nice is outside the rule), and a policy set on a group set to
+ * ANIRA_THREADS_SHARED, every field AUTO included, as an idle wait set there. Applied by
+ * each thread of the group, anira's and a host thread anira_inference_thread_start
  * starts; a loop on the host's own thread keeps the host's scheduling. A level the
  * system refuses is tanh-lib's Warning, and the prepare's Info record names what the
  * threads got. Without effect on WebAssembly (a Wasm Worker has no OS priority). Tier 2,
@@ -1204,7 +1202,8 @@ typedef struct anira_thread_policy {
     double apple_computation_ms;
     /**
      * Apple platforms, REALTIME only: the constraint, at least the computation and at most 4294
-     * ms (what the kernel's fields hold); 0 for anira's, 15 ms.
+     * ms (the longest every Mac's timebase fits in the kernel's 32-bit fields); 0 for anira's,
+     * 15 ms.
      */
     double apple_constraint_ms;
     /**
