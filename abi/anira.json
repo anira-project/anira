@@ -112,7 +112,7 @@
               "name": "ANIRA_ERROR_NOT_SUPPORTED",
               "value": -5,
               "text": "not supported in this build",
-              "doc": "Engine, provider, domain or extension kind not available here (not in this build, or not served by the engine on this machine)."
+              "doc": "Engine, provider, domain or extension kind not available here (not in this build, or not served by the engine on this machine); also an engine that lacks what a flexible window promises (per-call lengths, ANIRA_ENGINE_FLAG_DYNAMIC_TIME, and under a forced inline or hybrid execution ANIRA_ENGINE_FLAG_REALTIME_SAFE beside them), and a forced inline execution of a flexible window whose calls cannot fit their period."
             },
             {
               "name": "ANIRA_ERROR_NO_SUCH_FILE",
@@ -160,7 +160,7 @@
               "name": "ANIRA_ERROR_DEADLINE",
               "value": -13,
               "text": "the job's deadline cannot be met",
-              "doc": "An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP cancelled, at the first chunk boundary past the job's deadline or at admission, when the plan's measured figure says the job cannot end in time (the message carries the numbers). anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model for slowness, under either contract (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is, for one host block's burst, and its plan rows carry what the warm-up pass measured); a processor's or an engine's own prepare that returns it fails the prepare with it, as with any status."
+              "doc": "An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP cancelled, at the first chunk boundary past the job's deadline or at admission, when the plan's measured figure says the job cannot end in time (the message carries the numbers). anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model for slowness, under either contract, except a forced inline execution of a flexible window whose calls cannot fit their period (ANIRA_ERROR_NOT_SUPPORTED naming the block) (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is, for one host block's burst, and its plan rows carry what the warm-up pass measured); a processor's or an engine's own prepare that returns it fails the prepare with it, as with any status."
             },
             {
               "name": "ANIRA_ERROR_CAPACITY",
@@ -638,7 +638,7 @@
           "name": "ANIRA_DYNAMIC",
           "value": "((int64_t)-1)",
           "ts": "-1n",
-          "doc": "A spec extent set by the job: the Time extent of each call or job, within the tensor's window (anira_tensor_spec_set_window), which a Hard contract pins at prepare and an Async job carries. Legal on the Time axis of a Streamed or Buffer spec only; ANIRA_DATA_DEPENDENT is an output's extent the model decides."
+          "doc": "A spec extent set by the job: the Time extent of each call or job, within the tensor's window (anira_tensor_spec_set_window), which the anchor hops of a Hard session give each call (a flexible window needs an engine with ANIRA_ENGINE_FLAG_DYNAMIC_TIME) and an Async job carries. Legal on the Time axis of a Streamed or Buffer spec only; ANIRA_DATA_DEPENDENT is an output's extent the model decides."
         },
         {
           "kind": "define",
@@ -2063,7 +2063,7 @@
           "kind": "define",
           "name": "ANIRA_ENGINE_FLAG_DYNAMIC_TIME",
           "value": "4u",
-          "doc": "anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies per call, at or below the template's of its load record; a Time extent below the template is legal only under this bit. Reported in anira_plan_info.engine_flags. Every built-in engine sets it on the CPU path of a native build (not on another provider, nor under WebAssembly, where no probe ran them): each call runs at the extents its tensors carry, bound in place where the engine binds the slot in place. TensorFlow Lite and LiteRT plan the call's shape again at every change of length (it allocates), and ExecuTorch runs at or below the bound its export planned. A built-in engine refuses a template without a bound at load (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow Lite a record whose calls vary in length over a model with variable tensors, which it zeroes whenever it plans."
+          "doc": "anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies per call, at or below the template's of its load record; a Time extent below the template is legal only under this bit. Reported in anira_plan_info.engine_flags. A flexible window (window_min below window_max on a Streamed spec, declared or derived from a dynamic Time axis) promises that the model runs any legal length per call: under a Hard contract every plan of such a model runs on an engine with this bit, else the plan is dropped under the default candidate set and refused as a named candidate, and with no plan left anira_handler_prepare fails with ANIRA_ERROR_NOT_SUPPORTED naming the engine and the tensor (declare a fixed window, window_min = window_max, for an engine without it). With ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it the engine promises no allocation for any legal length after the warm-up at prepare: a forced inline or hybrid execution (ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID), which runs lengths on the driver thread, needs both bits for a flexible window, and worker execution this bit alone. Every built-in engine sets it on the CPU path of a native build (not on another provider, nor under WebAssembly, where no probe ran them): each call runs at the extents its tensors carry, bound in place where the engine binds the slot in place. TensorFlow Lite and LiteRT plan the call's shape again at every change of length (it allocates), and ExecuTorch runs at or below the bound its export planned. A built-in engine refuses a template without a bound at load (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow Lite a record whose calls vary in length over a model with variable tensors, which it zeroes whenever it plans."
         },
         {
           "kind": "define",
@@ -3901,7 +3901,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "The window of a Streamed or Buffer spec: the Time extents one inference accepts, in elements along the Time axis; the fixed case is window_min == window_max, and a window quantum (anira_tensor_spec_set_window_quantum) narrows it to its multiples. Beyond window_max the role decides: a Streamed job is cut into windows advancing by the hop, a Buffer job (one inference, never cut) is refused at submit. A Buffer's overlap is 0 (one object has no previous window): any other is ANIRA_ERROR_CONFIG, naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis, without a window (this setter never called, or called with (0, 0)) has one derived at validation, the fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract the anchor hop pins like any flexible window; the overlap is 0 then. A declared window always wins. A Static or State spec, a Buffer spec without a Time axis and a data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec: anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window back, and the window in use is the plan report's (anira_plan_slot.window, window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min, window_max >= window_min) is checked at prepare.",
+          "doc": "The window of a Streamed or Buffer spec: the Time extents one inference accepts, in elements along the Time axis; the fixed case is window_min == window_max, and a window quantum (anira_tensor_spec_set_window_quantum) narrows it to its multiples. Beyond window_max the role decides: a Streamed job is cut into windows advancing by the hop, a Buffer job (one inference, never cut) is refused at submit. A Buffer's overlap is 0 (one object has no previous window): any other is ANIRA_ERROR_CONFIG, naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis, without a window (this setter never called, or called with (0, 0)) has one derived at validation, the fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec follows the anchor hops like any flexible window; the overlap is 0 then. A flexible window on a Streamed spec is a promise that the model runs any legal length per call (no host block pins one): every plan's engine sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else anira_handler_prepare drops or refuses the plan; a model of one length declares a fixed window. Every inference of the tensor runs a legal window: the anchor hops a Hard session's calls run are the joint grid of the time ratios and the window quanta within every window, and the window in use is the one at the smallest. A declared window always wins. A Static or State spec, a Buffer spec without a Time axis and a data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec: anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window back, and the window in use is the plan report's (anira_plan_slot.window, window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min, window_max >= window_min) is checked at prepare.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a negative value other than ANIRA_UNBOUNDED as window_max."
         },
         {
@@ -7986,7 +7986,7 @@
             {
               "name": "inputs",
               "type": "const anira_tensor*",
-              "doc": "num_inputs templates in slot order, State tensors included: the MODEL end of every input, the spec's dtype and shape at the pinned window, all-zero strides, the slot's host domain, no memory (never dereferenced). What anira_processor_input_tensor will fill, minus the data; an engine's process sees the ENGINE side of the same slots, the templates of its load record."
+              "doc": "num_inputs templates in slot order, State tensors included: the MODEL end of every input, the spec's dtype and shape at the window in use, all-zero strides, the slot's host domain, no memory (never dereferenced). What anira_processor_input_tensor will fill, minus the data; an engine's process sees the ENGINE side of the same slots, the templates of its load record."
             },
             {
               "name": "outputs",
@@ -8976,7 +8976,7 @@
             {
               "name": "inputs",
               "type": "const anira_tensor*",
-              "doc": "num_inputs templates in slot order, State tensors included: the ENGINE side of every input, the spec's dtype and the extents in the engine's order (the entry's layout applied) at the pinned window, all-zero strides, ANIRA_DOMAIN_HOST, no memory (never dereferenced). What process will be handed, minus the data."
+              "doc": "num_inputs templates in slot order, State tensors included: the ENGINE side of every input, the spec's dtype and the extents in the engine's order (the entry's layout applied) at the largest window a call runs (a flexible window's Time extent varies per call between the windows at the smallest anchor hop and the largest a call holds, under ANIRA_ENGINE_FLAG_DYNAMIC_TIME), all-zero strides, ANIRA_DOMAIN_HOST, no memory (never dereferenced). What process will be handed, minus the data."
             },
             {
               "name": "outputs",
@@ -9594,7 +9594,7 @@
             {
               "name": "window",
               "type": "int64_t",
-              "doc": "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one pinned to the anchor hop from the contract's host blocks, declared or derived alike (window_derived); for a Buffer slot (Async) its effective maximum, the smaller of its window_max and the contract's (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a Buffer without a Time axis or with a data-dependent one). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one at the smallest anchor hop the model allows whatever the host blocks, declared or derived alike (window_derived); for a Buffer slot (Async) its effective maximum, the smaller of its window_max and the contract's (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a Buffer without a Time axis or with a data-dependent one). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "hop",

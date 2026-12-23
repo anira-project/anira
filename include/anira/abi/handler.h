@@ -230,9 +230,9 @@ typedef struct anira_plan_slot {
     uint32_t window_derived;
     /**
      * The window the slot runs at, in elements along its Time axis per inference: a fixed
-     * window as it is, a flexible one pinned to the anchor hop from the contract's host blocks,
-     * declared or derived alike (window_derived); for a Buffer slot (Async) its effective
-     * maximum, the smaller of its window_max and the contract's
+     * window as it is, a flexible one at the smallest anchor hop the model allows whatever the
+     * host blocks, declared or derived alike (window_derived); for a Buffer slot (Async) its
+     * effective maximum, the smaller of its window_max and the contract's
      * (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a
      * Buffer without a Time axis or with a data-dependent one). The same in every plan of the
      * report. A tail field: a caller whose header ends before it gets its rows without it.

@@ -1068,8 +1068,14 @@ export class AniraBindings {
    * naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis,
    * without a window (this setter never called, or called with (0, 0)) has one derived at
    * validation, the fixed window of its Time extent, or, on a dynamic Time axis, the
-   * flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract
-   * the anchor hop pins like any flexible window; the overlap is 0 then. A declared
+   * flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec follows the anchor
+   * hops like any flexible window; the overlap is 0 then. A flexible window on a Streamed
+   * spec is a promise that the model runs any legal length per call (no host block pins
+   * one): every plan's engine sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else
+   * anira_handler_prepare drops or refuses the plan; a model of one length declares a
+   * fixed window. Every inference of the tensor runs a legal window: the anchor hops a
+   * Hard session's calls run are the joint grid of the time ratios and the window quanta
+   * within every window, and the window in use is the one at the smallest. A declared
    * window always wins. A Static or State spec, a Buffer spec without a Time axis and a
    * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
    * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
