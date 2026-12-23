@@ -10,7 +10,10 @@
 // fetches those) the way a site serves its own. A path under /__truncate-once/ serves the file at
 // the rest of the path, but its first request is cut short: the Content-Length of the whole file,
 // half of the bytes, then the connection closed (boot-failure.html, download-retry.html: a
-// download tried again).
+// download tried again); a query string names another such file (the server counts and cuts
+// short by path and query, and serves the path). A page reads the console messages of its own
+// and of its Workers so far with `await anira_test_console()`: { type, text, worker }, `worker`
+// true for a Worker's (boot-failure.html: where a Worker's own record goes).
 // Then the processor-and-engine check page once more
 // under Vite's dev server (vite's createServer over the example's config), whose transform of the
 // module's glue the worklet scope must survive (decision D2; cmake/wasm-glue-rewrite.cmake). Exit
@@ -44,17 +47,19 @@ const resolveFile = (file) => {
   return null
 }
 
-// The requests served, by path: a page reads them from /__requests (ort.html: the model is
-// fetched once, by the main thread, not once per Worker).
+// The requests served, by path and query: a page reads them from /__requests (ort.html: the
+// model is fetched once, by the main thread, not once per Worker).
 const requestCounts = {}
-// The files under /__truncate-once/ whose first request was cut short already, and the pages
-// served without COOP/COEP, which are therefore not cross-origin isolated.
+// The paths (and queries) under /__truncate-once/ whose first request was cut short already, and
+// the pages served without COOP/COEP, which are therefore not cross-origin isolated.
 const TRUNCATE_PREFIX = '/__truncate-once/'
 const truncated = new Set()
 const notIsolated = new Set(['/test/browser/not-isolated.html'])
 
 const server = http.createServer((request, response) => {
-  const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
+  const url = new URL(request.url, 'http://localhost')
+  const pathname = decodeURIComponent(url.pathname)
+  const key = pathname + url.search
   if (pathname === '/__requests') {
     response.writeHead(200, {
       'Content-Type': 'application/json',
@@ -63,7 +68,7 @@ const server = http.createServer((request, response) => {
     response.end(JSON.stringify(requestCounts))
     return
   }
-  requestCounts[pathname] = (requestCounts[pathname] ?? 0) + 1
+  requestCounts[key] = (requestCounts[key] ?? 0) + 1
   const truncate = pathname.startsWith(TRUNCATE_PREFIX)
   const served = truncate ? `/${pathname.slice(TRUNCATE_PREFIX.length)}` : pathname
   const inModels = served.startsWith(MODELS_PREFIX)
@@ -85,8 +90,8 @@ const server = http.createServer((request, response) => {
           'Cross-Origin-Embedder-Policy': 'require-corp',
         }),
   }
-  if (truncate && !truncated.has(pathname)) {
-    truncated.add(pathname)
+  if (truncate && !truncated.has(key)) {
+    truncated.add(key)
     const bytes = fs.readFileSync(file)
     response.writeHead(200, { ...headers, 'Content-Length': bytes.length })
     response.write(bytes.subarray(0, bytes.length >> 1), () => response.socket?.destroy())
@@ -165,8 +170,15 @@ try {
     )
     const dev = pathname === 'dev' ? await devServer() : null
     const page = await browser.newPage()
+    const consoleMessages = []
+    await page.exposeFunction('anira_test_console', () => consoleMessages)
     page.on('console', (message) => {
       console.log(`page: ${message.text()}`)
+      consoleMessages.push({
+        type: message.type(),
+        text: message.text(),
+        worker: message.worker() !== null,
+      })
       // A load the browser refused, such as Firefox's "Security Error: Content at ... may not
       // load or link to file:///...", fails the page even when its checks pass.
       if (/Security Error|may not load or link to/.test(message.text())) {

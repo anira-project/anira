@@ -22,7 +22,11 @@
 //    after it, and the handler prepares and warms up on the Workers.
 // 7. boot-truncated-worker.js, the ONNX Runtime Web engine whose model URL the test server cuts
 //    short once (run.mjs): the engine fetches it again, ready() resolves, the handler prepares
-//    and warms up on it; the server saw the URL twice.
+//    and warms up on it; the server saw the URL twice. The retry's Warning record is the
+//    Worker's own, and reaches the console once, from the Worker, in each state of the page's
+//    log: with a sink of the page's own (the Worker's registry writes it, consoleLogSink; the
+//    page's sink never gets it), with none (setLogSink(null): the platform sink writes it), and
+//    with the console sink (setLogSink()). One context per state, each a URL of its own.
 //
 // The verdict is window.anira_test_result.
 import {
@@ -347,23 +351,53 @@ const slowInit = async (anira, check, workerModule) => {
   }
 }
 
-// 7. The engine's model download is cut short once.
-const downloadCutShort = async (anira, check, workerModule) => {
+// 7. The engine's model download is cut short once, the page's log in `state`.
+const downloadCutShort = async (anira, check, workerModule, state) => {
+  const pageRecords = []
+  if (state === 'a sink of its own')
+    anira.setLogSink((record) => pageRecords.push(record))
+  else if (state === 'no sink') anira.setLogSink(null)
+  else anira.setLogSink()
+  const query = `?log=${state.replaceAll(' ', '-')}`
+  const truncated = TRUNCATED_ONNX + query
   const model = await ModelConfig.fromUrl(anira, './ort-gain.model.json', {
     fetchModel: () => false, // the engine runs its own model
   })
-  const context = Context.create(anira, { threads: 1, workerModule })
+  const context = Context.create(anira, {
+    threads: 1,
+    workerModule: workerModule + query,
+  })
   try {
     const ready = await readyOf(context)
     check(
       ready.resolved,
-      `a model download cut short once: the engine fetches it again and ready() resolves ` +
-        `(${ready.error?.message ?? 'resolved'})`
+      `${state}: a model download cut short once: the engine fetches it again and ready() ` +
+        `resolves (${ready.error?.message ?? 'resolved'})`
     )
-    const seen = await requests(TRUNCATED_ONNX)
+    const seen = await requests(truncated)
     check(
       seen === 2,
-      `the server saw the model's URL twice, the first response cut short (${seen})`
+      `${state}: the server saw the model's URL twice, the first response cut short (${seen})`
+    )
+    // The retry's warning, one record of the Worker's: on the console once, at warning level,
+    // from the Worker, in the format of the sink that wrote it.
+    const retry = `onnxruntime-web: fetching ${truncated} failed (attempt 1 of 4`
+    const written = (await anira_test_console()).filter(({ text }) =>
+      text.includes(retry)
+    )
+    const format = state === 'no sink' ? '[warn][native][anira.web] ' : '[anira.web] '
+    check(
+      written.length === 1 &&
+        written[0].worker &&
+        written[0].type === 'warning' &&
+        written[0].text.startsWith(format + retry),
+      `${state}: the retry's warning reaches the Worker's console once, as ` +
+        `"${format}onnxruntime-web: ..." (${JSON.stringify(written)})`
+    )
+    check(
+      !pageRecords.some(({ message }) => message.includes(retry)),
+      `${state}: the page's sink never gets the Worker's record ` +
+        `(${pageRecords.length} records)`
     )
     const { error, handler, report } = prepareOn(
       anira,
@@ -376,12 +410,13 @@ const downloadCutShort = async (anira, check, workerModule) => {
     handler?.destroy()
     check(
       handler !== undefined && row?.warmupIterations > 0,
-      `and the handler prepares, its warm-up run by the engine on the Worker ` +
+      `${state}: and the handler prepares, its warm-up run by the engine on the Worker ` +
         `(${error?.message ?? `${row?.warmupIterations} warm-up inferences`})`
     )
   } finally {
     context.destroy()
     model.destroy()
+    anira.setLogSink(() => {})
   }
 }
 
@@ -392,19 +427,21 @@ const run = async () => {
   anira.setLogSink(() => {})
   // One scenario after the other, each context destroyed before the next is created; one that
   // throws is a failed check, and the next runs all the same.
-  for (const [scenario, file] of [
+  for (const [scenario, file, ...rest] of [
     [initRejects, './boot-failure-init-worker.js'],
     [importThrows, './boot-failure-import-worker.js'],
     [firstFailureStays, './boot-failure-timed-worker.js'],
     [cancelledRecordsNothing, './boot-failure-timed-worker.js'],
     [longFailureCut, './boot-failure-timed-worker.js'],
     [slowInit, './boot-slow-worker.js'],
-    [downloadCutShort, './boot-truncated-worker.js'],
+    [downloadCutShort, './boot-truncated-worker.js', 'a sink of its own'],
+    [downloadCutShort, './boot-truncated-worker.js', 'no sink'],
+    [downloadCutShort, './boot-truncated-worker.js', 'the console sink'],
   ]) {
     try {
-      await scenario(anira, check, new URL(file, import.meta.url).href)
+      await scenario(anira, check, new URL(file, import.meta.url).href, ...rest)
     } catch (error) {
-      check(false, `${scenario.name} threw: ${error}`)
+      check(false, `${scenario.name}${rest.length ? ` (${rest})` : ''} threw: ${error}`)
     }
   }
   return { checks }
