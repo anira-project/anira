@@ -722,9 +722,7 @@ bool LatencyCalculator::default_quantum_is_host_block_min(const capi::HardContra
 
 double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
                                              const capi::HardContract& hard) {
-    const double hop = anchor_hop(derived);
-    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
-    return inline_load_factor(block_grid(derived, hard));
+    return worst_inline_block(derived, hard).m_factor;
 }
 
 double LatencyCalculator::inline_load_factor(const BlockGrid& grid) {

@@ -938,21 +938,10 @@ void check_per_call_lengths(const anira_pipeline& pipeline,
     const std::optional<anira::capi::FlexibleWindow> flexible =
         anira::capi::first_flexible_window(model, derived);
     if (!flexible.has_value()) { return; }
-    const anira_tensor_spec& spec =
-        flexible->m_is_input ? model.m_inputs[flexible->m_slot] : model.m_outputs[flexible->m_slot];
-    const anira::capi::DerivedSpec& window = flexible->m_is_input
-                                                 ? derived.m_inputs[flexible->m_slot]
-                                                 : derived.m_outputs[flexible->m_slot];
-    const bool on_driver =
-        execution == ANIRA_EXECUTION_INLINE || execution == ANIRA_EXECUTION_HYBRID;
-    const std::string tensor =
-        std::string(flexible->m_is_input ? "input" : "output") + " slot " +
-        std::to_string(flexible->m_slot) + " '" + spec.m_name + "' declares the flexible window [" +
-        std::to_string(window.m_window_min) + ", " +
-        (window.m_window_max == ANIRA_UNBOUNDED ? std::string("unbounded")
-                                                : std::to_string(window.m_window_max)) +
-        "]" + (window.m_window_derived ? " (derived: its Time axis is dynamic)" : "") +
-        ", the promise that the model runs any legal length per call";
+    const std::string tensor = anira::capi::flexible_window_text(*flexible);
+    const char* driver_execution = execution == ANIRA_EXECUTION_INLINE   ? "inline"
+                                   : execution == ANIRA_EXECUTION_HYBRID ? "hybrid"
+                                                                         : nullptr;
     const auto plan_text = [&](const anira::capi::PlanKey& key) {
         const anira::capi::ModelEntry& row = model.m_models[key.m_row];
         return "models[" + std::to_string(key.m_row) + "] on " +
@@ -961,33 +950,31 @@ void check_per_call_lengths(const anira_pipeline& pipeline,
                                           key.m_provider,
                                           key.m_provider_id);
     };
-    // What a plan's engine lacks of the promise, as the words after the plan, or NULL.
-    const auto lacks = [&](const anira::capi::PlanKey& key) -> const char* {
+    // What a plan's engine lacks of the promise, as the words after the plan; empty where it
+    // gives it.
+    const auto lacks = [&](const anira::capi::PlanKey& key) -> std::string {
         const uint32_t flags =
             plan_engine_flags(pipeline, model.m_models[key.m_row], key.m_provider);
         if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME)) == 0) {
             return "runs on an engine without per-call lengths (ANIRA_ENGINE_FLAG_DYNAMIC_TIME); "
-                   "declare a fixed window (window_min = window_max) for an engine without "
-                   "per-call lengths";
+                   "declare a fixed window (window_min = window_max) for such an engine";
         }
-        if (on_driver && (flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
-            return execution == ANIRA_EXECUTION_INLINE
-                       ? "runs on an engine that does not promise to run a new length without "
-                         "allocating (ANIRA_ENGINE_FLAG_REALTIME_SAFE), which execution inline "
-                         "needs: it runs every length on the driver thread; use "
-                         "ANIRA_EXECUTION_WORKER"
-                       : "runs on an engine that does not promise to run a new length without "
-                         "allocating (ANIRA_ENGINE_FLAG_REALTIME_SAFE), which execution hybrid "
-                         "needs: it runs lengths on the driver thread; use ANIRA_EXECUTION_WORKER";
+        if (driver_execution != nullptr &&
+            (flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
+            return std::string(
+                       "runs on an engine that does not promise to run a new length without "
+                       "allocating (ANIRA_ENGINE_FLAG_REALTIME_SAFE), which execution ") +
+                   driver_execution +
+                   " needs: it runs lengths on the driver thread; use ANIRA_EXECUTION_WORKER";
         }
-        return nullptr;
+        return {};
     };
     std::vector<anira::capi::PlanKey> kept;
     kept.reserve(derived.m_plans.size());
     std::string dropped;
     for (anira::capi::PlanKey& key : derived.m_plans) {
-        const char* missing = lacks(key);
-        if (missing == nullptr) {
+        const std::string missing = lacks(key);
+        if (missing.empty()) {
             kept.push_back(std::move(key));
             continue;
         }
@@ -1979,10 +1966,14 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
 // LatencyCalculator::worst_inline_block names) is refused, ANIRA_ERROR_NOT_SUPPORTED naming the
 // plan, the block, its inferences and their time; worker execution counts what the calls wait in
 // its latency. Auto never comes here (it builds inline only below the driver ratio), and a model of
-// fixed windows keeps its verdict (not real-time) as before. `rows` are the plan rows with the
-// figures the verdicts read, `form` and `hard` the stream's form and the resolved Hard half.
-void refuse_unfit_inline_calls(const anira_handler& handler,
+// fixed windows keeps its verdict (not real-time) as before. `subject` begins the message (the
+// entry), `rows` are the plan rows with the figures the verdicts read, the first of them the
+// table's plan `first`, `form` and `hard` the stream's form and the resolved Hard half. A prepare
+// checks its rows after its pass, an add the rows it adds after its own.
+void refuse_unfit_inline_calls(const char* subject,
+                               const anira_handler& handler,
                                const std::vector<anira::capi::Plan>& rows,
+                               size_t first,
                                const anira::capi::Derived& form,
                                const anira::capi::HardContract& hard) {
     const anira_model_config& model =
@@ -2000,32 +1991,29 @@ void refuse_unfit_inline_calls(const anira_handler& handler,
         const double time_ms =
             info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
         const double period_ms = 1000.0 * worst.m_block / hard.m_host_rate;
-        const std::string& name = flexible->m_is_input ? model.m_inputs[flexible->m_slot].m_name
-                                                       : model.m_outputs[flexible->m_slot].m_name;
-        std::array<char, 320> numbers{};
-        static_cast<void>(std::snprintf(
-            numbers.data(),
-            numbers.size(),
-            ": a call of the host block of %g samples of the anchor completes up to %lld "
-            "inferences of %.3f ms, beyond its period of %.3f ms (an inline load of %.2f); %s "
-            "slot %zu '",
-            worst.m_block,
-            static_cast<long long>(worst.m_hops),
-            time_ms,
-            period_ms,
-            load,
-            flexible->m_is_input ? "input" : "output",
-            flexible->m_slot));
+        std::array<char, 256> numbers{};
+        static_cast<void>(
+            std::snprintf(numbers.data(),
+                          numbers.size(),
+                          ": a call of the host block of %g samples of the anchor completes up to "
+                          "%lld inferences of %.3f ms, beyond its period of %.3f ms (an inline "
+                          "load of %.2f); ",
+                          worst.m_block,
+                          static_cast<long long>(worst.m_hops),
+                          time_ms,
+                          period_ms,
+                          load));
         throw StatusError(
             ANIRA_ERROR_NOT_SUPPORTED,
-            "contract: execution inline: plan " + std::to_string(plan) + " (" +
+            std::string(subject) + ": execution inline: plan " + std::to_string(first + plan) +
+                " (" +
                 anira::capi::backend_label(static_cast<anira_engine>(info.engine),
                                            info.engine_id != nullptr ? info.engine_id : "",
                                            static_cast<anira_provider>(info.provider),
                                            info.provider_id != nullptr ? info.provider_id : "") +
-                ")" + numbers.data() + name +
-                "' has a flexible window, and under inline execution every call's inferences fit "
-                "that call's period: use ANIRA_EXECUTION_WORKER, whose latency covers them");
+                ")" + numbers.data() + anira::capi::flexible_window_text(*flexible) +
+                ", and under inline execution every call's inferences fit that call's period: use "
+                "ANIRA_EXECUTION_WORKER, whose latency covers them");
     }
 }
 
@@ -3762,7 +3750,7 @@ BuildOutcome build_handler(anira_handler& handler,
     // A forced inline over a flexible window: every call fits its period, or the prepare fails.
     if (prepared_hard.m_execution == ANIRA_EXECUTION_INLINE &&
         prepared_hard.m_requested_execution != ANIRA_EXECUTION_AUTO) {
-        refuse_unfit_inline_calls(handler, handler.m_plans, prepared, prepared_hard);
+        refuse_unfit_inline_calls("contract", handler, handler.m_plans, 0, prepared, prepared_hard);
     }
 
     // Auto's inline build stands only where every plan's figure fits; the first plan whose
@@ -4467,6 +4455,18 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
             set_row(plan);
             report->m_plans[first_index + plan] = plans[plan].m_info;
         }
+    }
+
+    // A forced inline over a flexible window: every call of an added plan fits its period too, as
+    // the prepare's plans do.
+    if (hard.m_execution == ANIRA_EXECUTION_INLINE &&
+        hard.m_requested_execution != ANIRA_EXECUTION_AUTO) {
+        refuse_unfit_inline_calls("anira_handler_add_variant",
+                                  handler,
+                                  plans,
+                                  first_index,
+                                  handler.m_derived,
+                                  hard);
     }
 
     warn_added_latency(handler, live, variant);
