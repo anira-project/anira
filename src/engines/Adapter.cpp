@@ -46,10 +46,13 @@ bool Model::time_varies() const noexcept {
 
 // ---- Call extents ---------------------------------------------------------------------------
 
-size_t TensorInfo::template_elements() const noexcept {
+namespace {
+
+// The product of `dims`: 0 where an extent is not positive, is wider than a size_t (a 32-bit
+// target) or the product passes its range.
+size_t checked_product(std::span<const int64_t> dims) noexcept {
     size_t count = 1;
-    for (const int64_t extent : m_dims) {
-        // Wider than a size_t (a 32-bit target), or past its range once multiplied: no count.
+    for (const int64_t extent : dims) {
         if (extent <= 0 || static_cast<uint64_t>(extent) > SIZE_MAX ||
             count > SIZE_MAX / static_cast<size_t>(extent)) {
             return 0;
@@ -57,6 +60,23 @@ size_t TensorInfo::template_elements() const noexcept {
         count *= static_cast<size_t>(extent);
     }
     return count;
+}
+
+// "[1, 2, 64]"; a negative extent prints as it is (an engine's mark of a dynamic axis, the
+// record's markers).
+std::string shape_text(std::span<const int64_t> dims) {
+    std::string text = "[";
+    for (size_t i = 0; i < dims.size(); ++i) {
+        if (i > 0) { text += ", "; }
+        text += std::to_string(dims[i]);
+    }
+    return text + "]";
+}
+
+}  // namespace
+
+size_t TensorInfo::template_elements() const noexcept {
+    return checked_product(m_dims);
 }
 
 std::optional<size_t> TensorInfo::data_dependent_axis() const noexcept {
@@ -124,27 +144,21 @@ std::string call_extents_refusal(const char* engine,
                                  const TensorInfo& tensor,
                                  const anira_tensor& call) {
     const size_t elements = anira_tensor_num_elements(&call);
-    const auto text_of = [](std::span<const int64_t> dims) {
-        std::string text;
-        for (const int64_t extent : dims) {
-            text += text.empty() ? "[" : ", ";
-            text += std::to_string(extent);
-        }
-        return text + "]";
-    };
-    const std::string extents = text_of(tensor.m_dims);
+    const std::string extents = shape_text(tensor.m_dims);
     if (const std::optional<size_t> data_dependent = tensor.data_dependent_axis()) {
         // Read by shape: the call's shape against the template's, the capacity's axis named.
         std::string message =
             std::string(engine) + ": " + side + " slot " + std::to_string(slot) + " carries " +
-            text_of(
+            shape_text(
                 std::span<const int64_t>(call.shape, std::min<size_t>(call.ndim, ANIRA_MAX_RANK))) +
             ", which its extents " + extents + " do not give: the data-dependent axis " +
             std::to_string(*data_dependent) +
             " takes any capacity above 0, every other axis the template's extent";
         if (tensor.m_time.has_value() && tensor.time_varies()) {
-            message += " (the Time axis " + std::to_string(tensor.m_time->m_index) + " from " +
-                       std::to_string(std::max<int64_t>(tensor.m_time->m_min, 1)) + " up)";
+            const TensorInfo::TimeAxis& time = *tensor.m_time;
+            message += " (the Time axis " + std::to_string(time.m_index) + " from " +
+                       std::to_string(std::max<int64_t>(time.m_min, 1)) + " to " +
+                       std::to_string(tensor.m_dims[time.m_index]) + ")";
         }
         return message;
     }
@@ -188,32 +202,29 @@ CallSlot::Memory CallSlot::memory_of(const anira_tensor& call) {
     return Memory{.m_data = data, .m_elements = elements, .m_dims = m_dims};
 }
 
-size_t CallSlot::deliver(const Memory& memory,
-                         std::span<const int64_t> produced,
-                         const void* data,
-                         anira_tensor& descriptor) const {
-    const size_t axis = m_record->data_dependent_axis().value_or(0);
+size_t CallSlot::deliver_data_dependent(const Memory& memory,
+                                        std::span<const int64_t> produced,
+                                        const void* data,
+                                        anira_tensor& descriptor) const {
     // Built on a refusal only: the delivery itself allocates nothing.
     const auto where = [this] {
         return std::string(m_engine) + ": " + m_side + " slot " + std::to_string(m_slot);
     };
-    const auto dims_text = [](std::span<const int64_t> dims) {
-        std::string text;
-        for (const int64_t extent : dims) {
-            text += text.empty() ? "[" : ", ";
-            text += std::to_string(extent);
-        }
-        return text + "]";
-    };
+    const std::optional<size_t> marked = m_record->data_dependent_axis();
+    if (!marked.has_value()) {
+        throw StatusError(ANIRA_ERROR_INTERNAL,
+                          where() + " has no data-dependent axis: nothing is delivered there");
+    }
+    const size_t axis = *marked;
     bool others_match = produced.size() == memory.m_dims.size();
     for (size_t d = 0; others_match && d < produced.size(); ++d) {
         others_match = d == axis || produced[d] == memory.m_dims[d];
     }
     if (!others_match || produced[axis] < 0) {
         throw StatusError(ANIRA_ERROR_ENGINE,
-                          where() + ": the model made " + dims_text(produced) +
+                          where() + ": the model made " + shape_text(produced) +
                               ", every extent but the data-dependent axis " + std::to_string(axis) +
-                              "'s the call's " + dims_text(memory.m_dims));
+                              "'s the call's " + shape_text(memory.m_dims));
     }
     const int64_t capacity = memory.m_dims[axis];
     if (produced[axis] > capacity) {
@@ -253,9 +264,7 @@ void warm_up_scratch(const TensorInfo& record,
     if (const std::optional<size_t> data_dependent = record.data_dependent_axis()) {
         dims[*data_dependent] = 1;  // a capacity of 1: the warm-up discards what lands there
     }
-    size_t elements = 1;
-    for (const int64_t extent : dims) { elements *= static_cast<size_t>(extent); }
-    bytes.assign(elements * tensor_run::dtype_size(record.m_dtype), std::byte{0});
+    bytes.assign(checked_product(dims) * tensor_run::dtype_size(record.m_dtype), std::byte{0});
     if (at_smallest && record.m_time.has_value() && record.time_varies()) {
         dims[record.m_time->m_index] = std::max<int64_t>(record.m_time->m_min, 1);
     }
@@ -528,26 +537,27 @@ void require_f32(const Model& model, const char* engine) {
 }
 
 void require_bounded(const Model& model, const char* engine) {
-    const auto check = [engine](const std::vector<TensorInfo>& tensors, const char* side) {
-        for (size_t slot = 0; slot < tensors.size(); ++slot) {
-            const std::vector<int64_t>& dims = tensors[slot].m_dims;
-            for (size_t axis = 0; axis < dims.size(); ++axis) {
-                if (dims[axis] > 0) { continue; }
-                if (dims[axis] == ANIRA_DATA_DEPENDENT && std::string_view(side) == "output") {
-                    continue;  // a capacity per call, no template extent
+    const auto check =
+        [engine](const std::vector<TensorInfo>& tensors, const char* side, bool outputs) {
+            for (size_t slot = 0; slot < tensors.size(); ++slot) {
+                const std::vector<int64_t>& dims = tensors[slot].m_dims;
+                // An output's one data-dependent axis is a capacity per call, no template extent.
+                const std::optional<size_t> marked =
+                    outputs ? tensors[slot].data_dependent_axis() : std::nullopt;
+                for (size_t axis = 0; axis < dims.size(); ++axis) {
+                    if (dims[axis] > 0 || axis == marked) { continue; }
+                    throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                                      std::string(engine) + ": " + side + " slot " +
+                                          std::to_string(slot) + " '" + tensors[slot].m_name +
+                                          "': the template has no positive extent on axis " +
+                                          std::to_string(axis) + " (" + std::to_string(dims[axis]) +
+                                          "): a built-in engine runs every call at or below its "
+                                          "template, so the window needs a maximum");
                 }
-                throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                                  std::string(engine) + ": " + side + " slot " +
-                                      std::to_string(slot) + " '" + tensors[slot].m_name +
-                                      "': the template has no positive extent on axis " +
-                                      std::to_string(axis) + " (" + std::to_string(dims[axis]) +
-                                      "): a built-in engine runs every call at or below its "
-                                      "template, so the window needs a maximum");
             }
-        }
-    };
-    check(model.m_inputs, "input");
-    check(model.m_outputs, "output");
+        };
+    check(model.m_inputs, "input", false);
+    check(model.m_outputs, "output", true);
 }
 
 void require_no_data_dependent(const Model& model, const char* engine) {
@@ -578,16 +588,6 @@ std::string list_names(const std::vector<std::string>& names) {
     }
     if (names.empty()) { return "none"; }
     return any_named ? text : "unnamed: the side binds by position alone";
-}
-
-// "[1, 2, 64]"; a negative extent prints as it is (the engine's mark of a dynamic axis).
-std::string shape_text(const std::vector<int64_t>& dims) {
-    std::string text = "[";
-    for (size_t i = 0; i < dims.size(); ++i) {
-        if (i > 0) { text += ", "; }
-        text += std::to_string(dims[i]);
-    }
-    return text + "]";
 }
 
 // "onnxruntime: input slot 0 'audio_in': ".
@@ -701,6 +701,12 @@ ProviderRule provider_rule(bool is_input,
             break;
     }
     return rule;
+}
+
+Loaded::SlotEdge Loaded::copied_by_adapter(SlotEdge provider, const char* reason) noexcept {
+    return SlotEdge{.m_class = (std::max)(provider.m_class, ANIRA_EDGE_COPY),
+                    .m_moved_by = provider.m_moved_by | static_cast<uint32_t>(ANIRA_MOVER_ANIRA),
+                    .m_reason = reason};
 }
 
 Loaded::SlotEdge Loaded::provider_edge(bool is_input) const noexcept {

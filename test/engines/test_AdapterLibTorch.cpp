@@ -455,8 +455,25 @@ TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
 TEST(AdapterLibTorch, ADataDependentOutputFillsTheFrontOfItsCapacity) {
     anira_test::expect_a_data_dependent_output_fills_the_front_of_its_capacity(
         ANIRA_ENGINE_LIBTORCH,
-        anira_test::k_nonzero_pt.data(),
-        anira_test::k_nonzero_pt.size());
+        anira_test::k_zero_positions_pt.data(),
+        anira_test::k_zero_positions_pt.size());
+}
+
+// A TorchScript method may return another dtype from call to call: the zero-position module
+// returns int32 for an input whose first element is negative, which the call refuses
+// (ANIRA_ERROR_ENGINE) without writing the destination; the next call of the record's dtype runs.
+TEST(AdapterLibTorch, AResultOfAnotherDtypeFailsTheCall) {
+    const anira_test::OwnExecutorSession session(
+        anira_test::zero_positions_record(ANIRA_ENGINE_LIBTORCH,
+                                          anira_test::k_zero_positions_pt.data(),
+                                          anira_test::k_zero_positions_pt.size()));
+    anira_test::ZeroPositionsCall call;
+    EXPECT_EQ(call(session, {3}, -1.0F), ANIRA_ERROR_ENGINE);
+    EXPECT_EQ(call.extent, anira_test::ZeroPositionsCall::k_capacity);
+    call.expect_front({});
+    EXPECT_EQ(call(session, {3}), ANIRA_OK);
+    EXPECT_EQ(call.extent, 1);
+    call.expect_front({3});
 }
 
 // A call whose output descriptor is at another legal extent than its input's fails

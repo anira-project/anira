@@ -164,15 +164,19 @@ public:
     /// `memory` (memory_of). Every extent but the data-dependent axis's must be the call's, else
     /// anira::StatusError(ANIRA_ERROR_ENGINE); past the capacity (the call's extent there) it is
     /// anira::StatusError(ANIRA_ERROR_CAPACITY) naming the engine, the slot, the produced extent
-    /// and the capacity, and nothing is copied (nothing truncated). Else the produced elements go
-    /// into the front of the memory, packed in the produced shape, the rest of it untouched, and
-    /// the produced extent into `descriptor`'s shape on that axis, where the caller reads it
-    /// (explicit row-major strides are rewritten for the produced shape, so the descriptor
-    /// describes the front block). Returns the bytes copied.
-    size_t deliver(const Memory& memory,
-                   std::span<const int64_t> produced,
-                   const void* data,
-                   anira_tensor& descriptor) const;
+    /// and the capacity, and nothing is copied (nothing truncated); in either case neither the
+    /// memory nor `descriptor` changes. Else the produced elements go into the front of the
+    /// memory, packed in the produced shape, the rest of it untouched, and the produced extent
+    /// into `descriptor`'s shape on that axis, where the caller reads it (explicit row-major
+    /// strides are rewritten for the produced shape, so the descriptor describes the front
+    /// block): the descriptor is in/out (Executor::process). Per slot: an adapter delivers its
+    /// data-dependent outputs one after the other, so a refusal of a later one leaves an earlier
+    /// one delivered, in a call that fails all the same. Returns the bytes copied. A slot without
+    /// a data-dependent axis is anira::StatusError(ANIRA_ERROR_INTERNAL).
+    size_t deliver_data_dependent(const Memory& memory,
+                                  std::span<const int64_t> produced,
+                                  const void* data,
+                                  anira_tensor& descriptor) const;
 
 private:
     const TensorInfo* m_record;
@@ -425,7 +429,13 @@ public:
     Executor& operator=(Executor&&) = delete;
 
     /// One inference over the context's tensors; any status but ANIRA_OK fails the chunk in the
-    /// scheduler, nothing is cleared or recorded here.
+    /// scheduler, nothing is cleared or recorded here. The descriptor of an output whose extent
+    /// the model decides (ANIRA_DATA_DEPENDENT; ONNX Runtime and LibTorch return one) is in/out:
+    /// it carries the destination's capacity on that axis in, and after ANIRA_OK the produced
+    /// extent out (CallSlot::deliver_data_dependent), with explicit strides rewritten for it. The
+    /// caller reads the produced extent there and sets the capacity, shape and strides, again
+    /// before every call: a descriptor reused as a call left it offers the last produced extent
+    /// as the next capacity.
     virtual anira_status process(const anira_engine_ctx& ctx) noexcept = 0;
     /// Re-initialises the state the engine keeps inside this executor, right before the
     /// process of the first inference of a new stream (an exclusive session's executor alone
@@ -614,6 +624,11 @@ public:
         static_cast<void>(slot);
         return provider_edge(is_input);
     }
+    /// The edge of a slot the adapter copies beside the provider's own move of it (an output
+    /// whose extent the model decides, which the runtime allocates): ANIRA_EDGE_COPY, or the
+    /// provider's class where it is worse, the provider's movers with ANIRA_MOVER_ANIRA, and
+    /// `reason` (static or owned by the loaded model).
+    static SlotEdge copied_by_adapter(SlotEdge provider, const char* reason) noexcept;
     /// The edge of a slot bound in place on the record's provider in one direction (`is_input`:
     /// an input, else an output), the provider rule (provider_rule) for that direction over the
     /// record's device memory, both directions' kept from the load (no allocation per call):
@@ -731,12 +746,14 @@ public:
     /// it the one caller.
     ///
     /// One inference on the session's own executor: copies the context (the caller's stays as it
-    /// is), writes the loaded pointer, instance 0 and ANIRA_ENGINE_CALL_OWN_EXECUTOR into it,
-    /// claims no slot, resets the executor first when `reset_first` (the caller's reset
-    /// boundary, which only a stateful session has: the plan's first inference of a new stream)
-    /// and runs process. One call at a time is the caller's to keep. Returns process's status;
-    /// ANIRA_ERROR_INVALID_STATE, and no engine call, over a model that was never loaded;
-    /// ANIRA_ERROR_INTERNAL, and no engine call, for a session without an own executor.
+    /// is; its tensors are the caller's, a data-dependent output's descriptor in/out as
+    /// Executor::process says), writes the loaded pointer, instance 0 and
+    /// ANIRA_ENGINE_CALL_OWN_EXECUTOR into it, claims no slot, resets the executor first when
+    /// `reset_first` (the caller's reset boundary, which only a stateful session has: the plan's
+    /// first inference of a new stream) and runs process. One call at a time is the caller's to
+    /// keep. Returns process's status; ANIRA_ERROR_INVALID_STATE, and no engine call, over a model
+    /// that was never loaded; ANIRA_ERROR_INTERNAL, and no engine call, for a session without an
+    /// own executor.
     anira_status run_own(const anira_engine_ctx& ctx, bool reset_first) noexcept;
 
     /// One shared call of this session through the loaded model's claim loop: copies the

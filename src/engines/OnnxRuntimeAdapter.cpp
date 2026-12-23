@@ -373,10 +373,10 @@ private:
     const Model* m_record = nullptr;
     std::vector<Ort::Value> m_inputs;   ///< per input slot, created over the descriptor per call
     std::vector<Ort::Value> m_outputs;  ///< per output slot, likewise
-    /// Per output slot: whether the model decides its extent (the runtime allocates it), and the
-    /// call's memory of such a slot, delivered into after the run.
-    std::vector<bool> m_output_data_dependent;
+    /// Per output slot: the call's memory of an output whose extent the model decides (the
+    /// runtime allocates it), delivered into after the run, and the extents the runtime made.
     std::vector<CallSlot::Memory> m_output_memory;
+    std::array<int64_t, ANIRA_MAX_RANK> m_produced{};
     bool m_discarding = false;  ///< the warm-up's runs: what a data-dependent output makes is
                                 ///< dropped
 };
@@ -430,7 +430,6 @@ void Instance::bind(const Model& model,
     m_record = &model;
     m_inputs.clear();
     m_outputs.clear();
-    m_output_data_dependent.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_name_store.push_back(m_session->GetInputNameAllocated(inputs[slot].m_index, m_allocator));
         m_input_names.push_back(m_name_store.back().get());
@@ -443,7 +442,6 @@ void Instance::bind(const Model& model,
         m_output_names.push_back(m_name_store.back().get());
         m_output_slots.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
         m_outputs.emplace_back(nullptr);
-        m_output_data_dependent.push_back(model.m_outputs[slot].data_dependent_axis().has_value());
     }
     m_output_memory.assign(outputs.size(), CallSlot::Memory{});
 }
@@ -475,7 +473,7 @@ void Instance::run(const anira_engine_ctx& ctx) {
         m_inputs[slot] = value_over(ctx.inputs[slot], m_input_slots[slot]);
     }
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        if (!m_output_data_dependent[slot]) {
+        if (!m_output_slots[slot].record().data_dependent_axis().has_value()) {
             m_outputs[slot] = value_over(ctx.outputs[slot], m_output_slots[slot]);
             continue;
         }
@@ -496,21 +494,18 @@ void Instance::run(const anira_engine_ctx& ctx) {
     if (m_discarding) { return; }
     // What the runtime produced on each such output, into the front of its descriptor's memory.
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        if (!m_output_data_dependent[slot]) { continue; }
+        if (!m_output_slots[slot].record().data_dependent_axis().has_value()) { continue; }
+        // The element type is the graph's, checked against the record at load. The rank too (at
+        // most ANIRA_MAX_RANK, the record's): the array holds it, and the C API reads the
+        // extents without a vector (the C++ GetDimensions is deprecated).
         const Ort::TensorTypeAndShapeInfo info = m_outputs[slot].GetTensorTypeAndShapeInfo();
-        const anira_dtype dtype = m_output_slots[slot].record().m_dtype;
-        if (info.GetElementType() != onnx_type_of(dtype)) {
-            throw StatusError(ANIRA_ERROR_ENGINE,
-                              std::string(k_engine) + ": output slot " + std::to_string(slot) +
-                                  ": the runtime produced another element type than " +
-                                  capi::dtype_word(dtype));
-        }
-        // The runtime's shape of what it made (an allocation, as the output itself is).
-        const std::vector<int64_t> produced = info.GetShape();
-        m_output_slots[slot].deliver(m_output_memory[slot],
-                                     produced,
-                                     m_outputs[slot].GetTensorRawData(),
-                                     ctx.outputs[slot]);
+        const size_t rank = (std::min)(info.GetDimensionsCount(), m_produced.size());
+        Ort::ThrowOnError(Ort::GetApi().GetDimensions(info, m_produced.data(), rank));
+        m_output_slots[slot].deliver_data_dependent(
+            m_output_memory[slot],
+            std::span<const int64_t>(m_produced.data(), rank),
+            m_outputs[slot].GetTensorRawData(),
+            ctx.outputs[slot]);
         count_copy_out();
     }
 }
@@ -596,14 +591,12 @@ public:
     /// front of the destination, COPY with the adapter's bit, beside the provider's move under
     /// the worse class off the host path.
     SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
-        SlotEdge edge = provider_edge(is_input);
-        if (is_input || slot >= m_output_data_dependent.size() || !m_output_data_dependent[slot]) {
+        const SlotEdge edge = provider_edge(is_input);
+        if (is_input || slot >= model().m_outputs.size() ||
+            !model().m_outputs[slot].data_dependent_axis().has_value()) {
             return edge;
         }
-        edge.m_class = (std::max)(edge.m_class, ANIRA_EDGE_COPY);
-        edge.m_moved_by |= ANIRA_MOVER_ANIRA;
-        edge.m_reason = m_data_dependent_reason.c_str();
-        return edge;
+        return copied_by_adapter(edge, m_data_dependent_reason.c_str());
     }
 
     std::string provider_reason() const override {
@@ -643,10 +636,6 @@ protected:
                                       k_engine,
                                       "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
-        m_output_data_dependent.clear();
-        for (const TensorInfo& tensor : model.m_outputs) {
-            m_output_data_dependent.push_back(tensor.data_dependent_axis().has_value());
-        }
         // The copy's reason, and off the host path the provider's beside it (its readback).
         m_data_dependent_reason =
             "onnxruntime: the model decides the output's extent, so the runtime allocates it and "
@@ -671,8 +660,8 @@ private:
     std::shared_ptr<const SharedEnvironment> m_shared;  ///< freed with the last executor over it
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
-    std::vector<bool> m_output_data_dependent;  ///< per output slot: the model decides its extent
-    std::string m_data_dependent_reason;        ///< the plan row's reason of such an output
+    std::string m_data_dependent_reason;  ///< the plan row's reason of an output whose extent
+                                          ///< the model decides
 };
 
 }  // namespace

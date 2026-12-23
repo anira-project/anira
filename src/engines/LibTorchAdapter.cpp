@@ -383,29 +383,31 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         // Time extent is not the template's).
         CallSlot& output = m_output_slots[slot];
         const anira_dtype dtype = output.record().m_dtype;
+        // A method may return another dtype from call to call (TorchScript is dynamic): each
+        // result is the record's dtype, or the call fails.
+        if (tensor.scalar_type() != torch_type_of(dtype)) {
+            throw StatusError(ANIRA_ERROR_ENGINE,
+                              std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                                  ": the method returned a " +
+                                  std::string(c10::toString(tensor.scalar_type())) +
+                                  " tensor, not " + capi::dtype_word(dtype));
+        }
         if (output.record().data_dependent_axis().has_value()) {
             // The model decides this output's extent: its produced elements go into the front of
-            // the destination, whose extent there is the capacity (CallSlot::deliver).
+            // the destination, whose extent there is the capacity (deliver_data_dependent).
             if (m_discarding) { continue; }
             const CallSlot::Memory memory = output.memory_of(ctx.outputs[slot]);
-            if (tensor.scalar_type() != torch_type_of(dtype)) {
-                throw StatusError(ANIRA_ERROR_ENGINE,
-                                  std::string(k_engine) + ": output slot " + std::to_string(slot) +
-                                      ": the method returned a " +
-                                      std::string(c10::toString(tensor.scalar_type())) +
-                                      " tensor, not " + capi::dtype_word(dtype));
-            }
             const at::Tensor packed = tensor.contiguous();
-            output.deliver(memory,
-                           std::span<const int64_t>(packed.sizes().data(), packed.sizes().size()),
-                           packed.const_data_ptr(),
-                           ctx.outputs[slot]);
+            output.deliver_data_dependent(
+                memory,
+                std::span<const int64_t>(packed.sizes().data(), packed.sizes().size()),
+                packed.const_data_ptr(),
+                ctx.outputs[slot]);
             count_copy_out();
             continue;
         }
         const auto [data, elements, dims] = output.memory_of(ctx.outputs[slot]);
-        if (tensor.scalar_type() != torch_type_of(dtype) ||
-            std::cmp_not_equal(tensor.numel(), elements)) {
+        if (std::cmp_not_equal(tensor.numel(), elements)) {
             throw StatusError(ANIRA_ERROR_ENGINE,
                               std::string(k_engine) + ": output slot " + std::to_string(slot) +
                                   ": the method returned a " +
