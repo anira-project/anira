@@ -110,12 +110,12 @@ struct ModelEntry {
     }
 };
 
-/// The platform's default wait strategy, of both waits: an idle inference thread's for work (the
-/// context's, anira_context_config_create stores it) and the driver thread's for a result
-/// (driver_wait, anira_contract_create_hard stores it). BLOCKING natively (#302: the backoff's
-/// spin, then a sleep on a semaphore); SPIN_BACKOFF on WebAssembly, where the driver thread (the
-/// audio worklet, the page's main thread) may not block and an idle Wasm Worker parks on the
-/// core's wake word under either.
+/// The platform's default wait strategy, of every wait: an idle inference thread's for work (its
+/// thread group's idle wait, what a context config that sets none answers) and the driver thread's
+/// for a result (driver_wait, anira_contract_create_hard stores it). BLOCKING natively (#302: the
+/// backoff's spin, then a sleep on a semaphore); SPIN_BACKOFF on WebAssembly, where the driver
+/// thread (the audio worklet, the page's main thread) may not block and an idle Wasm Worker parks
+/// on the core's wake word under either.
 #ifdef __EMSCRIPTEN__
 inline constexpr anira_wait_strategy k_default_wait = ANIRA_WAIT_SPIN_BACKOFF;
 #else
@@ -303,11 +303,19 @@ inline bool uses_inference_threads(anira_execution execution) noexcept {
     return true;
 }
 
-/// The rule of an anira_wait_strategy, shared by the two setters that take one (the context's,
-/// anira_context_config_set_threads, and anira_contract_hard_set_driver_wait) and the validator:
-/// SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two strategies by
-/// word (json.cpp's k_waits), so a file holds nothing else.
+/// The rule of an anira_wait_strategy, shared by the setters that take one (the two thread
+/// groups' idle waits, anira_context_config_set_realtime_idle_wait and
+/// anira_context_config_set_normal_idle_wait, and anira_contract_hard_set_driver_wait) and the
+/// validator: SPIN_BACKOFF or BLOCKING. The context and contract files spell the same two
+/// strategies by word (json.cpp's k_waits), so a file holds nothing else.
 bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
+
+/// Why a context config's two thread groups cannot run, or empty: both groups
+/// ANIRA_THREADS_SHARED (no thread at all; 0 and 0 is how a host brings every thread), an idle
+/// wait set for a SHARED group (no thread of its own waits), and on WebAssembly a realtime SHARED
+/// beside the normal group's ANIRA_THREADS_AUTO, which is SHARED there. What anira_context_create
+/// and the context file's parser refuse with ANIRA_ERROR_CONFIG; the text names the settings.
+std::string thread_groups_refusal(const anira_context_config& config);
 
 /// What a prepare resolves a contract's driver_wait to, the value its snapshot holds: the
 /// contract's strategy as it is natively; SPIN_BACKOFF on WebAssembly, where the driver thread
@@ -406,8 +414,8 @@ struct anira_model_config {
     std::string m_default_provider_id;
     anira_model_state m_state = ANIRA_MODEL_STATELESS;
     /// The shared instances of a stateless model: a count of at least 1, or
-    /// ANIRA_INSTANCES_AUTO (the default), which Core::create_session resolves to the inference
-    /// pool's thread count when the handler is prepared.
+    /// ANIRA_INSTANCES_AUTO (the default), which Core::create_session resolves to the thread count
+    /// of the group that runs the handler's work when the handler is prepared.
     uint32_t m_max_instances = ANIRA_INSTANCES_AUTO;
     std::string m_anchor;  ///< canonical name of the clock tensor; empty = the first streamed
     anira::capi::ExtBag m_ext;
@@ -416,8 +424,18 @@ struct anira_model_config {
 };
 
 struct anira_context_config {
-    uint32_t m_num_threads = ANIRA_THREADS_AUTO;
-    anira_wait_strategy m_wait = anira::capi::k_default_wait;  ///< the platform's default
+    /// The two thread groups' counts as set (anira_context_config_set_realtime_threads,
+    /// anira_context_config_set_normal_threads): a count, 0, ANIRA_THREADS_SHARED or
+    /// ANIRA_THREADS_AUTO (the default), which the core resolves (Core::sanitize_config).
+    uint32_t m_realtime_threads = ANIRA_THREADS_AUTO;
+    uint32_t m_normal_threads = ANIRA_THREADS_AUTO;
+    /// The two groups' idle waits as set (anira_context_config_set_realtime_idle_wait,
+    /// anira_context_config_set_normal_idle_wait); empty = the platform's default
+    /// (k_default_wait), which the getters answer and the core resolves. Kept apart from a set
+    /// default: a group set to ANIRA_THREADS_SHARED refuses a set idle wait
+    /// (thread_groups_refusal).
+    std::optional<anira_wait_strategy> m_realtime_idle_wait;
+    std::optional<anira_wait_strategy> m_normal_idle_wait;
     anira_log_level m_log_level = ANIRA_LOG_WARNING;
     anira_log_drain m_log_drain = ANIRA_LOG_DRAIN_THREAD;
     uint32_t m_drain_interval_ms = 10;

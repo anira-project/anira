@@ -45,7 +45,7 @@ const MODULE_INITIAL = 64 * MIB
 const MODULE_MAXIMUM = 2048 * MIB
 // What Anira.create starts with by default: the bundled model-file example (the gain model on a
 // context of ANIRA_THREADS_AUTO Workers, each with a 4 MiB stack) took 103 MiB of heap with 16
-// Workers, plus a quarter of headroom. A larger pool or model grows the memory from there.
+// Workers, plus a quarter of headroom. More Workers or a larger model grow the memory from there.
 const DEFAULT_INITIAL = 128 * MIB
 
 /**

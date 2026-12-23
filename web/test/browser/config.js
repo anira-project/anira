@@ -151,7 +151,7 @@ const run = async () => {
 
   // The file's warm-up runs at prepare on the pool's Workers, which start with the context:
   // ready() before the prepare.
-  const context = Context.create(anira, { threads: 1 })
+  const context = Context.create(anira, { realtimeThreads: 1 })
   await context.ready()
   const pipeline = Pipeline.create(anira).addInference(model)
   const handler = InferenceHandler.create(context, pipeline)

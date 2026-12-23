@@ -22,6 +22,7 @@
 #include "HardStream.h"
 #include "InstanceWaitList.h"
 #include "SessionElement.h"
+#include "ThreadGroup.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -48,6 +49,10 @@ std::atomic<unsigned int> s_num_loop_active{0};
 // to its end (process_dequeued_inference), idle threads none, and a job on a wait list one from
 // its push until a thread takes it (until it is run or given up). The unload hook waits on it.
 std::atomic<unsigned int> s_num_in_flight{0};
+// Process-wide count of the objects alive that take the queue's work, started or not
+// (InferenceThread::num_queue_takers): read by a prepare for its Warning that no thread serves
+// its work, a count and never a protocol, so relaxed.
+std::atomic<unsigned int> s_num_queue_takers{0};
 // Process-wide counts of the waits of idle threads for work, by strategy (test seams that count
 // only in a build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_blocking_waits /
 // num_spin_waits): one per wait, a spin-then-block one or a backoff, whose first look found no
@@ -138,13 +143,30 @@ constexpr double k_worker_stop_timeout_ms = 5000.0;
 
 namespace scheduler {
 
+const char* thread_name(ThreadGroup group) noexcept {
+    return group == ThreadGroup::Realtime ? "anira-realtime" : "anira-normal";
+}
+
 InferenceThread::InferenceThread(InferenceQueue& next_inference,
                                  anira_wait_strategy wait_strategy,
+                                 ThreadGroup group,
+                                 uint32_t work_classes,
                                  const detail::BackoffSchedule& backoff)
-    : m_next_inference(next_inference), m_wait_strategy(wait_strategy), m_backoff(backoff) {}
+    : m_next_inference(next_inference)
+    , m_wait_strategy(wait_strategy)
+    , m_group(group)
+    , m_work_classes(work_classes)
+    , m_backoff(backoff) {
+    if (takes_queue_work()) { s_num_queue_takers.fetch_add(1, std::memory_order::relaxed); }
+}
 
 InferenceThread::~InferenceThread() {
     stop();
+    if (takes_queue_work()) { s_num_queue_takers.fetch_sub(1, std::memory_order::relaxed); }
+}
+
+unsigned int InferenceThread::num_queue_takers() noexcept {
+    return s_num_queue_takers.load(std::memory_order::relaxed);
 }
 
 #ifndef __EMSCRIPTEN__
@@ -156,10 +178,16 @@ thl::core::RealtimeConstraint InferenceThread::realtime_constraint() noexcept {
 }
 
 bool InferenceThread::start() {
+    // The group's name and OS class: a realtime thread at RealTime (on Apple platforms under the
+    // time-constraint policy), a normal thread at Normal.
     thl::core::ThreadOptions options;
-    options.m_priority = thl::core::ThreadPriority::RealTime;
-    options.m_name = "anira-inference";
-    options.m_realtime = realtime_constraint();
+    options.m_name = thread_name(m_group);
+    if (m_group == ThreadGroup::Realtime) {
+        options.m_priority = thl::core::ThreadPriority::RealTime;
+        options.m_realtime = realtime_constraint();
+    } else {
+        options.m_priority = thl::core::ThreadPriority::Normal;
+    }
     // False when already running or when the OS refused the thread; the caller decides.
     if (!m_thread.start(options, [this](const thl::core::Thread&) { run_loop(); })) {
         return false;
@@ -210,7 +238,8 @@ bool InferenceThread::start() {
     m_worker_id = worker.m_id;
     m_worker_region = worker.m_region;
     m_worker_boot = worker.m_boot;
-    s_num_active_threads.fetch_add(1, std::memory_order::relaxed);
+    // Counted as a thread that will run the queue's work only when it takes it (run_loop()).
+    if (takes_queue_work()) { s_num_active_threads.fetch_add(1, std::memory_order::relaxed); }
     return true;
 }
 
@@ -255,7 +284,7 @@ void InferenceThread::stop() {
         }
         em::terminate_worker(worker, em::has_left(worker));
     }
-    if (m_is_running.exchange(false, std::memory_order::acq_rel)) {
+    if (m_is_running.exchange(false, std::memory_order::acq_rel) && takes_queue_work()) {
         s_num_active_threads.fetch_sub(1, std::memory_order::relaxed);
     }
 }
@@ -360,16 +389,17 @@ void InferenceThread::run_loop() {
     ChunkMark::prime_this_thread();
     // Count this thread as inside its loop, and mark the exit on the object, on every
     // platform: natively the active count, everywhere what release_core_if_idle() and
-    // (on WebAssembly) the destroy of a user-driven thread consult.
+    // (on WebAssembly) the destroy of a user-driven thread consult. A thread that takes none of
+    // the queue's work is marked on the object alone: no wait and no warm-up pass may count on it.
     struct LoopGuard {
-        LoopGuard(std::atomic<bool>& has_exited, std::atomic<bool>& in_loop)
-            : m_has_exited(has_exited), m_in_loop(in_loop) {
+        LoopGuard(std::atomic<bool>& has_exited, std::atomic<bool>& in_loop, bool counted)
+            : m_has_exited(has_exited), m_in_loop(in_loop), m_counted(counted) {
             m_has_exited.store(false, std::memory_order::release);
             m_in_loop.store(true, std::memory_order::release);
-            s_num_loop_active.fetch_add(1, std::memory_order::acq_rel);
+            if (m_counted) { s_num_loop_active.fetch_add(1, std::memory_order::acq_rel); }
         }
         ~LoopGuard() {
-            s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel);
+            if (m_counted) { s_num_loop_active.fetch_sub(1, std::memory_order::acq_rel); }
             m_in_loop.store(false, std::memory_order::release);
             m_has_exited.store(true, std::memory_order::release);
         }
@@ -377,7 +407,12 @@ void InferenceThread::run_loop() {
         LoopGuard& operator=(const LoopGuard&) = delete;
         std::atomic<bool>& m_has_exited;
         std::atomic<bool>& m_in_loop;
-    } const loop_guard(m_has_exited, m_in_loop);
+        bool m_counted;
+    } const loop_guard(m_has_exited, m_in_loop, takes_queue_work());
+    if (!takes_queue_work()) {
+        wait_for_stop();
+        return;
+    }
 #ifndef __EMSCRIPTEN__
     if (m_wait_strategy == ANIRA_WAIT_BLOCKING) {
         run_loop_blocking();
@@ -495,7 +530,26 @@ bool InferenceThread::execute() {
     // A host thread that pumps this call may never have run the loop: its first access to the
     // chunk marks is made here, ahead of the job's mark (run_loop()).
     ChunkMark::prime_this_thread();
+    // A thread that takes none of the queue's work runs nothing (wait_for_stop()).
+    if (!takes_queue_work()) { return false; }
     return run_next_job();
+}
+
+void InferenceThread::wait_for_stop() {
+    while (!should_exit()) {
+#ifdef ANIRA_INFERENCE_WAKE_WORD
+        // Parked on the wake word, which stop() bumps; bounded, so a missed bump costs a park.
+        const uint32_t seen = s_wake.load(std::memory_order::acquire);
+        if (should_exit()) { return; }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast) the builtin's int*
+        __builtin_wasm_memory_atomic_wait32(reinterpret_cast<int*>(&s_wake),
+                                            static_cast<int>(seen),
+                                            k_park_timeout_ns);
+#else
+        // The blocking wait's exit-check interval (wait_for_job()): a stop is seen within it.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#endif
+    }
 }
 
 bool InferenceThread::run_next_job() {

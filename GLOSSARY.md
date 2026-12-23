@@ -11,9 +11,16 @@ and is usually the host's audio thread.
 _Avoid_: driving thread, process thread, audio thread (the host's word for the thread that usually is it)
 
 **Inference thread**:
-A thread of anira's pool, or a host thread lent to it, that takes inferences off the driver threads
-and runs them.
+A thread of one of anira's two thread groups, or a host thread lent to them, that takes inferences off
+the driver threads and runs them.
 _Avoid_: worker thread, pool thread, background thread
+
+**Thread group**:
+The inference threads of one class of work, with their count, idle wait and OS class: the **realtime
+threads** run REALTIME work (every Hard handler's) at the real-time OS class, the **normal threads**
+NORMAL work (the Async contract's background jobs) at the normal one. A group set to SHARED has no
+threads of its own: its work runs on the other group's threads.
+_Avoid_: realtime pool, background pool
 
 ## Execution
 

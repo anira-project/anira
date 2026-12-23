@@ -349,7 +349,7 @@ They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the re
 the host's decision, trading
 real-time safety for a smaller latency (on WebAssembly every wait spins). A block not completed at
 the timeout is ``ANIRA_MISSED``; the next call discards its late samples before it delivers its own
-block. Without an inference thread inside its loop (the pool, or a host
+block. Without an inference thread inside its loop (anira's, or a host
 thread in ``anira_inference_thread_run_loop``; a host pumping ``execute`` does not count) a twin
 does what the nonblocking entry does and returns ``ANIRA_ERROR_INVALID_STATE`` with the counts that
 delivered. A push never waits.

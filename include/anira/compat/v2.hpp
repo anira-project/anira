@@ -313,7 +313,9 @@ struct LogConfig {
  * anira::ContextConfig when a handler is built (to_context_config). The default thread count is
  * k_threads_auto, the sentinel anira resolves (half the hardware threads, at least 1, on
  * WebAssembly too) where 2.x stored the resolved count: a host that read m_num_threads back to
- * learn the count reads the sentinel.
+ * learn the count reads the sentinel. 2.x's one pool is 3.x's realtime threads: the count and the
+ * wait strategy are theirs (anira_context_config_set_realtime_threads, _set_realtime_idle_wait),
+ * and the normal threads keep their default (they run no 2.x work).
  */
 struct ContextConfig {
     static constexpr unsigned k_threads_auto = ANIRA_THREADS_AUTO;
@@ -325,18 +327,18 @@ struct ContextConfig {
         m_log.m_level = log_level;
     }
 
-    /// The values a loaded context config holds (anira_context_config_threads and
-    /// anira_context_config_log), e.g. one ContextConfig::from_json read from a 2.x document. A
-    /// field the document left out reads anira's default: ANIRA_THREADS_AUTO threads, and the
+    /// The values a loaded context config holds (anira_context_config_realtime_threads,
+    /// anira_context_config_realtime_idle_wait and anira_context_config_log), e.g. one
+    /// ContextConfig::from_json read from a 2.x document. A field the document left out reads
+    /// anira's default: ANIRA_THREADS_AUTO threads, and the
     /// Warning level where 2.x took default_log_level(). The wait strategy a 2.x document leaves
     /// out stays 2.x's SpinBackoff (the upgrade keeps it); a version 3 file that leaves it out
     /// reads the platform's, Blocking natively.
     /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty handle.
     explicit ContextConfig(const anira::ContextConfig& loaded) {
-        uint32_t num_threads = 0;
-        anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF;
-        anira::detail::check(anira_context_config_threads(loaded.native(), &num_threads, &wait),
-                             "anira_context_config_threads");
+        // A NULL handle answers 0 and FORCE32 here, and the log's read below throws for it.
+        const uint32_t num_threads = anira_context_config_realtime_threads(loaded.native());
+        const anira_wait_strategy wait = anira_context_config_realtime_idle_wait(loaded.native());
         anira_log_desc log = ANIRA_LOG_DESC_INIT;
         anira::detail::check(anira_context_config_log(loaded.native(), &log),
                              "anira_context_config_log");
@@ -358,13 +360,15 @@ struct ContextConfig {
     WaitStrategy m_wait_strategy = WaitStrategy::SpinBackoff;
     LogConfig m_log;
 
-    /// The anira::ContextConfig of these values: the threads with the wait strategy, the log
-    /// level, the drain with its interval and the queue capacity; no sink, no flags, no device.
+    /// The anira::ContextConfig of these values: the realtime threads with the wait strategy as
+    /// their idle wait, the log level, the drain with its interval and the queue capacity; no
+    /// sink, no flags, no device.
     anira::ContextConfig to_context_config() const {
         anira::ContextConfig config;
-        config.threads(m_num_threads,
-                       m_wait_strategy == WaitStrategy::Blocking ? ANIRA_WAIT_BLOCKING
-                                                                 : ANIRA_WAIT_SPIN_BACKOFF);
+        config.realtime_threads(m_num_threads)
+            .realtime_idle_wait(m_wait_strategy == WaitStrategy::Blocking
+                                    ? ANIRA_WAIT_BLOCKING
+                                    : ANIRA_WAIT_SPIN_BACKOFF);
         anira_log_level level = ANIRA_LOG_WARNING;
         switch (m_log.m_level) {
             case LogLevel::Debug: level = ANIRA_LOG_DEBUG; break;
@@ -1972,9 +1976,10 @@ struct Context {
     /// anira_release_core_if_idle: true when the core was freed.
     static bool release_core_if_idle() noexcept { return anira_release_core_if_idle() != 0U; }
     static bool has_core() noexcept { return anira_has_core() != 0U; }
-    /// The size of the core's inference thread pool: 0 until the first handler is prepared
-    /// (the core builds the pool then); the host's own threads are not counted.
-    static unsigned get_num_inference_threads() noexcept { return anira_num_inference_threads(); }
+    /// The size of the core's inference thread pool, 3.x's realtime threads: 0 until the first
+    /// handler is prepared (the core builds the pool then); the host's own threads are not
+    /// counted.
+    static unsigned get_num_inference_threads() noexcept { return anira_num_realtime_threads(); }
     /// anira_drain_log: delivers the queued real-time records to the sinks.
     static size_t drain_log() noexcept { return anira_drain_log(); }
 };
@@ -2003,8 +2008,8 @@ struct Context {
  * with a backoff on WebAssembly), where 2.x polled without a blocking ratio; set_non_realtime still
  * waits for every inference, and is never refused (a wait without an inference loop fails the call
  * instead, which rt_error() reports); set_inference_backend of a backend without a plan keeps the
- * selection and logs; get_num_inference_threads is the pool size, 0 until the first prepare in the
- * process; every failure is an anira::Error.
+ * selection and logs; get_num_inference_threads is the pool size (the realtime threads), 0 until
+ * the first prepare in the process; every failure is an anira::Error.
  *
  * Real time: reset, get_latency, get_available_samples, set_inference_backend,
  * get_inference_backend and rt_error never wait and carry ANIRA_NONBLOCKING; the process, push and
@@ -2294,8 +2299,9 @@ public:
     }
     /// anira_drain_log: delivers the queued real-time records to the sinks.
     size_t drain_log() noexcept { return anira_drain_log(); }
-    /// The size of the core's inference thread pool: 0 until the first handler is prepared.
-    static unsigned get_num_inference_threads() noexcept { return anira_num_inference_threads(); }
+    /// The size of the core's inference thread pool, 3.x's realtime threads: 0 until the first
+    /// handler is prepared.
+    static unsigned get_num_inference_threads() noexcept { return anira_num_realtime_threads(); }
     /// Restarts the stream: the rings, the declared state and rt_error() (anira_handler_reset).
     void reset() noexcept ANIRA_NONBLOCKING { anira_handler_reset(m_handler); }
 

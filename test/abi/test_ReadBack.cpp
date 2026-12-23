@@ -1068,16 +1068,32 @@ TEST(AbiReadBack, TheVariantStateIsFreshUnlessSet) {
 
 TEST(AbiReadBack, ContextConfigThreadsAndLog) {
     const ContextConfig config;
-    uint32_t num_threads = 0;
-    anira_wait_strategy wait = ANIRA_WAIT_STRATEGY_FORCE32;
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, ANIRA_THREADS_AUTO) << "unset";
-    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING) << "unset: the native default (#302)";
-    ASSERT_EQ(anira_context_config_set_threads(config.m_config, 3, ANIRA_WAIT_SPIN_BACKOFF),
-              ANIRA_OK);
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, 3u);
-    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
+    // Each group's count and idle wait, unset, then set, then read back.
+    for (const bool realtime : {true, false}) {
+        SCOPED_TRACE(realtime ? "realtime" : "normal");
+        const auto threads = [&] {
+            return realtime ? anira_context_config_realtime_threads(config.m_config)
+                            : anira_context_config_normal_threads(config.m_config);
+        };
+        const auto idle_wait = [&] {
+            return realtime ? anira_context_config_realtime_idle_wait(config.m_config)
+                            : anira_context_config_normal_idle_wait(config.m_config);
+        };
+        EXPECT_EQ(threads(), ANIRA_THREADS_AUTO) << "unset";
+        EXPECT_EQ(idle_wait(), ANIRA_WAIT_BLOCKING) << "unset: the native default (#302)";
+        for (const uint32_t count : {3u, 0u, ANIRA_THREADS_SHARED, ANIRA_THREADS_AUTO}) {
+            ASSERT_EQ(realtime ? anira_context_config_set_realtime_threads(config.m_config, count)
+                               : anira_context_config_set_normal_threads(config.m_config, count),
+                      ANIRA_OK);
+            EXPECT_EQ(threads(), count);
+        }
+        for (const anira_wait_strategy set : {ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING}) {
+            ASSERT_EQ(realtime ? anira_context_config_set_realtime_idle_wait(config.m_config, set)
+                               : anira_context_config_set_normal_idle_wait(config.m_config, set),
+                      ANIRA_OK);
+            EXPECT_EQ(idle_wait(), set);
+        }
+    }
 
     // The defaults read back as the record's initializer spells them.
     anira_log_desc desc = ANIRA_LOG_DESC_INIT;
@@ -1129,24 +1145,26 @@ TEST(AbiReadBack, ContextConfigThreadsAndLog) {
     EXPECT_EQ(anira_context_config_log(config.m_config, &tiny), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_context_config_log(config.m_config, nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_context_config_log(nullptr, &got), ANIRA_ERROR_INVALID_ARGUMENT);
-    num_threads = 11;
-    EXPECT_EQ(anira_context_config_threads(config.m_config, nullptr, &wait),
+    EXPECT_EQ(anira_context_config_realtime_threads(nullptr), 0U);
+    EXPECT_EQ(anira_context_config_normal_threads(nullptr), 0U);
+    EXPECT_EQ(anira_context_config_realtime_idle_wait(nullptr), ANIRA_WAIT_STRATEGY_FORCE32);
+    EXPECT_EQ(anira_context_config_normal_idle_wait(nullptr), ANIRA_WAIT_STRATEGY_FORCE32);
+    EXPECT_EQ(anira_context_config_set_realtime_threads(nullptr, 2), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_set_normal_threads(nullptr, 2), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_set_realtime_idle_wait(nullptr, ANIRA_WAIT_BLOCKING),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, nullptr),
+    EXPECT_EQ(anira_context_config_set_normal_idle_wait(nullptr, ANIRA_WAIT_BLOCKING),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_context_config_threads(nullptr, &num_threads, &wait),
-              ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(num_threads, 11u);
 }
 
 TEST(AbiReadBack, ALoadedContextFileAnswersTheSame) {
     const ContextConfig config(anira_test::k_context_v3);
     ASSERT_EQ(config.m_status, ANIRA_OK) << config.m_err.message;
-    uint32_t num_threads = 99;
-    anira_wait_strategy wait = ANIRA_WAIT_BLOCKING;
-    EXPECT_EQ(anira_context_config_threads(config.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, 0u) << "0 = bring your own threads, as the file says";
-    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(anira_context_config_realtime_threads(config.m_config), 0u)
+        << "0 = bring your own threads, as the file says";
+    EXPECT_EQ(anira_context_config_realtime_idle_wait(config.m_config), ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(anira_context_config_normal_threads(config.m_config), ANIRA_THREADS_SHARED)
+        << "the file's \"shared\"";
     anira_log_desc desc = ANIRA_LOG_DESC_INIT;
     EXPECT_EQ(anira_context_config_log(config.m_config, &desc), ANIRA_OK);
     EXPECT_EQ(desc.level, static_cast<uint32_t>(ANIRA_LOG_WARNING));
@@ -1157,9 +1175,11 @@ TEST(AbiReadBack, ALoadedContextFileAnswersTheSame) {
     // The version 2 spelling the loader shim reads: the context_config root.
     const ContextConfig upgraded(anira_test::k_rave_v2);
     ASSERT_EQ(upgraded.m_status, ANIRA_SUCCESS_UPGRADED) << upgraded.m_err.message;
-    EXPECT_EQ(anira_context_config_threads(upgraded.m_config, &num_threads, &wait), ANIRA_OK);
-    EXPECT_EQ(num_threads, 2u);
-    EXPECT_EQ(wait, ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(anira_context_config_realtime_threads(upgraded.m_config), 2u)
+        << "2.x's pool is the realtime threads";
+    EXPECT_EQ(anira_context_config_realtime_idle_wait(upgraded.m_config), ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(anira_context_config_normal_threads(upgraded.m_config), ANIRA_THREADS_AUTO)
+        << "2.x has no normal threads to set";
     EXPECT_EQ(anira_context_config_log(upgraded.m_config, &desc), ANIRA_OK);
     EXPECT_EQ(desc.level, static_cast<uint32_t>(ANIRA_LOG_ERROR));
 }

@@ -2,12 +2,14 @@
 // ContractHandle.hard without budgetMs asks for the measured budget and, without warmup, for
 // UNTIL_STABLE, as the library's defaults; budgetMs is an explicit budget, warmup and
 // warmupIterations reach the setter as given; hardBudget and hardWarmup set them on a handle
-// afterwards. Context.ready() waits for every pool Worker and, without a pool, for one thread in
-// its loop. Stand-in modules with the few exports the calls make.
+// afterwards. Context.ready() waits for every Worker of both thread groups and, without one, for
+// one thread in its loop. Stand-in modules with the few exports the calls make.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
 import {
+  ANIRA_THREADS_AUTO,
+  ANIRA_THREADS_SHARED,
   anira_budget_kind,
   anira_status,
   anira_wait_strategy,
@@ -104,14 +106,16 @@ test('hardBudget and hardWarmup set the budget and the warm-up of a handle', () 
   contract.destroy()
 })
 
-// A context over a module whose pool has `pool` threads and whose loop count is `inLoop()`,
-// created with `options` (`threads: pool` unless they say otherwise); every
-// anira_context_config_set_threads call lands in `setThreads`.
+// A context over a module whose realtime threads are `pool`, whose normal threads are `normal` and
+// whose loop count is `inLoop()`, created with `options` (`realtimeThreads: pool` unless they say
+// otherwise); every call of a thread group's setter lands in `setThreads` as [the setter, its
+// value].
 const contextOn = (
   pool: number,
   inLoop: () => number,
-  options: ContextOptions = { threads: pool },
-  setThreads: Array<[number, number]> = []
+  options: ContextOptions = { realtimeThreads: pool },
+  setThreads: Array<[string, number]> = [],
+  normal = 0
 ) => {
   const buffer = new ArrayBuffer(1 << 16)
   let sp = buffer.byteLength
@@ -129,12 +133,20 @@ const contextOn = (
       module.HEAPU32[out >>> 2] = 11
       return anira_status.ANIRA_OK
     },
-    _anira_context_config_set_threads: (
-      _config: number,
-      threads: number,
-      wait: number
-    ) => {
-      setThreads.push([threads, wait])
+    _anira_context_config_set_realtime_threads: (_config: number, count: number) => {
+      setThreads.push(['realtime_threads', count])
+      return anira_status.ANIRA_OK
+    },
+    _anira_context_config_set_realtime_idle_wait: (_config: number, wait: number) => {
+      setThreads.push(['realtime_idle_wait', wait])
+      return anira_status.ANIRA_OK
+    },
+    _anira_context_config_set_normal_threads: (_config: number, count: number) => {
+      setThreads.push(['normal_threads', count])
+      return anira_status.ANIRA_OK
+    },
+    _anira_context_config_set_normal_idle_wait: (_config: number, wait: number) => {
+      setThreads.push(['normal_idle_wait', wait])
       return anira_status.ANIRA_OK
     },
     _anira_context_config_set_log_drain: () => anira_status.ANIRA_OK,
@@ -143,35 +155,48 @@ const contextOn = (
       module.HEAPU32[out >>> 2] = 22
       return anira_status.ANIRA_OK
     },
-    _anira_num_inference_threads: () => pool,
+    _anira_num_realtime_threads: () => pool,
+    _anira_num_normal_threads: () => normal,
     _anira_em_inference_threads_in_loop: () => inLoop(),
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
   return Context.create({ abi }, options)
 }
 
-// Context.create sets the pool with the wait strategy anira::ContextConfig::threads takes: the
-// caller's, or the web's default, ANIRA_WAIT_SPIN_BACKOFF; without threads it sets nothing, and
-// the config keeps its own. A wait without threads is not read either: C++ has no setter for the
-// wait alone (anira_context_config_set_threads takes both), so neither has the web.
-test('Context.create sets the threads with the web default wait unless one is given', () => {
-  const calls: Array<[number, number]> = []
-  contextOn(2, () => 2, { threads: 2 }, calls)
+// Context.create calls a thread group's setter per field it is given, as anira::ContextConfig's
+// builder does, and nothing for a field left out (the config keeps its own: ANIRA_THREADS_AUTO and
+// the platform's idle wait). 'auto' and 'shared' are the two sentinels.
+test('Context.create sets each thread group field it is given, and nothing else', () => {
+  const calls: Array<[string, number]> = []
+  contextOn(2, () => 2, { realtimeThreads: 2 }, calls)
   contextOn(
     3,
     () => 3,
-    { threads: 3, wait: anira_wait_strategy.ANIRA_WAIT_BLOCKING },
+    {
+      realtimeThreads: 'auto',
+      realtimeIdleWait: anira_wait_strategy.ANIRA_WAIT_BLOCKING,
+      normalThreads: 'shared',
+    },
     calls
   )
   contextOn(1, () => 1, {}, calls)
-  contextOn(1, () => 1, { wait: anira_wait_strategy.ANIRA_WAIT_BLOCKING }, calls)
+  contextOn(
+    1,
+    () => 1,
+    { normalThreads: 4, normalIdleWait: anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF },
+    calls
+  )
   assert.deepEqual(calls, [
-    [2, anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF],
-    [3, anira_wait_strategy.ANIRA_WAIT_BLOCKING],
+    ['realtime_threads', 2],
+    ['realtime_threads', ANIRA_THREADS_AUTO],
+    ['realtime_idle_wait', anira_wait_strategy.ANIRA_WAIT_BLOCKING],
+    ['normal_threads', ANIRA_THREADS_SHARED],
+    ['normal_threads', 4],
+    ['normal_idle_wait', anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF],
   ])
 })
 
-test('ready() waits for every Worker of the pool', async () => {
+test('ready() waits for every Worker of the realtime threads', async () => {
   let inLoop = 0
   const context = contextOn(2, () => inLoop)
   let resolved = false
@@ -186,7 +211,21 @@ test('ready() waits for every Worker of the pool', async () => {
   assert.equal(resolved, true)
 })
 
-test('without a pool, ready() waits for one thread of the page in its loop', async () => {
+// A context with Workers in both groups (one realtime, two normal): ready() counts them all.
+test('ready() waits for the Workers of both thread groups', async () => {
+  let inLoop = 0
+  const context = contextOn(1, () => inLoop, { realtimeThreads: 1 }, [], 2)
+  let resolved = false
+  const ready = context.ready(2000).then(() => (resolved = true))
+  inLoop = 2
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(resolved, false, 'two of three')
+  inLoop = 3
+  await ready
+  assert.equal(resolved, true)
+})
+
+test('without threads of its own, ready() waits for one thread of the page in its loop', async () => {
   let inLoop = 0
   const context = contextOn(0, () => inLoop)
   let resolved = false

@@ -19,6 +19,7 @@
 #include "capi/handles.h"  // IWYU pragma: keep - the body of anira_context_config
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
+#include "scheduler/ThreadGroup.h"
 #include "utils/Logger.h"
 
 using namespace anira;
@@ -102,11 +103,11 @@ TEST_F(ContextConfigMismatchTest, TheCoreClampsAQueueCapacityOutsideItsRange) {
         ASSERT_TRUE(Core::release_core_if_idle() || !Core::has_core()) << "the core is in use";
         RecordCollector collector;
         anira_context_config config;
-        config.m_num_threads = 0;
+        config.m_realtime_threads = 0;
         config.m_log_level = ANIRA_LOG_DEBUG;
         config.m_log_drain = ANIRA_LOG_DRAIN_MANUAL;
         config.m_queue_capacity = c.m_requested;
-        Core::register_context(config);
+        const scheduler::GroupSizes counts = Core::register_context(config);
         const thl::Logger::rt::Queue* queue =
             anira::detail::rt_log_queue_slot().load(std::memory_order_acquire);
         ASSERT_NE(queue, nullptr);
@@ -117,7 +118,7 @@ TEST_F(ContextConfigMismatchTest, TheCoreClampsAQueueCapacityOutsideItsRange) {
             EXPECT_FALSE(collector.has("is outside [64, 65536]", "native"))
                 << "a capacity inside the range is not reported";
         }
-        Core::unregister_context();
+        Core::unregister_context(counts);
     }
     EXPECT_TRUE(Core::release_core_if_idle());
 }
@@ -172,8 +173,8 @@ TEST_F(ContextConfigMismatchTest, MismatchedLogDrainIsReported) {
     expect_diagnostic(collector, "log drain mismatch", thl::Logger::LogLevel::Warning);
 }
 
-// One thread pool per process means one wait strategy; the first one stays.
-TEST_F(ContextConfigMismatchTest, MismatchedWaitStrategyIsReported) {
+// One group of realtime threads per process means one idle wait; the first one stays.
+TEST_F(ContextConfigMismatchTest, MismatchedIdleWaitIsReported) {
     RecordCollector collector;
     const Instance instance(verbose_config());
 
@@ -181,5 +182,5 @@ TEST_F(ContextConfigMismatchTest, MismatchedWaitStrategyIsReported) {
     second.m_wait = ANIRA_WAIT_SPIN_BACKOFF;
     const Instance later(second);
 
-    expect_diagnostic(collector, "wait strategy mismatch", thl::Logger::LogLevel::Warning);
+    expect_diagnostic(collector, "idle wait mismatch", thl::Logger::LogLevel::Warning);
 }

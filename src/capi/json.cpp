@@ -85,6 +85,16 @@ uint32_t require_u32(const Json& node, const std::string& path) {
     return node.get<uint32_t>();
 }
 
+// A thread group's count (the context file's "realtime_threads", "normal_threads"): a number,
+// or the word "shared" for ANIRA_THREADS_SHARED; ANIRA_THREADS_AUTO is the key left out.
+uint32_t require_thread_count(const Json& node, const std::string& path) {
+    if (node.is_string()) {
+        if (node.get<std::string>() == "shared") { return ANIRA_THREADS_SHARED; }
+        fail_json(path, "a thread count is a number or \"shared\", got " + node.dump());
+    }
+    return require_u32(node, path);
+}
+
 int64_t require_i64(const Json& node, const std::string& path) {
     if (!node.is_number_integer()) {
         fail_json(path, "an integer is required, got " + node.dump());
@@ -640,10 +650,22 @@ void load_device_block(const Json& node,
 void load_context_v3(const Json& root, anira_context_config& context_config) {
     for (const auto& [key, value] : root.items()) {
         const std::string path = key;
-        if (key == "num_threads") {
-            context_config.m_num_threads = require_u32(value, path);
-        } else if (key == "wait_strategy") {
-            context_config.m_wait = vocabulary(value, path, k_waits);
+        if (key == "realtime_threads") {
+            context_config.m_realtime_threads = require_thread_count(value, path);
+        } else if (key == "realtime_idle_wait") {
+            context_config.m_realtime_idle_wait = vocabulary(value, path, k_waits);
+        } else if (key == "normal_threads") {
+            context_config.m_normal_threads = require_thread_count(value, path);
+        } else if (key == "normal_idle_wait") {
+            context_config.m_normal_idle_wait = vocabulary(value, path, k_waits);
+        } else if (key == "num_threads" || key == "wait_strategy") {
+            // One spelling per fact: the 3.0 alpha keys name the thread groups' keys.
+            fail_json(path,
+                      key == "num_threads"
+                          ? "\"num_threads\" is now \"realtime_threads\" (the threads that run "
+                            "every Hard handler's work; \"normal_threads\" beside it)"
+                          : "\"wait_strategy\" is now \"realtime_idle_wait\" (and "
+                            "\"normal_idle_wait\" for the normal threads)");
         } else if (key == "log") {
             load_log_block(value, path, context_config);
         } else if (key == "log_level") {
@@ -743,6 +765,11 @@ void load_context_v3(const Json& root, anira_context_config& context_config) {
         } else {
             set_ext_from_json(context_config.m_ext, key, value, "");
         }
+    }
+    // What anira_context_create would refuse, refused where the file says it.
+    if (const std::string refusal = anira::capi::thread_groups_refusal(context_config);
+        !refusal.empty()) {
+        throw StatusError(ANIRA_ERROR_CONFIG, refusal);
     }
 }
 
@@ -1366,9 +1393,10 @@ void upgrade_model_v2(const Json& root, const char* base_dir, anira_model_config
 }
 
 void upgrade_context_v2(const Json& root, anira_context_config& context_config) {
-    // 2.x's default strategy, which a version 2 document that names none keeps, as the 2.x
-    // shim's ContextConfig does: 3.x's is the platform's (k_default_wait, BLOCKING natively).
-    context_config.m_wait = ANIRA_WAIT_SPIN_BACKOFF;
+    // 2.x's one pool is the realtime threads: its count and its strategy are theirs. 2.x's default
+    // strategy, which a version 2 document that names none keeps, as the 2.x shim's ContextConfig
+    // does: 3.x's is the platform's (k_default_wait, BLOCKING natively).
+    context_config.m_realtime_idle_wait = ANIRA_WAIT_SPIN_BACKOFF;
     const auto context = root.find("context_config");
     if (context == root.end()) {
         context_config.m_upgraded = true;  // a document with only inference_config: the defaults
@@ -1378,9 +1406,9 @@ void upgrade_context_v2(const Json& root, anira_context_config& context_config) 
     for (const auto& [key, value] : context->items()) {
         const std::string path = child("context_config", key.c_str());
         if (key == "num_threads") {
-            context_config.m_num_threads = require_u32(value, path);
+            context_config.m_realtime_threads = require_u32(value, path);
         } else if (key == "wait_strategy") {
-            context_config.m_wait = vocabulary(value, path, k_waits);
+            context_config.m_realtime_idle_wait = vocabulary(value, path, k_waits);
         } else if (key == "log_level") {
             context_config.m_log_level = vocabulary(value, path, k_levels);
         } else if (key == "log") {
@@ -1502,10 +1530,23 @@ Json model_to_json(const anira_model_config& cfg) {
 
 Json context_to_json(const anira_context_config& context_config) {
     Json root = Json::object();
-    if (context_config.m_num_threads != ANIRA_THREADS_AUTO) {
-        root["num_threads"] = context_config.m_num_threads;
+    // A count left at ANIRA_THREADS_AUTO and an idle wait never set are the keys left out, so
+    // the file reads back as the config it came from (a SHARED group refuses a set idle wait).
+    const auto write_count = [&root](const char* key, uint32_t count) {
+        if (count == ANIRA_THREADS_SHARED) {
+            root[key] = "shared";
+        } else if (count != ANIRA_THREADS_AUTO) {
+            root[key] = count;
+        }
+    };
+    write_count("realtime_threads", context_config.m_realtime_threads);
+    if (context_config.m_realtime_idle_wait) {
+        root["realtime_idle_wait"] = word_of(*context_config.m_realtime_idle_wait, k_waits);
     }
-    root["wait_strategy"] = word_of(context_config.m_wait, k_waits);
+    write_count("normal_threads", context_config.m_normal_threads);
+    if (context_config.m_normal_idle_wait) {
+        root["normal_idle_wait"] = word_of(*context_config.m_normal_idle_wait, k_waits);
+    }
     Json log = Json::object();
     log["level"] = word_of(context_config.m_log_level, k_levels);
     log["drain"] = word_of(context_config.m_log_drain, k_drains);
@@ -1658,7 +1699,11 @@ anira_status ANIRA_CALL anira_context_config_from_json(const char* utf8,
     anira_status status = ANIRA_OK;
     if (is_v2(root)) {
         refuse_mixed_roots(root,
-                           {"num_threads",
+                           {"realtime_threads",
+                            "realtime_idle_wait",
+                            "normal_threads",
+                            "normal_idle_wait",
+                            "num_threads",
                             "wait_strategy",
                             "log",
                             "cuda",

@@ -21,7 +21,7 @@ An extensive documentation of anira can be found at [https://anira-project.githu
 ## Features
 
 - **Real-time Safe Execution**: Ensures deterministic runtimes suitable for real-time audio applications
-- **Thread Pool Management**: One inference thread pool per process, shared by every handler, avoids oversubscription and runs inferences in parallel
+- **Thread Group Management**: Two groups of inference threads per process (the realtime threads and the normal threads), shared by every handler, avoid oversubscription and run inferences in parallel
 - **Minimal Latency**: Designed to minimize latency while maintaining real-time safety
 - **Built-in Benchmarking**: Includes tools for evaluating the real-time performance of neural networks
 - **Comprehensive Inference Engine Support**: Integrates ONNX Runtime, LibTorch, LiteRT, TensorFlow Lite and ExecuTorch, and runs engines you register yourself
@@ -53,7 +53,7 @@ The basic usage of anira is as follows:
 anira::ModelConfig model_config = anira::ModelConfig::from_file("path/to/model.json");
 anira::ContractHandle contract = anira::ContractHandle::from_file("path/to/contract.json");
 
-// The context (the inference thread pool) and the handler over the model's inference stage,
+// The context (the inference threads) and the handler over the model's inference stage,
 // on every engine of this build the model file names
 anira::Context context{anira::ContextConfig{}};
 anira::Pipeline pipeline;

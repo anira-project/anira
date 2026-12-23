@@ -191,7 +191,7 @@ const sessionsOfVariants = async (anira, check) => {
   }
 
   const context = Context.create(anira, {
-    threads: 1,
+    realtimeThreads: 1,
     workerModule: new URL(`./ort-sessions-worker.js?counts=${counts}`, import.meta.url),
   })
   await context.ready(30000)
@@ -325,7 +325,7 @@ const run = async () => {
 
   // One thread per inference.
   const context = Context.create(anira, {
-    threads: 2,
+    realtimeThreads: 2,
     workerModule: new URL('./ort-worker.js', import.meta.url),
   })
   // The Workers' boot awaits the engine's init: the ORT module; the session comes with the
@@ -345,11 +345,11 @@ const run = async () => {
       `(worst error ${single.worst})`
   )
   context.destroy()
-  check(context.numInferenceThreads() === 0, 'the Workers stopped with the context')
+  check(context.numRealtimeThreads() === 0, 'the Workers stopped with the context')
 
   // Two intra-op threads per inference: each Worker's runtime starts a Worker of its own.
   const threaded = Context.create(anira, {
-    threads: 2,
+    realtimeThreads: 2,
     workerModule: new URL('./ort-threads-worker.js', import.meta.url),
   })
   await threaded.ready(30000)
@@ -365,7 +365,7 @@ const run = async () => {
   )
   threaded.destroy()
   check(
-    threaded.numInferenceThreads() === 0,
+    threaded.numRealtimeThreads() === 0,
     'with numThreads 2 the Workers stopped with the context'
   )
 

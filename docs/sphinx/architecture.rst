@@ -90,21 +90,25 @@ Threads
   submits inferences also wakes the inference threads asleep on the job queue, once, with a system
   call (on Apple platforms one ``semaphore_signal`` per thread woken); under
   ``ANIRA_WAIT_SPIN_BACKOFF`` it makes none.
-- **The inference threads** are the core's pool: one per process for every handler of this copy of
-  anira, sized by the first context (``ANIRA_THREADS_AUTO``: half the hardware threads, at least
-  one; a later context can shrink it, never grow it), built with the first handler (its threads
-  start at the first prepare) and joined when the last handler is destroyed. A host may bring
-  its own (``anira_inference_thread_create``) instead. Natively they run at real-time priority
-  where the system grants it, on macOS and iOS under the Mach time-constraint policy
-  (:ref:`usage-thread-scheduling`). On the web the pool's threads are Wasm Workers
+- **The inference threads** are the core's two thread groups, one per process for every handler of
+  this copy of anira (:ref:`usage-thread-groups`): the realtime threads (``anira-realtime``) run
+  every Hard handler's work, the normal threads (``anira-normal``) the Async contract's background
+  jobs. A group is sized by the live contexts (``ANIRA_THREADS_AUTO``: half the hardware threads, at
+  least one; a later context's prepare grows it, nothing shrinks it while it runs), started with the
+  first handler whose work it runs (its threads start at the first prepare) and joined when the
+  last handler is destroyed. A host may bring its own (``anira_inference_thread_create``, declaring
+  the classes each serves) instead. Natively the realtime threads run at real-time priority where
+  the system grants it, on macOS and iOS under the Mach time-constraint policy
+  (:ref:`usage-thread-scheduling`). On the web the inference threads are Wasm Workers
   (:doc:`web-api/architecture`).
 - **The log drain thread** (``anira-log``, low priority) delivers the real-time log records,
   natively by default; under ``ANIRA_LOG_DRAIN_MANUAL`` and on the web the host pumps
   ``anira_drain_log`` instead (:doc:`logging`).
 
-How an idle inference thread waits is the context's wait strategy (``context.threads(n, wait)``,
-``anira_context_config_set_threads``), and only that: how the driver thread waits for a result is
-the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
+How an idle inference thread waits is its thread group's idle wait
+(``context.realtime_idle_wait(wait)``, ``anira_context_config_set_realtime_idle_wait``; the normal
+threads' beside it), and only that: how the driver thread waits for a result is the Hard contract's
+``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
 
 - ``ANIRA_WAIT_BLOCKING`` (the default natively) spins through the backoff schedule's immediate
   and paused looks (:ref:`usage-backoff`; a few microseconds, no sleep), then sleeps on the job
@@ -132,15 +136,18 @@ Instances and dispatch
 
 A stateless model runs on the *instances* of its loaded model, one inference at a time on each,
 shared by every handler that runs the model. ``max_instances`` is their ceiling: by default
-(``ANIRA_INSTANCES_AUTO``) the pool's thread count, at least 1 and 1 when the host brings its own
-threads; an explicit count is clamped to the pool's size. Each instance is a full copy of the model
-in memory, and fewer instances can mean more latency (:doc:`latency`).
-An inference thread takes a job only when an instance of its model is free; a job that finds every
-instance busy waits on the model's own list, and the thread goes back to the queue and serves other
-models meanwhile, so one busy model never holds up another. The thread that holds an instance runs
-the model's waiting jobs, oldest first, before it lets the instance go, without polling. When the
-pool stops, the jobs still waiting deliver zeros and record ``ANIRA_ERROR_ENGINE``, so a stop waits
-for the inferences already inside an engine and nothing more.
+(``ANIRA_INSTANCES_AUTO``) the thread count of the group that runs the handler's work (the realtime
+threads for a Hard handler, the normal threads under a realtime ``SHARED``,
+:ref:`usage-thread-groups`), at least 1 and 1 when the host brings its own threads; an explicit
+count is clamped to that group's size. A group that grows later leaves the count as it was. Each
+instance is a full copy of the model in memory, and fewer instances can mean more latency
+(:doc:`latency`). An inference thread takes a job only when an instance of its model is free; a job
+that finds every instance busy waits on the model's own list, and the thread goes back to the queue
+and serves other models meanwhile, so one busy model never holds up another. The thread that holds
+an instance runs the model's waiting jobs, oldest first, before it lets the instance go, without
+polling. When the inference threads stop, the jobs still waiting deliver zeros and record
+``ANIRA_ERROR_ENGINE``, so a stop waits for the inferences already inside an engine and nothing
+more.
 
 A stateful model (``ANIRA_MODEL_STATEFUL``, or a declared State pair) has no shared instance: each
 of its handlers is *exclusive*, its inferences run one at a time and in submission order on what

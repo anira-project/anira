@@ -20,24 +20,27 @@ The main thread
    on the web: :js:meth:`Anira.startLogPump` drains the real-time records on an interval.
 
 The context's inference Workers
-   The context starts its pool when it is created (natively a pool starts at a session's prepare),
-   and the pool lives while a context or a handler's session does, so a re-prepare while a
-   context lives keeps its booted Workers. ``InferenceThread::start`` creates each as a Wasm Worker (``src/platform/emscripten/em_worker.cpp``):
-   Emscripten loads the module's glue into a module Worker on the same memory with a stack and a
-   thread-local block of its own. Its first JavaScript imports the context's worker module
-   (``anira_em_context_config_set_worker_module``, :js:class:`Context`'s ``workerModule``) and
-   awaits the boot of the Worker's registry (the JavaScript engines' ``init``), then it enters
-   ``run_loop``. While the queue is empty the loop parks on the wake word
-   (``memory.atomic.wait32``, at most 5 ms at a time); every enqueue and every stop notifies it.
-   ``num_threads`` and ``ANIRA_THREADS_AUTO`` size the pool as natively, and
-   ``anira_inference_thread_start`` starts a Worker for a user-driven thread. A Worker starts
+   The context starts the thread group that runs REALTIME work (the realtime threads, or the normal
+   threads under a realtime ``SHARED``) when it is created (natively a group starts at a session's
+   prepare), and the group lives while a context or a handler's session does, so a re-prepare while
+   a context lives keeps its booted Workers. ``InferenceThread::start`` creates each as a Wasm
+   Worker (``src/platform/emscripten/em_worker.cpp``): Emscripten loads the module's glue into a
+   module Worker on the same memory with a stack and a thread-local block of its own. Its first
+   JavaScript imports the context's worker module (``anira_em_context_config_set_worker_module``,
+   :js:class:`Context`'s ``workerModule``) and awaits the boot of the Worker's registry (the
+   JavaScript engines' ``init``), then it enters ``run_loop``. While the queue is empty the loop
+   parks on the wake word (``memory.atomic.wait32``, at most 5 ms at a time); every enqueue and
+   every stop notifies it. The realtime threads' count and ``ANIRA_THREADS_AUTO`` size the group as
+   natively (the normal threads' ``ANIRA_THREADS_AUTO`` is ``ANIRA_THREADS_SHARED`` on the web: a
+   Worker has no OS class to tell the groups apart, so the realtime threads run both groups' work),
+   and ``anira_inference_thread_start`` starts a Worker for a user-driven thread. A Worker starts
    only once the main thread yields to its event loop: :js:meth:`Context.ready` waits for every
-   Worker to be inside its loop (``anira_em_inference_threads_in_loop``). When the last context
-   and session are gone the pool stops: each Worker leaves its loop and is terminated. A Worker still booting
-   (loading the glue, importing the worker module, awaiting its engines' ``init``) is not
-   terminated there, which a browser reports as an error: the stop cancels its boot, the Worker
-   finishes it without entering the loop, and a main-thread timer frees its memory once it is
-   done (one that never finishes is terminated after 10 s, its 4 MiB region left allocated).
+   Worker to be inside its loop (``anira_em_inference_threads_in_loop``). When the last context and
+   session are gone the thread groups stop: each Worker leaves its loop and is terminated. A Worker
+   still booting (loading the glue, importing the worker module, awaiting its engines' ``init``) is
+   not terminated there, which a browser reports as an error: the stop cancels its boot, the Worker
+   finishes it without entering the loop, and a main-thread timer frees its memory once it is done
+   (one that never finishes is terminated after 10 s, its 4 MiB region left allocated).
 
 The audio thread
    :js:meth:`InferenceHandler.createAudioNode` creates a Wasm Audio Worklet node
@@ -116,24 +119,24 @@ A Hard contract's ``execution`` (:ref:`usage-execution`) decides it on the web a
 one refusal and without hybrid:
 
 ``ANIRA_EXECUTION_WORKER``
-   On the pool's Wasm Workers: the render callback hands each chunk to them and collects it in a
+   On the inference Workers: the render callback hands each chunk to them and collects it in a
    later quantum.
 ``ANIRA_EXECUTION_INLINE``
    In the audio node's render callback, on the audio thread: the quantum that completes a hop runs
    its inferences inside its ``anira_handler_process_multi``, on an executor of the handler's own,
    and delivers its own block, so the latency drops the queue term (hop 512 under a quantum of 128:
-   384 samples) and the node never waits, live or offline. No Worker takes part: a context
-   without a pool (``threads: 0``) streams it, and its prepare runs the warm-up pass on the main
-   thread inside ``prepare``, without :js:meth:`Context.ready` (the pass's figure stands in for
-   the audio thread's). Only an engine that is code of the module runs there: the built-in ONNX
+   384 samples) and the node never waits, live or offline. No Worker takes part: a context without
+   realtime threads (``realtimeThreads: 0``) streams it, and its prepare runs the warm-up pass on
+   the main thread inside ``prepare``, without :js:meth:`Context.ready` (the pass's figure stands in
+   for the audio thread's). Only an engine that is code of the module runs there: the built-in ONNX
    Runtime engine, the module's only built-in engine, and a C engine compiled into the module. A
-   JavaScript engine lives in the Workers' realms alone (#259): a forced inline over one is
-   refused at prepare with ``ANIRA_ERROR_NOT_SUPPORTED`` naming the engine, and so is
+   JavaScript engine lives in the Workers' realms alone (#259): a forced inline over one is refused
+   at prepare with ``ANIRA_ERROR_NOT_SUPPORTED`` naming the engine, and so is
    :js:meth:`InferenceHandler.addVariant` of such a variant on an inline handler. A JavaScript
-   processor is allowed: its ``preProcess`` and ``postProcess`` run in the worklet as under
-   worker, and its ``beforeInference`` and ``afterInference`` run there too, and on the main
-   thread for the pass, so a processor that fills them is defined in a ``workletModules`` module
-   and on the main thread, and promises both phases (``realtimePhases``).
+   processor is allowed: its ``preProcess`` and ``postProcess`` run in the worklet as under worker,
+   and its ``beforeInference`` and ``afterInference`` run there too, and on the main thread for the
+   pass, so a processor that fills them is defined in a ``workletModules`` module and on the main
+   thread, and promises both phases (``realtimePhases``).
 ``ANIRA_EXECUTION_AUTO`` (the default)
    Inline where every plan's engine and every filled inference hook promise real-time safety
    (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``, ``realtimePhases``) and every plan's inline load is below
@@ -162,7 +165,7 @@ Every inference Worker and the AudioWorkletGlobalScope is a JavaScript realm of 
 globals, its own module graph, its own instance of the module's glue. Only the WebAssembly memory
 is shared. No closure, object or class of the main thread reaches a Worker or the worklet, so a
 processor or an engine is defined in the realm that runs it, by the module that realm imports (the
-context's worker module, a ``workletModules`` module), and a pool of *N* threads builds *N*
+context's worker module, a ``workletModules`` module), and *N* inference threads build *N*
 instances of each engine: up to *N* loads of each model, one in every Worker that runs it.
 
 A Worker runs the engines' ``init`` (which may be asynchronous: a fetch, a runtime to
@@ -246,5 +249,5 @@ Lifecycle and Cleanup
 
 C objects are freed by their ``destroy``, never by the garbage collector. Tear down in the
 reverse order: the audio nodes (their render callbacks stop calling the handler), the handlers,
-the configs, the contexts (the last one stops the pool). A context and a pipeline may be
+the configs, the contexts (the last one stops the thread groups). A context and a pipeline may be
 destroyed while their handlers live: a handler holds what it needs.

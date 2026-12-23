@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include "../scheduler/Core.h"
+#include "../scheduler/ThreadGroup.h"
 #include "capi_internal.h"
 #include "ext_registry.h"
 #include "handles.h"
@@ -200,6 +202,40 @@ bool valid_execution(anira_execution execution) noexcept {
 
 bool valid_wait_strategy(anira_wait_strategy wait) noexcept {
     return wait == ANIRA_WAIT_SPIN_BACKOFF || wait == ANIRA_WAIT_BLOCKING;
+}
+
+std::string thread_groups_refusal(const anira_context_config& config) {
+    // No group with threads of its own: the counts as the core resolves them, since
+    // ANIRA_THREADS_AUTO is SHARED for the normal threads on WebAssembly (Core::resolved_count).
+    const bool realtime_shared =
+        anira::Core::resolved_count(config, anira::scheduler::ThreadGroup::Realtime) ==
+        ANIRA_THREADS_SHARED;
+    const bool normal_shared =
+        anira::Core::resolved_count(config, anira::scheduler::ThreadGroup::Normal) ==
+        ANIRA_THREADS_SHARED;
+    if (realtime_shared && normal_shared) {
+        // The note of a normal group that is SHARED by its ANIRA_THREADS_AUTO (WebAssembly).
+        const char* const normal_auto = config.m_normal_threads == ANIRA_THREADS_AUTO
+                                            ? " (normal_threads ANIRA_THREADS_AUTO is "
+                                              "ANIRA_THREADS_SHARED on WebAssembly)"
+                                            : "";
+        return std::string("realtime_threads and normal_threads are both ANIRA_THREADS_SHARED") +
+               normal_auto +
+               ": one group must have threads of its own (a count, or 0 for the host's threads)";
+    }
+    // An idle wait for a group the config sets SHARED. One for the normal threads SHARED by their
+    // ANIRA_THREADS_AUTO (WebAssembly) is accepted and without effect, so that one context file
+    // serves both targets.
+    if (config.m_realtime_threads == ANIRA_THREADS_SHARED &&
+        config.m_realtime_idle_wait.has_value()) {
+        return "realtime_idle_wait is set for realtime_threads ANIRA_THREADS_SHARED: the group has "
+               "no thread of its own to wait (the normal threads' normal_idle_wait applies)";
+    }
+    if (config.m_normal_threads == ANIRA_THREADS_SHARED && config.m_normal_idle_wait.has_value()) {
+        return "normal_idle_wait is set for normal_threads ANIRA_THREADS_SHARED: the group has no "
+               "thread of its own to wait (the realtime threads' realtime_idle_wait applies)";
+    }
+    return {};
 }
 
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept {
@@ -654,17 +690,42 @@ anira_status ANIRA_CALL anira_context_config_create(anira_context_config** out,
     return ANIRA_OK;
 } catch (...) { return translate_exception(err, __func__); }
 
-anira_status ANIRA_CALL anira_context_config_set_threads(anira_context_config* config,
-                                                         uint32_t num_threads,
-                                                         anira_wait_strategy wait) ANIRA_NOEXCEPT
-    try {
+// The two thread groups: a setter per fact, order-free; what cannot run together (both groups
+// SHARED, an idle wait for a SHARED group) is anira_context_create's refusal
+// (thread_groups_refusal).
+anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anira_context_config* config,
+                                                                  uint32_t count) ANIRA_NOEXCEPT {
+    if (config == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    config->m_realtime_threads = count;
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_context_config_set_realtime_idle_wait(anira_context_config* config,
+                                                                    anira_wait_strategy wait)
+    ANIRA_NOEXCEPT {
     if (config == nullptr || !anira::capi::valid_wait_strategy(wait)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
-    config->m_num_threads = num_threads;
-    config->m_wait = wait;
+    config->m_realtime_idle_wait = wait;
     return ANIRA_OK;
-} catch (...) { return translate_exception(nullptr, __func__); }
+}
+
+anira_status ANIRA_CALL anira_context_config_set_normal_threads(anira_context_config* config,
+                                                                uint32_t count) ANIRA_NOEXCEPT {
+    if (config == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    config->m_normal_threads = count;
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anira_context_config* config,
+                                                                  anira_wait_strategy wait)
+    ANIRA_NOEXCEPT {
+    if (config == nullptr || !anira::capi::valid_wait_strategy(wait)) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    config->m_normal_idle_wait = wait;
+    return ANIRA_OK;
+}
 
 anira_status ANIRA_CALL anira_context_config_set_log_level(anira_context_config* config,
                                                            anira_log_level level) ANIRA_NOEXCEPT
@@ -1679,16 +1740,29 @@ anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contract* contr
 
 // ---- context config ----
 
-anira_status ANIRA_CALL anira_context_config_threads(const anira_context_config* config,
-                                                     uint32_t* num_threads,
-                                                     anira_wait_strategy* wait) ANIRA_NOEXCEPT try {
-    if (config == nullptr || num_threads == nullptr || wait == nullptr) {
-        return ANIRA_ERROR_INVALID_ARGUMENT;
-    }
-    *num_threads = config->m_num_threads;
-    *wait = config->m_wait;
-    return ANIRA_OK;
-} catch (...) { return translate_exception(nullptr, __func__); }
+// The thread groups' getters return the value (the getter rule): 0 and ANIRA_WAIT_STRATEGY_FORCE32
+// for a NULL config.
+uint32_t ANIRA_CALL anira_context_config_realtime_threads(const anira_context_config* config)
+    ANIRA_NOEXCEPT {
+    return config == nullptr ? 0U : config->m_realtime_threads;
+}
+
+anira_wait_strategy ANIRA_CALL
+    anira_context_config_realtime_idle_wait(const anira_context_config* config) ANIRA_NOEXCEPT {
+    return config == nullptr ? ANIRA_WAIT_STRATEGY_FORCE32
+                             : config->m_realtime_idle_wait.value_or(anira::capi::k_default_wait);
+}
+
+uint32_t ANIRA_CALL anira_context_config_normal_threads(const anira_context_config* config)
+    ANIRA_NOEXCEPT {
+    return config == nullptr ? 0U : config->m_normal_threads;
+}
+
+anira_wait_strategy ANIRA_CALL
+    anira_context_config_normal_idle_wait(const anira_context_config* config) ANIRA_NOEXCEPT {
+    return config == nullptr ? ANIRA_WAIT_STRATEGY_FORCE32
+                             : config->m_normal_idle_wait.value_or(anira::capi::k_default_wait);
+}
 
 // The record anira_context_config_set_log takes, written within the caller's struct_size (the
 // anira_capabilities_edge precedent), which stays; the minimum is the setter's.

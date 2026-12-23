@@ -35,8 +35,9 @@ inline constexpr const char* k_model_v3 = R"({
 })";
 
 inline constexpr const char* k_context_v3 = R"({
-  "num_threads": 0,
-  "wait_strategy": "spin_backoff",
+  "realtime_threads": 0,
+  "realtime_idle_wait": "spin_backoff",
+  "normal_threads": "shared",
   "log": { "level": "warning", "drain": "thread", "queue_capacity": 512, "drain_interval_ms": 10 },
   "cuda":   { "device": 1, "pinned_pool_limit": 67108864 },
   "vulkan": { "device": 2, "queue_family": 3 },

@@ -172,7 +172,7 @@ Measurement measure(anira_wait_strategy wait) {
         EXPECT_EQ(a->prepare(explicit_contract()), ANIRA_OK) << a->m_err.message;
     }
     EXPECT_EQ(b_handler.prepare(explicit_contract()), ANIRA_OK) << b_handler.m_err.message;
-    EXPECT_EQ(anira_num_inference_threads(), k_threads);
+    EXPECT_EQ(anira_num_realtime_threads(), k_threads);
     for (const auto& a : a_handlers) {
         EXPECT_GE(anira_test::session_of(a->m_handler)->m_num_structs, k_a_blocks_per_round)
             << "every block of a round needs a free struct";
@@ -415,4 +415,88 @@ TEST(AbiInstanceDispatch, MaxInstancesLeftToThePoolIsOneWithoutAPool) {
     Handler handler(context, gain_with_custom(), k_custom_only);
     ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
     EXPECT_EQ(loaded_instances(handler.m_handler), 1U);
+}
+
+// #211: a later context with fewer realtime threads shrinks nothing. Two handlers share one loaded
+// model of one instance on four realtime threads; the first job holds the instance behind the
+// closed gate and three jobs of both handlers wait for it. A second context of two threads
+// prepares a handler while they wait: the group keeps its four threads (a live shrink stopped
+// threads, and a stopping holder gave up every job waiting for its instance, other sessions'
+// included: zeros, and ANIRA_ERROR_ENGINE on both handlers), and once the gate opens every job
+// runs on the engine.
+TEST(AbiInstanceDispatch, AContextWithFewerThreadsShrinksNothingAndGivesUpNoWaitingJob) {
+    if (!anira_test::fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    const Context context(k_threads);
+    SleepingEngine engine;
+    engine.m_sleep_us = 0;
+    Handler first(context, one_instance_model(), k_custom_only, {}, engine.engine());
+    Handler second(context, one_instance_model(), k_custom_only, {}, engine.engine());
+    const anira_test::DestroyFirst destroy_second(second, &engine);
+    const anira_test::DestroyFirst destroy_first(first, &engine);
+    ASSERT_EQ(first.prepare(explicit_contract()), ANIRA_OK) << first.m_err.message;
+    ASSERT_EQ(second.prepare(explicit_contract()), ANIRA_OK) << second.m_err.message;
+    const std::shared_ptr<anira::SessionElement> a = anira_test::session_of(first.m_handler);
+    const std::shared_ptr<anira::SessionElement> b = anira_test::session_of(second.m_handler);
+    ASSERT_EQ(a->m_plans[a->m_current_plan.load()]->m_loaded,
+              b->m_plans[b->m_current_plan.load()]->m_loaded)
+        << "one loaded model, one instance";
+    ASSERT_EQ(anira_num_realtime_threads(), k_threads);
+
+    engine.m_open.store(false);
+    for (int block = 0; block < 2; ++block) {
+        push_block(first.m_handler);
+        push_block(second.m_handler);
+    }
+    const anira::InstanceWaitList& waiting = *a->m_plans[a->m_current_plan.load()]->m_waiting;
+    const auto deadline = Clock::now() + std::chrono::seconds(anira_test::k_wait_s);
+    while (waiting.num_waiting() != 3U && Clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    ASSERT_EQ(waiting.num_waiting(), 3U) << "one job holds the instance, three wait for it";
+    {
+        const Context smaller(2);
+        Handler later(smaller, gain_with_custom(), k_custom_only);
+        ASSERT_EQ(later.prepare(explicit_contract()), ANIRA_OK) << later.m_err.message;
+        EXPECT_EQ(anira_num_realtime_threads(), k_threads) << "a running group never shrinks";
+    }
+    EXPECT_EQ(anira_num_realtime_threads(), k_threads) << "nor when the smaller context goes";
+    engine.m_open.store(true);
+    EXPECT_TRUE(wait_for_calls(engine, 4)) << "every waiting job ran on the engine";
+    EXPECT_EQ(anira_handler_rt_error(first.m_handler), ANIRA_OK);
+    EXPECT_EQ(anira_handler_rt_error(second.m_handler), ANIRA_OK);
+    pop_blocks(first.m_handler, 2);
+    pop_blocks(second.m_handler, 2);
+}
+
+// A later context with more realtime threads grows the group at its handler's prepare, and the
+// group keeps them while it runs; a model loaded before keeps the instance count it was resolved
+// with (fewer instances than threads, never more), and the next generation of threads starts at
+// the largest count of the contexts then live.
+TEST(AbiInstanceDispatch, AContextWithMoreThreadsGrowsTheGroupAtItsPrepare) {
+    if (!anira_test::fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    const Context small(2);
+    Handler first(small, gain_with_custom(), k_custom_only);
+    ASSERT_EQ(first.prepare(explicit_contract()), ANIRA_OK) << first.m_err.message;
+    EXPECT_EQ(anira_num_realtime_threads(), 2U);
+    EXPECT_EQ(loaded_instances(first.m_handler), 2U);
+    {
+        const Context large(k_threads);
+        EXPECT_EQ(anira_num_realtime_threads(), 2U) << "a context alone grows nothing";
+        Handler second(large, gain_with_custom(), k_custom_only);
+        ASSERT_EQ(second.prepare(explicit_contract()), ANIRA_OK) << second.m_err.message;
+        EXPECT_EQ(anira_num_realtime_threads(), k_threads) << "its prepare grows the group";
+        EXPECT_EQ(loaded_instances(first.m_handler), 2U) << "pessimistic, never optimistic";
+        anira::ModelConfig other = gain_with_custom();
+        other.max_instances(k_threads);
+        Handler third(small, other, k_custom_only);
+        ASSERT_EQ(third.prepare(explicit_contract()), ANIRA_OK) << third.m_err.message;
+        EXPECT_EQ(loaded_instances(third.m_handler), k_threads)
+            << "a later prepare on the small context sees the grown group";
+    }
+    EXPECT_EQ(anira_num_realtime_threads(), k_threads) << "the grown group runs on";
+    first.destroy();
+    EXPECT_EQ(anira_num_realtime_threads(), 0U) << "the group stops with the last session";
+    Handler again(small, gain_with_custom(), k_custom_only);
+    ASSERT_EQ(again.prepare(explicit_contract()), ANIRA_OK) << again.m_err.message;
+    EXPECT_EQ(anira_num_realtime_threads(), 2U) << "the large context is gone: two again";
 }

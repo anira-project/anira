@@ -818,8 +818,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_con
  * main thread) may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when
  * the handler is prepared, with an Info record, and a wait spins without a sleep. Read
  * at prepare only; every plan slot's wait_strategy reports what the prepare resolved.
- * The inference threads' wait for work is the context's
- * (anira_context_config_set_threads).
+ * The inference threads' wait for work is the idle wait of the thread group that runs
+ * the handler's work (anira_context_config_set_realtime_idle_wait;
+ * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED).
  * @param contract A Hard contract.
  * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF (the
  *        default on WebAssembly).
@@ -925,27 +926,28 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_co
  * threads. INLINE: on the driver thread, inside the Hard entry that completes the hop,
  * on an executor of the handler's own, with the latency's queue term dropped
  * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
- * runs the warm-up pass on the calling thread, and a context without a pool streams it.
- * On WebAssembly no plan of an inline handler runs on a JavaScript engine
- * (anira_em_pipeline_add_js_engine), which runs on the inference threads alone: a forced
- * INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare, naming the plan and the
- * engine, and so is anira_handler_add_variant of such a variant beside an inline stream,
- * forced or chosen by AUTO. HYBRID: as INLINE, a call that completes several hops
- * sharing its inferences with the inference threads, its latency sized as a worker's
- * with the driver thread as one more parallel inference (natively only: a WebAssembly
- * build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host
- * block range in which no call completes two hops and a context without a pool resolve
- * it to INLINE with an Info record). A processor that fills before_inference or
- * after_inference must promise them in realtime_phases under INLINE and HYBRID, since
- * they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare otherwise; under
- * HYBRID they run on an inference thread too, at once with the driver thread's); an
- * engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside
- * RealtimeSanitizer's scope. AUTO, the default: the prepare chooses inline where every
- * plan's engine and every filled inference hook promise real-time safety and every
- * plan's inline load is below the driver_ratio, worker otherwise, with an Info record
- * (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at anira_handler_prepare with
- * the rest of the contract; the handler's, for every plan of its table
- * (anira_handler_get_execution, anira_plan_info.execution).
+ * runs the warm-up pass on the calling thread, and a context without inference threads
+ * of its own streams it. On WebAssembly no plan of an inline handler runs on a
+ * JavaScript engine (anira_em_pipeline_add_js_engine), which runs on the inference
+ * threads alone: a forced INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare,
+ * naming the plan and the engine, and so is anira_handler_add_variant of such a variant
+ * beside an inline stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that
+ * completes several hops sharing its inferences with the inference threads, its latency
+ * sized as a worker's with the driver thread as one more parallel inference (natively
+ * only: a WebAssembly build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a
+ * stateful handler, a host block range in which no call completes two hops and a context
+ * without inference threads of its own resolve it to INLINE with an Info record). A
+ * processor that fills before_inference or after_inference must promise them in
+ * realtime_phases under INLINE and HYBRID, since they run on the driver thread then
+ * (ANIRA_ERROR_CONFIG at prepare otherwise; under HYBRID they run on an inference thread
+ * too, at once with the driver thread's); an engine that does not set
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's
+ * scope. AUTO, the default: the prepare chooses inline where every plan's engine and
+ * every filled inference hook promise real-time safety and every plan's inline load is
+ * below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO);
+ * it never chooses HYBRID. Read at anira_handler_prepare with the rest of the contract;
+ * the handler's, for every plan of its table (anira_handler_get_execution,
+ * anira_plan_info.execution).
  * @param contract A Hard contract.
  * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID or
  *        ANIRA_EXECUTION_AUTO (default).
@@ -1155,10 +1157,10 @@ ANIRA_API anira_contract_kind ANIRA_CALL anira_contract_get_kind(const anira_con
 ANIRA_API void ANIRA_CALL anira_contract_destroy(anira_contract* contract) ANIRA_NOEXCEPT;
 
 /**
- * @brief Creates a context config with the defaults: ANIRA_THREADS_AUTO threads that wait for
- * work by the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly), log
- * level WARNING, the drain thread every 10 ms, a 512-record queue, no sink, no device
- * blocks.
+ * @brief Creates a context config with the defaults: ANIRA_THREADS_AUTO realtime and normal
+ * threads, each group waiting for work by the platform's default (BLOCKING natively,
+ * SPIN_BACKOFF on WebAssembly), log level WARNING, the drain thread every 10 ms, a
+ * 512-record queue, no sink, no device blocks.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out.
@@ -1170,26 +1172,94 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_create(anira_context_conf
                                                               anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief The inference thread pool the first context sizes, and how its idle threads wait for
- * work. The strategy is the inference threads' alone: how the driver thread waits for a
- * result is the Hard contract's driver_wait (anira_contract_hard_set_driver_wait). On
- * WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning (an idle Wasm Worker parks
- * on the core's wake word all the same).
+ * @brief The realtime threads (named "anira-realtime"): the thread group that runs REALTIME
+ * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
+ * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
+ * at the first prepare of a handler whose work it runs and stops with the last session;
+ * each group's size is the largest count among the live contexts: a prepare grows the
+ * group to its context's count, and no running group shrinks. anira_context_create
+ * refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
  * @param config The config.
- * @param num_threads Pool size; ANIRA_THREADS_AUTO = the library default, 0 = bring your own
- *        threads.
- * @param wait How an idle inference thread waits for work: BLOCKING (the default natively; a
- *        call that submits inferences wakes the threads asleep on the job queue once, a
- *        system call on the driver thread) or SPIN_BACKOFF (the default on WebAssembly; a
- *        submit signals nothing).
- * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown wait strategy.
+ * @param count The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the default:
+ *        half the hardware threads, at least one), 0 (none: the host's threads that serve
+ *        REALTIME work are the ones there are) or ANIRA_THREADS_SHARED (none of its own:
+ *        REALTIME work runs on the normal threads).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.2
+ * @since ABI 0.5
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_set_threads(anira_context_config* config,
-                                                                   uint32_t num_threads,
-                                                                   anira_wait_strategy wait) ANIRA_NOEXCEPT;
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anira_context_config* config,
+                                                                            uint32_t count) ANIRA_NOEXCEPT;
+
+/**
+ * @brief How an idle realtime thread waits for work, anira's and a host thread's that serves
+ * REALTIME work (anira_inference_thread_create), and a NORMAL host thread's under a
+ * normal ANIRA_THREADS_SHARED. The strategy is the inference threads' alone: how the
+ * driver thread waits for a result is the Hard contract's driver_wait
+ * (anira_contract_hard_set_driver_wait). A Hard latency counts its worst pickup once per
+ * call (anira_plan_info.pickup_margin_ms). On WebAssembly BLOCKING becomes SPIN_BACKOFF,
+ * with a Warning (an idle Wasm Worker parks on the core's wake word all the same).
+ * anira_context_create refuses it on a realtime group set to ANIRA_THREADS_SHARED
+ * (ANIRA_ERROR_CONFIG): no thread of its own waits.
+ * @param config The config.
+ * @param wait BLOCKING (the default natively; a call that submits inferences wakes the threads
+ *        asleep on the job queue once, a system call on the driver thread) or SPIN_BACKOFF
+ *        (the default on WebAssembly; a submit signals nothing).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait
+ *         strategy.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_idle_wait(anira_context_config* config,
+                                                                              anira_wait_strategy wait) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads (named "anira-normal"): the thread group that runs NORMAL work (the
+ * Async contract's background jobs) at the normal OS class, so that the kernel sets them
+ * aside whenever a realtime thread needs the core. The group starts at the first prepare
+ * of a handler whose work it runs, so a host of Hard handlers never has normal threads,
+ * unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); it grows
+ * as the realtime group does and never shrinks while it runs. anira_context_create
+ * refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+ * @param config The config.
+ * @param count The normal threads anira starts: a count, ANIRA_THREADS_AUTO (the default: half
+ *        the hardware threads natively, at least one; ANIRA_THREADS_SHARED on
+ *        WebAssembly), 0 (none: the host's threads that serve NORMAL work are the ones
+ *        there are) or ANIRA_THREADS_SHARED (none of its own: NORMAL work runs on the
+ *        realtime threads).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_threads(anira_context_config* config,
+                                                                          uint32_t count) ANIRA_NOEXCEPT;
+
+/**
+ * @brief How an idle normal thread waits for work, anira's and a host thread's that serves
+ * NORMAL work alone (anira_inference_thread_create), and under a realtime
+ * ANIRA_THREADS_SHARED every host thread's, since the normal threads then run the
+ * REALTIME work. Its own setting beside the realtime threads', since a submit may run on
+ * an audio thread: a host that keeps that thread out of the kernel chooses SPIN_BACKOFF
+ * for both groups. On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning.
+ * anira_context_create refuses it on a normal group set to ANIRA_THREADS_SHARED
+ * (ANIRA_ERROR_CONFIG): no thread of its own waits. Under the normal threads'
+ * ANIRA_THREADS_AUTO on WebAssembly, SHARED there, it is accepted and without effect, so
+ * one context file serves both targets.
+ * @param config The config.
+ * @param wait BLOCKING (the default natively; a submit that finds a normal thread asleep wakes
+ *        it with a system call on the submitting thread) or SPIN_BACKOFF (the default on
+ *        WebAssembly; a submit signals nothing).
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait
+ *         strategy.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anira_context_config* config,
+                                                                            anira_wait_strategy wait) ANIRA_NOEXCEPT;
 
 /**
  * @brief The runtime log level.
@@ -1831,7 +1901,8 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_state(anira_model_confi
  * their handler is exclusive (the form rule of anira_pipeline_add_inference).
  * @param config The config.
  * @param max_instances Memory ceiling of loaded model instances; >= 1, or ANIRA_INSTANCES_AUTO
- *        (the default): the inference pool's thread count.
+ *        (the default): the thread count of the group that runs the handler's
+ *        work.
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for 0.
  * @par Thread contract
  * [main-thread]
@@ -2105,7 +2176,9 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_take_legacy_contract(anira_
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK or ANIRA_SUCCESS_UPGRADED; ANIRA_ERROR_JSON with the key path for malformed
- *         text, a wrong type or an unknown vocabulary value.
+ *         text, a wrong type, an unknown vocabulary value or a 3.0 alpha key ("num_threads",
+ *         "wait_strategy": the message names the new ones); ANIRA_ERROR_CONFIG for both thread
+ *         groups "shared" or an idle wait beside a "shared" group.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.2
@@ -2393,9 +2466,9 @@ ANIRA_API anira_model_state ANIRA_CALL anira_model_config_state(const anira_mode
 
 /**
  * @brief The instance limit anira_model_config_set_max_instances stored, unresolved:
- * ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the pool's thread
- * count when it is prepared; anira_engine_load_info.instances reports the resolved
- * count).
+ * ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the thread count of
+ * the group that runs its work when it is prepared; anira_engine_load_info.instances
+ * reports the resolved count).
  * @param config The config.
  * @return The limit, at least 1, or ANIRA_INSTANCES_AUTO; 0 for NULL.
  * @par Thread contract
@@ -2746,19 +2819,56 @@ ANIRA_API anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contr
                                                                ANIRA_NOEXCEPT;
 
 /**
- * @brief The pool size and the wait strategy as anira_context_config_set_threads (or a context
- * file) stored them.
+ * @brief The realtime threads' count as anira_context_config_set_realtime_threads (or a context
+ * file's "realtime_threads") stored it, unresolved.
  * @param config The config.
- * @param num_threads Receives the pool size; ANIRA_THREADS_AUTO when never set.
- * @param wait Receives the wait strategy.
- * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter.
+ * @return The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0
+ *         for NULL.
  * @par Thread contract
  * [main-thread]
- * @since ABI 0.2
+ * @since ABI 0.5
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_threads(const anira_context_config* config,
-                                                               uint32_t* num_threads,
-                                                               anira_wait_strategy* wait) ANIRA_NOEXCEPT;
+ANIRA_API uint32_t ANIRA_CALL anira_context_config_realtime_threads(const anira_context_config* config)
+                                                                    ANIRA_NOEXCEPT;
+
+/**
+ * @brief How the realtime threads wait for work, as anira_context_config_set_realtime_idle_wait
+ * (or a context file's "realtime_idle_wait") stored it.
+ * @param config The config.
+ * @return The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on
+ *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_realtime_idle_wait(const anira_context_config* config)
+                                                                                 ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads' count as anira_context_config_set_normal_threads (or a context
+ * file's "normal_threads") stored it, unresolved.
+ * @param config The config.
+ * @return The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0
+ *         for NULL.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API uint32_t ANIRA_CALL anira_context_config_normal_threads(const anira_context_config* config)
+                                                                  ANIRA_NOEXCEPT;
+
+/**
+ * @brief How the normal threads wait for work, as anira_context_config_set_normal_idle_wait (or
+ * a context file's "normal_idle_wait") stored it.
+ * @param config The config.
+ * @return The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on
+ *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_normal_idle_wait(const anira_context_config* config)
+                                                                               ANIRA_NOEXCEPT;
 
 /**
  * @brief Every log field the config stores, in the record anira_context_config_set_log takes:

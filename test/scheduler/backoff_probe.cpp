@@ -62,6 +62,7 @@
  * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/Thread.h>
 
 #include <algorithm>
@@ -580,7 +581,11 @@ void measure_pickup(Samples& samples,
     Jitter jitter;
     InferenceQueue queue{0};
     StandInSession session(queue);
-    anira::scheduler::InferenceThread thread(queue, strategy_of(shape), shape.m_schedule);
+    anira::scheduler::InferenceThread thread(queue,
+                                             strategy_of(shape),
+                                             anira::scheduler::ThreadGroup::Realtime,
+                                             ANIRA_THREAD_REALTIME,
+                                             shape.m_schedule);
     if (!thread.start()) {
         std::fprintf(stderr, "pickup: the inference thread did not start\n");
         return;
@@ -860,10 +865,12 @@ void measure_idle(Samples& samples,
         InferenceQueue queue{0};
         std::vector<std::unique_ptr<anira::scheduler::InferenceThread>> threads;
         for (unsigned int i = 0; i < count; ++i) {
-            threads.push_back(
-                std::make_unique<anira::scheduler::InferenceThread>(queue,
-                                                                    strategy_of(shape),
-                                                                    shape.m_schedule));
+            threads.push_back(std::make_unique<anira::scheduler::InferenceThread>(
+                queue,
+                strategy_of(shape),
+                anira::scheduler::ThreadGroup::Realtime,
+                ANIRA_THREAD_REALTIME,
+                shape.m_schedule));
             if (!threads.back()->start()) {
                 std::fprintf(stderr, "idle: an inference thread did not start\n");
                 return;

@@ -136,7 +136,7 @@ const run = async () => {
   const anira = await Anira.create()
   anira.setLogSink((record) => console.log(`[anira ${record.group}] ${record.message}`))
   const context = Context.create(anira, {
-    threads: 2,
+    realtimeThreads: 2,
     workerModule: new URL('./ort-worker.js', import.meta.url),
   })
 

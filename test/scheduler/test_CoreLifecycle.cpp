@@ -1,5 +1,6 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
+#include <anira/abi/thread.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/ThreadGroup.h"
 
 using namespace anira;
 
@@ -44,10 +46,11 @@ bool wait_for_num_inference_threads(unsigned int expected) {
 
 }  // namespace
 
-// ANIRA_THREADS_AUTO, the default thread count of a context config, is half the hardware
-// threads and at least one (Core::default_num_threads), whatever this machine has: the size
-// the first registration of a generation reports for its pool before it exists, and the size
-// of the pool its first session builds.
+// ANIRA_THREADS_AUTO, the default count of a context config's realtime threads, is half the
+// hardware threads and at least one (Core::default_num_threads), whatever this machine has: the
+// size the first registration of a generation reports for the group before it exists, and the
+// size of the group its first session builds. The normal threads' default is the same count, and
+// they never start for a Hard handler.
 TEST(CoreLifecycleTest, AutoThreadsAreHalfTheHardwareThreadsAtLeastOne) {
     ASSERT_EQ(Core::get_num_sessions(), 0);
     const unsigned int hardware = std::thread::hardware_concurrency();
@@ -55,11 +58,16 @@ TEST(CoreLifecycleTest, AutoThreadsAreHalfTheHardwareThreadsAtLeastOne) {
     EXPECT_EQ(Core::default_num_threads(), expected) << hardware << " hardware threads";
 
     const anira_context_config config;
-    ASSERT_EQ(config.m_num_threads, ANIRA_THREADS_AUTO) << "the config's default";
-    EXPECT_EQ(Core::prospective_thread_pool_size(config), expected);
+    ASSERT_EQ(config.m_realtime_threads, ANIRA_THREADS_AUTO) << "the config's default";
+    ASSERT_EQ(config.m_normal_threads, ANIRA_THREADS_AUTO) << "the config's default";
+    EXPECT_EQ(Core::prospective_realtime_work_threads(config), expected);
+    const scheduler::GroupSizes sizes = Core::prospective_group_sizes(config);
+    EXPECT_EQ(sizes.m_realtime, expected);
+    EXPECT_EQ(sizes.m_normal, 0U) << "no NORMAL work: the normal threads do not start";
     {
         const Instance instance(ANIRA_THREADS_AUTO);
-        EXPECT_EQ(Core::get_thread_pool_size(), expected);
+        EXPECT_EQ(Core::get_group_size(scheduler::ThreadGroup::Realtime), expected);
+        EXPECT_EQ(Core::get_group_size(scheduler::ThreadGroup::Normal), 0U);
         EXPECT_TRUE(wait_for_num_inference_threads(expected));
     }
     EXPECT_EQ(Core::get_num_inference_threads(), 0U);
@@ -102,26 +110,28 @@ TEST(CoreLifecycleTest, NextGenerationAppliesItsOwnConfig) {
     EXPECT_EQ(Core::get_num_inference_threads(), 0u);
 }
 
-// While sessions exist, a later configuration only ever shrinks the pool (and never
-// to zero: 0 means "no preference"), it does not grow it — the rule of the previous
-// implementation, kept unchanged.
-TEST(CoreLifecycleTest, LaterSessionOnlyShrinksThePool) {
+// A later session's prepare grows the realtime threads to the largest count among the live
+// contexts and its own, and a smaller count (or 0, the host's threads) shrinks nothing (#211).
+TEST(CoreLifecycleTest, LaterSessionsOnlyGrowTheRealtimeThreads) {
     ASSERT_EQ(Core::get_num_sessions(), 0);
     const Instance instance_a(3);
     ASSERT_TRUE(wait_for_num_inference_threads(3));
     {
         const Instance instance_b(1);
-        EXPECT_TRUE(wait_for_num_inference_threads(1));
+        EXPECT_TRUE(wait_for_num_inference_threads(3));
     }
-    EXPECT_TRUE(wait_for_num_inference_threads(1));
+    EXPECT_TRUE(wait_for_num_inference_threads(3));
     {
         const Instance instance_c(4);
-        EXPECT_TRUE(wait_for_num_inference_threads(1));
+        EXPECT_TRUE(wait_for_num_inference_threads(4));
     }
+    EXPECT_TRUE(wait_for_num_inference_threads(4)) << "a running group never shrinks";
     {
         const Instance instance_d(0);
-        EXPECT_TRUE(wait_for_num_inference_threads(1));
+        EXPECT_TRUE(wait_for_num_inference_threads(4));
     }
+    EXPECT_EQ(Core::get_group_size(scheduler::ThreadGroup::Realtime), 4U);
+    EXPECT_EQ(Core::get_group_size(scheduler::ThreadGroup::Normal), 0U);
     EXPECT_EQ(Core::get_num_sessions(), 1);
 }
 
@@ -202,7 +212,7 @@ TEST(CoreLifecycleTest, ReleaseCoreIfIdleFreesOnlyWhenIdle) {
 // the core alive even with no session registered.
 TEST(CoreLifecycleTest, ReleaseCoreIfIdleKeepsCoreWhileUserThreadRuns) {
     ASSERT_EQ(Core::get_num_sessions(), 0);
-    auto user_thread = Core::make_inference_thread();
+    auto user_thread = Core::make_inference_thread(ANIRA_THREAD_REALTIME);
     ASSERT_NE(user_thread, nullptr);
     EXPECT_TRUE(Core::has_core());
 

@@ -19,12 +19,13 @@ How does anira stay real-time safe?
    of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must keep
    the processor's real-time promise) and enqueues chunks into a lock-free queue. Under worker
    execution, what ``auto`` chooses for every built-in engine, the inferences run on the context's
-   inference threads, one pool per process for every handler (:ref:`usage-execution` for inline
-   and hybrid). The driver thread waits only where the host asks for it: in a ``_wait`` twin, and
-   in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0 (:ref:`usage-ratio-wait`). Under
-   the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands sleeping inference threads work
-   wakes them with one system call (on Apple platforms one ``semaphore_signal`` per thread woken);
-   ``ANIRA_WAIT_SPIN_BACKOFF`` makes none (:doc:`architecture`).
+   inference threads, two thread groups per process shared by every handler (:ref:`usage-execution`
+   for inline and hybrid). The driver thread waits only where the host asks for it: in a ``_wait``
+   twin, and in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0
+   (:ref:`usage-ratio-wait`). Under the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands
+   sleeping inference threads work wakes them with one system call (on Apple platforms one
+   ``semaphore_signal`` per thread woken); ``ANIRA_WAIT_SPIN_BACKOFF`` makes none
+   (:doc:`architecture`).
 
 What latency can I get?
    The figure anira computes from the host blocks, the model, the contract's inference budget and
@@ -33,7 +34,8 @@ What latency can I get?
    at the price of waiting on the audio thread (:ref:`usage-ratio-wait`).
 
 Can I run several models at once?
-   Yes: one handler per model. All handlers of a process share the one inference pool.
+   Yes: one handler per model. All handlers of a process share the two thread groups
+   (:ref:`usage-thread-groups`).
 
 Is anira free and open source?
    Yes, under the Apache-2.0 license.
@@ -90,11 +92,14 @@ Prepare fails with ``ANIRA_ERROR_INVALID_STATE`` about the warm-up
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The contract's warm-up pass (the default) runs on the inference threads, so a prepare needs one in
-its loop. Natively that is a context of ``threads(0)`` with no thread started: start an
-:cpp:class:`anira::InferenceThread` (``anira_inference_thread_start`` returns once it is in its loop)
-or run ``run_loop`` on a thread of your own before the prepare. On the web it is a prepare before
-``await context.ready()``. The same status names a pass inference that did not complete within 10 s.
-An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread (:ref:`usage-budget-warmup`).
+its loop. Natively that is a context of ``realtime_threads(0)`` with no thread started: start an
+:cpp:class:`anira::InferenceThread` of the REALTIME class (``ANIRA_THREAD_REALTIME``;
+``anira_inference_thread_start`` returns once it is in its loop) or run ``run_loop`` on a thread of
+your own before the prepare. A thread of ``ANIRA_THREAD_NORMAL`` alone does not count: it takes no
+Hard handler's work unless the realtime threads are ``ANIRA_THREADS_SHARED``. On the web it is a
+prepare before ``await context.ready()``. The same status names a pass inference that did not
+complete within 10 s. An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread
+(:ref:`usage-budget-warmup`).
 
 Missed blocks right after a JUCE standalone starts
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -116,14 +121,17 @@ is the entry's engine's, and that the tensor specs match the export's shapes; th
 how each slot was bound. Try another engine or provider. The minimal-inference examples run a file
 on an engine without anira (:doc:`examples`).
 
-``wait strategy mismatch`` in the log
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+``idle wait mismatch`` or ``thread group mismatch`` in the log
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-All handlers of a process share one pool, which waits with the strategy of the first context; a
-later context asking for another one is ignored with this warning. The results are the same, but
-the idle-CPU and pickup behaviour stays the first context's. Use one wait strategy in every
-context config and context file of the process. How the driver thread waits is each handler's own
-(the contract's ``driver_wait``, :ref:`usage-driver-wait`) and is not part of this.
+All handlers of a process share the two thread groups (:ref:`usage-thread-groups`). Which group is
+``ANIRA_THREADS_SHARED`` and how each group's idle threads wait are the first context's; a later
+context asking for another one is ignored with one of these warnings, naming the group. The results
+are the same, but the idle-CPU and pickup behaviour stays the first context's. Use one idle wait per
+group, and one choice of a SHARED group, in every context config and context file of the process.
+A group's count is not compared: a prepare grows the group to the largest count among the live
+contexts. How the driver thread waits is each handler's own (the contract's ``driver_wait``,
+:ref:`usage-driver-wait`) and is not part of this.
 
 Thread priority fails on Linux
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
