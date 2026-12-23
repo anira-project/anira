@@ -306,8 +306,8 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
     const SessionElement& session = m_session;
     const std::vector<long>& custom_latency = custom_latencies.m_outputs;
     // Latency and inference-slot count in closed form (see LatencyCalculator): the
-    // buffer-adaptation delay of Rath & Geier, the inference-queue term and, when the
-    // contract allows smaller blocks, the worst case over every smaller block size. Host
+    // buffer-adaptation delay of Rath & Geier, the inference-queue term and, over a block
+    // range, the worst case over every block of its grid (LatencyCalculator::block_grid). Host
     // blocks that cannot size the session throw here, before any session state is touched.
     LatencyCalculator const latency_calculator(session.m_derived,
                                                m_contract,

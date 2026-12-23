@@ -1613,6 +1613,42 @@ TEST(LatencyCalculatorQuantum, AGridItCannotRepresentIsRefused) {
     EXPECT_EQ(refusal(1.0 / 1048573.0, 1.0, 0.0), "") << "a whole largest block keeps the grid";
 }
 
+// A quantum at or above the largest block has no multiple between the ends: the range is its two
+// ends, whatever the quantum's size, the largest finite double included (it is legal at the
+// setter, and was rationalised and scaled into int64 before). Over hop 64 the range from 32 to 64
+// on 64, 65, 1e13, 1e300 and DBL_MAX: the same grid and the same figures.
+TEST(LatencyCalculatorQuantum, AQuantumOfAnySizeAboveTheRangeIsItsTwoEnds) {
+    const capi::Derived derived = streams({64}, {64});
+    const auto contract = [](double quantum) {
+        return quantum_contract(32.0, 64.0, quantum, 8000.0, 3.0, 0.5);
+    };
+    const capi::HardContract reference = contract(64.0);
+    const LatencyCalculator::BlockGrid two_ends = LatencyCalculator::block_grid(derived, reference);
+    EXPECT_EQ(two_ends.m_first, 1);
+    EXPECT_EQ(two_ends.m_last, 2);
+    EXPECT_EQ(two_ends.m_hop, 2);
+    EXPECT_FALSE(two_ends.has_multiples());
+    for (const double quantum : {65.0, 1e13, 1e300, std::numeric_limits<double>::max()}) {
+        SCOPED_TRACE(quantum);
+        const capi::HardContract hard = contract(quantum);
+        const LatencyCalculator::BlockGrid grid = LatencyCalculator::block_grid(derived, hard);
+        EXPECT_EQ(grid.m_first, two_ends.m_first);
+        EXPECT_EQ(grid.m_last, two_ends.m_last);
+        EXPECT_EQ(grid.m_hop, two_ends.m_hop);
+        EXPECT_FALSE(grid.has_multiples());
+        EXPECT_EQ(LatencyCalculator::inline_load_factor(derived, hard),
+                  LatencyCalculator::inline_load_factor(derived, reference));
+        EXPECT_EQ(LatencyCalculator::hybrid_driver_share(derived, hard, 2, 3.0, 0.1),
+                  LatencyCalculator::hybrid_driver_share(derived, reference, 2, 3.0, 0.1));
+        for (const uint32_t n : {1U, 2U}) {
+            const LatencyCalculator a(derived, reference, n, 3.0, 0.1);
+            const LatencyCalculator b(derived, hard, n, 3.0, 0.1);
+            EXPECT_EQ(b.get_synced_output_latencies(), a.get_synced_output_latencies());
+            EXPECT_EQ(b.get_num_structs(), a.get_num_structs());
+        }
+    }
+}
+
 // Hybrid's walk over the first block past each multiple of k hops against the enumeration of every
 // block between the ends: a declared quantum's multiples (quanta below, at and beyond k hops, ends
 // on and off them, quanta wider than the range) and, without a quantum, the multiples of a

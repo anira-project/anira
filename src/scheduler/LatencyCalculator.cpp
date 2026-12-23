@@ -633,10 +633,16 @@ LatencyCalculator::BlockGrid LatencyCalculator::block_grid(const capi::Derived& 
     }
     // The quantum in hops: the declared one; else one anchor element, or host_block_min where that
     // is smaller (a control-rate range's fractional blocks), the multiples of its smallest block.
+    // A declared quantum at or above the largest block has no multiple strictly between the ends:
+    // the largest block stands for it (the same two blocks), so that no quantum of any finite size
+    // is rationalised or scaled out of int64's range.
     const Rational element{.m_numerator = 1, .m_denominator = std::llround(hop)};
-    const Rational quantum = hard.m_host_block_quantum > 0.0
-                                 ? rationalize(hard.m_host_block_quantum / hop)
-                                 : (quantum_is_host_block_min(hard) ? first : element);
+    Rational quantum = quantum_is_host_block_min(hard) ? first : element;
+    if (hard.m_host_block_quantum >= hard.m_host_block_max) {
+        quantum = last;
+    } else if (hard.m_host_block_quantum > 0.0) {
+        quantum = rationalize(hard.m_host_block_quantum / hop);
+    }
     // The three on their least common denominator, at most k_max_grid_hop.
     if (first.m_numerator <= 0 || quantum.m_numerator <= 0) {
         throw std::invalid_argument(
