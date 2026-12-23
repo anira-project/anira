@@ -1045,10 +1045,10 @@ anira::engine::Model model_of_row(const anira_model_config& model,
             // call carries, its smallest the window at the smallest anchor hop (the derived one):
             // where the calls vary, a dynamic Time extent that follows the anchor hop runs every
             // window between the two, the template at the largest a call can hold
-            // (CallAnchorHops::vary_extent_of); else no call varies in length.
+            // (CallAnchorHops::varying_time_axis); else no call varies in length.
             if (const std::optional<size_t> time = anira::capi::engine_time_axis(rows[i], layout)) {
                 const int64_t smallest = info.m_dims[*time];
-                if (calls.vary_extent_of(rows[i])) {
+                if (calls.varying_time_axis(rows[i]).has_value()) {
                     info.m_dims[*time] =
                         anira::capi::window_at_anchor_hop(rows[i], calls.m_largest);
                 }
@@ -1984,7 +1984,7 @@ void refuse_unfit_inline_calls(const char* subject,
     if (!flexible.has_value()) { return; }
     const anira::LatencyCalculator::InlineBlock worst =
         anira::LatencyCalculator::worst_inline_block(form, hard);
-    if (worst.m_hops == 0) { return; }
+    if (worst.m_inferences == 0) { return; }
     for (size_t plan = 0; plan < rows.size(); ++plan) {
         const anira_plan_info& info = rows[plan].m_info;
         const double load = info.rt_factor * worst.m_factor;
@@ -2000,7 +2000,7 @@ void refuse_unfit_inline_calls(const char* subject,
                           "%lld inferences of %.3f ms, beyond its period of %.3f ms (an inline "
                           "load of %.2f); ",
                           worst.m_block,
-                          static_cast<long long>(worst.m_hops),
+                          static_cast<long long>(worst.m_inferences),
                           time_ms,
                           period_ms,
                           load));
@@ -2880,8 +2880,9 @@ std::vector<anira_tensor> model_end_templates(const std::vector<anira::capi::Der
         const uint32_t ndim = has_shape ? static_cast<uint32_t>(derived[slot].m_dims.size()) : 0U;
         const int64_t* extents = has_shape ? derived[slot].m_dims.data() : nullptr;
         anira_tensor_init_host(&templates[slot], nullptr, specs[slot].m_dtype, ndim, extents);
-        if (has_shape && calls.vary_extent_of(derived[slot])) {
-            templates[slot].shape[derived[slot].m_time_axis.value_or(0)] =
+        if (const std::optional<size_t> time =
+                has_shape ? calls.varying_time_axis(derived[slot]) : std::nullopt) {
+            templates[slot].shape[*time] =
                 anira::capi::window_at_anchor_hop(derived[slot], calls.m_largest);
         }
         if (slot < domains.size()) {
@@ -3163,10 +3164,10 @@ void refuse_javascript_engines_inline(const anira_handler& handler,
 // one Info record naming why (QH3, D22): a stateful model (a declared State pair included),
 // whose inferences run one at a time and in order; a context without a pool of its own, which
 // leaves the driver thread's executor alone (k = 1); a host block range in which no call
-// completes two hops (LatencyCalculator::most_hops_per_call), which has no second chunk to
-// share. Else hybrid. `form` is the stream's derivation (every variant is stateful alike, the
-// form rule), `hard` the Hard half as validated. (A WebAssembly build refused hybrid before:
-// prepare_handler.)
+// runs two inferences (LatencyCalculator::most_inferences_per_call: two hops, or where the calls
+// vary in length two windows), which has no second chunk to share. Else hybrid. `form` is the
+// stream's derivation (every variant is stateful alike, the form rule), `hard` the Hard half as
+// validated. (A WebAssembly build refused hybrid before: prepare_handler.)
 ExecutionChoice choose_hybrid(const anira_handler& handler,
                               const anira::capi::Derived& form,
                               const anira::capi::HardContract& hard) {
@@ -3179,15 +3180,16 @@ ExecutionChoice choose_hybrid(const anira_handler& handler,
         why =
             "the context starts no inference threads of its own, so no inference thread shares "
             "a call";
-    } else if (const int64_t hops = anira::LatencyCalculator::most_hops_per_call(form, hard);
-               hops < 2) {
+    } else if (const int64_t inferences =
+                   anira::LatencyCalculator::most_inferences_per_call(form, hard);
+               inferences < 2) {
         std::array<char, 160> numbers{};
         static_cast<void>(std::snprintf(numbers.data(),
                                         numbers.size(),
-                                        "no call of the host block range completes two hops "
+                                        "no call of the host block range runs two inferences "
                                         "(host_block_max %g samples of the anchor: %lld at most)",
                                         hard.m_host_block_max,
-                                        static_cast<long long>(hops)));
+                                        static_cast<long long>(inferences)));
         why = numbers.data();
     }
     if (why.empty()) { return {.m_execution = ANIRA_EXECUTION_HYBRID}; }

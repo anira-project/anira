@@ -399,7 +399,7 @@ public:
         double m_block = 0.0;   ///< the block, in samples of the reference stream (the anchor)
         /// The inferences a call of it runs at most: the hops it completes, or where the calls
         /// vary in length (D22) its windows (capi::CallAnchorHops::most_windows)
-        int64_t m_hops = 0;
+        int64_t m_inferences = 0;
     };
 
     /**
@@ -427,7 +427,8 @@ public:
      * @param hard The contract's Hard half (its host_block_max)
      * @return The hops; 0 for an anchor without a stream or no host block
      */
-    static int64_t most_hops_per_call(const capi::Derived& derived, const capi::HardContract& hard);
+    static int64_t most_inferences_per_call(const capi::Derived& derived,
+                                            const capi::HardContract& hard);
 
     /**
      * @brief The driver thread's share of a block under hybrid execution, the worst over the
@@ -450,7 +451,12 @@ public:
      * fixed @f$\lceil c/k \rceil@f$, so between the ends only the first multiple past a multiple
      * of @f$k@f$ hops can decide, the one the walk of inline_load_factor() finds over stretches of
      * @f$k@f$ hops, each stretch @f$\kappa@f$ and every block @f$\kappa_\mu@f$ more, in a few
-     * steps rather than one per block; a fixed contract is its one block.
+     * steps rather than one per block; a fixed contract is its one block. Where the calls vary in
+     * length (D22) @f$c@f$ is a call's windows instead, at most capi::CallAnchorHops::most_windows
+     * of the elements a block brings, each window one inference time (the plan's figure stands in
+     * for each window's own), @f$R@f$ the smallest anchor hop; the blocks walked in the bands
+     * worst_inline_block() walks, each bounded by its largest block's windows over its smallest
+     * block.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and host rate)
@@ -614,9 +620,27 @@ public:
      * @param latencies Integer latencies in samples, one per output tensor
      * @param output_sizes Postprocess output sizes (hops), one per output tensor
      * @return Synchronized latencies in samples, one per output tensor
+     * @throws std::invalid_argument for a synchronized latency past what an unsigned int holds
      */
     static std::vector<unsigned int> sync_latencies(const std::vector<unsigned int>& latencies,
                                                     const std::vector<size_t>& output_sizes);
+
+    /**
+     * @brief An output's latency in its samples: @f$\lfloor P \cdot n / d \rfloor@f$ for an
+     * output of hop @f$P@f$ at a latency of @f$n / d@f$ hops
+     *
+     * Reduced by @f$\gcd(P, d)@f$ first, so that a large hop over units that share it (a hop of
+     * @f$2^{32}@f$ samples over @f$U = 2^{32}@f$ units) forms no product past int64; exact in int64
+     * where the reduced product fits, else rounded up in long double, so that a latency only errs
+     * long. What get_synced_output_latencies() takes per output before it synchronises them.
+     *
+     * @param size The output's hop, @f$P \ge 0@f$
+     * @param numerator The latency's numerator, @f$n \ge 0@f$
+     * @param denominator Its units per hop, @f$d \ge 1@f$ (0 for none answers 0)
+     * @return The latency in samples
+     * @throws std::invalid_argument past what an unsigned int holds (@f$2^{32} - 1@f$ samples)
+     */
+    static unsigned int latency_samples(int64_t size, int64_t numerator, int64_t denominator);
 
 private:
     /**
@@ -795,8 +819,8 @@ private:
     /// Whether the calls vary in length (capi::CallAnchorHops::varies): the figures are the bound
     /// of size_for_varying_windows(), m_varying_numerator over m_varying_units hops
     bool m_calls_vary = false;
-    int64_t m_varying_units = 1;               ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
-    int64_t m_varying_numerator = 0;           ///< Varying calls: @f$\Lambda = numerator / U@f$
+    int64_t m_varying_units = 1;              ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
+    int64_t m_varying_numerator = 0;          ///< Varying calls: @f$\Lambda = numerator / U@f$
     size_t m_num_structs = 0;                 ///< Slots, max over fixed block and grid
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };

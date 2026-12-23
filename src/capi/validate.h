@@ -283,13 +283,14 @@ struct CallAnchorHops {
     /// still holds.
     int64_t most_windows(int64_t brought) const noexcept;
 
-    /// Whether the Time extent of `derived` varies with the calls: they vary (varies()) and it is
-    /// a Streamed tensor that follows the anchor hop on its Time axis, which is then a flexible
-    /// window on a dynamic one (every Streamed tensor follows where the calls vary). The one test
-    /// of every place that sets such a tensor's extent at an anchor hop: the engine's load record,
-    /// the chunks, the prepare record's templates.
-    bool vary_extent_of(const DerivedSpec& derived) const noexcept {
-        return varies() && derived.m_follow_den > 0 && derived.m_time_axis.has_value();
+    /// The Time axis (in the spec's order) of `derived` where its extent varies with the calls:
+    /// they vary (varies()) and it is a Streamed tensor that follows the anchor hop, which is then
+    /// a flexible window on a dynamic Time axis (every Streamed tensor follows where the calls
+    /// vary); none otherwise. The one test of every place that sets such a tensor's extent at an
+    /// anchor hop: the engine's load record, the chunks, the prepare record's templates.
+    std::optional<size_t> varying_time_axis(const DerivedSpec& derived) const noexcept {
+        if (!varies() || derived.m_follow_den <= 0) { return std::nullopt; }
+        return derived.m_time_axis;
     }
 };
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept;

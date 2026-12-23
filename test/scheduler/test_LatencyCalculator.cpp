@@ -129,6 +129,35 @@ capi::HardContract hard_contract(double block,
 }
 }  // namespace
 
+// An output's latency in its samples, floor(P n / d): reduced by gcd(P, d) first, so that a hop of
+// 2^32 over 2^32 units forms no product past int64; exact in int64 where the reduced product fits,
+// else rounded up in long double (at most one long: (2^33 + 1) 2^31 / (2^33 + 3) is just below
+// 2^31 - 1/2); refused past 2^32 - 1 samples, in either branch. A latency that synchronising raises
+// past that is refused too: outputs of hops 1 and 2^20 at 0 and 2^32 - 1 samples share a delay of
+// 4096 hops of the first, 2^32 samples of the second.
+TEST(LatencyCalculatorArithmetic, ALatencyInSamplesReducesBeforeItMultiplies) {
+    EXPECT_EQ(LatencyCalculator::latency_samples(int64_t{1} << 32, 4095, int64_t{1} << 32), 4095U);
+    EXPECT_EQ(LatencyCalculator::latency_samples(512, 3, 4), 384U);
+    EXPECT_EQ(LatencyCalculator::latency_samples(7, 10, 4), 17U) << "the floor of 70 / 4";
+    const unsigned int rounded = LatencyCalculator::latency_samples((int64_t{1} << 33) + 1,
+                                                                    int64_t{1} << 31,
+                                                                    (int64_t{1} << 33) + 3);
+    EXPECT_GE(rounded, (1U << 31) - 1U);
+    EXPECT_LE(rounded, 1U << 31);
+    EXPECT_EQ(LatencyCalculator::latency_samples(std::numeric_limits<unsigned int>::max(), 1, 1),
+              std::numeric_limits<unsigned int>::max());
+    EXPECT_THROW(static_cast<void>(LatencyCalculator::latency_samples(int64_t{1} << 32, 1, 1)),
+                 std::invalid_argument);
+    EXPECT_THROW(
+        static_cast<void>(
+            LatencyCalculator::latency_samples((int64_t{1} << 40) + 1, int64_t{1} << 40, 3)),
+        std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(LatencyCalculator::sync_latencies(
+                     {0U, std::numeric_limits<unsigned int>::max()},
+                     {1, size_t{1} << 20})),
+                 std::invalid_argument);
+}
+
 TEST(LatencyCalculatorArithmetic, RationalizeRecoversSmallDenominators) {
     auto const tenth = LatencyCalculator::rationalize(static_cast<double>(0.1f));
     EXPECT_EQ(tenth.m_numerator, 1);
@@ -916,7 +945,7 @@ TEST(LatencyCalculatorInline, TheWorstInlineBlockIsTheOneTheFactorIsReachedAt) {
     EXPECT_DOUBLE_EQ(worst.m_factor, LatencyCalculator::inline_load_factor(reference, range));
     EXPECT_DOUBLE_EQ(worst.m_factor, 1024.0 / 513.0);
     EXPECT_DOUBLE_EQ(worst.m_block, 513.0);
-    EXPECT_EQ(worst.m_hops, 2);
+    EXPECT_EQ(worst.m_inferences, 2);
 
     const capi::Derived latent = streams({1}, {2048});
     capi::HardContract fractional = hard_contract(1.5, 48000.0 / 2048.0, 5.0, 0.5);
@@ -925,21 +954,21 @@ TEST(LatencyCalculatorInline, TheWorstInlineBlockIsTheOneTheFactorIsReachedAt) {
     worst = LatencyCalculator::worst_inline_block(latent, fractional);
     EXPECT_DOUBLE_EQ(worst.m_factor, 4096.0 / 2049.0);
     EXPECT_DOUBLE_EQ(worst.m_block, 2049.0 / 2048.0);
-    EXPECT_EQ(worst.m_hops, 2);
+    EXPECT_EQ(worst.m_inferences, 2);
 
     capi::HardContract fixed = hard_contract(128.0, 48000.0, 5.0, 0.5);
     fixed.m_host_block_min = 128.0;
     worst = LatencyCalculator::worst_inline_block(reference, fixed);
     EXPECT_DOUBLE_EQ(worst.m_factor, 4.0) << "a quarter of a hop completes a whole one";
     EXPECT_DOUBLE_EQ(worst.m_block, 128.0);
-    EXPECT_EQ(worst.m_hops, 1);
+    EXPECT_EQ(worst.m_inferences, 1);
 
     capi::HardContract none = hard_contract(128.0, 48000.0, 5.0, 0.5);
     none.m_host_block_max = 0.0;
     worst = LatencyCalculator::worst_inline_block(reference, none);
     EXPECT_DOUBLE_EQ(worst.m_factor, 1.0);
     EXPECT_DOUBLE_EQ(worst.m_block, 0.0);
-    EXPECT_EQ(worst.m_hops, 0);
+    EXPECT_EQ(worst.m_inferences, 0);
 }
 
 namespace {
@@ -2570,4 +2599,123 @@ TEST(LatencyCalculatorVarying, InlineWaitsOnlyForTheSmallestWindow) {
     EXPECT_EQ(varying_calculator(accumulating, 1.0, 512.0).get_synced_output_latencies()[0], 63U);
     // A call forms at most two windows (512 with up to 63 waiting: 256 and 256): two slots.
     EXPECT_EQ(varying_calculator(accumulating, 1.0, 512.0).get_num_structs(), 2U);
+}
+
+namespace {
+
+/// The most windows a call of `block` elements forms by the rule over every leftover an earlier
+/// call may leave (fewer than the smallest anchor hop), walked independently.
+int64_t most_windows_walked(const LegalHops& hops, int64_t block) {
+    int64_t most = 0;
+    for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
+        int64_t waiting = leftover + block;
+        int64_t windows = 0;
+        for (int64_t hop = hops.largest_at_or_below(waiting); hop > 0;
+             hop = hops.largest_at_or_below(waiting)) {
+            waiting -= hop;
+            ++windows;
+        }
+        most = std::max(most, windows);
+    }
+    return most;
+}
+
+/// The legal hops of the load cases: accumulating and splitting, every block a window, mostly
+/// splitting, a step, a step above the smallest (a tail of small windows).
+constexpr std::array<LegalHops, 5> k_load_hops{{{.m_first = 64, .m_step = 1, .m_last = 256},
+                                                {.m_first = 1, .m_step = 1, .m_last = 4096},
+                                                {.m_first = 16, .m_step = 1, .m_last = 64},
+                                                {.m_first = 16, .m_step = 8, .m_last = 0},
+                                                {.m_first = 5, .m_step = 7, .m_last = 40}}};
+
+/// The host ranges of the load cases, in samples at 8000 Hz.
+constexpr std::array<std::pair<int64_t, int64_t>, 3> k_load_ranges{
+    {{1, 300}, {50, 300}, {128, 128}}};
+
+}  // namespace
+
+// The inline load where the calls vary in length counts a call's windows (D22): over every block of
+// a range the factor covers the most windows a call of it forms over any leftover, as a share of
+// its period (r R / b, which may be below 1: a call of many hops runs few windows); with a step of
+// 1 it is that share exactly. The block it names reaches it with its windows, and the most
+// inferences one call runs (what resolves a forced hybrid) is the most windows of host_block_max.
+TEST(LatencyCalculatorVarying, TheInlineLoadCountsEachBlocksWindows) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                         std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last) +
+                         ", blocks " + std::to_string(block_min) + " to " +
+                         std::to_string(block_max));
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 1.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            double brute = 0.0;
+            for (int64_t block = block_min; block <= block_max; ++block) {
+                brute =
+                    std::max(brute,
+                             static_cast<double>(most_windows_walked(hops, block) * hops.m_first) /
+                                 static_cast<double>(block));
+            }
+            const LatencyCalculator::InlineBlock worst =
+                LatencyCalculator::worst_inline_block(derived, hard);
+            EXPECT_GE(worst.m_factor, brute * (1.0 - 1e-12));
+            if (hops.m_step == 1) { EXPECT_NEAR(worst.m_factor, brute, brute * 1e-12); }
+            EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, hard), worst.m_factor);
+            EXPECT_NEAR(worst.m_factor,
+                        static_cast<double>(worst.m_inferences * hops.m_first) / worst.m_block,
+                        worst.m_factor * 1e-12);
+            const int64_t most = LatencyCalculator::most_inferences_per_call(derived, hard);
+            EXPECT_GE(most, most_windows_walked(hops, block_max));
+            if (hops.m_step == 1) { EXPECT_EQ(most, most_windows_walked(hops, block_max)); }
+        }
+    }
+}
+
+// Hybrid's driver share where the calls vary in length counts a call's windows as well: they run
+// in ceil(r / k) batches of the inference time, one pickup after the call, a share of its period.
+// A block of 512 under a window [1, 256] at 48 kHz, k = 2, 1 ms per window: two windows of 256,
+// one batch, 48 / 512 of the period and no delay (not 512 hops in 256 batches); at 20 ms per
+// window 1.875 periods, collected two calls later under a driver ratio of 0.5. Over every block of
+// a range the share covers the windows walked, and with a step of 1 it is their share exactly.
+TEST(LatencyCalculatorVarying, HybridsShareCountsEachBlocksWindows) {
+    const capi::Derived split = varying_streams({.m_first = 1, .m_step = 1, .m_last = 256});
+    const capi::HardContract fixed = hard_contract(512.0, 48000.0, 1.0, 0.5);
+    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(split, fixed, 2, 1.0, 0.0),
+                     48.0 / 512.0);
+    EXPECT_EQ(LatencyCalculator::hybrid_delay(split, fixed, 2, 1.0, 0.0), 0);
+    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(split, fixed, 2, 20.0, 0.0),
+                     960.0 / 512.0);
+    EXPECT_EQ(LatencyCalculator::hybrid_delay(split, fixed, 2, 20.0, 0.0), 2);
+
+    // 2 ms per window and a pickup of 0.25 ms at 8000 Hz: 16 and 2 samples.
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 2.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            for (const int64_t k : {1, 2, 3}) {
+                SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                             std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last) +
+                             ", blocks " + std::to_string(block_min) + " to " +
+                             std::to_string(block_max) + ", k " + std::to_string(k));
+                double brute = 0.0;
+                for (int64_t block = block_min; block <= block_max; ++block) {
+                    const int64_t batches = (most_windows_walked(hops, block) + k - 1) / k;
+                    brute = std::max(
+                        brute,
+                        static_cast<double>((batches * 16) + 2) / static_cast<double>(block));
+                }
+                const double share =
+                    LatencyCalculator::hybrid_driver_share(derived,
+                                                           hard,
+                                                           static_cast<uint32_t>(k),
+                                                           2.0,
+                                                           0.25);
+                EXPECT_GE(share, brute * (1.0 - 1e-12));
+                if (hops.m_step == 1) { EXPECT_NEAR(share, brute, brute * 1e-12); }
+            }
+        }
+    }
 }

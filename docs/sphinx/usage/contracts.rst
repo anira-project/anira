@@ -325,8 +325,8 @@ real-time safety, a handler that says nothing runs worker.
   samples). A block is delivered by the call that asks for it, so a varying block sequence never
   misses. The success path never waits and reads no clock; an inference that takes too long is the
   host's overrun, which anira does not see.
-- ``ANIRA_EXECUTION_HYBRID`` (``"hybrid"``): inline, with a call that completes several hops
-  sharing its inferences with the inference threads (below). Never chosen by ``auto``; natively
+- ``ANIRA_EXECUTION_HYBRID`` (``"hybrid"``): inline, with a call that runs several inferences
+  sharing them with the inference threads (below). Never chosen by ``auto``; natively
   only.
 - ``ANIRA_EXECUTION_AUTO`` (``"auto"``, the default): the prepare chooses inline where every engine
   and hook promised real-time safety and every plan fits the host's callback, else worker
@@ -389,9 +389,10 @@ on the host's callback).
 
 .. _usage-hybrid:
 
-**Hybrid execution.** ``ANIRA_EXECUTION_HYBRID`` is inline for a call that completes one hop, and
-shares a call that completes several (a block of 2048 over a hop of 512 completes four) between the
-driver thread and the inference threads:
+**Hybrid execution.** ``ANIRA_EXECUTION_HYBRID`` is inline for a call that runs one inference, and
+shares a call that runs several (a block of 2048 over a hop of 512 completes four hops; where the
+calls vary in length a call runs its windows, :ref:`usage-flexible-windows`) between the driver
+thread and the inference threads:
 
 - **The call.** Every ``pre_process`` of the call runs first, as under inline. Then every chunk but
   the first is offered to the inference threads, in the queue's order behind other handlers' jobs
@@ -457,9 +458,10 @@ driver thread and the inference threads:
   (they run on the driver thread, and on the inference threads at the same time), and an engine
   without ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` runs with the Warning.
 - **The resolution.** A stateful model (``ANIRA_MODEL_STATEFUL`` or a declared State pair), a host
-  block range in which no call completes two hops (``host_block_max`` at most one hop), and a context
-  that starts no inference threads of its own resolve a forced hybrid to inline, with an Info
-  record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
+  block range in which no call runs two inferences (``host_block_max`` at most one hop, or where
+  the calls vary in length one window: a flexible window from 1 runs every block of a range up to
+  its largest as one), and a context that starts no inference threads of its own resolve a forced
+  hybrid to inline, with an Info record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
 - **A removal** (``anira_handler_remove_variant``) waits, as for the variant's chunks in flight,
   for every chunk of the variant still offered in the inference queue: with every inference thread
   busy it returns once they take the offers, which they let go at once.

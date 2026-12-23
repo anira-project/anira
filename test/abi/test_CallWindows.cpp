@@ -38,6 +38,7 @@
 #include <utility>
 #include <vector>
 
+#include "../support/log_record_collector.h"
 #include "handler_support.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
@@ -864,21 +865,125 @@ TEST(AbiCallWindows, AHybridCallWaitsWhereItFormsSeveralWindows) {
     }
 }
 
+// A forced hybrid of a flexible window resolves by the windows a call runs, not by the hops of the
+// smallest it holds: under a window [1, 4096] every block of [1, 512] is one window, so no call has
+// a second inference to share and the handler runs inline, with the Info record that says so; under
+// a window [16, 64] a call of 512 runs eight windows and stays hybrid.
+TEST(AbiCallWindows, AForcedHybridResolvesByTheWindowsACallRuns) {
+    for (const auto& [largest, resolved] : {std::pair{int64_t{4096}, ANIRA_EXECUTION_INLINE},
+                                            std::pair{int64_t{64}, ANIRA_EXECUTION_HYBRID}}) {
+        SCOPED_TRACE("window up to " + std::to_string(largest));
+        const int64_t smallest = largest == 64 ? 16 : 1;
+        anira_custom_engine* engine = make_engine(Body::PassThrough);
+        {
+            const anira_test::Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
+            anira_test::RecordCollector collector;
+            anira_test::Handler handler(
+                context,
+                custom_flexible_model(Legal{.m_first = smallest, .m_last = largest}, largest),
+                custom_row(),
+                {},
+                engine);
+            // 1 kHz, as InlineRunsEachCallsWindowsInsideTheCall: the inline it resolves to fits.
+            ASSERT_EQ(
+                handler.prepare(range_contract(1.0, 512.0, 1000.0, ANIRA_EXECUTION_HYBRID, 0.001)),
+                ANIRA_OK)
+                << handler.m_err.message;
+            EXPECT_EQ(anira_handler_get_execution(handler.m_handler), resolved);
+#ifdef ENABLE_LOGGING
+            const size_t records = anira_test::count_records(collector,
+                                                             "execution hybrid resolves to inline",
+                                                             "native");
+            if (resolved == ANIRA_EXECUTION_HYBRID) {
+                EXPECT_EQ(records, 0U);
+            } else {
+                ASSERT_EQ(records, 1U);
+                const std::string message =
+                    anira_test::find_record(collector,
+                                            "execution hybrid resolves to inline",
+                                            "native")
+                        .m_message;
+                EXPECT_NE(message.find("runs two inferences"), std::string::npos) << message;
+                EXPECT_NE(message.find("1 at most"), std::string::npos) << message;
+            }
+#endif
+        }
+        anira_custom_engine_destroy(engine);
+    }
+}
+
 // A processor may reset the stream from a chunk's pre_process (anira_handler_reset is the driver
 // thread's): a generator's demand, emptied by the reset, is never taken below zero by the chunk
-// being formed, and the pops go on (the reset's stale chunk is discarded, the stream starts over).
+// being formed (with the decrement behind the pre_process it wrapped, and the next call's drop
+// loop ran for good), and the reset's stale chunk completes as zeros outside the new stream, whose
+// collection never waits for it. For a generator's pops and an input-driven stream's calls, under
+// worker, inline and hybrid execution: every call returns. Under worker execution, whose latency
+// here holds a block, the stream then runs again.
 TEST(AbiCallWindows, AResetInsidePreProcessLeavesAGeneratorsDemandWhole) {
-    anira_custom_engine* engine = make_engine(Body::Ones);
-    {
-        Rig rig(generator_model(), custom_row(), engine, Moves::ResetOnce);
-        ASSERT_NO_FATAL_FAILURE(rig.prepare(
-            range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
-        rig.m_log.m_reset = rig.m_handler.m_handler;
-        const std::vector<float> output = pop_stream(rig.m_handler.m_handler, {512, 512, 512, 512});
-        EXPECT_TRUE(rig.m_log.m_reset_done);
-        EXPECT_EQ(output.back(), 1.0F) << "the stream runs again";
+    for (const bool generator : {true, false}) {
+        for (const anira_execution execution :
+             {ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID}) {
+            SCOPED_TRACE(std::string(generator ? "generator" : "input-driven") + ", execution " +
+                         std::to_string(static_cast<int>(execution)));
+            anira_custom_engine* engine = make_engine(generator ? Body::Ones : Body::PassThrough);
+            {
+                const Legal legal{.m_first = 64, .m_step = 1, .m_last = 256};
+                Rig rig(generator ? generator_model() : custom_flexible_model(legal, 256),
+                        custom_row(),
+                        engine,
+                        Moves::ResetOnce);
+                // 1 kHz under inline, as InlineRunsEachCallsWindowsInsideTheCall.
+                const bool inline_calls = execution == ANIRA_EXECUTION_INLINE;
+                ASSERT_NO_FATAL_FAILURE(
+                    rig.prepare(range_contract(1.0,
+                                               512.0,
+                                               inline_calls ? 1000.0 : anira_test::k_rate,
+                                               execution,
+                                               inline_calls ? 0.001 : 0.1)));
+                anira_handler* h = rig.m_handler.m_handler;
+                rig.m_log.m_reset = h;
+                // One call of a block of 512, whatever its status: a worker or hybrid call waits
+                // for every inference, an inline one is the ordinary entry.
+                std::vector<float> in(512);
+                std::vector<float> out(512, -1.0F);
+                const std::array<int64_t, 2> extents{1, 512};
+                const Tensor source = Tensor::from_host(in.data(), ANIRA_DTYPE_F32, extents);
+                const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
+                for (size_t call = 0; call < 4; ++call) {
+                    for (size_t i = 0; i < in.size(); ++i) {
+                        in[i] = input_sample((call * 512) + i);
+                    }
+                    size_t delivered = 0;
+                    if (generator) {
+                        static_cast<void>(inline_calls
+                                              ? anira_handler_pop_data(h, &sink, 0, &delivered)
+                                              : anira_handler_pop_data_wait(h,
+                                                                            &sink,
+                                                                            0,
+                                                                            &delivered,
+                                                                            ANIRA_WAIT_FOREVER));
+                    } else {
+                        static_cast<void>(
+                            inline_calls
+                                ? anira_handler_process(h, &source, 0, &sink, 0, &delivered)
+                                : anira_handler_process_wait(h,
+                                                             &source,
+                                                             0,
+                                                             &sink,
+                                                             0,
+                                                             &delivered,
+                                                             ANIRA_WAIT_FOREVER));
+                    }
+                }
+                EXPECT_TRUE(rig.m_log.m_reset_done);
+                if (execution == ANIRA_EXECUTION_WORKER) {
+                    // Every sample of either stream is above 0.
+                    EXPECT_GT(out.back(), 0.0F) << "the stream runs again";
+                }
+            }
+            anira_custom_engine_destroy(engine);
+        }
     }
-    anira_custom_engine_destroy(engine);
 }
 
 #if defined(USE_ONNXRUNTIME) || defined(USE_LIBTORCH)
