@@ -380,7 +380,7 @@ TEST(AbiHandlerStatic, AModelOfBufferTensorsAloneIsCreatedAndRefusedUnderAHardCo
     for (const anira::ModelConfig* model : {&image, &clip}) {
         anira_test::Handler handler(context, *model, candidates);
         ASSERT_NE(handler.m_handler, nullptr) << handler.m_err.message;
-        anira::ContractHandle contract =
+        const anira::ContractHandle contract =
             anira_test::explicit_contract(k_hop, k_rate, ANIRA_MISS_ZEROS, 0.0, 1.0);
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_NOT_SUPPORTED);
         const std::string message = handler.m_err.message;
