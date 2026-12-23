@@ -852,8 +852,12 @@ public:
     /// Streamed, or Buffer with a Time axis: the Time extents one inference accepts, and the
     /// overlap kept (a Buffer's is 0). Beyond window_max a Streamed job is cut into windows, a
     /// Buffer job refused. Optional: without it the window is derived at validation (the fixed
-    /// Time extent, or [1, ANIRA_UNBOUNDED] on a dynamic Time axis, which a Hard contract pins
-    /// to the anchor hop for a Streamed tensor); an overlap needs a window.
+    /// Time extent, or [1, ANIRA_UNBOUNDED] on a dynamic Time axis); an overlap needs a window.
+    /// A flexible window on a Streamed tensor's dynamic Time axis (ANIRA_ERROR_CONFIG on a fixed
+    /// Time extent) promises that the model runs any legal length per
+    /// call: its plans need an engine with ANIRA_ENGINE_FLAG_DYNAMIC_TIME (prepare drops or
+    /// refuses the others), and it runs at the smallest anchor hop the model allows; a model of
+    /// one length declares a fixed window (window_min == window_max).
     TensorSpec& window(int64_t window_min, int64_t window_max, int64_t overlap) {
         detail::check(anira_tensor_spec_set_window(m_spec, window_min, window_max, overlap),
                       "anira_tensor_spec_set_window");
@@ -863,7 +867,7 @@ public:
     /// inside the window, its ends need not be (anira_tensor_spec_set_window_quantum); 0, the
     /// default, declares none, and 1 means the same. A window without a multiple, and a quantum
     /// above 1 on a tensor without a window, are ANIRA_ERROR_CONFIG when the model is validated;
-    /// so, in this pre-release, is a window a Hard contract pins off the grid. @throws
+    /// so are windows whose quanta and time ratios leave no anchor hop. @throws
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT} for a negative quantum.
     TensorSpec& window_quantum(int64_t quantum) {
         detail::check(anira_tensor_spec_set_window_quantum(m_spec, quantum),
@@ -2828,7 +2832,7 @@ public:
     /// scratch slot per entry (ProcessorContext::entry).
     uint32_t num_entries() const noexcept { return m_info->num_entries; }
     /// One template per slot of the model's input list, State tensors included: the model end
-    /// of the slot in the spec's dtype and shape at the pinned window, the slot's host domain,
+    /// of the slot in the spec's dtype and shape at the window in use, the slot's host domain,
     /// all-zero strides, no memory (never dereferenced). What ProcessorContext::input_tensor will
     /// fill, minus the data. A Tensor is an anira_tensor with names on it (one size, standard
     /// layout), so the C array reads as one of Tensor.
@@ -3280,8 +3284,8 @@ public:
     }
     /// One template per slot of the model's input list, State tensors included: the ENGINE side
     /// of the slot, the spec's dtype and the extents in the engine's order (the entry's layout
-    /// applied) at the pinned window, all-zero strides, ANIRA_DOMAIN_HOST, no memory (never
-    /// dereferenced). What EngineContext::inputs will carry, minus the data. A Tensor is an
+    /// applied) at the largest window a call runs, all-zero strides, ANIRA_DOMAIN_HOST, no memory
+    /// (never dereferenced). What EngineContext::inputs will carry, minus the data. A Tensor is an
     /// anira_tensor with names on it (one size, standard layout), so the C array reads as one
     /// of Tensor.
     std::span<const Tensor> inputs() const noexcept {
@@ -3473,7 +3477,9 @@ struct EngineTrampolines;
  * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_STATE_ALIAS, declared and reported in
  * anira_plan_info::engine_flags; the default promises nothing. A host that forces inline
  * execution runs an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE on its driver thread all the
- * same, with a Warning at prepare and its calls outside RealtimeSanitizer's scope;
+ * same, with a Warning at prepare and its calls outside RealtimeSanitizer's scope (a plan of a
+ * flexible window is dropped or refused instead: it needs ANIRA_ENGINE_FLAG_DYNAMIC_TIME and this
+ * promise);
  * ANIRA_EXECUTION_AUTO chooses inline only where every plan's engine sets it. process and
  * reset are noexcept (an override that throws does not compile without it, and terminates with it)
  * and carry no real-time attribute of their own, like the C typedefs: whether process is real-time
@@ -4543,12 +4549,18 @@ public:
      * it would not have chosen inline for (an engine without the flag, or an inline load not
      * below the driver ratio) runs inline all the same until the next prepare, with one Warning
      * per call naming each such plan and what it lacks; under a forced inline there is none.
+     * A model with a flexible window is the exception under either inline: its added plans need
+     * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE, and a plan whose calls
+     * cannot fit their period is refused.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
      * and the property; a model of another form is another handler) or a variant without a
      * plan; ANIRA_ERROR_NOT_SUPPORTED and the extension statuses as the constructor. On a
-     * prepared handler also what a load or an engine's prepare failed with
+     * prepared handler also ANIRA_ERROR_NOT_SUPPORTED for a flexible variant whose plans' engines
+     * lack per-call lengths (and the real-time promise beside an inline or hybrid stream) or whose
+     * calls beside an inline stream cannot fit their period (naming the engine and the tensor, or
+     * the block), what a load or an engine's prepare failed with
      * (ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD, ANIRA_ERROR_ENGINE),
      * ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's edge
      * cost, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its

@@ -902,6 +902,45 @@ TEST(LatencyCalculatorInline, ARangesBlocksAreTheDefaultQuantumsMultiples) {
         << "one sample of the anchor past one hop";
 }
 
+// The block the inline load factor is reached at (worst_inline_block, which a refusal of an
+// inline call names): the factor is inline_load_factor's, the block in samples of the anchor, and
+// the hops a call of it completes. A range of an anchor of hop 512 from 400 to 1024 samples peaks
+// one sample past the hop edge (513, two hops); a fractional range on the audio sample's quantum
+// at 2049/2048 of a latent sample; a fixed block is its own; no host block is no block.
+TEST(LatencyCalculatorInline, TheWorstInlineBlockIsTheOneTheFactorIsReachedAt) {
+    const capi::Derived reference = streams({512}, {256});
+    capi::HardContract range = hard_contract(1024.0, 48000.0, 5.0, 0.5);
+    range.m_host_block_min = 400.0;
+    LatencyCalculator::InlineBlock worst = LatencyCalculator::worst_inline_block(reference, range);
+    EXPECT_DOUBLE_EQ(worst.m_factor, LatencyCalculator::inline_load_factor(reference, range));
+    EXPECT_DOUBLE_EQ(worst.m_factor, 1024.0 / 513.0);
+    EXPECT_DOUBLE_EQ(worst.m_block, 513.0);
+    EXPECT_EQ(worst.m_hops, 2);
+
+    const capi::Derived latent = streams({1}, {2048});
+    capi::HardContract fractional = hard_contract(1.5, 48000.0 / 2048.0, 5.0, 0.5);
+    fractional.m_host_block_min = 0.75;
+    fractional.m_host_block_quantum = 1.0 / 2048.0;
+    worst = LatencyCalculator::worst_inline_block(latent, fractional);
+    EXPECT_DOUBLE_EQ(worst.m_factor, 4096.0 / 2049.0);
+    EXPECT_DOUBLE_EQ(worst.m_block, 2049.0 / 2048.0);
+    EXPECT_EQ(worst.m_hops, 2);
+
+    capi::HardContract fixed = hard_contract(128.0, 48000.0, 5.0, 0.5);
+    fixed.m_host_block_min = 128.0;
+    worst = LatencyCalculator::worst_inline_block(reference, fixed);
+    EXPECT_DOUBLE_EQ(worst.m_factor, 4.0) << "a quarter of a hop completes a whole one";
+    EXPECT_DOUBLE_EQ(worst.m_block, 128.0);
+    EXPECT_EQ(worst.m_hops, 1);
+
+    capi::HardContract none = hard_contract(128.0, 48000.0, 5.0, 0.5);
+    none.m_host_block_max = 0.0;
+    worst = LatencyCalculator::worst_inline_block(reference, none);
+    EXPECT_DOUBLE_EQ(worst.m_factor, 1.0);
+    EXPECT_DOUBLE_EQ(worst.m_block, 0.0);
+    EXPECT_EQ(worst.m_hops, 0);
+}
+
 namespace {
 /// Hybrid execution's two figures over the blocks `blocks` (units of 1/`per_hop` hops) by brute
 /// force: a block of b hops completes c = ceil(b) hops in ceil(c / k) batches, the driver thread's

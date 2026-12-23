@@ -286,7 +286,9 @@ it keeps):
   ``_output`` and the ``anira_tensor_spec`` getters).
 - ``inputs`` / ``outputs`` (with their counts): one template per slot, State tensors included, in
   slot order: the **engine side** of every tensor, the spec's dtype and the extents in the engine's
-  order (the entry's ``tensors`` layout applied) at the pinned window, all-zero strides,
+  order (the entry's ``tensors`` layout applied) at the largest window a call runs (a flexible
+  window's Time extent varies per call below it, under
+  ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``), all-zero strides,
   ``ANIRA_DOMAIN_HOST``, no memory. What ``process`` will be handed, minus the data.
 - ``input_names`` / ``output_names``: the name each slot binds to, the entry's ``tensors`` record's,
   else the canonical name (:ref:`usage-tensor-records`). An engine whose side has names binds each
@@ -320,7 +322,7 @@ engines do over every executor they make.
 **The prepare record**, ``anira_prepare_info`` (Tier 2; the handler pointer and the report stay valid
 while the handler stays prepared, the arrays for the call): ``handler``, ``report``,
 ``num_entries`` (the chunks in flight at once; ``ctx->entry`` stays below it), one template per slot
-of the **model end** as the processor sees it (the spec's dtype and shape at the pinned window, the
+of the **model end** as the processor sees it (the spec's dtype and shape at the window in use, the
 slot's host domain, no memory), the canonical names and ``flags``:
 
 - ``ANIRA_PREPARE_EXCLUSIVE`` when the handler's inferences run one at a time and in order (a
@@ -431,7 +433,8 @@ built-in one's are its own, below); a bit the header does not define is
   runs the engine's calls on the driver thread: an engine without the flag runs there all the
   same when the contract forces the execution,
   with a Warning at prepare and at an ``anira_handler_add_variant`` that adds such plans, and its
-  ``reset`` and ``process`` run outside RealtimeSanitizer's scope; an engine with it runs inside
+  ``reset`` and ``process`` run outside RealtimeSanitizer's scope (a plan of a flexible window is
+  dropped or refused instead, :ref:`usage-flexible-windows`); an engine with it runs inside
   the scope, as every call of anira around it does. The flag is what ``ANIRA_EXECUTION_AUTO``
   asks of every plan's engine before it chooses inline (where the plan's figure fits too,
   :ref:`usage-execution`); a handler with a plan on an engine without it runs worker. Which

@@ -169,7 +169,8 @@ of that and the driver thread's share of a block against the driver ratio (:ref:
    * - ``ANIRA_RT_NOT_REALTIME``
      - 1 or more
      - The pool cannot finish what the stream submits: misses are certain, and the miss policy
-       fills them. The session is sized for one host block's burst, and the prepare succeeds.
+       fills them. The session is sized for one host block's burst, and the prepare succeeds
+       (an inline execution of a flexible window excepted, :ref:`usage-flexible-windows`).
    * - ``ANIRA_RT_UNMEASURED``
      -
      - No pass (an explicit budget with ``ANIRA_WARMUP_NONE`` or ``FIXED`` 0): the factor is the
@@ -254,7 +255,8 @@ plan line name the pickup margin the row carries.
     ...
 
 A slot line names how a window was chosen where the spec did not fix it: ``derived from the Time
-extent``, ``derived, flexible, pinned to the anchor hop`` or ``flexible, pinned to the anchor hop``.
+extent``, ``derived, flexible, at the smallest anchor hop`` or ``flexible, at the smallest anchor
+hop`` (:ref:`usage-flexible-windows`).
 
 .. _usage-select-plan:
 
@@ -373,7 +375,8 @@ model files that spell one window differently are variants.
    * - **Identical**
      - The number of tensors per side, and at every position the role, the canonical name, the
        dtype, the resolved extents, the channel count, the window in effect (minimum, maximum,
-       overlap, the value a flexible one is pinned to), the hop and the Time axis; the anchor; the
+       overlap, the window it runs at), the hop and the Time axis; the anchor and the range of
+       anchor hops (:ref:`usage-flexible-windows`); the
        State pairs (which input is fed from which output); whether the handler is exclusive (a
        stateful model or a declared State pair); and, unless the handler is exclusive,
        ``max_instances``.
@@ -391,8 +394,8 @@ count. The latency is computed for one instance count (:doc:`../latency`, :math:
 with fewer instances would run below it. An exclusive handler runs one inference at a time whatever
 its variants declare, so the value is not compared there.
 
-The rule is checked three times: at ``anira_handler_create`` on the configurations alone (a
-flexible window is compared as the smallest anchor hop pins it), at ``anira_handler_prepare`` under
+The rule is checked three times: at ``anira_handler_create`` on the configurations alone (the
+anchor hops depend on the model alone), at ``anira_handler_prepare`` under
 the contract, and at ``anira_handler_add_variant``. A difference is ``ANIRA_ERROR_CONFIG``, and the
 message names the variant, the property and both values, and for a tensor's property its slot:
 
@@ -617,7 +620,9 @@ the call, in order:
     the driver ratio, still runs inline, with one Warning per add naming each such plan and what
     it lacks (:ref:`usage-variant-cost`); the next prepare resolves the execution again over every
     variant the handler has then. Under a forced inline nothing would resolve otherwise, and there
-    is no such Warning.
+    is no such Warning. A model with a flexible window is the exception, under either inline: its
+    added plans need per-call lengths and the real-time promise, and a call of theirs that cannot
+    fit its period is refused (``ANIRA_ERROR_NOT_SUPPORTED``, :ref:`usage-flexible-windows`).
   - On WebAssembly a variant with a plan on a JavaScript engine is refused beside an inline
     stream, forced or chosen by ``auto`` (``ANIRA_ERROR_NOT_SUPPORTED``, naming the plan, the
     engine and the remedy, the handler as it was): such an engine runs on the inference Workers
@@ -701,8 +706,9 @@ control entry is refused there, whatever it names: the refusal follows the threa
 Warnings and cost
 ~~~~~~~~~~~~~~~~~
 
-What differs between variants without breaking the form rule is reported, never refused: one
-Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
+What differs between variants without breaking the form rule is reported, not refused (a flexible
+window's added plans excepted, :ref:`usage-flexible-windows`): one Warning record each, in the
+group ``anira.capi`` (:doc:`../logging`).
 
 - **Internal latencies at prepare.** The handler reports the largest internal latency per output
   over its variants. A variant with less plays that many samples early against the reported
@@ -723,7 +729,10 @@ Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
   until the next prepare. Beside a forced inline stream there is no such record (a prepare would
   run them inline too). For a plan without the promise the add also writes, in either case, the
   prepare's Warning, which says that its engine's ``reset`` and ``process`` run on the driver
-  thread outside RealtimeSanitizer's scope (:ref:`logging-prepare`).
+  thread outside RealtimeSanitizer's scope (:ref:`logging-prepare`). A flexible window's plans are
+  the exception beside either inline: they need the per-call lengths and the real-time promise,
+  and their calls fit their period, or the add drops or refuses them
+  (:ref:`usage-flexible-windows`).
 
 .. code-block:: text
 

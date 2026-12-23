@@ -188,8 +188,8 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
                      "a State tensor has no Time axis: it is fed back whole, once per "
                      "inference");
     }
-    // The two markers: ANIRA_DYNAMIC, a Time extent the job sets (resolved from the window: pinned
-    // by pin_anchor_hop for a Streamed tensor, the job's own extent for a Buffer one), and
+    // The two markers: ANIRA_DYNAMIC, a Time extent the job sets (resolved from the window: by
+    // resolve_anchor_hops for a Streamed tensor, the job's own extent for a Buffer one), and
     // ANIRA_DATA_DEPENDENT, an output's extent the model decides, on one axis of a Buffer output.
     std::optional<size_t> data_dependent;
     for (size_t i = 0; i < spec.m_ndim; ++i) {
@@ -238,8 +238,8 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
         }
         if (!spec.window_declared()) {
             // An omitted window is derived from the Time axis: its fixed extent is the window,
-            // a dynamic one makes it flexible ([1, unbounded]), for a Streamed tensor pinned with
-            // the anchor hop (pin_anchor_hop).
+            // a dynamic one makes it flexible ([1, unbounded]), for a Streamed tensor one that
+            // follows the anchor hop (resolve_anchor_hops).
             if (spec.m_overlap != 0) {
                 config_error(where + "overlap " + std::to_string(spec.m_overlap) +
                              " without a window: declare the window it belongs to "
@@ -261,6 +261,15 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
             if (spec.m_overlap >= spec.m_window_min) {
                 config_error(where + "overlap " + std::to_string(spec.m_overlap) +
                              " must be below window_min " + std::to_string(spec.m_window_min));
+            }
+            // A flexible Streamed window promises any legal length per call (D31), which a model
+            // of a fixed Time extent cannot take: its windows would differ from its extent.
+            const int64_t extent = out.m_dims[*time_axis];
+            if (streamed && spec.m_window_min != spec.m_window_max && extent != ANIRA_DYNAMIC) {
+                config_error(where + window_text(spec.m_window_min, spec.m_window_max) +
+                             " is flexible on the fixed Time extent " + std::to_string(extent) +
+                             ": a flexible window runs any legal length per call, which a dynamic "
+                             "Time axis (ANIRA_DYNAMIC) carries; declare one, or the fixed window");
             }
             out.m_window_min = spec.m_window_min;
             out.m_window_max = spec.m_window_max;
@@ -324,9 +333,9 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
     }
     out.m_time_axis = time_axis;
 
-    // A fixed window is used as it is; a flexible one is pinned with the anchor hop of the whole
-    // model (pin_anchor_hop), which resolves its dynamic Time extent there. A Buffer tensor never
-    // advances (hop 0) and pins nothing: each job's extent is its one inference's, so its
+    // A fixed window is used as it is; a flexible one follows the anchor hops of the whole model
+    // (resolve_anchor_hops), which resolves its dynamic Time extent there. A Buffer tensor never
+    // advances (hop 0) and has no anchor hop: each job's extent is its one inference's, so its
     // window_used stays 0 and a dynamic Time extent stays ANIRA_DYNAMIC in m_dims.
     if (streamed && out.m_window_min == out.m_window_max) {
         out.m_window_used = out.m_window_min;
@@ -347,7 +356,7 @@ void check_contract(const anira_contract& contract,
     const std::string refusal =
         host_blocks_refusal(hard->m_host_block_min, hard->m_host_block_max, hard->m_host_rate);
     if (!refusal.empty()) { config_error("contract: " + refusal); }
-    // Before anything rationalises the blocks (pin_anchor_hop, LatencyCalculator::block_grid):
+    // Before anything rationalises the blocks (LatencyCalculator::block_grid, call_anchor_hops):
     // every block in hops stays inside the integers the latency forms.
     if (hard->m_host_block_max > anira::LatencyCalculator::k_max_host_block) {
         config_error("contract: host_block_max " + figure_text(hard->m_host_block_max) +
@@ -631,7 +640,7 @@ void resolve_anchor(const anira_model_config& model, const HardContract* hard, D
     out.m_anchor_index = index;
 }
 
-// ---- the anchor hop -----------------------------------------------------------------------
+// ---- the anchor hops ----------------------------------------------------------------------
 
 constexpr int64_t k_open = std::numeric_limits<int64_t>::max();  // a range without an upper bound
 
@@ -648,32 +657,112 @@ int64_t ceil_div(int64_t a, int64_t b) {
     return a / b + (a % b != 0 ? 1 : 0);
 }
 
-// The anchor hops a set of tensors allows: the multiples of m_step in [m_low, m_high].
+// a * b modulo m for 0 <= a, b < m, without a product past 64 bits (doubling: every partial sum
+// stays below 2 m < 2^64).
+int64_t mul_mod(int64_t a, int64_t b, int64_t m) {
+    const auto modulus = static_cast<uint64_t>(m);
+    uint64_t result = 0;
+    auto addend = static_cast<uint64_t>(a);
+    for (auto rest = static_cast<uint64_t>(b); rest > 0; rest >>= 1U) {
+        if ((rest & 1U) != 0U) { result = (result + addend) % modulus; }
+        addend = (addend + addend) % modulus;
+    }
+    return static_cast<int64_t>(result);
+}
+
+// The inverse of a modulo m, for gcd(a, m) = 1 and m >= 1 (extended Euclid; every coefficient
+// stays within m).
+int64_t inverse_mod(int64_t a, int64_t m) {
+    int64_t old_r = a % m;
+    int64_t r = m;
+    int64_t old_s = 1;
+    int64_t s = 0;
+    while (r != 0) {
+        const int64_t quotient = old_r / r;
+        old_r = std::exchange(r, old_r - (quotient * r));
+        old_s = std::exchange(s, old_s - (quotient * s));
+    }
+    return old_s < 0 ? old_s + m : old_s % m;
+}
+
+// The x in [0, m) with divisor * x = value modulo m, for 0 <= value < m and gcd(divisor, m) = 1:
+// the one solve of a linear congruence the anchor hops make (a quantum's residue, two grids met).
+int64_t divide_mod(int64_t value, int64_t divisor, int64_t m) {
+    return mul_mod(value, inverse_mod(divisor % m, m), m);
+}
+
+// The anchor hops a set of tensors allows: every hop T in [m_low, m_high] with
+// T mod m_period == m_offset, 0 <= m_offset < m_period. The period is the joint grid of the time
+// ratios' denominators and of the window quanta, the offset what the quanta and the overlaps add.
 struct HopRange {
-    int64_t m_step = 1;
+    int64_t m_period = 1;
+    int64_t m_offset = 0;
     int64_t m_low = 1;
     int64_t m_high = k_open;
 };
 
-// The smallest anchor hop of a range; 0, never a hop, when the range holds no multiple of its
-// step.
+// The smallest anchor hop of a range; 0, never a hop, when the range holds none.
 int64_t first_hop(const HopRange& range) {
-    const int64_t first = ceil_div(range.m_low, range.m_step);
-    if (range.m_low > range.m_high || first > range.m_high / range.m_step) { return 0; }
-    return first * range.m_step;
+    if (range.m_low > range.m_high) { return 0; }
+    int64_t distance = range.m_offset - (range.m_low % range.m_period);
+    if (distance < 0) { distance += range.m_period; }
+    if (distance > range.m_high - range.m_low) { return 0; }
+    return range.m_low + distance;
+}
+
+// The largest anchor hop of a range that holds one (first_hop); k_open where it has no upper
+// bound.
+int64_t last_hop(const HopRange& range) {
+    if (range.m_high == k_open) { return k_open; }
+    int64_t distance = (range.m_high % range.m_period) - range.m_offset;
+    if (distance < 0) { distance += range.m_period; }
+    return range.m_high - distance;
 }
 
 std::string hops_text(const HopRange& range) {
     if (range.m_low == range.m_high) { return "of " + std::to_string(range.m_low); }
-    return (range.m_step == 1 ? std::string()
-                              : "that is a multiple of " + std::to_string(range.m_step) + " ") +
-           "in [" + std::to_string(range.m_low) + ", " +
+    std::string grid;
+    if (range.m_period != 1) {
+        grid = "that is " +
+               (range.m_offset == 0 ? std::string() : std::to_string(range.m_offset) + " plus ") +
+               "a multiple of " + std::to_string(range.m_period) + " ";
+    }
+    return grid + "in [" + std::to_string(range.m_low) + ", " +
            (range.m_high == k_open ? std::string("unbounded") : std::to_string(range.m_high)) + "]";
 }
 
-// One tensor whose hop follows the anchor hop h: it advances h * num / den elements per
-// inference (its time ratio, reduced), so h is a multiple of den and keeps the window, that
-// advance plus the overlap, within [window_min, window_max].
+// The anchor hops both ranges allow (their meet), the two grids met by the Chinese remainder
+// theorem; m_period 0 when no hop lies on both grids, and the subject's overflow refusal when
+// their joint period passes int64_t.
+HopRange meet(const HopRange& a, const HopRange& b, const anira_tensor_spec& spec) {
+    HopRange both{.m_low = std::max(a.m_low, b.m_low), .m_high = std::min(a.m_high, b.m_high)};
+    const int64_t common = std::gcd(a.m_period, b.m_period);
+    if ((b.m_offset - a.m_offset) % common != 0) {
+        both.m_period = 0;
+        return both;
+    }
+    // T = a.offset + a.period * t, with a.period * t = b.offset - a.offset modulo b.period.
+    const int64_t reduced = b.m_period / common;
+    int64_t difference = ((b.m_offset - a.m_offset) / common) % reduced;
+    if (difference < 0) { difference += reduced; }
+    const int64_t t = divide_mod(difference, a.m_period / common, reduced);
+    both.m_period = product(a.m_period, reduced, spec);
+    both.m_offset = a.m_offset + (a.m_period * t);  // below a.period * reduced: no overflow
+    return both;
+}
+
+// The legal anchor hops a model allows as a refusal or a record names them: "only 256",
+// "192 to 236", "2048 to unbounded in steps of 2048".
+std::string anchor_hops_text(const AnchorHops& hops) {
+    if (!hops.varies()) { return "only " + std::to_string(hops.m_first); }
+    return std::to_string(hops.m_first) + " to " +
+           (hops.m_last == k_open ? std::string("unbounded") : std::to_string(hops.m_last)) +
+           (hops.m_step == 1 ? std::string() : " in steps of " + std::to_string(hops.m_step));
+}
+
+// One tensor whose hop follows the anchor hop T: it advances T * num / den elements per inference
+// (its time ratio, reduced), so T is a multiple of den, keeps the window, that advance plus the
+// overlap, within [window_min, window_max] and, with a window quantum, on its multiples.
 struct HopNeed {
     bool m_is_input = true;
     size_t m_index = 0;
@@ -682,18 +771,16 @@ struct HopNeed {
     HopRange m_range;
 };
 
-// One inference consumes the same span of the stream on every tensor, so the hops are chosen
-// together: the anchor's hop, which the anchor, every tensor with a declared time ratio and every
-// flexible window (time ratio 1/1 without one) follow. A fixed window with no declared ratio
-// keeps its own hop, its ratio derived from it. Of the hops every such tensor allows, the largest
-// at or below the host block (one inference per block when the block is one, several per block
-// when it is above the hop) or else the smallest (one inference every few blocks: a block below
-// the step, a fractional block); without host blocks the smallest. A fractional host_block_max
-// counts as the rational the latency calculation recovers from it. Only a Streamed anchor has hops
-// to pin: a model without an anchor, or with a Buffer one, runs under an Async contract alone,
-// whose windows are each job's (resolve_anchor refuses both under a Hard contract), and its
-// flexible windows stay unpinned here.
-void pin_anchor_hop(const anira_model_config& model, const HardContract* hard, Derived& out) {
+// One inference consumes the same span of the stream on every tensor, so the hops follow one
+// anchor hop: the anchor's hop, which the anchor, every tensor with a declared time ratio and
+// every flexible window (time ratio 1/1 without one) follow. A fixed window with no declared ratio
+// keeps its own hop, its ratio derived from it. The anchor hops every such tensor allows are the
+// model's (Derived::m_anchor_hops; D31): no host block pins one, and each tensor that follows
+// runs, inference by inference, the window of the smallest. Only a Streamed anchor has hops: a
+// model without an anchor, or with a Buffer one, runs under an Async contract alone, whose windows
+// are each job's (resolve_anchor refuses both under a Hard contract), and its flexible windows
+// stay unresolved here.
+void resolve_anchor_hops(const anira_model_config& model, Derived& out) {
     const auto spec_of = [&](bool is_input, size_t index) -> const anira_tensor_spec& {
         return is_input ? model.m_inputs[index] : model.m_outputs[index];
     };
@@ -718,13 +805,29 @@ void pin_anchor_hop(const anira_model_config& model, const HardContract* hard, D
             need.m_num = spec.m_ratio_num / common;
             need.m_den = spec.m_ratio_den / common;
         }
-        need.m_range.m_step = need.m_den;
+        need.m_range.m_period = need.m_den;
         need.m_range.m_low =
             ceil_div(product(resolved.m_window_min - resolved.m_overlap, need.m_den, spec),
                      need.m_num);
         if (resolved.m_window_max != ANIRA_UNBOUNDED) {
             need.m_range.m_high =
                 product(resolved.m_window_max - resolved.m_overlap, need.m_den, spec) / need.m_num;
+        }
+        // A window quantum q: T = den * u, and the window u * num + overlap a multiple of q, which
+        // holds for u on one residue modulo q / gcd(num, q), or for none.
+        const int64_t quantum = resolved.m_window_quantum;  // 0: none
+        bool on_quantum = true;
+        if (quantum != 0) {
+            const int64_t common = std::gcd(need.m_num, quantum);
+            on_quantum = resolved.m_overlap % common == 0;
+            if (on_quantum) {
+                const int64_t modulus = quantum / common;
+                int64_t wanted = (resolved.m_overlap / common) % modulus;  // u * num' = -overlap'
+                wanted = wanted == 0 ? 0 : modulus - wanted;
+                const int64_t u = divide_mod(wanted, need.m_num / common, modulus);
+                need.m_range.m_period = product(need.m_den, modulus, spec);
+                need.m_range.m_offset = need.m_den * u;  // below den * modulus: no overflow
+            }
         }
 
         const bool fixed = resolved.m_window_min == resolved.m_window_max;
@@ -738,21 +841,24 @@ void pin_anchor_hop(const anira_model_config& model, const HardContract* hard, D
             window +=
                 fixed ? " (derived from the Time extent)" : " (derived: the Time axis is dynamic)";
         }
+        if (quantum != 0) {
+            window += " on window_quantum " + std::to_string(quantum);
+            if (resolved.m_overlap != 0) {
+                window += " with overlap " + std::to_string(resolved.m_overlap);
+            }
+        }
         const std::string ratio =
             spec.m_ratio_den == 0
                 ? std::string("1/1 (a flexible window's default)")
                 : std::to_string(spec.m_ratio_num) + "/" + std::to_string(spec.m_ratio_den);
         const std::string subject = anchor ? window : "time ratio " + ratio + " and " + window;
-        if (first_hop(need.m_range) == 0) {
+        if (!on_quantum || first_hop(need.m_range) == 0) {
             config_error(at(spec) + subject + (anchor ? " admits" : " admit") +
                          " no whole anchor hop");
         }
 
-        const HopRange merged{
-            .m_step = product(range.m_step / std::gcd(range.m_step, need.m_den), need.m_den, spec),
-            .m_low = std::max(range.m_low, need.m_range.m_low),
-            .m_high = std::min(range.m_high, need.m_range.m_high)};
-        if (first_hop(merged) == 0) {
+        const HopRange both = meet(range, need.m_range, spec);
+        if (both.m_period == 0 || first_hop(both) == 0) {
             std::string names;
             for (const std::string& name : folded) {
                 names += (names.empty() ? "'" : ", '") + name + "'";
@@ -767,7 +873,7 @@ void pin_anchor_hop(const anira_model_config& model, const HardContract* hard, D
                               : std::string(one ? " allows" : " allow") + " an anchor hop " +
                                     hops_text(range)));
         }
-        range = merged;
+        range = both;
         folded.push_back(spec.m_name);
         needs.push_back(need);
     };
@@ -787,21 +893,19 @@ void pin_anchor_hop(const anira_model_config& model, const HardContract* hard, D
     fold_side(true);
     fold_side(false);
 
-    int64_t block = 0;
-    if (hard != nullptr && hard->m_host_block_max > 0.0) {
-        const anira::LatencyCalculator::Rational rational =
-            anira::LatencyCalculator::rationalize(hard->m_host_block_max);
-        block = rational.m_numerator / rational.m_denominator;
-    }
-    const int64_t below = std::min(block, range.m_high) / range.m_step * range.m_step;
-    const int64_t hop = below >= range.m_low ? below : first_hop(range);  // the fold kept one
+    const int64_t first = first_hop(range);  // the fold kept one
+    const int64_t last = last_hop(range);
+    out.m_anchor_hops =
+        AnchorHops{.m_first = first, .m_step = last > first ? range.m_period : 0, .m_last = last};
 
     for (const HopNeed& need : needs) {
         const anira_tensor_spec& spec = spec_of(need.m_is_input, need.m_index);
         DerivedSpec& derived = derived_of(need.m_is_input, need.m_index);
+        derived.m_follow_num = need.m_num;
+        derived.m_follow_den = need.m_den;
         // A fixed window is check_spec's, kept by the range.
         if (derived.m_window_min == derived.m_window_max) { continue; }
-        derived.m_hop = product(hop / need.m_den, need.m_num, spec);
+        derived.m_hop = product(first / need.m_den, need.m_num, spec);
         derived.m_window_used = sum(derived.m_hop, derived.m_overlap, spec);
         const std::optional<size_t> time_axis = derived.m_time_axis;  // a Streamed tensor's
         if (time_axis.has_value() && derived.m_dims[*time_axis] == ANIRA_DYNAMIC) {
@@ -810,27 +914,25 @@ void pin_anchor_hop(const anira_model_config& model, const HardContract* hard, D
     }
 }
 
-// Under a Hard contract every Streamed tensor runs at one window, fixed or pinned from the anchor
-// hop (pin_anchor_hop), and that window must be a legal one: a multiple of the spec's window
-// quantum. A fixed window off the grid has no legal window at all (check_spec); a flexible one is
-// pinned without regard to the quantum, from the host blocks, so its pinned value is checked here
-// and refused, naming the tensor, the window and the quantum, until each call chooses its windows.
-void check_pinned_windows(const anira_model_config& model, const Derived& out) {
-    const auto check_side = [](const std::vector<anira_tensor_spec>& specs,
-                               const std::vector<DerivedSpec>& side) {
+// Under a Hard contract every call runs a legal anchor hop, and where several are legal each
+// call's own (D22): a tensor that keeps its own hop (a fixed window without a declared time ratio)
+// then has no ratio to the anchor, which a stream needs. Refused, naming the tensor and the
+// anchor hops: a declared time ratio makes such a window follow the anchor hop (and fixes it), a
+// fixed window on the anchor fixes the anchor hop.
+void check_own_hops(const anira_model_config& model, const Derived& out) {
+    const AnchorHops& hops = out.m_anchor_hops;
+    if (!hops.varies()) { return; }
+    const auto check_side = [&hops](const std::vector<anira_tensor_spec>& specs,
+                                    const std::vector<DerivedSpec>& side) {
         for (size_t i = 0; i < specs.size(); ++i) {
             const DerivedSpec& derived = side[i];
-            const int64_t quantum = derived.m_window_quantum;  // 0: none
-            if (specs[i].m_role != ANIRA_ROLE_STREAMED || quantum == 0 ||
-                derived.m_window_used % quantum == 0) {
-                continue;
-            }
+            if (specs[i].m_role != ANIRA_ROLE_STREAMED || derived.m_follow_den != 0) { continue; }
             config_error(at(specs[i]) + window_text(derived.m_window_min, derived.m_window_max) +
-                         " is pinned to " + std::to_string(derived.m_window_used) +
-                         " by the anchor hop, no multiple of its window_quantum " +
-                         std::to_string(quantum) +
-                         ": a Hard contract runs every tensor at one legal window; declare host "
-                         "blocks whose anchor hop pins a multiple, or a fixed window that is one");
+                         " without a time ratio keeps a hop of its own, but each call runs an "
+                         "anchor hop of its own (" +
+                         anchor_hops_text(hops) +
+                         "), which a hop of its own does not follow: declare its time ratio, or a "
+                         "fixed window on the anchor");
         }
     };
     check_side(model.m_inputs, out.m_inputs);
@@ -1151,6 +1253,54 @@ std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
     return std::nullopt;
 }
 
+int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept {
+    if (derived.m_follow_den <= 0) { return derived.m_window_used; }
+    // Saturated where it passes int64_t (a ratio's numerator over an unbounded window): no load
+    // takes such a template.
+    const int64_t steps = anchor_hop / derived.m_follow_den;
+    if (derived.m_follow_num != 0 && steps > (k_open - derived.m_overlap) / derived.m_follow_num) {
+        return k_open;
+    }
+    return (steps * derived.m_follow_num) + derived.m_overlap;
+}
+
+CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept {
+    const AnchorHops& hops = derived.m_anchor_hops;
+    CallAnchorHops calls{.m_smallest = hops.m_first, .m_largest = hops.m_first};
+    if (!hops.varies() || !(hard.m_host_block_max > 0.0)) { return calls; }
+    // The most anchor elements one call brings: the host moves whole elements, at most the ceiling
+    // of its largest block (check_contract bounded the block to 2^48 elements).
+    const anira::LatencyCalculator::Rational block =
+        anira::LatencyCalculator::rationalize(hard.m_host_block_max);
+    const int64_t brought = (block.m_numerator / block.m_denominator) +
+                            (block.m_numerator % block.m_denominator != 0 ? 1 : 0);
+    const int64_t held = brought > k_open - hops.m_first ? k_open : hops.m_first - 1 + brought;
+    const int64_t bound = std::min(hops.m_last, held);
+    calls.m_largest = hops.m_first + ((bound - hops.m_first) / hops.m_step * hops.m_step);
+    return calls;
+}
+
+std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& model,
+                                                    const Derived& derived) {
+    for (const bool is_input : {true, false}) {
+        const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
+        const std::vector<DerivedSpec>& side = is_input ? derived.m_inputs : derived.m_outputs;
+        for (size_t slot = 0; slot < specs.size() && slot < side.size(); ++slot) {
+            const anira_tensor_spec& spec = specs[slot];
+            const std::optional<size_t> time = side[slot].m_time_axis;
+            if (spec.m_role == ANIRA_ROLE_STREAMED &&
+                side[slot].m_window_min != side[slot].m_window_max && time.has_value() &&
+                *time < spec.m_ndim && spec.m_axes[*time].m_extent == ANIRA_DYNAMIC) {
+                return FlexibleWindow{.m_is_input = is_input,
+                                      .m_slot = slot,
+                                      .m_spec = &spec,
+                                      .m_derived = &side[slot]};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 std::string engine_label(const ModelEntry& row) {
     return engine_label(row.m_engine, row.m_engine_id);
 }
@@ -1203,10 +1353,8 @@ void validate(const anira_model_config& model,
         check_spec(model.m_outputs[i], false, out.m_outputs[i]);
     }
     resolve_anchor(model, hard, out);
-    pin_anchor_hop(model, hard, out);
-    // Without a contract the pinned windows are provisional (the smallest anchor hop): only a Hard
-    // contract's are the windows its stream runs at.
-    if (hard != nullptr) { check_pinned_windows(model, out); }
+    resolve_anchor_hops(model, out);
+    if (hard != nullptr) { check_own_hops(model, out); }
     // A range's blocks in hops of the anchor, under the declared quantum or the default one, need a
     // common denominator the latency can count on (LatencyCalculator::block_grid). Unset host
     // blocks have none to count: prepare refuses them by name (check_host_blocks).
@@ -1340,9 +1488,9 @@ void check_same_side(const std::vector<anira_tensor_spec>& first_specs,
                     std::to_string(derived.m_window_quantum),
                     std::to_string(first_derived.m_window_quantum));
         }
-        // The hop ahead of the window a flexible one is pinned to: with equal overlaps the two
-        // differ together (the window is the hop plus the overlap), and the hop is what the
-        // stream advances by.
+        // The hop ahead of the window an inference runs at (a flexible one's at the smallest
+        // anchor hop): with equal overlaps the two differ together (the window is the hop plus the
+        // overlap), and the hop is what the stream advances by.
         if (derived.m_hop != first_derived.m_hop) {
             differs("hop", std::to_string(derived.m_hop), std::to_string(first_derived.m_hop));
         }
@@ -1398,6 +1546,14 @@ void check_same_form(const anira_model_config& first,
                    anchor_text(other, other_derived),
                    anchor_text(first, first_derived));
     }
+    // The anchor hops a call may run (D31), which the windows and the time ratios give together.
+    if (other_derived.m_anchor_hops != first_derived.m_anchor_hops) {
+        form_error(variant,
+                   {},
+                   "range of anchor hops",
+                   anchor_hops_text(other_derived.m_anchor_hops),
+                   anchor_hops_text(first_derived.m_anchor_hops));
+    }
     // The State pairs, in the order of the State inputs, which the equal roles make the same
     // slots on both sides: the output each one is fed from.
     const std::vector<StateLink> links = state_links(other);
@@ -1439,6 +1595,14 @@ void check_same_form(const anira_model_config& first,
                    instances_text(other.m_max_instances),
                    instances_text(first.m_max_instances));
     }
+}
+
+std::string flexible_window_text(const FlexibleWindow& flexible) {
+    const DerivedSpec& derived = *flexible.m_derived;
+    return slot_text(flexible.m_is_input, flexible.m_slot, flexible.m_spec->m_name) +
+           " declares the flexible " + window_text(derived.m_window_min, derived.m_window_max) +
+           (derived.m_window_derived ? " (derived: its Time axis is dynamic)" : "") +
+           ", the promise that the model runs any legal length per call";
 }
 
 Derived form_of(const Derived& derived) {

@@ -315,7 +315,7 @@ void publish_latencies(anira_handler& handler) noexcept {
 
 // The host-block rule of prepare: the session is sized for the contract's host_block_max at its
 // host_rate, so both must be set. A contract without host blocks is legal at create and to the
-// validator (a flexible window then takes the smallest anchor hop); prepare is where it is first
+// validator (a flexible window runs at the smallest anchor hop); prepare is where it is first
 // needed.
 void check_host_blocks(const anira::capi::HardContract& hard) {
     if (!(hard.m_host_block_max > 0.0) || !(hard.m_host_rate > 0.0)) {
@@ -908,6 +908,94 @@ void check_providers(const anira_context& context,
     }
 }
 
+// The flags of the engine a plan runs on: a registered engine's descriptor's, a built-in engine's
+// adapter's on the plan's provider (engine::builtin_flags); never the model's.
+uint32_t plan_engine_flags(const anira_pipeline& pipeline,
+                           const anira::capi::ModelEntry& row,
+                           anira_provider provider) {
+    const std::shared_ptr<const anira::capi::EngineCarrier> engine =
+        registered_engine(pipeline, row);
+    return engine != nullptr ? engine->desc().flags
+                             : anira::engine::builtin_flags(row.m_engine, provider);
+}
+
+// A flexible window is a promise (D31): the model runs any legal length per call, so every plan of
+// a model with one runs on an engine that runs each call at its own Time extent
+// (ANIRA_ENGINE_FLAG_DYNAMIC_TIME), and under an execution that runs inferences on the driver
+// thread (`execution` as the host asked for it: inline, or hybrid) also without allocating for a
+// new length (ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it, D33; auto asks the real-time promise of
+// every plan before it chooses inline, missing_inline_promise). A plan whose engine lacks what is
+// needed is dropped under the default set, as a plan on a provider its engine cannot use is
+// (check_providers), and refused as a named candidate; a variant left without a plan is refused
+// too. Every refusal is ANIRA_ERROR_NOT_SUPPORTED naming the tensor and the engines, with the
+// remedy: a fixed window (window_min = window_max) for an engine without per-call lengths, worker
+// execution for one without the real-time promise. One variant per call, with its derivation.
+void check_per_call_lengths(const anira_pipeline& pipeline,
+                            size_t variant,
+                            anira::capi::Derived& derived,
+                            anira_execution execution) {
+    const anira_model_config& model = pipeline.m_variants[variant];
+    const std::optional<anira::capi::FlexibleWindow> flexible =
+        anira::capi::first_flexible_window(model, derived);
+    if (!flexible.has_value()) { return; }
+    const std::string tensor = anira::capi::flexible_window_text(*flexible);
+    const char* driver_execution = execution == ANIRA_EXECUTION_INLINE   ? "inline"
+                                   : execution == ANIRA_EXECUTION_HYBRID ? "hybrid"
+                                                                         : nullptr;
+    const auto plan_text = [&](const anira::capi::PlanKey& key) {
+        const anira::capi::ModelEntry& row = model.m_models[key.m_row];
+        return "models[" + std::to_string(key.m_row) + "] on " +
+               anira::capi::backend_label(row.m_engine,
+                                          row.m_engine_id,
+                                          key.m_provider,
+                                          key.m_provider_id);
+    };
+    // What a plan's engine lacks of the promise, as the words after the plan; empty where it
+    // gives it.
+    const auto lacks = [&](const anira::capi::PlanKey& key) -> std::string {
+        const uint32_t flags =
+            plan_engine_flags(pipeline, model.m_models[key.m_row], key.m_provider);
+        if ((flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME)) == 0) {
+            return "runs on an engine without per-call lengths (ANIRA_ENGINE_FLAG_DYNAMIC_TIME); "
+                   "declare a fixed window (window_min = window_max) for such an engine";
+        }
+        if (driver_execution != nullptr &&
+            (flags & static_cast<uint32_t>(ANIRA_ENGINE_FLAG_REALTIME_SAFE)) == 0) {
+            return std::string(
+                       "runs on an engine that does not promise to run a new length without "
+                       "allocating (ANIRA_ENGINE_FLAG_REALTIME_SAFE), which execution ") +
+                   driver_execution +
+                   " needs: it runs lengths on the driver thread; use ANIRA_EXECUTION_WORKER";
+        }
+        return {};
+    };
+    std::vector<anira::capi::PlanKey> kept;
+    kept.reserve(derived.m_plans.size());
+    std::string dropped;
+    for (anira::capi::PlanKey& key : derived.m_plans) {
+        const std::string missing = lacks(key);
+        if (missing.empty()) {
+            kept.push_back(std::move(key));
+            continue;
+        }
+        const std::string plan = plan_text(key).append(" ").append(missing);
+        if (!pipeline.m_default_set) {
+            std::string message = "handler: " + variant_prefix(pipeline, variant);
+            message.append(tensor).append(", and ").append(plan);
+            throw StatusError(ANIRA_ERROR_NOT_SUPPORTED, message);
+        }
+        dropped.append(dropped.empty() ? "" : "; ").append(plan);
+    }
+    if (kept.size() == derived.m_plans.size()) { return; }
+    derived.m_plans = std::move(kept);
+    keep_rows_with_plans(derived);
+    if (derived.m_plans.empty()) {
+        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                          "handler: " + variant_prefix(pipeline, variant) + tensor +
+                              ", and no plan of the default candidate set runs it: " + dropped);
+    }
+}
+
 // The record of one row's model for the engine room (anira::engine::Model): the row's path
 // or its bytes (kept alive through the row's carrier for the loaded model's life), the entry
 // of the row's "entry" extension, one TensorInfo per tensor of either side in slot order (the
@@ -936,8 +1024,11 @@ anira::engine::Model model_of_row(const anira_model_config& model,
     if (const auto* entry = row.m_ext.payload<anira::capi::EntryPayload>("entry")) {
         record.m_entry = entry->m_name;
     }
-    const auto tensors_of = [&row](const std::vector<anira_tensor_spec>& specs,
-                                   const std::vector<anira::capi::DerivedSpec>& rows) {
+    // The anchor hops the session's calls can run (D22): a tensor whose dynamic Time extent
+    // follows them varies in length between their two windows.
+    const anira::capi::CallAnchorHops calls = anira::capi::call_anchor_hops(derived, hard);
+    const auto tensors_of = [&row, &calls](const std::vector<anira_tensor_spec>& specs,
+                                           const std::vector<anira::capi::DerivedSpec>& rows) {
         std::vector<anira::engine::TensorInfo> tensors;
         tensors.reserve(specs.size());
         for (size_t i = 0; i < specs.size(); ++i) {
@@ -950,18 +1041,28 @@ anira::engine::Model model_of_row(const anira_model_config& model,
                 bound ? binding->second.m_layout : std::vector<uint32_t>{};
             info.m_dims = anira::capi::engine_dims_of(specs[i], rows[i], layout);
             info.m_dtype = specs[i].m_dtype;
+            // The Time axis in the engine's order. The template's extent there is the largest a
+            // call carries, its smallest the window at the smallest anchor hop (the derived one):
+            // where the calls vary, a dynamic Time extent that follows the anchor hop runs every
+            // window between the two, the template at the largest a call can hold; else no call
+            // varies in length.
+            const std::optional<size_t> spec_time = rows[i].m_time_axis;
+            if (const std::optional<size_t> time = anira::capi::engine_time_axis(rows[i], layout)) {
+                const int64_t smallest = info.m_dims[*time];
+                const bool follows = rows[i].m_follow_den > 0 && spec_time.has_value() &&
+                                     specs[i].m_axes[*spec_time].m_extent == ANIRA_DYNAMIC;
+                if (follows && calls.varies()) {
+                    info.m_dims[*time] =
+                        anira::capi::window_at_anchor_hop(rows[i], calls.m_largest);
+                }
+                info.m_time =
+                    anira::engine::TensorInfo::TimeAxis{.m_index = *time, .m_min = smallest};
+            }
             size_t elements = 1;
             for (const int64_t extent : info.m_dims) {
                 elements *= extent > 0 ? static_cast<size_t>(extent) : 0U;
             }
             info.m_num_elements = elements;
-            // The Time axis in the engine's order. The template's extent there is the largest a
-            // call carries; under the Hard contract every call carries the window prepare pins,
-            // so it is the smallest too, and no call varies in length.
-            if (const std::optional<size_t> time = anira::capi::engine_time_axis(rows[i], layout)) {
-                info.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = *time,
-                                                                  .m_min = info.m_dims[*time]};
-            }
             tensors.push_back(std::move(info));
         }
         return tensors;
@@ -1567,17 +1668,17 @@ const char* binding_word(uint32_t binding) {
 }
 
 // The window of a slot line: nothing for a slot without one; else the window it runs at, how it
-// was chosen where it was not declared as it is (derived from the Time extent, or flexible and
-// pinned to the anchor hop, derived or declared) and its hop.
+// was chosen where it was not declared as it is (derived from the Time extent, or flexible, derived
+// or declared, at the smallest anchor hop) and its hop.
 std::string window_text(const anira_plan_slot& slot, const anira::capi::DerivedSpec* derived) {
     if (slot.window == 0) { return {}; }
     const bool flexible = derived != nullptr && derived->m_window_min != derived->m_window_max;
     std::string text = ", window " + std::to_string(slot.window);
     if (slot.window_derived != 0) {
-        text += flexible ? " (derived, flexible, pinned to the anchor hop)"
+        text += flexible ? " (derived, flexible, at the smallest anchor hop)"
                          : " (derived from the Time extent)";
     } else if (flexible) {
-        text += " (flexible, pinned to the anchor hop)";
+        text += " (flexible, at the smallest anchor hop)";
     }
     return text + ", hop " + std::to_string(slot.hop);
 }
@@ -1857,6 +1958,66 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
                           unchosen.c_str());
     }
 #endif
+}
+
+// Under an inline execution (`hard` resolved: ANIRA_EXECUTION_INLINE, forced, a hybrid one that
+// resolved to inline, or the one auto chose at the prepare an add keeps), a model with a flexible
+// window runs every call's inferences inside that call's period (D22): a plan whose inferences a
+// call of some block of the contract's grid completes take that period or more (an inline load of
+// 1 or above: the block LatencyCalculator::worst_inline_block names) is refused,
+// ANIRA_ERROR_NOT_SUPPORTED naming the plan, the block, its inferences and their time; worker
+// execution counts what the calls wait in its latency. Nothing under another execution, and a
+// model of fixed windows keeps its verdict (not real-time) as before. `subject` begins the message
+// (the entry), `rows` are the plan rows with the figures the verdicts read, the first of them the
+// table's plan `first`, `form` the stream's form. A prepare checks its rows after its pass, except
+// in auto's own inline build, which stands only below the driver ratio and is built again as
+// worker otherwise; an add checks the rows it adds after its own pass.
+void refuse_unfit_inline_calls(const char* subject,
+                               const anira_handler& handler,
+                               const std::vector<anira::capi::Plan>& rows,
+                               size_t first,
+                               const anira::capi::Derived& form,
+                               const anira::capi::HardContract& hard) {
+    if (hard.m_execution != ANIRA_EXECUTION_INLINE) { return; }
+    const anira_model_config& model =
+        handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()];
+    const std::optional<anira::capi::FlexibleWindow> flexible =
+        anira::capi::first_flexible_window(model, form);
+    if (!flexible.has_value()) { return; }
+    const anira::LatencyCalculator::InlineBlock worst =
+        anira::LatencyCalculator::worst_inline_block(form, hard);
+    if (worst.m_hops == 0) { return; }
+    for (size_t plan = 0; plan < rows.size(); ++plan) {
+        const anira_plan_info& info = rows[plan].m_info;
+        const double load = info.rt_factor * worst.m_factor;
+        if (!(load >= 1.0)) { continue; }
+        const double time_ms =
+            info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
+        const double period_ms = 1000.0 * worst.m_block / hard.m_host_rate;
+        std::array<char, 256> numbers{};
+        static_cast<void>(
+            std::snprintf(numbers.data(),
+                          numbers.size(),
+                          ": a call of the host block of %g samples of the anchor completes up to "
+                          "%lld inferences of %.3f ms, beyond its period of %.3f ms (an inline "
+                          "load of %.2f); ",
+                          worst.m_block,
+                          static_cast<long long>(worst.m_hops),
+                          time_ms,
+                          period_ms,
+                          load));
+        throw StatusError(
+            ANIRA_ERROR_NOT_SUPPORTED,
+            std::string(subject) + ": execution inline: plan " + std::to_string(first + plan) +
+                " (" +
+                anira::capi::backend_label(static_cast<anira_engine>(info.engine),
+                                           info.engine_id != nullptr ? info.engine_id : "",
+                                           static_cast<anira_provider>(info.provider),
+                                           info.provider_id != nullptr ? info.provider_id : "") +
+                ")" + numbers.data() + anira::capi::flexible_window_text(*flexible) +
+                ", and under inline execution every call's inferences fit that call's period: use "
+                "ANIRA_EXECUTION_WORKER, whose latency covers them");
+    }
 }
 
 // How much worse a verdict is: unmeasured below comfortable below marginal below not real-time.
@@ -2700,7 +2861,7 @@ std::vector<anira_tensor> empty_tensors(const anira::capi::Ports& ports,
 }
 
 // The template of the model end of every slot of one side, for the processor's prepare record: the
-// spec's dtype and the extents the validator pinned (what anira_processor_input_tensor fills at
+// spec's dtype and the extents the validator derived (what anira_processor_input_tensor fills at
 // run time, over the struct's memory), all-zero strides, the slot's declared host domain, no
 // memory. State slots included: one template per tensor of the list.
 std::vector<anira_tensor> model_end_templates(const std::vector<anira::capi::DerivedSpec>& derived,
@@ -3201,6 +3362,8 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // a built-in engine's runtime as the context reports it now (a context probed again since is
     // seen here), a custom engine's query as it answered at create (the query runs on the main
     // thread only; a prepare may run on any control thread).
+    // Then a flexible window's promise against the plans' engines (D31, D33), under the execution
+    // the host asked for.
     for (size_t variant = 0; variant < variants.size(); ++variant) {
         if (!handler.m_pipeline.has_variant(variant)) { continue; }
         check_providers(*handler.m_context,
@@ -3209,6 +3372,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                         variants[variant],
                         handler.m_query_answers,
                         anira::capi::QueryUse::Reuse);
+        check_per_call_lengths(handler.m_pipeline, variant, variants[variant], hard.m_execution);
     }
     // What sizes the session over the variants: the largest internal latency per output (a
     // difference is one Warning, never a refusal) and the instances they declare.
@@ -3586,6 +3750,12 @@ BuildOutcome build_handler(anira_handler& handler,
         zero_state_ports(handler);
     }
 
+    // Inline over a flexible window: every call fits its period, or the prepare fails (auto's
+    // own inline build checks its plans against the driver ratio below instead).
+    if (!auto_inline) {
+        refuse_unfit_inline_calls("contract", handler, handler.m_plans, 0, prepared, prepared_hard);
+    }
+
     // Auto's inline build stands only where every plan's figure fits; the first plan whose
     // figure does not is why the caller builds the handler again as worker. Nothing of this
     // build is logged or published yet; what its pass measured stays the model's figure. The
@@ -3812,6 +3982,11 @@ anira::capi::Derived derive_added_variant(anira_handler& handler,
                     derived,
                     handler.m_query_answers,
                     anira::capi::QueryUse::Reuse);
+    // Under the prepared contract a flexible window's promise too, under the execution the
+    // prepare resolved (an add never resolves it again).
+    if (const anira::capi::HardContract* hard = contract != nullptr ? contract->hard() : nullptr) {
+        check_per_call_lengths(pipeline, variant, derived, hard->m_execution);
+    }
     return derived;
 }
 
@@ -4284,6 +4459,15 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
             report->m_plans[first_index + plan] = plans[plan].m_info;
         }
     }
+
+    // Inline over a flexible window, forced or auto's: every call of an added plan fits its
+    // period too (an add never resolves the execution again, so it cannot fall back to worker).
+    refuse_unfit_inline_calls("anira_handler_add_variant",
+                              handler,
+                              plans,
+                              first_index,
+                              handler.m_derived,
+                              hard);
 
     warn_added_latency(handler, live, variant);
     log_added_plans(handler, live, plans, figures.m_measurements, first_index);

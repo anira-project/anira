@@ -112,7 +112,10 @@ axis have a window; beyond its maximum the role decides: a Streamed job is cut i
 advancing by the hop, a Buffer job (one inference) is refused.
 
 - ``window_min == window_max`` is a fixed window; ``window_max = ANIRA_UNBOUNDED`` an open one. A
-  flexible window is pinned at prepare by the contract's host blocks (:ref:`usage-flexible-windows`).
+  flexible window, on a dynamic Time axis (on a fixed Time extent it is
+  ``ANIRA_ERROR_CONFIG``), promises that the model runs any legal length per call: its engine needs
+  ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``, and a model of one length declares a fixed window
+  (:ref:`usage-flexible-windows`).
 - **The window is optional.** Without one, a fixed Time extent is the window (overlap 0), and a
   dynamic Time axis makes the window flexible, ``[1, ANIRA_UNBOUNDED]``. A declared window always
   wins. An overlap without a window is ``ANIRA_ERROR_CONFIG``.
@@ -126,10 +129,8 @@ advancing by the hop, a Buffer job (one inference) is refused.
   model that needs divisible lengths (a U-Net of multiples of 128 over ``[100, 1000]`` accepts
   128 to 896). A window without a multiple of its quantum is ``ANIRA_ERROR_CONFIG``, naming the
   tensor; 0, the default, declares none, and 1 means the same. Under an Async contract a job off
-  the grid is refused or padded by its ``pad`` option. A Hard contract in this pre-release pins one
-  window per flexible tensor from its host blocks (:ref:`usage-flexible-windows`) and refuses a
-  pinned window off the grid, naming the tensor, the window and the quantum: declare host blocks
-  whose anchor hop lands on a multiple, or a fixed window that is one.
+  the grid is refused or padded by its ``pad`` option. Under a Hard contract the quantum is part of
+  the anchor hops (:ref:`usage-flexible-windows`): every inference runs a multiple.
 - A derived window never enters the spec: ``SpecView::window`` reads ``{0, 0, 0}`` and
   ``anira_model_config_to_json`` writes back only declared windows. The window each slot runs at,
   its hop and whether it was derived are in the plan report (``anira_plan_slot.window``, ``hop``,

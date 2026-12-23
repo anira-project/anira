@@ -386,6 +386,27 @@ public:
     static double inline_load_factor(const BlockGrid& grid);
 
     /**
+     * @brief The block whose share is inline_load_factor(): where the inferences a call completes
+     * take the largest share of its period
+     */
+    struct InlineBlock {
+        double m_factor = 1.0;  ///< inline_load_factor(), at least 1
+        double m_block = 0.0;   ///< the block, in samples of the reference stream (the anchor)
+        int64_t m_hops = 0;     ///< the hops a call of it completes at most
+    };
+
+    /**
+     * @brief inline_load_factor() with the block that has it (InlineBlock), what a refusal names
+     *
+     * @param derived What the validator derived (the anchor and its hop)
+     * @param hard The contract's Hard half (its host blocks and quantum)
+     * @return The factor, the block and its hops; the factor 1 and no block (0) for an anchor
+     * without a stream or no host block
+     */
+    static InlineBlock worst_inline_block(const capi::Derived& derived,
+                                          const capi::HardContract& hard);
+
+    /**
      * @brief The most hops one call of the contract completes: @f$\lceil \lceil b_{max} \rceil /
      * R \rceil@f$
      *

@@ -187,6 +187,34 @@ double largest_hybrid_share(const LatencyCalculator::BlockGrid& grid,
     return largest;
 }
 
+/// The largest share G ceil(b / G) / b of the blocks of `grid` and the block that has it
+/// (LatencyCalculator::inline_load_factor, LatencyCalculator::worst_inline_block): the two ends
+/// count as the blocks they are, the walk over the multiples between them finds the rest; of
+/// equal shares the first found, the smaller end before the larger.
+LargestShare largest_inline_share(const LatencyCalculator::BlockGrid& grid) {
+    const int64_t hop = grid.m_hop;
+    const auto share_of = [hop](int64_t block) {
+        count_walk_visit();
+        return LargestShare{
+            .m_share = static_cast<double>(ceil_div(block, hop) * hop) / static_cast<double>(block),
+            .m_block = block};
+    };
+    LargestShare found = share_of(grid.m_first);
+    if (const LargestShare last = share_of(grid.m_last); last.m_share > found.m_share) {
+        found = last;
+    }
+    if (!grid.has_multiples()) { return found; }
+    const LargestShare between = largest_share(grid.first_multiple(),
+                                               grid.m_quantum,
+                                               grid.last_multiple(),
+                                               hop,
+                                               hop,
+                                               found.m_share,
+                                               /*per_stretch=*/1.0,
+                                               /*per_call=*/0.0);
+    return between.m_share > found.m_share ? between : found;
+}
+
 }  // namespace
 
 int64_t LatencyCalculator::greatest_common_divisor(int64_t a, int64_t b) {
@@ -694,31 +722,24 @@ bool LatencyCalculator::default_quantum_is_host_block_min(const capi::HardContra
 
 double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
                                              const capi::HardContract& hard) {
-    const double hop = anchor_hop(derived);
-    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 1.0; }
-    return inline_load_factor(block_grid(derived, hard));
+    return worst_inline_block(derived, hard).m_factor;
 }
 
 double LatencyCalculator::inline_load_factor(const BlockGrid& grid) {
-    // The two ends count as the blocks they are; the walk over the multiples between them finds
-    // the rest.
-    const int64_t hop = grid.m_hop;
-    const auto share_of = [hop](int64_t block) {
-        count_walk_visit();
-        return static_cast<double>(ceil_div(block, hop) * hop) / static_cast<double>(block);
-    };
-    const double ends = std::max(share_of(grid.m_first), share_of(grid.m_last));
-    if (!grid.has_multiples()) { return ends; }
-    return std::max(ends,
-                    largest_share(grid.first_multiple(),
-                                  grid.m_quantum,
-                                  grid.last_multiple(),
-                                  hop,
-                                  hop,
-                                  ends,
-                                  /*per_stretch=*/1.0,
-                                  /*per_call=*/0.0)
-                        .m_share);
+    return largest_inline_share(grid).m_share;
+}
+
+LatencyCalculator::InlineBlock LatencyCalculator::worst_inline_block(
+    const capi::Derived& derived,
+    const capi::HardContract& hard) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return {}; }
+    const BlockGrid grid = block_grid(derived, hard);
+    const LargestShare found = largest_inline_share(grid);
+    return InlineBlock{
+        .m_factor = found.m_share,
+        .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
+        .m_hops = ceil_div(found.m_block, grid.m_hop)};
 }
 
 int64_t LatencyCalculator::most_hops_per_call(const capi::Derived& derived,

@@ -65,31 +65,54 @@ device (``hard_host_blocks``).
 
 .. _usage-flexible-windows:
 
-Flexible windows and the anchor hop
------------------------------------
+Flexible windows and the anchor hops
+------------------------------------
 
-The host blocks pin every flexible window (``window_min < window_max``, declared or derived) at
-prepare. One inference consumes the same span of the stream on every tensor, so anira chooses one
-**anchor hop**, the anchor elements one inference consumes: the anchor, every Streamed tensor with
-a time ratio and every flexible window advance that hop times their ratio (1/1 for a flexible
-window without one), and a fixed window without a ratio keeps its own hop.
+A flexible window (``window_min < window_max`` on a dynamic Time axis, declared or derived) is a
+promise: the model runs any legal length per call. No host block pins it. One inference consumes
+the same span of the stream on every tensor, so its lengths follow one **anchor hop**, the anchor
+elements one inference consumes: the anchor, every Streamed tensor with a time ratio and every
+flexible window advance that hop times their ratio (1/1 for a flexible window without one). The
+**anchor hops** of a model are every hop that leaves each such tensor a legal window, and they
+depend on the model alone:
 
-- A time ratio ``num/den`` makes the anchor hop a multiple of ``den`` (reduced), and each window
-  bounds it.
-- Of the hops that leave every such tensor a whole hop within its window, anira takes the largest at
-  or below ``host_block_max`` (one inference per block, or several when the block is larger), else
-  the smallest above it (one inference every few blocks).
-- A fixed anchor window is the anchor hop whatever the block.
+- A time ratio ``num/den`` makes every anchor hop a multiple of ``den`` (reduced): the joint grid of
+  the time ratios.
+- Each window bounds the anchor hops, and a window quantum (:ref:`usage-windows`) keeps them where
+  the window (the hop plus the overlap) is one of its multiples.
+- A fixed anchor window is the only anchor hop.
 - What no hop satisfies is ``ANIRA_ERROR_CONFIG``, naming the tensor, the hops it needs and the hops
   the tensors before it allow.
-- The pinning does not read a tensor's window quantum (:ref:`usage-windows`): a pinned window
-  (the hop plus the overlap) that is no multiple of it is ``ANIRA_ERROR_CONFIG``, naming the
-  tensor, the window and the quantum. Choose host blocks whose anchor hop lands on the grid (a
-  quantum of 64 and a block of 512), or declare a fixed window that is a multiple.
+- A fixed window without a time ratio keeps its own hop; beside anchor hops that vary it has none to
+  follow, and a Hard contract refuses it (``ANIRA_ERROR_CONFIG``, naming the tensor): declare its
+  time ratio, or a fixed window on the anchor.
 
-A model whose audio input is flexible and whose latent output runs at ``time_ratio(1, 2048)`` gets
-an anchor hop of 2048 under a block of 3000 (one or two inferences per call), of 4096 under 4096,
-and of 2048 under 512 (one inference every fourth call).
+A flexible window runs at the window of the smallest anchor hop, whatever the blocks (the plan
+report's ``window``). The engine's load record spans its windows from there to the largest a call
+can hold: fewer elements than the smallest anchor hop waiting, beside one block of
+``host_block_max``.
+
+**What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
+that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
+engine on the CPU path of a native build, a registered engine that declares it). Under the default
+candidate set a plan whose engine lacks it leaves the plan table; a named candidate without it, or a
+table left empty, fails the prepare with ``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine and the
+tensor. A forced inline or hybrid execution runs the lengths on the driver thread and also needs the
+engine's real-time promise (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``: no allocation for any legal length
+after the warm-up); auto runs such a plan on the inference threads. Under a forced inline execution
+(a forced hybrid that resolves to inline included) every call's inferences must fit that call's
+period at every block of the contract's grid, or the prepare fails with
+``ANIRA_ERROR_NOT_SUPPORTED`` naming the block: worker execution counts what the calls wait in its
+latency. ``anira_handler_add_variant`` asks the same of the plans it adds, under the execution
+the prepare resolved: a slow one beside an inline stream, forced or chosen by auto, is refused,
+since an add never builds the handler again as worker. A model whose export runs one length only
+fails its load with ``ANIRA_ERROR_CONFIG``, naming the Time axes. **A model of one length declares a
+fixed window**
+(``window_min = window_max``), which behaves as it always did on every engine.
+
+A model whose audio input is flexible and whose latent output runs at ``time_ratio(1, 2048)`` has
+the anchor hops 2048, 4096, ...: it runs 2048 per inference under every block, and a call of a block
+of 3000 holds up to 4096.
 
 .. _usage-fractional-blocks:
 
@@ -158,9 +181,9 @@ block or quantum too small to represent (below about 1e-6 of a hop), and a range
 block is too large to count on that grid (``ANIRA_ERROR_CONFIG``). A fixed block, and two ends a
 relative 1e-6 apart, ignore it.
 
-A flexible window under a fractional block gets the smallest anchor hop the windows and time ratios
-allow: a latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an
-output at ``time_ratio(2, 1)`` beside it gets a window of 2.
+A flexible window under a fractional block runs at the smallest anchor hop, as under any block: a
+latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an output at
+``time_ratio(2, 1)`` beside it gets a window of 2.
 
 .. _usage-budget-warmup:
 
@@ -181,7 +204,7 @@ four inferences; under an explicit budget the timings are only reported.
 - **The budget** (``anira::Hard::budget``, an ``anira::Budget``) is measured by default
   (``anira::Budget{}``, ``Budget::measured()``, ``ANIRA_BUDGET_MEASURED``, a fresh C contract's). A
   ``std::chrono`` duration is an explicit budget (``ANIRA_BUDGET_EXPLICIT``): the worst-case time per
-  inference at the pinned window. ``budget.kind()`` / ``budget.value()`` read it back. An inference
+  inference at the window in use. ``budget.kind()`` / ``budget.value()`` read it back. An inference
   that exceeds the budget produces a dropout.
 - **The pass** runs at ``prepare``, once the session is sized (for the explicit budget, or for one
   clock step under a measured one) and the registered engines and the processor are prepared:
@@ -207,7 +230,8 @@ four inferences; under an explicit budget the timings are only reported.
 - A measured latency depends on the machine and its load at the prepare; an explicit budget gives a
   reproducible one. A model too slow for the stream is not refused: the session is sized for one
   host block's burst, the stream misses blocks under the miss policy, and the plan's real-time
-  verdict says so (:ref:`usage-plan-report`).
+  verdict says so (:ref:`usage-plan-report`). The one exception is an inline execution of a
+  flexible window whose calls cannot fit their period (:ref:`usage-flexible-windows`).
 - The pass needs an inference thread in its loop, unless the handler runs inline (its pass runs
   on the preparing thread, :ref:`usage-execution`): a context without a pool needs a host thread in
   ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()`` first), else
@@ -223,7 +247,7 @@ four inferences; under an explicit budget the timings are only reported.
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass
 measured, under either budget kind, keyed like its pool of loaded models (the engine, the provider
-and its options, the model, its entry, its tensors at the pinned window, its instances), except that
+and its options, the model, its entry, its tensors at their windows, its instances), except that
 a model given as bytes counts by a content hash of its bytes (two plugin instances borrowing one
 embedded model are one model) and a registered engine by its id (``anira.v2.custom`` by its engine
 object), plus the
@@ -306,7 +330,8 @@ What inline needs and changes:
   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does) still runs inline when the
   contract forces it, with one Warning naming its plans at ``prepare`` and when an added variant
   brings such plans (``anira_handler_add_variant``), and its calls run outside RealtimeSanitizer's
-  scope (:ref:`engines-flags`).
+  scope (:ref:`engines-flags`); a flexible window's plans are dropped or refused instead
+  (:ref:`usage-flexible-windows`).
 - **An executor of the handler's own.** The engine builds one for the handler
   (``ANIRA_PREPARE_OWN_EXECUTOR``) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never

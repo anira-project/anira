@@ -1068,16 +1068,23 @@ export class AniraBindings {
    * naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis,
    * without a window (this setter never called, or called with (0, 0)) has one derived at
    * validation, the fixed window of its Time extent, or, on a dynamic Time axis, the
-   * flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract
-   * the anchor hop pins like any flexible window; the overlap is 0 then. A declared
-   * window always wins. A Static or State spec, a Buffer spec without a Time axis and a
-   * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
-   * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
-   * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window
-   * back, and the window in use is the plan report's (anira_plan_slot.window,
-   * window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG,
-   * naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min,
-   * window_max >= window_min) is checked at prepare.
+   * flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec follows the anchor
+   * hops like any flexible window; the overlap is 0 then. A flexible window on the
+   * dynamic Time axis of a Streamed spec (a flexible window on a fixed Time extent is
+   * ANIRA_ERROR_CONFIG, naming the tensor) is a promise that the model runs any legal
+   * length per call (no host block pins one): every plan's engine sets
+   * ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else anira_handler_prepare drops or refuses the plan;
+   * a model of one length declares a fixed window. Every inference of the tensor runs a
+   * legal window: the anchor hops a Hard session's calls run are the joint grid of the
+   * time ratios and the window quanta within every window, and the window in use is the
+   * one at the smallest. A declared window always wins. A Static or State spec, a Buffer
+   * spec without a Time axis and a data-dependent Time axis (ANIRA_DATA_DEPENDENT) have
+   * no window: a declared one is ANIRA_ERROR_CONFIG, naming the tensor. The derivation
+   * never writes into the spec: anira_tensor_spec_window reads (0, 0, 0),
+   * anira_model_config_to_json writes no window back, and the window in use is the plan
+   * report's (anira_plan_slot.window, window_derived). An overlap without a window is not
+   * derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field
+   * legality (overlap < window_min, window_max >= window_min) is checked at prepare.
    *
    * @param spec The spec.
    * @param window_min The model's smallest legal Time extent, in elements; 0 with a
@@ -1118,11 +1125,11 @@ export class AniraBindings {
    * multiple of the quantum inside it, and a quantum above 1 on a spec without a window
    * (Static, State, a Buffer without a Time axis, a data-dependent Time axis). Under an
    * Async contract a job whose extent is off the grid is refused or padded by the job's
-   * pad option (anira_job_options_set_pad). A Hard contract pins one window per flexible
-   * Streamed tensor at prepare in this pre-release, and refuses a pinned window that is
-   * not a multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and
-   * the quantum): declare host blocks whose anchor hop lands on the grid, or a fixed
-   * window on it. A second call replaces the quantum.
+   * pad option (anira_job_options_set_pad). Under a Hard contract the quantum is part of
+   * the anchor hops of a Streamed tensor (the hops its window, the hop plus the overlap,
+   * is a multiple at), so every inference runs a legal window; quanta and time ratios
+   * that leave no anchor hop are ANIRA_ERROR_CONFIG naming the tensor. A second call
+   * replaces the quantum.
    *
    * @param spec The spec.
    * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default)
@@ -1143,12 +1150,12 @@ export class AniraBindings {
   /**
    * The tensor's Time advance relative to the anchor tensor
    * (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time
-   * axis: a Buffer output's Time extent follows the anchor's by it. A flexible window is
-   * pinned at prepare under a Hard contract from the anchor hop, the anchor elements one
-   * inference consumes, chosen once for the whole model: the tensor's hop is the anchor
-   * hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a
-   * ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec
-   * without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
+   * axis: a Buffer output's Time extent follows the anchor's by it. A flexible window
+   * follows the anchor hop, the anchor elements one inference consumes, one for every
+   * tensor of an inference: the tensor's hop is the anchor hop times this ratio, so every
+   * legal anchor hop is a multiple of den (the ratio reduced), and no host block pins
+   * one; a ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer
+   * spec without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
    * ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG,
    * naming the tensor.
    *
@@ -5788,11 +5795,11 @@ export class AniraBindings {
    * property and both values, and for a tensor's property the side, the slot and the
    * tensor's canonical name): every variant has the first one's number of tensors per
    * side and, at every position, its role, canonical name, dtype, resolved extents,
-   * channel count, window in effect (minimum, maximum, overlap and the value a flexible
-   * one is pinned to), hop and Time axis; its anchor; its State pairs; whether its
-   * handler is exclusive (a stateful model or a declared State pair); and, unless the
-   * handler is exclusive, its max_instances. The comparison is on the resolved
-   * quantities, so two files that spell one window differently are variants;
+   * channel count, window in effect (minimum, maximum, overlap and the window it runs
+   * at), hop and Time axis; its anchor and the range of anchor hops a call may run; its
+   * State pairs; whether its handler is exclusive (a stateful model or a declared State
+   * pair); and, unless the handler is exclusive, its max_instances. The comparison is on
+   * the resolved quantities, so two files that spell one window differently are variants;
    * max_instances alone is compared as declared, before the pool resolves it
    * (ANIRA_INSTANCES_AUTO matches ANIRA_INSTANCES_AUTO alone): the latency is computed
    * for one instance count, and a variant with fewer instances would run below it. An
@@ -6164,8 +6171,8 @@ export class AniraBindings {
    * Creates a handler over a context from a pipeline, copying everything: the three
    * handles may be destroyed when the call returns. Validates the structure of every
    * variant and that each has the form of the first (the form rule of
-   * anira_pipeline_add_inference, on the configurations alone: a flexible window is
-   * compared as the smallest anchor hop pins it; anira_handler_prepare compares again
+   * anira_pipeline_add_inference, on the configurations alone, the range of anchor hops
+   * included, which depends on the model alone; anira_handler_prepare compares again
    * under the contract), walks the extensions on each model and its specs, checks the
    * named candidates against this build (a named candidate whose engine is not in the
    * build is ANIRA_ERROR_NOT_SUPPORTED, and so is an entry whose custom id no engine of
@@ -6306,11 +6313,13 @@ export class AniraBindings {
    * prepare leaves the handler unprepared, the previous prepare's unprepare called all
    * the same. A model too slow for the stream is not refused: the session is sized as for
    * an infeasible explicit budget (for one host block's burst), and the plan rows carry
-   * what was measured. A prepare that warms up needs an inference thread inside its loop
-   * (a context without a pool needs a host thread in anira_inference_thread_run_loop; on
-   * WebAssembly the pool's Workers must have started) and fails with
-   * ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass has not
-   * completed within 10 s; an inference of the pass that fails fails it with
+   * what was measured; the one exception is a forced inline execution (or a forced hybrid
+   * one that resolves to inline) of a flexible window whose calls cannot fit their period
+   * (ANIRA_ERROR_NOT_SUPPORTED naming the block). A prepare that warms up needs an
+   * inference thread inside its loop (a context without a pool needs a host thread in
+   * anira_inference_thread_run_loop; on WebAssembly the pool's Workers must have started)
+   * and fails with ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass
+   * has not completed within 10 s; an inference of the pass that fails fails it with
    * ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release: an Async contract
    * (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no inference
    * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
@@ -6332,7 +6341,12 @@ export class AniraBindings {
    *   a Buffer spec under a Hard contract included (Buffer tensors arrive with the Async
    *   contract; the message names the tensor), and on WebAssembly a forced
    *   ANIRA_EXECUTION_HYBRID and a forced ANIRA_EXECUTION_INLINE over a plan on a
-   *   JavaScript engine (the message names the plan and the engine);
+   *   JavaScript engine (the message names the plan and the engine); a model of a flexible
+   *   window (window_min below window_max on a dynamic Time axis) whose plans' engines lack
+   *   per-call lengths (ANIRA_ERROR_NOT_SUPPORTED naming the engine and the tensor:
+   *   ANIRA_ENGINE_FLAG_DYNAMIC_TIME, and under a forced inline or hybrid execution
+   *   ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it), and under an inline execution a flexible
+   *   window whose calls cannot fit their period (naming the block);
    *   ANIRA_ERROR_EXTENSION_UNKNOWN or ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension on
    *   the contract, the model or a spec that this build does not know or nothing consumes;
    *   ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
@@ -6770,10 +6784,13 @@ export class AniraBindings {
    * with a plan on a JavaScript engine (WebAssembly), which never runs on the driver
    * thread, is no such plan: beside an inline stream, forced or chosen by auto, the add
    * is refused with ANIRA_ERROR_NOT_SUPPORTED before anything is built. Those plans run
-   * inline all the same until the next prepare, which resolves the execution again over
-   * every variant; under a forced inline nothing would resolve otherwise, and that last
-   * record is not written. A first inference of an added plan in the stream may make its
-   * engine bind memory: the pass reached one chunk of the build's own, and a built-in
+   * inline all the same (a flexible window's excepted: a plan that lacks
+   * ANIRA_ENGINE_FLAG_DYNAMIC_TIME or ANIRA_ENGINE_FLAG_REALTIME_SAFE is dropped or
+   * refused, and one whose calls cannot fit their period refused,
+   * ANIRA_ERROR_NOT_SUPPORTED) until the next prepare, which resolves the execution again
+   * over every variant; under a forced inline nothing would resolve otherwise, and that
+   * last record is not written. A first inference of an added plan in the stream may make
+   * its engine bind memory: the pass reached one chunk of the build's own, and a built-in
    * engine binds a chunk's buffers at its first inference on each (LiteRT keeps a buffer
    * per chunk memory); no built-in engine promises real-time safety, so that runs outside
    * RealtimeSanitizer's scope. A plan whose engine binds a chunk's buffers on a coarser
