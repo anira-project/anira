@@ -357,7 +357,11 @@ typedef enum anira_axis_tag {
 #endif
     ANIRA_AXIS_BATCH = 0,  /**< Batch. */
     ANIRA_AXIS_CHANNEL = 1,  /**< Channel. */
-    ANIRA_AXIS_TIME = 2,  /**< Time: the axis a Streamed spec is consumed along. */
+    /**
+     * Time: the axis a Streamed spec is consumed along, and the axis a Buffer spec's window
+     * counts (anira_tensor_spec_set_window); the anchor's is the model's clock.
+     */
+    ANIRA_AXIS_TIME = 2,
     ANIRA_AXIS_HEIGHT = 3,  /**< Image height. */
     ANIRA_AXIS_WIDTH = 4,  /**< Image width. */
     ANIRA_AXIS_FEATURE = 5,  /**< Feature. */

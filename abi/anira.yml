@@ -526,7 +526,7 @@ headers:
         values:
           - {name: ANIRA_AXIS_BATCH, value: 0, doc: "Batch."}
           - {name: ANIRA_AXIS_CHANNEL, value: 1, doc: "Channel."}
-          - {name: ANIRA_AXIS_TIME, value: 2, doc: "Time: the axis a Streamed spec is consumed along."}
+          - {name: ANIRA_AXIS_TIME, value: 2, doc: "Time: the axis a Streamed spec is consumed along, and the axis a Buffer spec's window counts (anira_tensor_spec_set_window); the anchor's is the model's clock."}
           - {name: ANIRA_AXIS_HEIGHT, value: 3, doc: "Image height."}
           - {name: ANIRA_AXIS_WIDTH, value: 4, doc: "Image width."}
           - {name: ANIRA_AXIS_FEATURE, value: 5, doc: "Feature."}

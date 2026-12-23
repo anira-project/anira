@@ -1082,7 +1082,7 @@
             {
               "name": "ANIRA_AXIS_TIME",
               "value": 2,
-              "doc": "Time: the axis a Streamed spec is consumed along."
+              "doc": "Time: the axis a Streamed spec is consumed along, and the axis a Buffer spec's window counts (anira_tensor_spec_set_window); the anchor's is the model's clock."
             },
             {
               "name": "ANIRA_AXIS_HEIGHT",
