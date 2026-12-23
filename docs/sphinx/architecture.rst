@@ -136,17 +136,18 @@ Instances and dispatch
 
 A stateless model runs on the *instances* of its loaded model, one inference at a time on each,
 shared by every handler that runs the model. ``max_instances`` is their ceiling: by default
-(``ANIRA_INSTANCES_AUTO``) the thread count of the group that runs the handler's work (the
-realtime threads for a Hard handler, :ref:`usage-thread-groups`), at least 1 and 1 when the host
-brings its own threads; an explicit count is clamped to that group's size. A group that grows later
-leaves the count as it was. Each instance is a full copy of the model
-in memory, and fewer instances can mean more latency (:doc:`latency`).
-An inference thread takes a job only when an instance of its model is free; a job that finds every
-instance busy waits on the model's own list, and the thread goes back to the queue and serves other
-models meanwhile, so one busy model never holds up another. The thread that holds an instance runs
-the model's waiting jobs, oldest first, before it lets the instance go, without polling. When the
-pool stops, the jobs still waiting deliver zeros and record ``ANIRA_ERROR_ENGINE``, so a stop waits
-for the inferences already inside an engine and nothing more.
+(``ANIRA_INSTANCES_AUTO``) the thread count of the group that runs the handler's work (the realtime
+threads for a Hard handler, the normal threads under a realtime ``SHARED``,
+:ref:`usage-thread-groups`), at least 1 and 1 when the host brings its own threads; an explicit
+count is clamped to that group's size. A group that grows later leaves the count as it was. Each
+instance is a full copy of the model in memory, and fewer instances can mean more latency
+(:doc:`latency`). An inference thread takes a job only when an instance of its model is free; a job
+that finds every instance busy waits on the model's own list, and the thread goes back to the queue
+and serves other models meanwhile, so one busy model never holds up another. The thread that holds
+an instance runs the model's waiting jobs, oldest first, before it lets the instance go, without
+polling. When the inference threads stop, the jobs still waiting deliver zeros and record
+``ANIRA_ERROR_ENGINE``, so a stop waits for the inferences already inside an engine and nothing
+more.
 
 A stateful model (``ANIRA_MODEL_STATEFUL``, or a declared State pair) has no shared instance: each
 of its handlers is *exclusive*, its inferences run one at a time and in submission order on what

@@ -302,11 +302,10 @@ it keeps):
   ``"context:provider_options"``; ``NULL`` and 0 otherwise and when none are set. Part of the
   loaded model: two contexts with different options load twice.
 - ``instances``: the **shared call slots**, the ``process`` calls that may run at once, each on its
-  ``ctx->instance`` below this count: a stateless model's ``max_instances`` (``ANIRA_INSTANCES_AUTO``
-  resolved to the size of the thread group that runs the handler's work, at least 1), clamped to that
-  group's size; 0 for a model declared
-  ``ANIRA_MODEL_STATEFUL`` or with a State pair, whose handlers are all **exclusive**, each on an
-  executor of its own.
+  ``ctx->instance`` below this count: a stateless model's ``max_instances``
+  (``ANIRA_INSTANCES_AUTO`` resolved to the size of the thread group that runs the handler's work,
+  at least 1), clamped to that group's size; 0 for a model declared ``ANIRA_MODEL_STATEFUL`` or with
+  a State pair, whose handlers are all **exclusive**, each on an executor of its own.
 
 **The warm-up** is no part of the record: the contract's pass runs at ``anira_handler_prepare``
 through the handler's session and reaches the engine as ordinary ``process`` calls, which it times
@@ -566,17 +565,16 @@ pointers, split as the C levels are:
   ``prepare(const PrepareInfo&)`` returns a ``std::unique_ptr<Engine::Prepared>``, the handler's,
   whose ``process(EngineContext&)`` and ``reset(EngineContext&)`` are ``noexcept`` (the base
   ``reset`` does nothing).
-- **The records are views:** :cpp:class:`anira::InitInfo` (``log_level()``,
-  ``realtime_threads()``, ``normal_threads()``, ``context()``), :cpp:class:`anira::EngineLoadInfo` (``row()``, ``model()``, ``model_path(i)``,
-  ``model_bytes(i)``, ``model_engine(i)`` (an :cpp:struct:`anira::EngineRef`), ``inputs()`` /
-  ``outputs()`` as ``std::span<const Tensor>``, ``input_names()`` / ``output_names()``,
-  ``instances()``, ``provider()`` (an :cpp:struct:`anira::ProviderRef`),
+- **The records are views:** :cpp:class:`anira::InitInfo` (``log_level()``, ``realtime_threads()``,
+  ``normal_threads()``, ``context()``), :cpp:class:`anira::EngineLoadInfo` (``row()``, ``model()``,
+  ``model_path(i)``, ``model_bytes(i)``, ``model_engine(i)`` (an :cpp:struct:`anira::EngineRef`),
+  ``inputs()`` / ``outputs()`` as ``std::span<const Tensor>``, ``input_names()`` /
+  ``output_names()``, ``instances()``, ``provider()`` (an :cpp:struct:`anira::ProviderRef`),
   ``option_keys()`` / ``option_values()``), :cpp:class:`anira::PrepareInfo` (``handler()``,
   ``report()``, ``num_entries()``, ``inputs()`` / ``outputs()``, the names, ``flags()``,
   ``exclusive()``, ``own_executor()``) and :cpp:class:`anira::EngineContext` (``instance()``,
-  ``entry()``, ``ticket()``,
-  ``flags()``, ``own_executor()``, ``loaded()``, ``inputs()`` and the writable ``outputs()``; every
-  method a ``noexcept`` field read).
+  ``entry()``, ``ticket()``, ``flags()``, ``own_executor()``, ``loaded()``, ``inputs()`` and the
+  writable ``outputs()``; every method a ``noexcept`` field read).
 - ``init``, ``load`` and ``prepare`` may throw: an ``anira::Error`` fails the prepare with its status,
   ``std::bad_alloc`` with ``ANIRA_ERROR_OUT_OF_MEMORY``, anything else (and a null return from
   ``load`` or ``prepare``) with ``ANIRA_ERROR_INTERNAL``, ``what()`` going to the log; a throw never

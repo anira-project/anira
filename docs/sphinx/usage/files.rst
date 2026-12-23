@@ -172,15 +172,15 @@ The context file
       ] }
     }
 
-The two thread groups (:ref:`usage-thread-groups`): ``realtime_threads`` and ``normal_threads``
-(a number, or ``"shared"`` for ``ANIRA_THREADS_SHARED``; absent: ``ANIRA_THREADS_AUTO``; ``0``:
-the host brings its own threads) and ``realtime_idle_wait`` and ``normal_idle_wait``
-(``"blocking"`` or ``"spin_backoff"``; absent: the platform's default, ``"blocking"`` natively and
-``"spin_backoff"`` on WebAssembly). Both groups ``"shared"``, and an idle wait beside a
-``"shared"`` group, are ``ANIRA_ERROR_CONFIG``; the 3.0 alpha keys ``num_threads`` and
-``wait_strategy`` are ``ANIRA_ERROR_JSON`` naming the new ones. Then the ``log`` block, the device blocks ``cuda``, ``gl``,
-``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed handle
-is set in code, with the device setter after loading), and the ``provider_options`` extension
+The two thread groups (:ref:`usage-thread-groups`): ``realtime_threads`` and ``normal_threads`` (a
+number, or ``"shared"`` for ``ANIRA_THREADS_SHARED``; absent: ``ANIRA_THREADS_AUTO``; ``0``: the
+host brings its own threads) and ``realtime_idle_wait`` and ``normal_idle_wait`` (``"blocking"`` or
+``"spin_backoff"``; absent: the platform's default, ``"blocking"`` natively and ``"spin_backoff"``
+on WebAssembly). Both groups ``"shared"``, and an idle wait beside a ``"shared"`` group, are
+``ANIRA_ERROR_CONFIG``; the 3.0 alpha keys ``num_threads`` and ``wait_strategy`` are
+``ANIRA_ERROR_JSON`` naming the new ones. Then the ``log`` block, the device blocks ``cuda``,
+``gl``, ``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed
+handle is set in code, with the device setter after loading), and the ``provider_options`` extension
 (:ref:`usage-context`). The 2.x top-level ``log_level`` is refused: write ``log.level``.
 
 In C

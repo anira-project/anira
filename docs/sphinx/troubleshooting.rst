@@ -19,12 +19,13 @@ How does anira stay real-time safe?
    of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must keep
    the processor's real-time promise) and enqueues chunks into a lock-free queue. Under worker
    execution, what ``auto`` chooses for every built-in engine, the inferences run on the context's
-   inference threads, two thread groups per process shared by every handler (:ref:`usage-execution` for inline
-   and hybrid). The driver thread waits only where the host asks for it: in a ``_wait`` twin, and
-   in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0 (:ref:`usage-ratio-wait`). Under
-   the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands sleeping inference threads work
-   wakes them with one system call (on Apple platforms one ``semaphore_signal`` per thread woken);
-   ``ANIRA_WAIT_SPIN_BACKOFF`` makes none (:doc:`architecture`).
+   inference threads, two thread groups per process shared by every handler (:ref:`usage-execution`
+   for inline and hybrid). The driver thread waits only where the host asks for it: in a ``_wait``
+   twin, and in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0
+   (:ref:`usage-ratio-wait`). Under the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands
+   sleeping inference threads work wakes them with one system call (on Apple platforms one
+   ``semaphore_signal`` per thread woken); ``ANIRA_WAIT_SPIN_BACKOFF`` makes none
+   (:doc:`architecture`).
 
 What latency can I get?
    The figure anira computes from the host blocks, the model, the contract's inference budget and
@@ -33,7 +34,8 @@ What latency can I get?
    at the price of waiting on the audio thread (:ref:`usage-ratio-wait`).
 
 Can I run several models at once?
-   Yes: one handler per model. All handlers of a process share the one inference pool.
+   Yes: one handler per model. All handlers of a process share the two thread groups
+   (:ref:`usage-thread-groups`).
 
 Is anira free and open source?
    Yes, under the Apache-2.0 license.
@@ -94,9 +96,10 @@ its loop. Natively that is a context of ``realtime_threads(0)`` with no thread s
 :cpp:class:`anira::InferenceThread` of the REALTIME class (``ANIRA_THREAD_REALTIME``;
 ``anira_inference_thread_start`` returns once it is in its loop) or run ``run_loop`` on a thread of
 your own before the prepare. A thread of ``ANIRA_THREAD_NORMAL`` alone does not count: it takes no
-Hard handler's work unless the realtime threads are ``ANIRA_THREADS_SHARED``. On the web it is a prepare before
-``await context.ready()``. The same status names a pass inference that did not complete within 10 s.
-An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread (:ref:`usage-budget-warmup`).
+Hard handler's work unless the realtime threads are ``ANIRA_THREADS_SHARED``. On the web it is a
+prepare before ``await context.ready()``. The same status names a pass inference that did not
+complete within 10 s. An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread
+(:ref:`usage-budget-warmup`).
 
 Missed blocks right after a JUCE standalone starts
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

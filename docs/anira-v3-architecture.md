@@ -710,7 +710,7 @@ One `ModelConfig` is one opaque handle, `anira_model_config`, built by scalar se
 /* abi/enums.h -- values pinned, independent of USE_* */
 typedef enum anira_model_state     { ANIRA_MODEL_STATELESS = 0, ANIRA_MODEL_STATEFUL = 1, ANIRA_MODEL_STATE_FORCE32 = 0x7fffffff } anira_model_state;
 typedef enum anira_bytes_ownership { ANIRA_BYTES_COPY = 0, ANIRA_BYTES_BORROW = 1, ANIRA_BYTES_OWNERSHIP_FORCE32 = 0x7fffffff } anira_bytes_ownership;
-#define ANIRA_INSTANCES_AUTO 0xffffffffu   /* max_instances default: as many shared instances as the inference pool has threads, resolved at prepare */
+#define ANIRA_INSTANCES_AUTO 0xffffffffu   /* max_instances default: as many shared instances as the thread group that runs the handler's work has threads, resolved at prepare */
 #define ANIRA_AXIS_INSERT    0xffffffffu   /* in a tensor layout: a unit axis the entry's file has and the spec does not */
 /* no anchor sentinel: set_anchor(cfg, canonical) names the tensor; an empty name is the default (first Streamed input, else output) */
 
@@ -2026,7 +2026,7 @@ A version 2 document is one file with two roots, `context_config` and `inference
 | `processing_spec.preprocess_input_channels[i]` / `postprocess_output_channels[i]` | the `channel` extent of `inputs[i]` / `outputs[i]` | |
 | `processing_spec.preprocess_input_size[i]` / `postprocess_output_size[i]` | `inputs[i].window` / `outputs[i].window` with `min == max` = the per-channel element count (elements / channels); `overlap` = that count minus the size (the receptive-field rule) | `0` = `"role": "static"` |
 | `processing_spec.internal_model_latency[i]` | `outputs[i].latency` | |
-| `num_parallel_processors` | `max_instances` | absent: `ANIRA_INSTANCES_AUTO`, the pool's thread count, which under the default pool is the 2.x constructor default (half the hardware threads, at least 1), so an upgraded document runs as it ran |
+| `num_parallel_processors` | `max_instances` | absent: `ANIRA_INSTANCES_AUTO`, the realtime threads' count, which under the default count is the 2.x constructor default (half the hardware threads, at least 1), so an upgraded document runs as it ran |
 | `session_exclusive_processor` | `state`: `true` = `"stateful"`, `false` = `"stateless"` | |
 | `max_inference_time` (ms) | legacy contract `hard.budget: {"ms": ...}` | `ANIRA_BUDGET_EXPLICIT` |
 | `warm_up` (count) | legacy contract `hard.warmup: {"fixed": ...}` | `ANIRA_WARMUP_FIXED`; absent: `{"fixed": 0}`, the 2.x constructor default |

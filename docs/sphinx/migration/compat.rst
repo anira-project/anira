@@ -315,7 +315,8 @@ What differs from 2.x:
   audio runs, never alongside ``prepare``; a host that switches from a UI thread and re-prepares
   from another serialises the two itself.
 - **get_num_inference_threads()** is the pool size, the realtime threads
-  (``anira_num_realtime_threads``), 0 until the first ``prepare`` in the process; ``drain_log()`` drains the process's queue.
+  (``anira_num_realtime_threads``), 0 until the first ``prepare`` in the process; ``drain_log()``
+  drains the process's queue.
 - **The real-time attribute:** ``reset``, ``get_latency``, ``get_available_samples``,
   ``set_inference_backend``, ``get_inference_backend`` and ``rt_error`` carry
   ``ANIRA_NONBLOCKING``; the ``process``, ``push_data`` and ``pop_data`` forms do not (a blocking
