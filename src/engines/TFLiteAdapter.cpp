@@ -741,6 +741,7 @@ public:
 protected:
     void do_load(const Model& model) override {
         require_dtypes(model, k_engine, carries);
+        require_bounded(model, k_engine);
         m_shared = std::make_shared<const SharedModel>(model);
         auto probe = std::make_unique<Instance>(m_shared);
         const std::vector<std::string> in_names = probe->input_names();

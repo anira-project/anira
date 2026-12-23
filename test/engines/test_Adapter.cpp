@@ -1618,6 +1618,15 @@ TEST(AdapterOnnxRuntime, AnOutputAtAnotherExtentThanItsInputIsRefused) {
     anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_ONNXRUNTIME, "onnx");
 }
 
+// A template without a bound on its Time axis (an unbounded window's), on either side, is
+// refused at load, naming the engine (every built-in adapter runs a call at or below its
+// template).
+TEST(AdapterOnnxRuntime, AnUnboundedTemplateIsRefusedAtLoad) {
+    anira_test::expect_an_unbounded_template_is_refused_at_load(ANIRA_ENGINE_ONNXRUNTIME,
+                                                                "onnx",
+                                                                "onnxruntime");
+}
+
 // A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
 // below the template.
 TEST(AdapterOnnxRuntime, AFixedRecordRefusesAShorterCall) {
@@ -1989,6 +1998,15 @@ TEST(AdapterTFLite, AnOutputAtAnotherExtentThanItsInputIsRefused) {
     anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_TFLITE, "tflite");
 }
 
+// A template without a bound on its Time axis (an unbounded window's), on either side, is
+// refused at load, naming the engine (every built-in adapter runs a call at or below its
+// template).
+TEST(AdapterTFLite, AnUnboundedTemplateIsRefusedAtLoad) {
+    anira_test::expect_an_unbounded_template_is_refused_at_load(ANIRA_ENGINE_TFLITE,
+                                                                "tflite",
+                                                                "tflite");
+}
+
 // Off TFLite's boundary, a call at another extent than the template's is copied through the
 // executor's block at the call's bytes, after the resize: every call doubles its input, each side
 // copied once.
@@ -2154,6 +2172,15 @@ TEST(AdapterLiteRt, AFixedRecordRefusesAShorterCall) {
 // (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
 TEST(AdapterLiteRt, AnOutputAtAnotherExtentThanItsInputIsRefused) {
     anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_LITERT, "tflite");
+}
+
+// A template without a bound on its Time axis (an unbounded window's), on either side, is
+// refused at load, naming the engine (every built-in adapter runs a call at or below its
+// template).
+TEST(AdapterLiteRt, AnUnboundedTemplateIsRefusedAtLoad) {
+    anira_test::expect_an_unbounded_template_is_refused_at_load(ANIRA_ENGINE_LITERT,
+                                                                "tflite",
+                                                                "litert");
 }
 
 // LiteRT writes the output its plan makes into the buffer it is handed, whatever that buffer's

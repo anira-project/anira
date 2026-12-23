@@ -942,6 +942,13 @@ void require_dtypes(const Model& model, const char* engine, bool (*carries)(anir
 /// The float32 rule of an adapter that binds float32 alone: require_dtypes over float32.
 void require_f32(const Model& model, const char* engine);
 
+/// The bound rule of a built-in adapter at load: a built-in adapter runs every call at or below
+/// its template (CallSlot, the executor's blocks and buffers), so every extent of every template
+/// must be positive. Throws anira::StatusError(ANIRA_ERROR_NOT_SUPPORTED) naming `engine` and
+/// the first slot (inputs, then outputs) with an extent that is not (an unbounded Time extent,
+/// D3's pass-through), its axis and the extent.
+void require_bounded(const Model& model, const char* engine);
+
 }  // namespace anira::engine
 
 #endif  // ANIRA_ENGINES_ADAPTER_H

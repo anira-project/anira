@@ -33,6 +33,7 @@
 #include "engines/Adapters.h"
 #include "gtest/gtest.h"
 #include "utils/Logger.h"
+#include "utils/StatusError.h"
 
 namespace anira_test {
 
@@ -431,6 +432,33 @@ inline void expect_an_output_at_another_extent_is_refused(anira_engine engine,
         EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE) << "output extent " << extent;
         for (size_t n = static_cast<size_t>(extent); n < output.size(); ++n) {
             ASSERT_EQ(output[n], k_guard) << "output extent " << extent << ", written at " << n;
+        }
+    }
+}
+
+/// A record of the double variant on `engine` whose template has no bound on its Time axis (-1,
+/// as an unbounded window makes it), on the input side or on the output side alone, is refused
+/// at load: ANIRA_ERROR_NOT_SUPPORTED naming `word` (the engine's), the side, slot 0 and axis 2.
+inline void expect_an_unbounded_template_is_refused_at_load(anira_engine engine,
+                                                            const char* extension,
+                                                            const char* word) {
+    for (const bool input_side : {true, false}) {
+        anira::engine::Model model =
+            variant_gain_double_record(engine, extension, k_call_min, k_call_max);
+        anira::engine::TensorInfo& tensor = input_side ? model.m_inputs[0] : model.m_outputs[0];
+        tensor.m_dims[2] = -1;
+        tensor.m_num_elements = 0;
+        const std::string expected =
+            std::string(word) + ": " + (input_side ? "input" : "output") + " slot 0";
+        try {
+            const OwnExecutorSession session(model);
+            ADD_FAILURE() << expected << ": an unbounded template loaded";
+        } catch (const anira::StatusError& error) {
+            const std::string message = error.what();
+            EXPECT_EQ(error.status(), ANIRA_ERROR_NOT_SUPPORTED) << message;
+            EXPECT_NE(message.find(expected), std::string::npos) << message;
+            EXPECT_NE(message.find("no positive extent on axis 2 (-1)"), std::string::npos)
+                << message;
         }
     }
 }

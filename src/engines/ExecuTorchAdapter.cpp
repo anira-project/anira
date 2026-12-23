@@ -872,6 +872,7 @@ public:
 protected:
     void do_load(const Model& model) override {
         require_dtypes(model, k_engine, carries);
+        require_bounded(model, k_engine);
         m_shared = std::make_shared<const SharedProgram>(model);
         auto probe = std::make_unique<Instance>(m_shared, model);
         // A pinned entry names the delegate (ExecuTorch's backend) its export was lowered for:
@@ -905,10 +906,6 @@ protected:
                                       ExtentRule::UpperBound,
                                       k_engine,
                                       "output");
-        // A method runs at or below the bound its export planned: a template without one (an
-        // unbounded Time extent) cannot be served.
-        require_bounded(model.m_inputs, inputs, m_input_bindings, "input");
-        require_bounded(model.m_outputs, outputs, m_output_bindings, "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
         m_input_edges.clear();
         m_output_edges.clear();
@@ -935,32 +932,6 @@ protected:
     }
 
 private:
-    /// StatusError(ANIRA_ERROR_NOT_SUPPORTED) naming the engine, the slot and the export's
-    /// planned bound for a slot whose template has an axis without a positive extent (an
-    /// unbounded Time extent).
-    static void require_bounded(const std::vector<TensorInfo>& slots,
-                                const std::vector<EngineTensor>& tensors,
-                                const std::vector<SlotBinding>& bindings,
-                                const char* side) {
-        for (size_t slot = 0; slot < slots.size() && slot < bindings.size(); ++slot) {
-            const std::vector<int64_t>& dims = slots[slot].m_dims;
-            for (size_t axis = 0; axis < dims.size(); ++axis) {
-                if (dims[axis] > 0) { continue; }
-                const EngineTensor& tensor = tensors[bindings[slot].m_index];
-                const std::string planned = axis < tensor.m_dims.size()
-                                                ? std::to_string(tensor.m_dims[axis])
-                                                : std::string("no extent");
-                throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                                  std::string(k_engine) + ": " + side + " slot " +
-                                      std::to_string(slot) +
-                                      ": the template has no bound on axis " +
-                                      std::to_string(axis) + ", and the export plans " + planned +
-                                      " there: an ExecuTorch method runs at or below the bound "
-                                      "its export planned, so the window needs a maximum");
-            }
-        }
-    }
-
     std::shared_ptr<const SharedProgram> m_shared;  ///< freed with the last executor over it
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
