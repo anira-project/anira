@@ -829,12 +829,12 @@ ANIRA_API void ANIRA_CALL anira_pipeline_destroy(anira_pipeline* pipeline) ANIRA
  * @brief Creates a handler over a context from a pipeline, copying everything: the three
  * handles may be destroyed when the call returns. Validates the structure of every
  * variant and that each has the form of the first (the form rule of
- * anira_pipeline_add_inference, on the configurations alone: a flexible window is
- * compared as the smallest anchor hop pins it; anira_handler_prepare compares again
- * under the contract), walks the extensions on each model and its specs, checks the
- * named candidates against this build (a named candidate whose engine is not in the
- * build is ANIRA_ERROR_NOT_SUPPORTED, and so is an entry whose custom id no engine of
- * the pipeline serves; under the default candidate set an entry for an absent engine is
+ * anira_pipeline_add_inference, on the configurations alone, the range of anchor hops
+ * included, which depends on the model alone; anira_handler_prepare compares again under
+ * the contract), walks the extensions on each model and its specs, checks the named
+ * candidates against this build (a named candidate whose engine is not in the build is
+ * ANIRA_ERROR_NOT_SUPPORTED, and so is an entry whose custom id no engine of the
+ * pipeline serves; under the default candidate set an entry for an absent engine is
  * skipped, and a variant left with no entry is ANIRA_ERROR_CONFIG) and checks every
  * plan's provider against what its engine serves: a built-in engine's against this
  * context's capabilities (anira_capabilities_backends, what its runtime reports), a

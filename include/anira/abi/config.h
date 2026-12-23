@@ -377,11 +377,11 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window(anira_tensor_spec
  * it, and a quantum above 1 on a spec without a window (Static, State, a Buffer without
  * a Time axis, a data-dependent Time axis). Under an Async contract a job whose extent
  * is off the grid is refused or padded by the job's pad option
- * (anira_job_options_set_pad). A Hard contract pins one window per flexible Streamed
- * tensor at prepare in this pre-release, and refuses a pinned window that is not a
- * multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and the
- * quantum): declare host blocks whose anchor hop lands on the grid, or a fixed window on
- * it. A second call replaces the quantum.
+ * (anira_job_options_set_pad). Under a Hard contract the quantum is part of the anchor
+ * hops of a Streamed tensor (the hops its window, the hop plus the overlap, is a
+ * multiple at), so every inference runs a legal window; quanta and time ratios that
+ * leave no anchor hop are ANIRA_ERROR_CONFIG naming the tensor. A second call replaces
+ * the quantum.
  * @param spec The spec.
  * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default) declares
  *        none, and 1 means the same.

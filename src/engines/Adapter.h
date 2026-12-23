@@ -62,10 +62,10 @@ namespace anira::engine {
 /// One tensor of a loaded model as its engine is handed it: the canonical name, the export's
 /// name where the entry's tensors record names the slot (empty otherwise: the slot then binds
 /// by its canonical name where the engine's side has one, else by its position), the engine's
-/// extents (the entry's layout applied to the spec's) at
-/// the pinned window, the spec's dtype and the element count as the record's builder states it
-/// (the product of the extents; a call's extents and the warm-up's scratch count with
-/// template_elements, from the extents themselves).
+/// extents (the entry's layout applied to the spec's) at the largest window a call runs, the
+/// spec's dtype and the element count as the record's builder states it (the product of the
+/// extents; a call's extents and the warm-up's scratch count with template_elements, from the
+/// extents themselves).
 struct TensorInfo {
     /// The Time axis of the engine's tensor: its index among the engine's extents (the layout
     /// applied) and the smallest Time extent a call carries on it; the template's extent there

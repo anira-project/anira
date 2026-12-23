@@ -183,7 +183,7 @@ export type PlanSlot = {
   /**
    * True where the slot's window was derived, its Streamed or Buffer spec declaring none (no
    * `"window"` in the model file): from a fixed Time extent the window of that extent, from a
-   * dynamic one a flexible window, a Streamed one pinned to the anchor hop. False for a declared
+   * dynamic one a flexible window, a Streamed one at the smallest anchor hop. False for a declared
    * window and for a slot without one.
    */
   windowDerived: boolean

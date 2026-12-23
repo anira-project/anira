@@ -852,8 +852,11 @@ public:
     /// Streamed, or Buffer with a Time axis: the Time extents one inference accepts, and the
     /// overlap kept (a Buffer's is 0). Beyond window_max a Streamed job is cut into windows, a
     /// Buffer job refused. Optional: without it the window is derived at validation (the fixed
-    /// Time extent, or [1, ANIRA_UNBOUNDED] on a dynamic Time axis, which a Hard contract pins
-    /// to the anchor hop for a Streamed tensor); an overlap needs a window.
+    /// Time extent, or [1, ANIRA_UNBOUNDED] on a dynamic Time axis); an overlap needs a window.
+    /// A flexible window on a Streamed tensor promises that the model runs any legal length per
+    /// call: its plans need an engine with ANIRA_ENGINE_FLAG_DYNAMIC_TIME (prepare drops or
+    /// refuses the others), and it runs at the smallest anchor hop the model allows; a model of
+    /// one length declares a fixed window (window_min == window_max).
     TensorSpec& window(int64_t window_min, int64_t window_max, int64_t overlap) {
         detail::check(anira_tensor_spec_set_window(m_spec, window_min, window_max, overlap),
                       "anira_tensor_spec_set_window");
@@ -863,7 +866,7 @@ public:
     /// inside the window, its ends need not be (anira_tensor_spec_set_window_quantum); 0, the
     /// default, declares none, and 1 means the same. A window without a multiple, and a quantum
     /// above 1 on a tensor without a window, are ANIRA_ERROR_CONFIG when the model is validated;
-    /// so, in this pre-release, is a window a Hard contract pins off the grid. @throws
+    /// so are windows whose quanta and time ratios leave no anchor hop. @throws
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT} for a negative quantum.
     TensorSpec& window_quantum(int64_t quantum) {
         detail::check(anira_tensor_spec_set_window_quantum(m_spec, quantum),
@@ -2828,7 +2831,7 @@ public:
     /// scratch slot per entry (ProcessorContext::entry).
     uint32_t num_entries() const noexcept { return m_info->num_entries; }
     /// One template per slot of the model's input list, State tensors included: the model end
-    /// of the slot in the spec's dtype and shape at the pinned window, the slot's host domain,
+    /// of the slot in the spec's dtype and shape at the window in use, the slot's host domain,
     /// all-zero strides, no memory (never dereferenced). What ProcessorContext::input_tensor will
     /// fill, minus the data. A Tensor is an anira_tensor with names on it (one size, standard
     /// layout), so the C array reads as one of Tensor.
@@ -3280,8 +3283,8 @@ public:
     }
     /// One template per slot of the model's input list, State tensors included: the ENGINE side
     /// of the slot, the spec's dtype and the extents in the engine's order (the entry's layout
-    /// applied) at the pinned window, all-zero strides, ANIRA_DOMAIN_HOST, no memory (never
-    /// dereferenced). What EngineContext::inputs will carry, minus the data. A Tensor is an
+    /// applied) at the largest window a call runs, all-zero strides, ANIRA_DOMAIN_HOST, no memory
+    /// (never dereferenced). What EngineContext::inputs will carry, minus the data. A Tensor is an
     /// anira_tensor with names on it (one size, standard layout), so the C array reads as one
     /// of Tensor.
     std::span<const Tensor> inputs() const noexcept {

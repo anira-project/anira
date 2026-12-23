@@ -1124,11 +1124,11 @@ export class AniraBindings {
    * multiple of the quantum inside it, and a quantum above 1 on a spec without a window
    * (Static, State, a Buffer without a Time axis, a data-dependent Time axis). Under an
    * Async contract a job whose extent is off the grid is refused or padded by the job's
-   * pad option (anira_job_options_set_pad). A Hard contract pins one window per flexible
-   * Streamed tensor at prepare in this pre-release, and refuses a pinned window that is
-   * not a multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and
-   * the quantum): declare host blocks whose anchor hop lands on the grid, or a fixed
-   * window on it. A second call replaces the quantum.
+   * pad option (anira_job_options_set_pad). Under a Hard contract the quantum is part of
+   * the anchor hops of a Streamed tensor (the hops its window, the hop plus the overlap,
+   * is a multiple at), so every inference runs a legal window; quanta and time ratios
+   * that leave no anchor hop are ANIRA_ERROR_CONFIG naming the tensor. A second call
+   * replaces the quantum.
    *
    * @param spec The spec.
    * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default)
@@ -6170,8 +6170,8 @@ export class AniraBindings {
    * Creates a handler over a context from a pipeline, copying everything: the three
    * handles may be destroyed when the call returns. Validates the structure of every
    * variant and that each has the form of the first (the form rule of
-   * anira_pipeline_add_inference, on the configurations alone: a flexible window is
-   * compared as the smallest anchor hop pins it; anira_handler_prepare compares again
+   * anira_pipeline_add_inference, on the configurations alone, the range of anchor hops
+   * included, which depends on the model alone; anira_handler_prepare compares again
    * under the contract), walks the extensions on each model and its specs, checks the
    * named candidates against this build (a named candidate whose engine is not in the
    * build is ANIRA_ERROR_NOT_SUPPORTED, and so is an entry whose custom id no engine of
