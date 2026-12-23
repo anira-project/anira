@@ -133,8 +133,10 @@ public:
      * @return True if an inference operation was executed, false if no work was available
      *
      * @note This method is real-time safe once a thread's first call has made its first access to
-     *       the library's thread-local storage (ChunkMark::prime_this_thread()), and designed for
-     *       repeated calls in a high-frequency processing loop.
+     *       the library's thread-local storage (ChunkMark::prime_this_thread(); on glibc a call
+     *       may make such an access once more after the process loaded or unloaded another
+     *       library with thread-local storage), and designed for repeated calls in a
+     *       high-frequency processing loop.
      */
     bool execute();
 
