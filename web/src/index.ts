@@ -6,7 +6,6 @@
 // light entry @anira-project/anira/scope for a Worker's or a worklet's module).
 export * from './scope'
 export * from './Anira'
-export { consoleLogSink } from './log'
 export * from './Context'
 export * from './ModelConfig'
 export * from './ContractHandle'
