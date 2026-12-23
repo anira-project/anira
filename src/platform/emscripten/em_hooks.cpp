@@ -31,6 +31,7 @@
 #include "../../scheduler/InferenceThread.h"
 #include "../../utils/Backoff.h"
 #include "../../utils/Logger.h"
+#include "em_console.h"
 #include "em_worker.h"
 
 using anira::capi::translate_exception;
@@ -116,10 +117,14 @@ EM_JS(int,
           }
       });
 
-EM_JS(void, anira_em_js_log, (uintptr_t record), {
+// Hands a record to the registry of the scope that logs it (Registry.log, which writes it to the
+// scope's logSink, or drops it when the scope's module set that to null): 1 when the scope has a
+// registry, also when its log threw (reported), 0 when it has none.
+EM_JS(int, anira_em_js_log, (uintptr_t record), {
     try {
         var registry = globalThis[Symbol.for ('anira.registry')];
-        if (registry && registry.log) { registry.log(Module, record >>> 0); }
+        if (!registry || !registry.log) { return 0; }
+        registry.log(Module, record >>> 0);
     } catch (e) {
         var report = Module.aniraReportThrow;
         if (!report) {
@@ -142,6 +147,7 @@ EM_JS(void, anira_em_js_log, (uintptr_t record), {
         }
         report("the JavaScript log hook", e);
     }
+    return 1;
 });
 
 // The release of what the calling scope's JavaScript engines built per loaded model: the
@@ -421,8 +427,14 @@ void ANIRA_CALL engine_release(void* user_data) noexcept {
 
 // ---- the log sink ----
 
+// The hook holds the platform sink off on every thread (anira_em_set_log_hook), so a record of a
+// scope without a registry (a Worker whose module defined nothing, or that has no module; the
+// audio worklet without a JavaScript processor) goes to that thread's console here, as the
+// platform sink writes it: once, at its level.
 void ANIRA_CALL log_hook(const anira_log_record* record, void* /*user_data*/) {
-    anira_em_js_log(address(record));
+    if (record != nullptr && anira_em_js_log(address(record)) == 0) {
+        anira::em::write_console(*record);
+    }
 }
 
 // One registration per module: the instances share one memory and so the sink list.

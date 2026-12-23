@@ -149,12 +149,12 @@ export class Anira {
    * `anira::ContextConfig::log_sink`, set on the module rather than a context config (the sink
    * is the scope's registry, one per realm, called with a record object instead of the C
    * function and its `user_data`). Records an inference Worker or the audio worklet logs itself
-   * reach that scope's registry, whose sink is `consoleLogSink` unless the scope's module sets
-   * `scopeRegistry().logSink`: they reach that thread's console, never `onRecord` (a scope the
-   * package never ran in, a Worker of a context without a worker module, has no registry and
-   * drops them). While a sink is set it replaces the module's platform sink (the console by
-   * level) on every thread, so each record reaches the console once; `null` restores the
-   * platform sink.
+   * reach that thread's console, never `onRecord`: through the scope's registry if it has one,
+   * whose `logSink` is `consoleLogSink` unless the scope's module sets another (`null` drops
+   * them), and as the platform sink writes them if it has none (a Worker whose module defined
+   * nothing, or that has no module). While a sink is set it replaces the module's platform sink
+   * (the console by level) on every thread, so each record reaches the console once; `null`
+   * restores the platform sink.
    */
   setLogSink(onRecord: ((record: LogRecord) => void) | null = consoleLogSink): void {
     scopeRegistry().logSink = onRecord
