@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -2892,7 +2893,7 @@ TEST(LatencyCalculatorVarying, TheRealTimeFactorIsTheWorstWindows) {
                 brute =
                     std::max(brute, times.at(hop) * 8000.0 / (1000.0 * static_cast<double>(hop)));
             }
-            EXPECT_NEAR(LatencyCalculator::worst_hop_periods(derived, hard, times),
+            EXPECT_NEAR(LatencyCalculator::real_time_factor(derived, hard, times),
                         brute,
                         brute * 1e-12)
                 << "hops " << hops.m_first << " + i " << hops.m_step << (curve ? ", curve" : "");
@@ -2900,6 +2901,63 @@ TEST(LatencyCalculatorVarying, TheRealTimeFactorIsTheWorstWindows) {
     }
     const capi::Derived fixed = streams({512}, {512});
     const capi::HardContract hard = hard_contract(512.0, 48000.0, 1.0, 0.5);
-    EXPECT_EQ(LatencyCalculator::worst_hop_periods(fixed, hard, TimeEstimate::flat(5.0)),
+    EXPECT_EQ(LatencyCalculator::real_time_factor(fixed, hard, TimeEstimate::flat(5.0)),
               LatencyCalculator::hop_periods(fixed, hard, 5.0));
+}
+
+// Hybrid's driver share reads each window's estimate (D34): the driver thread runs one window of
+// each of a call's ceil(r / k) batches, which one unknown, so the share covers the ceil(r / k)
+// slowest of the call's windows at their estimates over any leftover (walked independently, over
+// every block of a range); at k = 1, the driver thread running every window, it is the inline
+// load.
+TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 2.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            for (const bool curve : {false, true}) {
+                const TimeEstimate times = load_estimate(derived, hard, curve);
+                for (const int64_t k : {1, 2, 3}) {
+                    SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                                 std::to_string(hops.m_step) + ", blocks " +
+                                 std::to_string(block_min) + " to " + std::to_string(block_max) +
+                                 (curve ? ", the curve" : ", the line") + ", k " +
+                                 std::to_string(k));
+                    double brute = 0.0;
+                    for (int64_t block = block_min; block <= block_max; ++block) {
+                        for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
+                            int64_t waiting = leftover + block;
+                            std::vector<double> windows;
+                            for (int64_t hop = hops.largest_at_or_below(waiting); hop > 0;
+                                 hop = hops.largest_at_or_below(waiting)) {
+                                waiting -= hop;
+                                windows.push_back(times.at(hop));
+                            }
+                            std::ranges::sort(windows, std::greater<>());
+                            const auto batches = static_cast<size_t>(
+                                (static_cast<int64_t>(windows.size()) + k - 1) / k);
+                            double driver = 0.0;
+                            for (size_t window = 0; window < batches; ++window) {
+                                driver += windows[window];
+                            }
+                            // A block of b samples at 8000 Hz lasts b / 8 ms.
+                            brute = std::max(brute, driver * 8.0 / static_cast<double>(block));
+                        }
+                    }
+                    const double share =
+                        LatencyCalculator::hybrid_driver_share(derived,
+                                                               hard,
+                                                               static_cast<uint32_t>(k),
+                                                               times,
+                                                               0.0);
+                    EXPECT_GE(share, brute * (1.0 - 1e-12));
+                }
+                EXPECT_DOUBLE_EQ(
+                    LatencyCalculator::hybrid_driver_share(derived, hard, 1, times, 0.0),
+                    LatencyCalculator::worst_inline_block(derived, hard, times).m_load);
+            }
+        }
+    }
 }

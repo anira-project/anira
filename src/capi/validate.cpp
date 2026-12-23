@@ -1262,6 +1262,13 @@ int64_t hop_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexce
     return steps * derived.m_follow_num;
 }
 
+const DerivedSpec* anchor_spec(const Derived& derived) noexcept {
+    if (!derived.m_has_anchor) { return nullptr; }
+    const std::vector<DerivedSpec>& side =
+        derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
+    return derived.m_anchor_index < side.size() ? &side[derived.m_anchor_index] : nullptr;
+}
+
 int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept {
     if (derived.m_follow_den <= 0) { return derived.m_window_used; }
     const int64_t hop = hop_at_anchor_hop(derived, anchor_hop);
@@ -1281,11 +1288,9 @@ int64_t held_by_call(int64_t smallest, int64_t brought) noexcept {
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept {
     const AnchorHops& hops = derived.m_anchor_hops;
     int64_t smallest = hops.m_first;
-    if (smallest == 0 && derived.m_has_anchor) {
+    if (const DerivedSpec* anchor = anchor_spec(derived); smallest == 0 && anchor != nullptr) {
         // No anchor hops: the anchor's own hop, 0 without a stream.
-        const std::vector<DerivedSpec>& side =
-            derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
-        if (derived.m_anchor_index < side.size()) { smallest = side[derived.m_anchor_index].m_hop; }
+        smallest = anchor->m_hop;
     }
     CallAnchorHops calls{.m_smallest = smallest, .m_largest = smallest};
     if (!hops.varies() || !(hard.m_host_block_max > 0.0)) { return calls; }

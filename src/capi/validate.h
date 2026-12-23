@@ -240,6 +240,11 @@ std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
 /// Its own hop (m_hop) for a tensor that keeps its own hop, and 0 for one without a stream.
 int64_t hop_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
 
+/// The anchor's derivation (Derived::m_anchor_is_input, m_anchor_index): the tensor whose Time
+/// axis is the model's clock; none for a model without an anchor (Derived::m_has_anchor) or an
+/// index its side does not hold. The one lookup of every reader of the anchor's facts.
+const DerivedSpec* anchor_spec(const Derived& derived) noexcept;
+
 /// The window a tensor that follows the anchor hop (DerivedSpec::m_follow_den above 0) runs at
 /// under the anchor hop `anchor_hop`: its hop there (hop_at_anchor_hop) plus its overlap, saturated
 /// at INT64_MAX. Its own window_used for a tensor that keeps its own hop.

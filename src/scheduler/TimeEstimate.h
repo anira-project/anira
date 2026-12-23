@@ -35,6 +35,10 @@
 
 namespace anira {
 
+namespace capi {
+struct CallAnchorHops;  // src/capi/validate.h
+}  // namespace capi
+
 class TimeEstimate {
 public:
     /// 0 for every window.
@@ -74,22 +78,19 @@ public:
     /**
      * @brief The largest time per anchor element a window takes, over the legal anchor hops
      *
-     * max over the hops h = first_hop + i * step up to last_hop of at(h + overlap) / h: an
-     * inference's time over the anchor elements its window advances the stream by. The worst
-     * real-time factor of a session whose calls vary in length is this times host_rate / 1000.
-     * Exact over the legal hops: the quotient is monotone, convex or concave in h, so the ends and
-     * the two legal hops around a concave quotient's top decide it.
+     * max over the legal anchor hops h a call runs (the smallest of `calls`, and every step up to
+     * its largest) of at(h + overlap) / h: an inference's time over the anchor elements its window
+     * advances the stream by, the anchor's window at h being h plus its overlap (the anchor follows
+     * its own hop, capi::window_at_anchor_hop). The worst real-time factor of a session whose calls
+     * vary in length is this times host_rate / 1000. Exact over the legal hops: the quotient is
+     * monotone, convex or concave in h, so the ends and the two legal hops around a concave
+     * quotient's top decide it.
      *
-     * @param first_hop The smallest legal anchor hop, at least 1
-     * @param step The step between two legal anchor hops; 0 for one hop
-     * @param last_hop The largest legal anchor hop a call runs
+     * @param calls The anchor hops the calls run (capi::call_anchor_hops); its smallest at least 1
      * @param overlap What the anchor's window holds beyond its hop
-     * @return The largest quotient; 0 for a first hop below 1
+     * @return The largest quotient; 0 for a smallest hop below 1
      */
-    double largest_per_hop(int64_t first_hop,
-                           int64_t step,
-                           int64_t last_hop,
-                           int64_t overlap) const noexcept;
+    double largest_per_hop(const capi::CallAnchorHops& calls, int64_t overlap) const noexcept;
 
     /// The same estimate with every figure times `multiplier` over `divisor`, in that order (as
     /// LatencyCalculator::hop_periods forms kappa, so that a flat figure scales to the same
@@ -98,6 +99,10 @@ public:
 
     /// Whether the estimate is the curve: the middle lay above the line beyond the tolerance.
     bool is_curve() const noexcept { return m_bow > 0.0; }
+
+    /// Whether the points span a range of windows (two windows, the smaller above 0); else the
+    /// estimate is one figure for every window, m_high's.
+    bool spans_windows() const noexcept;
 
     /// The warm-up's stability tolerance a middle point measured at `middle_ms` must lie above the
     /// line by for the curve: max(20 % of it, one clock step), in ms.

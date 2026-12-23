@@ -2100,7 +2100,7 @@ void set_measured_points(anira_plan_info& info, const anira::MeasuredPoints& poi
 // ANIRA_HOOK_SOURCE_NONE for a figure measured without the hooks, whose two times are 0); the
 // measured points (set_measured_points); the real-time factor of the plan's inference time (the
 // measurement, else the row's budget) over the anchor's hop period, the worst over the windows
-// the calls run where they vary in length (LatencyCalculator::worst_hop_periods over the
+// the calls run where they vary in length (LatencyCalculator::real_time_factor over the
 // estimate, estimate_of: the latency model's kappa), the session's parallel inferences and the
 // verdict (UNMEASURED without a measurement; under inline execution the inline load against the
 // resolved driver ratio, inline_verdict_of; under hybrid execution hybrid_verdict_of, with the
@@ -2123,9 +2123,9 @@ void set_real_time(anira_plan_info& info,
         info.hook_source = ANIRA_HOOK_SOURCE_NONE;
         set_measured_points(info, anira::MeasuredPoints{});
         info.rt_factor =
-            anira::LatencyCalculator::worst_hop_periods(derived,
-                                                        hard,
-                                                        anira::TimeEstimate::flat(info.budget_ms));
+            anira::LatencyCalculator::real_time_factor(derived,
+                                                       hard,
+                                                       anira::TimeEstimate::flat(info.budget_ms));
         info.rt_verdict = ANIRA_RT_UNMEASURED;
         return;
     }
@@ -2142,7 +2142,7 @@ void set_real_time(anira_plan_info& info,
     info.hook_source = static_cast<uint32_t>(hook_source);
     set_measured_points(info, figure->m_points);
     const anira::TimeEstimate times = estimate_of(*figure);
-    info.rt_factor = anira::LatencyCalculator::worst_hop_periods(derived, hard, times);
+    info.rt_factor = anira::LatencyCalculator::real_time_factor(derived, hard, times);
     // Inline: the inline load against the driver ratio. Hybrid: the worse of a worker's verdict
     // of its k parallel inferences (rt_parallel) and the driver thread's share against the ratio.
     switch (hard.m_execution) {
@@ -3196,7 +3196,7 @@ AutoLoad auto_load_of(const std::string& plan,
         // One figure, or where the calls vary in length the estimate at the two ends.
         const anira::MeasuredPoints& points = times.points();
         std::array<char, 96> time{};
-        if (points.m_low.m_window > 0 && points.m_high.m_window > points.m_low.m_window) {
+        if (times.spans_windows()) {
             static_cast<void>(std::snprintf(time.data(),
                                             time.size(),
                                             "%.3f ms per inference at the smallest window to "

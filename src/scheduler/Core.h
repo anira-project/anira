@@ -1374,15 +1374,15 @@ private:
                                     SessionElement::ThreadSafeStruct& chunk) noexcept;
 
     /**
-     * @brief One pass of warm_up_plan() at one window length: inferences of the plan at the
+     * @brief One pass of warm_up_plan(): inferences of the plan at the one window length of the
      * anchor hop @p anchor_hop until the contract's warm-up stops (WarmupEstimator)
      *
      * @return What the pass measured; its points are the caller's to set
      * @throws StatusError as warm_up_plan()
      */
-    static WarmupFigure warm_up_window(const std::shared_ptr<SessionElement>& session,
-                                       uint32_t plan,
-                                       int64_t anchor_hop);
+    static WarmupFigure warm_up_pass(const std::shared_ptr<SessionElement>& session,
+                                     uint32_t plan,
+                                     int64_t anchor_hop);
 
     /**
      * @brief One inference of warm_up_plan(): a free struct stamped with the plan and shaped for

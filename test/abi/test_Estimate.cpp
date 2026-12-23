@@ -14,21 +14,28 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <ratio>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "../support/log_record_collector.h"
+#include "capi/validate.h"  // IWYU pragma: keep (capi::CallAnchorHops, which largest_per_hop takes)
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
+#include "scheduler/SessionElement.h"
 #include "scheduler/TimeEstimate.h"
 
 namespace {
@@ -39,11 +46,14 @@ using anira::TensorSpec;
 
 // ---- the synthetic engines ---------------------------------------------------------------------
 
-/// A synthetic engine's time per call, a + b L + c L^2 ms over the call's Time extent L.
+/// A synthetic engine's time per call, a + b L + c L^2 ms over the call's Time extent L; at the
+/// window `m_erratic_window` (0: none) every second call takes ten times as long, so that no
+/// pass at that window settles.
 struct EngineTime {
     double m_a = 0.0;
     double m_b = 0.0;
     double m_c = 0.0;
+    int64_t m_erratic_window = 0;
 
     double at(int64_t window) const noexcept {
         const auto l = static_cast<double>(window);
@@ -61,19 +71,36 @@ constexpr double k_rate = 48000.0;
 
 /// An overhead plus a cost per element: 0.2 ms and 0.4 us per element.
 constexpr EngineTime k_linear{.m_a = 0.2, .m_b = 0.0004};
-/// Concave and rising to a flat top at the largest window (2 ms there, 0.11 ms at the smallest):
-/// the middle lies about a third of its time above the line.
-constexpr double k_bow = 1.95 / (4128.0 * 4128.0);
-constexpr EngineTime k_sublinear{.m_a = 0.05, .m_b = 2.0 * 4128.0 * k_bow, .m_c = -k_bow};
+/// Concave, its time per element falling as the window grows: 0.05 ms + c (2 t L - L^2), its top
+/// of 2 ms at t, four fifths into the range (0.13 ms at the smallest window, 1.88 ms at the
+/// largest): the middle lies two fifths of its time above the line, twice the tolerance.
+constexpr EngineTime parabola_topped_at(double top) noexcept {
+    const double bow = 1.95 / (top * top);
+    return {.m_a = 0.05, .m_b = 2.0 * top * bow, .m_c = -bow};
+}
+constexpr EngineTime k_sublinear = parabola_topped_at(0.8 * 4128.0);
+/// The same shape topped three fifths into the range, well above the largest window's time: the
+/// curve's peak lies between the ends.
+constexpr EngineTime k_humped = parabola_topped_at(0.6 * 4128.0);
 /// Convex: its middle lies well below the line.
 constexpr EngineTime k_convex{.m_a = 0.1, .m_b = 0.0001, .m_c = 8e-8};
-/// The plugin case: 0.05 ms and 2 us per element, on windows from 32.
+/// The plugin case: 0.05 ms and 2 us per element, on windows from 32; and one with an overhead of
+/// 0.5 ms, which no block of 32 (0.67 ms) carries below the driver ratio.
 constexpr EngineTime k_plugin{.m_a = 0.05, .m_b = 0.002};
+constexpr EngineTime k_slow_plugin{.m_a = 0.5, .m_b = 0.002};
+/// The line, erratic at the smallest window.
+constexpr EngineTime k_erratic{.m_a = 0.2, .m_b = 0.0004, .m_erratic_window = 64};
 
 constexpr const char* k_linear_id = "test.estimate_linear";
 constexpr const char* k_sublinear_id = "test.estimate_sublinear";
 constexpr const char* k_convex_id = "test.estimate_convex";
 constexpr const char* k_plugin_id = "test.estimate_plugin";
+constexpr const char* k_slow_plugin_id = "test.estimate_slow_plugin";
+constexpr const char* k_humped_id = "test.estimate_humped";
+constexpr const char* k_erratic_id = "test.estimate_erratic";
+
+/// The calls of the erratic engine at its erratic window.
+std::atomic<uint64_t> g_erratic_calls{0};
 
 /// The timed engine: the call's time by its EngineTime (user_data), spun, then the pass-through.
 anira_status ANIRA_CALL timed_process(const anira_engine_ctx* ctx,
@@ -81,9 +108,14 @@ anira_status ANIRA_CALL timed_process(const anira_engine_ctx* ctx,
                                       void* user_data) noexcept {
     const auto& time = *static_cast<const EngineTime*>(user_data);
     const auto window = static_cast<int64_t>(anira_test::elements_of(ctx->inputs[0]));
-    const auto until = std::chrono::steady_clock::now() +
-                       std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::duration<double, std::milli>(time.at(window)));
+    double ms = time.at(window);
+    if (window == time.m_erratic_window &&
+        g_erratic_calls.fetch_add(1, std::memory_order_relaxed) % 2 == 1) {
+        ms *= 10.0;
+    }
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::duration<double, std::milli>(ms));
     while (std::chrono::steady_clock::now() < until) {}
     return anira_test::passthrough(*ctx);
 }
@@ -140,13 +172,14 @@ ModelConfig model_of(std::span<const char* const> ids,
     return model;
 }
 
-/// A pipeline over the timed engines of `ids` (their times `times`, in that order) and `model`,
-/// and a handler over it on `context`.
+/// A pipeline over the timed engines of `ids` (their times `times`, in that order), `model` and
+/// the processors of `processors`, and a handler over it on `context`.
 struct Rig {
     Rig(const anira_test::Context& context,
         std::span<const char* const> ids,
         std::span<const EngineTime* const> times,
-        const ModelConfig& model) {
+        const ModelConfig& model,
+        std::span<const anira_processor_desc> processors = {}) {
         EXPECT_EQ(anira_pipeline_create(&m_pipeline, &m_err), ANIRA_OK) << m_err.message;
         for (size_t engine = 0; engine < ids.size(); ++engine) {
             const anira_engine_desc desc = timed_desc(*times[engine]);
@@ -167,6 +200,10 @@ struct Rig {
                                                &m_err),
                   ANIRA_OK)
             << m_err.message;
+        for (const anira_processor_desc& processor : processors) {
+            EXPECT_EQ(anira_pipeline_add_processor(m_pipeline, &processor, &m_err), ANIRA_OK)
+                << m_err.message;
+        }
         EXPECT_EQ(anira_handler_create(context.m_context, m_pipeline, &m_handler, &m_err), ANIRA_OK)
             << m_err.message;
     }
@@ -270,10 +307,20 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
         EXPECT_GE(row.warmup_iterations, 12U) << "three passes of four inferences at least";
         const anira::TimeEstimate estimate = estimate_of(row);
         EXPECT_DOUBLE_EQ(row.rt_factor,
-                         estimate.largest_per_hop(k_low, k_quantum, k_high, 0) * k_rate / 1000.0)
+                         estimate.largest_per_hop(
+                             {.m_smallest = k_low, .m_step = k_quantum, .m_largest = k_high},
+                             0) *
+                             k_rate / 1000.0)
             << "the worst window's time per hop period";
         expect_never_below(row, time);
     }
+    // The session is sized for the slowest plan's slowest window: the largest its estimate gives
+    // any window a call runs.
+    double slowest_ms = 0.0;
+    for (const anira_plan_info& row : rows) {
+        slowest_ms = std::max(slowest_ms, estimate_of(row).peak());
+    }
+    EXPECT_EQ(anira_test::session_of(rig.m_handler)->hard_stream().m_budget_ms, slowest_ms);
     EXPECT_FALSE(estimate_of(rows[0]).is_curve()) << "linear: the line";
     EXPECT_TRUE(estimate_of(rows[1]).is_curve()) << "sublinear: the curve";
     EXPECT_FALSE(estimate_of(rows[2]).is_curve()) << "convex: the line";
@@ -467,4 +514,174 @@ TEST(AbiEstimate, InlineFitsEachBlockByItsWindowsEstimates) {
         EXPECT_EQ(anira_handler_get_execution(rig.m_handler), ANIRA_EXECUTION_INLINE);
         EXPECT_EQ(rig.rows()[0].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
     }
+}
+
+// A FIXED n figure of a flexible window ran n inferences per length (3n in all) and answers a later
+// FIXED m by that n: a FIXED 5 prepare measures again where a FIXED 3 one stored the model's
+// figure (its 9 inferences notwithstanding), and a FIXED 2 one reuses the FIXED 5 figure.
+TEST(AbiEstimate, AFixedFigureAnswersByThePassesOwnCount) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2);
+    constexpr std::array<const char*, 1> k_ids{k_linear_id};
+    constexpr std::array<const EngineTime*, 1> k_times{&k_linear};
+    const ModelConfig model = model_of(k_ids, k_low, k_quantum);
+    const auto prepare_fixed = [&](uint32_t iterations) {
+        Rig rig(context, k_ids, k_times, model);
+        ContractHandle contract = measured_contract(32.0, 4096.0, 0.0, ANIRA_EXECUTION_WORKER);
+        contract.hard_warmup(ANIRA_WARMUP_FIXED, iterations);
+        EXPECT_EQ(rig.prepare(contract), ANIRA_OK) << rig.m_err.message;
+        const std::vector<anira_plan_info> rows = rig.rows();
+        EXPECT_EQ(rows.size(), 1U);
+        const anira_plan_info none = ANIRA_PLAN_INFO_INIT;
+        return rows.empty() ? none : rows[0];
+    };
+    const anira_plan_info three = prepare_fixed(3);
+    EXPECT_EQ(three.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_FIXED));
+    EXPECT_EQ(three.warmup_iterations, 9U) << "three passes of 3";
+    const anira_plan_info five = prepare_fixed(5);
+    EXPECT_EQ(five.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_FIXED))
+        << "a FIXED 3 figure does not answer FIXED 5";
+    EXPECT_EQ(five.warmup_iterations, 15U);
+    const anira_plan_info two = prepare_fixed(2);
+    EXPECT_EQ(two.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    EXPECT_EQ(two.warmup_iterations, 15U) << "the stored measurement's inferences";
+}
+
+// A pass that does not settle makes the figure CAPPED, whichever length it measured: an engine
+// erratic at the smallest window alone (every second call ten times as long) caps that pass at 32
+// inferences while the other two settle; the row counts every pass, and the Warning says the
+// inferences are those of the measured lengths and the times the largest window's.
+TEST(AbiEstimate, OneUnsettledLengthCapsTheFigure) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 1> k_ids{k_erratic_id};
+    constexpr std::array<const EngineTime*, 1> k_times{&k_erratic};
+    Rig rig(context, k_ids, k_times, model_of(k_ids, k_low, k_quantum));
+    ASSERT_EQ(rig.prepare(measured_contract(32.0, 4096.0, 0.0, ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << rig.m_err.message;
+    const std::vector<anira_plan_info> rows = rig.rows();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_CAPPED));
+    EXPECT_GE(rows[0].warmup_iterations, 32U + 4U + 4U);
+    EXPECT_GE(rows[0].measured_low_ms, 10.0 * k_erratic.at(k_low)) << "the slow calls' maximum";
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "over the measured window lengths; the largest window's",
+                                        "native"),
+              1U);
+#endif
+}
+
+// A plan anira_handler_add_variant brings measures the engine alone (its pass calls no
+// processor) and adds the hooks' estimate of the last prepare to every measured point, as to
+// measured_ms: each point is at least the engine's time there plus the two hooks' times the row
+// reports, and the largest window's is measured_ms. The added variant runs on another engine, the
+// convex one, whose model has no figure yet (one with the hooks would be reused as it is).
+TEST(AbiEstimate, AnAddedPlansPointsCarryTheHooksEstimate) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2);
+    constexpr std::array<const char*, 2> k_ids{k_linear_id, k_convex_id};
+    constexpr std::array<const EngineTime*, 2> k_times{&k_linear, &k_convex};
+    constexpr std::array<const char*, 1> k_first{k_linear_id};
+    constexpr std::array<const char*, 1> k_added{k_convex_id};
+    const std::array<anira_processor_desc, 1> processor{anira_test::spinning_processor()};
+    Rig rig(context, k_ids, k_times, model_of(k_first, k_low, k_quantum), processor);
+    ContractHandle contract = measured_contract(32.0, 4096.0, 0.0, ANIRA_EXECUTION_WORKER);
+    contract.hard_warmup(ANIRA_WARMUP_FIXED, 4);
+    ASSERT_EQ(rig.prepare(contract), ANIRA_OK) << rig.m_err.message;
+    const ModelConfig added_model = model_of(k_added, k_low, k_quantum);
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.m_handler, added_model.native(), &index, &err),
+              ANIRA_OK)
+        << err.message;
+    const std::vector<anira_plan_info> rows = rig.rows();
+    ASSERT_EQ(rows.size(), 2U);
+    const anira_plan_info& added = rows[1];
+    ASSERT_EQ(added.hook_source, static_cast<uint32_t>(ANIRA_HOOK_SOURCE_ESTIMATED));
+    const double hooks_ms = added.before_inference_ms + added.after_inference_ms;
+    EXPECT_GE(hooks_ms,
+              static_cast<double>(anira_test::k_spin_before_ms + anira_test::k_spin_after_ms));
+    EXPECT_EQ(added.measured_mid_window, k_mid);
+    EXPECT_GE(added.measured_low_ms, k_convex.at(k_low) + hooks_ms);
+    EXPECT_GE(added.measured_mid_ms, k_convex.at(k_mid) + hooks_ms);
+    EXPECT_GE(added.measured_high_ms, k_convex.at(k_high) + hooks_ms);
+    EXPECT_EQ(added.measured_high_ms, added.measured_ms);
+}
+
+// Where the curve peaks between the ends, the session is sized for that peak, above the largest
+// window's figure (budget_ms); an explicit budget between the two is below what the plan needs, so
+// the prepare warns, naming the peak, and so does a variant added beside that stream.
+TEST(AbiEstimate, TheCurvesPeakBetweenTheEndsSizesTheSessionAndTheWarnings) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 1> k_ids{k_humped_id};
+    constexpr std::array<const EngineTime*, 1> k_times{&k_humped};
+    const ModelConfig model = model_of(k_ids, k_low, k_quantum);
+    Rig rig(context, k_ids, k_times, model);
+    ASSERT_EQ(rig.prepare(measured_contract(32.0, 4096.0, 0.0, ANIRA_EXECUTION_WORKER)), ANIRA_OK)
+        << rig.m_err.message;
+    const anira_plan_info measured = rig.rows()[0];
+    const anira::TimeEstimate estimate = estimate_of(measured);
+    ASSERT_TRUE(estimate.is_curve());
+    const double peak_ms = estimate.peak();
+    ASSERT_GT(peak_ms, measured.measured_high_ms * 1.05) << "the curve peaks between the ends";
+    EXPECT_EQ(measured.budget_ms, measured.measured_high_ms);
+    EXPECT_EQ(anira_test::session_of(rig.m_handler)->hard_stream().m_budget_ms, peak_ms);
+
+    // An explicit budget between the largest window's figure and the peak (the figure is
+    // reused): the plan's slowest window is above it.
+    const double between_ms = (measured.measured_high_ms + peak_ms) / 2.0;
+    anira::Hard hard{.host_block_min = 32.0,
+                     .host_block_max = 4096.0,
+                     .host_rate = k_rate,
+                     .budget = std::chrono::duration<double, std::milli>(between_ms)};
+    hard.execution = ANIRA_EXECUTION_WORKER;
+    ASSERT_EQ(rig.prepare(ContractHandle(hard)), ANIRA_OK) << rig.m_err.message;
+    ASSERT_EQ(rig.rows()[0].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    uint32_t index = 99;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_handler_add_variant(rig.m_handler, model.native(), &index, &err), ANIRA_OK)
+        << err.message;
+#ifdef ENABLE_LOGGING
+    std::array<char, 32> peak{};
+    static_cast<void>(std::snprintf(peak.data(), peak.size(), "%.3f", peak_ms));
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        ("measured " + std::string(peak.data()) +
+                                         " ms per inference, above the explicit budget")
+                                            .c_str(),
+                                        "native"),
+              1U);
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        ("needs " + std::string(peak.data()) +
+                                         " ms per inference, the stream is sized for")
+                                            .c_str(),
+                                        "native"),
+              1U);
+#endif
+}
+
+// Auto's inline build reads each window's estimate too, and where it does not fit, its record
+// names the estimate at the two ends: an overhead of 0.5 ms leaves a block of 32 (0.67 ms) above
+// the driver ratio, and the handler runs worker.
+TEST(AbiEstimate, AutosRecordNamesTheEstimateAtTheTwoEnds) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 1> k_ids{k_slow_plugin_id};
+    constexpr std::array<const EngineTime*, 1> k_times{&k_slow_plugin};
+    Rig rig(context, k_ids, k_times, model_of(k_ids, 32, 0));
+    ASSERT_EQ(rig.prepare(measured_contract(32.0, 512.0, 32.0, ANIRA_EXECUTION_AUTO)), ANIRA_OK)
+        << rig.m_err.message;
+    EXPECT_EQ(anira_handler_get_execution(rig.m_handler), ANIRA_EXECUTION_WORKER);
+#ifdef ENABLE_LOGGING
+    const anira_test::RecordCollector::Record record =
+        anira_test::find_record(collector, "execution auto resolves to worker", "native");
+    EXPECT_NE(record.m_message.find("ms per inference at the smallest window to "),
+              std::string::npos)
+        << record.m_message;
+    EXPECT_NE(record.m_message.find(" ms at the largest)"), std::string::npos) << record.m_message;
+#endif
 }

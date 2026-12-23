@@ -2267,19 +2267,14 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
     // nearest their middle behind it. Each is the anchor's window at its anchor hop, the unit the
     // estimate and the plan row count in.
     const capi::CallAnchorHops& calls = session->hard_stream().m_call_hops;
-    const capi::Derived& derived = session->m_derived;
-    const std::vector<capi::DerivedSpec>& anchor_side =
-        derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
-    const capi::DerivedSpec* const anchor = derived.m_anchor_index < anchor_side.size()
-                                                ? &anchor_side[derived.m_anchor_index]
-                                                : nullptr;
+    const capi::DerivedSpec* const anchor = capi::anchor_spec(session->m_derived);
     const auto point_at = [anchor](int64_t anchor_hop, const WarmupFigure& pass) {
         return MeasuredPoint{.m_window = anchor != nullptr
                                              ? capi::window_at_anchor_hop(*anchor, anchor_hop)
                                              : anchor_hop,
                              .m_ms = pass.m_measured_ms};
     };
-    WarmupFigure figure = warm_up_window(session, plan, calls.m_largest);
+    WarmupFigure figure = warm_up_pass(session, plan, calls.m_largest);
     figure.m_points.m_high = point_at(calls.m_largest, figure);
     figure.m_points.m_low = figure.m_points.m_high;
     if (!calls.varies()) { return figure; }
@@ -2291,20 +2286,20 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
             figure.m_outcome = ANIRA_WARMUP_OUTCOME_CAPPED;
         }
     };
-    const WarmupFigure smallest = warm_up_window(session, plan, calls.m_smallest);
+    const WarmupFigure smallest = warm_up_pass(session, plan, calls.m_smallest);
     add_pass(smallest);
     figure.m_points.m_low = point_at(calls.m_smallest, smallest);
     if (const int64_t middle = calls.middle_hop(); middle != 0) {
-        const WarmupFigure between = warm_up_window(session, plan, middle);
+        const WarmupFigure between = warm_up_pass(session, plan, middle);
         add_pass(between);
         figure.m_points.m_mid = point_at(middle, between);
     }
     return figure;
 }
 
-WarmupFigure Core::warm_up_window(const std::shared_ptr<SessionElement>& session,
-                                  uint32_t plan,
-                                  int64_t anchor_hop) {
+WarmupFigure Core::warm_up_pass(const std::shared_ptr<SessionElement>& session,
+                                uint32_t plan,
+                                int64_t anchor_hop) {
     const capi::HardContract& hard = session->hard_stream().m_contract;
     WarmupEstimator estimator(hard.m_warmup, hard.m_warmup_iterations, clock_step_ns());
     while (!estimator.done()) { estimator.add(warm_up_inference(session, plan, anchor_hop)); }

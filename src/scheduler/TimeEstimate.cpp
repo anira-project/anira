@@ -6,6 +6,7 @@
 #include <limits>
 #include <utility>
 
+#include "../capi/validate.h"
 #include "Warmup.h"
 
 namespace anira {
@@ -13,11 +14,6 @@ namespace anira {
 namespace {
 
 constexpr double k_ns_per_ms = 1e6;
-
-/// Whether the points span a range: two windows, the smaller above 0.
-bool spans_a_range(const MeasuredPoints& points) noexcept {
-    return points.m_low.m_window > 0 && points.m_high.m_window > points.m_low.m_window;
-}
 
 }  // namespace
 
@@ -31,7 +27,7 @@ TimeEstimate TimeEstimate::flat(double figure) noexcept {
 TimeEstimate TimeEstimate::through(const MeasuredPoints& points) noexcept {
     TimeEstimate estimate;
     estimate.m_points = points;
-    if (!spans_a_range(points)) { return estimate; }
+    if (!estimate.spans_windows()) { return estimate; }
     const MeasuredPoint& low = points.m_low;
     const MeasuredPoint& high = points.m_high;
     estimate.m_slope = (high.m_ms - low.m_ms) / static_cast<double>(high.m_window - low.m_window);
@@ -48,6 +44,10 @@ TimeEstimate TimeEstimate::through(const MeasuredPoints& points) noexcept {
     return estimate;
 }
 
+bool TimeEstimate::spans_windows() const noexcept {
+    return m_points.m_low.m_window > 0 && m_points.m_high.m_window > m_points.m_low.m_window;
+}
+
 double TimeEstimate::tolerance(double middle_ms) noexcept {
     return std::max(WarmupEstimator::k_spread * middle_ms,
                     static_cast<double>(clock_step_ns()) / k_ns_per_ms);
@@ -61,13 +61,13 @@ double TimeEstimate::value(double window) const noexcept {
 }
 
 double TimeEstimate::at(int64_t window) const noexcept {
-    if (!spans_a_range(m_points)) { return m_points.m_high.m_ms; }
+    if (!spans_windows()) { return m_points.m_high.m_ms; }
     const int64_t inside = std::clamp(window, m_points.m_low.m_window, m_points.m_high.m_window);
     return value(static_cast<double>(inside));
 }
 
 double TimeEstimate::peak(int64_t from, int64_t to) const noexcept {
-    if (!spans_a_range(m_points)) { return m_points.m_high.m_ms; }
+    if (!spans_windows()) { return m_points.m_high.m_ms; }
     if (from > to) { std::swap(from, to); }
     from = std::clamp(from, m_points.m_low.m_window, m_points.m_high.m_window);
     to = std::clamp(to, m_points.m_low.m_window, m_points.m_high.m_window);
@@ -89,10 +89,11 @@ double TimeEstimate::peak() const noexcept {
     return peak(m_points.m_low.m_window, m_points.m_high.m_window);
 }
 
-double TimeEstimate::largest_per_hop(int64_t first_hop,
-                                     int64_t step,
-                                     int64_t last_hop,
+double TimeEstimate::largest_per_hop(const capi::CallAnchorHops& calls,
                                      int64_t overlap) const noexcept {
+    const int64_t first_hop = calls.m_smallest;
+    const int64_t step = calls.varies() ? calls.m_step : 0;
+    const int64_t last_hop = calls.m_largest;
     if (first_hop < 1) { return 0.0; }
     const auto quotient = [this, overlap](int64_t hop) {
         const int64_t window = hop > std::numeric_limits<int64_t>::max() - overlap
@@ -104,7 +105,7 @@ double TimeEstimate::largest_per_hop(int64_t first_hop,
     if (step <= 0 || last_hop <= first_hop) { return largest; }
     const int64_t last_legal = first_hop + ((last_hop - first_hop) / step * step);
     largest = std::max(largest, quotient(last_legal));
-    if (!(m_bow > 0.0) || !spans_a_range(m_points)) { return largest; }
+    if (!(m_bow > 0.0) || !spans_windows()) { return largest; }
     // In the hop h, with u = h + overlap - low the distance of its window from the smallest:
     // T = low_ms + (slope + bow D) u - bow u^2 = A + B h - bow h^2, so T / h = A / h + B - bow h,
     // concave where A < 0 with its top at h = sqrt(-A / bow), else convex (the ends decide).

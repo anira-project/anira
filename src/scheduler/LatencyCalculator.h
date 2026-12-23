@@ -461,9 +461,9 @@ public:
      * @param times The plan's estimate, in ms
      * @return The factor; 0 for an anchor without a stream
      */
-    static double worst_hop_periods(const capi::Derived& derived,
-                                    const capi::HardContract& hard,
-                                    const TimeEstimate& times);
+    static double real_time_factor(const capi::Derived& derived,
+                                   const capi::HardContract& hard,
+                                   const TimeEstimate& times);
 
     /**
      * @brief The most inferences one call of the contract runs: the hops it completes,

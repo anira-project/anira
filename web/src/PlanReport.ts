@@ -156,7 +156,8 @@ export type PlanInfo = {
    * one window, which `measuredHighWindow` repeats; 0 without a measurement. Every window's
    * inference time is estimated from the measured points: the line through the low and the high
    * point, or where the middle point lies above it by more than the warm-up's stability tolerance
-   * (20 % of `measuredMidMs`) the parabola through all three, only inside [`measuredLowWindow`,
+   * (20 % of `measuredMidMs`, at least one step of the clock) the parabola through all three, only
+   * inside [`measuredLowWindow`,
    * `measuredHighWindow`]. The prepare's log says which.
    */
   measuredLowWindow: number
@@ -312,6 +313,10 @@ const PLAN_SLOT = {
   hop: 72,
 }
 const PLAN_EXT = { size: 20, index: 4, host: 8, kind: 12, consumer: 16 }
+
+/** An int64_t field of a row, as a number (every one a row holds is far below 2^53). */
+const i64 = (m: AniraBindings['module'], row: number, offset: number) =>
+  Number(heap(m).HEAP64[(row + offset) >>> 3])
 // anira_plan_query and the anira_backend_id it holds at 8.
 const PLAN_QUERY = { size: 28, variant: 4, backend: 8 }
 const BACKEND_ID = { size: 20, engine: 4, provider: 8, engineId: 12, providerId: 16 }
@@ -374,8 +379,6 @@ export class PlanReport {
    * (`ANIRA_PLAN_READY` for every plan that runs). A prepare numbers the plans anew.
    */
   plans(): PlanInfo[] {
-    const i64 = (m: AniraBindings['module'], row: number, offset: number) =>
-      Number(heap(m).HEAP64[(row + offset) >>> 3])
     return this.rows(
       PLAN_INFO.size,
       (count, out) =>
@@ -417,8 +420,6 @@ export class PlanReport {
   slots(plan: number, inputs: boolean): PlanSlot[] {
     const u32 = (m: AniraBindings['module'], row: number, offset: number) =>
       heap(m).HEAPU32[(row + offset) >>> 2]
-    const i64 = (m: AniraBindings['module'], row: number, offset: number) =>
-      Number(heap(m).HEAP64[(row + offset) >>> 3])
     return this.rows(
       PLAN_SLOT.size,
       (count, out) =>

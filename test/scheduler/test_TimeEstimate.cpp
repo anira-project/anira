@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "capi/validate.h"  // IWYU pragma: keep (capi::CallAnchorHops, which largest_per_hop takes)
 #include "gtest/gtest.h"
 #include "scheduler/TimeEstimate.h"
 #include "scheduler/Warmup.h"
@@ -154,7 +155,7 @@ TEST(TimeEstimate, OnePointIsOneFigureForEveryWindow) {
         EXPECT_EQ(estimate.at(512), 1.5);
         EXPECT_EQ(estimate.at(100000), 1.5);
         EXPECT_EQ(estimate.peak(), 1.5);
-        EXPECT_EQ(estimate.largest_per_hop(512, 0, 512, 0), 1.5 / 512.0);
+        EXPECT_EQ(estimate.largest_per_hop({.m_smallest = 512, .m_largest = 512}, 0), 1.5 / 512.0);
     }
     EXPECT_EQ(TimeEstimate().at(64), 0.0) << "no measurement: nothing";
     // A middle outside the range is no middle.
@@ -222,7 +223,10 @@ TEST(TimeEstimate, TheLargestTimePerHopIsTheBruteForcesOverTheLegalHops) {
                         at = hop;
                     }
                 }
-                EXPECT_DOUBLE_EQ(estimate.largest_per_hop(k_low, step, k_high, overlap), brute)
+                EXPECT_DOUBLE_EQ(estimate.largest_per_hop(
+                                     {.m_smallest = k_low, .m_step = step, .m_largest = k_high},
+                                     overlap),
+                                 brute)
                     << name << ", overlap " << overlap << ", step " << step << ", at hop " << at;
                 if (name == "steep") {
                     EXPECT_GT(at, k_low) << "the quotient peaks between the ends";
