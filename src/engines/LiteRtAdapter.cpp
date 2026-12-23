@@ -622,7 +622,8 @@ private:
     /// Whether an input was planned again since the outputs' counts were last read (a read that
     /// threw, or a later slot's refusal, leaves it set for the next call); and since a run's own
     /// counts were last read after it (a run-sized output's count before a run is the last
-    /// run's until then: a call refused before its run leaves it set too).
+    /// run's until then: a call refused before its run leaves it set too; the warm-up's runs at
+    /// the template clear it).
     bool m_output_plan_stale = false;
     bool m_run_sized_stale = false;
     std::array<int, LITERT_TENSOR_MAX_RANK> m_resize_dims{};  ///< a resize's extents
@@ -927,7 +928,9 @@ void Instance::warm_up(uint32_t iterations) {
                                             m_output_buffers.data()),
                      "LiteRtRunCompiledModel (warm-up)");
     }
+    // The counts the template's runs made, the current plan's: nothing stale for a first call.
     read_output_plan(/*update_allocation=*/false);
+    m_run_sized_stale = false;
     // A record whose calls vary in length: the smallest extents too, through the process path,
     // so that a model that cannot run them fails at load and not at its first short call;
     // nothing kept over the warm-up's scratch outlives it.
@@ -1102,9 +1105,7 @@ public:
         }
         edge.m_class = std::max(edge.m_class, ANIRA_EDGE_COPY);
         edge.m_moved_by |= ANIRA_MOVER_ANIRA;
-        edge.m_reason =
-            "litert: the runtime sizes the output in the run, so a call below the template's "
-            "count lands in the template's managed buffer";
+        edge.m_reason = m_run_sized_reason.c_str();
         return edge;
     }
 
@@ -1153,6 +1154,15 @@ protected:
             m_output_in_place[slot] =
                 !(probe->run_sized_outputs()[slot] && model.m_outputs[slot].time_varies());
         }
+        // The copy's reason, and off the host path the provider's beside it (its readback).
+        m_run_sized_reason =
+            "litert: the runtime sizes the output in the run, so a call below the template's "
+            "count lands in the template's managed buffer";
+        const SlotEdge device = provider_edge(false);
+        if (device.m_reason != nullptr) {
+            m_run_sized_reason += "; ";
+            m_run_sized_reason += device.m_reason;
+        }
         set_bindings(bindings_of(m_input_bindings, m_output_bindings));
         adopt(std::move(probe));
     }
@@ -1169,6 +1179,7 @@ private:
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
     std::vector<bool> m_output_in_place;  ///< per output slot: bound in place at every call
+    std::string m_run_sized_reason;       ///< the COPY row's reason of a run-sized output
 };
 
 }  // namespace
