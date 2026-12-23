@@ -861,10 +861,10 @@ public:
     }
     /// Streamed, or Buffer with a Time axis: the legal windows are the multiples of `quantum`
     /// inside the window, its ends need not be (anira_tensor_spec_set_window_quantum); 0, the
-    /// default, declares none. A window without a multiple, and a quantum on a tensor without a
-    /// window, are ANIRA_ERROR_CONFIG when the model is validated; so, in this pre-release, is a
-    /// window a Hard contract pins off the grid. @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for
-    /// a negative quantum.
+    /// default, declares none, and 1 means the same. A window without a multiple, and a quantum
+    /// above 1 on a tensor without a window, are ANIRA_ERROR_CONFIG when the model is validated;
+    /// so, in this pre-release, is a window a Hard contract pins off the grid. @throws
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT} for a negative quantum.
     TensorSpec& window_quantum(int64_t quantum) {
         detail::check(anira_tensor_spec_set_window_quantum(m_spec, quantum),
                       "anira_tensor_spec_set_window_quantum");

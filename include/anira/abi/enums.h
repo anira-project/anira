@@ -154,10 +154,10 @@ typedef enum anira_dtype_code {
  * window and no window quantum (the job sets none of it). Validation refuses,
  * ANIRA_ERROR_CONFIG naming the tensor, the marker on an input, on another role and on a
  * second axis of one output, a time ratio on such an output, and a window or a window
- * quantum on a data-dependent Time axis. Under an Async contract the destination's
- * extent on that axis is the job's capacity, every other axis checked at submit, and
- * anira copies the produced elements into its front (in this pre-release an Async
- * contract is refused at prepare, and a Hard contract refuses every Buffer spec).
+ * quantum above 1 on a data-dependent Time axis. Under an Async contract the
+ * destination's extent on that axis is the job's capacity, every other axis checked at
+ * submit, and anira copies the produced elements into its front (in this pre-release an
+ * Async contract is refused at prepare, and a Hard contract refuses every Buffer spec).
  */
 #define ANIRA_DATA_DEPENDENT ((int64_t)-2)
 
