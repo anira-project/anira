@@ -608,10 +608,11 @@ typedef enum anira_rt_verdict {
      */
     ANIRA_RT_MARGINAL = 2,
     /**
-     * Load 1 or more: the pool cannot finish the inferences the stream submits, so misses are
-     * certain; the miss policy fills them. The session is sized for one host block's burst; the
-     * prepare does not fail. Inline: a block's inferences take longer than its period, so the
-     * host's callback will overrun (an xrun of its whole graph, which no miss policy fills).
+     * Load 1 or more: the inference threads cannot finish the inferences the stream submits, so
+     * misses are certain; the miss policy fills them. The session is sized for one host block's
+     * burst; the prepare does not fail. Inline: a block's inferences take longer than its
+     * period, so the host's callback will overrun (an xrun of its whole graph, which no miss
+     * policy fills).
      */
     ANIRA_RT_NOT_REALTIME = 3,
     ANIRA_RT_VERDICT_FORCE32 = 0x7fffffff

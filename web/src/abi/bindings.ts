@@ -6446,25 +6446,25 @@ export class AniraBindings {
    * logs the measurement (one record per plan of the group anira.capi, at Warning for a
    * marginal or not real-time plan, a pass that did not settle and an explicit budget
    * below its measurement, then one record for the session: its budget, the worst
-   * verdict, the latency and the entries, at Warning when the pool cannot keep up), the
-   * report (Info records: the counts and the selected plan, then one record per plan, per
-   * slot and per consumed extension) and re-arms the real-time latches, logging the count
-   * of failures suppressed since the last prepare or reset. A second prepare replaces the
-   * previous session whole: the processor's unprepare of the previous prepare runs once
-   * the old session is released, before the new prepare. It builds the variants the
-   * handler has then: one anira_handler_add_variant added is among them, one
-   * anira_handler_remove_variant took out is not; the remaining variants keep their
-   * indices (anira_plan_info.variant), the plans are numbered anew without a removed row,
-   * and the first variant the handler has takes the role of the first (the form the
-   * others are compared with, the defaults that select the initial plan). A failed
-   * prepare leaves the handler unprepared, the previous prepare's unprepare called all
-   * the same. A model too slow for the stream is not refused: the session is sized as for
-   * an infeasible explicit budget (for one host block's burst), and the plan rows carry
-   * what was measured. A prepare that warms up needs an inference thread inside its loop
-   * (a context without a pool needs a host thread in anira_inference_thread_run_loop; on
-   * WebAssembly the pool's Workers must have started) and fails with
-   * ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass has not
-   * completed within 10 s; an inference of the pass that fails fails it with
+   * verdict, the latency and the entries, at Warning when the inference threads cannot
+   * keep up), the report (Info records: the counts and the selected plan, then one record
+   * per plan, per slot and per consumed extension) and re-arms the real-time latches,
+   * logging the count of failures suppressed since the last prepare or reset. A second
+   * prepare replaces the previous session whole: the processor's unprepare of the
+   * previous prepare runs once the old session is released, before the new prepare. It
+   * builds the variants the handler has then: one anira_handler_add_variant added is
+   * among them, one anira_handler_remove_variant took out is not; the remaining variants
+   * keep their indices (anira_plan_info.variant), the plans are numbered anew without a
+   * removed row, and the first variant the handler has takes the role of the first (the
+   * form the others are compared with, the defaults that select the initial plan). A
+   * failed prepare leaves the handler unprepared, the previous prepare's unprepare called
+   * all the same. A model too slow for the stream is not refused: the session is sized as
+   * for an infeasible explicit budget (for one host block's burst), and the plan rows
+   * carry what was measured. A prepare that warms up needs an inference thread inside its
+   * loop (a context without a pool needs a host thread in
+   * anira_inference_thread_run_loop; on WebAssembly the pool's Workers must have started)
+   * and fails with ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass
+   * has not completed within 10 s; an inference of the pass that fails fails it with
    * ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release: an Async contract
    * (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no inference
    * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
@@ -8166,16 +8166,16 @@ export class AniraBindings {
 
   /**
    * The one web-only field of a context config: the ES module every inference Worker
-   * imports before it enters its loop. The context's pool threads are Wasm Workers (as
-   * natively they are OS threads), and anira_inference_thread_start starts one for a
+   * imports before it enters its loop. The context's inference threads are Wasm Workers
+   * (as natively they are OS threads), and anira_inference_thread_start starts one for a
    * user-driven thread; each imports this module first, which defines the JavaScript
    * engines and processors of its scope on the registry
    * globalThis[Symbol.for('anira.registry')] (the package's defineEngine and
    * defineProcessor), and awaits the registry's boot (the engines' async init) before the
    * loop. A module that fails to load is reported on the console and the Worker runs
-   * without it. Like the wait strategy, the first context's module is the one in effect
-   * for the process's pool; a later context naming another is warned about. Not part of
-   * the context config's JSON.
+   * without it. Like the idle waits, the first context's module is the one in effect for
+   * the process's thread groups; a later context naming another is warned about. Not part
+   * of the context config's JSON.
    *
    * @param config The config.
    * @param url The absolute URL of an ES module, copied; NULL or empty for none.

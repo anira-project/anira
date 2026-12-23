@@ -1842,10 +1842,10 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     EXPECT_EQ(count_records(collector, verdict, "native"), 1U);
     EXPECT_EQ(find_record(collector, verdict, "native").m_level,
               static_cast<uint32_t>(ANIRA_LOG_WARNING));
-    EXPECT_EQ(count_records(collector, "the pool cannot keep up", "native"), 1U);
+    EXPECT_EQ(count_records(collector, "the inference threads cannot keep up", "native"), 1U);
     // The Warning names the pickup margin the session is sized for beside the budget.
     const std::string warning =
-        find_record(collector, "the pool cannot keep up", "native").m_message;
+        find_record(collector, "the inference threads cannot keep up", "native").m_message;
     EXPECT_NE(warning.find(", pickup margin " + anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) +
                            ", counted once per call: "),
               std::string::npos)

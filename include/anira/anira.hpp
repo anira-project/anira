@@ -1989,9 +1989,9 @@ public:
         return *this;
     }
     /// The shared instances of a stateless model, at least 1, or ANIRA_INSTANCES_AUTO (the
-    /// default): as many as the inference pool has threads. Each is a full copy of the model in
-    /// memory; 1 keeps one. The variants of one inference stage declare the same value, unless
-    /// their handler is exclusive (Pipeline::add_inference).
+    /// default): as many as the thread group that runs the handler's work has threads. Each is a
+    /// full copy of the model in memory; 1 keeps one. The variants of one inference stage declare
+    /// the same value, unless their handler is exclusive (Pipeline::add_inference).
     ModelConfig& max_instances(uint32_t value) {
         detail::check(anira_model_config_set_max_instances(m_config, value),
                       "anira_model_config_set_max_instances");
@@ -2065,7 +2065,7 @@ private:
 // ---- context config (section 4) ------------------------------------------------------------
 
 /**
- * @brief The process: the inference thread pool, logging, the devices anira may use.
+ * @brief The process: the inference thread groups, logging, the devices anira may use.
  * Move-only.
  */
 class ContextConfig {
@@ -2527,7 +2527,7 @@ public:
     /// after_inference_ms, with hook_source, an anira_hook_source, saying where the two come
     /// from), where its inferences run (execution, an anira_execution) and the pickup margin its
     /// latency is sized with (pickup_margin_ms: an idle inference thread's worst pickup under the
-    /// pool's wait strategy for a worker or hybrid plan, 0 for an inline one).
+    /// idle wait of the group that runs the work for a worker or hybrid plan, 0 for an inline one).
     std::vector<anira_plan_info> plans() const {
         return detail::enumerate<anira_plan_info>(
             [this](uint32_t* count, anira_plan_info* out) {
@@ -3091,7 +3091,8 @@ public:
     /// Called once per Pipeline::add_processor of this processor, by the first
     /// anira_handler_prepare of a handler of that pipeline, on its caller's thread ([main-thread];
     /// it may allocate), before that handler's prepare, with the facts of the core in effect (the
-    /// level, the thread count, the handler's context, whose capabilities are legal to query). What
+    /// level, the two thread groups' sizes, the handler's context, whose capabilities are legal to
+    /// query). What
     /// the processor keeps for its whole registration (a lookup table, a thread of its own) is
     /// built here, as a member of the object. It may throw, as prepare may: the status fails that
     /// anira_handler_prepare, the registration counts as uninitialised, and the next prepare
@@ -3677,8 +3678,8 @@ public:
     /// it (a row of the engine survives validation), under the core's lifecycle lock
     /// ([main-thread]; it may allocate and log, and may query the context's capabilities, but
     /// must not call an entry that takes that lock), before the engine's first load, with the
-    /// facts of the core in effect: the level, the thread count, the handler's context. What
-    /// the engine keeps for its whole life (a device context, a thread pool, a weights cache)
+    /// facts of the core in effect: the level, the two thread groups' sizes, the handler's context.
+    /// What the engine keeps for its whole life (a device context, a thread pool, a weights cache)
     /// is built here, as a member of the object. It may throw, as load may: the status fails
     /// that anira_handler_prepare, the C engine counts as uninitialised, and the next prepare
     /// calls init again. The base class does nothing.

@@ -33,8 +33,8 @@ export type ContextOptions = {
   realtimeThreads?: ThreadCount
   /**
    * `anira_wait_strategy`, how an idle realtime thread waits for work: the web's default,
-   * `ANIRA_WAIT_SPIN_BACKOFF`, unless set; an `ANIRA_WAIT_BLOCKING` resolves to it at create (a Wasm
-   * Worker parks on a wake word either way). Refused at create for a `'shared'` group.
+   * `ANIRA_WAIT_SPIN_BACKOFF`, unless set; an `ANIRA_WAIT_BLOCKING` resolves to it at create (a
+   * Wasm Worker parks on a wake word either way). Refused at create for a group set to `'shared'`.
    */
   realtimeIdleWait?: anira_wait_strategy
   /**
@@ -43,7 +43,11 @@ export type ContextOptions = {
    * class to tell the groups apart). Both groups `'shared'` is refused at create.
    */
   normalThreads?: ThreadCount
-  /** How an idle normal thread waits for work, as `realtimeIdleWait`. */
+  /**
+   * How an idle normal thread waits for work, as `realtimeIdleWait`. Refused at create for
+   * `normalThreads: 'shared'`; under the default `'auto'`, which is `'shared'` on the web, it is
+   * accepted and without effect (one context file serves the web and native hosts).
+   */
   normalIdleWait?: anira_wait_strategy
   /**
    * The ES module every inference Worker imports before its loop: the JavaScript engines (and
@@ -61,13 +65,14 @@ const pageUrl = (): string | undefined =>
   (globalThis as { location?: { href: string } }).location?.href
 
 /**
- * A context (`anira_context`), the web twin of `anira::Context`: the core the handlers run on
- * and its two groups of inference threads, Wasm Workers on the web. Where the web differs: the
- * options are the context config's fields in one object (`anira::ContextConfig` on the C++
- * side), the worker module is a web-only field, the log is drained by the host
- * (`ANIRA_LOG_DRAIN_MANUAL`: `anira.startLogPump()`), the realtime threads' Workers start with the context
- * and `ready()` waits for them, since they enter their loops only once the main thread yields, and
- * the context is destroyed with `destroy()`.
+ * A context (`anira_context`), the web twin of `anira::Context`: the core the handlers run on and
+ * its two groups of inference threads, Wasm Workers on the web. Where the web differs: the options
+ * are the context config's fields in one object (`anira::ContextConfig` on the C++ side), the
+ * worker module is a web-only field, the log is drained by the host (`ANIRA_LOG_DRAIN_MANUAL`:
+ * `anira.startLogPump()`), the Workers of the group that runs REALTIME work (the realtime threads,
+ * or the normal threads under `realtimeThreads: 'shared'`) start with the context and `ready()`
+ * waits for them, since they enter their loops only once the main thread yields, and the context is
+ * destroyed with `destroy()`.
  */
 export class Context {
   readonly abi: AniraBindings
@@ -143,12 +148,13 @@ export class Context {
   }
 
   /**
-   * Resolve once every inference thread of the thread groups is inside its loop, and at least
-   * one: the group that runs REALTIME work starts with the context, but a Wasm Worker enters its loop only after this thread yields
-   * and imports its module first. A context without threads of its own (`realtimeThreads: 0`) resolves once one of
-   * the page's own threads is. Await it before a prepare whose contract warms up (the default:
-   * its pass runs on the Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits
-   * for its inferences (an `OfflineAudioContext`).
+   * Resolve once every inference thread of the thread groups is inside its loop, and at least one:
+   * the group that runs REALTIME work starts with the context, but a Wasm Worker enters its loop
+   * only after this thread yields and imports its module first. A context without threads of its
+   * own (`realtimeThreads: 0`) resolves once one of the page's own threads is. Await it before a
+   * prepare whose contract warms up (the default: its pass runs on the Workers, else
+   * `ANIRA_ERROR_INVALID_STATE`) and before a render that waits for its inferences (an
+   * `OfflineAudioContext`).
    */
   async ready(timeoutMs = 10000): Promise<void> {
     const deadline = performance.now() + timeoutMs

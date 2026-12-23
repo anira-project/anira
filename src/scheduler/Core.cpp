@@ -582,8 +582,6 @@ bool is_shared(const anira_context_config& config, scheduler::ThreadGroup group)
     return count_of(config, group) == ANIRA_THREADS_SHARED;
 }
 
-/// The group whose threads run REALTIME work, every Hard handler's: the realtime threads, or the
-/// normal threads under a realtime ANIRA_THREADS_SHARED.
 /// The group whose threads run `group`'s work and whose idle wait they wait by: `group`, or the
 /// other group when `group` is ANIRA_THREADS_SHARED (which has no idle wait of its own).
 scheduler::ThreadGroup serving_group(const anira_context_config& shape,
@@ -1011,8 +1009,8 @@ void Core::apply_or_compare_config_locked(State& state,
             ANIRA_LOG_WARNING(log_group::k_core,
                               "worker module mismatch: the core's inference Workers import '%s' "
                               "but a new context or session asked for '%s'. All sessions in "
-                              "this process share one pool, so the first module stays in "
-                              "effect.",
+                              "this process share the thread groups, so the first module stays "
+                              "in effect.",
                               state.m_core_config.m_em_worker_module.c_str(),
                               context_config.m_em_worker_module.c_str());
         }
@@ -2467,7 +2465,7 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
 #ifdef __EMSCRIPTEN__
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
                           "a warm-up needs a running inference thread, and no Worker of the "
-                          "context's pool has started yet: await context.ready() before a "
+                          "context's thread groups has started yet: await context.ready() before a "
                           "prepare that warms up (or set the warmup to ANIRA_WARMUP_NONE with an "
                           "explicit budget)");
 #else

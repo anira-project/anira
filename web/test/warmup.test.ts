@@ -211,8 +211,7 @@ test('ready() waits for every Worker of the realtime threads', async () => {
   assert.equal(resolved, true)
 })
 
-// Under a realtime SHARED the normal threads' Workers run the Hard handlers' work: ready() counts
-// the Workers of both groups.
+// A context with Workers in both groups (one realtime, two normal): ready() counts them all.
 test('ready() waits for the Workers of both thread groups', async () => {
   let inLoop = 0
   const context = contextOn(1, () => inLoop, { realtimeThreads: 1 }, [], 2)

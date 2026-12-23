@@ -2459,7 +2459,7 @@ void log_plan_measurement(const std::string& subject,
 // plan's measurement are a Warning each. Then one record for the session: its budget (the
 // slowest plan's under MEASURED), its pickup margin (HardStream::m_pickup_margin_ms, counted
 // once per call), the worst verdict, the latency of every Streamed output and the entries;
-// Warning when the pool cannot keep up with the budget the session is sized for (one host
+// Warning when the inference threads cannot keep up with the budget the session is sized for (one host
 // block's burst, so the stream misses blocks). An inline session is sized for no inference time
 // and no pickup: its record names the execution, the resolved driver ratio and the largest
 // inline load of its plans instead of a budget, and a plan above an explicit budget only says so
@@ -2592,7 +2592,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
     if (kappa >= static_cast<double>(std::max<uint32_t>(session.m_num_instances, 1))) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, "
-                          "counted once per call: %s; the pool cannot keep up (every hop brings "
+                          "counted once per call: %s; the inference threads cannot keep up (every "
+                          "hop brings "
                           "%.2f hop periods of inference for %u parallel inference%s): latency "
                           "%s samples and %u entries are sized for one host block's burst, and "
                           "the stream will miss blocks",

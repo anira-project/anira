@@ -124,7 +124,7 @@ export type PlanInfo = {
   hookSource: number
   /**
    * `anira_execution`: where this plan's inferences run since the last prepare,
-   * `ANIRA_EXECUTION_WORKER` (on the pool's Wasm Workers) or `ANIRA_EXECUTION_INLINE` (on the
+   * `ANIRA_EXECUTION_WORKER` (on the inference Workers) or `ANIRA_EXECUTION_INLINE` (on the
    * driver thread, inside the process call that completes the hop), never `ANIRA_EXECUTION_AUTO`,
    * which the prepare resolved (`HardContractOptions.execution`). The handler's, the same in
    * every row of a report and what `InferenceHandler.getExecution` answers; a plan
@@ -133,12 +133,12 @@ export type PlanInfo = {
   execution: number
   /**
    * The pickup margin the plan's latency is sized with, in milliseconds: under
-   * `ANIRA_EXECUTION_WORKER` an idle Worker's worst pickup under the idle wait of the thread
-   * group that runs the work (`ANIRA_WAIT_SPIN_BACKOFF` on the web), which the latency counts once per call as a delay of a
-   * job's start beside the inference time; 0 under `ANIRA_EXECUTION_INLINE`, whose process call
-   * runs its inferences itself. It costs no throughput: `rtFactor` and the verdict leave it out.
-   * The handler's, the same in every row of a report; a plan `InferenceHandler.addVariant` adds
-   * carries it, and a removed plan's row keeps what it said.
+   * `ANIRA_EXECUTION_WORKER` an idle Worker's worst pickup under the idle wait of the thread group
+   * that runs the work (`ANIRA_WAIT_SPIN_BACKOFF` on the web), which the latency counts once per
+   * call as a delay of a job's start beside the inference time; 0 under `ANIRA_EXECUTION_INLINE`,
+   * whose process call runs its inferences itself. It costs no throughput: `rtFactor` and the
+   * verdict leave it out. The handler's, the same in every row of a report; a plan
+   * `InferenceHandler.addVariant` adds carries it, and a removed plan's row keeps what it said.
    */
   pickupMarginMs: number
 }

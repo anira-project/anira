@@ -13,7 +13,7 @@
  * Outside WebAssembly this header declares nothing; under __EMSCRIPTEN__ it declares the
  * entries JavaScript needs beside the C ABI and cannot write itself. The module runs on one
  * shared memory in every thread of the page: the main thread, the Wasm Workers anira starts
- * (the context's pool, anira_inference_thread_start), the context's Wasm Audio Worklet
+ * (the context's thread groups, anira_inference_thread_start), the context's Wasm Audio Worklet
  * (anira_em_audio_node_create). Emscripten gives each its stack and thread-local block. Each
  * scope has one registry object, globalThis[Symbol.for('anira.registry')], which the package's
  * defineProcessor and defineEngine install: { version, processor(Module, key, phase, a, b),
@@ -340,16 +340,16 @@ ANIRA_API void ANIRA_CALL anira_em_set_log_hook(anira_bool enable) ANIRA_NOEXCEP
 
 /**
  * @brief The one web-only field of a context config: the ES module every inference Worker
- * imports before it enters its loop. The context's pool threads are Wasm Workers (as
- * natively they are OS threads), and anira_inference_thread_start starts one for a
+ * imports before it enters its loop. The context's inference threads are Wasm Workers
+ * (as natively they are OS threads), and anira_inference_thread_start starts one for a
  * user-driven thread; each imports this module first, which defines the JavaScript
  * engines and processors of its scope on the registry
  * globalThis[Symbol.for('anira.registry')] (the package's defineEngine and
  * defineProcessor), and awaits the registry's boot (the engines' async init) before the
  * loop. A module that fails to load is reported on the console and the Worker runs
- * without it. Like the wait strategy, the first context's module is the one in effect
- * for the process's pool; a later context naming another is warned about. Not part of
- * the context config's JSON.
+ * without it. Like the idle waits, the first context's module is the one in effect for
+ * the process's thread groups; a later context naming another is warned about. Not part
+ * of the context config's JSON.
  * @param config The config.
  * @param url The absolute URL of an ES module, copied; NULL or empty for none.
  * @param err Nullable.
