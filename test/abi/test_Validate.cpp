@@ -435,9 +435,10 @@ TEST(AbiValidate, ADynamicTimeExtentResolvesToTheWindow) {
 
 // No host block pins a flexible window (D31): the anchor hops are the model's, every hop its
 // windows and time ratios allow, and a flexible window's window_used is the one at the smallest of
-// them, whatever the blocks. A call runs at most the largest legal anchor hop at or below what it
-// can hold: fewer elements than the smallest waiting beside one host block's (call_anchor_hops).
-TEST(AbiValidate, AFlexibleWindowRunsAtTheSmallestAnchorHopWhateverTheBlocks) {
+// them, whatever the blocks: the smallest a call runs (each runs its largest legal windows, D22).
+// A call runs at most the largest legal anchor hop at or below what it can hold: fewer elements
+// than the smallest waiting beside one host block's (call_anchor_hops).
+TEST(AbiValidate, AFlexibleWindowIsDerivedAtTheSmallestAnchorHopWhateverTheBlocks) {
     ModelConfig model;
     model.add_model_path(k_custom, "model.custom");
     model.input(TensorSpec("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
@@ -462,6 +463,7 @@ TEST(AbiValidate, AFlexibleWindowRunsAtTheSmallestAnchorHopWhateverTheBlocks) {
     const anira::capi::CallAnchorHops calls =
         anira::capi::call_anchor_hops(outcome.m_derived, *contract.native()->hard());
     EXPECT_EQ(calls.m_smallest, 192);
+    EXPECT_EQ(calls.m_step, 1);
     EXPECT_EQ(calls.m_largest, 703);
     EXPECT_EQ(anira::capi::window_at_anchor_hop(outcome.m_derived.m_inputs[0], calls.m_largest),
               767);

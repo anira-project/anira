@@ -1669,16 +1669,17 @@ const char* binding_word(uint32_t binding) {
 
 // The window of a slot line: nothing for a slot without one; else the window it runs at, how it
 // was chosen where it was not declared as it is (derived from the Time extent, or flexible, derived
-// or declared, at the smallest anchor hop) and its hop.
+// or declared, whose row gives the smallest a call runs: each call runs its largest legal windows,
+// D22) and its hop.
 std::string window_text(const anira_plan_slot& slot, const anira::capi::DerivedSpec* derived) {
     if (slot.window == 0) { return {}; }
     const bool flexible = derived != nullptr && derived->m_window_min != derived->m_window_max;
     std::string text = ", window " + std::to_string(slot.window);
     if (slot.window_derived != 0) {
-        text += flexible ? " (derived, flexible, at the smallest anchor hop)"
+        text += flexible ? " (derived, flexible: the smallest a call runs)"
                          : " (derived from the Time extent)";
     } else if (flexible) {
-        text += " (flexible, at the smallest anchor hop)";
+        text += " (flexible: the smallest a call runs)";
     }
     return text + ", hop " + std::to_string(slot.hop);
 }
