@@ -40,6 +40,7 @@
 
 #include "../support/log_record_collector.h"
 #include "handler_support.h"
+#include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
 
@@ -260,13 +261,19 @@ anira_status ANIRA_CALL upsample_process(const anira_engine_ctx* ctx,
 
 /// Whether the gated engine's calls may run; while not, each waits in process.
 std::atomic<bool> g_gate_open{true};
+/// The gated engine's calls waiting at the closed gate right now.
+std::atomic<size_t> g_gate_waiting{0};
 
 /// The gated engine: the pass-through, or the ones engine of a generator, behind g_gate_open.
 anira_status ANIRA_CALL gated_process(const anira_engine_ctx* ctx,
                                       void* /*prepared*/,
                                       void* user_data) noexcept {
-    while (!g_gate_open.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    if (!g_gate_open.load(std::memory_order_acquire)) {
+        g_gate_waiting.fetch_add(1, std::memory_order_acq_rel);
+        while (!g_gate_open.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        g_gate_waiting.fetch_sub(1, std::memory_order_acq_rel);
     }
     return user_data != nullptr ? ones_process(ctx, nullptr, nullptr)
                                 : anira_test::passthrough(*ctx);
@@ -794,6 +801,16 @@ TEST(AbiCallWindows, ADropAfterAResetOwesItsFillsToTheNewStream) {
             const GateHeld held;
             static_cast<void>(
                 stream_missing(h, std::vector<size_t>(structs - 2, k_block), 0, false));
+            // Every inference thread inside the engine with a chunk of the old stream before the
+            // reset: none is left to dequeue the rest, which would complete them as stale at once
+            // and free their structs before the new stream's calls.
+            const size_t threads = std::min(anira::Core::get_thread_pool_size(), structs - 2);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (g_gate_waiting.load(std::memory_order_acquire) < threads &&
+                   std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            ASSERT_GE(g_gate_waiting.load(std::memory_order_acquire), threads);
             anira_handler_reset(h);
             output = stream_missing(h, std::vector<size_t>(3, k_block), reset_at, false);
             EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_CAPACITY) << "the third call dropped";
