@@ -273,8 +273,9 @@ What differs from 2.x:
   models again; another reference tensor (``m_tensor_index``, ``m_tensor_is_input``) rebuilds
   the C handler, whose ``native()`` changes, and loads again. A fractional ``m_buffer_size``
   works as in 2.x (``samplesPerBlock / 2048.f`` for a control-rate reference): it becomes the
-  Hard host block as it is (``host_block_min`` is half of it when smaller blocks come and it is one
-  sample or less); a block that is not finite and above 0 is ``ANIRA_ERROR_CONFIG``.
+  Hard host block as it is (when smaller blocks come, the range starts at one sample of the finest
+  stream, its quantum, or is the block alone where that is no larger); a block that is not finite
+  and above 0 is ``ANIRA_ERROR_CONFIG``.
 - **Custom latencies:** the two ``prepare`` forms declare the stream latency of an output on the
   contract (``anira_contract_hard_set_latency``), raised to the model's internal latency with a
   Warning as in 2.x; an index out of range, or a figure on a non-streamable output, is

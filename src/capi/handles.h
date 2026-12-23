@@ -210,9 +210,9 @@ std::string host_blocks_refusal(double host_block_min, double host_block_max, do
 
 /// The host_block_quantum rule of anira_contract_hard_set_host_block_quantum, shared by the C
 /// setter and the JSON loader: 0 (no quantum declared), or finite and > 0, whatever the host
-/// blocks (the ends need not be multiples, and a quantum wider than the range leaves its two ends
-/// alone). The broken rule as a message naming the value (without a "contract: " prefix), or the
-/// empty string when the quantum is legal.
+/// blocks (the ends need not be multiples, and a quantum at or above host_block_max leaves the two
+/// ends alone). The broken rule as a message naming the value (without a "contract: " prefix), or
+/// the empty string when the quantum is legal.
 std::string host_block_quantum_refusal(double host_block_quantum);
 
 /// The driver_ratio rule of anira_contract_hard_set_driver_ratio, shared by the C setter, the

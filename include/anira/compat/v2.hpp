@@ -2076,15 +2076,16 @@ public:
     }
 
     /// Prepares for the host's stream: the configuration's legacy contract with the host
-    /// blocks (host_block_max m_buffer_size, a fractional one included; host_block_min 1 when
-    /// smaller blocks come, half the block when it is one sample or less), the reference tensor as
-    /// the model's anchor. The settings of the last successful prepare only reset the stream (the
-    /// models stay loaded); other host blocks prepare again and load the models again; another
-    /// reference tensor rebuilds the C handler. The selected backend is applied again. @throws
-    /// Error: ANIRA_ERROR_CONFIG for a block size or rate that is not finite and above 0,
-    /// ANIRA_ERROR_INVALID_ARGUMENT for a reference tensor out of range or not streamable, else the
-    /// status of anira_handler_prepare (a model that does not load, a rule of the configuration);
-    /// the handler is then unprepared.
+    /// blocks (host_block_max m_buffer_size, a fractional one included; when smaller blocks come,
+    /// host_block_min and host_block_quantum one sample of the finest stream, 2.x's grid, or the
+    /// block itself where that is no larger: one sample where the reference is the finest
+    /// stream), the reference tensor as the model's anchor. The settings of the last successful
+    /// prepare only reset the stream (the models stay loaded); other host blocks prepare again and
+    /// load the models again; another reference tensor rebuilds the C handler. The selected backend
+    /// is applied again. @throws Error: ANIRA_ERROR_CONFIG for a block size or rate that is not
+    /// finite and above 0, ANIRA_ERROR_INVALID_ARGUMENT for a reference tensor out of range or not
+    /// streamable, else the status of anira_handler_prepare (a model that does not load, a rule of
+    /// the configuration); the handler is then unprepared.
     void prepare(HostConfig new_audio_config) { prepare_with(new_audio_config, {}); }
     /// prepare() with the stream latency of one output declared (the 2.x custom latency): what
     /// get_latency reports for it and what its receive ring is primed with, in place of the

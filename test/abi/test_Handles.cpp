@@ -1015,8 +1015,8 @@ TEST(AbiContract, TheHostBlockRules) {
 
 // host_block_quantum: 0 (none declared, the default) or finite and > 0, whatever the host blocks
 // (a quantum wider than the range, a fixed contract's one block and unset blocks take any: the
-// multiples between the ends are the blocks, none for a quantum wider than the range); read back as
-// stored, and a refused quantum leaves the stored one.
+// multiples between the ends are the blocks, none for a quantum at or above host_block_max); read
+// back as stored, and a refused quantum leaves the stored one.
 TEST(AbiContract, TheHostBlockQuantumRules) {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
@@ -1041,7 +1041,7 @@ TEST(AbiContract, TheHostBlockQuantumRules) {
     EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 511.0 * sample), ANIRA_OK)
         << "the range's width itself";
     EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 0.25), ANIRA_OK)
-        << "wider than the range: its two ends alone";
+        << "the largest block itself: its two ends alone";
     EXPECT_EQ(stored(), 0.25);
     EXPECT_EQ(anira_contract_hard_set_host_block_quantum(hard, 0.0), ANIRA_OK) << "none again";
     EXPECT_EQ(stored(), 0.0);

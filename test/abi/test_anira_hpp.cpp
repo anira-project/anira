@@ -483,7 +483,7 @@ TEST(AbiCxx, TheHostBlockQuantumRoundTrips) {
     EXPECT_EQ(handle.hard().host_block_quantum, 2 * sample)
         << "the refused quantum left the stored one";
     EXPECT_EQ(handle.hard_host_block_quantum(0.5).hard().host_block_quantum, 0.5)
-        << "wider than the range: its two ends";
+        << "above the largest block: its two ends";
     // The four-argument form is atomic: a refused quantum leaves the blocks and the quantum as
     // they were, as a refused patch of the blocks does.
     const Thrown nan_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, nan); });

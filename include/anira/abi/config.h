@@ -552,27 +552,29 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
  * quantum), and the worker latency and inference-slot count, the inline load and its
  * verdict (anira_rt_verdict), hybrid execution's delay and verdict and
  * ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. The ends need not be
- * multiples: a quantum of 64 over the range 32 to 64 gives the blocks 32 and 64, and a
- * quantum wider than the range its two ends alone. For a range of fractional blocks,
- * whose blocks no grid of whole samples finds: audio blocks of 1 to 512 samples on a
- * control-rate anchor at 1/2048 of the audio rate are the range 1/2048 to 512/2048 with
- * the quantum 1/2048 (a range from 64 samples has the smallest block 1/32, and 65/2048
- * occurs). The host moves a stream's elements by the accumulation rule, floor(b_1 + ...
- * + b_k) by its k-th call, whatever block each call carries
- * (anira_contract_create_hard). With a quantum or without, under worker execution the
- * latency covers each block of the range held from call to call, and a sequence that
- * varies the block can need more (issue #228); inline, a varying sequence never misses.
- * 0, the default, declares none: the quantum is then one anchor element, or
- * host_block_min where that is smaller (the blocks of a range from 1/2048 are its
- * multiples), counted from host_block_min on every figure; a range whose host_block_min
- * is below one anchor element logs one Warning at anira_handler_prepare naming that step
- * and this field. Known limit: a host whose blocks are finer than such a minimum (a
- * 64-sample host's range from 1/32 of a control-rate frame, where 65/2048 occurs) is
- * under-counted, which anira cannot detect: it declares its quantum. A fixed contract
- * (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one block
- * whatever the quantum. Read at prepare, which refuses a quantum whose blocks share no
- * common denominator of at most 2^31 per hop with the anchor's hop (ANIRA_ERROR_CONFIG).
- * The contract file's "host_block_quantum".
+ * multiples: a quantum of 64 over the range 32 to 64 gives the blocks 32 and 64 (40
+ * gives 32, 40 and 64), and a quantum at or above host_block_max, of any finite size,
+ * its two ends alone. For a range of fractional blocks, whose blocks no grid of whole
+ * samples finds: audio blocks of 1 to 512 samples on a control-rate anchor at 1/2048 of
+ * the audio rate are the range 1/2048 to 512/2048 with the quantum 1/2048 (a range from
+ * 64 samples has the smallest block 1/32, and 65/2048 occurs). The host moves a stream's
+ * elements by the accumulation rule, floor(b_1 + ... + b_k) by its k-th call, whatever
+ * block each call carries (anira_contract_create_hard). With a quantum or without, under
+ * worker execution the latency covers each block of the range held from call to call,
+ * and a sequence that varies the block can need more (issue #228); inline, a varying
+ * sequence never misses. 0, the default, declares none: the quantum is then one anchor
+ * element, or host_block_min where that is smaller (the blocks of a range from 1/2048
+ * are its multiples), counted from host_block_min on every figure; a range whose
+ * host_block_min is below one anchor element logs one Warning at anira_handler_prepare
+ * naming that step and this field. Known limit: a host whose blocks are finer than such
+ * a minimum (a 64-sample host's range from 1/32 of a control-rate frame, where 65/2048
+ * occurs) is under-counted, which anira cannot detect: it declares its quantum. A fixed
+ * contract (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have
+ * one block whatever the quantum. Read at prepare, which refuses blocks and a quantum,
+ * declared or the default, that share no common denominator of at most 2^31 per hop with
+ * the anchor's hop, a block or quantum too small to represent (below about 1e-6 of a
+ * hop), and a range whose largest block is too large to count on that grid
+ * (ANIRA_ERROR_CONFIG). The contract file's "host_block_quantum".
  * @param contract A Hard contract.
  * @param host_block_quantum The quantum of the host block range, in Time-axis elements of the
  *        anchor tensor, finite and > 0; 0 (the default) declares none.

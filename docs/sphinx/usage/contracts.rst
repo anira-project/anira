@@ -128,8 +128,8 @@ and inference slots, the inline load and its verdict, hybrid's delay and verdict
 rule.
 
 - **A declared quantum** (``host_block_quantum``): its multiples. The ends need not be multiples:
-  a quantum of 64 over 32 to 64 is the blocks 32 and 64, and a quantum wider than the range leaves
-  its two ends alone.
+  a quantum of 64 over 32 to 64 is the blocks 32 and 64 (40 is 32, 40 and 64), and a quantum at or
+  above ``host_block_max``, of any size, leaves the two ends alone.
 - **No quantum** (0, the default): one anchor element, or ``host_block_min`` where that is smaller.
   A range of whole samples counts every whole sample from its smallest block; a range from 1/32 of a
   frame counts the multiples of 1/32, and its prepare logs one Warning naming the step it assumed
@@ -148,8 +148,10 @@ a hop completed late by a short block and needed soon after (`#228
 
 The quantum is in anchor elements, finite and above 0 (``ANIRA_ERROR_INVALID_ARGUMENT`` from the
 setter, ``ANIRA_ERROR_JSON`` from a contract file), whatever the blocks; prepare refuses blocks
-and a quantum, declared or the default, without a common denominator of at most 2^31 per hop
-(``ANIRA_ERROR_CONFIG``). A fixed block, and two ends a relative 1e-6 apart, ignore it.
+and a quantum, declared or the default, without a common denominator of at most 2^31 per hop, a
+block or quantum too small to represent (below about 1e-6 of a hop), and a range whose largest
+block is too large to count on that grid (``ANIRA_ERROR_CONFIG``). A fixed block, and two ends a
+relative 1e-6 apart, ignore it.
 
 A flexible window under a fractional block gets the smallest anchor hop the windows and time ratios
 allow: a latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an
