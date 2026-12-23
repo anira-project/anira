@@ -215,7 +215,101 @@ LargestShare largest_inline_share(const LatencyCalculator::BlockGrid& grid) {
     return between.m_share > found.m_share ? between : found;
 }
 
+// The anchor elements a call of a block of `block` units of 1 / `grid_hop` hops brings at most,
+// `hop` the hop in anchor elements: the ceiling of block * hop / grid_hop (the host moves whole
+// elements), in two parts so that nothing passes int64 (the block in elements is below 2^48).
+int64_t elements_brought(int64_t block, int64_t grid_hop, int64_t hop) {
+    const int64_t whole = block / grid_hop * hop;
+    const int64_t part = block % grid_hop;  // below grid_hop, at most 2^31
+    if (hop <= (int64_t{1} << 31)) { return whole + ceil_div(part * hop, grid_hop); }
+    return whole + static_cast<int64_t>(
+                       std::ceil(static_cast<long double>(part) * static_cast<long double>(hop) /
+                                 static_cast<long double>(grid_hop)));
+}
+
+// Blocks per band of the walk over a grid's multiples where the calls vary in length: a band of
+// multiples k to k + k / k_band_ratio, so that its blocks differ by less than one part in
+// k_band_ratio and a band of the first k_band_ratio multiples is one block.
+constexpr int64_t k_band_ratio = 4096;
+
 }  // namespace
+
+LatencyCalculator::WindowsWorstCase LatencyCalculator::windows_worst_case(
+    const capi::CallAnchorHops& calls,
+    int64_t low,
+    int64_t high,
+    int64_t grid_hop,
+    double kappa,
+    double pickup,
+    double beta,
+    int64_t n) {
+    // Every block j of the band brings at most as many elements as `high`, so a call forms at most
+    // r windows (CallAnchorHops::most_windows bounds every count up to what it holds), and w calls
+    // at most min(w r, ceil(w j / G)) (each window at least the smallest anchor hop, one hop).
+    const int64_t windows =
+        std::max<int64_t>(calls.most_windows(elements_brought(high, grid_hop, calls.m_smallest)),
+                          1);
+    const auto grid = static_cast<double>(grid_hop);
+    // The inference time and the pickup in blocks of the band's smallest block, the longest.
+    const double tau = kappa * grid / static_cast<double>(low);
+    const double tau_pickup = pickup * grid / static_cast<double>(low);
+    // Windows per call in the long run, at most: the pool keeps up while tau times it is below n.
+    const double rate = std::min(static_cast<double>(windows), static_cast<double>(high) / grid);
+    WindowsWorstCase result;
+    result.m_feasible = tau * rate < static_cast<double>(n);
+    // The fewest calls between the first and the last of x windows, x - 1 calls after the first:
+    // w calls form x only where w r >= x and ceil(w j / G) >= x, w > (x - 1) G / j.
+    const auto calls_spanning = [windows, grid_hop, high](int64_t x) {
+        return std::max(ceil_div(x, windows), ((x - 1) * grid_hop / high) + 1) - 1;
+    };
+    // A window's chunk is done at most delay blocks after its call: the window m n before it, on
+    // its lane, started a pickup after its own call, and the m + 1 windows of the lane since then
+    // took tau each (every window's time the session's budget: the estimate of D34 stands in
+    // for it from #329 on). An infeasible band is capped at one call's burst, as burst_batches().
+    const int64_t cap = result.m_feasible ? 0 : std::max<int64_t>(ceil_div(windows, n), 1);
+    double delay = std::numeric_limits<double>::lowest();
+    for (int64_t m = 0; m < k_max_batches; ++m) {
+        delay = std::max(delay,
+                         (static_cast<double>(m + 1) * tau) + tau_pickup -
+                             static_cast<double>(calls_spanning((m * n) + 1)));
+        if (cap > 0) {
+            if (m + 1 >= cap) { break; }
+            continue;
+        }
+        // calls_spanning(x) >= x / rate - 1, so every later m' has at most
+        // tau + tau_mu + 1 + m' (tau - n / rate), which falls while the pool keeps up.
+        const auto next = static_cast<double>(m + 1);
+        const double bound =
+            tau + tau_pickup + 1.0 + (next * (tau - (static_cast<double>(n) / rate)));
+        if (bound <= delay) { break; }
+    }
+    const int64_t calls_late = batch_delay(delay, beta);
+    result.m_delay = calls_late * high;
+    result.m_structs =
+        std::min((calls_late + 1) * windows, ceil_div((calls_late + 1) * high, grid_hop));
+    return result;
+}
+
+void LatencyCalculator::windows_over_band(const capi::CallAnchorHops& calls,
+                                          const BlockGrid& grid,
+                                          int64_t low,
+                                          int64_t high,
+                                          double pickup,
+                                          WindowsWorstCase& worst) const {
+    const WindowsWorstCase band =
+        windows_worst_case(calls, low, high, grid.m_hop, m_kappa, pickup, m_beta, m_n);
+    // A band whose bound does not keep up while its blocks might is split, so that no block that
+    // keeps up is sized for a burst alone.
+    if (!band.m_feasible && low < high) {
+        const int64_t middle = ((low / grid.m_quantum) + (high / grid.m_quantum)) / 2;
+        windows_over_band(calls, grid, low, middle * grid.m_quantum, pickup, worst);
+        windows_over_band(calls, grid, (middle + 1) * grid.m_quantum, high, pickup, worst);
+        return;
+    }
+    worst.m_delay = std::max(worst.m_delay, band.m_delay);
+    worst.m_structs = std::max(worst.m_structs, band.m_structs);
+    worst.m_feasible = worst.m_feasible && band.m_feasible;
+}
 
 int64_t LatencyCalculator::greatest_common_divisor(int64_t a, int64_t b) {
     while (b != 0) {
@@ -493,6 +587,83 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     // scheduler test's) may still say ANIRA_DRIVER_RATIO_AUTO, worker's 0.
     m_beta = std::max(hard.m_driver_ratio, 0.0);
     m_n = std::max<int64_t>(num_instances, 1);
+    // The blocks the contract counts, in units of 1/G hops (block_grid): a range's two ends and the
+    // multiples of its quantum between them, the declared quantum's or the default's; a fixed
+    // contract's one block.
+    const BlockGrid grid = block_grid(derived, hard);
+    m_is_range = grid.m_first < grid.m_last;
+
+    // Calls that vary in length (D22): each runs the largest legal windows its elements allow,
+    // sized by the bound of size_for_varying_windows() instead of the closed forms below, which
+    // count one inference per hop.
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    m_calls_vary = calls.varies();
+    if (m_calls_vary) {
+        size_for_varying_windows(calls, grid, pickup);
+    } else {
+        size_for_one_hop(grid, pickup);
+    }
+
+    // Send rings: one host block plus the largest leftover the adaptation can leave: fewer than
+    // one hop of the smallest anchor hop where the calls vary, whatever the block.
+    m_send_buffer_sizes.reserve(m_input_sizes.size());
+    for (size_t i = 0; i < m_input_sizes.size(); ++i) {
+        auto const hop = static_cast<int64_t>(m_input_sizes[i]);
+        if (hop == 0) {
+            m_send_buffer_sizes.push_back(0);
+            continue;
+        }
+        int64_t const block_numerator = m_rho.m_numerator * hop;
+        bool const integer_block = block_numerator % m_rho.m_denominator == 0;
+        int64_t const block = ceil_div(block_numerator, m_rho.m_denominator);
+        int64_t const leftover = (integer_block && !m_is_range && !m_calls_vary)
+                                     ? buffer_adaptation(block, hop)
+                                     : buffer_adaptation_flexible(hop);
+        m_send_buffer_sizes.push_back(
+            static_cast<size_t>(block + leftover + static_cast<int64_t>(m_input_history[i])));
+    }
+}
+
+void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& calls,
+                                                 const BlockGrid& grid,
+                                                 double pickup) {
+    // A block of j units brings ceil(j R / G) anchor elements (R the smallest anchor hop, the
+    // reference stream's hop), so the leftover a call keeps (fewer than R) is counted on the units
+    // of U = lcm(G, R) per hop, which count whole elements: the adaptation (U - 1) / U.
+    const int64_t hop = calls.m_smallest;
+    const int64_t factor = hop / greatest_common_divisor(grid.m_hop, hop);
+    if (factor > k_max_grid_units / grid.m_hop) {
+        throw std::invalid_argument(
+            "contract: the host blocks and the model's smallest anchor hop share no grid of at "
+            "most "
+            "2^48 steps per hop; declare blocks of smaller denominators.");
+    }
+    m_window_units = grid.m_hop * factor;
+    // The worst block: the two ends, each the block it is, and the multiples between them, band by
+    // band.
+    WindowsWorstCase worst;
+    windows_over_band(calls, grid, grid.m_first, grid.m_first, pickup, worst);
+    windows_over_band(calls, grid, grid.m_last, grid.m_last, pickup, worst);
+    if (grid.has_multiples()) {
+        const int64_t last = grid.last_multiple() / grid.m_quantum;
+        for (int64_t k = grid.first_multiple() / grid.m_quantum; k <= last;) {
+            const int64_t end = std::min(last, k + (k / k_band_ratio));
+            windows_over_band(calls, grid, k * grid.m_quantum, end * grid.m_quantum, pickup, worst);
+            k = end + 1;
+        }
+    }
+    if (worst.m_delay > (k_max_grid_units - m_window_units) / factor) {
+        throw std::invalid_argument(
+            "contract: the latency of the host blocks under this inference time is too large to "
+            "represent.");
+    }
+    // Lambda = (U - 1) / U + D j / G hops at the worst block.
+    m_window_numerator = (m_window_units - 1) + (worst.m_delay * factor);
+    m_num_structs = static_cast<size_t>(std::max<int64_t>(worst.m_structs, 1));
+    m_feasible = worst.m_feasible;
+}
+
+void LatencyCalculator::size_for_one_hop(const BlockGrid& grid, double pickup) {
     // An infeasible configuration is sized for one host block's burst below; the handler's
     // prepare says so (the session's record and the plans' real-time verdicts).
     m_feasible = m_kappa < static_cast<double>(m_n);
@@ -511,11 +682,7 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     int64_t const fixed_structs = num_structs(capped);
     m_num_structs = static_cast<size_t>(std::max<int64_t>(fixed_structs, 1));
 
-    // The blocks the contract counts, in units of 1/G hops (block_grid): a range's two ends and the
-    // multiples of its quantum between them, the declared quantum's or the default's; a fixed
-    // contract's one block, the timing above.
-    const BlockGrid grid = block_grid(derived, hard);
-    m_is_range = grid.m_first < grid.m_last;
+    // Over a range, its grid's blocks beside the fixed timing above.
     if (m_is_range) {
         // Sums of the grid's blocks reach every position 1/G apart within a hop (G is their least
         // common denominator), so the adaptation is (G - 1)/G. An infeasible configuration is
@@ -551,32 +718,18 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
         m_num_structs = static_cast<size_t>(
             std::max<int64_t>(static_cast<int64_t>(m_num_structs), grid_structs));
     }
-
-    // Send rings: one host block plus the largest leftover the adaptation can leave.
-    m_send_buffer_sizes.reserve(m_input_sizes.size());
-    for (size_t i = 0; i < m_input_sizes.size(); ++i) {
-        auto const hop = static_cast<int64_t>(m_input_sizes[i]);
-        if (hop == 0) {
-            m_send_buffer_sizes.push_back(0);
-            continue;
-        }
-        int64_t const block_numerator = m_rho.m_numerator * hop;
-        bool const integer_block = block_numerator % m_rho.m_denominator == 0;
-        int64_t const block = ceil_div(block_numerator, m_rho.m_denominator);
-        int64_t const leftover = (integer_block && !m_is_range) ? buffer_adaptation(block, hop)
-                                                                : buffer_adaptation_flexible(hop);
-        m_send_buffer_sizes.push_back(
-            static_cast<size_t>(block + leftover + static_cast<int64_t>(m_input_history[i])));
-    }
 }
 
 double LatencyCalculator::get_latency_hops() const {
+    if (m_calls_vary) {
+        return static_cast<double>(m_window_numerator) / static_cast<double>(m_window_units);
+    }
     return static_cast<double>(m_latency_numerator) / static_cast<double>(m_rho.m_denominator);
 }
 
 double LatencyCalculator::get_latency_hops_over_grid() const {
     double const fixed = get_latency_hops();
-    if (!m_is_range) { return fixed; }
+    if (!m_is_range || m_calls_vary) { return fixed; }
     return std::max(fixed, static_cast<double>(m_grid_numerator) / static_cast<double>(m_grid_hop));
 }
 
@@ -605,6 +758,8 @@ std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const
         }
         return sync_latencies(latencies, m_output_sizes);
     };
+    // Calls that vary in length: the one bound over every block (size_for_varying_windows()).
+    if (m_calls_vary) { return per_output(m_window_numerator, m_window_units); }
     std::vector<unsigned int> result = per_output(m_latency_numerator, m_rho.m_denominator);
     if (m_is_range) {
         std::vector<unsigned int> const grid = per_output(m_grid_numerator, m_grid_hop);

@@ -13,6 +13,7 @@ namespace capi {
 /// reference, and no public header includes their definitions.
 struct Derived;
 struct HardContract;
+struct CallAnchorHops;
 }  // namespace capi
 
 /**
@@ -694,6 +695,84 @@ private:
                                 int64_t& latency_numerator,
                                 int64_t& structs);
 
+    /**
+     * @brief The worst case of a band of blocks where the calls vary in length (D22)
+     */
+    struct WindowsWorstCase {
+        int64_t m_delay = 0;     ///< @f$\max D_j j@f$: the late calls times the block, in units
+        int64_t m_structs = 0;   ///< the most chunks formed and not yet collected
+        bool m_feasible = true;  ///< the pool keeps up with every block
+    };
+
+    /**
+     * @brief The bound over the blocks @f$j \in [low, high]@f$ (units of @f$1/G@f$ hops of the
+     * smallest anchor hop @f$R@f$) of a session whose calls vary in length
+     *
+     * Each call runs the largest legal windows its elements allow (capi::CallAnchorHops), so its
+     * windows are of different lengths and their count per call is not a hop count. The bound
+     * counts windows instead: a call of a block of the band forms at most @f$r@f$ of them
+     * (capi::CallAnchorHops::most_windows of the elements the band's largest block brings),
+     * @f$w@f$ calls at most @f$\min(w r, \lceil w j / G \rceil)@f$ (each at least @f$R@f$), so the
+     * @f$x@f$ windows from one to another span at least @f$g(x) = \max(\lceil x / r \rceil,
+     * \lfloor (x - 1) G / j \rfloor + 1) - 1@f$ calls. With every window's time the session's
+     * budget @f$\tau@f$ (in blocks of the band's smallest; D34's estimate stands in for it from
+     * #329 on) and the scheduler's model (n lanes, a pickup per lane start), a window is done at
+     * most @f$\delta = \max_m [(m + 1)\tau + \tau_\mu - g(mn + 1)]@f$ blocks after its call and
+     * collected @f$D = \max(0, \lceil \delta - \beta \rceil)@f$ calls later (batch_delay()). By
+     * then the host has popped @f$D@f$ blocks more than the call brought, and the call left fewer
+     * than @f$R@f$ elements waiting, so a latency of @f$(U - 1)/U + D j / G@f$ hops covers it
+     * (@f$U@f$ the units of size_for_varying_windows()), and @f$\min((D + 1) r, \lceil (D + 1)
+     * j / G \rceil)@f$ chunks are formed and not collected at most. The search over @f$m@f$ is
+     * finite while @f$\tau \min(r, j / G) < n@f$; a band beyond it is capped at one call's burst,
+     * as burst_batches() caps a hop, and reported not feasible.
+     *
+     * @return The band's worst case
+     */
+    static WindowsWorstCase windows_worst_case(const capi::CallAnchorHops& calls,
+                                               int64_t low,
+                                               int64_t high,
+                                               int64_t grid_hop,
+                                               double kappa,
+                                               double pickup,
+                                               double beta,
+                                               int64_t n);
+
+    /**
+     * @brief windows_worst_case() over a band of the grid's blocks into `worst`, a band that does
+     * not keep up split in two until every block that keeps up is its own band's
+     */
+    void windows_over_band(const capi::CallAnchorHops& calls,
+                           const BlockGrid& grid,
+                           int64_t low,
+                           int64_t high,
+                           double pickup,
+                           WindowsWorstCase& worst) const;
+
+    /**
+     * @brief The latency, the slots and the feasibility of a session whose calls vary in length
+     * (D22): windows_worst_case() over every block of the grid, its two ends each the block it is
+     * and its multiples in bands of less than one part in 4096 (one block each up to the 4096th),
+     * the bound of a band its largest block's elements and its smallest block's time
+     *
+     * @param calls The anchor hops the calls run
+     * @param grid The contract's blocks (block_grid())
+     * @param pickup The pickup in hop periods, @f$\kappa_\mu@f$
+     * @throws std::invalid_argument when the units @f$U = \mathrm{lcm}(G, R)@f$ or the latency
+     * would pass @f$2^{48}@f$ per hop
+     */
+    void size_for_varying_windows(const capi::CallAnchorHops& calls,
+                                  const BlockGrid& grid,
+                                  double pickup);
+
+    /**
+     * @brief The closed forms of a session whose calls run one anchor hop: the fixed block's
+     * timing and, over a range, the grid's worst case (grid_worst_case())
+     *
+     * @param grid The contract's blocks (block_grid())
+     * @param pickup The pickup in hop periods, @f$\kappa_\mu@f$
+     */
+    void size_for_one_hop(const BlockGrid& grid, double pickup);
+
     std::vector<size_t> m_input_sizes;    ///< Preprocess input sizes (hops), 0 = non-streamable
     std::vector<size_t> m_output_sizes;   ///< Postprocess output sizes (hops), 0 = non-streamable
     std::vector<size_t> m_input_history;  ///< Past samples a receptive-field input peeks at
@@ -706,7 +785,12 @@ private:
     bool m_is_range = false;          ///< Whether the grid holds more blocks than host_block_max
     int64_t m_latency_numerator = 0;  ///< Fixed block: @f$\Lambda = numerator / q@f$
     int64_t m_grid_numerator = 0;     ///< Grid: @f$\Lambda' = numerator / m\_grid\_hop@f$
-    size_t m_num_structs = 0;         ///< Slots, max over fixed block and grid
+    /// Whether the calls vary in length (capi::CallAnchorHops::varies): the figures are the bound
+    /// of size_for_varying_windows(), m_window_numerator over m_window_units hops
+    bool m_calls_vary = false;
+    int64_t m_window_units = 1;               ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
+    int64_t m_window_numerator = 0;           ///< Varying calls: @f$\Lambda = numerator / U@f$
+    size_t m_num_structs = 0;                 ///< Slots, max over fixed block and grid
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };
 
