@@ -303,7 +303,8 @@ it keeps):
   loaded model: two contexts with different options load twice.
 - ``instances``: the **shared call slots**, the ``process`` calls that may run at once, each on its
   ``ctx->instance`` below this count: a stateless model's ``max_instances`` (``ANIRA_INSTANCES_AUTO``
-  resolved to the pool's size, at least 1), clamped to the pool's size; 0 for a model declared
+  resolved to the size of the thread group that runs the handler's work, at least 1), clamped to that
+  group's size; 0 for a model declared
   ``ANIRA_MODEL_STATEFUL`` or with a State pair, whose handlers are all **exclusive**, each on an
   executor of its own.
 

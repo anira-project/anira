@@ -268,8 +268,8 @@ What each virtual of a custom ``anira::BackendBase`` becomes on the engine (the 
        thread pool)
      - ``init(info, user_data)`` / ``Engine::init(const InitInfo&)``: once per engine object,
        at the first ``anira_handler_prepare`` that reaches it, before its first load, with an
-       ``anira_init_info`` (``anira/abi/lifecycle.h``: the log level, the size of the
-       inference thread pool, the handler's context); a refused init fails that prepare and
+       ``anira_init_info`` (``anira/abi/lifecycle.h``: the log level, the sizes of the
+       realtime and the normal threads, the handler's context); a refused init fails that prepare and
        the next one calls init again.
    * - the destructor
      - ``unprepare(prepared, user_data)`` once per successful prepare, at the handler's next

@@ -35,7 +35,7 @@ For a session with reference stream size :math:`R` (the hop of the model's ancho
      - the inference time measured in host blocks
    * - :math:`\tau_\mu`
      - :math:`\kappa_\mu / \rho`, with :math:`\kappa_\mu = \mu f_s / (1000 R)`
-     - the pickup margin :math:`\mu` (ms: an idle inference thread's worst pickup under the pool's wait strategy, :ref:`usage-pickup-margin`; 0 for an inline session) measured in host blocks
+     - the pickup margin :math:`\mu` (ms: an idle inference thread's worst pickup under the idle wait of the group that runs the work, :ref:`usage-pickup-margin`; 0 for an inline session) measured in host blocks
    * - :math:`\beta`
      - ``driver_ratio``, as the prepare resolved it
      - the fraction of a host block the ordinary entries wait for results (0 unless the contract sets it); the latency counts on that wait

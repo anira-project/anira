@@ -19,7 +19,7 @@ How does anira stay real-time safe?
    of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must keep
    the processor's real-time promise) and enqueues chunks into a lock-free queue. Under worker
    execution, what ``auto`` chooses for every built-in engine, the inferences run on the context's
-   inference threads, one pool per process for every handler (:ref:`usage-execution` for inline
+   inference threads, two thread groups per process shared by every handler (:ref:`usage-execution` for inline
    and hybrid). The driver thread waits only where the host asks for it: in a ``_wait`` twin, and
    in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0 (:ref:`usage-ratio-wait`). Under
    the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands sleeping inference threads work

@@ -86,18 +86,21 @@ In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``
   class, REALTIME work first.
 - **A group's idle wait** is how its idle threads wait for work, anira's and a host thread's of its
   class: ``ANIRA_WAIT_BLOCKING`` or ``ANIRA_WAIT_SPIN_BACKOFF`` (above). The pickup margin a Hard
-  latency counts follows the realtime threads' (:ref:`usage-pickup-margin`). The normal threads have
+  latency counts follows the idle wait of the group that runs its work, the realtime threads' (the
+  normal threads' under a realtime ``SHARED``, :ref:`usage-pickup-margin`). The normal threads have
   their own, since a submit may run on an audio thread: a host that keeps that thread out of the
   kernel sets ``ANIRA_WAIT_SPIN_BACKOFF`` for both groups.
 - **Refused** at ``anira_context_create`` and in a context file, with ``ANIRA_ERROR_CONFIG`` naming
   the settings: both groups ``ANIRA_THREADS_SHARED`` (no thread at all; ``0`` and ``0`` is how a
   host brings every thread), and an idle wait set for a ``SHARED`` group (no thread of its own
   waits). On WebAssembly, where the normal group's ``ANIRA_THREADS_AUTO`` is ``SHARED``, a realtime
-  ``SHARED`` needs a normal count.
+  ``SHARED`` needs a normal count, and an idle wait set for the normal threads under their
+  ``ANIRA_THREADS_AUTO`` is accepted and without effect (one context file serves both targets).
 - **A realtime** ``SHARED`` suits a host that may not hold real-time threads (a container without
   the right to them, an offline tool): every Hard handler's work runs on the normal threads, which
-  the kernel schedules as any other thread, while its latency is sized with the realtime threads'
-  pickup margin, so its prepare logs a Warning. **A normal** ``SHARED`` saves threads (the default
+  the kernel schedules as any other thread, while its latency is sized with the pickup margin of the
+  normal threads' idle wait, which counts an idle thread that wakes at once, so its prepare logs a
+  Warning. **A normal** ``SHARED`` saves threads (the default
   on WebAssembly, where a Worker has no OS class to tell the groups apart) and runs NORMAL work on
   the realtime threads, at the real-time OS class.
 - **A group starts** at the first ``prepare`` of a handler whose work it runs, and stops with the

@@ -224,8 +224,8 @@ more (:doc:`custom_engines`).
    * - ``init(info)``
      - Once per registration, at the first prepare of a handler of the pipeline, on the caller of
        that prepare and before it, with an ``anira_init_info`` (``anira/abi/lifecycle.h``,
-       :cpp:class:`anira::InitInfo`: the log level, the pool's size, 0 when the context brought its
-       own threads, and the handler's context, whose capabilities it may query). Build what the
+       :cpp:class:`anira::InitInfo`: the log level, the sizes of the two thread groups, 0 for a group
+       whose threads the host brings, and the handler's context, whose capabilities it may query). Build what the
        processor keeps for its whole registration (behind ``user_data`` in C, which the caller may
        also fill before ``anira_pipeline_add_processor``; as members in C++). It may allocate and
        log, never call an entry that takes the lifecycle lock. A refusal
