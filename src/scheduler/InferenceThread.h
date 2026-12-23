@@ -60,7 +60,8 @@ namespace scheduler {
  * Dequeueing is deliberately done without a moodycamel::ConsumerToken: the
  * non-tokenized try_dequeue scans all producer sub-queues, so any enqueued
  * task is reliably picked up even by a single consumer, and it never
- * allocates — execute() and run_loop() stay fully allocation-free. A
+ * allocates — execute() and run_loop() stay allocation-free (but for a thread's first access to
+ * the library's thread-local storage, ChunkMark::prime_this_thread()). A
  * ConsumerToken's sticky sub-queue rotation is a many-consumer throughput
  * optimization that can intermittently miss items enqueued via producer
  * tokens (lost inference tasks, see issue #77).
@@ -131,8 +132,9 @@ public:
      *
      * @return True if an inference operation was executed, false if no work was available
      *
-     * @note This method is real-time safe and designed for repeated calls in a
-     *       high-frequency processing loop.
+     * @note This method is real-time safe once a thread's first call has made its first access to
+     *       the library's thread-local storage (ChunkMark::prime_this_thread()), and designed for
+     *       repeated calls in a high-frequency processing loop.
      */
     bool execute();
 

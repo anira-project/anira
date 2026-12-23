@@ -1,6 +1,5 @@
 #include "ChunkMark.h"
 
-#include <anira/abi/export.h>
 #include <anira/abi/status.h>
 
 #include <cassert>
@@ -18,9 +17,8 @@ thread_local const ChunkMark* t_innermost_mark = nullptr;
 
 }  // namespace
 
-ChunkMark::ChunkMark(const SessionElement& session) noexcept ANIRA_NONBLOCKING
-    : m_session(session),
-      m_outer(t_innermost_mark) {
+ChunkMark::ChunkMark(const SessionElement& session) noexcept
+    : m_session(session), m_outer(t_innermost_mark) {
     t_innermost_mark = this;
 }
 

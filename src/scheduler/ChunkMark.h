@@ -4,7 +4,7 @@
 /**
  * @file ChunkMark.h
  * @brief Whether the calling thread runs a chunk of a handler's session: the mark an inference
- * thread makes around each job, which refuses a control entry of that handler called from inside
+ * thread makes around each job, which refuses a control entry of that handler called inside it
  *
  * An inference thread runs every job of a session inside a ChunkMark of the session
  * (InferenceThread::process_job, and serve_ticket for a hybrid chunk it took): the processor's
@@ -33,7 +33,6 @@
  * every thread-local variable of a dynamically linked library.
  */
 
-#include <anira/abi/export.h>
 #include <anira/abi/status.h>
 
 namespace anira {
@@ -46,8 +45,10 @@ class SessionElement;
  */
 class ChunkMark {
 public:
-    /// Marks the calling thread as running a chunk of `session`, which outlives the mark.
-    explicit ChunkMark(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
+    /// Marks the calling thread as running a chunk of `session`, which outlives the mark. Two
+    /// thread-local stores, wait-free and allocation-free on a primed thread
+    /// (prime_this_thread()); not declared nonblocking, which forbids thread-local storage.
+    explicit ChunkMark(const SessionElement& session) noexcept;
     /// Gives the thread's chain back to the mark outside this one (none for the outermost).
     ~ChunkMark();
     ChunkMark(const ChunkMark&) = delete;
