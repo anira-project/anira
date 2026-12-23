@@ -19,7 +19,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <ios>
@@ -315,11 +314,8 @@ class AlignedFloats {
 public:
     explicit AlignedFloats(size_t count)
         : m_count(count)
-        , m_data(static_cast<float*>(std::aligned_alloc(
-              k_alignment,
-              (count * sizeof(float) + k_alignment - 1) / k_alignment * k_alignment))) {
-        if (m_data == nullptr) { throw std::bad_alloc(); }
-    }
+        , m_data(static_cast<float*>(
+              ::operator new(count * sizeof(float), std::align_val_t{k_alignment}))) {}
     float* data() noexcept { return m_data.get(); }
     const float* data() const noexcept { return m_data.get(); }
     size_t size() const noexcept { return m_count; }
@@ -328,11 +324,14 @@ public:
 
 private:
     static constexpr size_t k_alignment = anira::engine::Loaded::k_default_buffer_alignment;
-    struct Free {
-        void operator()(float* data) const noexcept { std::free(data); }
+    // The aligned operator new and delete, every platform's (MSVC's CRT has no aligned_alloc).
+    struct Delete {
+        void operator()(float* data) const noexcept {
+            ::operator delete(data, std::align_val_t{k_alignment});
+        }
     };
     size_t m_count;
-    std::unique_ptr<float, Free> m_data;
+    std::unique_ptr<float, Delete> m_data;
 };
 
 /// One call of `session` (a record of the double variant) at Time extent `extent` over a ramp,
