@@ -3687,9 +3687,9 @@ private:
 // driver thread, inside its call under inline execution): a removal would wait for the slot of
 // the plan table this very thread holds, and a prepare or a destroy would tear down what the
 // entry runs on. And so is one called on an inference thread while it runs a chunk of a session
-// of the same handler (a processor's inference hook, an engine's call): every one of them would
-// wait for that chunk, a removal for its plan slot, a prepare for the session's drain, and so
-// would its turn behind a control entry of another thread that waits for the chunk (#307).
+// of the same handler (a processor's inference hook, an engine's call): a removal of the chunk's
+// variant would wait for the chunk's count on its plan slot, a prepare for the session's drain,
+// and any of them for a control entry of another thread that waits for the chunk (#307).
 void refuse_inside_control(const anira_handler& handler, const char* entry) {
     if (inside_driver_entry(handler)) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,

@@ -396,7 +396,10 @@ typedef void (ANIRA_CALL* anira_engine_unprepare_fn)(void* prepared, void* user_
  * position, a State pair keeps its last good value. A throw across this boundary is
  * undefined. The typedef carries no real-time attribute: whether the body is real-time
  * is the engine's promise, ANIRA_ENGINE_FLAG_REALTIME_SAFE, and the calls of an engine
- * without it run outside RealtimeSanitizer's scope.
+ * without it run outside RealtimeSanitizer's scope. A control entry of the handler
+ * called from inside it is refused, wherever it runs (anira_handler_prepare,
+ * anira_handler_add_variant, anira_handler_remove_variant: ANIRA_ERROR_INVALID_STATE;
+ * anira_handler_destroy does nothing).
  * @param ctx The context of this call; valid until the callback returns. Its loaded field is
  *        what this loaded model's load handed back.
  * @param prepared What this handler's prepare on this loaded model handed back; NULL when the

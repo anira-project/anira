@@ -12,9 +12,10 @@
  * job kind runs there for the session. A control entry of a handler (anira_handler_prepare,
  * anira_handler_add_variant, anira_handler_remove_variant, anira_handler_destroy) asks
  * runs_chunk_of() before it takes the handler's control lock: called on an inference thread
- * inside a chunk of the handler's session, it would wait for that very chunk (a removal for the
- * chunk's plan slot, a prepare or a destroy for the session's drain, either one behind a control
- * entry of another thread that waits for the chunk), so it is refused instead (#307). The driver
+ * inside a chunk of the handler's session, it could wait for that very chunk (a removal of the
+ * chunk's variant for its plan slot, a prepare or a destroy for the session's drain, any of them
+ * behind a control entry of another thread that waits for the chunk), so it is refused instead,
+ * whatever it names (#307). The driver
  * thread is not marked here: a driver-thread entry marks the handler itself (DriverEntry,
  * src/capi/hard.cpp), and a chunk it runs inline runs inside that entry.
  *
