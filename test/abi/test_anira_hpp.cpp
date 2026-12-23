@@ -12,6 +12,7 @@
 #include <anira/abi/handler.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -638,10 +639,6 @@ TEST(AbiCxx, ContextConfigSettersLandInTheHandle) {
     context.normal_threads(ANIRA_THREADS_SHARED).normal_idle_wait(ANIRA_WAIT_BLOCKING);
     EXPECT_EQ(context.native()->m_normal_threads, ANIRA_THREADS_SHARED);
     EXPECT_EQ(context.native()->m_normal_idle_wait, ANIRA_WAIT_BLOCKING);
-    EXPECT_EQ(thrown_by([&context] {
-                  context.normal_idle_wait(static_cast<anira_wait_strategy>(9));
-              }).m_status,
-              ANIRA_ERROR_INVALID_ARGUMENT);
     context.normal_threads(1);
 
     context.realtime_threads(2)

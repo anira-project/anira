@@ -52,9 +52,10 @@ static_assert(ANIRA_PHASE_INIT == 9 && ANIRA_PHASE_LOAD == 10 && ANIRA_PHASE_UNL
 constexpr uint32_t k_bit0 = 1u;
 static_assert(std::is_same_v<decltype(anira_prepare_info::flags), uint32_t>,
               "the shared prepare record's flags");
-static_assert(std::is_same_v<decltype(anira_init_info::realtime_threads), uint32_t> &&
-                  std::is_same_v<decltype(anira_init_info::normal_threads), uint32_t>,
-              "the shared init record's two thread counts");
+static_assert(std::is_same_v<decltype(anira_init_info::realtime_threads), uint32_t>,
+              "the shared init record's realtime threads");
+static_assert(std::is_same_v<decltype(anira_init_info::normal_threads), uint32_t>,
+              "the shared init record's normal threads");
 static_assert(ANIRA_PREPARE_EXCLUSIVE == k_bit0, "the exclusive bit of a prepare");
 static_assert(ANIRA_PREPARE_OWN_EXECUTOR == (k_bit0 << 2), "the own-executor bit of a prepare");
 static_assert(ANIRA_ENGINE_CALL_OWN_EXECUTOR == k_bit0, "the own-executor bit of an engine call");

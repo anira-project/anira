@@ -62,6 +62,7 @@
  * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/Thread.h>
 
 #include <algorithm>

@@ -564,8 +564,8 @@ TEST(AbiJsonContext, Rejections) {
         {R"({"normal_idle_wait": "nap"})", "normal_idle_wait"},
         {R"({"realtime_threads": -1})", "realtime_threads"},
         {R"({"normal_threads": "all"})", "normal_threads"},
-        {R"({"num_threads": 2})", "\"num_threads\" is now \"realtime_threads\""},
-        {R"({"wait_strategy": "blocking"})", "\"wait_strategy\" is now \"realtime_idle_wait\""},
+        {R"({"num_threads": 2})", R"("num_threads" is now "realtime_threads")"},
+        {R"({"wait_strategy": "blocking"})", R"("wait_strategy" is now "realtime_idle_wait")"},
         {R"({"gl": {"threads": "many"}})", "gl.threads"},
     };
     for (const auto& [text, fragment] : cases) {
