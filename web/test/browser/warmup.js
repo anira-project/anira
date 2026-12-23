@@ -6,8 +6,9 @@
 // not real-time by its report, and an offline render through it completes: nothing in anira
 // gates it. A JavaScript processor's beforeInference, which runs on the Worker inside the
 // inference, is timed on its own: the plan row reports what it took beside the whole, none
-// without a processor, and a variant added under it carries that time as an estimate. The
-// verdict is window.anira_test_result.
+// without a processor, and a variant added under it carries that time as an estimate. A fixed
+// window's row reports its one window as both measured points. The verdict is
+// window.anira_test_result.
 import {
   ANIRA_EM_PROCESSOR_HOOK_BEFORE,
   ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL,
@@ -109,6 +110,17 @@ const run = async () => {
       `${copyPlan.warmupIterations} inferences, budget ${copyPlan.budgetMs.toFixed(4)} ms`
   )
   check(
+    copyPlan.measuredLowWindow === QUANTUM &&
+      copyPlan.measuredMidWindow === 0 &&
+      copyPlan.measuredHighWindow === QUANTUM &&
+      copyPlan.measuredLowMs === copyPlan.measuredMs &&
+      copyPlan.measuredMidMs === 0 &&
+      copyPlan.measuredHighMs === copyPlan.measuredMs,
+    `a fixed window's row reports its one window as both measured points and no middle: ` +
+      `${copyPlan.measuredLowWindow} / ${copyPlan.measuredMidWindow} / ` +
+      `${copyPlan.measuredHighWindow}, ${copyPlan.measuredHighMs.toFixed(4)} ms`
+  )
+  check(
     copyPlan.hookSource === anira_hook_source.ANIRA_HOOK_SOURCE_NONE &&
       copyPlan.beforeInferenceMs === 0 &&
       copyPlan.afterInferenceMs === 0,
@@ -174,7 +186,8 @@ const run = async () => {
       addedPlan.beforeInferenceMs === hookedPlan.beforeInferenceMs &&
       addedPlan.afterInferenceMs === 0 &&
       addedPlan.measuredMs > addedPlan.beforeInferenceMs &&
-      addedPlan.budgetMs === addedPlan.measuredMs,
+      addedPlan.budgetMs === addedPlan.measuredMs &&
+      addedPlan.measuredHighMs === addedPlan.measuredMs,
     `an added variant's row carries the hook's time as an estimate: ` +
       `${addedPlan?.beforeInferenceMs.toFixed(3)} ms of ${addedPlan?.measuredMs.toFixed(3)} ms ` +
       `(source ${addedPlan?.hookSource})`

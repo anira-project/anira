@@ -257,6 +257,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_Processor.cpp
 	abi/test_Engine.cpp
 	abi/test_CallWindows.cpp
+	abi/test_Estimate.cpp
 	abi/test_EngineRealtime.cpp
 	abi/test_MemoryKind.cpp
 	abi/test_State.cpp
