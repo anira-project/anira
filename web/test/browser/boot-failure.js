@@ -9,9 +9,12 @@
 //    AniraError naming the worker module, the engine and the init's error; a prepare is refused
 //    with it, with or without a warm-up, while an inline session (the bundled gain model on the
 //    module's own ONNX Runtime engine) prepares beside the record; destroying the context forgets
-//    it. Handed back, the failure is logged nowhere: no console message carries it.
+//    it. Handed back, the failure is logged nowhere: no console message carries it once each
+//    Worker wrote a marker after the bootstrap handled the failure (boot-failure-init-worker.js).
 // 2. boot-failure-import-worker.js, a module that throws at its import: ready() rejects naming
-//    the module and its error, and no console message carries it.
+//    the module and its error. (The bootstrap reports a failed import and a failed init through
+//    one function, whose silence 1 checks; a module whose import failed runs nothing afterwards
+//    that could write a marker, so its console is not read here.)
 // 3. boot-failure-timed-worker.js on two Workers that fail 300 ms apart with texts of their own:
 //    the record keeps the first, also once the second Worker failed and entered its loop.
 // 4. The same module on one Worker, its context destroyed while the engine's init waits: the
@@ -174,10 +177,11 @@ const initRejects = async (anira, check, workerModule) => {
       `an engine whose init rejects: ready() rejects with an AniraError naming the module, ` +
         `the engine and the error (${ready.error?.message ?? 'resolved'})`
     )
-    // Handed back, so logged nowhere (logging.rst, "The rule"): no Worker writes it to the console.
-    const logged = (await anira_test_console()).filter(({ text }) =>
-      text.includes(recorded)
-    )
+    // Handed back, so logged nowhere (logging.rst, "The rule"): no console message carries it,
+    // read once every Worker wrote its marker after the bootstrap handled the failure.
+    const logged = (
+      await consoleAfter('anira-test: the failed boot was handled', THREADS)
+    ).filter(({ text }) => text.includes(recorded))
     check(
       logged.length === 0,
       `and no console message carries the failure (${JSON.stringify(logged)})`
@@ -262,14 +266,6 @@ const importThrows = async (anira, check, workerModule) => {
         message.includes('this worker module throws at its import (test)'),
       `a module that throws at its import: ready() rejects naming the module and its error ` +
         `(${message || 'resolved'})`
-    )
-    const failed = `${workerModule} failed to load`
-    const logged = (await anira_test_console()).filter(({ text }) =>
-      text.includes(failed)
-    )
-    check(
-      logged.length === 0,
-      `and no console message carries the failure (${JSON.stringify(logged)})`
     )
   } finally {
     context.destroy()
@@ -417,11 +413,12 @@ const downloadCutShort = async (anira, check, workerModule, state) => {
       `${state}: the server saw the model's URL twice, the first response cut short (${seen})`
     )
     // The retry's warning, one record of the Worker's: on the console once, at warning level,
-    // from the Worker, in the format of the sink that wrote it.
+    // from the Worker, in the format of the sink that wrote it; read once the Worker wrote its
+    // marker after the engine's init.
     const retry = `onnxruntime-web: fetching ${truncated} failed (attempt 1 of 4`
-    const written = (await anira_test_console()).filter(({ text }) =>
-      text.includes(retry)
-    )
+    const written = (
+      await consoleAfter(`anira-test: the engine of ${query} is initialised`)
+    ).filter(({ text }) => text.includes(retry))
     const format = state === 'no sink' ? '[warn][native][anira.web] ' : '[anira.web] '
     check(
       written.length === 1 &&
