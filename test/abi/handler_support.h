@@ -130,9 +130,12 @@ struct Context {
         /// The idle waits, left to the platform when empty (a SHARED group refuses a set one).
         std::optional<anira_wait_strategy> m_realtime_idle_wait{};
         std::optional<anira_wait_strategy> m_normal_idle_wait{};
+        /// The thread policies, every field AUTO when empty.
+        std::optional<anira_thread_policy> m_realtime_thread_policy{};
+        std::optional<anira_thread_policy> m_normal_thread_policy{};
     };
 
-    /// A context over the two groups' counts and idle waits.
+    /// A context over the two groups' counts, idle waits and thread policies.
     explicit Context(Groups groups, anira_log_level level = ANIRA_LOG_ERROR) {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
         EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, groups.m_realtime), ANIRA_OK);
@@ -145,6 +148,18 @@ struct Context {
         if (groups.m_normal_idle_wait) {
             EXPECT_EQ(
                 anira_context_config_set_normal_idle_wait(m_config, *groups.m_normal_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_realtime_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_thread_policy(m_config,
+                                                                &*groups.m_realtime_thread_policy),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_thread_policy(m_config,
+                                                              &*groups.m_normal_thread_policy),
                 ANIRA_OK);
         }
         EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);

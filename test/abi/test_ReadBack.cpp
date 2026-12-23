@@ -1157,6 +1157,89 @@ TEST(AbiReadBack, ContextConfigThreadsAndLog) {
               ANIRA_ERROR_INVALID_ARGUMENT);
 }
 
+// Each group's thread policy: every field AUTO unset, then each field back as set (unresolved:
+// the setter checks nothing but the record's size), NULL back to AUTO, a shorter record read and
+// written within its struct_size, and a record below its fields refused.
+TEST(AbiReadBack, ContextConfigThreadPolicies) {
+    const ContextConfig config;
+    for (const bool realtime : {true, false}) {
+        SCOPED_TRACE(realtime ? "realtime" : "normal");
+        const auto set = [&](const anira_thread_policy* policy) {
+            return realtime
+                       ? anira_context_config_set_realtime_thread_policy(config.m_config, policy)
+                       : anira_context_config_set_normal_thread_policy(config.m_config, policy);
+        };
+        const auto get = [&](anira_thread_policy* out) {
+            return realtime ? anira_context_config_realtime_thread_policy(config.m_config, out)
+                            : anira_context_config_normal_thread_policy(config.m_config, out);
+        };
+        anira_thread_policy got = ANIRA_THREAD_POLICY_INIT;
+        got.priority = ANIRA_THREAD_PRIORITY_HIGH;
+        ASSERT_EQ(get(&got), ANIRA_OK);
+        EXPECT_EQ(got.struct_size, sizeof(anira_thread_policy));
+        EXPECT_EQ(got.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_AUTO)) << "unset";
+        EXPECT_EQ(got.linux_fifo_priority, 0);
+        EXPECT_EQ(got.linux_nice, ANIRA_NICE_AUTO);
+        EXPECT_EQ(got.apple_computation_ms, 0.0);
+        EXPECT_EQ(got.apple_constraint_ms, 0.0);
+        EXPECT_EQ(got.apple_period_ms, 0.0);
+        EXPECT_EQ(got.apple_relative_priority, 0);
+
+        anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+        policy.priority = ANIRA_THREAD_PRIORITY_REALTIME;
+        policy.linux_fifo_priority = 7;
+        policy.linux_nice = -3;
+        policy.apple_computation_ms = 2.5;
+        policy.apple_constraint_ms = 5.0;
+        policy.apple_period_ms = 10.0;
+        policy.apple_relative_priority = -200;  // stored as set: anira_context_create refuses it
+        ASSERT_EQ(set(&policy), ANIRA_OK);
+        got = ANIRA_THREAD_POLICY_INIT;
+        ASSERT_EQ(get(&got), ANIRA_OK);
+        EXPECT_EQ(got.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_REALTIME));
+        EXPECT_EQ(got.linux_fifo_priority, 7);
+        EXPECT_EQ(got.linux_nice, -3);
+        EXPECT_EQ(got.apple_computation_ms, 2.5);
+        EXPECT_EQ(got.apple_constraint_ms, 5.0);
+        EXPECT_EQ(got.apple_period_ms, 10.0);
+        EXPECT_EQ(got.apple_relative_priority, -200);
+
+        // A shorter getter record is written within its struct_size, which it keeps.
+        anira_thread_policy shorter = ANIRA_THREAD_POLICY_INIT;
+        shorter.struct_size = static_cast<uint32_t>(offsetof(anira_thread_policy, reserved));
+        shorter.reserved = 99U;
+        ASSERT_EQ(get(&shorter), ANIRA_OK);
+        EXPECT_EQ(shorter.struct_size, offsetof(anira_thread_policy, reserved));
+        EXPECT_EQ(shorter.apple_relative_priority, -200);
+        EXPECT_EQ(shorter.reserved, 99U) << "past struct_size";
+
+        // NULL is every field AUTO again.
+        ASSERT_EQ(set(nullptr), ANIRA_OK);
+        got = ANIRA_THREAD_POLICY_INIT;
+        got.linux_nice = 1;
+        ASSERT_EQ(get(&got), ANIRA_OK);
+        EXPECT_EQ(got.linux_nice, ANIRA_NICE_AUTO);
+        EXPECT_EQ(got.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_AUTO));
+
+        // A record below its fields, either way, and the NULL answers.
+        anira_thread_policy tiny = ANIRA_THREAD_POLICY_INIT;
+        tiny.struct_size =
+            static_cast<uint32_t>(offsetof(anira_thread_policy, apple_relative_priority));
+        EXPECT_EQ(set(&tiny), ANIRA_ERROR_INVALID_ARGUMENT);
+        EXPECT_EQ(get(&tiny), ANIRA_ERROR_INVALID_ARGUMENT);
+        EXPECT_EQ(get(nullptr), ANIRA_ERROR_INVALID_ARGUMENT);
+    }
+    anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+    EXPECT_EQ(anira_context_config_set_realtime_thread_policy(nullptr, &policy),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_set_normal_thread_policy(nullptr, &policy),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_realtime_thread_policy(nullptr, &policy),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_normal_thread_policy(nullptr, &policy),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+}
+
 TEST(AbiReadBack, ALoadedContextFileAnswersTheSame) {
     const ContextConfig config(anira_test::k_context_v3);
     ASSERT_EQ(config.m_status, ANIRA_OK) << config.m_err.message;

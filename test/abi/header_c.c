@@ -227,6 +227,23 @@ int anira_header_c_probe(void) {
                                                                                                 : 0;
     }
     {
+        /* A thread group's policy from C11: every field AUTO, and the NULL answers. */
+        anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+        checks += policy.struct_size == sizeof(anira_thread_policy) &&
+                          policy.priority == (uint32_t)ANIRA_THREAD_PRIORITY_AUTO &&
+                          policy.linux_nice == ANIRA_NICE_AUTO && policy.reserved == 0u
+                      ? 1
+                      : 0;
+        checks += anira_context_config_set_realtime_thread_policy(NULL, &policy) ==
+                          ANIRA_ERROR_INVALID_ARGUMENT
+                      ? 1
+                      : 0;
+        checks +=
+            anira_context_config_normal_thread_policy(NULL, &policy) == ANIRA_ERROR_INVALID_ARGUMENT
+                ? 1
+                : 0;
+    }
+    {
         /* The context header's records and the entries a C host calls without a context:
            referenced so that the declarations compile; the object is never linked. */
         anira_backend_id backend = ANIRA_BACKEND_ID_INIT;

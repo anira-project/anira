@@ -156,11 +156,31 @@ int main(int argc, char** argv) {
         check_status(anira_context_config_set_normal_idle_wait(shared, ANIRA_WAIT_SPIN_BACKOFF),
                      NULL,
                      "anira_context_config_set_normal_idle_wait");
+        /* A thread policy likewise: accepted and without effect where the normal threads are
+         * SHARED by their AUTO, and refused as natively where it cannot apply anywhere (a
+         * realtime level not above the normal level: a context file fails the same everywhere). */
+        anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+        policy.priority = ANIRA_THREAD_PRIORITY_LOW;
+        check_status(anira_context_config_set_normal_thread_policy(shared, &policy),
+                     NULL,
+                     "anira_context_config_set_normal_thread_policy");
         anira_context* accepted = NULL;
         check_status(anira_context_create(shared, &accepted, &err),
                      &err,
-                     "anira_context_create with an idle wait for the normal threads' AUTO");
+                     "anira_context_create with an idle wait and a policy for the normal "
+                     "threads' AUTO");
         anira_context_destroy(accepted);
+        check_status(anira_context_config_set_normal_thread_policy(shared, NULL),
+                     NULL,
+                     "anira_context_config_set_normal_thread_policy");
+        check_status(anira_context_config_set_realtime_thread_policy(shared, &policy),
+                     NULL,
+                     "anira_context_config_set_realtime_thread_policy");
+        refusal = ANIRA_ERROR_INIT;
+        check(anira_context_create(shared, &refused, &refusal) == ANIRA_ERROR_CONFIG &&
+                  refused == NULL,
+              "a realtime level below the normal level is refused on WebAssembly too");
+        check(strstr(refusal.message, "is not above") != NULL, refusal.message);
         anira_context_config_destroy(shared);
         check(anira_num_realtime_threads() == POOL_THREADS && anira_num_normal_threads() == 0u,
               "the accepted context grew no group");

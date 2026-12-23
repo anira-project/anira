@@ -620,6 +620,53 @@ TEST(AbiCxx, ContractHandleFromJsonReportsAnUpgrade) {
 
 // ---- context config --------------------------------------------------------------------------
 
+// anira::ThreadPolicy lands in the handle field by field, the nice's empty optional as
+// ANIRA_NICE_AUTO; a default ThreadPolicy is every field AUTO; and the Context refuses what
+// anira_context_create refuses, as anira::Error with ANIRA_ERROR_CONFIG.
+TEST(AbiCxx, ContextConfigThreadPoliciesLandInTheHandle) {
+    ContextConfig context;
+    context
+        .realtime_thread_policy({.priority = ANIRA_THREAD_PRIORITY_REALTIME,
+                                 .linux_fifo_priority = 6,
+                                 .linux_nice = -8,
+                                 .apple_computation_ms = 3.0,
+                                 .apple_constraint_ms = 6.0,
+                                 .apple_period_ms = 2.0})
+        .normal_thread_policy(
+            {.priority = ANIRA_THREAD_PRIORITY_LOW, .apple_relative_priority = -4});
+    const anira_thread_policy& realtime = context.native()->m_realtime_thread_policy;
+    EXPECT_EQ(realtime.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_REALTIME));
+    EXPECT_EQ(realtime.linux_fifo_priority, 6);
+    EXPECT_EQ(realtime.linux_nice, -8);
+    EXPECT_EQ(realtime.apple_computation_ms, 3.0);
+    EXPECT_EQ(realtime.apple_constraint_ms, 6.0);
+    EXPECT_EQ(realtime.apple_period_ms, 2.0);
+    const anira_thread_policy& normal = context.native()->m_normal_thread_policy;
+    EXPECT_EQ(normal.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_LOW));
+    EXPECT_EQ(normal.linux_nice, ANIRA_NICE_AUTO) << "an empty optional";
+    EXPECT_EQ(normal.apple_relative_priority, -4);
+    const anira::Context accepted(context);
+    EXPECT_NE(accepted.native(), nullptr);
+
+    context.realtime_thread_policy({});
+    const anira_thread_policy& reset = context.native()->m_realtime_thread_policy;
+    EXPECT_EQ(reset.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_AUTO));
+    EXPECT_EQ(reset.linux_fifo_priority, 0);
+    EXPECT_EQ(reset.linux_nice, ANIRA_NICE_AUTO);
+    EXPECT_EQ(reset.apple_computation_ms, 0.0);
+    EXPECT_EQ(reset.apple_constraint_ms, 0.0);
+    EXPECT_EQ(reset.apple_period_ms, 0.0);
+    EXPECT_EQ(reset.apple_relative_priority, 0);
+
+    context.realtime_thread_policy({.priority = ANIRA_THREAD_PRIORITY_HIGH})
+        .normal_thread_policy({.priority = ANIRA_THREAD_PRIORITY_VERY_HIGH});
+    const Thrown refused = thrown_by([&context] { const anira::Context created(context); });
+    EXPECT_EQ(refused.m_status, ANIRA_ERROR_CONFIG) << refused.m_what;
+    EXPECT_NE(refused.m_what.find("realtime_thread_policy.priority high is not above"),
+              std::string::npos)
+        << refused.m_what;
+}
+
 TEST(AbiCxx, ContextConfigSettersLandInTheHandle) {
     ContextConfig context;
     const anira_context_config& defaults = *context.native();
