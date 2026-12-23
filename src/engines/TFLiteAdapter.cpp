@@ -643,19 +643,20 @@ void Instance::run(const anira_engine_ctx& ctx) {
             "TfLiteTensorCopyFromBuffer");
         count_copy_in();
     }
-    // Every output as the model sizes it for this call: its descriptor's bytes.
+    tflite_check(invoke(), "TfLiteInterpreterInvoke");
+    // Every output as the invoke sized it must be its descriptor's bytes: one the runtime
+    // planned larger than a custom allocation failed AllocateTensors above, and one it sizes
+    // in the invoke (a dynamic output, copied through its tensor) is known only now.
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
         const size_t bytes = bytes_of(m_output_slots[slot], m_output_memory[slot]);
         if (TfLiteTensorByteSize(m_outputs[slot]) != bytes) {
-            throw StatusError(ANIRA_ERROR_ENGINE,
-                              std::string(k_engine) + ": output slot " + std::to_string(slot) +
-                                  ": the model sizes it at " +
-                                  std::to_string(TfLiteTensorByteSize(m_outputs[slot])) +
-                                  " bytes for this call, its descriptor at " +
-                                  std::to_string(bytes));
+            throw StatusError(
+                ANIRA_ERROR_ENGINE,
+                std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                    ": the model made " + std::to_string(TfLiteTensorByteSize(m_outputs[slot])) +
+                    " bytes there in this call, its descriptor holds " + std::to_string(bytes));
         }
     }
-    tflite_check(invoke(), "TfLiteInterpreterInvoke");
     // A result the runtime left elsewhere than the slot's memory (the executor's block, the
     // interpreter's own tensor, or a tensor an in-place operator re-pointed) is copied.
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
