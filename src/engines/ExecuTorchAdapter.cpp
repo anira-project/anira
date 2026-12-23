@@ -420,8 +420,10 @@ public:
     /// unplanned output whose slot holds its capacity, COPY with the reason else.
     Loaded::SlotEdge slot_edge(bool is_input, size_t slot) const noexcept;
 
-    /// The FIXED warm-up of the record over the executor's own blocks (zeros) at the template
-    /// (the plan holds the bound from the load on: no length asks for more afterwards); a
+    /// The FIXED warm-up of the record over the executor's own blocks (zeros) at the template,
+    /// then, for a record whose calls vary in length (Model::time_varies), as many calls at the
+    /// smallest extents through the process path (warm_up_over_scratch): the load's check that
+    /// the method runs a shorter call (set_input refuses to resize a static export's input). A
     /// failing execute is StatusError(ANIRA_ERROR_ENGINE) with the error named.
     void warm_up(uint32_t iterations) override;
 
@@ -445,7 +447,10 @@ private:
     std::vector<bool> planned(bool is_input);
     std::vector<size_t> output_capacities();
 
-    std::shared_ptr<const SharedProgram> m_shared;            ///< the program, shared
+    std::shared_ptr<const SharedProgram> m_shared;  ///< the program, shared
+    /// The record bind was given (the loaded model's, which outlives this executor): what the
+    /// warm-up at the smallest extents runs over.
+    const Model* m_record = nullptr;
     std::unique_ptr<executorch::extension::Module> m_module;  ///< this executor's, over it
     std::string m_method;  ///< the method executed per inference: the record's entry, else forward
     std::string m_execute_label;  ///< what a failing execute is named after, built once
@@ -599,6 +604,7 @@ void Instance::bind(const Model& model,
                     const std::vector<SlotBinding>& inputs,
                     const std::vector<SlotBinding>& outputs) {
     // Positional on both sides: the exactly-once rule made slot i the method's input i.
+    m_record = &model;
     const std::vector<bool> inputs_planned = planned(true);
     const std::vector<bool> outputs_planned = planned(false);
     const std::vector<size_t> capacities = output_capacities();
@@ -684,6 +690,13 @@ void Instance::warm_up(uint32_t iterations) {
         const auto result = m_module->execute(m_method, m_input_values);
         executorch_check(result.error(), (m_execute_label + " (warm-up)").c_str());
     }
+    // A record whose calls vary in length: the smallest extents too, through the process path,
+    // so that a method that cannot run them fails at load and not at its first short call.
+    if (m_record == nullptr) { return; }
+    warm_up_over_scratch(*m_record,
+                         0,
+                         iterations,
+                         [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); });
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {

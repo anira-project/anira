@@ -519,9 +519,11 @@ public:
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
 
-    /// The FIXED warm-up of the record over the managed buffers (zeros in) at the template
-    /// (every change of length plans the shape again: no warm-up at another extent saves a call
-    /// one); a failing run is StatusError(ANIRA_ERROR_ENGINE) with the status named.
+    /// The FIXED warm-up of the record over the managed buffers (zeros in) at the template,
+    /// then, for a record whose calls vary in length (Model::time_varies), as many calls at the
+    /// smallest extents through the process path (warm_up_over_scratch): the load's check that
+    /// the model runs a shorter call (a static export refuses the resize). A failing run is
+    /// StatusError(ANIRA_ERROR_ENGINE) with the status named.
     void warm_up(uint32_t iterations) override;
 
     /// One inference over the context's descriptors, each at the extents it carries:
@@ -582,6 +584,9 @@ private:
     };
 
     std::shared_ptr<const SharedModel> m_shared;  ///< the environment, the model, the options
+    /// The record bind was given (the loaded model's, which outlives this executor): what the
+    /// warm-up at the smallest extents runs over.
+    const Model* m_record = nullptr;
     LiteRtCompiledModel m_compiled_model = nullptr;
 
     std::vector<LiteRtTensorBuffer> m_input_buffers;   ///< in the signature's index order
@@ -700,6 +705,7 @@ void Instance::bind(const Model& model,
     // binding made every index some slot's.
     m_input_buffers.assign(inputs.size(), nullptr);
     m_output_buffers.assign(outputs.size(), nullptr);
+    m_record = &model;
     m_buffer_of_input_slot.clear();
     m_buffer_of_output_slot.clear();
     m_input_slots.clear();
@@ -885,6 +891,15 @@ void Instance::warm_up(uint32_t iterations) {
                                             m_output_buffers.data()),
                      "LiteRtRunCompiledModel (warm-up)");
     }
+    // A record whose calls vary in length: the smallest extents too, through the process path,
+    // so that a model that cannot run them fails at load and not at its first short call;
+    // nothing kept over the warm-up's scratch outlives it.
+    if (m_record == nullptr || !m_record->time_varies()) { return; }
+    warm_up_over_scratch(*m_record,
+                         0,
+                         iterations,
+                         [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); });
+    drop_kept();
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {

@@ -463,6 +463,31 @@ inline void expect_an_unbounded_template_is_refused_at_load(anira_engine engine,
     }
 }
 
+/// The bundled RAVE encoder (RaveDjembe) in the format of `extension`, an export whose every
+/// extent is fixed (audio [1, 1, 1024] in, the latent [1, 2, 8] out, the stream's state
+/// [1, 7136] on both sides), under a record whose audio and latent Time axes vary per call (down
+/// to 512 and 4): the executor's warm-up at the smallest extents is a call the export cannot
+/// run, so the load fails (ANIRA_ERROR_ENGINE) rather than the first short call.
+inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine engine,
+                                                                    const char* extension) {
+    anira::engine::Model model =
+        model_record(engine,
+                     std::string(ANIRA_EXTRAS_MODELS_DIR) +
+                         "/model-pool/example-models/third-party/ircam-acids/RAVE/RaveDjembe/"
+                         "models/rave_encoder." +
+                         extension,
+                     {{1, 1, 1024}, {1, 7136}},
+                     {{1, 2, 8}, {1, 7136}});
+    model.m_inputs[0].m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 512};
+    model.m_outputs[0].m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 4};
+    try {
+        const OwnExecutorSession session(model);
+        ADD_FAILURE() << "a varying record over a static export loaded";
+    } catch (const anira::StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_ENGINE) << error.what();
+    }
+}
+
 }  // namespace anira_test
 
 #endif  // ANIRA_TEST_ENGINES_ENGINE_TEST_SUPPORT_H

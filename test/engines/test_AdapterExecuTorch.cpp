@@ -430,4 +430,11 @@ TEST(AdapterExecuTorch, AnUnboundedTemplateIsRefusedAtLoad) {
                                                                 "executorch");
 }
 
+// A record whose Time axis varies over an export whose Time axis is fixed fails at load: the
+// warm-up at the smallest extents is a call the export cannot run.
+TEST(AdapterExecuTorch, AStaticExportRefusesAVaryingRecordAtLoad) {
+    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(ANIRA_ENGINE_EXECUTORCH,
+                                                                        "pte");
+}
+
 #endif  // USE_EXECUTORCH

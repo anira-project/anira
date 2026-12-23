@@ -2007,6 +2007,13 @@ TEST(AdapterTFLite, AnUnboundedTemplateIsRefusedAtLoad) {
                                                                 "tflite");
 }
 
+// A record whose Time axis varies over an export whose Time axis is fixed fails at load: the
+// warm-up at the smallest extents is a call the export cannot run.
+TEST(AdapterTFLite, AStaticExportRefusesAVaryingRecordAtLoad) {
+    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(ANIRA_ENGINE_TFLITE,
+                                                                        "tflite");
+}
+
 // Off TFLite's boundary, a call at another extent than the template's is copied through the
 // executor's block at the call's bytes, after the resize: every call doubles its input, each side
 // copied once.
@@ -2181,6 +2188,13 @@ TEST(AdapterLiteRt, AnUnboundedTemplateIsRefusedAtLoad) {
     anira_test::expect_an_unbounded_template_is_refused_at_load(ANIRA_ENGINE_LITERT,
                                                                 "tflite",
                                                                 "litert");
+}
+
+// A record whose Time axis varies over an export whose Time axis is fixed fails at load: the
+// warm-up at the smallest extents is a call the export cannot run.
+TEST(AdapterLiteRt, AStaticExportRefusesAVaryingRecordAtLoad) {
+    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(ANIRA_ENGINE_LITERT,
+                                                                        "tflite");
 }
 
 // LiteRT writes the output its plan makes into the buffer it is handed, whatever that buffer's

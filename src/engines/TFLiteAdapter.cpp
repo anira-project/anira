@@ -249,9 +249,11 @@ public:
         return (is_input ? m_input_index : m_output_index)[slot] >= 0;
     }
 
-    /// The FIXED warm-up of the record (zeros in) at the template (every change of length
-    /// re-plans the interpreter: no warm-up at another extent saves a call one); a failing
-    /// invoke is StatusError(ANIRA_ERROR_ENGINE).
+    /// The FIXED warm-up of the record (zeros in) at the template, then, for a record whose
+    /// calls vary in length (Model::time_varies), as many calls at the smallest extents through
+    /// the process path (warm_up_over_scratch): the load's check that the model runs a shorter
+    /// call (a static export refuses the resize). A failing invoke is
+    /// StatusError(ANIRA_ERROR_ENGINE).
     void warm_up(uint32_t iterations) override;
 
     /// One inference over the context's descriptors, each at the extents it carries:
@@ -291,6 +293,9 @@ private:
     TfLiteInterpreter* m_interpreter = nullptr;
     TfLiteSignatureRunner* m_runner = nullptr;  ///< the first signature's; NULL without one
 
+    /// The record bind was given (the loaded model's, which outlives this executor): what the
+    /// warm-up at the smallest extents runs over.
+    const Model* m_record = nullptr;
     std::vector<TfLiteTensor*> m_inputs;         ///< per input slot: the tensor it fills
     std::vector<const TfLiteTensor*> m_outputs;  ///< per output slot: the tensor it reads
     std::vector<std::string> m_input_names;      ///< per input slot: its signature key or name
@@ -477,6 +482,7 @@ void Instance::bind(const Model& model,
                  has_signature() ? "TfLiteSignatureRunnerAllocateTensors"
                                  : "TfLiteInterpreterAllocateTensors");
     // The check of the binding rule against the allocated tensors, and the per-slot tensors.
+    m_record = &model;
     m_inputs.clear();
     m_outputs.clear();
     m_input_names.clear();
@@ -571,6 +577,13 @@ void Instance::warm_up(uint32_t iterations) {
         // A warm-up that fails fails prepare: the model cannot run.
         tflite_check(invoke(), "TfLiteInterpreterInvoke (warm-up)");
     }
+    // A record whose calls vary in length: the smallest extents too, through the process path,
+    // so that a model that cannot run them fails at load and not at its first short call.
+    if (m_record == nullptr) { return; }
+    warm_up_over_scratch(*m_record,
+                         0,
+                         iterations,
+                         [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); });
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {
