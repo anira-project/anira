@@ -1236,6 +1236,13 @@ TEST(AbiValidate, TheWindowQuantumNeedsAMultipleInsideTheWindow) {
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message,
                     "tensor 'gain': a Static tensor has no window quantum (got 64)");
+    // 0 and 1 declare none on every tensor, one without a window included.
+    EXPECT_EQ(
+        derive_structural(beside_a_stream(TensorSpec("gain", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC)
+                                              .axis(0, ANIRA_AXIS_ANY, 1)
+                                              .window_quantum(1)))
+            .m_status,
+        ANIRA_OK);
     outcome =
         derive_structural(beside_a_stream(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
                                               .axis(0, ANIRA_AXIS_HEIGHT, 64)
@@ -1430,6 +1437,22 @@ TEST(AbiValidate, TheAnchorMayBeABufferTensorWithoutAHardContract) {
     ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
     EXPECT_EQ(outcome.m_derived.m_anchor_index, 1U);
     EXPECT_EQ(outcome.m_derived.m_inputs[0].m_hop, 512) << "a fixed window keeps its hop";
+    // A Buffer anchor pins nothing: a flexible Streamed tensor beside it stays unpinned (no
+    // window used, no hop, its dynamic extent unresolved); what such a stream does under Async is
+    // M3-C's.
+    ModelConfig flexible_beside;
+    flexible_beside.add_model_path(k_custom, "model.custom");
+    flexible_beside.input(flexible("in", 64, 4096));
+    flexible_beside.input(buffer_spec("whole", ANIRA_DYNAMIC));
+    flexible_beside.output(flexible("out", 64, 4096));
+    flexible_beside.anchor("whole");
+    outcome = derive_structural(flexible_beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    for (const anira::capi::DerivedSpec& spec :
+         {outcome.m_derived.m_inputs[0], outcome.m_derived.m_outputs[0]}) {
+        EXPECT_EQ(window_of(spec), (Window{.m_values = {64, 4096, 0, 0, 0}, .m_derived = false}));
+        EXPECT_EQ(spec.m_dims, (std::vector<int64_t>{ANIRA_DYNAMIC}));
+    }
     outcome = derive(beside);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message,

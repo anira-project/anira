@@ -127,11 +127,11 @@ bool holds_a_multiple(int64_t window_min, int64_t window_max, int64_t quantum) {
 
 // A tensor that has no window, as a refusal of its window, quantum, time ratio or anchor names
 // it: a Static or State tensor by its role, a Buffer tensor by what it lacks (a Time axis, or one
-// the job sets rather than the model).
-std::string windowless(anira_role role, bool has_time_axis) {
+// the job sets: `data_dependent_time`, its Time axis the model's, ANIRA_DATA_DEPENDENT).
+std::string windowless(anira_role role, bool data_dependent_time) {
     if (role != ANIRA_ROLE_BUFFER) { return std::string("a ") + role_word(role) + " tensor"; }
-    return has_time_axis ? "a Buffer output whose Time axis is data-dependent"
-                         : "a Buffer tensor without a Time axis";
+    return data_dependent_time ? "a Buffer output whose Time axis is data-dependent"
+                               : "a Buffer tensor without a Time axis";
 }
 
 // A window as a message names it: "window 512", "window [1, unbounded]".
@@ -227,7 +227,7 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
     const bool time_is_data_dependent =
         time_axis.has_value() && data_dependent.has_value() && *time_axis == *data_dependent;
     const bool windowed = streamed || (buffer && time_axis.has_value() && !time_is_data_dependent);
-    const std::string unwindowed = windowless(spec.m_role, time_axis.has_value());
+    const std::string unwindowed = windowless(spec.m_role, time_is_data_dependent);
 
     if (windowed) {
         // One object has no previous window, declared or derived.
@@ -281,7 +281,8 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
         if (spec.m_window_min != 0 || spec.m_window_max != 0 || spec.m_overlap != 0) {
             config_error(where + unwindowed + " has no window");
         }
-        if (spec.m_window_quantum != 0) {
+        // 0 and 1 declare none, here as on a tensor with a window.
+        if (spec.m_window_quantum > 1) {
             config_error(where + unwindowed + " has no window quantum (got " +
                          std::to_string(spec.m_window_quantum) + ")");
         }
@@ -535,8 +536,8 @@ void check_state(const anira_model_config& model) {
 // does not decide its extent (ANIRA_DATA_DEPENDENT). Such a tensor has a window, and under an
 // Async contract it may be the anchor. Reads what check_spec derived.
 bool buffer_with_job_time(const anira_tensor_spec& spec, const DerivedSpec& derived) {
-    return spec.m_role == ANIRA_ROLE_BUFFER && derived.m_time_axis.has_value() &&
-           derived.m_dims[*derived.m_time_axis] != ANIRA_DATA_DEPENDENT;
+    // check_spec gave exactly such a Buffer a window, whose minimum is at least 1 (DerivedSpec).
+    return spec.m_role == ANIRA_ROLE_BUFFER && derived.m_window_min > 0;
 }
 
 // The anchor, the tensor whose Time axis is the model's clock, after check_spec. Under a Hard
@@ -608,6 +609,7 @@ void resolve_anchor(const anira_model_config& model, const HardContract* hard, D
     const bool buffer_anchor = buffer_with_job_time(*spec, derived_of(is_input, index));
     if (spec->m_role != ANIRA_ROLE_STREAMED && !buffer_anchor) {
         const std::string what =
+            // A Buffer that is not the job's with a Time axis has a data-dependent one.
             windowless(spec->m_role, derived_of(is_input, index).m_time_axis.has_value());
         config_error("anchor '" + model.m_anchor + "' is " + what +
                      "; the anchor is a Streamed tensor, or under an Async contract a Buffer "
