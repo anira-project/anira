@@ -47,12 +47,14 @@
  * is reported with console.error (rate-limited, not through the anira log, which may be what
  * threw) and the call returns ANIRA_ERROR_UNKNOWN (a processor) or ANIRA_ERROR_ENGINE (an
  * engine), which fails the chunk the usual way (zeros, the real-time error latched); no
- * JavaScript exception unwinds through a C frame. A processor's phase or an engine's process
- * whose JavaScript method returns a Promise (an async method, also one that never awaits: the C
- * call returns before it settles) fails the same way: the package's registry returns that
- * status for it and, the first time in its scope, logs one Error record naming the processor or
- * the engine through the real-time queue; asynchronous JavaScript callbacks are not supported
- * until M4. An engine's init, which the registry's boot awaits, may be asynchronous. The
+ * JavaScript exception unwinds through a C frame. A hook that answers with a status (a
+ * processor's pre_process, post_process, before_inference, after_inference, prepare and init,
+ * an engine's process) whose JavaScript method returns a Promise (an async method, also one
+ * that never awaits: the C call returns before it settles) fails the same way: the package's
+ * registry returns that status for it and, the first time in its scope, logs one Error record
+ * naming the processor or the engine through the real-time queue; asynchronous JavaScript
+ * callbacks are not supported until M4. A void slot's Promise (reset, unprepare, release) is
+ * not read. An engine's init, which the registry's boot awaits, may be asynchronous. The
  * trampolines keep {js_key, the engine id} in a small heap record as the descriptor's user_data
  * and free it in the descriptor's release, which is always set for that purpose. An inference
  * Worker imports the context's worker module (anira_em_context_config_set_worker_module) and

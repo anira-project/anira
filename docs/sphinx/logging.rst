@@ -164,6 +164,18 @@ than ``ANIRA_OK`` latches *that* status and its chunk delivers zeros; the hop ru
 or channel out of range), each with one record naming the entry and the slot or channel
 (:ref:`processor-accessors`).
 
+**A JavaScript callback that returns a Promise** (on the web: an engine's ``process``, a processor's
+``preProcess``, ``postProcess``, ``beforeInference``, ``afterInference``, ``prepare`` or ``init``)
+fails its call as one that throws does, and the scope's registry logs one Error record
+(``anira.web``) naming the engine or the processor and the method, through the real-time queue
+from every scope: the status the call fails with cannot say why. A Promise from ``prepare`` or
+``init`` fails ``anira_handler_prepare``, whose message says only that the processor refused, so
+it is logged too, the one exception to rule 1. The registry's latch is per method and scope (the
+main thread, each inference Worker, the worklet) for the scope's life, with no counter and no
+re-arm: a pool of several Workers may log an engine's record once per Worker, and a later handler
+in a scope that logged already gets the C side's record of the failed phase alone
+(:ref:`web-registry`).
+
 Levels
 ------
 

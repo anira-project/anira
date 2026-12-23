@@ -23,13 +23,15 @@ method receives pointers into the shared memory: ``ctx`` an ``anira_processor_ct
 (nothing is ``ANIRA_OK``); one that throws fails its call. A processor without ``preProcess`` or
 ``postProcess`` runs anira's default body there.
 
-Every method is synchronous. One that returns a Promise fails its call with
-``ANIRA_ERROR_UNKNOWN``, as one that throws does: ``preProcess``, ``postProcess``,
+Every method is synchronous. A method that answers with a status and returns a Promise fails its
+call with ``ANIRA_ERROR_UNKNOWN``, as one that throws does: ``preProcess``, ``postProcess``,
 ``beforeInference`` and ``afterInference`` their chunk (zeros, the real-time error latched),
 ``prepare`` and ``init`` the handler's prepare. The first Promise of a method in a scope logs one
-Error record naming the processor and the method. An ``async`` method that never awaits returns a
-Promise too, so it fails although it did its work: remove the ``async``. Asynchronous JavaScript
-callbacks come in M4 of the 3.0 roadmap (:ref:`web-registry`).
+Error record naming the processor and the method, once for the scope's life. An ``async`` method
+that never awaits returns a Promise too, so it fails although it did its work: remove the
+``async``. ``reset``, ``unprepare`` and ``release`` return nothing, so a Promise of theirs is not
+read, and what an ``async`` one does after its first ``await`` runs later, if at all. Asynchronous
+JavaScript callbacks come in M4 of the 3.0 roadmap (:ref:`web-registry`).
 
 The phases run in different scopes (:doc:`architecture`): ``preProcess``, ``postProcess`` and
 ``reset`` in the audio worklet under a Hard contract, ``beforeInference`` and

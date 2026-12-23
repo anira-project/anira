@@ -70,14 +70,17 @@ the scope's ``env`` (its bindings and its ``Module``). :js:func:`~registry.defin
 
 A hook that throws is caught in the trampoline and reported on the console (rate-limited); the
 call fails the usual way (zeros, the real-time error latched). No JavaScript exception unwinds
-through a C frame. A hook that returns a Promise (an ``async`` method, also one that never awaits)
-fails its call the same way: the C call returns before the Promise settles, so anira cannot wait
-for it, and the registry answers the status a throw gets, ``ANIRA_ERROR_ENGINE`` for an engine's
-``process`` and ``ANIRA_ERROR_UNKNOWN`` for a processor's phase. The first such Promise of a method
-in a scope logs one Error record (``anira.web``) naming the engine or the processor and the method,
-through the real-time queue, which the page's ``drainLog`` delivers from every scope.
-Asynchronous JavaScript callbacks come in M4 (:ref:`web-realms`); an engine's ``init``, which the
-Worker awaits before its loop, may be asynchronous already.
+through a C frame. A hook that answers with a status (an engine's ``process``; a processor's
+``preProcess``, ``postProcess``, ``beforeInference``, ``afterInference``, ``prepare`` and ``init``)
+and returns a Promise (an ``async`` method, also one that never awaits) fails its call the same
+way: the C call returns before the Promise settles, so anira cannot wait for it, and the registry
+answers the status a throw gets, ``ANIRA_ERROR_ENGINE`` for the engine's ``process`` and
+``ANIRA_ERROR_UNKNOWN`` for a processor's phase. The first such Promise of a method in a scope logs
+one Error record (``anira.web``) naming the engine or the processor and the method, once for the
+scope's life, through the real-time queue, which the page's ``drainLog`` delivers from every scope.
+A hook that returns nothing (``reset``, ``unprepare``, ``release``) has no status to fail, and its
+Promise is not read. Asynchronous JavaScript callbacks come in M4 (:ref:`web-realms`); an engine's
+``init``, which the Worker awaits before its loop, may be asynchronous already.
 
 Where Each Phase Runs
 ---------------------
