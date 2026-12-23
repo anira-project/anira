@@ -698,7 +698,7 @@ TEST(AbiProcessor, PrepareSeesTheReportReleaseFiresOnce) {
         << "the handler counts as prepared while the processor prepares";
     // The rest of the record: the library's struct_size, the entry count, the two lists
     // with their canonical names, and a template of the model end of every slot (the
-    // spec's dtype and shape at the pinned window, the slot's host domain, all-zero strides,
+    // spec's dtype and shape at the window in use, the slot's host domain, all-zero strides,
     // no memory).
     EXPECT_EQ(lifetime.m_struct_size, sizeof(anira_prepare_info));
     EXPECT_EQ(lifetime.m_num_entries, anira_handler_num_entries(first));

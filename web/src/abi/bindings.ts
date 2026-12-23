@@ -1149,12 +1149,12 @@ export class AniraBindings {
   /**
    * The tensor's Time advance relative to the anchor tensor
    * (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time
-   * axis: a Buffer output's Time extent follows the anchor's by it. A flexible window is
-   * pinned at prepare under a Hard contract from the anchor hop, the anchor elements one
-   * inference consumes, chosen once for the whole model: the tensor's hop is the anchor
-   * hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a
-   * ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec
-   * without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
+   * axis: a Buffer output's Time extent follows the anchor's by it. A flexible window
+   * follows the anchor hop, the anchor elements one inference consumes, one for every
+   * tensor of an inference: the tensor's hop is the anchor hop times this ratio, so every
+   * legal anchor hop is a multiple of den (the ratio reduced), and no host block pins
+   * one; a ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer
+   * spec without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
    * ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG,
    * naming the tensor.
    *

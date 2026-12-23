@@ -189,7 +189,7 @@ export type PlanSlot = {
   windowDerived: boolean
   /**
    * The window the slot runs at, in elements along its Time axis per inference (a flexible one
-   * pinned to the anchor hop; for a Buffer slot under Async its effective maximum); 0 for a slot
+   * at the smallest anchor hop; for a Buffer slot under Async its effective maximum); 0 for a slot
    * without a window (Static, State, a Buffer without a Time axis or with a data-dependent one).
    */
   window: number

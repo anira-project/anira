@@ -223,8 +223,8 @@ typedef struct anira_plan_slot {
      * 1 where the slot's window was derived, its Streamed or Buffer spec declaring none
      * (anira_tensor_spec_set_window never called or given (0, 0), a model file without
      * "window"): from a fixed Time extent the window of that extent, from a dynamic one a
-     * flexible window, a Streamed one pinned to the anchor hop; 0 for a declared window and for
-     * a slot without a window. The same in every plan of the report. A tail field: a caller
+     * flexible window, a Streamed one at the smallest anchor hop; 0 for a declared window and
+     * for a slot without a window. The same in every plan of the report. A tail field: a caller
      * whose header ends before it gets its rows without it.
      */
     uint32_t window_derived;
