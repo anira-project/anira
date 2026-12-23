@@ -94,7 +94,8 @@ WebAssembly allocation of ``anira_sizeof(ANIRA_STRUCT_ERROR)``.
 
 ``ANIRA_ERROR_INTERNAL`` is a bug in anira, an exception the firewall could not classify: a
 returned failure anira also logs, once, at Error, with the entry's name. Report it with the log line.
-The other is a JavaScript callback's Promise on the web (:ref:`below <logging-js-promise>`).
+The other is a Promise from a JavaScript processor's ``prepare`` or ``init`` on the web, once per
+scope (:ref:`below <logging-js-promise>`).
 
 **The trace flag.** ``ANIRA_LOG_FLAG_TRACE_FAILURES`` (``context.log_flags(...)``,
 ``anira_context_config_set_log_flags``, the ``flags`` of ``anira_log_desc``) makes every failed status
