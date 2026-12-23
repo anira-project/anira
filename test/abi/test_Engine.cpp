@@ -4345,6 +4345,22 @@ TEST(AbiEngine, AnAddDropsOrRefusesThePlansAFlexibleVariantCannotRunOn) {
                     "models[0] on test.per_call runs on an engine that does not promise to run a "
                     "new length without allocating (ANIRA_ENGINE_FLAG_REALTIME_SAFE), which "
                     "execution inline needs");
+
+    // The same beside the inline auto chose: an add keeps the execution.
+    PassThroughRig chosen(pass_through_model({k_realtime_id}),
+                          custom_candidates({k_realtime_id, k_per_call_id}));
+    ASSERT_NE(chosen.m_handler, nullptr);
+    anira::ContractHandle automatic = explicit_contract(64,
+                                                        anira_test::k_rate,
+                                                        ANIRA_MISS_BYPASS,
+                                                        ANIRA_DRIVER_RATIO_AUTO,
+                                                        0.001);
+    automatic.hard_execution(ANIRA_EXECUTION_AUTO);
+    ASSERT_EQ(chosen.prepare(automatic), ANIRA_OK) << chosen.m_message;
+    ASSERT_EQ(anira_handler_get_execution(chosen.m_handler), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(chosen.add_variant(pass_through_model({k_per_call_id})), ANIRA_ERROR_NOT_SUPPORTED);
+    expect_contains(chosen.m_message, "(ANIRA_ENGINE_FLAG_REALTIME_SAFE), which execution inline");
+    EXPECT_EQ(chosen.plans(), (std::vector<std::string>{k_realtime_id})) << "the add left nothing";
 }
 
 // Inline and hybrid execution run a flexible window's lengths on the driver thread, so their

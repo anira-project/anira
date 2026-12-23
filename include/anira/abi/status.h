@@ -62,10 +62,11 @@ typedef enum anira_status {
     /**
      * Engine, provider, domain or extension kind not available here (not in this build, or not
      * served by the engine on this machine); also an engine that lacks what a flexible window
-     * promises (per-call lengths, ANIRA_ENGINE_FLAG_DYNAMIC_TIME, and under a forced inline or
-     * hybrid execution ANIRA_ENGINE_FLAG_REALTIME_SAFE beside them), and an inline execution of
-     * a flexible window whose calls cannot fit their period (at prepare a forced one; at
-     * anira_handler_add_variant any).
+     * promises (per-call lengths, ANIRA_ENGINE_FLAG_DYNAMIC_TIME, and under an inline or hybrid
+     * execution ANIRA_ENGINE_FLAG_REALTIME_SAFE beside them: forced at prepare, any at
+     * anira_handler_add_variant), and an inline execution of a flexible window whose calls
+     * cannot fit their period (at prepare a forced inline or a forced hybrid that resolves to
+     * inline; at anira_handler_add_variant any).
      */
     ANIRA_ERROR_NOT_SUPPORTED = -5,
     ANIRA_ERROR_NO_SUCH_FILE = -6,  /**< A path does not resolve to a readable file. */
@@ -96,10 +97,10 @@ typedef enum anira_status {
      * cancelled, at the first chunk boundary past the job's deadline or at admission, when the
      * plan's measured figure says the job cannot end in time (the message carries the numbers).
      * anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model
-     * for slowness, under either contract, except a forced inline execution of a flexible
-     * window whose calls cannot fit their period (ANIRA_ERROR_NOT_SUPPORTED naming the block)
-     * (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is,
-     * for one host block's burst, and its plan rows carry what the warm-up pass measured); a
+     * for slowness, under either contract, except an inline execution of a flexible window
+     * whose calls cannot fit their period (ANIRA_ERROR_NOT_SUPPORTED naming the block) (a model
+     * too slow for a Hard stream prepares, sized as an infeasible explicit budget is, for one
+     * host block's burst, and its plan rows carry what the warm-up pass measured); a
      * processor's or an engine's own prepare that returns it fails the prepare with it, as with
      * any status.
      */

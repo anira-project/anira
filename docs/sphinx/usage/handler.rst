@@ -385,8 +385,7 @@ model files that spell one window differently are variants.
        (``latency`` on an output spec).
    * - **Reported, not refused**
      - Differing internal latencies and an added variant slower than the stream is sized for
-       (:ref:`usage-variant-cost`); beside an inline stream of a flexible window, one whose calls
-       cannot fit their period is refused (:ref:`usage-flexible-windows`).
+       (:ref:`usage-variant-cost`).
 
 ``max_instances`` is compared as declared, before the pool resolves it: ``ANIRA_INSTANCES_AUTO``
 matches ``ANIRA_INSTANCES_AUTO`` alone, also where the pool would resolve it to the other variant's
@@ -706,8 +705,9 @@ control entry is refused there, whatever it names: the refusal follows the threa
 Warnings and cost
 ~~~~~~~~~~~~~~~~~
 
-What differs between variants without breaking the form rule is reported, never refused: one
-Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
+What differs between variants without breaking the form rule is reported, not refused (a flexible
+window's added plans excepted, :ref:`usage-flexible-windows`): one Warning record each, in the
+group ``anira.capi`` (:doc:`../logging`).
 
 - **Internal latencies at prepare.** The handler reports the largest internal latency per output
   over its variants. A variant with less plays that many samples early against the reported
@@ -725,9 +725,10 @@ Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
   whose inline execution ``ANIRA_EXECUTION_AUTO`` chose, an add names, in one record, every plan
   it brings that auto would not have chosen inline for, with what the plan lacks: the engine's
   real-time promise and an inline load below the driver ratio. The plans run inline all the same
-  until the next prepare, except that a flexible window's plans whose calls cannot fit their
-  period are refused (:ref:`usage-flexible-windows`). Beside a forced inline stream there is no such record (a prepare would
-  run them inline too). For a plan without the promise the add also writes, in either case, the
+  until the next prepare. Beside a forced inline stream there is no such record (a prepare would
+  run them inline too). A flexible window's plans are the exception beside either inline: they
+  need the per-call lengths and the real-time promise, and their calls fit their period, or the
+  add fails (:ref:`usage-flexible-windows`). For a plan without the promise the add also writes, in either case, the
   prepare's Warning, which says that its engine's ``reset`` and ``process`` run on the driver
   thread outside RealtimeSanitizer's scope (:ref:`logging-prepare`).
 

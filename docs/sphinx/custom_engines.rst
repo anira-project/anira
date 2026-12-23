@@ -433,7 +433,8 @@ built-in one's are its own, below); a bit the header does not define is
   runs the engine's calls on the driver thread: an engine without the flag runs there all the
   same when the contract forces the execution,
   with a Warning at prepare and at an ``anira_handler_add_variant`` that adds such plans, and its
-  ``reset`` and ``process`` run outside RealtimeSanitizer's scope; an engine with it runs inside
+  ``reset`` and ``process`` run outside RealtimeSanitizer's scope (a plan of a flexible window is
+  refused instead, :ref:`usage-flexible-windows`); an engine with it runs inside
   the scope, as every call of anira around it does. The flag is what ``ANIRA_EXECUTION_AUTO``
   asks of every plan's engine before it chooses inline (where the plan's figure fits too,
   :ref:`usage-execution`); a handler with a plan on an engine without it runs worker. Which

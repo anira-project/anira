@@ -100,7 +100,7 @@ table left empty, fails the prepare with ``ANIRA_ERROR_NOT_SUPPORTED``, naming t
 tensor. A forced inline or hybrid execution runs the lengths on the driver thread and also needs the
 engine's real-time promise (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``: no allocation for any legal length
 after the warm-up); auto runs such a plan on the inference threads. Under a forced inline execution
-every call's inferences must fit that call's period at every block of the contract's grid, or the
+(a forced hybrid that resolves to inline included) every call's inferences must fit that call's period at every block of the contract's grid, or the
 prepare fails with ``ANIRA_ERROR_NOT_SUPPORTED`` naming the block: worker execution counts what the
 calls wait in its latency. ``anira_handler_add_variant`` asks the same of the plans it adds, under
 the execution the prepare resolved: a slow one beside an inline stream, forced or chosen by auto,
@@ -328,7 +328,8 @@ What inline needs and changes:
   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` (no built-in engine does) still runs inline when the
   contract forces it, with one Warning naming its plans at ``prepare`` and when an added variant
   brings such plans (``anira_handler_add_variant``), and its calls run outside RealtimeSanitizer's
-  scope (:ref:`engines-flags`).
+  scope (:ref:`engines-flags`); a flexible window's plans are refused instead
+  (:ref:`usage-flexible-windows`).
 - **An executor of the handler's own.** The engine builds one for the handler
   (``ANIRA_PREPARE_OWN_EXECUTOR``) over a load without shared slots, so a worker and an
   inline handler of one stateless model load it twice. A stateless inline handler's engine is never

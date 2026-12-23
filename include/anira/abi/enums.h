@@ -759,7 +759,10 @@ typedef enum anira_execution {
      * call takes its inferences' time on the host's thread, which the plan's verdict measures
      * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
      * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
-     * anira_handler_add_variant that adds such plans.
+     * anira_handler_add_variant that adds such plans (a flexible window's plans excepted: an
+     * inline or hybrid execution needs ANIRA_ENGINE_FLAG_DYNAMIC_TIME and
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE for them, and refuses or drops a plan without both,
+     * ANIRA_ERROR_NOT_SUPPORTED).
      */
     ANIRA_EXECUTION_INLINE = 2,
     /**
@@ -1364,9 +1367,12 @@ typedef enum anira_phase {
  * anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its
  * engine's calls on the driver thread: one without the flag runs there all the same when
  * the contract forces it, with a Warning at prepare and at an anira_handler_add_variant
- * that adds such plans, and its calls outside RealtimeSanitizer's scope.
- * ANIRA_EXECUTION_AUTO chooses inline only for a handler whose every plan's engine sets
- * it. No built-in engine sets it.
+ * that adds such plans, and its calls outside RealtimeSanitizer's scope (a flexible
+ * window's plans excepted: an inline or hybrid execution needs
+ * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE for them, and
+ * refuses or drops a plan without both, ANIRA_ERROR_NOT_SUPPORTED). ANIRA_EXECUTION_AUTO
+ * chooses inline only for a handler whose every plan's engine sets it. No built-in
+ * engine sets it.
  */
 #define ANIRA_ENGINE_FLAG_REALTIME_SAFE 2u
 
@@ -1381,17 +1387,18 @@ typedef enum anira_phase {
  * and with no plan left anira_handler_prepare fails with ANIRA_ERROR_NOT_SUPPORTED
  * naming the engine and the tensor (declare a fixed window, window_min = window_max, for
  * an engine without it). With ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it the engine
- * promises no allocation for any legal length after the warm-up at prepare: a forced
- * inline or hybrid execution (ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID), which
- * runs lengths on the driver thread, needs both bits for a flexible window, and worker
- * execution this bit alone. Every built-in engine sets it on the CPU path of a native
- * build (not on another provider, nor under WebAssembly, where no probe ran them): each
- * call runs at the extents its tensors carry, bound in place where the engine binds the
- * slot in place. TensorFlow Lite and LiteRT plan the call's shape again at every change
- * of length (it allocates), and ExecuTorch runs at or below the bound its export
- * planned. A built-in engine refuses a template without a bound at load
- * (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow Lite a record whose calls vary in length
- * over a model with variable tensors, which it zeroes whenever it plans.
+ * promises no allocation for any legal length after the warm-up at prepare: an inline or
+ * hybrid execution (ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID: forced at prepare,
+ * or any at anira_handler_add_variant), which runs lengths on the driver thread, needs
+ * both bits for a flexible window, and worker execution this bit alone. Every built-in
+ * engine sets it on the CPU path of a native build (not on another provider, nor under
+ * WebAssembly, where no probe ran them): each call runs at the extents its tensors
+ * carry, bound in place where the engine binds the slot in place. TensorFlow Lite and
+ * LiteRT plan the call's shape again at every change of length (it allocates), and
+ * ExecuTorch runs at or below the bound its export planned. A built-in engine refuses a
+ * template without a bound at load (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow Lite a
+ * record whose calls vary in length over a model with variable tensors, which it zeroes
+ * whenever it plans.
  */
 #define ANIRA_ENGINE_FLAG_DYNAMIC_TIME 4u
 
