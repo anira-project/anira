@@ -30,7 +30,8 @@
 
 namespace anira {
 
-InferenceManager::InferenceManager(capi::ProcessorRunner& processor,
+InferenceManager::InferenceManager(const anira_handler& handler,
+                                   capi::ProcessorRunner& processor,
                                    const VariantBounds& bounds,
                                    const capi::Derived& derived,
                                    const capi::HardContract& hard,
@@ -38,7 +39,8 @@ InferenceManager::InferenceManager(capi::ProcessorRunner& processor,
                                    const anira_context_config& context_config,
                                    anira::RtLatch* rt_latch,
                                    std::atomic<uint32_t>* selection)
-    : m_session(Core::create_session(processor,
+    : m_session(Core::create_session(&handler,
+                                     processor,
                                      bounds,
                                      derived,
                                      &hard,

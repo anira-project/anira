@@ -47,6 +47,7 @@
 #include "../engines/Adapters.h"
 #include "../engines/DescriptorAdapter.h"
 #include "../platform/memory_probe.h"
+#include "../scheduler/ChunkMark.h"
 #include "../scheduler/Core.h"
 #include "../scheduler/FigureKey.h"
 #include "../scheduler/HardStream.h"
@@ -131,6 +132,16 @@ bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
 bool inside_driver_entry(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
     return handler.m_driver_entry_thread.load(std::memory_order_relaxed) ==
            anira::detail::this_thread_identity();
+}
+
+// Whether the calling thread is an inference thread running a chunk of a session of the handler
+// (ChunkMark), which it is when it runs a processor's inference hook or an engine's call there.
+// A walk of the thread's own marks, reading the const handler of each marked session (alive while
+// its mark is): the handler itself and the session it holds now are never read, so the answer
+// holds whatever another thread's control entry does to the handler meanwhile. Not nonblocking:
+// a control thread's first access to the library's thread-local storage may allocate.
+bool inside_chunk(const anira_handler& handler) noexcept {
+    return anira::ChunkMark::runs_chunk_of(handler);
 }
 
 // ==== the slots ===============================================================================
@@ -3299,6 +3310,7 @@ BuildOutcome build_handler(anira_handler& handler,
     anira::capi::ProcessorRunner* const processor_runner = handler.m_pp.get();
     const auto make_session = [&handler, &bounds, &prepared, &prepared_hard] {
         return std::make_unique<anira::InferenceManager>(
+            handler,
             *handler.m_pp,
             bounds,
             prepared,
@@ -3669,15 +3681,19 @@ private:
     anira_handler& m_handler;
 };
 
-// The refusal of a control entry called from inside a callback of a control entry of the same
-// handler (an engine's or a processor's init, load, prepare, unprepare or unload, which runs on
-// the thread that holds the control lock): it would wait for itself, and it must not run
-// inside the entry that called it. So is one called from inside a driver-thread entry of the
-// same handler (a processor's phase or hook, or the miss callback, which that entry runs on the
-// driver thread, inside its call under inline execution): a removal would wait for the slot of
-// the plan table this very thread holds, and a prepare or a destroy would tear down what the
-// entry runs on.
-void refuse_inside_control(const anira_handler& handler, const char* entry) {
+// The refusal of a control entry that reenters its handler from inside the handler's own work:
+// - from inside a callback of a control entry of the same handler (an engine's or a processor's
+//   init, load, prepare, unprepare or unload, which runs on the thread that holds the control
+//   lock), where it would wait for itself and must not run inside the entry that called it;
+// - from inside a driver-thread entry of the same handler (a processor's phase or hook, or the
+//   miss callback, which that entry runs on the driver thread, inside its call under inline
+//   execution), where a removal would wait for the slot of the plan table this very thread
+//   holds, and a prepare or a destroy would tear down what the entry runs on;
+// - on an inference thread while it runs a chunk of a session of the same handler (a
+//   processor's inference hook, an engine's call), where a removal of the chunk's variant would
+//   wait for the chunk's count on its plan slot, a prepare for the session's drain, and any of
+//   them for a control entry of another thread that waits for the chunk (#307).
+void refuse_reentry(const anira_handler& handler, const char* entry) {
     if (inside_driver_entry(handler)) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
                           std::string(entry) +
@@ -3685,6 +3701,14 @@ void refuse_inside_control(const anira_handler& handler, const char* entry) {
                               "processor's phase or hook, or the miss callback, which run on the "
                               "driver thread inside its call); a control entry runs on a control "
                               "thread, beside the stream");
+    }
+    if (inside_chunk(handler)) {
+        throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                          std::string(entry) +
+                              ": called on an inference thread inside a chunk of the same "
+                              "handler's session (a processor's inference hook, or an engine's "
+                              "call, which run there inside the chunk), which the call could wait "
+                              "for; a control entry runs on a control thread, beside the stream");
     }
     if (!holds_control(handler)) { return; }
     throw StatusError(ANIRA_ERROR_INVALID_STATE,
@@ -4141,7 +4165,8 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     const auto make_session = [&] {
         std::vector<anira::engine::PlanRequest> requests;
         append_plan_requests(handler, variant, handler.m_variant_derived[variant], hard, requests);
-        return std::make_unique<anira::InferenceManager>(build.m_runner,
+        return std::make_unique<anira::InferenceManager>(handler,
+                                                         build.m_runner,
                                                          bounds,
                                                          handler.m_derived,
                                                          hard,
@@ -4513,7 +4538,7 @@ void prepare_or_unprepare(anira_handler& handler, const anira_contract& contract
     // One control entry of the handler at a time (a destroy on another thread waits here); a
     // prepare from inside a callback of one is refused, and the handler stays as that entry
     // leaves it.
-    refuse_inside_control(handler, "anira_handler_prepare");
+    refuse_reentry(handler, "anira_handler_prepare");
     const ControlScope control(handler);
     try {
         prepare_handler(handler, contract);
@@ -5114,8 +5139,9 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
     // which a control entry on another thread holds until it is done; given back before the
     // handler, and the lock with it, is deleted. A destroy from inside a callback of a control
     // entry of this handler, or from inside one of its driver-thread entries (a processor's
-    // phase or hook, the miss callback), would free the handler under that entry: it does
-    // nothing, and says so (the entry has no status to return).
+    // phase or hook, the miss callback), would free the handler under that entry, and one on an
+    // inference thread inside a chunk of the handler's session would wait for that chunk in the
+    // session's drain: it does nothing, and says so (the entry has no status to return).
     if (holds_control(*handler)) {
         ANIRA_LOG_ERROR(anira::log_group::k_capi,
                         "anira_handler_destroy: called from inside a callback of a control entry "
@@ -5127,6 +5153,13 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
                         "anira_handler_destroy: called from inside a driver-thread entry of the "
                         "same handler (a processor's phase or hook, or the miss callback); "
                         "nothing is destroyed");
+        return;
+    }
+    if (inside_chunk(*handler)) {
+        ANIRA_LOG_ERROR(anira::log_group::k_capi,
+                        "anira_handler_destroy: called on an inference thread inside a chunk of "
+                        "the same handler's session (a processor's inference hook, or an "
+                        "engine's call), which the destroy would wait for; nothing is destroyed");
         return;
     }
     {
@@ -5217,7 +5250,7 @@ anira_status ANIRA_CALL anira_plan_report_exts(const anira_plan_report* report,
 
 // ==== the variants of a handler ===============================================================
 // Control entries: under the handler's control lock, which a control entry on another thread
-// holds until it is done, and refused from inside a callback of one (refuse_inside_control).
+// holds until it is done, and refused from inside a callback of one (refuse_reentry).
 // They run beside the playing stream of a prepared handler.
 
 anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handler,
@@ -5233,7 +5266,7 @@ anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handler,
                        err,
                        ANIRA_ERROR_INVALID_ARGUMENT,
                        "handler: NULL variant");
-    refuse_inside_control(*handler, __func__);
+    refuse_reentry(*handler, __func__);
     const ControlScope control(*handler);
     // A session exists exactly while the handler is prepared (unprepare releases it).
     const size_t index = handler->m_manager != nullptr ? add_variant_live(*handler, *model)
@@ -5249,7 +5282,7 @@ anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* handler,
                        err,
                        ANIRA_ERROR_INVALID_ARGUMENT,
                        "handler: NULL handler");
-    refuse_inside_control(*handler, __func__);
+    refuse_reentry(*handler, __func__);
     const ControlScope control(*handler);
     if (handler->m_manager != nullptr) {
         remove_variant_live(*handler, variant);

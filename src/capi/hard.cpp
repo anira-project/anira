@@ -89,7 +89,7 @@ constexpr double k_max_wait_ms = 1e12;
 // session's plan table (every chunk of the call is stamped from the version it holds; the
 // control thread waits for it) and, while the lease is held, the mark of the calling thread on
 // the handler (anira_handler::m_driver_entry_thread), which refuses a control entry the entry's
-// callbacks call (refuse_inside_control). The mark is made behind the claim and cleared before
+// callbacks call (refuse_reentry). The mark is made behind the claim and cleared before
 // the lease goes back (the destructor's body runs before the members' destructors), so one
 // entry at a time writes it. Without the lease (another driver-thread entry holds the slot)
 // nothing is marked: claimed() answers false, and the entry returns ANIRA_ERROR_CONCURRENT_CALL.

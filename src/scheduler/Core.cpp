@@ -952,7 +952,8 @@ void Core::unregister_session_locked(State& state, const std::shared_ptr<Session
 #endif
 }
 
-std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& processor,
+std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handler,
+                                                     capi::ProcessorRunner& processor,
                                                      const VariantBounds& bounds,
                                                      const capi::Derived& derived,
                                                      const capi::HardContract* hard,
@@ -1047,6 +1048,7 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // before register_session_locked() publishes the session under this lock.
     std::shared_ptr<SessionElement> const session =
         std::make_shared<SessionElement>(session_id,
+                                         handler,
                                          processor,
                                          bounds.m_internal_latency,
                                          derived,

@@ -149,6 +149,9 @@ public:
      * left exactly as they were and every loaded model this session acquired is released
      * again. Nothing leaks.
      *
+     * @param handler The C handler the session is made for (SessionElement::m_handler: what a
+     * control entry of the handler called inside a chunk of the session is refused by,
+     * ChunkMark); nullptr for a session of no handler (a test's)
      * @param processor The handler's processor runner: the phases of every chunk, and the port
      * vectors that hold the Hard stream's rings
      * @param bounds What sizes the session over the handler's variants: the largest internal
@@ -176,6 +179,7 @@ public:
      *       concurrently with other sessions' lifecycle calls.
      */
     static std::shared_ptr<SessionElement> create_session(
+        const anira_handler* handler,
         capi::ProcessorRunner& processor,
         const VariantBounds& bounds,
         const capi::Derived& derived,

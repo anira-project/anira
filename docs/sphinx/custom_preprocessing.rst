@@ -188,13 +188,13 @@ Whether a body is real-time is the processor's own promise, per phase, its ``rea
 (C++ ``realtime_phases()``): the bit of a phase, ``ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS)`` in C
 and ``k_pre_process`` in C++, the bits of ``phases()``, says that phase allocates nothing, locks
 nothing and blocks on nothing; 0 promises nothing. A real-time body calls only the
-``[callback-safe]`` entries of anira. A phase that runs inside a driver-thread entry is refused
-every control entry of its handler (``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing,
-:ref:`usage-variant-set`). Every filled phase that the contract runs on the driver
-thread must carry its bit, else prepare is ``ANIRA_ERROR_CONFIG``, naming the phase and
-``realtime_phases``. Under a Hard contract those are ``pre_process``, ``post_process`` and
-``reset``, so a processor of ``before_inference`` and ``after_inference`` alone needs no promise,
-unless the contract runs the handler inline or hybrid (``ANIRA_EXECUTION_INLINE``,
+``[callback-safe]`` entries of anira. A phase that runs inside a driver-thread entry, or on an
+inference thread inside a chunk of its handler's session, is refused every control entry of its
+handler (``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing, :ref:`usage-variant-set`).
+Every filled phase that the contract runs on the driver thread must carry its bit, else prepare is
+``ANIRA_ERROR_CONFIG``, naming the phase and ``realtime_phases``. Under a Hard contract those are
+``pre_process``, ``post_process`` and ``reset``, so a processor of ``before_inference`` and
+``after_inference`` alone needs no promise, unless the contract runs the handler inline or hybrid (``ANIRA_EXECUTION_INLINE``,
 ``ANIRA_EXECUTION_HYBRID``), which puts the two hooks on the driver thread and needs their bits
 too; under ``ANIRA_EXECUTION_AUTO`` a filled hook without
 its bit is no error but keeps the handler on worker (:ref:`usage-execution`); under Async none. A promised phase that is not filled is no error, so a processor whose bodies are
