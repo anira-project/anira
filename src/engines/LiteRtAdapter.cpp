@@ -287,6 +287,16 @@ LiteRtRankedTensorType ranked_type_of(std::span<const int64_t> dims, anira_dtype
     return type;
 }
 
+// The element count of a layout: the product of its extents; 0 for a dynamic (negative) one.
+size_t elements_of(const LiteRtLayout& layout) noexcept {
+    size_t elements = 1;
+    for (unsigned int d = 0; d < layout.rank; ++d) {
+        if (layout.dimensions[d] < 0) { return 0; }
+        elements *= static_cast<size_t>(layout.dimensions[d]);
+    }
+    return elements;
+}
+
 // One tensor of the signature as LiteRT describes it: the key it is reached by, the ranked
 // type's extents (a negative one dynamic) and its element type.
 EngineTensor engine_tensor_of(LiteRtSignature signature, const char* name, bool is_input) {
@@ -521,9 +531,20 @@ public:
 
 private:
     std::vector<EngineTensor> side_of(bool inputs);
-    /// Binds every descriptor in place (a tensor buffer over its memory) or, where it cannot,
-    /// copies through the slot's managed buffer; runs. Throws StatusError.
+    /// Plans the compiled model at the call's extents (plan_input), refuses an output
+    /// descriptor the plan does not fit, binds every descriptor in place (a tensor buffer over
+    /// its memory) or, where it cannot, copies through the slot's managed buffer; runs. Throws
+    /// StatusError.
     void run(const anira_engine_ctx& ctx);
+    /// Resizes input slot `slot` of the compiled model to `memory`'s extents where its element
+    /// count is not the one the model is planned at (LiteRtCompiledModelResizeInputTensor: the
+    /// runtime plans the shape again); returns whether it did.
+    bool plan_input(size_t slot, const CallSlot::Memory& memory);
+    /// Reads the element count every output of the plan holds
+    /// (LiteRtGetCompiledModelOutputTensorLayouts, its allocation updated): what an output
+    /// descriptor must carry, since the runtime writes the plan's output into the buffer it is
+    /// handed whatever the buffer's size.
+    void read_output_plan();
     /// The buffer of one slot for this call, typed at the call's extents: one over the
     /// descriptor's memory where it is a packed host block of the record's dtype on LiteRT's
     /// boundary (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT), kept for that memory's next call at the
@@ -534,7 +555,7 @@ private:
     /// and the off-boundary fallback follow one another in any order (a compiled model refuses a
     /// run over another buffer type than its first run's, probe P2g). Throws StatusError for a
     /// descriptor neither can take.
-    LiteRtTensorBuffer buffer_for(const anira_tensor& tensor, size_t slot, bool is_input);
+    LiteRtTensorBuffer buffer_for(const CallSlot::Memory& memory, size_t slot, bool is_input);
     /// Destroys every kept buffer over a slot's memory (no-op on empty entries).
     void drop_kept() noexcept;
     /// Destroys every LiteRT handle this executor owns (no-op on nulls).
@@ -569,8 +590,16 @@ private:
     std::vector<size_t> m_buffer_of_output_slot;       ///< per output slot
     std::vector<CallSlot> m_input_slots;               ///< per input slot: the call's memory
     std::vector<CallSlot> m_output_slots;              ///< per output slot
-    std::vector<KeptTable> m_kept_inputs;              ///< per input slot
-    std::vector<KeptTable> m_kept_outputs;             ///< per output slot
+    /// Per input slot: the element count the compiled model's input is planned at (0 for an
+    /// extent it has not been given); per output, in the signature's index order: the element
+    /// count the plan makes there (0 for one it cannot name).
+    std::vector<size_t> m_planned_input_elements;
+    std::vector<size_t> m_planned_output_elements;
+    std::vector<LiteRtLayout> m_output_layouts;  ///< the plan's, in the signature's index order
+    std::array<int, LITERT_TENSOR_MAX_RANK> m_resize_dims{};  ///< a resize's extents
+    std::vector<CallSlot::Memory> m_input_memory;             ///< per input slot: this call's
+    std::vector<KeptTable> m_kept_inputs;                     ///< per input slot
+    std::vector<KeptTable> m_kept_outputs;                    ///< per output slot
     /// Per slot: a managed buffer at the extent of the slot's last off-boundary call at another
     /// extent than the template's, kept until a call at another one replaces it.
     struct ExtentBuffer {
@@ -710,17 +739,75 @@ void Instance::bind(const Model& model,
     m_output_extent_buffers.assign(outputs.size(), ExtentBuffer{});
     m_output_memory.assign(outputs.size(), CallSlot::Memory{});
     m_output_copied_from.assign(outputs.size(), nullptr);
+    m_input_memory.assign(inputs.size(), CallSlot::Memory{});
+    // The plan at the template: every input at the template's extents (resized where the
+    // compiled model is at others, a dynamic export's at none), then what the outputs hold,
+    // which must be the record's (else the runtime would write past the template's buffers).
+    m_planned_input_elements.assign(inputs.size(), 0);
+    for (size_t slot = 0; slot < inputs.size(); ++slot) {
+        LiteRtLayout layout{};
+        litert_check(LiteRtGetCompiledModelInputTensorLayout(m_compiled_model,
+                                                             /*signature_index=*/0,
+                                                             inputs[slot].m_index,
+                                                             &layout),
+                     "LiteRtGetCompiledModelInputTensorLayout",
+                     ANIRA_ERROR_MODEL_LOAD);
+        m_planned_input_elements[slot] = elements_of(layout);
+        const TensorInfo& tensor = model.m_inputs[slot];
+        plan_input(slot,
+                   CallSlot::Memory{.m_data = nullptr,
+                                    .m_elements = tensor.template_elements(),
+                                    .m_dims = tensor.m_dims});
+    }
+    m_output_layouts.assign(outputs.size(), LiteRtLayout{});
+    m_planned_output_elements.assign(outputs.size(), 0);
+    read_output_plan();
+    for (size_t slot = 0; slot < outputs.size(); ++slot) {
+        const size_t planned = m_planned_output_elements[outputs[slot].m_index];
+        const size_t expected = model.m_outputs[slot].template_elements();
+        if (planned == expected) { continue; }
+        throw StatusError(
+            ANIRA_ERROR_CONFIG,
+            std::string(k_engine) + ": output slot " + std::to_string(slot) + " '" +
+                model.m_outputs[slot].m_name + "': the model makes " + std::to_string(planned) +
+                " elements there at the template's inputs, the record " + std::to_string(expected));
+    }
 }
 
-LiteRtTensorBuffer Instance::buffer_for(const anira_tensor& tensor, size_t slot, bool is_input) {
-    CallSlot& call_slot = is_input ? m_input_slots[slot] : m_output_slots[slot];
-    const CallSlot::Memory memory = call_slot.memory_of(tensor);
+bool Instance::plan_input(size_t slot, const CallSlot::Memory& memory) {
+    if (memory.m_elements == m_planned_input_elements[slot]) { return false; }
+    const size_t rank = std::min(memory.m_dims.size(), m_resize_dims.size());
+    for (size_t d = 0; d < rank; ++d) { m_resize_dims[d] = static_cast<int>(memory.m_dims[d]); }
+    m_planned_input_elements[slot] = 0;
+    litert_check(LiteRtCompiledModelResizeInputTensor(m_compiled_model,
+                                                      /*signature_index=*/0,
+                                                      m_buffer_of_input_slot[slot],
+                                                      m_resize_dims.data(),
+                                                      rank),
+                 "LiteRtCompiledModelResizeInputTensor");
+    m_planned_input_elements[slot] = memory.m_elements;
+    return true;
+}
+
+void Instance::read_output_plan() {
+    litert_check(LiteRtGetCompiledModelOutputTensorLayouts(m_compiled_model,
+                                                           /*signature_index=*/0,
+                                                           m_output_layouts.size(),
+                                                           m_output_layouts.data(),
+                                                           /*update_allocation=*/true),
+                 "LiteRtGetCompiledModelOutputTensorLayouts");
+    for (size_t index = 0; index < m_output_layouts.size(); ++index) {
+        m_planned_output_elements[index] = elements_of(m_output_layouts[index]);
+    }
+}
+
+LiteRtTensorBuffer Instance::buffer_for(const CallSlot::Memory& memory,
+                                        size_t slot,
+                                        bool is_input) {
+    const CallSlot& call_slot = is_input ? m_input_slots[slot] : m_output_slots[slot];
     const anira_dtype dtype = call_slot.record().m_dtype;
     const size_t bytes = memory.m_elements * tensor_run::dtype_size(dtype);
-    if (!is_input) {
-        m_output_memory[slot] = memory;
-        m_output_copied_from[slot] = nullptr;
-    }
+    if (!is_input) { m_output_copied_from[slot] = nullptr; }
     // In place: a tensor buffer over the descriptor's memory, the caller's (no deallocator),
     // typed at the call's extents, where it starts on LiteRT's boundary, as a chunk's buffer
     // always does; the one kept for the memory at those extents, or a new one in the table's
@@ -811,11 +898,31 @@ void Instance::run(const anira_engine_ctx& ctx) {
                               std::to_string(m_buffer_of_input_slot.size()) + " and " +
                               std::to_string(m_buffer_of_output_slot.size()));
     }
+    // The plan at the call's input extents, planned again where one changed; every output
+    // descriptor must hold what the plan makes there: the runtime writes it into the buffer it
+    // is handed, past the end of a shorter one.
+    bool planned = false;
     for (size_t slot = 0; slot < m_buffer_of_input_slot.size(); ++slot) {
-        m_call_inputs[m_buffer_of_input_slot[slot]] = buffer_for(ctx.inputs[slot], slot, true);
+        m_input_memory[slot] = m_input_slots[slot].memory_of(ctx.inputs[slot]);
+        planned = plan_input(slot, m_input_memory[slot]) || planned;
+    }
+    if (planned) { read_output_plan(); }
+    for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
+        m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
+        const size_t made = m_planned_output_elements[m_buffer_of_output_slot[slot]];
+        if (m_output_memory[slot].m_elements == made) { continue; }
+        throw StatusError(ANIRA_ERROR_ENGINE,
+                          std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                              ": the model makes " + std::to_string(made) +
+                              " elements there at this call's input extents, its descriptor " +
+                              "carries " + std::to_string(m_output_memory[slot].m_elements));
+    }
+    for (size_t slot = 0; slot < m_buffer_of_input_slot.size(); ++slot) {
+        m_call_inputs[m_buffer_of_input_slot[slot]] = buffer_for(m_input_memory[slot], slot, true);
     }
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
-        m_call_outputs[m_buffer_of_output_slot[slot]] = buffer_for(ctx.outputs[slot], slot, false);
+        m_call_outputs[m_buffer_of_output_slot[slot]] =
+            buffer_for(m_output_memory[slot], slot, false);
     }
 
     litert_check(LiteRtRunCompiledModel(m_compiled_model,

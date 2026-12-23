@@ -406,6 +406,35 @@ inline void expect_a_fixed_record_refuses_a_shorter_call(anira_engine engine,
     EXPECT_EQ(run_double_at(session, 512, doubled), ANIRA_ERROR_INVALID_ARGUMENT);
 }
 
+/// A record of the double variant whose Time axis varies (k_call_min to k_call_max) on `engine`,
+/// a call with its input at 512 and its output descriptor at another legal extent, shorter or
+/// longer: the model makes 512 samples, which that output does not hold or does not fill, so the
+/// call fails with ANIRA_ERROR_ENGINE and writes nothing past the output's memory.
+inline void expect_an_output_at_another_extent_is_refused(anira_engine engine,
+                                                          const char* extension) {
+    const OwnExecutorSession session(
+        variant_gain_double_record(engine, extension, k_call_min, k_call_max));
+    ASSERT_NE(session.loaded(), nullptr);
+    constexpr int64_t k_input_extent = 512;
+    constexpr float k_guard = -1234.5F;
+    AlignedFloats input(static_cast<size_t>(k_input_extent));
+    for (size_t n = 0; n < input.size(); ++n) { input[n] = 0.25F; }
+    for (const int64_t extent : {int64_t{100}, int64_t{1000}}) {
+        AlignedFloats output(static_cast<size_t>(extent) + 16);
+        for (size_t n = 0; n < output.size(); ++n) { output[n] = k_guard; }
+        const std::array<int64_t, 3> input_dims{1, 1, k_input_extent};
+        const std::array<int64_t, 3> output_dims{1, 1, extent};
+        std::vector<anira_tensor> inputs(1);
+        std::vector<anira_tensor> outputs(1);
+        anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, input_dims.data());
+        anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, output_dims.data());
+        EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE) << "output extent " << extent;
+        for (size_t n = static_cast<size_t>(extent); n < output.size(); ++n) {
+            ASSERT_EQ(output[n], k_guard) << "output extent " << extent << ", written at " << n;
+        }
+    }
+}
+
 }  // namespace anira_test
 
 #endif  // ANIRA_TEST_ENGINES_ENGINE_TEST_SUPPORT_H

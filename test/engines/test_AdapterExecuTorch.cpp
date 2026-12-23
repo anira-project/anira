@@ -413,6 +413,12 @@ TEST(AdapterExecuTorch, AFixedRecordRefusesAShorterCall) {
     anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_EXECUTORCH, "pte");
 }
 
+// A call whose output descriptor is at another legal extent than its input's fails
+// (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
+TEST(AdapterExecuTorch, AnOutputAtAnotherExtentThanItsInputIsRefused) {
+    anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_EXECUTORCH, "pte");
+}
+
 // An ExecuTorch method runs at or below the bound its export planned (the double variant's:
 // [1, 1, 65536]): a template without a bound on an axis (an unbounded Time extent) is
 // NOT_SUPPORTED at prepare, naming the engine, the slot, the axis and the export's bound. One

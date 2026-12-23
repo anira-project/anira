@@ -1612,6 +1612,12 @@ TEST(AdapterOnnxRuntime, EachCallRunsAtItsOwnTimeExtentInPlace) {
     anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_ONNXRUNTIME, "onnx", 0);
 }
 
+// A call whose output descriptor is at another legal extent than its input's fails
+// (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
+TEST(AdapterOnnxRuntime, AnOutputAtAnotherExtentThanItsInputIsRefused) {
+    anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_ONNXRUNTIME, "onnx");
+}
+
 // A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
 // below the template.
 TEST(AdapterOnnxRuntime, AFixedRecordRefusesAShorterCall) {
@@ -1977,6 +1983,12 @@ TEST(AdapterTFLite, AFixedRecordRefusesAShorterCall) {
     anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_TFLITE, "tflite");
 }
 
+// A call whose output descriptor is at another legal extent than its input's fails
+// (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
+TEST(AdapterTFLite, AnOutputAtAnotherExtentThanItsInputIsRefused) {
+    anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_TFLITE, "tflite");
+}
+
 // Off TFLite's boundary, a call at another extent than the template's is copied through the
 // executor's block at the call's bytes, after the resize: every call doubles its input, each side
 // copied once.
@@ -2136,6 +2148,37 @@ TEST(AdapterLiteRt, EachCallRunsAtItsOwnTimeExtentInPlace) {
 // below the template.
 TEST(AdapterLiteRt, AFixedRecordRefusesAShorterCall) {
     anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_LITERT, "tflite");
+}
+
+// A call whose output descriptor is at another legal extent than its input's fails
+// (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
+TEST(AdapterLiteRt, AnOutputAtAnotherExtentThanItsInputIsRefused) {
+    anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_LITERT, "tflite");
+}
+
+// LiteRT writes the output its plan makes into the buffer it is handed, whatever that buffer's
+// size: a record whose output template is not what the model makes at the template's inputs
+// (here half the double variant's) is refused at load (ANIRA_ERROR_CONFIG, naming the slot and
+// both counts), before any buffer of the template's is run over.
+TEST(AdapterLiteRt, AnOutputTemplateTheModelDoesNotMakeIsRefusedAtLoad) {
+    Model model = anira_test::variant_gain_double_record(ANIRA_ENGINE_LITERT,
+                                                         "tflite",
+                                                         anira_test::k_call_max,
+                                                         anira_test::k_call_max);
+    model.m_outputs[0].m_dims[2] = anira_test::k_call_max / 2;
+    model.m_outputs[0].m_num_elements = static_cast<size_t>(anira_test::k_call_max / 2);
+    try {
+        const anira_test::OwnExecutorSession session(model);
+        FAIL() << "the record loaded";
+    } catch (const anira::StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_CONFIG);
+        const std::string message = error.what();
+        EXPECT_NE(message.find("litert: output slot 0"), std::string::npos) << message;
+        EXPECT_NE(message.find("makes 4096 elements there at the template's inputs, the record "
+                               "2048"),
+                  std::string::npos)
+            << message;
+    }
 }
 
 // Off LiteRT's boundary, a call at another extent than the template's goes through a managed
