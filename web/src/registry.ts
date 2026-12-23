@@ -26,12 +26,14 @@ export type ScopeEnv = {
  * `unprepare` and `release`. The pointers are into the shared memory: `ctx`
  * an `anira_processor_ctx` (`layout`), `prepared` what this handler's `prepare` stored in its
  * `outPrepared` slot. A method returns an `anira_status` (nothing is `ANIRA_OK`); one that throws
- * fails its call (the C trampoline catches it and reports it on the console). So does one that
- * returns a Promise (an `async` method, also one that never awaits: anira cannot tell the two
- * apart), with `ANIRA_ERROR_UNKNOWN`, the status of a throw, and one Error record in anira's log
- * naming the processor and the method, the first time in each scope: asynchronous JavaScript
- * callbacks are not supported until M4. A processor without `preProcess` / `postProcess` runs
- * anira's default body there.
+ * fails its call (the C trampoline catches it and reports it on the console). So does a method
+ * that answers with a status (all but `reset`, `unprepare` and `release`) and returns a Promise
+ * (an `async` method, also one that never awaits: anira cannot tell the two apart), with
+ * `ANIRA_ERROR_UNKNOWN`, the status of a throw, and one Error record in anira's log naming the
+ * processor and the method, the first time in each scope: asynchronous JavaScript callbacks are
+ * not supported until M4. `reset`, `unprepare` and `release` return nothing, so a Promise of
+ * theirs is not read. A processor without `preProcess` / `postProcess` runs anira's default body
+ * there.
  */
 export interface Processor {
   preProcess?(ctx: number, prepared: number): number | void
@@ -176,8 +178,11 @@ type Entry<F, T> = {
   name: string
   factory: F
   instance: T | null
-  /** The phases (`1 << anira_phase`) whose Promise this scope logged: one record each. */
-  promised: number
+  /**
+   * The phases (`1 << anira_phase`) whose method's Promise this scope logged already: one
+   * record each for the scope's life.
+   */
+  promiseLogged: number
 }
 
 // What a call fails with when its method returned a Promise: the status the C trampoline
@@ -236,7 +241,7 @@ export class Registry {
         `anira: '${name}' and '${existing.name}' share the key ${key}; rename one`
       )
     }
-    map.set(key, { name, factory, instance: null, promised: 0 })
+    map.set(key, { name, factory, instance: null, promiseLogged: 0 })
     return key
   }
 
@@ -343,10 +348,12 @@ export class Registry {
    * fails the call with the status of a throw: anira cannot wait for it, since the C call
    * returns before it settles and a Worker's event loop does not run, and an `async` method
    * that never awaits returns one too. The first Promise of a method in this scope logs one
-   * Error record naming the processor or the engine; later ones fail like any failing status,
-   * which the C side records on the handler's latch. The record goes through the real-time
+   * Error record naming the processor or the engine, once for the scope's life (the scope sees
+   * no prepare to re-arm at); later ones fail like any failing status, which the C side records
+   * on the handler's latch with a record of its own. The record goes through the real-time
    * queue (`anira_log_rt`), which every scope may write and the main thread drains, so it
-   * reaches the page's sink from a Worker and the worklet as well.
+   * reaches the page's sink from a Worker and the worklet as well. The reason comes first and
+   * the user's name after it, so a long name cuts only the record's tail.
    */
   private status(
     module: AbiModule,
@@ -359,14 +366,14 @@ export class Registry {
       return ((result as number | void) ?? anira_status.ANIRA_OK) | 0
     const failure = callee === 'engine' ? PROMISE_FAILS_ENGINE : PROMISE_FAILS_PROCESSOR
     const entry = (callee === 'engine' ? this.engines : this.processors).get(key)
-    if (entry !== undefined && (entry.promised & (1 << phase)) === 0) {
-      entry.promised |= 1 << phase
+    if (entry !== undefined && (entry.promiseLogged & (1 << phase)) === 0) {
+      entry.promiseLogged |= 1 << phase
       this.envOf(module).abi.anira_log_rt(
         anira_log_level.ANIRA_LOG_ERROR,
         'anira.web',
-        `the JavaScript ${callee} '${entry.name}': ${METHOD_OF_PHASE[phase]} returned a ` +
-          'Promise, which fails the call: asynchronous JavaScript callbacks are not ' +
-          'supported until M4 (remove the async); phase, status',
+        'asynchronous JavaScript callbacks are not supported until M4, so a Promise fails ' +
+          `its call (remove the async): the JavaScript ${callee} '${entry.name}', its ` +
+          `${METHOD_OF_PHASE[phase]}; phase, status`,
         phase,
         failure
       )

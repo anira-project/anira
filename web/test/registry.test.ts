@@ -411,17 +411,21 @@ test('a processor method that returns a Promise fails its call, with one record 
     )
   }
   assert.deepEqual(
-    records.map(({ message }) => message.split(' returned')[0]),
-    phases.map(([, method]) => `the JavaScript processor 'org.example.async': ${method}`),
+    records.map(({ message }) => message.split(': ')[1]),
+    phases.map(
+      ([, method]) =>
+        `the JavaScript processor 'org.example.async', its ${method}; phase, status`
+    ),
     'one record per method, each naming the processor and its method'
   )
   for (const [i, [phase]] of phases.entries()) {
     const record = records[i]
     assert.equal(record.level, anira_log_level.ANIRA_LOG_ERROR)
     assert.equal(record.group, 'anira.web')
+    // The reason first, so a long name cuts only the tail.
     assert.match(
       record.message,
-      /returned a Promise.*not supported until M4.*remove the async/
+      /^asynchronous JavaScript callbacks are not supported until M4, so a Promise fails its call \(remove the async\): /
     )
     assert.equal(record.arg0, phase)
     assert.equal(record.arg1, anira_status.ANIRA_ERROR_UNKNOWN)
@@ -454,14 +458,31 @@ test('a processor method that returns a Promise fails its call, with one record 
     anira_status.ANIRA_OK
   )
   assert.equal(records.length, phases.length + 1)
-  assert.match(
-    records.at(-1)!.message,
-    /'org\.example\.thenable': beforeInference returned/
-  )
+  assert.match(records.at(-1)!.message, /'org\.example\.thenable', its beforeInference;/)
+
+  // reset, unprepare and release answer with no status: a Promise of theirs is not read, and
+  // the call succeeds without a record.
+  let released = false
+  const quiet = registry.defineProcessor('org.example.async-lifecycle', () => ({
+    async reset() {},
+    async unprepare() {},
+    async release() {
+      released = true
+    },
+  }))
+  for (const phase of [
+    p.ANIRA_PHASE_RESET,
+    p.ANIRA_PHASE_UNPREPARE,
+    p.ANIRA_PHASE_RELEASE,
+  ]) {
+    assert.equal(registry.processor(module, quiet, phase, 0, 0), anira_status.ANIRA_OK)
+  }
+  assert.ok(released)
+  assert.equal(records.length, phases.length + 1)
 })
 
 test("an engine's process that returns a Promise fails its inference; an async init still runs", async () => {
-  const { module, record, infer } = sharedMemory()
+  const { module, record, infer, reset } = sharedMemory()
   const records = loggingInto(module)
   const registry = new Registry()
   let initialised = false
@@ -481,19 +502,22 @@ test("an engine's process that returns a Promise fails its inference; an async i
       async process() {
         return anira_status.ANIRA_OK
       },
+      // An engine's reset answers with no status: its Promise is not read.
+      async reset() {},
     }),
   }))
   await registry.boot(module)
   // A loaded model of each engine.
   assert.equal(infer(registry, sync, record(16, {}, 1)), anira_status.ANIRA_OK)
   const promised = record(64, {}, 2)
+  assert.equal(reset(registry, async, promised), anira_status.ANIRA_OK)
   assert.equal(infer(registry, async, promised), anira_status.ANIRA_ERROR_ENGINE)
   assert.equal(infer(registry, async, promised), anira_status.ANIRA_ERROR_ENGINE)
   assert.equal(records.length, 1, 'one record for the engine, the first time')
   assert.equal(records[0].level, anira_log_level.ANIRA_LOG_ERROR)
   assert.match(
     records[0].message,
-    /^the JavaScript engine 'org\.example\.async-process': process returned a Promise.*M4/
+    /^asynchronous JavaScript callbacks are not supported until M4.*: the JavaScript engine 'org\.example\.async-process', its process; phase, status$/
   )
   assert.equal(records[0].arg0, anira_phase.ANIRA_PHASE_INFERENCE)
   assert.equal(records[0].arg1, anira_status.ANIRA_ERROR_ENGINE)
