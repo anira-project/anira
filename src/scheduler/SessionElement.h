@@ -515,7 +515,11 @@ public:
         // window in the chunk follow from it (SessionElement::input_hop_at, shape_chunk). Set where
         // the chunk is formed (Core::pre_process, on the driver thread) or timed (Core::
         // warm_up_inference) by SessionElement::shape_chunk, the largest a call runs until then.
-        // Plain field, synced by the queue handoffs like the stamps above.
+        // Plain field of the thread that holds the chunk where it forms or times it (the driver
+        // thread, a prepare's control thread), read there and in the collection and post_process
+        // of the driver thread: no inference thread reads it. What it shapes, the descriptors'
+        // Time extents, reaches an inference thread with the chunk by the queue handoffs, like
+        // the stamps above.
         int64_t m_anchor_hop{0};
         // One descriptor per slot of either side over the chunk's storage (built by the
         // constructor; a State slot's bound by the processor runner per inference): the engine

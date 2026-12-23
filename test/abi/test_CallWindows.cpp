@@ -61,6 +61,10 @@ struct WindowLog {
     std::atomic<size_t> m_count{0};
     /// The Time extent of input slot 0's template in the processor's prepare record.
     int64_t m_template = 0;
+    /// The handler a Moves::ResetOnce processor resets from its first pre_process (none: no
+    /// reset), and whether it did.
+    anira_handler* m_reset = nullptr;
+    bool m_reset_done = false;
 
     void clear() noexcept { m_count.store(0, std::memory_order_relaxed); }
     std::vector<int64_t> extents() const {
@@ -94,8 +98,9 @@ anira_status ANIRA_CALL log_template(const anira_prepare_info* info,
 }
 
 /// How a processor moves the rings: the default bodies, its own phases at the chunk's hop (the
-/// model tensor's Time extent, D22), or its own phases at a fixed hop of 64.
-enum class Moves { Default, ChunksHop, FixedHop };
+/// model tensor's Time extent, D22), its own phases at a fixed hop of 64, or the default bodies
+/// behind a reset of the stream from the first pre_process (anira_handler_reset, legal there).
+enum class Moves { Default, ChunksHop, FixedHop, ResetOnce };
 
 constexpr size_t k_fixed_hop = 64;
 
@@ -129,6 +134,16 @@ anira_status ANIRA_CALL post_chunks_hop(const anira_processor_ctx* ctx, void*, v
 anira_status ANIRA_CALL pre_fixed_hop(const anira_processor_ctx* ctx, void*, void*) noexcept {
     return move_slot_zero(ctx, true, true);
 }
+anira_status ANIRA_CALL pre_reset_once(const anira_processor_ctx* ctx,
+                                       void* /*prepared*/,
+                                       void* user_data) noexcept {
+    auto& log = *static_cast<WindowLog*>(user_data);
+    if (log.m_reset != nullptr && !log.m_reset_done) {
+        log.m_reset_done = true;
+        anira_handler_reset(log.m_reset);
+    }
+    return anira_processor_default_pre_process(ctx);
+}
 anira_status ANIRA_CALL post_fixed_hop(const anira_processor_ctx* ctx, void*, void*) noexcept {
     return move_slot_zero(ctx, false, true);
 }
@@ -149,6 +164,8 @@ anira_processor_desc window_logger(WindowLog& log, Moves moves = Moves::Default)
     } else if (moves == Moves::FixedHop) {
         desc.pre_process = &pre_fixed_hop;
         desc.post_process = &post_fixed_hop;
+    } else if (moves == Moves::ResetOnce) {
+        desc.pre_process = &pre_reset_once;
     }
     desc.user_data = &log;
     return desc;
@@ -845,6 +862,23 @@ TEST(AbiCallWindows, AHybridCallWaitsWhereItFormsSeveralWindows) {
         }
         anira_custom_engine_destroy(engine);
     }
+}
+
+// A processor may reset the stream from a chunk's pre_process (anira_handler_reset is the driver
+// thread's): a generator's demand, emptied by the reset, is never taken below zero by the chunk
+// being formed, and the pops go on (the reset's stale chunk is discarded, the stream starts over).
+TEST(AbiCallWindows, AResetInsidePreProcessLeavesAGeneratorsDemandWhole) {
+    anira_custom_engine* engine = make_engine(Body::Ones);
+    {
+        Rig rig(generator_model(), custom_row(), engine, Moves::ResetOnce);
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(
+            range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+        rig.m_log.m_reset = rig.m_handler.m_handler;
+        const std::vector<float> output = pop_stream(rig.m_handler.m_handler, {512, 512, 512, 512});
+        EXPECT_TRUE(rig.m_log.m_reset_done);
+        EXPECT_EQ(output.back(), 1.0F) << "the stream runs again";
+    }
+    anira_custom_engine_destroy(engine);
 }
 
 #if defined(USE_ONNXRUNTIME) || defined(USE_LIBTORCH)

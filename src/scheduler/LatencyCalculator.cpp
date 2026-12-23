@@ -326,6 +326,13 @@ LatencyCalculator::WindowsWorstCase LatencyCalculator::windows_worst_case(
         if (bound <= delay) { break; }
     }
     const int64_t calls_late = batch_delay(delay, beta);
+    // Past 2^48 units the latency cannot be represented, and size_for_varying_windows() refuses
+    // it: saturated there, before any product passes int64.
+    if (calls_late >= k_max_grid_units / high) {
+        result.m_delay = k_max_grid_units;
+        result.m_structs = std::numeric_limits<int64_t>::max();
+        return result;
+    }
     result.m_delay = calls_late * high;
     result.m_structs =
         std::min((calls_late + 1) * windows, ceil_div((calls_late + 1) * high, grid_hop));

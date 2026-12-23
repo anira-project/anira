@@ -1542,10 +1542,22 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
         // than the smallest legal anchor hop are left.
         const int64_t anchor_hop = stream.next_anchor_hop();
         if (anchor_hop == 0) { break; }
+        // A generator's chunk covers that much of the demand, taken before the attempt: the
+        // chunk's pre_process may reset the stream (a processor that calls anira_handler_reset),
+        // which empties the demand, and a decrement behind it would wrap. A chunk whose
+        // pre_process failed covers it too: it completes as zeros at its stream position.
+        if (!stream.m_input_driven) {
+            stream.m_pending_pull_samples -= static_cast<size_t>(anchor_hop);
+        }
         SessionElement::ThreadSafeStruct* const chunk =
             pre_process(session, plans, anchor_hop, unwoken);
 
         if (chunk == nullptr) {
+            // No chunk was formed, and no pre_process ran: a generator's window goes back to the
+            // demand, whose hops are dropped below.
+            if (!stream.m_input_driven) {
+                stream.m_pending_pull_samples += static_cast<size_t>(anchor_hop);
+            }
             // No slot is free: every slot holds a chunk not yet collected. This window and
             // everything else the call made ready get no inference. Every hop of the smallest
             // legal anchor hop it holds is dropped (drop_hop: one such hop of every Streamed
@@ -1577,11 +1589,6 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                       session->m_session_id,
                                       dropped);
             break;
-        }
-        // A generator's chunk covers that much of the demand (a chunk whose pre_process failed
-        // too: it completes as zeros at its stream position).
-        if (!stream.m_input_driven) {
-            stream.m_pending_pull_samples -= static_cast<size_t>(anchor_hop);
         }
         if (session->on_driver_thread()) {
             // The call's list for the batch runner. A call forms one chunk per free struct at
@@ -1923,14 +1930,23 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
                 session->stamp_state_epoch(session->m_struct_pool[i]->m_variant);
             const anira_status formed =
                 session->m_processor.pre_process(*session->m_struct_pool[i]);
-            stream.m_time_stamps.insert(stream.m_time_stamps.begin(), stream.m_current_queue);
-            session->m_struct_pool[i]->m_time_stamp = stream.m_current_queue;
-            if (formed != ANIRA_OK) {
-                // A processor's pre_process failed (the chain recorded it and kept the input
-                // rings aligned): no model input exists for this chunk. It keeps its struct
-                // and timestamp and completes as zeros at its stream position without being
-                // enqueued, the path a full queue takes, so exactly one chunk was consumed and
-                // exactly one (silent) chunk will be produced.
+            // A reset inside the pre_process (a processor that calls anira_handler_reset, on this
+            // thread) started the stream over and cleared its time stamps: the chunk is the
+            // stream's before it, stale, and takes no position in the new one.
+            const bool reset_inside = session->m_struct_pool[i]->m_dispatch_generation !=
+                                      session->m_generation.load(std::memory_order::relaxed);
+            if (!reset_inside) {
+                stream.m_time_stamps.insert(stream.m_time_stamps.begin(), stream.m_current_queue);
+                session->m_struct_pool[i]->m_time_stamp = stream.m_current_queue;
+            }
+            if (reset_inside || formed != ANIRA_OK) {
+                // A stale chunk completes as zeros at once, unrun, and the next call's reclaim
+                // frees its struct (reclaim_stale_structs), as a chunk a reset makes stale inside
+                // its batch does. A processor's pre_process that failed (the chain recorded it and
+                // kept the input rings aligned) left no model input for this chunk: it keeps its
+                // struct and timestamp and completes as zeros at its stream position without
+                // being enqueued, the path a full queue takes, so exactly one chunk was consumed
+                // and exactly one (silent) chunk will be produced.
                 session->complete_with_zeros(session->m_struct_pool[i]);
             } else if (session->on_driver_thread()) {
                 // A session on the driver thread (inline or hybrid execution): the chunk stays
