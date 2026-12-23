@@ -68,7 +68,7 @@ device (``hard_host_blocks``).
 Flexible windows and the anchor hops
 ------------------------------------
 
-A flexible window (``window_min < window_max``, declared or derived from a dynamic Time axis) is a
+A flexible window (``window_min < window_max`` on a dynamic Time axis, declared or derived) is a
 promise: the model runs any legal length per call. No host block pins it. One inference consumes
 the same span of the stream on every tensor, so its lengths follow one **anchor hop**, the anchor
 elements one inference consumes: the anchor, every Streamed tensor with a time ratio and every

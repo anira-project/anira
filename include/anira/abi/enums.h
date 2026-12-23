@@ -1374,8 +1374,8 @@ typedef enum anira_phase {
  * @brief anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies
  * per call, at or below the template's of its load record; a Time extent below the
  * template is legal only under this bit. Reported in anira_plan_info.engine_flags. A
- * flexible window (window_min below window_max on a Streamed spec, declared or derived
- * from a dynamic Time axis) promises that the model runs any legal length per call:
+ * flexible window (window_min below window_max on the dynamic Time axis of a Streamed
+ * spec, declared or derived) promises that the model runs any legal length per call:
  * under a Hard contract every plan of such a model runs on an engine with this bit, else
  * the plan is dropped under the default candidate set and refused as a named candidate,
  * and with no plan left anira_handler_prepare fails with ANIRA_ERROR_NOT_SUPPORTED
