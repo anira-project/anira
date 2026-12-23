@@ -50,6 +50,12 @@ int64_t ceil_with_epsilon(double value) {
 // an output's hop) stay far inside int64.
 constexpr int64_t k_max_grid_hop = int64_t{1} << 31;
 
+// The largest block a grid may hold in its units (LatencyCalculator::block_grid), 2^48: a block,
+// the multiples' walk past it (first_multiple() up to twice it) and the figures the worst case
+// forms from it (a block times its batch delay) stay inside int64. Far above any host: 512 frames
+// on a grid of 2^31 steps per hop is 2^40.
+constexpr int64_t k_max_grid_units = int64_t{1} << 48;
+
 /// `grid` on the least common denominator of the blocks it holds: where one multiple of the quantum
 /// or none lies between the ends, the quantum becomes that multiple or the largest block (the same
 /// blocks: the next multiple of a lone one is at least twice it, past the largest block), and
@@ -637,7 +643,7 @@ LatencyCalculator::BlockGrid LatencyCalculator::block_grid(const capi::Derived& 
     // the largest block stands for it (the same two blocks), so that no quantum of any finite size
     // is rationalised or scaled out of int64's range.
     const Rational element{.m_numerator = 1, .m_denominator = std::llround(hop)};
-    Rational quantum = quantum_is_host_block_min(hard) ? first : element;
+    Rational quantum = default_quantum_is_host_block_min(hard) ? first : element;
     if (hard.m_host_block_quantum >= hard.m_host_block_max) {
         quantum = last;
     } else if (hard.m_host_block_quantum > 0.0) {
@@ -663,6 +669,12 @@ LatencyCalculator::BlockGrid LatencyCalculator::block_grid(const capi::Derived& 
         }
         units *= factor;
     }
+    // Every block and quantum lies at or below the largest block, so its bound bounds them all.
+    if (last.m_numerator > k_max_grid_units / (units / last.m_denominator)) {
+        throw std::invalid_argument(
+            "contract: host_block_max is too large to count its blocks on their grid (above 2^48 "
+            "steps); declare smaller blocks, or blocks and a quantum of smaller denominators.");
+    }
     const auto in_units = [units](const Rational& value) {
         return value.m_numerator * (units / value.m_denominator);
     };
@@ -675,7 +687,7 @@ LatencyCalculator::BlockGrid LatencyCalculator::block_grid(const capi::Derived& 
     return reduced_to_present_blocks(grid);
 }
 
-bool LatencyCalculator::quantum_is_host_block_min(const capi::HardContract& hard) noexcept {
+bool LatencyCalculator::default_quantum_is_host_block_min(const capi::HardContract& hard) noexcept {
     return !(hard.m_host_block_quantum > 0.0) && hard.m_host_block_min > 0.0 &&
            hard.m_host_block_min < 1.0;
 }

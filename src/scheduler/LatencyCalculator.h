@@ -299,25 +299,30 @@ public:
      * host_block_min, the quantum and host_block_max over the reference stream's hop @f$R@f$,
      * each the rational rationalize() recovers from it in hops: the two ends and every multiple of
      * the quantum between them (BlockGrid), on the least common denominator @f$G@f$ of those
-     * blocks. The quantum is host_block_quantum where it is declared; else one anchor element, or
-     * host_block_min where that is smaller (blocks of 1/2048 to 512/2048: the quantum 1/2048), so
-     * the blocks are counted from host_block_min on every path. A fixed contract (host_block_min
-     * equal to host_block_max, or unset), and two ends a relative 1e-6 apart, are one block, the
-     * largest (@f$M = S = X@f$), whatever the quantum.
+     * blocks. The quantum is host_block_quantum where it is declared below host_block_max; one at
+     * or above it has no multiple between the ends, and the largest block stands for it, whatever
+     * its size. Without one it is one anchor element, or host_block_min where that is smaller
+     * (blocks of 1/2048 to 512/2048: the quantum 1/2048, default_quantum_is_host_block_min()),
+     * so the blocks are counted from host_block_min on every path. A fixed contract
+     * (host_block_min equal to host_block_max, or unset), and two ends a relative 1e-6 apart, are
+     * one block, the largest (@f$M = S = X@f$), whatever the quantum.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and quantum)
      * @return The grid
      * @throws std::invalid_argument for an anchor without a stream or a host_block_max that is not
-     * positive (no blocks to count: the callers check both first), when the three's common
-     * denominator would exceed @f$2^{31}@f$ units per hop, or a figure is too small to represent
-     * (the validator refuses such a contract at prepare)
+     * positive (no blocks to count: the callers check both first), when the denominators of the
+     * ends and the quantum (declared below host_block_max, or the default) would need more than
+     * @f$2^{31}@f$ units per hop, when the largest block would take more than @f$2^{48}@f$ units,
+     * or when a figure is too small to represent (the validator refuses such a contract at
+     * prepare)
      */
     static BlockGrid block_grid(const capi::Derived& derived, const capi::HardContract& hard);
 
     /**
-     * @brief Whether a range's quantum is its smallest block: no host_block_quantum declared and
-     * a host_block_min above 0 and below one anchor element, the default block_grid() takes then
+     * @brief Whether a range's default quantum is its smallest block: no host_block_quantum
+     * declared and a host_block_min above 0 and below one anchor element (a declared quantum equal
+     * to host_block_min answers false: it is no default), what block_grid() takes then
      *
      * What prepare's Warning reads (a host with blocks finer than host_block_min must declare its
      * quantum); a fixed contract, whose one block has no steps, answers it too, so the caller
@@ -326,7 +331,7 @@ public:
      * @param hard The contract's Hard half (its host_block_min and quantum)
      * @return True when the default quantum is host_block_min
      */
-    static bool quantum_is_host_block_min(const capi::HardContract& hard) noexcept;
+    static bool default_quantum_is_host_block_min(const capi::HardContract& hard) noexcept;
 
     /**
      * @brief The inline load of an inference time of one hop period: the largest share of a host

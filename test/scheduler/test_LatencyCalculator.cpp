@@ -1611,6 +1611,14 @@ TEST(LatencyCalculatorQuantum, AGridItCannotRepresentIsRefused) {
     EXPECT_NE(refusal(1.0 / 1048573.0, 3.0 / 1048571.0, 0.0).find("at most 2^31 steps per hop"),
               std::string::npos);
     EXPECT_EQ(refusal(1.0 / 1048573.0, 1.0, 0.0), "") << "a whole largest block keeps the grid";
+    // A largest block of more than 2^48 units of its grid: 2^44 frames on a grid of 2^-20, without
+    // a quantum and with one, which would wrap a block, or the quantum to 0, in int64.
+    const double huge = 17592186044416.0;  // 2^44
+    EXPECT_NE(refusal(1.0 / 1048576.0, huge, 0.0).find("too large to count its blocks"),
+              std::string::npos);
+    EXPECT_NE(refusal(1.0 / 1048576.0, huge + (huge / 4.0), huge).find("too large"),
+              std::string::npos);
+    EXPECT_EQ(refusal(1.0 / 1048576.0, 268435456.0, 0.0), "") << "2^28 frames on 2^-20: 2^48";
 }
 
 // A quantum at or above the largest block has no multiple between the ends: the range is its two
@@ -2114,7 +2122,7 @@ TEST(LatencyCalculatorGrid, EveryFigureCountsExactlyTheGridsBlocks) {
         {.m_hop = 1, .m_units = 32, .m_first = 2, .m_last = 16, .m_quantum = 0, .m_output = 2048},
         // 3/4 to 5/4 without a quantum: 3/2 lies past the largest, the two ends alone.
         {.m_hop = 1, .m_units = 4, .m_first = 3, .m_last = 5, .m_quantum = 0, .m_output = 1},
-        // Declared quanta off the ends, wider than the range, and one multiple between them.
+        // Declared quanta off the ends, above the largest block, and one multiple between them.
         {.m_hop = 4, .m_units = 4, .m_first = 3, .m_last = 29, .m_quantum = 5, .m_output = 4},
         {.m_hop = 3, .m_units = 1, .m_first = 2, .m_last = 7, .m_quantum = 10, .m_output = 3},
         {.m_hop = 1, .m_units = 12, .m_first = 9, .m_last = 15, .m_quantum = 4, .m_output = 5},
