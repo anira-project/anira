@@ -134,17 +134,15 @@ std::shared_ptr<anira::capi::BytesCarrier> make_carrier(const void* bytes,
     return std::make_shared<anira::capi::BytesCarrier>(bytes, size, ownership, release, ctx);
 }
 
-// A host block, step or rate in a refusal's words: %g names NaN, inf and every fraction a host can
-// have meant (0.25, 0.333333).
+}  // namespace
+
+namespace anira::capi {
+
 std::string figure_text(double value) {
     std::array<char, 32> text{};
     static_cast<void>(std::snprintf(text.data(), text.size(), "%g", value));
     return {text.data()};
 }
-
-}  // namespace
-
-namespace anira::capi {
 
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate) {
     const bool unset = host_block_min == 0.0 && host_block_max == 0.0;
@@ -170,20 +168,11 @@ std::string host_blocks_refusal(double host_block_min, double host_block_max, do
     return {};
 }
 
-std::string host_block_step_refusal(double host_block_min,
-                                    double host_block_max,
-                                    double host_block_step) {
-    if (host_block_step == 0.0) { return {}; }  // no step declared
-    if (!(std::isfinite(host_block_step) && host_block_step > 0.0)) {
-        return "host_block_step " + figure_text(host_block_step) +
-               " must be finite and > 0 (0 declares no step)";
-    }
-    // A range's width bounds its step; a fixed contract's one block takes any.
-    const bool range = host_block_min > 0.0 && host_block_min < host_block_max;
-    if (range && host_block_step > host_block_max - host_block_min) {
-        return "host_block_step " + figure_text(host_block_step) +
-               " exceeds the width of the range " + figure_text(host_block_min) + " to " +
-               figure_text(host_block_max);
+std::string host_block_quantum_refusal(double host_block_quantum) {
+    if (host_block_quantum == 0.0) { return {}; }  // no quantum declared
+    if (!(std::isfinite(host_block_quantum) && host_block_quantum > 0.0)) {
+        return "host_block_quantum " + figure_text(host_block_quantum) +
+               " must be finite and > 0 (0 declares no quantum)";
     }
     return {};
 }
@@ -406,24 +395,22 @@ anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_contract* cont
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-// Checked against the blocks stored now; a later set_host_blocks that narrows the range below the
-// step is the prepare's refusal (validate's check_contract).
-anira_status ANIRA_CALL anira_contract_hard_set_host_block_step(anira_contract* contract,
-                                                                double host_block_step)
+// The quantum alone decides: its multiples between whatever ends the contract has, now or after a
+// later set_host_blocks, are the range's blocks.
+anira_status ANIRA_CALL anira_contract_hard_set_host_block_quantum(anira_contract* contract,
+                                                                   double host_block_quantum)
     ANIRA_NOEXCEPT try {
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
     // No anira_error to fill: the message reaches the boundary trace only.
-    const std::string refusal = anira::capi::host_block_step_refusal(hard->m_host_block_min,
-                                                                     hard->m_host_block_max,
-                                                                     host_block_step);
+    const std::string refusal = anira::capi::host_block_quantum_refusal(host_block_quantum);
     ANIRA_CAPI_REQUIRE(refusal.empty(),
                        nullptr,
                        ANIRA_ERROR_INVALID_ARGUMENT,
                        "contract: %s",
                        refusal.c_str());
-    hard->m_host_block_step = host_block_step;
+    hard->m_host_block_quantum = host_block_quantum;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1478,13 +1465,15 @@ anira_status ANIRA_CALL anira_contract_hard_host_blocks(const anira_contract* co
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_contract_hard_host_block_step(const anira_contract* contract,
-                                                            double* host_block_step) ANIRA_NOEXCEPT
-    try {
-    if (contract == nullptr || host_block_step == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+anira_status ANIRA_CALL anira_contract_hard_host_block_quantum(const anira_contract* contract,
+                                                               double* host_block_quantum)
+    ANIRA_NOEXCEPT try {
+    if (contract == nullptr || host_block_quantum == nullptr) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     const anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    *host_block_step = hard->m_host_block_step;
+    *host_block_quantum = hard->m_host_block_quantum;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

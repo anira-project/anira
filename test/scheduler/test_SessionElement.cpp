@@ -96,8 +96,9 @@ SizingResult prepare_and_measure(const anira::ModelConfig& model,
                                  const SizingHostBlocks& blocks,
                                  double budget_ms = 10.0,
                                  double driver_ratio = 0.0) {
-    const SizingSession session(model,
-                                anira_test::sizing_contract(blocks, budget_ms, driver_ratio));
+    const SizingSession session(
+        model,
+        anira_test::sizing_contract(blocks, model, budget_ms, driver_ratio));
     EXPECT_EQ(session.prepared(), ANIRA_OK) << session.message();
     return session.measure();
 }
@@ -514,7 +515,11 @@ namespace {
 struct ClearDeadlockFixture {
     anira_test::SizingSession m_handler{
         anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2),
-        anira_test::sizing_contract(anira_test::sizing_host_blocks(2048, 48000), 40.0, 0.5)};
+        anira_test::sizing_contract(
+            anira_test::sizing_host_blocks(2048, 48000),
+            anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2),
+            40.0,
+            0.5)};
     std::atomic<bool> m_cleared{false};
 };
 }  // namespace
@@ -781,9 +786,11 @@ TEST(OneSidedStreamingPrepareStandalone, GeneratorPrepareTerminates) {
     auto fixture = std::make_unique<GeneratorPrepareFixture>();
     GeneratorPrepareFixture* const raw = fixture.get();
     std::thread([raw] {
-        raw->m_handler.emplace(
-            generator_model(),
-            anira_test::sizing_contract(host_blocks(512, 48000, true), 10.0, 0.0));
+        raw->m_handler.emplace(generator_model(),
+                               anira_test::sizing_contract(host_blocks(512, 48000, true),
+                                                           generator_model(),
+                                                           10.0,
+                                                           0.0));
         raw->m_prepared.store(true, std::memory_order_release);
     }).detach();
 

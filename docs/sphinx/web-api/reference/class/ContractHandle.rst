@@ -27,10 +27,11 @@ inference, from 0 to 1; left out, ``ANIRA_DRIVER_RATIO_AUTO``, which the prepare
 ``"driver_wait"``) is how the driver thread waits for a result; left out, the module's default,
 ``ANIRA_WAIT_SPIN_BACKOFF``: the audio worklet and the page's main thread may not block, so an
 ``ANIRA_WAIT_BLOCKING`` set here spins all the same, with an Info record at prepare
-(:ref:`usage-driver-wait`). ``hardHostBlockStep`` (the ``hostBlockStep`` field, the fourth
-argument of ``hardHostBlocks``, the contract file's ``"host_block_step"``) is the step between two
-blocks of the range, in anchor elements; left out, none is declared
-(:ref:`usage-fractional-blocks`).
+(:ref:`usage-driver-wait`). ``hardHostBlockQuantum`` (the ``hostBlockQuantum`` field, the fourth
+argument of ``hardHostBlocks``, the contract file's ``"host_block_quantum"``) is the quantum of the
+range, whose multiples between the two ends are its blocks, in anchor elements; left out, none is
+declared and the range counts the multiples of one anchor element, or of ``hostBlockMin`` where
+that is smaller (:ref:`usage-fractional-blocks`).
 
 ``ContractHandle.async(anira, options)`` builds an Async contract from an ``AsyncContractOptions``
 (``deadlineMs``, ``onLate``, ``parallel``, ``maxTickets``, ``edgeCost``; the twin of
@@ -42,4 +43,4 @@ Async contract, throw ``ANIRA_ERROR_WRONG_CONTRACT``.
 
 .. js:autoclass:: ContractHandle.ContractHandle
    :short-name:
-   :members: fromUrl, fromJson, hard, async, hardHostBlocks, hardHostBlockStep, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, asyncDeadline, asyncPolicy, edgeCost, native, destroy
+   :members: fromUrl, fromJson, hard, async, hardHostBlocks, hardHostBlockQuantum, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, asyncDeadline, asyncPolicy, edgeCost, native, destroy

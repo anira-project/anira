@@ -246,6 +246,16 @@ its Warnings, the session record and the report. The plan line names the handler
 (:ref:`usage-execution`) and the pickup margin the row carries (``pickup_margin_ms``,
 :ref:`usage-pickup-margin`; 0.000 ms for an inline plan).
 
+**A range counted in steps of its smallest block.** A Hard block range without
+``host_block_quantum`` whose ``host_block_min`` is below one anchor element (a control-rate model's
+fractional blocks) is counted in multiples of that smallest block; before anything is built the
+prepare logs one Warning naming the step, as a fraction of an anchor element, and the field a host
+with finer blocks declares (:ref:`usage-fractional-blocks`):
+
+.. code-block:: text
+
+    anira_handler_prepare: host blocks counted in steps of host_block_min (1/32 of an anchor element); declare host_block_quantum if the host's blocks are finer
+
 **An inline handler.** Under ``ANIRA_EXECUTION_INLINE`` a plan's record names the mode and the
 inline load against the resolved driver ratio, which its verdict reads (:ref:`usage-plan-report`),
 in place of the load of parallel inferences; its pass ran on the preparing thread. The session's

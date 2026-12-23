@@ -46,7 +46,7 @@
  * sample only once a whole one has accumulated, floor(k * b) samples by its k-th call, so one
  * call carries floor(b) or ceil(b) of them (0 or 1 under 0.25, the 1 on every fourth call);
  * under a block range the floor of the blocks so far, floor(b_1 + ... + b_k), the same rule for
- * a varying block (anira_contract_hard_set_host_block_step). ceil(b) of host_block_max is an
+ * a varying block (anira_contract_hard_set_host_block_quantum). ceil(b) of host_block_max is an
  * enforced upper bound: a Streamed tensor whose shape[1] is above it, on the push side or the
  * pop side of any Hard entry, is refused with ANIRA_ERROR_INVALID_ARGUMENT before anything
  * moves (no ring is touched, nothing is submitted), recorded in anira_handler_rt_error, never

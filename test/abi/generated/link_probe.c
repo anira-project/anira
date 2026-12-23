@@ -129,8 +129,8 @@ int main(void) {
     entries[45].address = (uintptr_t)&anira_contract_hard_driver_wait;
     entries[46].name = "anira_contract_hard_execution";
     entries[46].address = (uintptr_t)&anira_contract_hard_execution;
-    entries[47].name = "anira_contract_hard_host_block_step";
-    entries[47].address = (uintptr_t)&anira_contract_hard_host_block_step;
+    entries[47].name = "anira_contract_hard_host_block_quantum";
+    entries[47].address = (uintptr_t)&anira_contract_hard_host_block_quantum;
     entries[48].name = "anira_contract_hard_host_blocks";
     entries[48].address = (uintptr_t)&anira_contract_hard_host_blocks;
     entries[49].name = "anira_contract_hard_latency";
@@ -153,8 +153,8 @@ int main(void) {
     entries[57].address = (uintptr_t)&anira_contract_hard_set_driver_wait;
     entries[58].name = "anira_contract_hard_set_execution";
     entries[58].address = (uintptr_t)&anira_contract_hard_set_execution;
-    entries[59].name = "anira_contract_hard_set_host_block_step";
-    entries[59].address = (uintptr_t)&anira_contract_hard_set_host_block_step;
+    entries[59].name = "anira_contract_hard_set_host_block_quantum";
+    entries[59].address = (uintptr_t)&anira_contract_hard_set_host_block_quantum;
     entries[60].name = "anira_contract_hard_set_host_blocks";
     entries[60].address = (uintptr_t)&anira_contract_hard_set_host_blocks;
     entries[61].name = "anira_contract_hard_set_latency";

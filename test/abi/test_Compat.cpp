@@ -47,9 +47,12 @@
 #include "../support/rtsan_disabled.h"
 #include "../support/v2_documents.h"
 #include "capi/handler.h"
+#include "capi/handles.h"
 #include "fixtures.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
+#include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Logger.h"
 
@@ -2310,6 +2313,61 @@ TEST(AbiCompat, AFractionalBlockFollowsTheClosedForm) {
         EXPECT_EQ(shim.m_engine.m_calls.load(), static_cast<int>(pushed));
         EXPECT_EQ(latent_out, popped - latency[0]);
     }
+}
+
+// allow_smaller_buffers is 2.x's grid of smaller blocks, every whole sample of the finest stream up
+// to the buffer size: the shim's contract starts the range at one sample of the finest stream (an
+// eighth of a latent sample beside the upsampled audio) and declares it as the range's quantum, so
+// the latency counts every such block, the reference named by its index alike. A range from one
+// latent sample without a quantum counts whole latent samples alone and asks less here; without
+// allow_smaller_buffers the buffer size is the one block.
+TEST(AbiCompat, SmallerBuffersAreTheFinestStreamsSamples) {
+    KernelShim<UpsampleKernel> shim(upsample_arguments(), UpsampleKernel{});
+    const double eighth = 1.0 / static_cast<double>(k_upsample);
+    for (const v2::HostConfig& host :
+         {v2::HostConfig(4.F, 100.F, true), v2::HostConfig(4.F, 100.F, true, 0, true)}) {
+        shim.m_handler.prepare(host);
+        const std::shared_ptr<anira::SessionElement> session =
+            anira_test::session_of(shim.m_handler.native());
+        ASSERT_NE(session, nullptr);
+        const anira::HardStream& stream = session->hard_stream();
+        EXPECT_EQ(stream.m_contract.m_host_block_min, eighth);
+        EXPECT_EQ(stream.m_contract.m_host_block_quantum, eighth);
+        EXPECT_EQ(stream.m_contract.m_host_block_max, 4.0);
+        anira::capi::HardContract from_one = stream.m_contract;
+        from_one.m_host_block_min = 1.0;
+        from_one.m_host_block_quantum = 0.0;
+        const anira::LatencyCalculator whole_latent_samples(session->m_derived,
+                                                            from_one,
+                                                            session->m_num_instances,
+                                                            stream.m_budget_ms,
+                                                            stream.m_pickup_margin_ms);
+        EXPECT_GT(shim.m_handler.get_latency(0),
+                  whole_latent_samples.get_synced_output_latencies()[0])
+            << "the finest stream's samples are blocks the whole latent samples do not count";
+    }
+    // The reference named by its index is read: the audio output, the finest stream itself, whose
+    // sample is one anchor element.
+    shim.m_handler.prepare(v2::HostConfig(32.F, 800.F, true, 0, false));
+    const std::shared_ptr<anira::SessionElement> audio =
+        anira_test::session_of(shim.m_handler.native());
+    ASSERT_NE(audio, nullptr);
+    EXPECT_EQ(audio->hard_stream().m_contract.m_host_block_min, 1.0);
+    EXPECT_EQ(audio->hard_stream().m_contract.m_host_block_quantum, 1.0);
+    EXPECT_EQ(audio->hard_stream().m_contract.m_host_block_max, 32.0);
+    // A buffer below one sample of the finest stream is its own smallest block: one block.
+    shim.m_handler.prepare(v2::HostConfig(0.1F, 100.F, true));
+    const std::shared_ptr<anira::SessionElement> below =
+        anira_test::session_of(shim.m_handler.native());
+    ASSERT_NE(below, nullptr);
+    EXPECT_EQ(below->hard_stream().m_contract.m_host_block_min, static_cast<double>(0.1F));
+    EXPECT_EQ(below->hard_stream().m_contract.m_host_block_max, static_cast<double>(0.1F));
+    shim.m_handler.prepare(v2::HostConfig(4.F, 100.F));
+    const std::shared_ptr<anira::SessionElement> fixed =
+        anira_test::session_of(shim.m_handler.native());
+    ASSERT_NE(fixed, nullptr);
+    EXPECT_EQ(fixed->hard_stream().m_contract.m_host_block_min, 4.0);
+    EXPECT_EQ(fixed->hard_stream().m_contract.m_host_block_quantum, 0.0);
 }
 
 // Case 18: a reference tensor that is out of range or not streamable is refused.

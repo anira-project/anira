@@ -765,34 +765,41 @@ TEST(AbiJsonContract, FractionalHostBlocks) {
     anira_contract_destroy(contract);
 }
 
-// "host_block_step": the step between two blocks of the range, read back as stored; absent, none
-// (0). Without host blocks in the file only its own rule applies (finite and > 0): the host patches
-// the blocks in later, and prepare checks the pair.
-TEST(AbiJsonContract, TheHostBlockStepKey) {
-    const auto step_of = [](const char* text) {
+// "host_block_quantum": the quantum of the range, read back as stored; absent, none (0). Its own
+// rule alone applies (finite and > 0), whatever the file's host blocks: a quantum wider than the
+// range, a fixed contract's one block and blocks the host patches in later take any.
+TEST(AbiJsonContract, TheHostBlockQuantumKey) {
+    const auto quantum_of = [](const char* text) {
         anira_contract* contract = nullptr;
         anira_error err = ANIRA_ERROR_INIT;
         EXPECT_EQ(anira_contract_from_json(text, std::strlen(text), &contract, &err), ANIRA_OK)
             << err.message;
-        double step = -1.0;
-        EXPECT_EQ(anira_contract_hard_host_block_step(contract, &step), ANIRA_OK);
+        double quantum = -1.0;
+        EXPECT_EQ(anira_contract_hard_host_block_quantum(contract, &quantum), ANIRA_OK);
         anira_contract_destroy(contract);
-        return step;
+        return quantum;
     };
-    EXPECT_EQ(step_of(R"({"hard": {}})"), 0.0);
+    EXPECT_EQ(quantum_of(R"({"hard": {}})"), 0.0);
     EXPECT_EQ(
-        step_of(
-            R"({"hard": {"host_block_min": 0.00048828125, "host_block_max": 0.25, "host_block_step": 0.00048828125}})"),
+        quantum_of(
+            R"({"hard": {"host_block_min": 0.00048828125, "host_block_max": 0.25, "host_block_quantum": 0.00048828125}})"),
         1.0 / 2048.0);
-    EXPECT_EQ(step_of(R"({"hard": {"host_block_step": 4}})"), 4.0) << "the blocks come later";
+    EXPECT_EQ(quantum_of(R"({"hard": {"host_block_quantum": 4}})"), 4.0) << "the blocks come later";
     EXPECT_EQ(
-        step_of(R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_step": 0}})"),
+        quantum_of(
+            R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_quantum": 0}})"),
         0.0)
         << "0 declares none";
     EXPECT_EQ(
-        step_of(R"({"hard": {"host_block_min": 2, "host_block_max": 2, "host_block_step": 64}})"),
+        quantum_of(
+            R"({"hard": {"host_block_min": 32, "host_block_max": 64, "host_block_quantum": 64}})"),
         64.0)
-        << "a fixed contract's one block takes any step";
+        << "as wide as the range: its two ends";
+    EXPECT_EQ(
+        quantum_of(
+            R"({"hard": {"host_block_min": 2, "host_block_max": 2, "host_block_quantum": 64}})"),
+        64.0)
+        << "a fixed contract's one block takes any quantum";
 }
 
 TEST(AbiJsonContract, Rejections) {
@@ -814,10 +821,10 @@ TEST(AbiJsonContract, Rejections) {
          "host_block_min -1 must be finite and > 0"},
         {R"({"hard": {"host_block_max": 0.25}})", "host_block_min 0 must be finite and > 0"},
         {R"({"hard": {"host_block_min": "1/4", "host_block_max": 1}})", "hard.host_block_min"},
-        {R"({"hard": {"host_block_min": 1, "host_block_max": 512, "host_block_step": 512}})",
-         "host_block_step 512 exceeds the width of the range 1 to 512"},
-        {R"({"hard": {"host_block_step": -1}})", "host_block_step -1 must be finite and > 0"},
-        {R"({"hard": {"host_block_step": "1/2048"}})", "hard.host_block_step"},
+        {R"({"hard": {"host_block_quantum": -1}})", "host_block_quantum -1 must be finite and > 0"},
+        {R"({"hard": {"host_block_quantum": "1/2048"}})", "hard.host_block_quantum"},
+        // The key of 0.4, renamed with the multiples rule.
+        {R"({"hard": {"host_block_step": 1}})", R"("host_block_step" is now "host_block_quantum")"},
         {R"({"async": {"parallel": "two"}})", "async.parallel"},
         {R"({"async": {"max_tickets": -1}})", "async.max_tickets"},
         {R"({"async": {"deadline_ms": "soon"}})", "async.deadline_ms"},

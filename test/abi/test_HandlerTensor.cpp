@@ -2032,18 +2032,18 @@ TEST(AbiHandlerTensor, AHostAheadOfTheFractionalBlockStarves) {
     EXPECT_EQ(anira_handler_rt_error(rig.get()), ANIRA_OK) << "a miss is not a refusal";
 }
 
-// ---- a varying fractional block on a declared step (#294) --------------------------------------
+// ---- a varying fractional block on a declared quantum (#294) -----------------------------------
 
 /// A control-rate pass-through (one latent channel in and out, a window of `hop` frames) under
-/// audio blocks of 1 to 512 samples over 2048: the range 1/2048 to 512/2048 frames with the step
-/// 1/2048, at 48000 / 2048 frames per second, a 1 ms budget, under `execution`, on the
+/// audio blocks of 1 to 512 samples over 2048: the range 1/2048 to 512/2048 frames with the
+/// quantum 1/2048, at 48000 / 2048 frames per second, a 1 ms budget, under `execution`, on the
 /// pass-through engine of the pipeline.
 struct VaryingFractionalRig {
     VaryingFractionalRig(anira_execution execution, int64_t hop)
         : m_hop(hop), m_context(2), m_handler(m_context, model(hop), m_candidates) {
         anira::Hard hard{.host_block_min = 1.0 / 2048.0,
                          .host_block_max = 512.0 / 2048.0,
-                         .host_block_step = 1.0 / 2048.0,
+                         .host_block_quantum = 1.0 / 2048.0,
                          .host_rate = 48000.0 / 2048.0,
                          .budget = std::chrono::milliseconds(1)};
         hard.warmup = ANIRA_WARMUP_NONE;
@@ -2082,7 +2082,7 @@ private:
 /// Under worker execution each call first lets the inferences the calls so far completed land
 /// (the ring holds latency + hop * floor(frames / hop) - frames samples then), so what this proves
 /// is the accumulation and the adaptation; the inference queue's term is
-/// LatencyCalculatorStep's, every block of the step held from call to call.
+/// LatencyCalculatorQuantum's, every block of the quantum held from call to call.
 void expect_varying_stream(VaryingFractionalRig& rig, bool settle) {
     const size_t latency = anira_handler_get_latency(rig.get(), 0);
     std::mt19937 random(294);
@@ -2125,10 +2125,10 @@ void expect_varying_stream(VaryingFractionalRig& rig, bool settle) {
     EXPECT_EQ(anira_handler_rt_error(rig.get()), ANIRA_OK);
 }
 
-// Inline, on anchors of one and of four frames: the latency is the adaptation of the step's grid,
-// P - 1 frames (every position of 1/2048 frame within a hop is reached), and a random varying
+// Inline, on anchors of one and of four frames: the latency is the adaptation of the quantum's
+// grid, P - 1 frames (every position of 1/2048 frame within a hop is reached), and a random varying
 // sequence never misses.
-TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepNeverMissesInline) {
+TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheQuantumNeverMissesInline) {
     for (const int64_t hop : {1, 4}) {
         SCOPED_TRACE(hop);
         VaryingFractionalRig rig(ANIRA_EXECUTION_INLINE, hop);
@@ -2139,11 +2139,12 @@ TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepNeverMissesInline) {
     }
 }
 
-// A step whose blocks the latency cannot count on is refused at prepare with ANIRA_ERROR_CONFIG,
+// A quantum whose blocks the latency cannot count on is refused at prepare with ANIRA_ERROR_CONFIG,
 // naming why: a common denominator above 2^31 units per hop (1/1048573 to 1 frame by 1/1048571),
-// a block or step rationalize() reads as 0 (1e-7 of a frame). Ends a relative 1e-6 apart are one
-// block, the fixed contract's, whatever the step: they prepare at the fixed block's latency.
-TEST(AbiHandlerTensor, AStepsGridItCannotCountOnIsConfigAtPrepare) {
+// a block or quantum rationalize() reads as 0 (1e-7 of a frame), the default quantum's grid alike,
+// and a largest block of more than 2^48 units of its grid. Ends a relative 1e-6 apart are one
+// block, the fixed contract's, whatever the quantum: they prepare at the fixed block's latency.
+TEST(AbiHandlerTensor, AQuantumsGridItCannotCountOnIsConfigAtPrepare) {
     const anira_test::Context context(2);
     const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
                                                     .engine = ANIRA_ENGINE_CUSTOM,
@@ -2154,11 +2155,11 @@ TEST(AbiHandlerTensor, AStepsGridItCannotCountOnIsConfigAtPrepare) {
         std::string m_message;
         size_t m_latency;
     };
-    const auto prepare = [&](int64_t hop, double block_min, double block_max, double step) {
+    const auto prepare = [&](int64_t hop, double block_min, double block_max, double quantum) {
         anira_test::Handler handler(context, VaryingFractionalRig::model(hop), candidates);
         anira::Hard hard{.host_block_min = block_min,
                          .host_block_max = block_max,
-                         .host_block_step = step,
+                         .host_block_quantum = quantum,
                          .host_rate = 48000.0 / 2048.0,
                          .budget = std::chrono::milliseconds(1)};
         hard.warmup = ANIRA_WARMUP_NONE;
@@ -2171,15 +2172,34 @@ TEST(AbiHandlerTensor, AStepsGridItCannotCountOnIsConfigAtPrepare) {
     };
     const Prepared coarse = prepare(1, 1.0 / 1048573.0, 1.0, 1.0 / 1048571.0);
     EXPECT_EQ(coarse.m_status, ANIRA_ERROR_CONFIG);
-    EXPECT_NE(coarse.m_message.find("contract: host_block_min, host_block_step and host_block_max "
-                                    "share no grid of at most 2^31 steps per hop"),
-              std::string::npos)
+    EXPECT_NE(
+        coarse.m_message.find("contract: host_block_min, host_block_quantum and host_block_max "
+                              "share no grid of at most 2^31 steps per hop"),
+        std::string::npos)
         << coarse.m_message;
     const Prepared tiny = prepare(1, 1e-7, 1.0, 1e-7);
     EXPECT_EQ(tiny.m_status, ANIRA_ERROR_CONFIG);
     EXPECT_NE(tiny.m_message.find("too small to represent"), std::string::npos) << tiny.m_message;
     const Prepared fine = prepare(1, 1.0 / 2048.0, 1.0, 1.0 / 2048.0);
     EXPECT_EQ(fine.m_status, ANIRA_OK) << fine.m_message;
+    // Without a quantum the default's grid is held to the same rules: ends whose denominators share
+    // no grid of 2^31 steps (1/1048573 to 3/1048571), a smallest block read as 0 (1e-7 of a frame).
+    const Prepared coarse_default = prepare(1, 1.0 / 1048573.0, 3.0 / 1048571.0, 0.0);
+    EXPECT_EQ(coarse_default.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(coarse_default.m_message.find("share no grid of at most 2^31 steps per hop"),
+              std::string::npos)
+        << coarse_default.m_message;
+    const Prepared tiny_default = prepare(1, 1e-7, 1.0, 0.0);
+    EXPECT_EQ(tiny_default.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(tiny_default.m_message.find("too small to represent"), std::string::npos)
+        << tiny_default.m_message;
+    const Prepared fine_default = prepare(1, 1.0 / 2048.0, 1.0, 0.0);
+    EXPECT_EQ(fine_default.m_status, ANIRA_OK) << fine_default.m_message;
+    // A largest block of more than 2^48 units of its grid: 2^44 frames on a grid of 2^-20.
+    const Prepared wide = prepare(1, 1.0 / 1048576.0, 17592186044416.0, 0.0);
+    EXPECT_EQ(wide.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(wide.m_message.find("too large to count its blocks"), std::string::npos)
+        << wide.m_message;
 
     const Prepared fixed = prepare(4, 0.25, 0.25, 0.0);
     ASSERT_EQ(fixed.m_status, ANIRA_OK) << fixed.m_message;
@@ -2189,8 +2209,8 @@ TEST(AbiHandlerTensor, AStepsGridItCannotCountOnIsConfigAtPrepare) {
 }
 
 // Under worker execution, settled after each call: the same sequence delivers every frame at the
-// latency the step's blocks size.
-TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepStreamsWhole) {
+// latency the quantum's blocks size.
+TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheQuantumStreamsWhole) {
     for (const int64_t hop : {1, 4}) {
         SCOPED_TRACE(hop);
         VaryingFractionalRig rig(ANIRA_EXECUTION_WORKER, hop);
@@ -2198,6 +2218,35 @@ TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheStepStreamsWhole) {
         ASSERT_EQ(anira_handler_get_execution(rig.get()), ANIRA_EXECUTION_WORKER);
         expect_varying_stream(rig, true);
     }
+}
+
+// A host_block_max above 2^48 anchor elements, which the setter takes (any finite block), is
+// ANIRA_ERROR_CONFIG at prepare, naming the block, before anything rationalises it (1e300 hops
+// reached an undefined cast to int64); 2^48 itself prepares as a fixed block.
+TEST(AbiHandlerTensor, AHostBlockMaxAboveTwoToTheFortyEightIsConfigAtPrepare) {
+    const anira_test::Context context(2);
+    const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
+                                                    .engine = ANIRA_ENGINE_CUSTOM,
+                                                    .provider = ANIRA_PROVIDER_CPU,
+                                                    .engine_id = anira_test::k_custom}};
+    const auto prepare = [&](double block_min, double block_max, std::string* message) {
+        anira_test::Handler handler(context, VaryingFractionalRig::model(1), candidates);
+        anira::Hard hard{.host_block_min = block_min,
+                         .host_block_max = block_max,
+                         .host_rate = 48000.0 / 2048.0,
+                         .budget = std::chrono::milliseconds(1)};
+        hard.warmup = ANIRA_WARMUP_NONE;
+        hard.execution = ANIRA_EXECUTION_WORKER;
+        const anira_status status = handler.prepare(anira::ContractHandle(hard));
+        *message = handler.m_err.message;
+        return status;
+    };
+    std::string message;
+    EXPECT_EQ(prepare(1.0, 1e300, &message), ANIRA_ERROR_CONFIG);
+    EXPECT_NE(message.find("host_block_max 1e+300 exceeds 2^48 anchor elements"), std::string::npos)
+        << message;
+    EXPECT_EQ(prepare(1e300, 1e300, &message), ANIRA_ERROR_CONFIG) << "a fixed block alike";
+    EXPECT_EQ(prepare(1.0, 0x1p48 * 2.0, &message), ANIRA_ERROR_CONFIG) << "2^49";
 }
 
 // ---- the block bound ---------------------------------------------------------------------------

@@ -1283,7 +1283,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     const anira::Hard hard{
         .host_block_min = 64,
         .host_block_max = 2048,
-        .host_block_step = 64,
+        .host_block_quantum = 64,
         .host_rate = 44100.0,
         .budget = std::chrono::microseconds{2500},
         .warmup = ANIRA_WARMUP_FIXED,
@@ -1300,7 +1300,7 @@ TEST(AbiReadBackCxx, HardRoundTripsFieldByField) {
     const anira::Hard back = anira::ContractHandle(hard).hard();
     EXPECT_EQ(back.host_block_min, hard.host_block_min);
     EXPECT_EQ(back.host_block_max, hard.host_block_max);
-    EXPECT_EQ(back.host_block_step, hard.host_block_step);
+    EXPECT_EQ(back.host_block_quantum, hard.host_block_quantum);
     EXPECT_EQ(back.host_rate, hard.host_rate);
     EXPECT_EQ(back.budget, hard.budget);
     EXPECT_EQ(back.warmup, hard.warmup);

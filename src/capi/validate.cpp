@@ -268,12 +268,12 @@ void check_contract(const anira_contract& contract,
     const std::string refusal =
         host_blocks_refusal(hard->m_host_block_min, hard->m_host_block_max, hard->m_host_rate);
     if (!refusal.empty()) { config_error("contract: " + refusal); }
-    // The setter checked the step against the blocks of its time; a range patched since may be
-    // narrower than it.
-    const std::string step_refusal = host_block_step_refusal(hard->m_host_block_min,
-                                                             hard->m_host_block_max,
-                                                             hard->m_host_block_step);
-    if (!step_refusal.empty()) { config_error("contract: " + step_refusal); }
+    // Before anything rationalises the blocks (pin_anchor_hop, LatencyCalculator::block_grid):
+    // every block in hops stays inside the integers the latency forms.
+    if (hard->m_host_block_max > anira::LatencyCalculator::k_max_host_block) {
+        config_error("contract: host_block_max " + figure_text(hard->m_host_block_max) +
+                     " exceeds 2^48 anchor elements, the most the latency calculation counts");
+    }
     if (hard->m_budget == ANIRA_BUDGET_EXPLICIT && !(hard->m_budget_ms > 0.0)) {
         config_error("contract: an explicit budget must be positive (got " +
                      std::to_string(hard->m_budget_ms) + " ms)");
@@ -1030,9 +1030,10 @@ void validate(const anira_model_config& model,
     }
     resolve_anchor(model, out);
     pin_anchor_hop(model, hard, out);
-    // A declared step's blocks in hops of the anchor need a common denominator the latency can
-    // count on (LatencyCalculator::block_grid).
-    if (hard != nullptr) {
+    // A range's blocks in hops of the anchor, under the declared quantum or the default one, need a
+    // common denominator the latency can count on (LatencyCalculator::block_grid). Unset host
+    // blocks have none to count: prepare refuses them by name (check_host_blocks).
+    if (hard != nullptr && hard->m_host_block_max > 0.0) {
         try {
             static_cast<void>(anira::LatencyCalculator::block_grid(out, *hard));
         } catch (const std::invalid_argument& error) { config_error(error.what()); }

@@ -539,9 +539,9 @@ typedef enum anira_hook_source {
  * largest share of a host block's period the inferences that block completes take on the
  * driver thread, over every block of the contract's range (rt_factor * max over the
  * blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a
- * range's two ends as they are and every block between them the worker latency counts,
- * host_block_min + k * host_block_step under a declared step, else every whole sample of
- * the finest stream, of the largest hop H, a step of P / H; rt_factor * ceil(rho) / rho
+ * range's two ends as they are and every multiple of its quantum between them, the
+ * blocks the worker latency counts, the quantum host_block_quantum or, without one, one
+ * anchor element, or host_block_min where that is smaller; rt_factor * ceil(rho) / rho
  * for a fixed block of rho hops, and for a range from 1 sample the inference time over
  * one sample's period), against the resolved driver_ratio. An estimate at prepare,
  * measured under that moment's load: below the limit a likelihood, above it a certainty.
@@ -686,22 +686,21 @@ typedef enum anira_execution {
      * host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO:
      * 0.5). A range from 1 sample makes the inline load the inference time times the host rate:
      * at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The blocks
-     * of a range are those the worker latency counts: its two ends and every block
-     * host_block_min + k * host_block_step between them under a declared step
-     * (anira_contract_hard_set_host_block_step), else whole samples of the stream with the
-     * largest hop. The figure is the plan's warm-up figure, the hooks included; without a
-     * warm-up the explicit budget. Before anything is built every figure already known decides:
-     * the explicit budget, or a plan's inline figure in the model's figure index (an earlier
-     * inline prepare of the model and hooks); one that does not fit is worker, with nothing
-     * built inline, whatever the other plans' figures. Where every known figure fits and the
-     * index lacks some, an inline build's pass measures them on the preparing thread, and where
-     * a plan does not fit prepare gives that build back and builds the handler once more as
-     * worker within the same call. One Info record per prepare names the resolution and, for
-     * worker, the first reason (a replaced inline build's included). A prepared handler's
-     * anira_handler_get_execution and every plan row's execution say what it resolved, never
-     * AUTO; an unprepared or NULL handler, which has no plan rows, reads AUTO from
-     * anira_handler_get_execution, as anira_handler_get_driver_ratio answers
-     * ANIRA_DRIVER_RATIO_AUTO.
+     * of a range are those the worker latency counts: its two ends and every multiple of its
+     * quantum between them, host_block_quantum (anira_contract_hard_set_host_block_quantum) or,
+     * without one, one anchor element, or host_block_min where that is smaller. The figure is
+     * the plan's warm-up figure, the hooks included; without a warm-up the explicit budget.
+     * Before anything is built every figure already known decides: the explicit budget, or a
+     * plan's inline figure in the model's figure index (an earlier inline prepare of the model
+     * and hooks); one that does not fit is worker, with nothing built inline, whatever the
+     * other plans' figures. Where every known figure fits and the index lacks some, an inline
+     * build's pass measures them on the preparing thread, and where a plan does not fit prepare
+     * gives that build back and builds the handler once more as worker within the same call.
+     * One Info record per prepare names the resolution and, for worker, the first reason (a
+     * replaced inline build's included). A prepared handler's anira_handler_get_execution and
+     * every plan row's execution say what it resolved, never AUTO; an unprepared or NULL
+     * handler, which has no plan rows, reads AUTO from anira_handler_get_execution, as
+     * anira_handler_get_driver_ratio answers ANIRA_DRIVER_RATIO_AUTO.
      */
     ANIRA_EXECUTION_AUTO = 0,
     /**
