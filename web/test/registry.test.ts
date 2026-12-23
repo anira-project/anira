@@ -1,12 +1,13 @@
 // The scope registry (src/registry.ts): the keys names cross the C ABI as, the dispatch of the
 // trampolines' calls to the processors and engines a scope defined, the boot an inference
-// Worker awaits, and an engine's loaded models: one object per model and scope, built by the
+// Worker awaits, an engine's loaded models (one object per model and scope, built by the
 // engine's load at the scope's first call for the model and destroyed once the model is
-// unloaded. The module instance is a stand-in with the few exports the registry reads.
+// unloaded), and the failure of a call whose method returned a Promise. The module instance is
+// a stand-in with the few exports the registry reads.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AbiModule } from '../src/abi/bindings'
-import { anira_phase, anira_status } from '../src/abi/enums'
+import { anira_log_level, anira_phase, anira_status } from '../src/abi/enums'
 import { Registry, keyOf, type Engine, type EngineLoadInfo } from '../src/registry'
 
 const fakeModule = () =>
@@ -341,6 +342,185 @@ test('a load that fails is tried again at the next call; a destroy that throws s
     load: () => undefined as unknown as Engine.Loaded,
   }))
   assert.throws(() => infer(registry, nothing, a), /load returned no object/)
+})
+
+// What a scope writes into the real-time log queue (`anira_log_rt`, through the bindings: the
+// strings on the stack), as the main thread's drain delivers it: the stand-in module's records.
+const loggingInto = (module: AbiModule) => {
+  const strings: string[] = []
+  const records: {
+    level: number
+    group: string
+    message: string
+    arg0: number
+    arg1: number
+  }[] = []
+  Object.assign(module, {
+    stackSave: () => 0,
+    stackRestore: () => {},
+    // A string's address is its place in `strings`, from 1.
+    stringToUTF8OnStack: (text: string) => strings.push(text),
+    _anira_log_rt: (
+      level: number,
+      group: number,
+      message: number,
+      arg0: number,
+      arg1: number
+    ) =>
+      records.push({
+        level,
+        group: strings[group - 1],
+        message: strings[message - 1],
+        arg0,
+        arg1,
+      }),
+  })
+  return records
+}
+
+test('a processor method that returns a Promise fails its call, with one record naming it', () => {
+  const module = fakeModule()
+  const records = loggingInto(module)
+  const registry = new Registry()
+  // Every phase that answers with a status, each an `async` method that never awaits: it
+  // returns its status inside a Promise, which anira cannot read.
+  const key = registry.defineProcessor('org.example.async', () => ({
+    async preProcess() {
+      return anira_status.ANIRA_OK
+    },
+    async postProcess() {},
+    async beforeInference() {},
+    async afterInference() {},
+    async prepare() {},
+    async init() {},
+  }))
+  const p = anira_phase
+  const phases = [
+    [p.ANIRA_PHASE_PRE_PROCESS, 'preProcess'],
+    [p.ANIRA_PHASE_POST_PROCESS, 'postProcess'],
+    [p.ANIRA_PHASE_BEFORE_INFERENCE, 'beforeInference'],
+    [p.ANIRA_PHASE_AFTER_INFERENCE, 'afterInference'],
+    [p.ANIRA_PHASE_PREPARE, 'prepare'],
+    [p.ANIRA_PHASE_INIT, 'init'],
+  ] as const
+  for (const [phase] of phases) {
+    // The status a throw gets from the trampoline (em_hooks.cpp, k_processor_thrown).
+    assert.equal(
+      registry.processor(module, key, phase, 0, 0),
+      anira_status.ANIRA_ERROR_UNKNOWN
+    )
+  }
+  assert.deepEqual(
+    records.map(({ message }) => message.split(': ')[1]),
+    phases.map(
+      ([, method]) =>
+        `the JavaScript processor 'org.example.async', its ${method}; phase, status`
+    ),
+    'one record per method, each naming the processor and its method'
+  )
+  for (const [i, [phase]] of phases.entries()) {
+    const record = records[i]
+    assert.equal(record.level, anira_log_level.ANIRA_LOG_ERROR)
+    assert.equal(record.group, 'anira.web')
+    // The reason first, so a long name cuts only the tail.
+    assert.match(
+      record.message,
+      /^asynchronous JavaScript callbacks are not supported until M4, so a Promise fails its call \(remove the async\): /
+    )
+    assert.equal(record.arg0, phase)
+    assert.equal(record.arg1, anira_status.ANIRA_ERROR_UNKNOWN)
+  }
+  // Every later Promise fails its call as well, and logs nothing more.
+  for (const [phase] of phases) {
+    assert.equal(
+      registry.processor(module, key, phase, 0, 0),
+      anira_status.ANIRA_ERROR_UNKNOWN
+    )
+  }
+  assert.equal(records.length, phases.length)
+
+  // Any object with a `then` is a Promise to anira; a status in a number is read as before.
+  const thenable = registry.defineProcessor('org.example.thenable', () => ({
+    beforeInference: () => ({ then() {} }) as unknown as number,
+    afterInference: () => anira_status.ANIRA_ERROR_CONFIG,
+    prepare: () => {},
+  }))
+  assert.equal(
+    registry.processor(module, thenable, p.ANIRA_PHASE_BEFORE_INFERENCE, 0, 0),
+    anira_status.ANIRA_ERROR_UNKNOWN
+  )
+  assert.equal(
+    registry.processor(module, thenable, p.ANIRA_PHASE_AFTER_INFERENCE, 0, 0),
+    anira_status.ANIRA_ERROR_CONFIG
+  )
+  assert.equal(
+    registry.processor(module, thenable, p.ANIRA_PHASE_PREPARE, 0, 0),
+    anira_status.ANIRA_OK
+  )
+  assert.equal(records.length, phases.length + 1)
+  assert.match(records.at(-1)!.message, /'org\.example\.thenable', its beforeInference;/)
+
+  // reset, unprepare and release answer with no status: a Promise of theirs is not read, and
+  // the call succeeds without a record.
+  let released = false
+  const quiet = registry.defineProcessor('org.example.async-lifecycle', () => ({
+    async reset() {},
+    async unprepare() {},
+    async release() {
+      released = true
+    },
+  }))
+  for (const phase of [
+    p.ANIRA_PHASE_RESET,
+    p.ANIRA_PHASE_UNPREPARE,
+    p.ANIRA_PHASE_RELEASE,
+  ]) {
+    assert.equal(registry.processor(module, quiet, phase, 0, 0), anira_status.ANIRA_OK)
+  }
+  assert.ok(released)
+  assert.equal(records.length, phases.length + 1)
+})
+
+test("an engine's process that returns a Promise fails its inference; an async init still runs", async () => {
+  const { module, record, infer, reset } = sharedMemory()
+  const records = loggingInto(module)
+  const registry = new Registry()
+  let initialised = false
+  // The boot awaits an engine's init, so it may be asynchronous; its process may not.
+  const asyncInit = registry.defineEngine('org.example.async-init', () => ({
+    async init() {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      initialised = true
+    },
+    load: () => ({
+      process: () =>
+        initialised ? anira_status.ANIRA_OK : anira_status.ANIRA_ERROR_INVALID_STATE,
+    }),
+  }))
+  const asyncProcess = registry.defineEngine('org.example.async-process', () => ({
+    load: () => ({
+      async process() {
+        return anira_status.ANIRA_OK
+      },
+      // An engine's reset answers with no status: its Promise is not read.
+      async reset() {},
+    }),
+  }))
+  await registry.boot(module)
+  // A loaded model of each engine.
+  assert.equal(infer(registry, asyncInit, record(16, {}, 1)), anira_status.ANIRA_OK)
+  const asyncModel = record(64, {}, 2)
+  assert.equal(reset(registry, asyncProcess, asyncModel), anira_status.ANIRA_OK)
+  assert.equal(infer(registry, asyncProcess, asyncModel), anira_status.ANIRA_ERROR_ENGINE)
+  assert.equal(infer(registry, asyncProcess, asyncModel), anira_status.ANIRA_ERROR_ENGINE)
+  assert.equal(records.length, 1, 'one record for the engine, the first time')
+  assert.equal(records[0].level, anira_log_level.ANIRA_LOG_ERROR)
+  assert.match(
+    records[0].message,
+    /^asynchronous JavaScript callbacks are not supported until M4.*: the JavaScript engine 'org\.example\.async-process', its process; phase, status$/
+  )
+  assert.equal(records[0].arg0, anira_phase.ANIRA_PHASE_INFERENCE)
+  assert.equal(records[0].arg1, anira_status.ANIRA_ERROR_ENGINE)
 })
 
 test("an engine's query answers with the mask of its usable providers", () => {
