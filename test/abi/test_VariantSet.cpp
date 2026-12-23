@@ -171,6 +171,10 @@ struct SetEngine {
     std::function<void(const anira_prepare_info&)> m_on_prepare;
     /// What an unprepare runs, on the thread of the control entry, when set.
     std::function<void()> m_on_unprepare;
+    /// What every process calls first with m_on_process_data, on the thread that runs it, when
+    /// set (a processor callback's shape; NULL for ctx and prepared). Set while no call runs.
+    anira_processor_fn m_on_process = nullptr;
+    void* m_on_process_data = nullptr;
 
     static size_t index_of(float factor) {
         return std::min(static_cast<size_t>(factor), k_max_factor - 1);
@@ -240,6 +244,9 @@ anira_status ANIRA_CALL set_process(const anira_engine_ctx* ctx, void* prepared,
     auto* engine = static_cast<SetEngine*>(user_data);
     const auto* own = static_cast<const SetEngine::Prepared*>(prepared);
     if (own == nullptr) { return ANIRA_ERROR_INTERNAL; }
+    if (engine->m_on_process != nullptr) {
+        static_cast<void>(engine->m_on_process(nullptr, nullptr, engine->m_on_process_data));
+    }
     const size_t index = SetEngine::index_of(own->m_factor);
     engine->m_held.at(index).fetch_add(1);
     while (engine->m_closed.at(index).load()) {
@@ -3325,9 +3332,10 @@ TEST(VariantSet, AControlEntryFromAHookOnAnInferenceThreadIsRefused) {
 
 // #307 in a prepare's warm-up pass: under worker execution the pass runs the processor's inference
 // hooks on the inference threads, inside chunks of the session being prepared, while the preparing
-// thread holds the handler's control lock and waits for them. A control entry from such a hook is
-// refused as from a playing stream's chunk: it would wait for the lock, and the prepare for the
-// hook. The prepare completes and measured the plan.
+// thread holds the handler's control lock and waits for them. A control entry from such a hook (an
+// after_inference here, the hook behind the engine call) is refused as from a playing stream's
+// chunk: it would wait for the lock, and the prepare for the hook. The prepare completes and
+// measured the plan.
 TEST(VariantSet, AControlEntryFromAHookOfAWarmUpPassIsRefused) {
     const anira::ModelConfig one = gain_model("1");
     const anira::ModelConfig two = gain_model("2");
@@ -3335,7 +3343,7 @@ TEST(VariantSet, AControlEntryFromAHookOfAWarmUpPassIsRefused) {
     ControlReentry reentry;
     anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
     processor.user_data = &reentry;
-    processor.before_inference = reentering_before_inference;
+    processor.after_inference = reentering_before_inference;
     anira_drain_log();
     RecordCollector collector;
     SetRig rig({&one, &two}, &processor);
@@ -3355,6 +3363,86 @@ TEST(VariantSet, AControlEntryFromAHookOfAWarmUpPassIsRefused) {
     EXPECT_EQ(rows[0].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_FIXED));
     EXPECT_EQ(rows[0].warmup_iterations, k_warmup);
     EXPECT_EQ(rig.m_engine.calls_of(4.0F), 0) << "a refused add ran its pass";
+}
+
+// The refusal follows the thread, not the hook: an engine's process on an inference thread is
+// inside the chunk too. Under worker execution the engine's process of a chunk of variants[1]
+// selects variants[0] and calls the four control entries, as the hook of
+// AControlEntryFromAHookOnAnInferenceThreadIsRefused does: each is refused, and the chunk is
+// delivered on variants[1].
+TEST(VariantSet, AControlEntryFromAnEnginesProcessOnAnInferenceThreadIsRefused) {
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    const anira::ModelConfig four = gain_model("4");
+    ControlReentry reentry;
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one, &two});
+    const anira::ContractHandle contract = set_contract(0);
+    ASSERT_EQ(rig.prepare(contract), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_WORKER);
+    const size_t latency = anira_handler_get_latency(rig.h(), 0);
+    reentry.m_handler = rig.h();
+    reentry.m_model = &four;
+    reentry.m_contract = &contract;
+    reentry.m_unselect_removed = true;
+    rig.m_engine.m_on_process_data = &reentry;
+    rig.m_engine.m_on_process = reentering_before_inference;
+
+    ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
+    reentry.m_armed.store(true);
+    ASSERT_EQ(push_hop(rig.h(), 1), ANIRA_OK);
+    ASSERT_TRUE(wait_for([&reentry] { return reentry.m_done.load(); }))
+        << "the inference thread hangs inside its chunk";
+    EXPECT_NE(reentry.m_thread, std::this_thread::get_id()) << "the engine ran off the pool";
+    expect_refused_inside_chunk(reentry, collector);
+    EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
+              (std::vector<uint32_t>{k_ready, k_ready}))
+        << "a refused removal removed";
+    ASSERT_TRUE(wait_for([&] { return anira_test::available(rig.h()) >= latency + k_hop; }));
+    pop_latency(rig.h());
+    const std::vector<float> out = pop_hop(rig.h());
+    const std::vector<float> in = anira_test::ramp(1, k_hop);
+    for (size_t i = 0; i < k_hop; ++i) { ASSERT_EQ(out[i], in[i] * 2.0F) << "sample " << i; }
+}
+
+// The session an add builds for its variant is the handler's too: under worker execution the
+// add's warm-up pass runs the new plan's engine on the inference threads, inside chunks of that
+// session, while the add holds the handler's control lock and waits for them. A control entry the
+// engine's process calls there is refused as from the playing session's chunk (it would wait for
+// the lock, and the add for the engine), and the add completes with its plan measured.
+TEST(VariantSet, AControlEntryFromAnEngineInsideAnAddsWarmUpIsRefused) {
+    const anira::ModelConfig one = gain_model("1");
+    const anira::ModelConfig two = gain_model("2");
+    const anira::ModelConfig four = gain_model("4");
+    ControlReentry reentry;
+    anira_drain_log();
+    RecordCollector collector;
+    SetRig rig({&one, &two});
+    const anira::ContractHandle contract = set_contract();
+    ASSERT_EQ(rig.prepare(contract), ANIRA_OK) << rig.m_message;
+    ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_WORKER);
+    reentry.m_handler = rig.h();
+    reentry.m_model = &four;
+    reentry.m_contract = &contract;
+    rig.m_engine.m_on_process_data = &reentry;
+    rig.m_engine.m_on_process = reentering_before_inference;
+
+    reentry.m_armed.store(true);
+    uint32_t variant = 99;
+    ASSERT_EQ(rig.add(four, &variant), ANIRA_OK) << rig.m_message;
+    EXPECT_EQ(variant, 2U);
+    ASSERT_TRUE(reentry.m_done.load()) << "the add's pass ran no inference";
+    EXPECT_NE(reentry.m_thread, std::this_thread::get_id()) << "the pass ran off the pool";
+    expect_refused_inside_chunk(reentry, collector);
+    const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
+              (std::vector<uint32_t>{k_ready, k_ready, k_ready}))
+        << "a refused removal removed";
+    EXPECT_EQ(rows[2].warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_FIXED));
+    EXPECT_EQ(rig.m_engine.calls_of(4.0F), static_cast<int>(k_warmup))
+        << "the add's own pass, and no pass of the refused add";
 }
 
 // ==== real models =============================================================================
