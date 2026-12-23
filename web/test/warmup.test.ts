@@ -8,10 +8,12 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
 import {
+  ANIRA_NICE_AUTO,
   ANIRA_THREADS_AUTO,
   ANIRA_THREADS_SHARED,
   anira_budget_kind,
   anira_status,
+  anira_thread_priority,
   anira_wait_strategy,
   anira_warmup_mode,
 } from '../src/abi/enums'
@@ -108,20 +110,34 @@ test('hardBudget and hardWarmup set the budget and the warm-up of a handle', () 
 
 // A context over a module whose realtime threads are `pool`, whose normal threads are `normal` and
 // whose loop count is `inLoop()`, created with `options` (`realtimeThreads: pool` unless they say
-// otherwise); every call of a thread group's setter lands in `setThreads` as [the setter, its
-// value].
+// otherwise); every call of a thread group's count or idle wait setter lands in `setThreads` as
+// [the setter, its value], every thread policy in `policies` as [the setter, its record's fields].
 const contextOn = (
   pool: number,
   inLoop: () => number,
   options: ContextOptions = { realtimeThreads: pool },
   setThreads: Array<[string, number]> = [],
-  normal = 0
+  normal = 0,
+  policies: Array<[string, number[]]> = []
 ) => {
   const buffer = new ArrayBuffer(1 << 16)
   let sp = buffer.byteLength
+  // An anira_thread_policy the setter receives: its fields in record order.
+  const policy = (at: number): number[] => [
+    module.HEAPU32[at >>> 2],
+    module.HEAPU32[(at + 4) >>> 2],
+    module.HEAP32[(at + 8) >>> 2],
+    module.HEAP32[(at + 12) >>> 2],
+    module.HEAPF64[(at + 16) >>> 3],
+    module.HEAPF64[(at + 24) >>> 3],
+    module.HEAPF64[(at + 32) >>> 3],
+    module.HEAP32[(at + 40) >>> 2],
+  ]
   const module = {
     HEAPU8: new Uint8Array(buffer),
+    HEAP32: new Int32Array(buffer),
     HEAPU32: new Uint32Array(buffer),
+    HEAPF64: new Float64Array(buffer),
     stackSave: () => sp,
     stackRestore: (value: number) => {
       sp = value
@@ -147,6 +163,14 @@ const contextOn = (
     },
     _anira_context_config_set_normal_idle_wait: (_config: number, wait: number) => {
       setThreads.push(['normal_idle_wait', wait])
+      return anira_status.ANIRA_OK
+    },
+    _anira_context_config_set_realtime_thread_policy: (_config: number, at: number) => {
+      policies.push(['realtime_thread_policy', policy(at)])
+      return anira_status.ANIRA_OK
+    },
+    _anira_context_config_set_normal_thread_policy: (_config: number, at: number) => {
+      policies.push(['normal_thread_policy', policy(at)])
       return anira_status.ANIRA_OK
     },
     _anira_context_config_set_log_drain: () => anira_status.ANIRA_OK,
@@ -193,6 +217,52 @@ test('Context.create sets each thread group field it is given, and nothing else'
     ['normal_threads', ANIRA_THREADS_SHARED],
     ['normal_threads', 4],
     ['normal_idle_wait', anira_wait_strategy.ANIRA_WAIT_SPIN_BACKOFF],
+  ])
+})
+
+// The thread policies reach their setters as anira_thread_policy records on the stack, a field
+// left out as AUTO (the nice as ANIRA_NICE_AUTO), and a context without them calls neither setter.
+test('Context.create hands each thread policy over as its record', () => {
+  const policies: Array<[string, number[]]> = []
+  contextOn(
+    1,
+    () => 1,
+    {
+      realtimeThreadPolicy: {
+        priority: anira_thread_priority.ANIRA_THREAD_PRIORITY_LOW,
+        linuxNice: -3,
+        appleRelativePriority: -2,
+      },
+      normalThreadPolicy: {
+        priority: anira_thread_priority.ANIRA_THREAD_PRIORITY_BACKGROUND,
+        linuxFifoPriority: 0,
+      },
+    },
+    [],
+    0,
+    policies
+  )
+  contextOn(1, () => 1, {}, [], 0, policies)
+  contextOn(
+    1,
+    () => 1,
+    {
+      realtimeThreadPolicy: {
+        priority: anira_thread_priority.ANIRA_THREAD_PRIORITY_REALTIME,
+        linuxFifoPriority: 9,
+        appleComputationMs: 2.5,
+        appleConstraintMs: 5,
+        applePeriodMs: 10,
+      },
+    },
+    [],
+    0,
+    policies
+  )
+  assert.deepEqual(policies, [
+    ['realtime_thread_policy', [48, 2, 0, -3, 0, 0, 0, -2]],
+    ['normal_thread_policy', [48, 1, 0, ANIRA_NICE_AUTO, 0, 0, 0, 0]],
+    ['realtime_thread_policy', [48, 6, 9, ANIRA_NICE_AUTO, 2.5, 5, 10, 0]],
   ])
 })
 

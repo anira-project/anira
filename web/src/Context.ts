@@ -1,8 +1,10 @@
-import type { AniraBindings } from './abi/bindings'
+import { type AniraBindings, heap } from './abi/bindings'
 import {
+  ANIRA_NICE_AUTO,
   ANIRA_THREADS_AUTO,
   ANIRA_THREADS_SHARED,
   anira_log_drain,
+  anira_thread_priority,
   anira_wait_strategy,
 } from './abi/enums'
 import type { WithAbi } from './ModelConfig'
@@ -21,6 +23,43 @@ const threadCount = (count: ThreadCount): number =>
     : count === 'shared'
       ? ANIRA_THREADS_SHARED
       : count
+
+/**
+ * A thread group's OS policy (`anira::ThreadPolicy`, `anira_thread_policy`): a level and the Linux
+ * and Apple fields that refine it, every field left out AUTO. Accepted and without effect in the
+ * browser (a Wasm Worker has no OS priority), and refused at create as natively (a value out of its
+ * range, a field the level does not read, a realtime level not above the normal level, a policy on
+ * a group set to `'shared'`), so one context serves the web and native hosts.
+ */
+export type ThreadPolicy = {
+  /** `anira_thread_priority`; `ANIRA_THREAD_PRIORITY_AUTO` (the default) for the group's own. */
+  priority?: anira_thread_priority
+  /** Linux and Android, REALTIME only: the SCHED_FIFO priority, 1 to 99; 0 for the default, 4. */
+  linuxFifoPriority?: number
+  /** Linux and Android: the level's nice, -20 to 19; left out for the level's own. */
+  linuxNice?: number
+  /** Apple platforms, REALTIME only: the time constraint's computation, 0.05 to 50 ms. */
+  appleComputationMs?: number
+  /** Apple platforms, REALTIME only: the constraint, from the computation to 4294 ms. */
+  appleConstraintMs?: number
+  /** Apple platforms, REALTIME only: the period, 0 (the default, aperiodic) to 4294 ms. */
+  applePeriodMs?: number
+  /** Apple platforms, the levels below REALTIME: the QoS relative priority, -15 to 0. */
+  appleRelativePriority?: number
+}
+
+// anira_thread_policy on wasm32 (anira/abi/config.h): struct_size, priority, linux_fifo_priority,
+// linux_nice, the three Apple times, apple_relative_priority, reserved.
+const THREAD_POLICY = {
+  size: 48,
+  priority: 4,
+  linuxFifoPriority: 8,
+  linuxNice: 12,
+  appleComputationMs: 16,
+  appleConstraintMs: 24,
+  applePeriodMs: 32,
+  appleRelativePriority: 40,
+}
 
 /** The fields of a context `Context.create` sets; the rest keep their defaults. */
 export type ContextOptions = {
@@ -50,6 +89,16 @@ export type ContextOptions = {
    */
   normalIdleWait?: anira_wait_strategy
   /**
+   * The realtime threads' OS policy (`anira::ContextConfig::realtime_thread_policy`): checked at
+   * create and without effect in the browser.
+   */
+  realtimeThreadPolicy?: ThreadPolicy
+  /**
+   * The normal threads' OS policy (`anira::ContextConfig::normal_thread_policy`): checked at
+   * create and without effect in the browser.
+   */
+  normalThreadPolicy?: ThreadPolicy
+  /**
    * The ES module every inference Worker imports before its loop: the JavaScript engines (and
    * the Worker-side phases of processors) it defines with `defineEngine` / `defineProcessor` from
    * `@anira-project/anira/scope`. Omitted: none (the module's built-in engines need none).
@@ -59,6 +108,35 @@ export type ContextOptions = {
   logLevel?: number
   /** A context config's JSON text (`anira_context_config_from_json`) the fields above amend. */
   json?: string
+}
+
+// One anira_thread_policy record on the stack for the call `set` makes with it.
+const withPolicy = (
+  abi: AniraBindings,
+  policy: ThreadPolicy,
+  set: (record: number) => void
+): void => {
+  const m = abi.module
+  const sp = m.stackSave()
+  try {
+    const at = m.stackAlloc(THREAD_POLICY.size)
+    const { HEAP32, HEAPU32, HEAPF64 } = heap(m)
+    HEAPU32.fill(0, at >>> 2, (at + THREAD_POLICY.size) >>> 2)
+    HEAPU32[at >>> 2] = THREAD_POLICY.size
+    HEAPU32[(at + THREAD_POLICY.priority) >>> 2] =
+      policy.priority ?? anira_thread_priority.ANIRA_THREAD_PRIORITY_AUTO
+    HEAP32[(at + THREAD_POLICY.linuxFifoPriority) >>> 2] = policy.linuxFifoPriority ?? 0
+    HEAP32[(at + THREAD_POLICY.linuxNice) >>> 2] = policy.linuxNice ?? ANIRA_NICE_AUTO
+    HEAPF64[(at + THREAD_POLICY.appleComputationMs) >>> 3] =
+      policy.appleComputationMs ?? 0
+    HEAPF64[(at + THREAD_POLICY.appleConstraintMs) >>> 3] = policy.appleConstraintMs ?? 0
+    HEAPF64[(at + THREAD_POLICY.applePeriodMs) >>> 3] = policy.applePeriodMs ?? 0
+    HEAP32[(at + THREAD_POLICY.appleRelativePriority) >>> 2] =
+      policy.appleRelativePriority ?? 0
+    set(at)
+  } finally {
+    m.stackRestore(sp)
+  }
 }
 
 const pageUrl = (): string | undefined =>
@@ -109,6 +187,16 @@ export class Context {
       }
       if (options.normalIdleWait !== undefined) {
         abi.anira_context_config_set_normal_idle_wait(config, options.normalIdleWait)
+      }
+      if (options.realtimeThreadPolicy !== undefined) {
+        withPolicy(abi, options.realtimeThreadPolicy, (policy) =>
+          abi.anira_context_config_set_realtime_thread_policy(config, policy)
+        )
+      }
+      if (options.normalThreadPolicy !== undefined) {
+        withPolicy(abi, options.normalThreadPolicy, (policy) =>
+          abi.anira_context_config_set_normal_thread_policy(config, policy)
+        )
       }
       abi.anira_context_config_set_log_drain(
         config,

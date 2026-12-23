@@ -133,14 +133,81 @@ A group's count is not compared: a prepare grows the group to the largest count 
 contexts. How the driver thread waits is each handler's own (the contract's ``driver_wait``,
 :ref:`usage-driver-wait`) and is not part of this.
 
-Thread priority fails on Linux
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.. _troubleshooting-thread-order:
 
-Allow real-time priorities for your user in ``/etc/security/limits.conf`` and log in again:
+Dropouts while the inference threads run: the ordering rule
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The inference threads must run below the host's audio thread and above the desktop's load. Above
+the audio thread, an inference preempts it for a whole job, milliseconds, and the stream drops
+out; below the desktop's load, a busy machine delays every job. By default the realtime threads
+run at ``SCHED_FIFO`` 4 on Linux (:ref:`usage-thread-scheduling`): below JACK2's clients at 5,
+RTKit's PipeWire (at most 20), JUCE's ``startRealtimeThread`` (``SCHED_RR`` 50), threaded IRQs (50)
+and PipeWire with rtprio rights (83 and 88), and above every thread that is not real-time. On
+macOS and iOS (the time-constraint policy, below Core Audio's I/O threads) and on Windows
+(``TIME_CRITICAL``, below MMCSS's Pro Audio class) the order holds as it is. On Android an app is
+normally refused ``SCHED_FIFO`` and its threads run at nice -10, below AAudio's callbacks; where
+``SCHED_FIFO`` 4 is granted, the realtime threads sit above the app's real-time callbacks, which
+Android runs at ``SCHED_FIFO`` 1 to 3: give them a ``linux_fifo_priority`` below the callback's
+or a level below ``REALTIME``.
+
+Check it on Linux with the host running and its audio playing:
 
 .. code-block:: text
 
-    your_username - rtprio 99
+    ps -eLo pid,tid,cls,rtprio,ni,comm | grep -E 'anira|<the host audio thread>'
+    chrt -p <tid>
+
+``CLS`` reads ``FF`` for ``SCHED_FIFO`` (``RR`` for ``SCHED_RR``) with its priority in ``RTPRIO``,
+``TS`` for a thread that is not real-time with its nice in ``NI``. anira's threads are named
+``anira-realtime`` and ``anira-normal``, and the prepare logs what they got at Info (set the
+context's level to ``ANIRA_LOG_INFO``): ``realtime threads: 2 started at RealTime (SCHED_FIFO 4),
+under the policy ...``.
+
+- **The host's audio thread is real-time** above priority 4 (JACK2, PipeWire, JUCE's
+  ``startRealtimeThread``): the order holds. A host thread at 4 or below lowers the realtime
+  threads' ``linux_fifo_priority`` beneath it.
+- **The host's audio thread is not real-time** (``TS``: a JUCE standalone on ALSA runs its I/O
+  thread at ``SCHED_OTHER``): any ``SCHED_FIFO`` thread preempts it, so no priority serves it, and
+  the real fix is a real-time audio thread (JACK2, PipeWire, JUCE's ``startRealtimeThread``). Short
+  of that, a level below ``REALTIME`` is a trade: ``realtime_thread_policy({.priority =
+  ANIRA_THREAD_PRIORITY_VERY_HIGH})`` (nice -10) or ``HIGH`` (nice -5) stays above the desktop's
+  load but still outweighs an audio thread at nice 0 on a shared core (the scheduler gives it about
+  90 % and 75 % of the core), while ``NORMAL`` (``realtime_threads(ANIRA_THREADS_SHARED)``, or the
+  realtime threads at ``NORMAL`` beside normal threads at ``LOW``) shares the core evenly with the
+  audio thread and with the desktop's load.
+- **The realtime threads cannot get** ``SCHED_FIFO`` (a Warning of group ``thl.thread``:
+  ``SCHED_FIFO 4 refused (error 1): give the user rtprio rights``): they run at ``VERY_HIGH``,
+  nice -10, below every real-time audio thread, which keeps the order; a nice below 0 needs
+  ``RLIMIT_NICE``, else they keep the nice they inherit (the Warning says so too), level with
+  normal threads at ``NORMAL``. To grant both,
+  add the user to the ``audio`` or ``realtime`` group or to ``/etc/security/limits.conf``, and log
+  in again:
+
+  .. code-block:: text
+
+      your_username - rtprio 4
+      your_username - nice -10
+
+  ``rtprio 4`` suffices for anira's default; a higher ``linux_fifo_priority`` needs as much.
+- **The process is killed with SIGXCPU or SIGKILL** where ``RLIMIT_RTTIME`` is set (RTKit asks its
+  clients for it; systemd's ``LimitRTTIME``): a ``SCHED_FIFO`` thread that runs past it without
+  blocking is signalled. The realtime threads block whenever their queue runs dry, but under
+  sustained overload, a queue that never empties, they may not: lower the load, or raise the limit.
+
+A host thread anira starts (``anira_inference_thread_start``) carries the name of the classes it
+declared (``anira-realtime`` for one that serves REALTIME work) and the policy of the group that
+runs its work: under a realtime ``ANIRA_THREADS_SHARED`` an ``anira-realtime`` host thread runs the
+normal threads' policy.
+
+The ``_wait`` entries (``anira_handler_process_wait``, ``anira_handler_pop_data_wait``, ...) and the
+compatibility layer's ``blocking_ratio`` above 0 (``anira/compat/v2.hpp``, :doc:`migration/compat`)
+make the audio thread wait for an inference
+that only an inference thread of a lower priority can complete: a priority inversion by
+construction. A semaphore or a futex has no owner, so priority inheritance cannot help; only the
+wait's timeout bounds it. The ordinary Hard entries never wait under a ``driver_ratio`` of 0, the
+default of worker execution; a ratio above 0 waits the same way, at most its share of the block
+(:ref:`usage-ratio-wait`).
 
 The time-constraint policy is refused on macOS or iOS
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

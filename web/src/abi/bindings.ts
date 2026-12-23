@@ -78,6 +78,8 @@ export interface AbiModule {
   _anira_context_config_set_realtime_idle_wait(_0: number, _1: number): number
   _anira_context_config_set_normal_threads(_0: number, _1: number): number
   _anira_context_config_set_normal_idle_wait(_0: number, _1: number): number
+  _anira_context_config_set_realtime_thread_policy(_0: number, _1: number): number
+  _anira_context_config_set_normal_thread_policy(_0: number, _1: number): number
   _anira_context_config_set_log_level(_0: number, _1: number): number
   _anira_context_config_set_log_drain(_0: number, _1: number, _2: number): number
   _anira_context_config_set_log_queue_capacity(_0: number, _1: number): number
@@ -175,6 +177,8 @@ export interface AbiModule {
   _anira_context_config_realtime_idle_wait(_0: number): number
   _anira_context_config_normal_threads(_0: number): number
   _anira_context_config_normal_idle_wait(_0: number): number
+  _anira_context_config_realtime_thread_policy(_0: number, _1: number): number
+  _anira_context_config_normal_thread_policy(_0: number, _1: number): number
   _anira_context_config_log(_0: number, _1: number): number
   _anira_context_create(_0: number, _1: number, _2: number): number
   _anira_context_destroy(_0: number): void
@@ -2255,6 +2259,59 @@ export class AniraBindings {
       m,
       m._anira_context_config_set_normal_idle_wait(config, wait),
       'anira_context_config_set_normal_idle_wait'
+    )
+  }
+
+  /**
+   * The realtime threads' OS policy (anira_thread_policy), by default REALTIME:
+   * SCHED_FIFO 4 on Linux and Android (below JACK2's clients at 5, above every thread
+   * that is not real-time; where the user has no rtprio rights, VERY_HIGH at nice -10
+   * with a Warning), Apple's time-constraint policy at 7.5 ms within 15 ms, Windows'
+   * TIME_CRITICAL. No SCHED_FIFO priority serves a host whose audio thread is SCHED_OTHER
+   * (a JUCE standalone on ALSA): a level below REALTIME, or the realtime threads
+   * ANIRA_THREADS_SHARED, suits it (the troubleshooting page's ordering rule). The setter
+   * checks nothing but the record's size: anira_context_create refuses what
+   * anira_thread_policy says.
+   *
+   * @param config The config.
+   * @param policy The policy, read within its struct_size and copied; NULL unsets it
+   *   (every field AUTO, and nothing set for a SHARED group to refuse).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_set_realtime_thread_policy(
+    config: number,
+    policy: number
+  ): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_set_realtime_thread_policy(config, policy),
+      'anira_context_config_set_realtime_thread_policy'
+    )
+  }
+
+  /**
+   * The normal threads' OS policy (anira_thread_policy), by default NORMAL: SCHED_OTHER
+   * at nice 0, the default QoS class, Windows' NORMAL. Its level stays below the realtime
+   * threads' (anira_context_create refuses it otherwise). Accepted and without effect
+   * where the normal threads are SHARED by their ANIRA_THREADS_AUTO (WebAssembly);
+   * refused for a normal group set to ANIRA_THREADS_SHARED, as its idle wait is.
+   *
+   * @param config The config.
+   * @param policy The policy, read within its struct_size and copied; NULL unsets it
+   *   (every field AUTO, and nothing set for a SHARED group to refuse).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_set_normal_thread_policy(config: number, policy: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_set_normal_thread_policy(config, policy),
+      'anira_context_config_set_normal_thread_policy'
     )
   }
 
@@ -4760,6 +4817,47 @@ export class AniraBindings {
   anira_context_config_normal_idle_wait(config: number): number {
     const m = this.module
     return m._anira_context_config_normal_idle_wait(config) >>> 0
+  }
+
+  /**
+   * The realtime threads' policy as anira_context_config_set_realtime_thread_policy (or a
+   * context file's "realtime_thread_policy") stored it, unresolved: an AUTO field reads
+   * back as AUTO.
+   *
+   * @param config The config.
+   * @param out Receives the policy as stored, every field AUTO when never set, written
+   *   within its struct_size (set it before the call), which it keeps.
+   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_realtime_thread_policy(config: number, out: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_realtime_thread_policy(config, out),
+      'anira_context_config_realtime_thread_policy'
+    )
+  }
+
+  /**
+   * The normal threads' policy as anira_context_config_set_normal_thread_policy (or a
+   * context file's "normal_thread_policy") stored it, unresolved.
+   *
+   * @param config The config.
+   * @param out Receives the policy as stored, every field AUTO when never set, written
+   *   within its struct_size (set it before the call), which it keeps.
+   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_normal_thread_policy(config: number, out: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_normal_thread_policy(config, out),
+      'anira_context_config_normal_thread_policy'
+    )
   }
 
   /**
@@ -7620,16 +7718,19 @@ export class AniraBindings {
    * native default, or polling the word with a backoff whose every sleep ends at the
    * deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the
    * timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without
-   * an inference thread inside its loop (anira_inference_thread_run_loop, or the core's
-   * pool) the call does what the ANIRA_NONBLOCKING entry does, records
+   * an inference thread inside its loop (anira_inference_thread_run_loop, or the
+   * context's thread groups) the call does what the ANIRA_NONBLOCKING entry does, records
    * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
    * leaving during a wait is noticed within 10 ms. A host that pumps
    * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
    * entries. Accepts a planar tensor. Legal from the driver thread only if the host
-   * accepts a wait there; on WebAssembly every wait spins. Whatever thread calls it is
-   * the handler's driver thread for the length of the call, the wait included: a _wait
-   * twin never overlaps another driver-thread entry or _wait twin of the same handler
-   * (ANIRA_ERROR_CONCURRENT_CALL).
+   * accepts a wait there; on WebAssembly every wait spins. On an audio thread the wait is
+   * a priority inversion by construction: the audio thread waits for an inference only an
+   * inference thread, at a lower priority, can complete, and a semaphore or a futex has
+   * no owner to inherit the priority, so only the timeout bounds it (the troubleshooting
+   * page's ordering rule). Whatever thread calls it is the handler's driver thread for
+   * the length of the call, the wait included: a _wait twin never overlaps another
+   * driver-thread entry or _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot, as in anira_handler_process.

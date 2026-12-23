@@ -91,12 +91,17 @@ In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``
   normal threads' under a realtime ``SHARED``, :ref:`usage-pickup-margin`). The normal threads have
   their own, since a submit may run on an audio thread: a host that keeps that thread out of the
   kernel sets ``ANIRA_WAIT_SPIN_BACKOFF`` for both groups.
+- **A group's thread policy** is the OS level its threads run at (``realtime_thread_policy``,
+  ``normal_thread_policy``): by default ``REALTIME`` for the realtime threads (``SCHED_FIFO`` 4 on
+  Linux) and ``NORMAL`` for the normal threads, the realtime level always above the normal one
+  (:ref:`usage-thread-scheduling`).
 - **Refused** at ``anira_context_create`` and in a context file, with ``ANIRA_ERROR_CONFIG`` naming
   the settings: both groups ``ANIRA_THREADS_SHARED`` (no thread at all; ``0`` and ``0`` is how a
-  host brings every thread), and an idle wait set for a ``SHARED`` group (no thread of its own
-  waits). On WebAssembly, where the normal group's ``ANIRA_THREADS_AUTO`` is ``SHARED``, a realtime
-  ``SHARED`` needs a normal count, and an idle wait set for the normal threads under their
-  ``ANIRA_THREADS_AUTO`` is accepted and without effect (one context file serves both targets).
+  host brings every thread), and an idle wait or a thread policy set for a ``SHARED`` group (no
+  thread of its own waits or takes it). On WebAssembly, where the normal group's
+  ``ANIRA_THREADS_AUTO`` is ``SHARED``, a realtime ``SHARED`` needs a normal count, and an idle wait
+  or a thread policy set for the normal threads under their ``ANIRA_THREADS_AUTO`` is accepted and
+  without effect (one context file serves both targets).
 - **A realtime** ``SHARED`` suits a host that may not hold real-time threads (a container without
   the right to them, an offline tool): every Hard handler's work runs on the normal threads, which
   the kernel schedules as any other thread, while its latency is sized with the pickup margin of the
@@ -122,26 +127,114 @@ In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``
 How the inference threads are scheduled
 ---------------------------------------
 
-Every realtime thread anira starts natively, the group's own and a host's that serves REALTIME work
-(``anira_inference_thread_start``), asks the system for real-time scheduling (tanh-lib's
-``ThreadPriority::RealTime``); a normal thread runs at tanh-lib's ``ThreadPriority::Normal``:
+Each thread group has an OS policy, ``anira_thread_policy``: a portable level and the Linux and
+Apple fields that refine it, every field AUTO by default. ``realtime_thread_policy(policy)`` and
+``normal_thread_policy(policy)`` set it (in C ``anira_context_config_set_realtime_thread_policy``
+and ``_set_normal_thread_policy``, a getter each; in a context file the objects
+``"realtime_thread_policy"`` and ``"normal_thread_policy"``, :ref:`usage-json`):
 
-- **Linux and Android:** ``SCHED_FIFO`` at priority 50 where the user may (``rtprio``,
-  :doc:`../troubleshooting`), else nice -10, and on either a timer slack of 1 ns, set before the
-  ``SCHED_FIFO`` request: the kernel's default of 50 µs would end each sleep and timed wait of a
-  thread left at nice -10 up to 50 µs late.
-- **Windows:** ``THREAD_PRIORITY_TIME_CRITICAL``.
+.. code-block:: cpp
+
+    anira::ContextConfig config;
+    config.realtime_thread_policy({.priority = ANIRA_THREAD_PRIORITY_REALTIME,
+                                   .linux_fifo_priority = 3})  // below a host thread at 4
+        .normal_thread_policy({.priority = ANIRA_THREAD_PRIORITY_LOW});
+
+Every thread of the group applies it when it starts: anira's own, and a host thread anira starts
+(``anira_inference_thread_start``) the policy of the group that runs its work; a loop on the host's
+own thread keeps the host's scheduling. The levels are tanh-lib's ladder:
+
+.. list-table::
+   :header-rows: 1
+
+   * - level
+     - Linux and Android
+     - macOS and iOS
+     - Windows
+   * - ``REALTIME``, the realtime threads' AUTO
+     - ``SCHED_FIFO`` at ``linux_fifo_priority`` (4 by default), after a timer slack of 1 ns
+     - the Mach time-constraint policy: ``apple_computation_ms`` within ``apple_constraint_ms``
+     - ``TIME_CRITICAL``
+   * - ``VERY_HIGH``, where ``REALTIME`` is refused
+     - ``SCHED_OTHER``, nice -10
+     - ``QOS_CLASS_USER_INTERACTIVE``
+     - ``HIGHEST``
+   * - ``HIGH``
+     - ``SCHED_OTHER``, nice -5
+     - ``QOS_CLASS_USER_INITIATED``
+     - ``ABOVE_NORMAL``
+   * - ``NORMAL``, the normal threads' AUTO
+     - ``SCHED_OTHER``, nice 0, set explicitly
+     - ``QOS_CLASS_DEFAULT``
+     - ``NORMAL``
+   * - ``LOW``
+     - ``SCHED_OTHER``, nice 10
+     - ``QOS_CLASS_UTILITY``
+     - ``BELOW_NORMAL``
+   * - ``BACKGROUND``
+     - ``SCHED_IDLE`` (where refused, nice 19)
+     - ``QOS_CLASS_BACKGROUND``
+     - background mode
+
+``linux_nice`` (-20 to 19) replaces a level's nice, REALTIME's and BACKGROUND's for their
+fallback; ``apple_relative_priority`` (-15 to 0) refines the QoS class of a level below REALTIME.
+
+- **Linux and Android:** the realtime threads ask for ``SCHED_FIFO`` 4, the highest priority below
+  JACK2's clients at 5, so also below RTKit's PipeWire, JUCE's ``startRealtimeThread`` and threaded
+  IRQs, and above every thread that is not real-time (it was 50, above most hosts' audio threads,
+  #250). Without ``rtprio`` rights the request is refused and the threads run at ``VERY_HIGH``,
+  nice -10, where the user may lower the nice (``RLIMIT_NICE``), else at the nice they inherit,
+  with a Warning each (group ``thl.thread``). The timer slack of 1 ns is set before the request:
+  the kernel's default of 50 µs would end each sleep and timed wait of a thread left at nice -10
+  up to 50 µs late. No ``SCHED_FIFO`` priority serves a host whose audio thread is ``SCHED_OTHER``
+  (a JUCE standalone on ALSA): the ordering rule and how to check it are on the
+  :doc:`../troubleshooting` page.
+- **Windows:** ``THREAD_PRIORITY_TIME_CRITICAL``, below MMCSS's Pro Audio class.
 - **macOS and iOS:** the Mach time-constraint policy, the kernel's real-time band, which Core
-  Audio's I/O threads run under: no period, 7.5 ms of computation within a constraint of 15 ms.
-  anira chooses the values; there is no setting (a later release derives them from the prepared
-  sessions, #255). One group of threads serves every session whatever its hop and budget, so the
-  values are no session's: 15 ms is the budget of a 10 ms hop with half a hop to spare and later
-  than the deadline of a host's audio thread at buffers up to 720 samples at 48 kHz, so a job never
-  claims more urgency than the audio thread it feeds; 7.5 ms, half the constraint, is the least the
-  kernel grants with it and about one job. Where the system refuses the policy (a virtual machine
-  may) the thread runs at ``QOS_CLASS_USER_INTERACTIVE``, as every inference thread did before, with
-  a Warning in the log (group ``thl.thread``).
-- **WebAssembly:** a Wasm Worker has no scheduling of its own to set.
+  Audio's I/O threads run under: by default no period, 7.5 ms of computation within a constraint
+  of 15 ms (a later release derives them from the prepared sessions, #255). One group of threads
+  serves every session whatever its hop and budget, so the values are no session's: 15 ms is the
+  budget of a 10 ms hop with half a hop to spare and later than the deadline of a host's audio
+  thread at buffers up to 720 samples at 48 kHz, so a job never claims more urgency than the audio
+  thread it feeds; 7.5 ms, half the constraint, is the least the kernel grants with it and about
+  one job. A host may set ``apple_computation_ms``, ``apple_constraint_ms`` and
+  ``apple_period_ms``, an expert setting: the values hold for every session the group runs,
+  whatever its model, so a computation shorter than one job brings back the waits the policy
+  exists to avoid. Where the system refuses the policy (a virtual machine may) the thread runs at
+  ``QOS_CLASS_USER_INTERACTIVE``, with a Warning in the log (group ``thl.thread``).
+- **WebAssembly:** a Wasm Worker has no scheduling of its own: the policies are accepted and
+  without effect, and refused where they are refused natively.
+
+``anira_context_create`` and the context file refuse a policy with ``ANIRA_ERROR_CONFIG`` naming
+the field, the same on every platform, so a context file fails the same everywhere:
+
+- a value out of its range: ``linux_fifo_priority`` 1 to 99 (0 for the default), ``linux_nice``
+  -20 to 19, ``apple_computation_ms`` 0.05 to 50 ms and ``apple_constraint_ms`` from the
+  computation to 4294 ms (0 for the defaults), ``apple_period_ms`` 0 to 4294 ms (the longest the
+  kernel's fields hold on every Mac), ``apple_relative_priority`` -15 to 0;
+- a field the level does not read: the ``linux_fifo_priority`` and Apple times of ``REALTIME`` on
+  another level, ``apple_relative_priority`` on ``REALTIME``;
+- a realtime level not strictly above the normal level, unless a group is
+  ``ANIRA_THREADS_SHARED``, so realtime work keeps its precedence (``SCHED_FIFO``) or, at the
+  levels' own nices, the larger share of a core over background work. The level alone counts: a
+  ``linux_nice`` is outside the rule, and a realtime ``REALTIME`` that falls back
+  without ``rtprio`` runs at nice -10, level with a normal ``VERY_HIGH`` (keep the normal threads at
+  ``HIGH`` or below where that matters);
+- a policy set on a group set to ``ANIRA_THREADS_SHARED``, one of every field AUTO included, as an
+  idle wait set there (accepted and without effect where the normal threads are SHARED by their
+  ``ANIRA_THREADS_AUTO``, WebAssembly).
+
+The first context's policies hold while the core has users; a later context whose policy differs,
+once resolved (a level's own nice spelled out is no difference), logs ``thread policy mismatch``,
+naming the fields.
+
+What the threads got is the prepare's Info record, one per group and start, from what each thread
+read back once it applied its policy, for example ``realtime threads: 2 started at RealTime
+(SCHED_FIFO 4), under the policy RealTime (Linux: SCHED_FIFO 4, nice -10; Apple: computation
+7.5 ms, constraint 15 ms, period 0 ms)``, or without ``rtprio`` rights ``realtime threads: 2
+started at VeryHigh (SCHED_OTHER, nice -10), under the policy ...; the system did not grant the
+policy asked for``. A time constraint the context set is named so (``Apple's time constraint is the
+context's, not anira's default``).
 
 On macOS and iOS the kernel has a fail-safe: a real-time thread that runs for about a second
 without blocking is demoted to the timeshare band for about two seconds. Both wait strategies block

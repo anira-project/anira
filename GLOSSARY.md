@@ -22,6 +22,12 @@ NORMAL work (the Async contract's background jobs) at the normal one. A group se
 threads of its own: its work runs on the other group's threads.
 _Avoid_: realtime pool, background pool
 
+**Thread policy**:
+A thread group's OS priority: a portable level (BACKGROUND to REALTIME) and the Linux and Apple
+fields that refine it, which every thread of the group applies at its start. The realtime threads'
+level stays above the normal threads'.
+_Avoid_: scheduling class (the class of work is REALTIME or NORMAL)
+
 ## Execution
 
 **Worker execution**:

@@ -72,7 +72,9 @@ the realtime threads, as many as the context config says, by default ``ANIRA_THR
 the cores, at least one) as on a native host; ``realtimeThreads`` sets a count (the realtime
 threads, which run every Hard handler's work; ``normalThreads`` is ``'shared'`` on the web by
 default, and both groups take ``'auto'``, ``'shared'`` or a number, with ``realtimeIdleWait`` and
-``normalIdleWait`` beside them, as ``anira::ContextConfig``'s four setters). A Worker enters its
+``normalIdleWait`` beside them, as ``anira::ContextConfig``'s four setters; ``realtimeThreadPolicy``
+and ``normalThreadPolicy`` are checked as natively and without effect, since a Worker has no OS
+priority). A Worker enters its
 loop only once the page's thread yields, so the Workers boot while the page awaits its next promise,
 and :js:meth:`Context.ready` resolves once every one of them is in its loop (without Workers of its
 own, once one of the page's own threads is). A page with JavaScript engines names the module every

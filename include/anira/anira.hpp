@@ -2065,6 +2065,52 @@ private:
 // ---- context config (section 4) ------------------------------------------------------------
 
 /**
+ * @brief A thread group's OS policy (anira_thread_policy): a portable level and the Linux and
+ * Apple fields that refine it, every field AUTO by default.
+ *
+ * ContextConfig::realtime_thread_policy and normal_thread_policy take it; the Context refuses
+ * (ANIRA_ERROR_CONFIG, naming the field) a value out of its range, a field the level does not
+ * read, a realtime level not strictly above the normal level and a policy set on a group set
+ * to ANIRA_THREADS_SHARED, the same on every platform. AUTO gives the realtime threads REALTIME
+ * (SCHED_FIFO 4 on Linux, VERY_HIGH at nice -10 where refused; Apple's time-constraint policy at
+ * 7.5 ms within 15 ms) and the normal threads NORMAL. Without effect on WebAssembly.
+ */
+// NOLINTBEGIN(readability-identifier-naming) the aggregate spells anira_thread_policy's fields
+struct ThreadPolicy {
+    /// The level; ANIRA_THREAD_PRIORITY_AUTO for the group's default.
+    anira_thread_priority priority = ANIRA_THREAD_PRIORITY_AUTO;
+    /// Linux and Android, REALTIME only: the SCHED_FIFO priority, 1 to 99; 0 for the default, 4.
+    int32_t linux_fifo_priority = 0;
+    /// Linux and Android: the level's nice, -20 to 19 (REALTIME's and BACKGROUND's as their
+    /// fallback's); empty for the level's own.
+    std::optional<int32_t> linux_nice;
+    /// Apple platforms, REALTIME only: the time-constraint policy's computation (0.05 to 50 ms),
+    /// constraint (from the computation to 4294 ms) and period (0, aperiodic, to 4294 ms); 0 for
+    /// anira's values, 7.5 ms within 15 ms. An expert setting: it holds for every session the group
+    /// runs.
+    double apple_computation_ms = 0;
+    double apple_constraint_ms = 0;
+    double apple_period_ms = 0;
+    /// Apple platforms, the levels below REALTIME: the QoS relative priority, -15 to 0.
+    int32_t apple_relative_priority = 0;
+};
+// NOLINTEND(readability-identifier-naming)
+
+namespace detail {
+inline anira_thread_policy native_policy(const ThreadPolicy& policy) noexcept {
+    anira_thread_policy native = ANIRA_THREAD_POLICY_INIT;
+    native.priority = static_cast<uint32_t>(policy.priority);
+    native.linux_fifo_priority = policy.linux_fifo_priority;
+    native.linux_nice = policy.linux_nice.value_or(ANIRA_NICE_AUTO);
+    native.apple_computation_ms = policy.apple_computation_ms;
+    native.apple_constraint_ms = policy.apple_constraint_ms;
+    native.apple_period_ms = policy.apple_period_ms;
+    native.apple_relative_priority = policy.apple_relative_priority;
+    return native;
+}
+}  // namespace detail
+
+/**
  * @brief The process: the inference thread groups, logging, the devices anira may use.
  * Move-only.
  */
@@ -2145,6 +2191,25 @@ public:
     ContextConfig& normal_idle_wait(anira_wait_strategy wait) {
         detail::check(anira_context_config_set_normal_idle_wait(m_config, wait),
                       "anira_context_config_set_normal_idle_wait");
+        return *this;
+    }
+    /// The realtime threads' OS policy (ThreadPolicy), by default REALTIME: SCHED_FIFO 4 on
+    /// Linux and Android (below JACK2's clients at 5; VERY_HIGH at nice -10 where the user has no
+    /// rtprio rights), Apple's time-constraint policy, Windows' TIME_CRITICAL. A host whose audio
+    /// thread is not real-time (SCHED_OTHER) keeps the realtime threads below it with a lower
+    /// level, or with realtime_threads(ANIRA_THREADS_SHARED).
+    ContextConfig& realtime_thread_policy(const ThreadPolicy& policy) {
+        const anira_thread_policy native = detail::native_policy(policy);
+        detail::check(anira_context_config_set_realtime_thread_policy(m_config, &native),
+                      "anira_context_config_set_realtime_thread_policy");
+        return *this;
+    }
+    /// The normal threads' OS policy (ThreadPolicy), by default NORMAL; its level stays below
+    /// the realtime threads'.
+    ContextConfig& normal_thread_policy(const ThreadPolicy& policy) {
+        const anira_thread_policy native = detail::native_policy(policy);
+        detail::check(anira_context_config_set_normal_thread_policy(m_config, &native),
+                      "anira_context_config_set_normal_thread_policy");
         return *this;
     }
     ContextConfig& log_level(anira_log_level level) {

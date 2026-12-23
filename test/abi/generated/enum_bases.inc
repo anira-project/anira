@@ -58,6 +58,8 @@ static_assert(std::is_same_v<std::underlying_type_t<anira_gl_threads>, int32_t>,
               "anira_gl_threads has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_wait_strategy>, int32_t>,
               "anira_wait_strategy has the underlying type int32_t");
+static_assert(std::is_same_v<std::underlying_type_t<anira_thread_priority>, int32_t>,
+              "anira_thread_priority has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_log_level>, int32_t>,
               "anira_log_level has the underlying type int32_t");
 static_assert(std::is_same_v<std::underlying_type_t<anira_log_drain>, int32_t>,

@@ -165,6 +165,7 @@ The context file
     {
       "realtime_threads": 4,
       "realtime_idle_wait": "blocking",
+      "realtime_thread_policy": { "priority": "realtime", "linux": { "fifo_priority": 4 } },
       "normal_threads": "shared",
       "log": { "level": "warning", "drain": "thread", "queue_capacity": 512, "drain_interval_ms": 10 },
       "provider_options": { "sets": [
@@ -176,7 +177,12 @@ The two thread groups (:ref:`usage-thread-groups`): ``realtime_threads`` and ``n
 number, or ``"shared"`` for ``ANIRA_THREADS_SHARED``; absent: ``ANIRA_THREADS_AUTO``; ``0``: the
 host brings its own threads) and ``realtime_idle_wait`` and ``normal_idle_wait`` (``"blocking"`` or
 ``"spin_backoff"``; absent: the platform's default, ``"blocking"`` natively and ``"spin_backoff"``
-on WebAssembly). Both groups ``"shared"``, and an idle wait beside a ``"shared"`` group, are
+on WebAssembly), and ``realtime_thread_policy`` and ``normal_thread_policy``
+(:ref:`usage-thread-scheduling`): ``"priority"`` (``"background"``, ``"low"``, ``"normal"``,
+``"high"``, ``"very_high"`` or ``"realtime"``), ``"linux": {"fifo_priority", "nice"}`` and
+``"apple": {"computation_ms", "constraint_ms", "period_ms", "relative_priority"}``, every key
+left out AUTO; the writer writes the fields set alone. Both groups ``"shared"``, an idle wait or a
+thread policy beside a ``"shared"`` group, and a policy ``anira_context_create`` refuses are
 ``ANIRA_ERROR_CONFIG``; the 3.0 alpha keys ``num_threads`` and ``wait_strategy`` are
 ``ANIRA_ERROR_JSON`` naming the new ones. Then the ``log`` block, the device blocks ``cuda``,
 ``gl``, ``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed

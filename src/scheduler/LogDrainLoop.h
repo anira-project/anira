@@ -36,7 +36,7 @@ public:
                  void (*post_pass)() = nullptr)
         : m_queue(queue), m_interval(interval_ms == 0 ? 1 : interval_ms), m_post_pass(post_pass) {
         thl::core::ThreadOptions options;
-        options.m_priority = thl::core::ThreadPriority::Low;
+        options.m_policy.m_priority = thl::core::ThreadPriority::Low;
         options.m_name = "anira-log";
         if (!m_thread.start(options, [this](const thl::core::Thread& self) { run(self); })) {
             throw std::runtime_error("anira: the log drain thread could not be started");

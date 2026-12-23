@@ -287,6 +287,18 @@ export const anira_wait_strategy = {
 /** @internal */
 export type anira_wait_strategy = (typeof anira_wait_strategy)[keyof typeof anira_wait_strategy]
 
+export const anira_thread_priority = {
+  ANIRA_THREAD_PRIORITY_AUTO: 0,
+  ANIRA_THREAD_PRIORITY_BACKGROUND: 1,
+  ANIRA_THREAD_PRIORITY_LOW: 2,
+  ANIRA_THREAD_PRIORITY_NORMAL: 3,
+  ANIRA_THREAD_PRIORITY_HIGH: 4,
+  ANIRA_THREAD_PRIORITY_VERY_HIGH: 5,
+  ANIRA_THREAD_PRIORITY_REALTIME: 6,
+} as const
+/** @internal */
+export type anira_thread_priority = (typeof anira_thread_priority)[keyof typeof anira_thread_priority]
+
 export const anira_log_level = {
   ANIRA_LOG_DEBUG: 0,
   ANIRA_LOG_INFO: 1,
@@ -448,6 +460,7 @@ export const ANIRA_FOURCC = (a: number, b: number, c: number, d: number): number
 export const ANIRA_DRIVER_RATIO_AUTO = -1
 export const ANIRA_THREADS_AUTO = 4294967295
 export const ANIRA_THREADS_SHARED = 4294967294
+export const ANIRA_NICE_AUTO = 2147483647
 export const ANIRA_INSTANCES_AUTO = 4294967295
 export const ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK = 1
 export const ANIRA_LOG_FLAG_TRACE_FAILURES = 2

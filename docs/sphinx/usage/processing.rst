@@ -311,7 +311,10 @@ mode (``set_non_realtime``) is not this wait: there every collection waits for e
 and RealtimeSanitizer reports it inside a nonblocking entry. Each handler's ratio is its own:
 several handlers on one driver thread may each spend their share of every block, and together
 more than one period. The 2.x ``blocking_ratio`` is this ratio: the 2.x class's blocking
-``process`` is the ordinary entry.
+``process`` is the ordinary entry. On an audio thread such a wait is a priority inversion by
+construction: the audio thread waits for an inference that only an inference thread, at a lower
+priority (:ref:`troubleshooting-thread-order`), can complete, and a semaphore or a futex has no
+owner to inherit the priority; only the ratio's share of the block bounds it.
 
 .. _usage-wait:
 
@@ -346,8 +349,10 @@ A twin waits for each inference on its completion word, by the contract's ``driv
 a semaphore.
 
 They are ``[any-thread, blocking]``, not ``ANIRA_NONBLOCKING``: a wait on the real-time thread is
-the host's decision, trading
-real-time safety for a smaller latency (on WebAssembly every wait spins). A block not completed at
+the host's decision, trading real-time safety for a smaller latency (on WebAssembly every wait
+spins), and a priority inversion by construction: the audio thread waits for an inference only a
+lower-priority inference thread can complete, which no priority inheritance helps (a semaphore or
+a futex has no owner), so only the timeout bounds the wait. A block not completed at
 the timeout is ``ANIRA_MISSED``; the next call discards its late samples before it delivers its own
 block. Without an inference thread inside its loop (anira's, or a host
 thread in ``anira_inference_thread_run_loop``; a host pumping ``execute`` does not count) a twin
