@@ -20,13 +20,13 @@ The main thread
    on the web: :js:meth:`Anira.startLogPump` drains the real-time records on an interval.
 
 The context's inference Workers
-   The context starts the thread group that runs REALTIME work, the realtime threads, when it is
-   created (natively a group starts at a session's prepare), and the group lives while a context or
-   a handler's session does, so a re-prepare while a context lives keeps its booted Workers.
-   ``InferenceThread::start`` creates each as a Wasm Worker
-   (``src/platform/emscripten/em_worker.cpp``): Emscripten loads the module's glue into a module
-   Worker on the same memory with a stack and a thread-local block of its own. Its first JavaScript
-   imports the context's worker module (``anira_em_context_config_set_worker_module``,
+   The context starts the thread group that runs REALTIME work (the realtime threads, or the normal
+   threads under a realtime ``SHARED``) when it is created (natively a group starts at a session's
+   prepare), and the group lives while a context or a handler's session does, so a re-prepare while
+   a context lives keeps its booted Workers. ``InferenceThread::start`` creates each as a Wasm
+   Worker (``src/platform/emscripten/em_worker.cpp``): Emscripten loads the module's glue into a
+   module Worker on the same memory with a stack and a thread-local block of its own. Its first
+   JavaScript imports the context's worker module (``anira_em_context_config_set_worker_module``,
    :js:class:`Context`'s ``workerModule``) and awaits the boot of the Worker's registry (the
    JavaScript engines' ``init``), then it enters ``run_loop``. While the queue is empty the loop
    parks on the wake word (``memory.atomic.wait32``, at most 5 ms at a time); every enqueue and

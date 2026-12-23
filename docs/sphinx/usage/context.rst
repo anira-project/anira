@@ -794,10 +794,10 @@ pumps itself) and ``_destroy``. ``anira_num_realtime_threads`` is 0 then.
   is ``ANIRA_THREADS_SHARED`` (then the normal threads run REALTIME work, a host's among them): its
   ``execute()`` returns false and its loop waits for its stop.
 - A ``prepare`` whose work no thread serves yet (the group's count is ``0`` and no host thread of
-  the class exists) logs a Warning; the host may start one later. A thread pumped with ``execute()``
-  does not count as an
-inference thread in its loop for a ``_wait`` entry or the warm-up pass: a prepare that warms up (the
-default) on a context of ``0`` realtime threads needs a thread of the REALTIME class in its loop,
-else ``ANIRA_ERROR_INVALID_STATE``. A session on your threads is sized for the group's pickup
-margin as on anira's own (:ref:`usage-pickup-margin`); when a thread really picks a job up is your
-loop's.
+  the class exists) logs a Warning; the host may start one later.
+
+A thread pumped with ``execute()`` does not count as an inference thread in its loop for a ``_wait``
+entry or the warm-up pass: a prepare that warms up (the default) on a context of ``0`` realtime
+threads needs a thread of the REALTIME class in its loop, else ``ANIRA_ERROR_INVALID_STATE``. A
+session on your threads is sized for the group's pickup margin as on anira's own
+(:ref:`usage-pickup-margin`); when a thread really picks a job up is your loop's.

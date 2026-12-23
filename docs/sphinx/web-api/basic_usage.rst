@@ -67,16 +67,17 @@ need it, ``{ memory: { initial, maximum } }`` to size it, equal sizes to fix it
    :end-before: // [context]
    :dedent:
 
-The context's inference threads are Wasm Workers anira starts from C when the context is created: as
-many as the context config says, by default ``ANIRA_THREADS_AUTO`` (half the cores, at least one) as
-on a native host; ``realtimeThreads`` sets a count (the realtime threads, which run every Hard
-handler's work; ``normalThreads`` is ``'shared'`` on the web by default, and both groups take
-``'auto'``, ``'shared'`` or a number, with ``realtimeIdleWait`` and ``normalIdleWait`` beside them,
-as ``anira::ContextConfig``'s four setters). A Worker enters its loop only once the page's thread
-yields, so the Workers boot while the page awaits its next promise, and :js:meth:`Context.ready`
-resolves once every one of them is in its loop (without Workers of its own, once one of the page's
-own threads is). A page with JavaScript engines names the module every Worker imports first,
-``workerModule`` (:doc:`custom_inference_backends`); the built-in engines need none.
+The context's inference threads are Wasm Workers anira starts from C when the context is created:
+the realtime threads, as many as the context config says, by default ``ANIRA_THREADS_AUTO`` (half
+the cores, at least one) as on a native host; ``realtimeThreads`` sets a count (the realtime
+threads, which run every Hard handler's work; ``normalThreads`` is ``'shared'`` on the web by
+default, and both groups take ``'auto'``, ``'shared'`` or a number, with ``realtimeIdleWait`` and
+``normalIdleWait`` beside them, as ``anira::ContextConfig``'s four setters). A Worker enters its
+loop only once the page's thread yields, so the Workers boot while the page awaits its next promise,
+and :js:meth:`Context.ready` resolves once every one of them is in its loop (without Workers of its
+own, once one of the page's own threads is). A page with JavaScript engines names the module every
+Worker imports first, ``workerModule`` (:doc:`custom_inference_backends`); the built-in engines need
+none.
 
 3. Configs Once
 ---------------
