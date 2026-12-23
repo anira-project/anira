@@ -755,7 +755,7 @@ public:
     // NOLINTBEGIN(readability-identifier-naming) the aggregates spell the setters' parameters
     struct Axis {
         AxisTag tag = ANIRA_AXIS_ANY;
-        int64_t extent = 0;  ///< ANIRA_DYNAMIC where it was set so
+        int64_t extent = 0;  ///< ANIRA_DYNAMIC or ANIRA_DATA_DEPENDENT where it was set so
     };
     struct Window {
         int64_t min = 0;
@@ -784,8 +784,8 @@ public:
         if (anira_tensor_spec_axis(m_spec, i, &out.tag, &out.extent) != ANIRA_OK) { return {}; }
         return out;
     }
-    /// 0, 0, 0 until TensorSpec::window ran; never the window a validation derives for a
-    /// streamed spec without one (PlanReport::slots carries the window in use).
+    /// 0, 0, 0 until TensorSpec::window ran; never the window a validation derives for a spec
+    /// without one, Streamed or Buffer (PlanReport::slots carries the window in use).
     Window window() const noexcept {
         Window out;
         if (anira_tensor_spec_window(m_spec, &out.min, &out.max, &out.overlap) != ANIRA_OK) {
@@ -1084,10 +1084,12 @@ struct Async {
     /// auto, parallel + 1 under a deadline and 64 without.
     uint32_t max_tickets = 0;
     /// The host's limit on one inference of a job, in Time-axis elements of the model's anchor
-    /// tensor (anira_contract_async_set_window_max, the contract file's "window_max"), above 0: a
-    /// Streamed job is cut into windows of at most min(the spec's window_max, this), a Buffer job
-    /// above it refused. std::nullopt, the default, is no limit (the C value ANIRA_UNBOUNDED,
-    /// which as a value is refused like 0: Error{ANIRA_ERROR_INVALID_ARGUMENT}).
+    /// tensor (anira_contract_async_set_window_max, the contract file's "window_max"), from 1 to
+    /// 2^53 - 1 (the bound every read-back, TypeScript's included, holds exactly): a Streamed
+    /// job is cut into windows of at most min(the spec's window_max, this), a Buffer job above it
+    /// refused. std::nullopt, the default, is no limit (the C value ANIRA_UNBOUNDED, which as a
+    /// value is refused like 0 and like a value past the bound:
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT}).
     std::optional<int64_t> window_max{};
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
@@ -1433,7 +1435,7 @@ public:
     }
     /// The host's limit on one inference of a job (anira_contract_async_set_window_max; see
     /// Async::window_max), in anchor elements; std::nullopt = no limit.
-    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a limit not above 0,
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a limit not above 0 or above 2^53 - 1,
     /// Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
     ContractHandle& async_window_max(std::optional<int64_t> window_max) {
         detail::check(

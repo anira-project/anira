@@ -135,11 +135,11 @@ const fakes = () => {
       Object.assign(asyncFields, { onLate, parallel, maxTickets })
       return anira_status.ANIRA_OK
     },
-    // The library's rule: a positive count, or ANIRA_UNBOUNDED (-1).
+    // The library's rule: a positive count up to 2^53 - 1, or ANIRA_UNBOUNDED (-1).
     _anira_contract_async_set_window_max: (contract: number, windowMax: bigint) => {
       calls.push(`window_max ${contract} ${windowMax}`)
       if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
-      if (windowMax <= 0n && windowMax !== -1n)
+      if ((windowMax <= 0n && windowMax !== -1n) || windowMax > 9007199254740991n)
         return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
       asyncFields.windowMax = windowMax
       return anira_status.ANIRA_OK
@@ -515,11 +515,22 @@ test('an Async window_max of 0, below 0 or fractional throws INVALID_ARGUMENT an
   const before = calls.length
   invalid(() => contract.asyncWindowMax(1.5))
   invalid(() => contract.asyncWindowMax(Number.NaN))
+  // Past Number.MAX_SAFE_INTEGER a number is no exact integer, and 2^64 + 4096 would wrap to 4096
+  // at the i64 boundary: refused before the C entry.
+  invalid(() => contract.asyncWindowMax(2 ** 53))
+  invalid(() => contract.asyncWindowMax(2 ** 64 + 4096))
   assert.equal(
     calls.length,
     before,
-    'a fractional or NaN limit never reaches the C entry'
+    'a fractional, NaN or unsafe limit never reaches the C entry'
   )
   assert.equal(contract.async().windowMax, 512, 'the refusals left the limit')
+  // The bound itself is taken, and reads back exactly, so it mints again.
+  contract.asyncWindowMax(Number.MAX_SAFE_INTEGER)
+  const largest = contract.async()
+  assert.equal(largest.windowMax, Number.MAX_SAFE_INTEGER)
+  const again = ContractHandle.async({ abi }, largest)
+  assert.equal(again.async().windowMax, Number.MAX_SAFE_INTEGER)
+  again.destroy()
   contract.destroy()
 })

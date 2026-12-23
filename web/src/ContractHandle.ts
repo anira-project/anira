@@ -170,11 +170,12 @@ export type AsyncContractOptions = {
   /**
    * The host's limit on one inference of a job, in Time-axis elements of the model's anchor
    * tensor (`anira::Async::window_max`, `anira_contract_async_set_window_max`, the contract
-   * file's `"window_max"`), an integer above 0: a Streamed job is cut into windows of at most the
-   * smaller of the spec's window maximum and this, a Buffer job above it is refused. Left out
-   * (the default): no limit (`ANIRA_UNBOUNDED` to the C entry); 0, a negative value (-1
-   * included) or a fractional one throws an `AniraError` with `ANIRA_ERROR_INVALID_ARGUMENT`. A number, where the C
-   * entry takes a 64-bit integer: exact up to `Number.MAX_SAFE_INTEGER`.
+   * file's `"window_max"`), an integer from 1 to `Number.MAX_SAFE_INTEGER` (2^53 - 1, the C
+   * entry's bound too, so every stored limit reads back exactly): a Streamed job is cut into
+   * windows of at most the smaller of the spec's window maximum and this, a Buffer job above it
+   * is refused. Left out (the default): no limit (`ANIRA_UNBOUNDED` to the C entry); 0, a
+   * negative value (-1 included), a fractional one and one above the bound throw an `AniraError`
+   * with `ANIRA_ERROR_INVALID_ARGUMENT`. A number, where the C entry takes a 64-bit integer.
    */
   windowMax?: number
   /**
@@ -441,8 +442,10 @@ export class ContractHandle {
    * like 0. See `AsyncContractOptions.windowMax`.
    */
   asyncWindowMax(windowMax: number | undefined): this {
-    // A fractional or non-finite value is refused as the C entry refuses 0: INVALID_ARGUMENT.
-    if (windowMax !== undefined && !Number.isInteger(windowMax)) {
+    // A fractional or non-finite value, and one past Number.MAX_SAFE_INTEGER (the C entry's bound,
+    // which a number above it could wrap past at the i64 boundary), is refused as the C entry
+    // refuses 0: INVALID_ARGUMENT.
+    if (windowMax !== undefined && !Number.isSafeInteger(windowMax)) {
       throw new AniraError(
         anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
         `anira_contract_async_set_window_max: a window_max is a positive integer, got ${windowMax}`

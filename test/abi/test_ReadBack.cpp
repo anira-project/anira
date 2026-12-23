@@ -1481,7 +1481,13 @@ TEST(AbiReadBackCxx, AsyncRoundTripsFieldByField) {
                   const anira::ContractHandle refused(anira::Async{.window_max = ANIRA_UNBOUNDED});
               }),
               ANIRA_ERROR_INVALID_ARGUMENT);
+    // The bound, 2^53 - 1, is taken and reads back; past it the limit is refused.
+    EXPECT_EQ(status_of([&] { patched.async_window_max(int64_t{1} << 53); }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(patched.async().window_max, std::optional<int64_t>(512));
+    patched.async_window_max((int64_t{1} << 53) - 1);
+    EXPECT_EQ(patched.async().window_max, std::optional<int64_t>((int64_t{1} << 53) - 1));
+    patched.async_window_max(512);
     anira::ContractHandle hard(anira::Hard{.budget = anira::Budget::measured()});
     EXPECT_EQ(status_of([&] { hard.async_window_max(512); }), ANIRA_ERROR_WRONG_CONTRACT);
     // A negative deadline the C setter stored is none, and mints as none.
