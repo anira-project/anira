@@ -186,13 +186,19 @@ type EngineEntry = Entry<EngineFactory, Engine> & {
   initFailure: { cause: unknown } | null
 }
 
+/** The entry of an engine whose init failed in this scope's boot. */
+type FailedEngineEntry = EngineEntry & { initFailure: { cause: unknown } }
+
+/** Whether `entry` is that of an engine whose init failed in this scope's boot. */
+const hasFailedInit = (entry: EngineEntry | undefined): entry is FailedEngineEntry =>
+  entry?.initFailure != null
+
 /**
- * The Error of an engine whose init failed (its `initFailure` is set), naming its id, with what the
- * init threw as its `cause`: `at` the scope's boot, or `at` a load on the inference Worker whose
- * boot it failed.
+ * The Error of an engine whose init failed, naming its id, with what the init threw as its
+ * `cause`: `at` the scope's boot, or `at` a load on the inference Worker whose boot it failed.
  */
-const initFailed = (entry: EngineEntry, at: 'boot' | 'load'): Error => {
-  const cause = entry.initFailure?.cause
+const initFailed = (entry: FailedEngineEntry, at: 'boot' | 'load'): Error => {
+  const { cause } = entry.initFailure
   const where = at === 'load' ? ' in this inference Worker' : ''
   return new Error(
     `the JavaScript engine '${entry.name}' failed its init${where}: ${errorText(cause)}`,
@@ -281,7 +287,7 @@ export class Registry {
         }
       })
     )
-    const failed = engines.find((entry) => entry.initFailure !== null)
+    const failed = engines.find(hasFailedInit)
     if (failed) throw initFailed(failed, 'boot')
   }
 
@@ -408,7 +414,7 @@ export class Registry {
     // fails with the init's error, which names what went wrong, where the engine would at best
     // say it was not initialised.
     const entry = this.engines.get(key)
-    if (entry?.initFailure) throw initFailed(entry, 'load')
+    if (hasFailedInit(entry)) throw initFailed(entry, 'load')
     const engine = this.engineOf(module, key, idPtr)
     if (record === 0) {
       throw new Error(
