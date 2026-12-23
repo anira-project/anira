@@ -12,8 +12,10 @@
  * of length): one over the descriptor's memory where it is on LiteRT's boundary, kept per memory
  * and extent, else a managed host buffer (the template's at the template's extents, one at the
  * call's otherwise) filled from or read into the descriptor's memory through a lock and a
- * memcpy. A buffer of the template's dims is never handed to a shorter call: its layout would
- * make the call run the template's extent. File-local over anira::engine::Model: nothing of
+ * memcpy. A buffer of the template's dims is never handed to a shorter call's input: its layout
+ * would make the call run the template's extent. An output the runtime sizes only in the run (a
+ * dynamic one) is bound in place only to memory that holds the template's count, else to the
+ * template's managed buffer and copied out. File-local over anira::engine::Model: nothing of
  * LiteRT enters a public header.
  */
 #ifdef USE_LITERT
@@ -508,6 +510,9 @@ public:
     /// The first signature's tensors of either side, in the signature's index order.
     std::vector<EngineTensor> inputs() { return side_of(true); }
     std::vector<EngineTensor> outputs() { return side_of(false); }
+    /// Per output slot after bind: whether the runtime sizes it only in the run (its plan at bind
+    /// below the record's template).
+    const std::vector<bool>& run_sized_outputs() const noexcept { return m_output_run_sized; }
 
     /// Creates one managed host buffer per signature tensor, in the signature's index order,
     /// typed with the record's engine dims and dtype of the slot bound to it: the warm-up's
@@ -532,11 +537,11 @@ public:
 
 private:
     std::vector<EngineTensor> side_of(bool inputs);
-    /// Plans the compiled model at the call's extents (plan_input), refuses an output
-    /// descriptor shorter than what the plan makes there, binds every descriptor in place (a
-    /// tensor buffer over its memory) or, where it cannot, copies through the slot's managed
-    /// buffer; runs; refuses an output the run made otherwise than its descriptor. Throws
-    /// StatusError.
+    /// Takes every slot's memory, plans the compiled model at the call's extents (plan_input),
+    /// refuses an output descriptor shorter than what the plan makes there (a run-sized output
+    /// aside), binds every descriptor in place (a tensor buffer over its memory) or, where it
+    /// cannot, copies through a managed buffer (buffer_for); runs; refuses an output the run made
+    /// otherwise than its descriptor. Throws StatusError.
     void run(const anira_engine_ctx& ctx);
     /// Resizes input slot `slot` of the compiled model to `memory`'s extents where its element
     /// count is not the one the model is planned at (LiteRtCompiledModelResizeInputTensor: the
@@ -546,14 +551,16 @@ private:
     /// (LiteRtGetCompiledModelOutputTensorLayouts, the allocation updated where
     /// `update_allocation`): the most an output descriptor must hold, since the runtime writes
     /// the plan's output into the buffer it is handed whatever the buffer's size. An output the
-    /// runtime sizes only in the run (a dynamic one) reads its placeholder before the run and
-    /// what the run made after it.
+    /// runtime sizes only in the run (a dynamic one) reads its placeholder at bind, the last
+    /// run's count after a plan made again, and what the run made after the run.
     void read_output_plan(bool update_allocation);
     /// The buffer of one slot for this call, typed at the call's extents: one over the
     /// descriptor's memory where it is a packed host block of the record's dtype on LiteRT's
     /// boundary (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT), kept for that memory's next call at the
     /// same extents; else a managed one (the template's at the template's count, the slot's
-    /// buffer at the call's extent otherwise; an input copied into it here). On the CPU path and on
+    /// buffer at the call's extent otherwise; an input copied into it here). A run-sized output is
+    /// bound in place only where its memory holds the template's count, else to the template's
+    /// managed buffer whatever the call's extent. On the CPU path and on
     /// an accelerator alike: every buffer this executor hands the compiled model, the warm-up's
     /// managed ones included, is of LiteRT's host-memory type, so the warm-up, the in-place runs
     /// and the off-boundary fallback follow one another in any order (a compiled model refuses a
@@ -919,10 +926,10 @@ void Instance::warm_up(uint32_t iterations) {
     // so that a model that cannot run them fails at load and not at its first short call;
     // nothing kept over the warm-up's scratch outlives it.
     if (m_record == nullptr || !m_record->time_varies()) { return; }
-    warm_up_over_scratch(*m_record,
-                         0,
-                         iterations,
-                         [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); });
+    const auto call = [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); };
+    warm_up_over_scratch(*m_record, 0, iterations, call);
+    // Then one call at the template again, so that a first call there plans nothing anew.
+    warm_up_over_scratch(*m_record, 1, 0, call);
     drop_call_buffers();
 }
 
@@ -947,14 +954,18 @@ void Instance::run(const anira_engine_ctx& ctx) {
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
         m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
     }
+    // A run-sized output's count before the run is the last run's: after a plan made again it
+    // says nothing of this call, so the run's own count is compared after it.
+    bool planned_again = false;
     for (size_t slot = 0; slot < m_buffer_of_input_slot.size(); ++slot) {
-        plan_input(slot, m_input_memory[slot]);
+        planned_again = plan_input(slot, m_input_memory[slot]) || planned_again;
     }
     if (m_output_plan_stale) { read_output_plan(/*update_allocation=*/true); }
     bool check_after_run = false;
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
         const size_t made = m_planned_output_elements[m_buffer_of_output_slot[slot]];
-        m_output_checked_after_run[slot] = m_output_memory[slot].m_elements != made;
+        m_output_checked_after_run[slot] =
+            m_output_memory[slot].m_elements != made || (m_output_run_sized[slot] && planned_again);
         check_after_run = check_after_run || m_output_checked_after_run[slot];
         if (m_output_run_sized[slot] || m_output_memory[slot].m_elements >= made) { continue; }
         throw StatusError(ANIRA_ERROR_ENGINE,
@@ -1071,9 +1082,23 @@ public:
         : ExecutorLoaded(engine), m_engine(std::move(engine)) {}
 
     /// Every slot is bound in place, on the CPU path and on an accelerator alike (a tensor
-    /// buffer over the slot's memory, kept per memory: Instance::buffer_for): the default
-    /// slot_edge, zero-copy on the CPU, on a GPU or an NPU the accelerator's own upload of an
-    /// input and readback of an output (the provider rule of the slot's direction).
+    /// buffer over the slot's memory, kept per memory: Instance::buffer_for): zero-copy on the
+    /// CPU, on a GPU or an NPU the accelerator's own upload of an input and readback of an output
+    /// (the provider rule of the slot's direction, provider_edge). The exception: an output the
+    /// runtime sizes only in the run, of a record whose calls vary in length, is COPY: a call
+    /// below the template's count lands in the template's managed buffer.
+    SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
+        if (!is_input && slot < m_output_copied.size() && m_output_copied[slot]) {
+            return SlotEdge{.m_class = ANIRA_EDGE_COPY,
+                            .m_moved_by = ANIRA_MOVER_ANIRA,
+                            .m_reason =
+                                "litert: the runtime sizes the output in the run, so a "
+                                "call below the template's count lands in the "
+                                "template's managed buffer"};
+        }
+        return provider_edge(is_input);
+    }
+
     /// LiteRT's boundary for a buffer over host memory, which every chunk's buffer meets.
     size_t buffer_alignment() const noexcept override {
         return LITERT_HOST_MEMORY_BUFFER_ALIGNMENT;
@@ -1114,6 +1139,11 @@ protected:
         m_input_bindings = bind_side_in_key_order(model.m_inputs, inputs, "input");
         m_output_bindings = bind_side_in_key_order(model.m_outputs, outputs, "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
+        m_output_copied.assign(model.m_outputs.size(), false);
+        for (size_t slot = 0; slot < model.m_outputs.size(); ++slot) {
+            m_output_copied[slot] =
+                probe->run_sized_outputs()[slot] && model.m_outputs[slot].time_varies();
+        }
         set_bindings(bindings_of(m_input_bindings, m_output_bindings));
         adopt(std::move(probe));
     }
@@ -1129,6 +1159,7 @@ private:
     std::shared_ptr<const SharedModel> m_shared;  ///< freed with the last executor over it
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
+    std::vector<bool> m_output_copied;  ///< per output slot: a run-sized output of a varying record
 };
 
 }  // namespace

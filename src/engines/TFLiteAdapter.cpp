@@ -598,10 +598,10 @@ void Instance::warm_up(uint32_t iterations) {
     // A record whose calls vary in length: the smallest extents too, through the process path,
     // so that a model that cannot run them fails at load and not at its first short call.
     if (m_record == nullptr || !m_record->time_varies()) { return; }
-    warm_up_over_scratch(*m_record,
-                         0,
-                         iterations,
-                         [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); });
+    const auto call = [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); };
+    warm_up_over_scratch(*m_record, 0, iterations, call);
+    // Then one call at the template again, so that a first call there plans nothing anew.
+    warm_up_over_scratch(*m_record, 1, 0, call);
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {

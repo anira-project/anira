@@ -1627,6 +1627,15 @@ TEST(AdapterOnnxRuntime, AnUnboundedTemplateIsRefusedAtLoad) {
                                                                 "onnxruntime");
 }
 
+// A record whose Time axis varies over an export whose Time axis is fixed fails at load: the
+// warm-up at the smallest extents is a call the export cannot run.
+TEST(AdapterOnnxRuntime, AStaticExportRefusesAVaryingRecordAtLoad) {
+    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(
+        ANIRA_ENGINE_ONNXRUNTIME,
+        "onnx",
+        "onnxruntime: warm-up: Got invalid dimensions for input");
+}
+
 // A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
 // below the template.
 TEST(AdapterOnnxRuntime, AFixedRecordRefusesAShorterCall) {
@@ -2020,7 +2029,8 @@ TEST(AdapterTFLite, AStaticExportRefusesAVaryingRecordAtLoad) {
 // the plan made again for the new length leaves it alone.
 TEST(AdapterTFLite, AStatefulExportKeepsItsStateAcrossAChangeOfLength) {
     anira_test::expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
-        ANIRA_ENGINE_TFLITE);
+        ANIRA_ENGINE_TFLITE,
+        ANIRA_EDGE_ZERO_COPY);
 }
 
 // Off TFLite's boundary, a call at another extent than the template's is copied through the
@@ -2212,7 +2222,52 @@ TEST(AdapterLiteRt, AStaticExportRefusesAVaryingRecordAtLoad) {
 // the plan made again for the new length leaves it alone.
 TEST(AdapterLiteRt, AStatefulExportKeepsItsStateAcrossAChangeOfLength) {
     anira_test::expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
-        ANIRA_ENGINE_LITERT);
+        ANIRA_ENGINE_LITERT,
+        ANIRA_EDGE_COPY);
+}
+
+// A call refused for one of its descriptors (here the gain's dtype) after another input's extent
+// changed plans nothing: every slot's memory is taken before the plan, so the next call at the
+// same extents, its descriptors right, runs (no stale output count refuses it).
+TEST(AdapterLiteRt, ACallRefusedForADescriptorLeavesThePlanAsItWas) {
+    Model model = tensorflow_gain_model(ANIRA_ENGINE_LITERT);
+    for (anira::engine::TensorInfo* tensor : {&model.m_inputs[0], &model.m_outputs[0]}) {
+        tensor->m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 64};
+    }
+    const anira_test::OwnExecutorSession session(model);
+    ASSERT_NE(session.own(), nullptr);
+    const auto call = [&session](int64_t extent, anira_dtype gain_dtype) {
+        anira_test::AlignedFloats audio(static_cast<size_t>(extent));
+        anira_test::AlignedFloats audio_out(static_cast<size_t>(extent));
+        anira_test::AlignedFloats gain(1);
+        anira_test::AlignedFloats gain_out(1);
+        for (size_t n = 0; n < audio.size(); ++n) { audio[n] = 0.5F; }
+        gain[0] = 2.F;
+        const std::array<int64_t, 3> audio_dims{1, 1, extent};
+        const std::array<int64_t, 3> gain_dims{1, 1, 1};
+        const std::array<int64_t, 1> gain_out_dims{1};
+        std::vector<anira_tensor> inputs(2);
+        std::vector<anira_tensor> outputs(2);
+        anira_tensor_init_host(&inputs[0], audio.data(), ANIRA_DTYPE_F32, 3, audio_dims.data());
+        anira_tensor_init_host(&inputs[1], gain.data(), gain_dtype, 3, gain_dims.data());
+        anira_tensor_init_host(&outputs[0],
+                               audio_out.data(),
+                               ANIRA_DTYPE_F32,
+                               3,
+                               audio_dims.data());
+        anira_tensor_init_host(&outputs[1],
+                               gain_out.data(),
+                               ANIRA_DTYPE_F32,
+                               1,
+                               gain_out_dims.data());
+        const anira_status status = session.run(inputs, outputs);
+        bool scaled = true;
+        for (size_t n = 0; n < audio_out.size(); ++n) { scaled = scaled && audio_out[n] == 1.F; }
+        return std::pair{status, scaled};
+    };
+    EXPECT_EQ(call(static_cast<int64_t>(k_block), ANIRA_DTYPE_F32), std::pair(ANIRA_OK, true));
+    EXPECT_EQ(call(64, ANIRA_DTYPE_F64).first, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(call(64, ANIRA_DTYPE_F32), std::pair(ANIRA_OK, true));
 }
 
 // LiteRT writes the output its plan makes into the buffer it is handed, whatever that buffer's

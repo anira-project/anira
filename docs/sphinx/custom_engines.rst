@@ -443,11 +443,13 @@ built-in one's are its own, below); a bit the header does not define is
 Every built-in engine sets ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the CPU path of a native build,
 not on another provider nor under WebAssembly, where no probe ran them; none sets another. Each
 call runs at its own extents, every slot bound as at a fixed extent: in place on ONNX Runtime,
-TensorFlow Lite and LiteRT (on their boundaries), LibTorch's outputs copied once, ExecuTorch's
-inputs in place where the memory plan leaves them out, an unplanned output in place where the
-call's memory holds the export's bound (a kernel resizes its output within that bound alone), and
-the rest copied. ONNX Runtime, LibTorch and ExecuTorch ask for no more
-allocations at a new length than at a steady one once an executor warmed up; TensorFlow Lite and
+TensorFlow Lite and LiteRT (on their boundaries; a LiteRT output the runtime sizes only in the
+run, a dynamic one, is copied out of the template's buffer for a call below the template),
+LibTorch's outputs copied once, ExecuTorch's inputs in place where the memory plan leaves them
+out, an unplanned output in place where the call's memory holds the export's bound (a kernel
+resizes its output within that bound alone), and the rest copied. ONNX Runtime, LibTorch and
+ExecuTorch (a portable export, the one the probe ran) ask for no more allocations at a new length
+than at a steady one once an executor warmed up; TensorFlow Lite and
 LiteRT plan the call's shape again at every change of length, so they never pair the flag with
 ``ANIRA_ENGINE_FLAG_REALTIME_SAFE``. Every built-in engine refuses at load a template without a
 bound (``ANIRA_ERROR_NOT_SUPPORTED``: it runs every call at or below its template), and every

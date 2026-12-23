@@ -498,9 +498,12 @@ inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine
 /// variables) on `engine`, a record whose Time axis (axis 1) varies from 4 to 12: a call of 8
 /// samples and then one of 4 on one executor answer as the last 4 samples of one call of 12 on
 /// another (both warmed up alike), so the state the first call left carries across the change of
-/// length (the plan made again for it), and the record loads (no variable tensors).
+/// length (the plan made again for it), and the record loads (no variable tensors). Its output is
+/// one the runtime sizes only in the run: a call whose output descriptor carries the last run's
+/// count for an input at another is refused all the same.
 inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
-    anira_engine engine) {
+    anira_engine engine,
+    anira_edge_class output_edge) {
     anira::engine::Model model =
         model_record(engine,
                      std::string(ANIRA_EXTRAS_MODELS_DIR) +
@@ -529,11 +532,35 @@ inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
     const OwnExecutorSession whole(model);
     ASSERT_NE(split.own(), nullptr);
     ASSERT_NE(whole.own(), nullptr);
+    // The output, sized only in the run: in place where the engine binds it so (TensorFlow Lite's
+    // custom allocation, verified again in the invoke), copied out of the template's buffer below
+    // it where it cannot (LiteRT); its plan row says which.
+    EXPECT_EQ(split.loaded()->slot_edge(false, 0).m_class, output_edge);
     static_cast<void>(call(split, 0, 8));
     const std::vector<float> after_change = call(split, 8, 4);
     const std::vector<float> one_call = call(whole, 0, 12);
     for (size_t n = 0; n < after_change.size(); ++n) {
         EXPECT_NEAR(after_change[n], one_call[8 + n], 1e-6F) << "sample " << n;
+    }
+
+    // An output the runtime sizes only in the run, its descriptor at the last run's count (8)
+    // for an input at another (4): the model makes 4, so the call fails (ANIRA_ERROR_ENGINE)
+    // and writes nothing past the output's memory.
+    constexpr float k_guard = -1234.5F;
+    AlignedFloats input(4);
+    AlignedFloats output(8 + 16);
+    for (size_t n = 0; n < input.size(); ++n) { input[n] = 0.25F; }
+    for (size_t n = 0; n < output.size(); ++n) { output[n] = k_guard; }
+    const std::array<int64_t, 3> input_dims{1, 4, 1};
+    const std::array<int64_t, 3> output_dims{1, 8, 1};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, input_dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, output_dims.data());
+    static_cast<void>(call(split, 12, 8));
+    EXPECT_EQ(split.run(inputs, outputs), ANIRA_ERROR_ENGINE);
+    for (size_t n = 8; n < output.size(); ++n) {
+        ASSERT_EQ(output[n], k_guard) << "written at " << n;
     }
 }
 

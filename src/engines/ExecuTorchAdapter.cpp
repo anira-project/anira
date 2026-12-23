@@ -414,7 +414,7 @@ public:
     /// over a block of the output's capacity, which is the output's memory (set_output) until a
     /// call binds the slot's. Reads per slot whether the plan owns the tensor and whether an
     /// unplanned output is bound in place at every call (the slot holds its capacity at the
-    /// template, and the record's calls do not vary in length).
+    /// template, and the output's Time axis does not vary).
     void bind(const Model& model,
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
@@ -479,7 +479,7 @@ private:
     /// Per output slot the plan leaves out: whether every call binds it in place (its edge), the
     /// capacity a call's memory must hold to be bound in place, the executor's block of that
     /// capacity and the kept tensor set_output takes.
-    std::vector<bool> m_output_bindable;
+    std::vector<bool> m_output_in_place;
     std::vector<size_t> m_output_capacity;
     std::vector<ChunkBlock> m_output_blocks;
     std::vector<executorch::extension::TensorPtr> m_output_tensors;
@@ -597,7 +597,7 @@ Loaded::SlotEdge Instance::slot_edge(bool is_input, size_t slot) const noexcept 
                 .m_moved_by = ANIRA_MOVER_ANIRA,
                 .m_reason = "executorch: the memory plan owns the output"};
     }
-    if (slot < m_output_bindable.size() && m_output_bindable[slot]) { return {}; }
+    if (slot < m_output_in_place.size() && m_output_in_place[slot]) { return {}; }
     return {.m_class = ANIRA_EDGE_COPY,
             .m_moved_by = ANIRA_MOVER_ANIRA,
             .m_reason =
@@ -637,7 +637,7 @@ void Instance::bind(const Model& model,
     m_result_of_slot.clear();
     m_output_slots.clear();
     m_output_planned.clear();
-    m_output_bindable.clear();
+    m_output_in_place.clear();
     m_output_capacity.clear();
     m_output_blocks.clear();
     m_output_tensors.clear();
@@ -654,7 +654,7 @@ void Instance::bind(const Model& model,
         // binds the slot's, which it does where the call's memory holds that capacity. Every call
         // does at a template that holds it, unless shorter calls come.
         const size_t capacity = index < capacities.size() ? capacities[index] : 0;
-        m_output_bindable.push_back(!is_planned && capacity <= bytes && !tensor.time_varies());
+        m_output_in_place.push_back(!is_planned && capacity <= bytes && !tensor.time_varies());
         m_output_capacity.push_back(capacity);
         if (is_planned) {
             m_output_blocks.emplace_back();
