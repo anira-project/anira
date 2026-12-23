@@ -741,7 +741,9 @@ void check_engine_tensor(const TensorInfo& slot,
     for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
         const int64_t have = engine_tensor.m_dims[axis];
         const int64_t want = slot.m_dims[axis];
-        const bool ok = rule == ExtentRule::UpperBound ? want <= have : have < 0 || have == want;
+        const bool ok = rule == ExtentRule::UpperBound
+                            ? want <= have
+                            : have < 0 || have == want || want == ANIRA_DATA_DEPENDENT;
         if (ok) { continue; }
         throw StatusError(
             ANIRA_ERROR_CONFIG,

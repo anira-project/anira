@@ -1320,6 +1320,35 @@ TEST(Adapter, ACallSlotDeliversAPackedBlockAndItsStrides) {
     EXPECT_EQ(descriptor.strides[1], 1);
 }
 
+// The binding check takes any engine extent on an axis the record declares data-dependent: an
+// export that states a fixed extent there (a graph's shape inference) or a dynamic one binds, and
+// every other axis still must match.
+TEST(Adapter, TheBindingCheckTakesAnyExtentOnADataDependentAxis) {
+    anira::engine::TensorInfo slot;
+    slot.m_name = "indices";
+    slot.m_dims = {1, ANIRA_DATA_DEPENDENT};
+    slot.m_dtype = ANIRA_DTYPE_I64;
+    anira::engine::EngineTensor engine_tensor;
+    engine_tensor.m_name = "indices";
+    engine_tensor.m_dtype = ANIRA_DTYPE_I64;
+    for (const int64_t extent : {int64_t{5}, int64_t{-1}}) {
+        engine_tensor.m_dims = {1, extent};
+        EXPECT_NO_THROW(anira::engine::check_engine_tensor(slot,
+                                                           engine_tensor,
+                                                           anira::engine::ExtentRule::Exact,
+                                                           "test",
+                                                           "output"))
+            << extent;
+    }
+    engine_tensor.m_dims = {2, 5};
+    EXPECT_THROW(anira::engine::check_engine_tensor(slot,
+                                                    engine_tensor,
+                                                    anira::engine::ExtentRule::Exact,
+                                                    "test",
+                                                    "output"),
+                 anira::StatusError);
+}
+
 // The bound rule takes an output's data-dependent axis (a capacity per call, no template
 // extent); an engine that returns no such output refuses it by name.
 TEST(Adapter, TheLoadRulesOfADataDependentOutput) {

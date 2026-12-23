@@ -926,7 +926,9 @@ struct EngineTensor {
 
 /// How check_engine_tensor reads the engine's extents.
 enum class ExtentRule : uint8_t {
-    /// A static extent must equal the record's; a dynamic (negative) one matches anything.
+    /// A static extent must equal the record's; a dynamic (negative) one matches anything, and
+    /// so does any extent on an axis the record declares data-dependent (the model decides it
+    /// whatever its graph declares; ANIRA_DATA_DEPENDENT, D4).
     Exact,
     /// The engine reports the planned upper bound of every axis and marks no axis dynamic
     /// (ExecuTorch): a record extent at or below the bound matches, one above it does not.

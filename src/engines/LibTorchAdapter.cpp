@@ -462,13 +462,7 @@ void Instance::warm_up(uint32_t iterations) {
                 // shape meet the record, at load.
                 for (size_t slot = 0; slot < m_result_of_slot.size(); ++slot) {
                     const at::Tensor tensor = result_of(result, slot);
-                    std::vector<int64_t> sizes(tensor.sizes().begin(), tensor.sizes().end());
-                    // The extent the model decides matches the record's marker: it is dynamic.
-                    const std::optional<size_t> data_dependent =
-                        model.m_outputs[slot].data_dependent_axis();
-                    if (data_dependent.has_value() && *data_dependent < sizes.size()) {
-                        sizes[*data_dependent] = -1;
-                    }
+                    const std::vector<int64_t> sizes(tensor.sizes().begin(), tensor.sizes().end());
                     EngineTensor engine_tensor;
                     engine_tensor.m_dims = sizes;
                     engine_tensor.m_dtype = dtype_of(tensor.scalar_type());
