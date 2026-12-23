@@ -63,8 +63,9 @@ typedef enum anira_status {
      * Engine, provider, domain or extension kind not available here (not in this build, or not
      * served by the engine on this machine); also an engine that lacks what a flexible window
      * promises (per-call lengths, ANIRA_ENGINE_FLAG_DYNAMIC_TIME, and under a forced inline or
-     * hybrid execution ANIRA_ENGINE_FLAG_REALTIME_SAFE beside them), and a forced inline
-     * execution of a flexible window whose calls cannot fit their period.
+     * hybrid execution ANIRA_ENGINE_FLAG_REALTIME_SAFE beside them), and an inline execution of
+     * a flexible window whose calls cannot fit their period (at prepare a forced one; at
+     * anira_handler_add_variant any).
      */
     ANIRA_ERROR_NOT_SUPPORTED = -5,
     ANIRA_ERROR_NO_SUCH_FILE = -6,  /**< A path does not resolve to a readable file. */

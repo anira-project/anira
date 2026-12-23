@@ -102,8 +102,10 @@ engine's real-time promise (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``: no allocation f
 after the warm-up); auto runs such a plan on the inference threads. Under a forced inline execution
 every call's inferences must fit that call's period at every block of the contract's grid, or the
 prepare fails with ``ANIRA_ERROR_NOT_SUPPORTED`` naming the block: worker execution counts what the
-calls wait in its latency. A model whose export runs one length only fails its load with
-``ANIRA_ERROR_CONFIG``, naming the Time axes. **A model of one length declares a fixed window**
+calls wait in its latency. ``anira_handler_add_variant`` asks the same of the plans it adds, under
+the execution the prepare resolved: a slow one beside an inline stream, forced or chosen by auto,
+is refused, since an add never builds the handler again as worker. A model whose export runs one
+length only fails its load with ``ANIRA_ERROR_CONFIG``, naming the Time axes. **A model of one length declares a fixed window**
 (``window_min = window_max``), which behaves as it always did on every engine.
 
 A model whose audio input is flexible and whose latent output runs at ``time_ratio(1, 2048)`` has

@@ -4452,6 +4452,7 @@ TEST(AbiEngine, AnAddedFlexibleVariantUnderInlineFitsItsPeriodToo) {
     ASSERT_EQ(anira_handler_get_execution(chosen.m_handler), ANIRA_EXECUTION_INLINE);
     EXPECT_EQ(chosen.add_variant(pass_through_model({k_slow_id})), ANIRA_ERROR_NOT_SUPPORTED);
     expect_contains(chosen.m_message, "anira_handler_add_variant: execution inline: plan 1");
+    EXPECT_EQ(chosen.plans(), (std::vector<std::string>{k_realtime_id})) << "the add left nothing";
 }
 
 // A status other than ANIRA_OK from process fails the chunk as an engine failure: the block

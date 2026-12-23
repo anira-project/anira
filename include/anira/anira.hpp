@@ -4547,12 +4547,18 @@ public:
      * it would not have chosen inline for (an engine without the flag, or an inline load not
      * below the driver ratio) runs inline all the same until the next prepare, with one Warning
      * per call naming each such plan and what it lacks; under a forced inline there is none.
+     * A model with a flexible window is the exception under either inline: its added plans need
+     * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE, and a plan whose calls
+     * cannot fit their period is refused.
      * @throws Error with the status and the reason, and the handler as it was (nothing is
      * published, everything the call built is released): ANIRA_ERROR_CONFIG for a rule the
      * model breaks, a form other than the handler's (the message names the variant, the slot
      * and the property; a model of another form is another handler) or a variant without a
      * plan; ANIRA_ERROR_NOT_SUPPORTED and the extension statuses as the constructor. On a
-     * prepared handler also what a load or an engine's prepare failed with
+     * prepared handler also ANIRA_ERROR_NOT_SUPPORTED for a flexible variant whose plans' engines
+     * lack per-call lengths (and the real-time promise beside an inline or hybrid stream) or whose
+     * calls beside an inline stream cannot fit their period (naming the engine and the tensor, or
+     * the block), what a load or an engine's prepare failed with
      * (ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD, ANIRA_ERROR_ENGINE),
      * ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's edge
      * cost, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its
