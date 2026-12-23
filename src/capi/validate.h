@@ -250,6 +250,11 @@ const DerivedSpec* anchor_spec(const Derived& derived) noexcept;
 /// at INT64_MAX. Its own window_used for a tensor that keeps its own hop.
 int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
 
+/// The anchor's window at the anchor hop `anchor_hop` (window_at_anchor_hop of anchor_spec), the
+/// length D34's estimate and the plan row's measured points count in; the hop itself for a model
+/// without an anchor.
+int64_t anchor_window_at(const Derived& derived, int64_t anchor_hop) noexcept;
+
 /// The anchor hops the calls of a Hard session can run (D22): the smallest legal one
 /// (Derived::m_anchor_hops), the step between two legal ones and the largest one a call can hold.
 /// Before a call fewer anchor elements than the smallest wait (each call runs every window its

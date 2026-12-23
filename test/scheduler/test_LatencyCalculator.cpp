@@ -2926,7 +2926,12 @@ TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
                                  (curve ? ", the curve" : ", the line") + ", k " +
                                  std::to_string(k));
                     double brute = 0.0;
+                    // From above: ceil(r / k) windows of the slowest a call of the block runs, r
+                    // the most windows of any leftover.
+                    double bound = 0.0;
                     for (int64_t block = block_min; block <= block_max; ++block) {
+                        size_t most_windows = 0;
+                        double slowest = 0.0;
                         for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
                             int64_t waiting = leftover + block;
                             std::vector<double> windows;
@@ -2936,6 +2941,8 @@ TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
                                 windows.push_back(times.at(hop));
                             }
                             std::ranges::sort(windows, std::greater<>());
+                            most_windows = std::max(most_windows, windows.size());
+                            if (!windows.empty()) { slowest = std::max(slowest, windows.front()); }
                             const auto batches = static_cast<size_t>(
                                 (static_cast<int64_t>(windows.size()) + k - 1) / k);
                             double driver = 0.0;
@@ -2945,6 +2952,11 @@ TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
                             // A block of b samples at 8000 Hz lasts b / 8 ms.
                             brute = std::max(brute, driver * 8.0 / static_cast<double>(block));
                         }
+                        // The batches, ceil(r / k), counted in integers.
+                        const int64_t batches = (static_cast<int64_t>(most_windows) + k - 1) / k;
+                        bound = std::max(bound,
+                                         static_cast<double>(batches) * slowest * 8.0 /
+                                             static_cast<double>(block));
                     }
                     const double share =
                         LatencyCalculator::hybrid_driver_share(derived,
@@ -2953,6 +2965,11 @@ TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
                                                                times,
                                                                0.0);
                     EXPECT_GE(share, brute * (1.0 - 1e-12));
+                    // With a step of 1 and an estimate that rises, the most windows and the slowest
+                    // one each come with the largest leftover: the share is that bound exactly.
+                    if (k > 1 && hops.m_step == 1 && !curve) {
+                        EXPECT_NEAR(share, bound, bound * 1e-12);
+                    }
                 }
                 EXPECT_DOUBLE_EQ(
                     LatencyCalculator::hybrid_driver_share(derived, hard, 1, times, 0.0),

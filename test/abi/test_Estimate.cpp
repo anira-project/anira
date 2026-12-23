@@ -685,3 +685,43 @@ TEST(AbiEstimate, AutosRecordNamesTheEstimateAtTheTwoEnds) {
     EXPECT_NE(record.m_message.find(" ms at the largest)"), std::string::npos) << record.m_message;
 #endif
 }
+
+// A figure's points are the windows of the record it is stored under: where a host prepares again
+// with a larger block, the largest window a call runs grows with it, and so does the record's
+// template, so the model's figure of the first prepare is not reused and the warm-up measures the
+// new range; prepared again with the first blocks, it reuses the first figure, with its points.
+TEST(AbiEstimate, AnotherBlockRangeMeasuresItsOwnWindows) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2);
+    constexpr std::array<const char*, 1> k_ids{k_linear_id};
+    constexpr std::array<const EngineTime*, 1> k_times{&k_linear};
+    Rig rig(context, k_ids, k_times, model_of(k_ids, k_low, k_quantum));
+    const auto prepare = [&rig](double largest_block) {
+        EXPECT_EQ(rig.prepare(measured_contract(32.0, largest_block, 0.0, ANIRA_EXECUTION_WORKER)),
+                  ANIRA_OK)
+            << rig.m_err.message;
+        const std::vector<anira_plan_info> rows = rig.rows();
+        EXPECT_EQ(rows.size(), 1U);
+        const anira_plan_info none = ANIRA_PLAN_INFO_INIT;
+        return rows.empty() ? none : rows[0];
+    };
+    // Blocks up to 512: windows of 64 to 544 (63 waiting beside 512, on the quantum 32), the
+    // middle 288.
+    const anira_plan_info small = prepare(512.0);
+    EXPECT_NE(small.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    EXPECT_EQ(small.measured_low_window, k_low);
+    EXPECT_EQ(small.measured_mid_window, 288);
+    EXPECT_EQ(small.measured_high_window, 544);
+    // Blocks up to 4096: the windows to 4128, measured anew.
+    const anira_plan_info large = prepare(4096.0);
+    EXPECT_NE(large.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED))
+        << "the first range's figure answers no other range";
+    EXPECT_EQ(large.measured_mid_window, k_mid);
+    EXPECT_EQ(large.measured_high_window, k_high);
+    EXPECT_GE(large.measured_high_ms, k_linear.at(k_high));
+    // The first blocks again: their figure, with its points.
+    const anira_plan_info again = prepare(512.0);
+    EXPECT_EQ(again.warmup_outcome, static_cast<uint32_t>(ANIRA_WARMUP_OUTCOME_REUSED));
+    EXPECT_EQ(again.measured_high_window, 544);
+    EXPECT_EQ(again.measured_high_ms, small.measured_high_ms);
+}

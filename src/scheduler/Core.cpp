@@ -2267,11 +2267,9 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
     // nearest their middle behind it. Each is the anchor's window at its anchor hop, the unit the
     // estimate and the plan row count in.
     const capi::CallAnchorHops& calls = session->hard_stream().m_call_hops;
-    const capi::DerivedSpec* const anchor = capi::anchor_spec(session->m_derived);
-    const auto point_at = [anchor](int64_t anchor_hop, const WarmupFigure& pass) {
-        return MeasuredPoint{.m_window = anchor != nullptr
-                                             ? capi::window_at_anchor_hop(*anchor, anchor_hop)
-                                             : anchor_hop,
+    const capi::Derived& derived = session->m_derived;
+    const auto point_at = [&derived](int64_t anchor_hop, const WarmupFigure& pass) {
+        return MeasuredPoint{.m_window = capi::anchor_window_at(derived, anchor_hop),
                              .m_ms = pass.m_measured_ms};
     };
     WarmupFigure figure = warm_up_pass(session, plan, calls.m_largest);

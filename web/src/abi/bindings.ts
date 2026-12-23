@@ -6741,8 +6741,9 @@ export class AniraBindings {
    * for the entry count of the playing stream (a registered engine's prepare receives an
    * anira_prepare_info with ANIRA_PREPARE_LIVE), a plan above the contract's edge cost is
    * dropped as at prepare, and the contract's warm-up pass runs for every new plan whose
-   * model has no stored figure (anira_handler_prepare), in a session of its own with its
-   * own chunks and its own State buffers, which is dropped afterwards. Nothing of the
+   * model has no stored figure (anira_handler_prepare; for a flexible window one pass at
+   * each of three lengths, each beside the playing stream), in a session of its own with
+   * its own chunks and its own State buffers, which is dropped afterwards. Nothing of the
    * playing stream is touched: not its chunks, not its rings, not its declared state. The
    * processor is not called: it is not prepared again (every variant has the same shapes)
    * and no phase of it runs for the build, whose inferences would call its hooks beside

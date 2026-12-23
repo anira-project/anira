@@ -246,39 +246,34 @@ void for_each_band(const LatencyCalculator::BlockGrid& grid, Visit&& visit) {
     }
 }
 
-/// The anchor's window at the anchor hop `hop` (capi::window_at_anchor_hop), the length D34's
-/// estimate counts in (TimeEstimate); the hop itself without an anchor.
-int64_t anchor_window(const capi::DerivedSpec* anchor, int64_t hop) noexcept {
-    return anchor != nullptr ? capi::window_at_anchor_hop(*anchor, hop) : hop;
-}
-
 /// What the windows of one call take on one executor, at most, and how many they are.
 struct CallWindows {
     double m_time = 0.0;
     int64_t m_windows = 0;
 };
 
-/// The largest sum of `times` (D34's estimate, at the anchor's window of `anchor`, anchor_window)
-/// over the windows the calls form one after the other from at most `held` anchor
-/// elements (capi::CallAnchorHops::next_hop), and that call's windows. Over a elements the windows
-/// are floor(a / X) of the largest X, then over the rest r < X the largest legal hop h at or below
-/// r, then floor((r - h) / S) of the smallest S (the rest below the step after h: none while the
-/// step is at most the smallest). Over every a up to `held`: the rests of floor(held / X) largest
-/// windows run to held's own rest, those of one largest window fewer to X - 1 (the windows of
-/// fewer largest ones take no more, every time at least 0); over the rests up to r, the legal hop
-/// h_I at or below r with what r leaves for the smallest, or any legal hop below it (each bounded
-/// by the estimate's peak between the smallest and h_I minus one step) with the most smallest
-/// windows a rest below the step holds. Exact where the step is at most the smallest (the peak of
-/// the hops below h_I never passes what an estimate that rises gives h_I). Arithmetic alone.
+/// The largest sum of `times` (D34's estimate, at the anchor's window of `derived`,
+/// capi::anchor_window_at) over the windows the calls form one after the other from at most `held`
+/// anchor elements (capi::CallAnchorHops::next_hop), and that call's windows. Over a elements the
+/// windows are floor(a / X) of the largest X, then over the rest r < X the largest legal hop h at
+/// or below r, then floor((r - h) / S) of the smallest S (the rest below the step after h: none
+/// while the step is at most the smallest). Over every a up to `held`: the rests of floor(held / X)
+/// largest windows run to held's own rest, those of one largest window fewer to X - 1 (the windows
+/// of fewer largest ones take no more, every time at least 0); over the rests up to r, the legal
+/// hop h_I at or below r with what r leaves for the smallest, or any legal hop below it (each
+/// bounded by the estimate's peak between the smallest and h_I minus one step) with the most
+/// smallest windows a rest below the step holds. Exact where the step is at most the smallest (the
+/// peak of the hops below h_I never passes what an estimate that rises gives h_I). Arithmetic
+/// alone.
 CallWindows most_call_time(const capi::CallAnchorHops& calls,
                            int64_t held,
                            const TimeEstimate& times,
-                           const capi::DerivedSpec* anchor) {
+                           const capi::Derived& derived) {
     const int64_t smallest = calls.m_smallest;
     const int64_t largest = calls.m_largest;
     const int64_t step = std::max<int64_t>(calls.m_step, 1);
-    const auto time_at = [&times, anchor](int64_t hop) {
-        return times.at(anchor_window(anchor, hop));
+    const auto time_at = [&times, &derived](int64_t hop) {
+        return times.at(capi::anchor_window_at(derived, hop));
     };
     const double smallest_time = time_at(smallest);
     const auto over_rest = [&](int64_t rest) {
@@ -291,9 +286,9 @@ CallWindows most_call_time(const capi::CallAnchorHops& calls,
             .m_windows = 1 + last_tail};
         if (steps >= 1) {
             const int64_t tail = (step - 1) / smallest;
-            const double before =
-                times.peak(anchor_window(anchor, smallest), anchor_window(anchor, last - step)) +
-                (static_cast<double>(tail) * smallest_time);
+            const double before = times.peak(capi::anchor_window_at(derived, smallest),
+                                             capi::anchor_window_at(derived, last - step)) +
+                                  (static_cast<double>(tail) * smallest_time);
             if (before > found.m_time) { found = {.m_time = before, .m_windows = 1 + tail}; }
         }
         return found;
@@ -331,7 +326,7 @@ LargestWindowsShare largest_windows_share(const capi::CallAnchorHops& calls,
                                           const LatencyCalculator::BlockGrid& grid,
                                           int64_t parallel,
                                           const TimeEstimate& periods,
-                                          const capi::DerivedSpec* anchor,
+                                          const capi::Derived& derived,
                                           double pickup) {
     LargestWindowsShare found;
     for_each_band(grid, [&](int64_t low, int64_t high) {
@@ -339,12 +334,12 @@ LargestWindowsShare largest_windows_share(const capi::CallAnchorHops& calls,
         const int64_t held = calls.held(brought);
         CallWindows call;
         if (parallel <= 1) {
-            call = most_call_time(calls, held, periods, anchor);
+            call = most_call_time(calls, held, periods, derived);
         } else {
             const int64_t windows = calls.most_windows(brought);
             const double peak =
-                periods.peak(anchor_window(anchor, calls.m_smallest),
-                             anchor_window(anchor, std::min(held, calls.m_largest)));
+                periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
+                             capi::anchor_window_at(derived, std::min(held, calls.m_largest)));
             call = {.m_time = static_cast<double>(ceil_div(windows, parallel)) * peak,
                     .m_windows = windows};
         }
@@ -367,18 +362,17 @@ LatencyCalculator::InlineBlock inline_block_in_periods(const capi::Derived& deri
     if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return {.m_load = periods.peak()}; }
     const LatencyCalculator::BlockGrid grid = LatencyCalculator::block_grid(derived, hard);
     const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
-    const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
     // Calls that vary in length (D22): a call's windows, each at its own length's estimate (D34).
     if (calls.varies()) {
         const LargestWindowsShare found =
-            largest_windows_share(calls, grid, /*parallel=*/1, periods, anchor, /*pickup=*/0.0);
+            largest_windows_share(calls, grid, /*parallel=*/1, periods, derived, /*pickup=*/0.0);
         return {
             .m_load = found.m_share,
             .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
             .m_inferences = found.m_windows};
     }
     const LargestShare found = largest_inline_share(grid);
-    return {.m_load = periods.at(anchor_window(anchor, calls.m_smallest)) * found.m_share,
+    return {.m_load = periods.at(capi::anchor_window_at(derived, calls.m_smallest)) * found.m_share,
             .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
             .m_inferences = ceil_div(found.m_block, grid.m_hop)};
 }
@@ -1100,11 +1094,15 @@ double LatencyCalculator::real_time_factor(const capi::Derived& derived,
     const double hop = anchor_hop(derived);
     if (!(hop >= 1.0)) { return 0.0; }
     const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
-    const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
     if (!calls.varies()) {
-        return hop_periods(derived, hard, times.at(anchor_window(anchor, calls.m_smallest)));
+        return hop_periods(derived,
+                           hard,
+                           times.at(capi::anchor_window_at(derived, calls.m_smallest)));
     }
-    // The largest time per anchor element over the legal anchor hops a call runs, in hop periods.
+    // The largest time per anchor element over the legal anchor hops a call runs, in hop periods:
+    // the anchor's window at a hop is the hop and its overlap (capi::anchor_window_at, the anchor
+    // following its own hop), which the closed form of largest_per_hop needs as one constant.
+    const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
     return times.largest_per_hop(calls, anchor != nullptr ? anchor->m_overlap : 0) *
            hard.m_host_rate / 1000.0;
 }
@@ -1137,13 +1135,12 @@ double LatencyCalculator::hybrid_driver_share(const capi::Derived& derived,
     const TimeEstimate periods = times.scaled(hard.m_host_rate, 1000.0 * hop);
     const double pickup = hop_periods(derived, hard, pickup_ms);
     const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
-    const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
     if (calls.varies()) {
-        return largest_windows_share(calls, grid, k, periods, anchor, pickup).m_share;
+        return largest_windows_share(calls, grid, k, periods, derived, pickup).m_share;
     }
     return largest_hybrid_share(grid,
                                 k,
-                                periods.at(anchor_window(anchor, calls.m_smallest)),
+                                periods.at(capi::anchor_window_at(derived, calls.m_smallest)),
                                 pickup);
 }
 

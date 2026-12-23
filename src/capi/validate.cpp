@@ -1275,6 +1275,11 @@ int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noe
     return hop > k_open - derived.m_overlap ? k_open : hop + derived.m_overlap;
 }
 
+int64_t anchor_window_at(const Derived& derived, int64_t anchor_hop) noexcept {
+    const DerivedSpec* anchor = anchor_spec(derived);
+    return anchor != nullptr ? window_at_anchor_hop(*anchor, anchor_hop) : anchor_hop;
+}
+
 namespace {
 
 // What a call may hold of the anchor's elements: fewer than the smallest anchor hop waiting, and
