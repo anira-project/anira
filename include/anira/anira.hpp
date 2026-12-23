@@ -1011,8 +1011,9 @@ struct Hard {
     /// file's "execution"): ANIRA_EXECUTION_WORKER on the inference threads;
     /// ANIRA_EXECUTION_INLINE on the driver thread, inside the process or pop call that completes
     /// the hop, on an executor of the handler's own, without the latency's queue term;
-    /// ANIRA_EXECUTION_HYBRID as inline, a call of several hops sharing its inferences with the
-    /// inference threads, its latency sized as a worker's (natively only; never chosen by auto);
+    /// ANIRA_EXECUTION_HYBRID as inline, a call of several inferences (several hops, or where the
+    /// calls vary in length several windows) sharing them with the inference threads, its latency
+    /// sized as a worker's (natively only; never chosen by auto);
     /// ANIRA_EXECUTION_AUTO, the default, inline where every plan's engine and every filled
     /// inference hook promise real-time safety and every plan's inline load is below the driver
     /// ratio, worker otherwise. The handler's for every plan, read at prepare

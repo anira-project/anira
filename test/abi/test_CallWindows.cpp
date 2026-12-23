@@ -982,7 +982,7 @@ TEST(AbiCallWindows, AForcedHybridResolvesByTheWindowsACallRuns) {
 // collection never waits for it. For a generator's pops and an input-driven stream's calls, under
 // worker, inline and hybrid execution: every call returns. Under worker execution, whose latency
 // here holds a block, the stream then runs again.
-TEST(AbiCallWindows, AResetInsidePreProcessLeavesAGeneratorsDemandWhole) {
+TEST(AbiCallWindows, EveryCallReturnsAfterAResetInsidePreProcess) {
     for (const bool generator : {true, false}) {
         for (const anira_execution execution :
              {ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID}) {

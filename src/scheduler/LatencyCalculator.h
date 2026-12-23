@@ -407,15 +407,15 @@ public:
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and quantum)
-     * @return The factor, the block and its hops; the factor 1 and no block (0) for an anchor
-     * without a stream or no host block
+     * @return The factor, the block and its inferences; the factor 1 and no block (0) for an
+     * anchor without a stream or no host block
      */
     static InlineBlock worst_inline_block(const capi::Derived& derived,
                                           const capi::HardContract& hard);
 
     /**
-     * @brief The most hops one call of the contract completes: @f$\lceil \lceil b_{max} \rceil /
-     * R \rceil@f$
+     * @brief The most inferences one call of the contract runs: the hops it completes,
+     * @f$\lceil \lceil b_{max} \rceil / R \rceil@f$, or its windows
      *
      * A call carries at most @f$\lceil b_{max} \rceil@f$ samples of the reference stream (hop
      * @f$R@f$) on top of a leftover of at most @f$R - 1@f$, so it completes at most that many
@@ -425,7 +425,7 @@ public:
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host_block_max)
-     * @return The hops; 0 for an anchor without a stream or no host block
+     * @return The inferences; 0 for an anchor without a stream or no host block
      */
     static int64_t most_inferences_per_call(const capi::Derived& derived,
                                             const capi::HardContract& hard);

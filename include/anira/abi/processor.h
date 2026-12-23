@@ -51,14 +51,15 @@
  * pre-release every host end and every model tensor is host memory (ANIRA_DOMAIN_HOST, the host
  * domain a contract declares per tensor with anira_contract_set_host_domain), each model tensor
  * in its spec's dtype. One pre_process call forms exactly one chunk; a host block that holds
- * several hops forms several chunks, one call each. Every phase callback receives an
- * anira_processor_ctx that anira fills on its own stack for the duration of the call: the
- * phase, the engine and provider of the plan the chunk was submitted under, the tensor counts
- * of the model's input and output lists, the entry the chunk occupies, and an opaque frame. The
- * tensors and the rings are not in the record: a processor asks per slot, the tensor's position
- * in the model configuration's input or output list (the order the engine binds, and the one
- * number every entry of anira_handler uses). Every accessor returns a status and fills an
- * out-parameter, reset on any status but ANIRA_OK: anira_processor_input_role and
+ * several hops forms several chunks, one call each (where the calls vary in length, one per
+ * window the call runs, each the largest legal one its elements allow). Every phase callback
+ * receives an anira_processor_ctx that anira fills on its own stack for the duration of the
+ * call: the phase, the engine and provider of the plan the chunk was submitted under, the
+ * tensor counts of the model's input and output lists, the entry the chunk occupies, and an
+ * opaque frame. The tensors and the rings are not in the record: a processor asks per slot, the
+ * tensor's position in the model configuration's input or output list (the order the engine
+ * binds, and the one number every entry of anira_handler uses). Every accessor returns a status
+ * and fills an out-parameter, reset on any status but ANIRA_OK: anira_processor_input_role and
  * anira_processor_output_role answer what the tensor is (the spec's anira_role);
  * anira_processor_input_ring and anira_processor_output_ring hand out the ring of a Streamed
  * tensor in the phase that moves it (pre_process for an input, post_process for an output);

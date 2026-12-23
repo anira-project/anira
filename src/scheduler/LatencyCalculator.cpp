@@ -249,51 +249,36 @@ void for_each_band(const LatencyCalculator::BlockGrid& grid, Visit&& visit) {
 }
 
 /// The largest share of its period the windows of a call take where the calls vary in length,
-/// in units of the inline load (inferences of the smallest anchor hop R per block, each of the
-/// plan's figure): r R / b, r the most windows a call of the block forms
-/// (capi::CallAnchorHops::most_windows), over every block of the grid; a band of blocks bounded by
-/// its largest block's windows over its smallest block. The block that has it, in units of the
-/// grid, and its windows.
+/// over every block of the grid: a call of a block of b forms at most r windows
+/// (capi::CallAnchorHops::most_windows), which `parallel` executors run in ceil(r / k) batches of
+/// `kappa` each, the last ending `pickup` later, over the block's period in hops of the smallest
+/// anchor hop R, (ceil(r / k) kappa + pickup) R / b, in hop periods. The inline load is its
+/// k = 1, kappa = 1, no pickup (r R / b, in inferences of the plan's figure); hybrid's driver share
+/// its k parallel inferences, the inference time and an idle thread's pickup. A band of blocks
+/// (for_each_band) is bounded by its largest block's windows over its smallest block. The block
+/// that has it, in units of the grid, and its windows.
 struct LargestWindowsShare {
     double m_share = 0.0;
     int64_t m_block = 0;
     int64_t m_windows = 0;
 };
 LargestWindowsShare largest_windows_share(const capi::CallAnchorHops& calls,
-                                          const LatencyCalculator::BlockGrid& grid) {
+                                          const LatencyCalculator::BlockGrid& grid,
+                                          int64_t parallel,
+                                          double kappa,
+                                          double pickup) {
     LargestWindowsShare found;
     for_each_band(grid, [&](int64_t low, int64_t high) {
         const int64_t windows =
             calls.most_windows(elements_brought(high, grid.m_hop, calls.m_smallest));
-        const double share = static_cast<double>(windows) * static_cast<double>(grid.m_hop) /
+        const auto batches = static_cast<double>(ceil_div(windows, parallel));
+        const double share = ((batches * kappa) + pickup) * static_cast<double>(grid.m_hop) /
                              static_cast<double>(low);
         if (share > found.m_share) {
             found = {.m_share = share, .m_block = low, .m_windows = windows};
         }
     });
     return found;
-}
-
-/// hybrid's driver share where the calls vary in length: a call's windows, at most most_windows of
-/// a block's elements, run by k executors in ceil(r / k) batches of `kappa` each, the last ending
-/// one pickup later, over the block's period (r G / b hops of the smallest anchor hop R: the share
-/// (ceil(r / k) kappa + kappa_mu) G / b); a band bounded by its largest block's windows over its
-/// smallest block, as largest_windows_share() bounds the inline load.
-double largest_windows_hybrid_share(const capi::CallAnchorHops& calls,
-                                    const LatencyCalculator::BlockGrid& grid,
-                                    int64_t parallel,
-                                    double kappa,
-                                    double pickup) {
-    double largest = 0.0;
-    for_each_band(grid, [&](int64_t low, int64_t high) {
-        const int64_t windows =
-            calls.most_windows(elements_brought(high, grid.m_hop, calls.m_smallest));
-        const auto batches = static_cast<double>(ceil_div(windows, parallel));
-        largest = std::max(largest,
-                           ((batches * kappa) + pickup) * static_cast<double>(grid.m_hop) /
-                               static_cast<double>(low));
-    });
-    return largest;
 }
 
 }  // namespace
@@ -464,15 +449,19 @@ std::vector<unsigned int> LatencyCalculator::sync_latencies(
     std::vector<unsigned int> result;
     result.reserve(output_sizes.size());
     for (size_t const output_size : output_sizes) {
-        const int64_t synced =
-            output_size > 0 ? static_cast<int64_t>(output_size) / grid * steps : 0;
-        // Raised to the common delay, a latency may pass what a ring counts.
-        if (std::cmp_greater(synced, std::numeric_limits<unsigned int>::max())) {
+        if (output_size == 0) {
+            result.push_back(0U);
+            continue;
+        }
+        const int64_t per_step = static_cast<int64_t>(output_size) / grid;
+        // Raised to the common delay, a latency may pass what a ring counts: checked before the
+        // product forms, which a caller's latencies could take past int64.
+        if (steps > static_cast<int64_t>(std::numeric_limits<unsigned int>::max()) / per_step) {
             throw std::invalid_argument(
                 "contract: the latency of the host blocks under this inference time passes the "
                 "largest a ring counts (2^32 - 1 samples).");
         }
-        result.push_back(static_cast<unsigned int>(synced));
+        result.push_back(static_cast<unsigned int>(per_step * steps));
     }
     return result;
 }
@@ -996,7 +985,8 @@ LatencyCalculator::InlineBlock LatencyCalculator::worst_inline_block(
     // Calls that vary in length (D22): a call's windows, at most most_windows of its block, each
     // counted as one inference of the plan's figure.
     if (const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard); calls.varies()) {
-        const LargestWindowsShare found = largest_windows_share(calls, grid);
+        const LargestWindowsShare found =
+            largest_windows_share(calls, grid, /*parallel=*/1, /*kappa=*/1.0, /*pickup=*/0.0);
         return InlineBlock{
             .m_factor = found.m_share,
             .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
@@ -1036,7 +1026,7 @@ double LatencyCalculator::hybrid_driver_share(const capi::Derived& derived,
     const double kappa = hop_periods(derived, hard, time_ms);
     const double pickup = hop_periods(derived, hard, pickup_ms);
     if (const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard); calls.varies()) {
-        return largest_windows_hybrid_share(calls, grid, k, kappa, pickup);
+        return largest_windows_share(calls, grid, k, kappa, pickup).m_share;
     }
     return largest_hybrid_share(grid, k, kappa, pickup);
 }

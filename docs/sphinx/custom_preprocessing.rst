@@ -85,7 +85,8 @@ A chunk is one inference's worth of data, one hop of every Streamed tensor. In o
 1. materialise the Static inputs into their model tensors;
 2. ``pre_process``, on the thread that produces the host end (the one that drives the Hard entries;
    under Async an inference thread): every input slot's host end to its model tensor. One call forms
-   exactly one chunk; a host block of several hops forms several;
+   exactly one chunk; a host block of several hops forms several (where the calls vary in length,
+   one per window the call runs);
 3. on an inference thread, or under inline execution (:ref:`usage-execution`) on the driver
    thread once every chunk of the call is formed: bind the State pairs, ``before_inference``, the
    edge into the engine's domain, the engine, the edge back, ``after_inference``, flip the State

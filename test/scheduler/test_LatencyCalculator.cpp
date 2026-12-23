@@ -156,6 +156,13 @@ TEST(LatencyCalculatorArithmetic, ALatencyInSamplesReducesBeforeItMultiplies) {
                      {0U, std::numeric_limits<unsigned int>::max()},
                      {1, size_t{1} << 20})),
                  std::invalid_argument);
+    // Refused before the product forms: 2^32 - 1 steps of hops 1 and 2^40 would pass int64.
+    if constexpr (sizeof(size_t) > 4) {
+        EXPECT_THROW(static_cast<void>(LatencyCalculator::sync_latencies(
+                         {std::numeric_limits<unsigned int>::max(), 0U},
+                         {1, static_cast<size_t>(uint64_t{1} << 40)})),
+                     std::invalid_argument);
+    }
 }
 
 TEST(LatencyCalculatorArithmetic, RationalizeRecoversSmallDenominators) {
@@ -2717,5 +2724,39 @@ TEST(LatencyCalculatorVarying, HybridsShareCountsEachBlocksWindows) {
                 if (hops.m_step == 1) { EXPECT_NEAR(share, brute, brute * 1e-12); }
             }
         }
+    }
+}
+
+// Over a range of more multiples than one band per block (4096), the inline load and hybrid's
+// share walk bands of several blocks, each bounded by its largest block's windows over its
+// smallest block: both still cover every block's windows walked, each block of ranges from the
+// 4097th multiple on, where a band holds up to several blocks and a call's windows step up inside
+// one.
+TEST(LatencyCalculatorVarying, TheBandsOfTheLoadsCoverEachOfTheirBlocks) {
+    for (const auto& [hops, largest_block] :
+         {std::pair{LegalHops{.m_first = 64, .m_step = 1, .m_last = 4096}, int64_t{40000}},
+          std::pair{LegalHops{.m_first = 64, .m_step = 1, .m_last = 300}, int64_t{12000}},
+          std::pair{LegalHops{.m_first = 16, .m_step = 8, .m_last = 1000}, int64_t{12000}}}) {
+        SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                     std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last));
+        const capi::Derived derived = varying_streams(hops);
+        capi::HardContract hard =
+            hard_contract(static_cast<double>(largest_block), 8000.0, 2.0, 0.5);
+        hard.m_host_block_min = 4097.0;
+        double load = 0.0;
+        double share = 0.0;
+        for (int64_t block = 4097; block <= largest_block; ++block) {
+            const int64_t windows = most_windows_walked(hops, block);
+            load =
+                std::max(load,
+                         static_cast<double>(windows * hops.m_first) / static_cast<double>(block));
+            // 2 ms and a pickup of 0.25 ms at 8000 Hz: 16 and 2 samples, k = 2.
+            const int64_t batches = (windows + 1) / 2;
+            share = std::max(share,
+                             static_cast<double>((batches * 16) + 2) / static_cast<double>(block));
+        }
+        EXPECT_GE(LatencyCalculator::inline_load_factor(derived, hard), load * (1.0 - 1e-12));
+        EXPECT_GE(LatencyCalculator::hybrid_driver_share(derived, hard, 2, 2.0, 0.25),
+                  share * (1.0 - 1e-12));
     }
 }

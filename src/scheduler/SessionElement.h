@@ -275,7 +275,7 @@ public:
     /// whatever the model. What a switch over the execution reads:
     /// under worker execution the inference threads run every chunk; under inline execution the
     /// call runs and collects every chunk it forms, so it never waits for one; under hybrid
-    /// execution its calls that complete two hops or more hand every chunk but the first to the
+    /// execution its calls that run two inferences or more hand every chunk but the first to the
     /// inference threads as tickets (Core::run_batch), which an inference thread serves on a
     /// shared slot of the plan's pooled model when one is free at once, and its instance count is
     /// k, the driver thread's executor plus the shared slots the pool can run
