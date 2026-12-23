@@ -136,8 +136,10 @@ Instances and dispatch
 
 A stateless model runs on the *instances* of its loaded model, one inference at a time on each,
 shared by every handler that runs the model. ``max_instances`` is their ceiling: by default
-(``ANIRA_INSTANCES_AUTO``) the pool's thread count, at least 1 and 1 when the host brings its own
-threads; an explicit count is clamped to the pool's size. Each instance is a full copy of the model
+(``ANIRA_INSTANCES_AUTO``) the thread count of the group that runs the handler's work (the
+realtime threads for a Hard handler, :ref:`usage-thread-groups`), at least 1 and 1 when the host
+brings its own threads; an explicit count is clamped to that group's size. A group that grows later
+leaves the count as it was. Each instance is a full copy of the model
 in memory, and fewer instances can mean more latency (:doc:`latency`).
 An inference thread takes a job only when an instance of its model is free; a job that finds every
 instance busy waits on the model's own list, and the thread goes back to the queue and serves other

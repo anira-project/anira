@@ -570,7 +570,10 @@ void   anira_log(anira_log_level, const char* group, const char* message);   /* 
 /* abi/config.h -- the handle; every setter [main-thread], may allocate; ANIRA_API / ANIRA_CALL elided (section 6a) */
 typedef struct anira_context_config anira_context_config;
 anira_status anira_context_config_create(anira_context_config** out, anira_error* err);
-anira_status anira_context_config_set_threads(anira_context_config*, uint32_t num_threads, anira_wait_strategy);   /* defaults: ANIRA_THREADS_AUTO, BLOCKING natively, SPIN_BACKOFF on Wasm (#302) */
+anira_status anira_context_config_set_realtime_threads(anira_context_config*, uint32_t count);              /* the realtime threads (REALTIME work, every Hard handler's); default ANIRA_THREADS_AUTO; 0 = the host's; ANIRA_THREADS_SHARED (#333) */
+anira_status anira_context_config_set_realtime_idle_wait(anira_context_config*, anira_wait_strategy);     /* default BLOCKING natively, SPIN_BACKOFF on Wasm (#302) */
+anira_status anira_context_config_set_normal_threads(anira_context_config*, uint32_t count);                /* the normal threads (NORMAL work, Async's background jobs); AUTO is SHARED on Wasm */
+anira_status anira_context_config_set_normal_idle_wait(anira_context_config*, anira_wait_strategy);       /* as the realtime threads'; refused for a SHARED group at create */
 anira_status anira_context_config_set_log_level(anira_context_config*, anira_log_level);                     /* default WARNING; most verbose request wins */
 anira_status anira_context_config_set_log_drain(anira_context_config*, anira_log_drain, uint32_t interval_ms);
 anira_status anira_context_config_set_log_queue_capacity(anira_context_config*, uint32_t capacity);          /* clamped [64, 65536]; fixed for the life of the core */
@@ -588,7 +591,8 @@ anira_status anira_context_config_set_ext_json(anira_context_config*, const char
 anira_status anira_context_config_from_json(const char* utf8, size_t len, anira_context_config** out, anira_error* err);   /* section 8; JSON device blocks = OWNED */
 anira_status anira_context_config_to_json(const anira_context_config*, char* buf, size_t cap, size_t* out_len);
 void         anira_context_config_destroy(anira_context_config*);
-anira_status anira_context_config_threads(const anira_context_config*, uint32_t* num_threads, anira_wait_strategy* wait);   /* read-back, as stored */
+uint32_t            anira_context_config_realtime_threads(const anira_context_config*);    /* read-back, as stored (AUTO unresolved); _normal_threads likewise */
+anira_wait_strategy anira_context_config_realtime_idle_wait(const anira_context_config*);  /* the platform's default when never set; _normal_idle_wait likewise */
 anira_status anira_context_config_log    (const anira_context_config*, anira_log_desc* out);   /* every log field, in the record set_log takes */
 
 /* abi/context.h -- the handle over the core, its capabilities, the probe */
@@ -619,7 +623,7 @@ anira_bool   anira_release_core_if_idle(void);                /* [main-thread]; 
 anira_bool   anira_has_core(void);                            /* [thread-safe] */
 ```
 
-Threads. `num_threads == 0` keeps the meaning it has in the tree: the caller opts out of the auto-managed pool and drives inference through `anira_inference_thread` objects (section 6). `ANIRA_THREADS_AUTO` is the library default, `hardware_concurrency() / 2` (minimum 1), resolved once by `Core::sanitize_config` so that the stored config and every comparison hold a real count. The two are distinct values because a zero that meant "auto" would silently start threads for a host that brings its own. On Wasm the pool is real: its threads are Wasm Workers anira starts from C, each importing the worker module `anira_em_context_config_set_worker_module` names and awaiting its boot before the loop, so `num_threads` and `ANIRA_THREADS_AUTO` mean what they mean natively. `wait_strategy` defaults to `ANIRA_WAIT_BLOCKING` natively (#302: the backoff schedule's immediate and paused looks, then asleep on the job queue's semaphore, which a call of the driver thread posts once while a thread sleeps there) and to `ANIRA_WAIT_SPIN_BACKOFF` on Wasm, where `ANIRA_WAIT_BLOCKING` is coerced to it (the inference queue has no semaphore there, and an idle Worker parks on the wake word instead) and `ANIRA_LOG_DRAIN_THREAD` to `ANIRA_LOG_DRAIN_MANUAL`, each with a warning, and every wait of a `_wait` twin spins (section 6a).
+Threads. The context runs two thread groups (#333): the realtime threads (`anira-realtime`) run REALTIME work, every Hard handler's, at the real-time OS class; the normal threads (`anira-normal`) NORMAL work, the Async contract's background jobs, at the normal one. Each group has a count and an idle wait; a count of 0 keeps the meaning it has in the tree: the caller opts out of the group's own threads and drives its work through `anira_inference_thread` objects (section 6), which declare the classes they serve. `ANIRA_THREADS_SHARED` gives a group no threads of its own: its work runs on the other group's (both SHARED, or an idle wait set for a SHARED group, is `ANIRA_ERROR_CONFIG` at `anira_context_create`). A group's size is the largest count among the live contexts: a prepare grows it, and no running group shrinks (#211). `ANIRA_THREADS_AUTO` is the library default, `hardware_concurrency() / 2` (minimum 1), resolved once by `Core::sanitize_config` so that the stored config and every comparison hold a real count. The two are distinct values because a zero that meant "auto" would silently start threads for a host that brings its own. On Wasm the pool is real: its threads are Wasm Workers anira starts from C, each importing the worker module `anira_em_context_config_set_worker_module` names and awaiting its boot before the loop, so `num_threads` and `ANIRA_THREADS_AUTO` mean what they mean natively. `wait_strategy` defaults to `ANIRA_WAIT_BLOCKING` natively (#302: the backoff schedule's immediate and paused looks, then asleep on the job queue's semaphore, which a call of the driver thread posts once while a thread sleeps there) and to `ANIRA_WAIT_SPIN_BACKOFF` on Wasm, where `ANIRA_WAIT_BLOCKING` is coerced to it (the inference queue has no semaphore there, and an idle Worker parks on the wake word instead) and `ANIRA_LOG_DRAIN_THREAD` to `ANIRA_LOG_DRAIN_MANUAL`, each with a warning, and every wait of a `_wait` twin spins (section 6a).
 
 The context handle. `anira_context` is a refcounted handle over the immortal core -- one core per copy of anira (a shared libanira -- `libanira.so.0`, `libanira.0.dylib`, `anira-0.dll` through the alphas -- has one, every static embedding has its own), the private `anira::Core` (`src/scheduler/Core.h`). `anira_context_create` `[main-thread]` reconciles the config into the core, validates borrowed devices, runs the Dawn version assertion and the probe below, registers the log sink and returns the handle; `anira_handler_create` adds a reference, so the handle's memory (reconciled config, device blocks, capabilities) outlives the user's `anira_context_destroy`, which drops the user's reference, unregisters the sink, invalidates the handle for the caller regardless of the count, and joins nothing. Thread pool and inference queue are core-owned and exist exactly while any handler in this copy exists: the first context sizes the pool; later contexts reconcile per field as today -- wait strategy first wins, log level most verbose wins, the pool only shrinks and never to zero (`0` = no preference while handlers exist), drain mode, queue capacity and drain interval first win with a warning on mismatch -- and once the last handler is gone the next context's config takes effect whole. `anira_num_inference_threads` (`abi/thread.h`, section 6) reports the size of that default pool and, like `anira_enabled_engines`, takes no context. One configuration type: the core reads `anira_context_config` itself. `Core::register_context` and `Core::create_session` take the C struct, `sanitize_config` resolves `ANIRA_THREADS_AUTO` and the WebAssembly coercions on it, the reconciliation compares its scalars, and the C enums `anira_wait_strategy`, `anira_log_level` and `anira_log_drain` reach the private `anira::scheduler::InferenceThread`, the log queue and the drain unconverted; the handle keeps its copy (its log flags are what destroy releases; a handler passes the copy through to its session unchanged), the core its reconciled one. The consumed-or-fail walk over the context's extension bag runs once, at `anira_context_create`, before the sink is registered. A handler is a user of the core beside the contexts and the sessions (`Core::register_handler`), which is what keeps `anira_shutdown` refused while one lives. The 2.x configuration classes left with the cut-over: the core holds no `CoreConfig` and no 2.x enum, and `compat/v2.hpp`'s `anira::v2::ContextConfig` keeps the 2.x fields and mints an `anira::ContextConfig` when a handler is built (`to_context_config`). Two context handles in one copy are two views of one core with two log sinks, sharing the default pool rather than owning one each; `anira_shutdown` (section 6) is refused while any of them or any handler exists. `CoreConfig::m_anira_version` and `m_enabled_backends` have no successor fields: what the build compiled in is `anira_enabled_engines`, a function that needs no context (every engine with an adapter, on `ANIRA_PROVIDER_CPU`); what is usable *here* -- a compiled-in backend whose driver is absent is enabled but not usable -- is `anira_capabilities_backends` on the probed `anira_capabilities`; the cross-session version compare is dropped, because inside one copy every session shares one header and across two copies nothing can see the other.
 
@@ -627,7 +631,8 @@ The same object in C++ is a builder over the handle, and `anira::Context` owns o
 
 ```cpp
 class ContextConfig { static ContextConfig from_json(std::string_view); static ContextConfig from_file(const std::filesystem::path&);   // move-only
-    ContextConfig& threads(uint32_t num_threads, anira_wait_strategy = ANIRA_WAIT_SPIN_BACKOFF);
+    ContextConfig& realtime_threads(uint32_t count);  ContextConfig& realtime_idle_wait(anira_wait_strategy);
+    ContextConfig& normal_threads(uint32_t count);    ContextConfig& normal_idle_wait(anira_wait_strategy);
     ContextConfig& log_level(anira_log_level); ContextConfig& log_drain(anira_log_drain, uint32_t interval_ms = 10);
     ContextConfig& log_queue_capacity(uint32_t); ContextConfig& log_flags(uint32_t);
     ContextConfig& log_sink(anira_log_fn, void* user_data = nullptr); ContextConfig& log(const anira_log_desc&);   // the raw pair at this pre-release
@@ -637,10 +642,10 @@ class ContextConfig { static ContextConfig from_json(std::string_view); static C
     std::string to_json() const; bool upgraded() const noexcept; };
 class Context { explicit Context(const ContextConfig&); Capabilities capabilities() const; void probe(bool force = false);
                 uint64_t byte_image_bytes(uint64_t num_elements, DType) const; anira_context* native(); };
-// free functions, no context: anira::drain_log(), anira::num_inference_threads(), anira::enabled_engines(), anira::shutdown(), anira::release_core_if_idle()
+// free functions, no context: anira::drain_log(), anira::num_realtime_threads(), anira::num_normal_threads(), anira::enabled_engines(), anira::shutdown(), anira::release_core_if_idle()
 
 anira::ContextConfig mc;
-mc.threads(ANIRA_THREADS_AUTO).log_level(ANIRA_LOG_WARNING)
+mc.realtime_threads(ANIRA_THREADS_AUTO).log_level(ANIRA_LOG_WARNING)
   .gl(anira_gl_desc{ sizeof(anira_gl_desc), ANIRA_GL_CALLER_THREAD, egl_display, egl_context, gbm });   // borrowed by definition; refused at alpha.2 (Host only until M4)
 anira::Context context{mc};                                                                               // anira::Error on ANIRA_FAILED
 ```
@@ -805,7 +810,7 @@ typedef enum anira_ticket_status { ANIRA_TICKET_PENDING = 0, ANIRA_TICKET_MET = 
 typedef enum anira_pad_policy   { ANIRA_PAD_REJECT = 0, ANIRA_PAD_ZEROS = 1, ANIRA_PAD_POLICY_FORCE32 = 0x7fffffff } anira_pad_policy;
 
 /* ================= abi/thread.h — user-driven inference threads; a Wasm Worker on WebAssembly ===== */
-anira_status anira_inference_thread_create(anira_context*, anira_inference_thread** out, anira_error* err);   /* [main-thread]; bound to the core's queue, outlives the context; the handle type is abi/status.h's */
+anira_status anira_inference_thread_create(anira_context*, uint32_t classes, anira_inference_thread** out, anira_error* err);   /* [main-thread]; classes ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL or both (0 refused); bound to the core's queue, outlives the context; the handle type is abi/status.h's */
 void         anira_inference_thread_run_loop(anira_inference_thread*);    /* [inference-thread]; blocks until stop; sets has_exited on return */
 anira_bool   anira_inference_thread_execute(anira_inference_thread*);     /* [inference-thread]; dequeue + dispatch, allocation-free; the engine call and host callbacks may allocate and block */
 anira_status anira_inference_thread_start(anira_inference_thread*, anira_error* err);   /* [main-thread]; native: an OS thread at the inference-thread scheduling class (real-time where granted); Wasm: a Wasm Worker on the module's memory that imports the context's worker module first; INVALID_STATE while running, OUT_OF_MEMORY when the OS or the browser refuses the thread */
@@ -814,7 +819,8 @@ anira_bool   anira_inference_thread_has_exited(const anira_inference_thread*) NB
 anira_bool   anira_inference_thread_should_exit(const anira_inference_thread*) NB;   /* [thread-safe] */
 anira_bool   anira_inference_thread_is_running(const anira_inference_thread*) NB;    /* [thread-safe] */
 void         anira_inference_thread_destroy(anira_inference_thread*);     /* [main-thread]; native: stops and joins first; Wasm: refused with one Error record unless has_exited */
-uint32_t     anira_num_inference_threads(void);                           /* [thread-safe]; the size of the default pool in this copy: 0 before the first handler and when the context brought its own threads */
+uint32_t     anira_num_realtime_threads(void);                            /* [thread-safe]; the realtime threads anira runs in this copy: 0 before the first prepare, under a count of 0 or SHARED */
+uint32_t     anira_num_normal_threads(void);                              /* [thread-safe]; the normal threads likewise (0 until a handler whose work they run is prepared) */
 
 /* ================= abi/handler.h — the handle types are abi/status.h's ======================== */
 anira_status anira_pipeline_create(anira_pipeline** out, anira_error* err);   /* one inference stage, at most one processor, the custom engines */
@@ -961,7 +967,7 @@ class ProcessorContext { anira_phase phase() const noexcept; EngineRef engine() 
                          uint32_t num_inputs() const noexcept; uint32_t num_outputs() const noexcept; anira_ticket ticket() const noexcept; uint32_t entry() const noexcept;
                          anira_status input_role(uint32_t, Role&) const noexcept;  anira_status input_ring(uint32_t, RingView&) const noexcept;  anira_status input_tensor(uint32_t, Tensor&) const noexcept;
                          /* and output_role, output_ring, output_tensor */ };   // over the anira_processor_ctx POD and its accessors
-class InitInfo { anira_log_level log_level() const noexcept; uint32_t num_threads() const noexcept; const anira_context* context() const noexcept; };   // over anira_init_info
+class InitInfo { anira_log_level log_level() const noexcept; uint32_t realtime_threads() const noexcept; uint32_t normal_threads() const noexcept; const anira_context* context() const noexcept; };   // over anira_init_info
 class PrepareInfo { anira_handler* handler() const noexcept; PlanReport report() const noexcept; uint32_t num_entries() const noexcept; bool exclusive() const noexcept;
                     std::span<const Tensor> inputs() const noexcept; std::span<const char* const> input_names() const noexcept; /* and the outputs */ };   // over anira_prepare_info
 class Processor { virtual uint32_t phases() const noexcept = 0;  virtual uint32_t realtime_phases() const noexcept;   // k_pre_process | ...; the promise in the same bits
@@ -1016,7 +1022,7 @@ class InferenceHandler {                                               // move-o
     anira_handler* native() noexcept; };
 class InferenceThread { explicit InferenceThread(Context&); void start(); void stop() noexcept; bool execute() noexcept; void run_loop() noexcept;
                         bool should_exit() const noexcept; bool is_running() const noexcept; bool has_exited() const noexcept; };
-std::vector<BackendId> enabled_engines();  uint32_t num_inference_threads() noexcept;  size_t drain_log() noexcept;   // inline, over the C entries
+std::vector<BackendId> enabled_engines();  uint32_t num_realtime_threads() noexcept;  uint32_t num_normal_threads() noexcept;  size_t drain_log() noexcept;   // inline, over the C entries
 anira_status shutdown() noexcept;  bool release_core_if_idle() noexcept;  bool has_core() noexcept;  double now_ms() noexcept;  uint64_t now_ns() noexcept;
 inline void log_rt(anira_log_level, const char* group, const char* static_message, int32_t = 0, int32_t = 0) noexcept ANIRA_NONBLOCKING;
 ```
@@ -1633,7 +1639,7 @@ anira_status anira_processor_default_post_process(const anira_processor_ctx* ctx
 
 /* ================= abi/lifecycle.h -- what init and prepare receive, on both sides ======= */
 typedef struct anira_init_info {             /* Tier 2, filled by anira, valid for the call */
-    uint32_t struct_size; uint32_t log_level; uint32_t num_threads; uint32_t reserved; const anira_context* context;
+    uint32_t struct_size; uint32_t log_level; uint32_t realtime_threads; uint32_t normal_threads; const anira_context* context;
 } anira_init_info;
 typedef struct anira_prepare_info {          /* Tier 2, filled by anira, valid for the call */
     uint32_t struct_size; uint32_t num_entries;                       /* the chunks in flight at once: one scratch slot per entry */
@@ -1917,8 +1923,9 @@ anira_model_config_set_model_bytes(cfg, 0, model_onnx, model_onnx_size,
 
 ```json
 {
-  "num_threads": 0,
-  "wait_strategy": "spin_backoff",
+  "realtime_threads": 0,
+  "realtime_idle_wait": "spin_backoff",
+  "normal_threads": "shared",
   "log": { "level": "warning", "drain": "thread", "queue_capacity": 512, "drain_interval_ms": 10 },
 
   "cuda":   { "device": 0, "pinned_pool_limit": 67108864 },
@@ -1931,7 +1938,7 @@ anira_model_config_set_model_bytes(cfg, 0, model_onnx, model_onnx_size,
 
 `vulkan.device` is the index of the physical device anira picks when it owns the device, `anira_vulkan_desc.device_index`, a tail field appended at ABI 0.2 (`abi/config.h:212-221`); the M4 context selects the physical device by it when it creates the device (a borrowed device carries its own). `vulkan.queue_family` and `vulkan.queue_index` fill the fields of the same names.
 
-`"num_threads": 0` means bring your own threads (`anira_inference_thread_*`, section 6), natively and on Wasm alike, where since PR 11 the pool is Wasm Workers anira starts from C; the library default is the absent key (`ANIRA_THREADS_AUTO`, section 4). `"log"` is the block the tree already parses (`level`, `drain`, `queue_capacity`, `drain_interval_ms`, the four scalar setters of section 4); the bare `log_level` key is the version 2 spelling and is upgraded, not accepted, in a v3 document. The sink is a callback and is code-only (`anira_context_config_set_log_sink`, on Wasm too, where `anira_em_set_log_hook` routes the records to the JavaScript sink of the scope's registry instead of the console). Device blocks in JSON imply `ANIRA_OWNERSHIP_OWNED` (anira creates); `"d3d12"` and `"webgpu"` are spelled the same way and a block for a device this build cannot drive fails `anira_context_create` with `ANIRA_ERROR_NOT_SUPPORTED` (in this pre-release every device block does: the device contexts arrive with M4), which is the Context-construction half of the validation rule above. `"npu"` and `"artifact_cache_dir"` return as extension keys with the adapters that consume them (section 1b); until then a file that carries them fails `anira_context_create` by name. Borrowed handles are code-only, patched onto the loaded handle by the device setters, which replace the block they name:
+`"realtime_threads": 0` means bring your own threads (`anira_inference_thread_*`, section 6), natively and on Wasm alike, where since PR 11 the threads are Wasm Workers anira starts from C; the library default is the absent key (`ANIRA_THREADS_AUTO`, section 4); a count is a number or `"shared"` (`ANIRA_THREADS_SHARED`), and `"realtime_idle_wait"`, `"normal_threads"` and `"normal_idle_wait"` are the rest of the two thread groups (#333; the alpha keys `"num_threads"` and `"wait_strategy"` are refused by name). `"log"` is the block the tree already parses (`level`, `drain`, `queue_capacity`, `drain_interval_ms`, the four scalar setters of section 4); the bare `log_level` key is the version 2 spelling and is upgraded, not accepted, in a v3 document. The sink is a callback and is code-only (`anira_context_config_set_log_sink`, on Wasm too, where `anira_em_set_log_hook` routes the records to the JavaScript sink of the scope's registry instead of the console). Device blocks in JSON imply `ANIRA_OWNERSHIP_OWNED` (anira creates); `"d3d12"` and `"webgpu"` are spelled the same way and a block for a device this build cannot drive fails `anira_context_create` with `ANIRA_ERROR_NOT_SUPPORTED` (in this pre-release every device block does: the device contexts arrive with M4), which is the Context-construction half of the validation rule above. `"npu"` and `"artifact_cache_dir"` return as extension keys with the adapters that consume them (section 1b); until then a file that carries them fails `anira_context_create` by name. Borrowed handles are code-only, patched onto the loaded handle by the device setters, which replace the block they name:
 
 ```c
 anira_context_config* mc = NULL;
@@ -2024,7 +2031,7 @@ A version 2 document is one file with two roots, `context_config` and `inference
 | `max_inference_time` (ms) | legacy contract `hard.budget: {"ms": ...}` | `ANIRA_BUDGET_EXPLICIT` |
 | `warm_up` (count) | legacy contract `hard.warmup: {"fixed": ...}` | `ANIRA_WARMUP_FIXED`; absent: `{"fixed": 0}`, the 2.x constructor default |
 | `blocking_ratio` | legacy contract `hard.driver_ratio` (above 1 clamped to 1, with a Warning) | section 3 |
-| `context_config.num_threads`, `wait_strategy` | `num_threads`, `wait_strategy` | unchanged spelling and meaning |
+| `context_config.num_threads`, `wait_strategy` | `realtime_threads`, `realtime_idle_wait` | 2.x's one pool is the realtime threads (#333) |
 | `context_config.log_level` (anira <= 2.2) | `log.level` | |
 | `context_config.log{}` | `log{}` | unchanged |
 

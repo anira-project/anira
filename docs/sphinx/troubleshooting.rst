@@ -90,9 +90,11 @@ Prepare fails with ``ANIRA_ERROR_INVALID_STATE`` about the warm-up
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The contract's warm-up pass (the default) runs on the inference threads, so a prepare needs one in
-its loop. Natively that is a context of ``threads(0)`` with no thread started: start an
-:cpp:class:`anira::InferenceThread` (``anira_inference_thread_start`` returns once it is in its loop)
-or run ``run_loop`` on a thread of your own before the prepare. On the web it is a prepare before
+its loop. Natively that is a context of ``realtime_threads(0)`` with no thread started: start an
+:cpp:class:`anira::InferenceThread` of the REALTIME class (``ANIRA_THREAD_REALTIME``;
+``anira_inference_thread_start`` returns once it is in its loop) or run ``run_loop`` on a thread of
+your own before the prepare. A thread of ``ANIRA_THREAD_NORMAL`` alone does not count: it takes no
+Hard handler's work unless the realtime threads are ``ANIRA_THREADS_SHARED``. On the web it is a prepare before
 ``await context.ready()``. The same status names a pass inference that did not complete within 10 s.
 An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread (:ref:`usage-budget-warmup`).
 
@@ -116,14 +118,17 @@ is the entry's engine's, and that the tensor specs match the export's shapes; th
 how each slot was bound. Try another engine or provider. The minimal-inference examples run a file
 on an engine without anira (:doc:`examples`).
 
-``wait strategy mismatch`` in the log
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+``idle wait mismatch`` or ``thread group mismatch`` in the log
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-All handlers of a process share one pool, which waits with the strategy of the first context; a
-later context asking for another one is ignored with this warning. The results are the same, but
-the idle-CPU and pickup behaviour stays the first context's. Use one wait strategy in every
-context config and context file of the process. How the driver thread waits is each handler's own
-(the contract's ``driver_wait``, :ref:`usage-driver-wait`) and is not part of this.
+All handlers of a process share the two thread groups (:ref:`usage-thread-groups`). Which group is
+``ANIRA_THREADS_SHARED`` and how each group's idle threads wait are the first context's; a later
+context asking for another one is ignored with one of these warnings, naming the group. The results
+are the same, but the idle-CPU and pickup behaviour stays the first context's. Use one idle wait per
+group, and one choice of a SHARED group, in every context config and context file of the process.
+A group's count is not compared: a prepare grows the group to the largest count among the live
+contexts. How the driver thread waits is each handler's own (the contract's ``driver_wait``,
+:ref:`usage-driver-wait`) and is not part of this.
 
 Thread priority fails on Linux
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

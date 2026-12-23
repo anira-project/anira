@@ -610,8 +610,9 @@ What the latency counts for the pickup
 --------------------------------------
 
 A session whose inferences run on the inference threads (worker execution, a stateful handler's
-included, and hybrid) is sized for an idle inference thread's worst pickup under the pool's wait
-strategy, the **pickup margin**: the backoff schedule's longest sleep, 0.1 ms, under
+included, and hybrid) is sized for an idle inference thread's worst pickup under the idle wait of the
+group that runs its work (the realtime threads', or the normal threads' under a realtime
+``ANIRA_THREADS_SHARED``), the **pickup margin**: the backoff schedule's longest sleep, 0.1 ms, under
 ``ANIRA_WAIT_SPIN_BACKOFF`` (on WebAssembly too, where an idle Worker parks on the core's wake word
 and a notify ends the park at once; on Windows 0.5 ms, the sleep and 0.4 ms of the lateness of its
 high-resolution timer), one wake from the queue's semaphore, 0.1 ms, under ``ANIRA_WAIT_BLOCKING``
@@ -620,7 +621,7 @@ margin too large only adds latency: ``BLOCKING``'s covers every image after an i
 1 ms, not every longer one (up to about 160 µs); the spin's lies 4 to 13 µs below Linux's after
 1 ms idle; Windows' 0.5 ms is the maintainer's choice, a little under the Windows images' 0.47 to
 0.54 ms (after 0.1 ms to 1 s idle); and macOS's 0.1 ms stays optimistic against the CI's virtual
-machine, 132 to 197 µs, until Apple hardware is measured (#255). The strategy is the pool's: the
+machine, 132 to 197 µs, until Apple hardware is measured (#255). The idle wait is the group's: the
 first context's, whatever a later one asks for (one core, many contexts, below). An inline session
 has none: its call runs its inferences itself.
 
@@ -790,6 +791,7 @@ pumps itself) and ``_destroy``. ``anira_num_realtime_threads`` is 0 then.
 - A ``prepare`` whose work no thread serves yet (the group's count is ``0`` and no host thread of
   the class exists) logs a Warning; the host may start one later. A thread pumped with ``execute()`` does not count as an
 inference thread in its loop for a ``_wait`` entry or the warm-up pass: a prepare that warms up (the
-default) on a context of ``0`` threads needs a thread in its loop, else
-``ANIRA_ERROR_INVALID_STATE``. A session on your threads is sized for the pool's pickup margin as
-on anira's own (:ref:`usage-pickup-margin`); when a thread really picks a job up is your loop's.
+default) on a context of ``0`` realtime threads needs a thread of the REALTIME class in its loop,
+else ``ANIRA_ERROR_INVALID_STATE``. A session on your threads is sized for the group's pickup
+margin as on anira's own (:ref:`usage-pickup-margin`); when a thread really picks a job up is your
+loop's.

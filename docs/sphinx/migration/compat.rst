@@ -85,8 +85,8 @@ way forward, and the header lets that happen one class at a time
 - ``HostConfig::resolve_reference``, ``get_reference_size`` and the relative size and rate
   getters;
 - ``Context`` beyond those five statics (``get_instance``, ``make_inference_thread``, the
-  session statics; an :cpp:class:`anira::InferenceThread` on a ``threads(0)`` context is the
-  successor of ``make_inference_thread``);
+  session statics; an :cpp:class:`anira::InferenceThread` of ``ANIRA_THREAD_REALTIME`` on a
+  ``realtime_threads(0)`` context is the successor of ``make_inference_thread``);
 - the ``InferenceConfig`` setters, ``get_tensor_shape(backend)``, ``clear_processing_spec`` /
   ``update_processing_spec`` and ``Defaults::m_num_parallel_processors`` (the function
   ``Defaults::num_parallel_processors()``);

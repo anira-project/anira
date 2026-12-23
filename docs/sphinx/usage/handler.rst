@@ -116,7 +116,8 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
   inline or hybrid, never auto, which the prepare resolved), which ``get_execution()``
   (``anira_handler_get_execution``) answers too, and ``pickup_margin_ms``, the pickup margin the
   latency is sized with beside the budget (:ref:`usage-pickup-margin`: an idle inference
-  thread's worst pickup under the pool's wait strategy for a worker or hybrid plan, 0 for an
+  thread's worst pickup under the idle wait of the group that runs the plan's inferences for a worker
+  or hybrid plan, 0 for an
   inline one; the same in every row, a row of a variant added at run time included).
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
@@ -146,7 +147,7 @@ inference time (``measured_ms``, or ``budget_ms`` without a measurement) over th
 period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0 is an inference as long as the
 audio it produces. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
 and for an inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared
-slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the pool resolves it, one value
+slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the thread group resolves it, one value
 for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
 capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and takes the worse
 of that and the driver thread's share of a block against the driver ratio (:ref:`usage-hybrid`).
