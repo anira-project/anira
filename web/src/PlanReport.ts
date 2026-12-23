@@ -177,18 +177,22 @@ export type PlanSlot = {
    */
   movedBy: number
   /**
-   * True where the slot's window was derived, its Streamed spec declaring none (no `"window"`
-   * in the model file): from a fixed Time extent the window of that extent, from a dynamic one
-   * a flexible window pinned to the anchor hop. False for a declared window and for a slot
-   * without one.
+   * True where the slot's window was derived, its Streamed or Buffer spec declaring none (no
+   * `"window"` in the model file): from a fixed Time extent the window of that extent, from a
+   * dynamic one a flexible window, a Streamed one pinned to the anchor hop. False for a declared
+   * window and for a slot without one.
    */
   windowDerived: boolean
   /**
    * The window the slot runs at, in elements along its Time axis per inference (a flexible one
-   * pinned to the anchor hop); 0 for a slot without a window (Static, State).
+   * pinned to the anchor hop; for a Buffer slot under Async its effective maximum); 0 for a slot
+   * without a window (Static, State, a Buffer without a Time axis).
    */
   window: number
-  /** The elements the slot advances per inference, its window less the overlap; 0 without one. */
+  /**
+   * The elements the slot advances per inference, its window less the overlap; 0 for a slot that
+   * never advances (Static, State, Buffer).
+   */
   hop: number
 }
 
