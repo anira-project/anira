@@ -50,7 +50,7 @@ inline constexpr const char* k_contract_hard_v3 = R"({ "hard": {
 } })";
 
 inline constexpr const char* k_contract_async_v3 = R"({ "async": {
-    "deadline_ms": 33.3, "on_late": "drop", "parallel": 2, "max_tickets": 3
+    "deadline_ms": 33.3, "on_late": "drop", "parallel": 2, "max_tickets": 3, "window_max": 48000
 }, "edge_cost": "zero_copy" })";
 
 // The SimpleGain config as the tree generates it (two inputs, the second static); the TFLite
