@@ -534,8 +534,9 @@ public:
 private:
     std::vector<EngineTensor> side_of(bool inputs);
     /// Plans the compiled model at the call's extents (plan_input), refuses an output
-    /// descriptor the plan does not fit, binds every descriptor in place (a tensor buffer over
-    /// its memory) or, where it cannot, copies through the slot's managed buffer; runs. Throws
+    /// descriptor shorter than what the plan makes there, binds every descriptor in place (a
+    /// tensor buffer over its memory) or, where it cannot, copies through the slot's managed
+    /// buffer; runs; refuses an output the run made otherwise than its descriptor. Throws
     /// StatusError.
     void run(const anira_engine_ctx& ctx);
     /// Resizes input slot `slot` of the compiled model to `memory`'s extents where its element
@@ -543,10 +544,12 @@ private:
     /// runtime plans the shape again); returns whether it did.
     bool plan_input(size_t slot, const CallSlot::Memory& memory);
     /// Reads the element count every output of the plan holds
-    /// (LiteRtGetCompiledModelOutputTensorLayouts, its allocation updated): what an output
-    /// descriptor must carry, since the runtime writes the plan's output into the buffer it is
-    /// handed whatever the buffer's size.
-    void read_output_plan();
+    /// (LiteRtGetCompiledModelOutputTensorLayouts, the allocation updated where
+    /// `update_allocation`): the most an output descriptor must hold, since the runtime writes
+    /// the plan's output into the buffer it is handed whatever the buffer's size. An output the
+    /// runtime sizes only in the run (a dynamic one) reads its placeholder before the run and
+    /// what the run made after it.
+    void read_output_plan(bool update_allocation);
     /// The buffer of one slot for this call, typed at the call's extents: one over the
     /// descriptor's memory where it is a packed host block of the record's dtype on LiteRT's
     /// boundary (LITERT_HOST_MEMORY_BUFFER_ALIGNMENT), kept for that memory's next call at the
@@ -602,6 +605,9 @@ private:
     std::vector<size_t> m_planned_input_elements;
     std::vector<size_t> m_planned_output_elements;
     std::vector<LiteRtLayout> m_output_layouts;  ///< the plan's, in the signature's index order
+    /// Per output slot: whether this call's descriptor carries more than the plan said, so the
+    /// run's own count is compared after it.
+    std::vector<bool> m_output_checked_after_run;
     std::array<int, LITERT_TENSOR_MAX_RANK> m_resize_dims{};  ///< a resize's extents
     std::vector<CallSlot::Memory> m_input_memory;             ///< per input slot: this call's
     std::vector<KeptTable> m_kept_inputs;                     ///< per input slot
@@ -768,16 +774,18 @@ void Instance::bind(const Model& model,
     }
     m_output_layouts.assign(outputs.size(), LiteRtLayout{});
     m_planned_output_elements.assign(outputs.size(), 0);
-    read_output_plan();
+    m_output_checked_after_run.assign(outputs.size(), false);
+    read_output_plan(/*update_allocation=*/true);
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         const size_t planned = m_planned_output_elements[outputs[slot].m_index];
         const size_t expected = model.m_outputs[slot].template_elements();
-        if (planned == expected) { continue; }
-        throw StatusError(
-            ANIRA_ERROR_CONFIG,
-            std::string(k_engine) + ": output slot " + std::to_string(slot) + " '" +
-                model.m_outputs[slot].m_name + "': the model makes " + std::to_string(planned) +
-                " elements there at the template's inputs, the record " + std::to_string(expected));
+        if (planned <= expected) { continue; }
+        throw StatusError(ANIRA_ERROR_CONFIG,
+                          std::string(k_engine) + ": output slot " + std::to_string(slot) + " '" +
+                              model.m_outputs[slot].m_name + "': the model makes " +
+                              std::to_string(planned) +
+                              " elements there at the template's inputs, more than the record's " +
+                              std::to_string(expected));
     }
 }
 
@@ -796,12 +804,12 @@ bool Instance::plan_input(size_t slot, const CallSlot::Memory& memory) {
     return true;
 }
 
-void Instance::read_output_plan() {
+void Instance::read_output_plan(bool update_allocation) {
     litert_check(LiteRtGetCompiledModelOutputTensorLayouts(m_compiled_model,
                                                            /*signature_index=*/0,
                                                            m_output_layouts.size(),
                                                            m_output_layouts.data(),
-                                                           /*update_allocation=*/true),
+                                                           update_allocation),
                  "LiteRtGetCompiledModelOutputTensorLayouts");
     for (size_t index = 0; index < m_output_layouts.size(); ++index) {
         m_planned_output_elements[index] = elements_of(m_output_layouts[index]);
@@ -922,16 +930,20 @@ void Instance::run(const anira_engine_ctx& ctx) {
         m_input_memory[slot] = m_input_slots[slot].memory_of(ctx.inputs[slot]);
         planned = plan_input(slot, m_input_memory[slot]) || planned;
     }
-    if (planned) { read_output_plan(); }
+    if (planned) { read_output_plan(/*update_allocation=*/true); }
+    bool check_after_run = false;
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
         m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
         const size_t made = m_planned_output_elements[m_buffer_of_output_slot[slot]];
-        if (m_output_memory[slot].m_elements == made) { continue; }
+        m_output_checked_after_run[slot] = m_output_memory[slot].m_elements != made;
+        check_after_run = check_after_run || m_output_checked_after_run[slot];
+        if (m_output_memory[slot].m_elements >= made) { continue; }
         throw StatusError(ANIRA_ERROR_ENGINE,
                           std::string(k_engine) + ": output slot " + std::to_string(slot) +
                               ": the model makes " + std::to_string(made) +
-                              " elements there at this call's input extents, its descriptor " +
-                              "carries " + std::to_string(m_output_memory[slot].m_elements));
+                              " elements there at this call's input extents, more than its "
+                              "descriptor's " +
+                              std::to_string(m_output_memory[slot].m_elements));
     }
     for (size_t slot = 0; slot < m_buffer_of_input_slot.size(); ++slot) {
         m_call_inputs[m_buffer_of_input_slot[slot]] = buffer_for(m_input_memory[slot], slot, true);
@@ -948,6 +960,22 @@ void Instance::run(const anira_engine_ctx& ctx) {
                                         m_call_outputs.size(),
                                         m_call_outputs.data()),
                  "LiteRtRunCompiledModel");
+
+    // An output whose descriptor carries more than the plan said before the run: a shorter
+    // output (its descriptor's tail never written) or one the run sized only now.
+    if (check_after_run) {
+        read_output_plan(/*update_allocation=*/false);
+        for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
+            if (!m_output_checked_after_run[slot]) { continue; }
+            const size_t made = m_planned_output_elements[m_buffer_of_output_slot[slot]];
+            if (m_output_memory[slot].m_elements == made) { continue; }
+            throw StatusError(ANIRA_ERROR_ENGINE,
+                              std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                                  ": the model made " + std::to_string(made) +
+                                  " elements there in this call, its descriptor carries " +
+                                  std::to_string(m_output_memory[slot].m_elements));
+        }
+    }
 
     // Out of a managed buffer, where the slot's memory could not be bound.
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {

@@ -2198,9 +2198,9 @@ TEST(AdapterLiteRt, AStaticExportRefusesAVaryingRecordAtLoad) {
 }
 
 // LiteRT writes the output its plan makes into the buffer it is handed, whatever that buffer's
-// size: a record whose output template is not what the model makes at the template's inputs
-// (here half the double variant's) is refused at load (ANIRA_ERROR_CONFIG, naming the slot and
-// both counts), before any buffer of the template's is run over.
+// size: a record whose output template is shorter than what the model makes at the template's
+// inputs (here half the double variant's) is refused at load (ANIRA_ERROR_CONFIG, naming the slot
+// and both counts), before any buffer of the template's is run over.
 TEST(AdapterLiteRt, AnOutputTemplateTheModelDoesNotMakeIsRefusedAtLoad) {
     Model model = anira_test::variant_gain_double_record(ANIRA_ENGINE_LITERT,
                                                          "tflite",
@@ -2215,8 +2215,8 @@ TEST(AdapterLiteRt, AnOutputTemplateTheModelDoesNotMakeIsRefusedAtLoad) {
         EXPECT_EQ(error.status(), ANIRA_ERROR_CONFIG);
         const std::string message = error.what();
         EXPECT_NE(message.find("litert: output slot 0"), std::string::npos) << message;
-        EXPECT_NE(message.find("makes 4096 elements there at the template's inputs, the record "
-                               "2048"),
+        EXPECT_NE(message.find("makes 4096 elements there at the template's inputs, more than "
+                               "the record's 2048"),
                   std::string::npos)
             << message;
     }
