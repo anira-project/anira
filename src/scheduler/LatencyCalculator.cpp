@@ -57,7 +57,7 @@ constexpr int64_t k_max_grid_hop = int64_t{1} << 31;
 /// of the blocks then reach every position one unit apart within a hop, so the adaptation (G - 1)
 /// / G is exact. With two multiples or more the divisor is 1 already: the quantum's denominator is
 /// one of two consecutive multiples'.
-LatencyCalculator::BlockGrid exact_units(LatencyCalculator::BlockGrid grid) {
+LatencyCalculator::BlockGrid reduced_to_present_blocks(LatencyCalculator::BlockGrid grid) {
     if (const int64_t first = grid.first_multiple(), last = grid.last_multiple(); first > last) {
         grid.m_quantum = grid.m_last;
     } else if (first == last) {
@@ -321,7 +321,7 @@ int64_t LatencyCalculator::num_structs(const Timing& timing) {
 }
 
 void LatencyCalculator::grid_worst_case(int64_t first_block,
-                                        int64_t block_step,
+                                        int64_t quantum,
                                         int64_t max_block,
                                         int64_t grid_hop,
                                         double kappa,
@@ -339,9 +339,8 @@ void LatencyCalculator::grid_worst_case(int64_t first_block,
     auto const max_block_d = static_cast<double>(max_block);
     // The largest block of the progression at or below `limit`; below first_block where none is.
     auto const at_or_below = [&](int64_t limit) {
-        return limit < first_block
-                   ? first_block - 1
-                   : first_block + ((limit - first_block) / block_step * block_step);
+        return limit < first_block ? first_block - 1
+                                   : first_block + ((limit - first_block) / quantum * quantum);
     };
 
     latency_numerator = std::numeric_limits<int64_t>::min();
@@ -364,10 +363,10 @@ void LatencyCalculator::grid_worst_case(int64_t first_block,
             // The top of the current piece, plus its neighbour so that a last-bit rounding
             // error in the breakpoint below can never skip the true maximum.
             int64_t const c = evaluate(m, j);
-            if (j - block_step >= first_block) { evaluate(m, j - block_step); }
+            if (j - quantum >= first_block) { evaluate(m, j - quantum); }
             // The next piece has ceiling >= c + 1; its last grid point is the largest j
             // with work / j - beta > c, i.e. j < work / (c + beta).
-            int64_t next = j - block_step;
+            int64_t next = j - quantum;
             double const edge = static_cast<double>(c) + beta;
             if (edge > 0.0) {
                 next = std::min(next, at_or_below(ceil_with_epsilon(work / edge) - 1));
@@ -637,7 +636,7 @@ LatencyCalculator::BlockGrid LatencyCalculator::block_grid(const capi::Derived& 
     const Rational element{.m_numerator = 1, .m_denominator = std::llround(hop)};
     const Rational quantum = hard.m_host_block_quantum > 0.0
                                  ? rationalize(hard.m_host_block_quantum / hop)
-                                 : (hard.m_host_block_min < 1.0 ? first : element);
+                                 : (quantum_is_host_block_min(hard) ? first : element);
     // The three on their least common denominator, at most k_max_grid_hop.
     if (first.m_numerator <= 0 || quantum.m_numerator <= 0) {
         throw std::invalid_argument(
@@ -667,7 +666,12 @@ LatencyCalculator::BlockGrid LatencyCalculator::block_grid(const capi::Derived& 
                          .m_hop = units};
     // Ends that rationalise out of order are one block as well.
     if (grid.m_last <= grid.m_first) { return one_block; }
-    return exact_units(grid);
+    return reduced_to_present_blocks(grid);
+}
+
+bool LatencyCalculator::quantum_is_host_block_min(const capi::HardContract& hard) noexcept {
+    return !(hard.m_host_block_quantum > 0.0) && hard.m_host_block_min > 0.0 &&
+           hard.m_host_block_min < 1.0;
 }
 
 double LatencyCalculator::inline_load_factor(const capi::Derived& derived,

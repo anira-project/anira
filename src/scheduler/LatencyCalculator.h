@@ -316,6 +316,19 @@ public:
     static BlockGrid block_grid(const capi::Derived& derived, const capi::HardContract& hard);
 
     /**
+     * @brief Whether a range's quantum is its smallest block: no host_block_quantum declared and
+     * a host_block_min above 0 and below one anchor element, the default block_grid() takes then
+     *
+     * What prepare's Warning reads (a host with blocks finer than host_block_min must declare its
+     * quantum); a fixed contract, whose one block has no steps, answers it too, so the caller
+     * checks the grid.
+     *
+     * @param hard The contract's Hard half (its host_block_min and quantum)
+     * @return True when the default quantum is host_block_min
+     */
+    static bool quantum_is_host_block_min(const capi::HardContract& hard) noexcept;
+
+    /**
      * @brief The inline load of an inference time of one hop period: the largest share of a host
      * block's period the inferences that block completes take, @f$\lambda / \kappa@f$
      *
@@ -625,7 +638,7 @@ private:
      * each a progression of one block.
      *
      * @param first_block Smallest block of the progression, @f$M \ge 1@f$
-     * @param block_step Its step, @f$S \ge 1@f$
+     * @param quantum Its step, the grid's quantum, @f$S \ge 1@f$
      * @param max_block Largest block on the progression, @f$J@f$
      * @param grid_hop The grid's units per hop, @f$G@f$
      * @param kappa Inference time in hop periods
@@ -638,7 +651,7 @@ private:
      * @param structs Out: the maximum slot count over the progression
      */
     static void grid_worst_case(int64_t first_block,
-                                int64_t block_step,
+                                int64_t quantum,
                                 int64_t max_block,
                                 int64_t grid_hop,
                                 double kappa,

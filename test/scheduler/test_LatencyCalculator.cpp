@@ -1615,11 +1615,12 @@ TEST(LatencyCalculatorQuantum, AGridItCannotRepresentIsRefused) {
 
 // Hybrid's walk over the first block past each multiple of k hops against the enumeration of every
 // block between the ends: a declared quantum's multiples (quanta below, at and beyond k hops, ends
-// on and off them, quanta wider than the range) and, without a quantum, the finest stream's whole
-// samples beside a reference stream of fewer per hop; k from 1 to 4, a few inference times and
-// pickups. The share of an inference time of one hop period without a pickup is the integers'
-// ceil(c / k) R / b; a pickup, once per call, weighs more in a smaller block, so an earlier
-// stretch's first block than the integers' may decide, and the walk finds it.
+// on and off them, quanta wider than the range) and, without a quantum, the multiples of a
+// fractional smallest block beside a stream of more samples per hop, whose samples are no blocks;
+// k from 1 to 4, a few inference times and pickups. The share of an inference time of one hop
+// period without a pickup is the integers' ceil(c / k) R / b; a pickup, once per call, weighs more
+// in a smaller block, so an earlier stretch's first block than the integers' may decide, and the
+// walk finds it.
 TEST(LatencyCalculatorQuantum, HybridsWalkIsTheEnumerationOfEveryBlock) {
     size_t checked = 0;
     for (const int64_t hop : {1, 2, 3}) {

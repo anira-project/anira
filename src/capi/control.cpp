@@ -317,19 +317,17 @@ void check_host_blocks(const anira::capi::HardContract& hard) {
     }
 }
 
-// The one record of D28's default quantum below one anchor element: a range that declares no
+// The one record of the default quantum below one anchor element: a range that declares no
 // host_block_quantum and whose smallest block is below one element of the anchor is counted in
-// steps of that smallest block (LatencyCalculator::block_grid), which a host whose blocks are finer
-// (a 64-sample host's 1/32 of a control-rate frame, yet 65/2048 occurs) must declare instead. A
-// declared quantum, a fixed contract and a smallest block of one element or more log nothing. After
-// validate and check_host_blocks: the blocks are set and representable.
+// steps of that smallest block (LatencyCalculator::quantum_is_host_block_min, block_grid's own
+// rule), which a host whose blocks are finer (a 64-sample host's 1/32 of a control-rate frame, yet
+// 65/2048 occurs) must declare instead. A declared quantum, a fixed contract and a smallest block
+// of one element or more log nothing. After validate and check_host_blocks: the blocks are set and
+// representable.
 void warn_default_quantum([[maybe_unused]] const anira::capi::HardContract& hard,
                           [[maybe_unused]] const anira::capi::Derived& derived) {
 #ifdef ENABLE_LOGGING
-    if (hard.m_host_block_quantum > 0.0 || !(hard.m_host_block_min > 0.0) ||
-        !(hard.m_host_block_min < 1.0)) {
-        return;
-    }
+    if (!anira::LatencyCalculator::quantum_is_host_block_min(hard)) { return; }
     const anira::LatencyCalculator::BlockGrid grid =
         anira::LatencyCalculator::block_grid(derived, hard);
     if (grid.m_first == grid.m_last) { return; }  // one block: no steps to count
