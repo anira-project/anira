@@ -725,3 +725,70 @@ TEST(AbiEstimate, AnotherBlockRangeMeasuresItsOwnWindows) {
     EXPECT_EQ(again.measured_high_window, 544);
     EXPECT_EQ(again.measured_high_ms, small.measured_high_ms);
 }
+
+// A flexible window of two legal lengths has no middle: [64, 96] on the quantum 32 measures 64
+// and 96 alone, two passes, the row's middle 0, and the estimate is the line through the two,
+// whose record says no legal window lies between them. Without a warm-up (an explicit budget and
+// ANIRA_WARMUP_NONE) a flexible window's record names the budget for every window, and the row
+// has no point.
+TEST(AbiEstimate, TwoLengthsHaveNoMiddleAndNoWarmUpHasNoPoint) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const anira_test::Context context(2, anira_test::k_default_wait, ANIRA_LOG_INFO);
+    anira_test::RecordCollector collector;
+    constexpr std::array<const char*, 1> k_ids{k_linear_id};
+    constexpr std::array<const EngineTime*, 1> k_times{&k_linear};
+    ModelConfig model;
+    model.add_model_path(k_linear_id, "custom-processor");
+    for (const bool input : {true, false}) {
+        TensorSpec spec(input ? "in" : "out", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
+        spec.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        spec.window(64, 96, 0).window_quantum(32);
+        if (input) {
+            model.input(spec);
+        } else {
+            model.output(spec);
+        }
+    }
+    Rig rig(context, k_ids, k_times, model);
+    ContractHandle contract = measured_contract(32.0, 512.0, 0.0, ANIRA_EXECUTION_WORKER);
+    contract.hard_warmup(ANIRA_WARMUP_FIXED, 3);
+    ASSERT_EQ(rig.prepare(contract), ANIRA_OK) << rig.m_err.message;
+    std::vector<anira_plan_info> rows = rig.rows();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0].warmup_iterations, 6U) << "two passes of 3";
+    EXPECT_EQ(rows[0].measured_low_window, 64);
+    EXPECT_EQ(rows[0].measured_mid_window, 0);
+    EXPECT_EQ(rows[0].measured_mid_ms, 0.0);
+    EXPECT_EQ(rows[0].measured_high_window, 96);
+    EXPECT_FALSE(estimate_of(rows[0]).is_curve());
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "estimate: line through the windows 64 and 96 (",
+                                        "native"),
+              1U);
+    EXPECT_EQ(anira_test::count_records(collector, "), no legal window between them", "native"),
+              1U);
+#endif
+
+    anira::Hard unmeasured{.host_block_min = 32.0,
+                           .host_block_max = 512.0,
+                           .host_rate = k_rate,
+                           .budget = std::chrono::duration<double, std::milli>(0.5)};
+    unmeasured.warmup = ANIRA_WARMUP_NONE;
+    unmeasured.execution = ANIRA_EXECUTION_WORKER;
+    ASSERT_EQ(rig.prepare(ContractHandle(unmeasured)), ANIRA_OK) << rig.m_err.message;
+    rows = rig.rows();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0].rt_verdict, static_cast<uint32_t>(ANIRA_RT_UNMEASURED));
+    EXPECT_EQ(rows[0].measured_low_window, 0);
+    EXPECT_EQ(rows[0].measured_high_window, 0);
+    // The budget for every window: the worst window per hop period is the smallest's.
+    EXPECT_DOUBLE_EQ(rows[0].rt_factor, 0.5 * k_rate / (1000.0 * 64.0));
+#ifdef ENABLE_LOGGING
+    EXPECT_EQ(anira_test::count_records(collector,
+                                        "estimate: the explicit budget 0.500 ms for every window, "
+                                        "without a measurement",
+                                        "native"),
+              1U);
+#endif
+}

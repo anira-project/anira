@@ -506,7 +506,8 @@ public:
      * steps rather than one per block; a fixed contract is its one block. Where the calls vary in
      * length (D22) @f$c@f$ is a call's windows instead, at most capi::CallAnchorHops::most_windows
      * of the elements a block brings, @f$R@f$ the smallest anchor hop, each window at most the
-     * largest the estimate gives a window the call can run (D34: the driver thread runs one window
+     * largest the estimate gives a length from the smallest window to the largest the call can hold
+     * (D34: the driver thread runs one window
      * of each batch, which one unknown); at @f$k = 1@f$, the driver thread running every window,
      * the call's windows at their own lengths' estimates, as worst_inline_block() sums them. The
      * blocks walked in the bands worst_inline_block() walks, each bounded by its largest block's

@@ -572,26 +572,26 @@ typedef enum anira_hook_source {
  * thread beside the shared slots, where the verdict is the worse of that and the driver
  * thread's share (the largest share of a host block's period its ceil(c / k) inferences
  * of a call of c hops, or where the calls vary in length of c windows, each at most the
- * largest the estimate gives a window the call can run, and an idle inference thread's
- * worst pickup, once per call, take, over the blocks the inline load counts) against the
- * resolved driver_ratio, as the inline load is; under inline execution the inline load,
- * the largest share of a host block's period the inferences that block completes take on
- * the driver thread, over every block of the contract's range (rt_factor * max over the
- * blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a
- * range's two ends as they are and every multiple of its quantum between them, the
- * blocks the worker latency counts, the quantum host_block_quantum or, without one, one
- * anchor element, or host_block_min where that is smaller; rt_factor * ceil(rho) / rho
- * for a fixed block of rho hops, and for a range from 1 sample the inference time over
- * one sample's period; where the calls vary in length, a flexible window, a block's
- * inferences are its call's windows, each at its own length's estimate (the line or the
- * curve through the row's measured points, anira_plan_info.measured_low_window and the
- * five beside it): the largest sum of the estimates over the windows a call forms from
- * at most R - 1 + ceil(b) anchor elements, R the smallest anchor hop, over the block's
- * period, which a call of short windows keeps below the largest window's time), against
- * the resolved driver_ratio. An estimate at prepare, measured under that moment's load:
- * below the limit a likelihood, above it a certainty. anira owns the thresholds, so
- * every host applies the same rule; an offline render, which does not run against the
- * clock, is never gated by it.
+ * largest the estimate gives a length from the smallest window to the largest the call
+ * can hold, and an idle inference thread's worst pickup, once per call, take, over the
+ * blocks the inline load counts) against the resolved driver_ratio, as the inline load
+ * is; under inline execution the inline load, the largest share of a host block's period
+ * the inferences that block completes take on the driver thread, over every block of the
+ * contract's range (rt_factor * max over the blocks b of P * ceil(b / P) / b, P the
+ * anchor's hop, b in samples of the anchor: a range's two ends as they are and every
+ * multiple of its quantum between them, the blocks the worker latency counts, the
+ * quantum host_block_quantum or, without one, one anchor element, or host_block_min
+ * where that is smaller; rt_factor * ceil(rho) / rho for a fixed block of rho hops, and
+ * for a range from 1 sample the inference time over one sample's period; where the calls
+ * vary in length, a flexible window, a block's inferences are its call's windows, each
+ * at its own length's estimate (the line or the curve through the row's measured points,
+ * anira_plan_info.measured_low_window and the five beside it): the largest sum of the
+ * estimates over the windows a call forms from at most R - 1 + ceil(b) anchor elements,
+ * R the smallest anchor hop, over the block's period, which a call of short windows
+ * keeps below the largest window's time), against the resolved driver_ratio. An estimate
+ * at prepare, measured under that moment's load: below the limit a likelihood, above it
+ * a certainty. anira owns the thresholds, so every host applies the same rule; an
+ * offline render, which does not run against the clock, is never gated by it.
  */
 #ifdef __cplusplus
 typedef enum anira_rt_verdict : int32_t {

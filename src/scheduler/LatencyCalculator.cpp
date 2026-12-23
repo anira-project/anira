@@ -313,7 +313,8 @@ CallWindows most_call_time(const capi::CallAnchorHops& calls,
 /// lengths' estimates, most_call_time() over the elements it holds, (time) R / b; at `parallel`
 /// k of them (hybrid's driver share) the driver thread runs one window of each of ceil(r / k)
 /// batches, r the call's windows (capi::CallAnchorHops::most_windows), each at most the estimate's
-/// peak over the windows the call can run, the last ending `pickup` later, (ceil(r / k) peak +
+/// peak from the smallest window to the largest the call can hold (an upper bound of every legal
+/// window it runs), the last ending `pickup` later, (ceil(r / k) peak +
 /// pickup) R / b, in hop periods. A band of blocks (for_each_band) is bounded by its largest
 /// block's elements over its smallest block. The block that has it, in units of the grid, and its
 /// windows.
