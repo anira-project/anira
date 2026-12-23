@@ -3,6 +3,8 @@
 #include <anira/abi/export.h>
 #include <anira/abi/status.h>
 
+#include <cassert>
+
 #include "SessionElement.h"
 
 namespace anira {
@@ -23,10 +25,12 @@ ChunkMark::ChunkMark(const SessionElement& session) noexcept ANIRA_NONBLOCKING
 }
 
 ChunkMark::~ChunkMark() {
+    // Marks end in the reverse order they were made in: they live on the thread's stack.
+    assert(t_innermost_mark == this && "a chunk mark ended out of order");
     t_innermost_mark = m_outer;
 }
 
-bool ChunkMark::runs_chunk_of(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
+bool ChunkMark::runs_chunk_of(const anira_handler& handler) noexcept {
     for (const ChunkMark* mark = t_innermost_mark; mark != nullptr; mark = mark->m_outer) {
         if (mark->m_session.m_handler == &handler) { return true; }
     }

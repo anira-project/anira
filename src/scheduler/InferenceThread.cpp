@@ -492,6 +492,9 @@ bool InferenceThread::execute() {
     // Windows: the object's timer is the calling thread's for the call (see run_loop()).
     const detail::HighResolutionTimer::ThreadScope timer_scope(m_timer);
 #endif
+    // A host thread that pumps this call may never have run the loop: its first access to the
+    // chunk marks is made here, ahead of the job's mark (run_loop()).
+    ChunkMark::prime_this_thread();
     return run_next_job();
 }
 

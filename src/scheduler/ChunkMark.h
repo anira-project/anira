@@ -15,9 +15,9 @@
  * inside a chunk of the handler's session, it could wait for that very chunk (a removal of the
  * chunk's variant for its plan slot, a prepare or a destroy for the session's drain, any of them
  * behind a control entry of another thread that waits for the chunk), so it is refused instead,
- * whatever it names (#307). The driver
- * thread is not marked here: a driver-thread entry marks the handler itself (DriverEntry,
- * src/capi/hard.cpp), and a chunk it runs inline runs inside that entry.
+ * whatever it names (#307). The driver thread is not marked here: a driver-thread entry marks
+ * the handler itself (DriverEntry, src/capi/hard.cpp), and a chunk it runs inline runs inside
+ * that entry.
  *
  * The marks of a thread form a chain on its stack, the innermost first, each holding the one
  * outside it: one thread-local pointer to the innermost mark, set by the constructor and given
@@ -26,9 +26,11 @@
  * nothing is atomic and nothing waits: a mark is two stores of a thread-local pointer and a
  * query a walk of the chain. A first access to a library's thread-local storage may allocate on
  * some platforms (an Apple dynamic library's thread-local variables, a dlopen'ed library's on
- * glibc), so an inference thread's loop makes that first access before it takes a job
- * (prime_this_thread()); afterwards a mark allocates nothing. A host thread that pumps
- * InferenceThread::execute() itself makes it inside its first job.
+ * glibc), so a thread makes that first access before its first job (prime_this_thread():
+ * InferenceThread::run_loop before its loop, InferenceThread::execute before its dequeue), and a
+ * mark makes none. glibc may still update a thread's table of thread-local blocks once at its next
+ * access after the process loaded or unloaded another library with thread-local storage, as for
+ * every thread-local variable of a dynamically linked library.
  */
 
 #include <anira/abi/export.h>
@@ -59,18 +61,21 @@ public:
      * One of the thread's marks names a session made for the handler
      * (SessionElement::m_handler): its playing session, or the session an add builds for its
      * variant. A thread without a mark (a control thread, the driver thread) answers false at
-     * once. Reads the thread's own chain alone, never the handler.
+     * once. Reads the thread's own chain and the const handler of each marked session, never the
+     * handler. Not nonblocking: it runs on control threads, whose first access to the library's
+     * thread-local storage may allocate.
      *
      * @param handler The handler whose control entry asks
      */
-    static bool runs_chunk_of(const anira_handler& handler) noexcept ANIRA_NONBLOCKING;
+    static bool runs_chunk_of(const anira_handler& handler) noexcept;
 
     /**
      * @brief Makes the calling thread's first access to its chain, so that no mark makes it
      *
      * What a platform allocates for a thread at the first access to the library's thread-local
      * storage (an Apple dynamic library's, a dlopen'ed library's on glibc) it allocates here.
-     * InferenceThread::run_loop calls it before it takes a job.
+     * InferenceThread::run_loop calls it before its loop, InferenceThread::execute before its
+     * dequeue: one thread-local read.
      */
     static void prime_this_thread() noexcept;
 
