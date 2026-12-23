@@ -60,7 +60,8 @@ ANIRA_API void ANIRA_CALL anira_inference_thread_run_loop(anira_inference_thread
  * dequeue is allocation-free; the engine call and host callbacks may allocate and block.
  * A thread's first call may allocate what its platform allocates at a thread's first
  * access to the library's thread-local storage (an Apple dynamic library, a dlopen'ed
- * library on glibc); later calls do not.
+ * library on glibc); later calls do not, but on glibc one may once after the process
+ * loaded or unloaded another library with thread-local storage.
  * @param thread The object.
  * @return Nonzero when an inference was dispatched.
  * @par Thread contract

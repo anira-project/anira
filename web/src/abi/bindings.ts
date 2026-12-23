@@ -5087,7 +5087,8 @@ export class AniraBindings {
    * dequeue is allocation-free; the engine call and host callbacks may allocate and
    * block. A thread's first call may allocate what its platform allocates at a thread's
    * first access to the library's thread-local storage (an Apple dynamic library, a
-   * dlopen'ed library on glibc); later calls do not.
+   * dlopen'ed library on glibc); later calls do not, but on glibc one may once after the
+   * process loaded or unloaded another library with thread-local storage.
    *
    * @param thread The object.
    * @returns Nonzero when an inference was dispatched.
