@@ -713,15 +713,11 @@ TEST(AbiContext, TheThreadPoliciesThatCannotApplyAreRefused) {
          .m_normal_threads = 2,
          .m_realtime = std::optional<anira_thread_policy>(ANIRA_THREAD_POLICY_INIT),
          .m_refusal = "realtime_thread_policy is set for realtime_threads ANIRA_THREADS_SHARED"},
-        {.m_name = "the realtime fallback's nice not below the normal nice",
-         .m_realtime = with([](anira_thread_policy& p) { p.linux_nice = 5; }),
-         .m_refusal = "realtime_thread_policy.linux_nice 5 is not below "
-                      "normal_thread_policy.linux_nice 0"},
-        {.m_name = "a VERY_HIGH normal group beside a REALTIME one (both at nice -10 unless FIFO)",
+        {.m_name = "a linux_nice outside the order rule (the level alone counts, D16)",
+         .m_realtime = with([](anira_thread_policy& p) { p.linux_nice = 5; })},
+        {.m_name = "a VERY_HIGH normal group beside a REALTIME one",
          .m_normal =
-             with([](anira_thread_policy& p) { p.priority = ANIRA_THREAD_PRIORITY_VERY_HIGH; }),
-         .m_refusal = "realtime_thread_policy.linux_nice -10 is not below "
-                      "normal_thread_policy.linux_nice -10"},
+             with([](anira_thread_policy& p) { p.priority = ANIRA_THREAD_PRIORITY_VERY_HIGH; })},
         {.m_name = "the normal nice set above the realtime one",
          .m_realtime = with([](anira_thread_policy& p) { p.linux_nice = -15; }),
          .m_normal = with([](anira_thread_policy& p) {
@@ -777,6 +773,32 @@ TEST(AbiContext, TheThreadPoliciesThatCannotApplyAreRefused) {
         EXPECT_EQ(context, nullptr);
         EXPECT_NE(std::strstr(err.message, test_case.m_refusal), nullptr) << err.message;
     }
+}
+
+// NULL to a policy setter unsets the policy, as no idle wait set: a SHARED group then takes the
+// config, and the context file writes no key.
+TEST(AbiContext, ANullPolicyUnsetsIt) {
+    const Config config;
+    ASSERT_EQ(anira_context_config_set_realtime_threads(config.m_config, ANIRA_THREADS_SHARED),
+              ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_normal_threads(config.m_config, 2), ANIRA_OK);
+    const anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+    ASSERT_EQ(anira_context_config_set_realtime_thread_policy(config.m_config, &policy), ANIRA_OK);
+    anira_context* context = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_context_create(config.m_config, &context, &err), ANIRA_ERROR_CONFIG)
+        << "set, every field AUTO";
+    ASSERT_EQ(anira_context_config_set_realtime_thread_policy(config.m_config, nullptr), ANIRA_OK);
+    EXPECT_FALSE(config.m_config->m_realtime_thread_policy.has_value());
+    ASSERT_EQ(anira_context_create(config.m_config, &context, &err), ANIRA_OK) << err.message;
+    anira_context_destroy(context);
+    size_t length = 0;
+    ASSERT_EQ(anira_context_config_to_json(config.m_config, nullptr, 0, &length),
+              ANIRA_ERROR_BUFFER_TOO_SMALL);
+    std::string text(length + 1, '\0');
+    ASSERT_EQ(anira_context_config_to_json(config.m_config, text.data(), text.size(), &length),
+              ANIRA_OK);
+    EXPECT_EQ(text.find("thread_policy"), std::string::npos) << text;
 }
 
 // Each group's thread policy is the first context's, as its idle wait: a later context whose

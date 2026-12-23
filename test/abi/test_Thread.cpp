@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <tanh/core/threading/Thread.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -527,7 +528,7 @@ TEST(AbiThreadGroups, AGroupsThreadsCarryItsNameAndClass) {
 // The realtime threads' AUTO policy is REALTIME: SCHED_FIFO 4 where the user has rtprio rights
 // (#250: below JACK2's clients at 5), VERY_HIGH at nice -10 where not (tanh-lib's fallback, with
 // a Warning), and the nice they inherit where the nice is refused too. The prepare's Info record
-// says what they got and that the system refused the level asked for.
+// says what they got, and that the system did not grant the policy asked for where it did not.
 TEST(AbiThreadGroups, TheRealtimeThreadsRunAtFifo4OrTheirFallbackAndTheInfoRecordSaysSo) {
     ASSERT_TRUE(anira_test::fresh_core());
     anira_test::RecordCollector collector;
@@ -546,6 +547,7 @@ TEST(AbiThreadGroups, TheRealtimeThreadsRunAtFifo4OrTheirFallbackAndTheInfoRecor
             EXPECT_EQ(thread.m_rt_priority, 4);
         }
         expected = "2 started at RealTime (SCHED_FIFO 4)";
+        EXPECT_FALSE(collector.has("the system did not grant the policy asked for", "native"));
     } else {
         const int nice = nice_granted(-10, creator);
         for (const TaskClass& thread : realtime) {
@@ -562,6 +564,8 @@ TEST(AbiThreadGroups, TheRealtimeThreadsRunAtFifo4OrTheirFallbackAndTheInfoRecor
     EXPECT_TRUE(collector.has(expected.c_str(), "native")) << expected;
     EXPECT_TRUE(
         collector.has("under the policy RealTime (Linux: SCHED_FIFO 4, nice -10", "native"));
+    EXPECT_FALSE(collector.has("Apple's time constraint is the context's", "native"))
+        << "AUTO's constraint is anira's";
 }
 
 // A set SCHED_FIFO priority is what the realtime threads ask for, and get where the user may: the
@@ -572,6 +576,8 @@ TEST(AbiThreadGroups, ASetFifoPriorityIsWhatTheRealtimeThreadsAskFor) {
     anira_test::RecordCollector collector;
     anira_thread_policy fifo_3 = ANIRA_THREAD_POLICY_INIT;
     fifo_3.linux_fifo_priority = 3;
+    fifo_3.apple_computation_ms = 5.0;  // named in the record as the context's
+    fifo_3.apple_constraint_ms = 10.0;
     const anira_test::Context context(
         anira_test::Context::Groups{.m_realtime = 1U, .m_realtime_thread_policy = fifo_3},
         ANIRA_LOG_INFO);
@@ -585,6 +591,7 @@ TEST(AbiThreadGroups, ASetFifoPriorityIsWhatTheRealtimeThreadsAskFor) {
         EXPECT_EQ(thread.m_policy, SCHED_FIFO);
         EXPECT_EQ(thread.m_rt_priority, 3);
         EXPECT_TRUE(collector.has("1 started at RealTime (SCHED_FIFO 3)", "native"));
+        EXPECT_FALSE(collector.has("the system did not grant the policy asked for", "native"));
     } else {
         EXPECT_EQ(thread.m_policy, SCHED_OTHER) << "RealTime refused: its fallback";
         EXPECT_TRUE(collector.has("the system did not grant the policy asked for", "native"));
@@ -644,6 +651,8 @@ TEST(AbiThreadGroups, AGroupsThreadsApplyItsPolicy) {
             "normal threads: 2 started at Background (SCHED_IDLE), under the policy Background",
             "native"));
         EXPECT_FALSE(collector.has("realtime threads:", "native")) << "realtime SHARED: none";
+        EXPECT_FALSE(collector.has("the system did not grant the policy asked for", "native"))
+            << "SCHED_IDLE is granted to any thread";
     }
     {
         // A REALTIME host thread under a realtime SHARED runs the normal threads' work, and
@@ -662,6 +671,47 @@ TEST(AbiThreadGroups, AGroupsThreadsApplyItsPolicy) {
         ASSERT_EQ(host.size(), 1U);
         EXPECT_EQ(host.front().m_policy, SCHED_IDLE);
         anira_inference_thread_destroy(thread);
+    }
+}
+
+// The Info record compares what each thread got with what it asked for, the nice included: a
+// nice the user may not set leaves the thread at the one it inherits, which may lie in the band of
+// the level asked for (NORMAL at nice -5 without RLIMIT_NICE in a process at nice 0, LOW below the
+// process's nice in one at a positive nice), and the record says so; where the nice is granted, it
+// says nothing.
+TEST(AbiThreadGroups, TheInfoRecordSaysWhenTheNiceIsNotGranted) {
+    const TaskClass creator = this_thread_class();
+    anira_thread_policy normal_nice = ANIRA_THREAD_POLICY_INIT;
+    normal_nice.priority = ANIRA_THREAD_PRIORITY_NORMAL;
+    normal_nice.linux_nice = -5;
+    anira_thread_policy low_nice = ANIRA_THREAD_POLICY_INIT;
+    low_nice.priority = ANIRA_THREAD_PRIORITY_LOW;
+    low_nice.linux_nice = std::max(creator.m_nice - 1, -20);
+    anira_thread_policy low = ANIRA_THREAD_POLICY_INIT;
+    low.priority = ANIRA_THREAD_PRIORITY_LOW;
+    anira_thread_policy background = ANIRA_THREAD_POLICY_INIT;
+    background.priority = ANIRA_THREAD_PRIORITY_BACKGROUND;
+    for (const auto& [realtime, normal] :
+         {std::pair{normal_nice, low}, std::pair{low_nice, background}}) {
+        SCOPED_TRACE("linux_nice " + std::to_string(realtime.linux_nice));
+        ASSERT_TRUE(anira_test::fresh_core());
+        ASSERT_EQ(count_settled("anira-realtime", 0U), 0U);
+        anira_test::RecordCollector collector;
+        const anira_test::Context context(
+            anira_test::Context::Groups{.m_realtime = 1U,
+                                        .m_realtime_thread_policy = realtime,
+                                        .m_normal_thread_policy = normal},
+            ANIRA_LOG_INFO);
+        anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
+            << handler.m_err.message;
+        ASSERT_EQ(count_settled("anira-realtime", 1U), 1U);
+        const bool reachable = nice_reachable(realtime.linux_nice);
+        EXPECT_EQ(threads_named("anira-realtime").front().m_nice,
+                  reachable ? realtime.linux_nice : creator.m_nice);
+        EXPECT_TRUE(collector.has("realtime threads: 1 started at", "native"));
+        EXPECT_EQ(collector.has("the system did not grant the policy asked for", "native"),
+                  !reachable);
     }
 }
 
