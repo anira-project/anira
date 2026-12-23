@@ -302,7 +302,7 @@ Where inference runs
     pinned.execution = ANIRA_EXECUTION_WORKER;  // on the inference threads, whatever is promised
 
     anira::Hard shared{.host_block_min = 2048, .host_block_max = 2048, .host_rate = 48000};
-    shared.execution = ANIRA_EXECUTION_HYBRID;  // inline, a call's hops shared with the inference threads
+    shared.execution = ANIRA_EXECUTION_HYBRID;  // inline, a call's inferences shared with the inference threads
 
 The **execution** (``execution``, ``hard_execution``; ``"execution"`` in the file,
 ``anira_contract_hard_set_execution``) says where a handler's inferences run. It is the handler's,

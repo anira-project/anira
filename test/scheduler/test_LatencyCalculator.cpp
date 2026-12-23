@@ -163,6 +163,12 @@ TEST(LatencyCalculatorArithmetic, ALatencyInSamplesReducesBeforeItMultiplies) {
                          {1, static_cast<size_t>(uint64_t{1} << 40)})),
                      std::invalid_argument);
     }
+    // The largest a ring counts is still taken, alone and as a product: hops 3 and 1 at 2^32 - 1
+    // and 0 samples meet at (2^32 - 1) / 3 steps, 2^32 - 1 samples of the first.
+    constexpr unsigned int k_most = std::numeric_limits<unsigned int>::max();
+    EXPECT_EQ(LatencyCalculator::sync_latencies({k_most}, {1}), std::vector<unsigned int>{k_most});
+    EXPECT_EQ(LatencyCalculator::sync_latencies({k_most, 0U}, {3, 1}),
+              (std::vector<unsigned int>{k_most, k_most / 3}));
 }
 
 TEST(LatencyCalculatorArithmetic, RationalizeRecoversSmallDenominators) {
