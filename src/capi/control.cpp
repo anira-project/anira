@@ -47,6 +47,7 @@
 #include "../engines/Adapters.h"
 #include "../engines/DescriptorAdapter.h"
 #include "../platform/memory_probe.h"
+#include "../scheduler/ChunkMark.h"
 #include "../scheduler/Core.h"
 #include "../scheduler/FigureKey.h"
 #include "../scheduler/HardStream.h"
@@ -131,6 +132,14 @@ bool holds_control(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
 bool inside_driver_entry(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
     return handler.m_driver_entry_thread.load(std::memory_order_relaxed) ==
            anira::detail::this_thread_identity();
+}
+
+// Whether the calling thread is an inference thread running a chunk of a session of the handler
+// (ChunkMark), which it is when it runs a processor's inference hook or an engine's call there.
+// A walk of the thread's own marks: neither the handler nor its session is read, so the answer
+// holds whatever another thread's control entry does to the handler meanwhile.
+bool inside_chunk(const anira_handler& handler) noexcept ANIRA_NONBLOCKING {
+    return anira::ChunkMark::runs_chunk_of(handler);
 }
 
 // ==== the slots ===============================================================================
@@ -3299,6 +3308,7 @@ BuildOutcome build_handler(anira_handler& handler,
     anira::capi::ProcessorRunner* const processor_runner = handler.m_pp.get();
     const auto make_session = [&handler, &bounds, &prepared, &prepared_hard] {
         return std::make_unique<anira::InferenceManager>(
+            handler,
             *handler.m_pp,
             bounds,
             prepared,
@@ -3676,7 +3686,10 @@ private:
 // same handler (a processor's phase or hook, or the miss callback, which that entry runs on the
 // driver thread, inside its call under inline execution): a removal would wait for the slot of
 // the plan table this very thread holds, and a prepare or a destroy would tear down what the
-// entry runs on.
+// entry runs on. And so is one called on an inference thread while it runs a chunk of a session
+// of the same handler (a processor's inference hook, an engine's call): every one of them would
+// wait for that chunk, a removal for its plan slot, a prepare for the session's drain, and so
+// would its turn behind a control entry of another thread that waits for the chunk (#307).
 void refuse_inside_control(const anira_handler& handler, const char* entry) {
     if (inside_driver_entry(handler)) {
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
@@ -3685,6 +3698,14 @@ void refuse_inside_control(const anira_handler& handler, const char* entry) {
                               "processor's phase or hook, or the miss callback, which run on the "
                               "driver thread inside its call); a control entry runs on a control "
                               "thread, beside the stream");
+    }
+    if (inside_chunk(handler)) {
+        throw StatusError(ANIRA_ERROR_INVALID_STATE,
+                          std::string(entry) +
+                              ": called on an inference thread inside a chunk of the same "
+                              "handler's session (a processor's inference hook, or an engine's "
+                              "call, which run there inside the chunk), which the call would wait "
+                              "for; a control entry runs on a control thread, beside the stream");
     }
     if (!holds_control(handler)) { return; }
     throw StatusError(ANIRA_ERROR_INVALID_STATE,
@@ -4141,7 +4162,8 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
     const auto make_session = [&] {
         std::vector<anira::engine::PlanRequest> requests;
         append_plan_requests(handler, variant, handler.m_variant_derived[variant], hard, requests);
-        return std::make_unique<anira::InferenceManager>(build.m_runner,
+        return std::make_unique<anira::InferenceManager>(handler,
+                                                         build.m_runner,
                                                          bounds,
                                                          handler.m_derived,
                                                          hard,
@@ -5114,8 +5136,9 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
     // which a control entry on another thread holds until it is done; given back before the
     // handler, and the lock with it, is deleted. A destroy from inside a callback of a control
     // entry of this handler, or from inside one of its driver-thread entries (a processor's
-    // phase or hook, the miss callback), would free the handler under that entry: it does
-    // nothing, and says so (the entry has no status to return).
+    // phase or hook, the miss callback), would free the handler under that entry, and one on an
+    // inference thread inside a chunk of the handler's session would wait for that chunk in the
+    // session's drain: it does nothing, and says so (the entry has no status to return).
     if (holds_control(*handler)) {
         ANIRA_LOG_ERROR(anira::log_group::k_capi,
                         "anira_handler_destroy: called from inside a callback of a control entry "
@@ -5127,6 +5150,13 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
                         "anira_handler_destroy: called from inside a driver-thread entry of the "
                         "same handler (a processor's phase or hook, or the miss callback); "
                         "nothing is destroyed");
+        return;
+    }
+    if (inside_chunk(*handler)) {
+        ANIRA_LOG_ERROR(anira::log_group::k_capi,
+                        "anira_handler_destroy: called on an inference thread inside a chunk of "
+                        "the same handler's session (a processor's inference hook, or an "
+                        "engine's call), which the destroy would wait for; nothing is destroyed");
         return;
     }
     {

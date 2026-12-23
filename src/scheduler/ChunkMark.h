@@ -1,0 +1,83 @@
+#ifndef ANIRA_SCHEDULER_CHUNKMARK_H
+#define ANIRA_SCHEDULER_CHUNKMARK_H
+
+/**
+ * @file ChunkMark.h
+ * @brief Whether the calling thread runs a chunk of a handler's session: the mark an inference
+ * thread makes around each job, which refuses a control entry of that handler called from inside
+ *
+ * An inference thread runs every job of a session inside a ChunkMark of the session
+ * (InferenceThread::process_job, and serve_ticket for a hybrid chunk it took): the processor's
+ * inference hooks and the engine call of the chunk run inside it, and so does whatever a later
+ * job kind runs there for the session. A control entry of a handler (anira_handler_prepare,
+ * anira_handler_add_variant, anira_handler_remove_variant, anira_handler_destroy) asks
+ * runs_chunk_of() before it takes the handler's control lock: called on an inference thread
+ * inside a chunk of the handler's session, it would wait for that very chunk (a removal for the
+ * chunk's plan slot, a prepare or a destroy for the session's drain, either one behind a control
+ * entry of another thread that waits for the chunk), so it is refused instead (#307). The driver
+ * thread is not marked here: a driver-thread entry marks the handler itself (DriverEntry,
+ * src/capi/hard.cpp), and a chunk it runs inline runs inside that entry.
+ *
+ * The marks of a thread form a chain on its stack, the innermost first, each holding the one
+ * outside it: one thread-local pointer to the innermost mark, set by the constructor and given
+ * back to the outer one by the destructor. Only the thread itself reads or writes its chain, and
+ * a mark's session lives as long as the mark (the job that holds the mark holds the session), so
+ * nothing is atomic and nothing waits: a mark is two stores of a thread-local pointer and a
+ * query a walk of the chain. A first access to a library's thread-local storage may allocate on
+ * some platforms (an Apple dynamic library's thread-local variables, a dlopen'ed library's on
+ * glibc), so an inference thread's loop makes that first access before it takes a job
+ * (prime_this_thread()); afterwards a mark allocates nothing. A host thread that pumps
+ * InferenceThread::execute() itself makes it inside its first job.
+ */
+
+#include <anira/abi/export.h>
+#include <anira/abi/status.h>
+
+namespace anira {
+
+class SessionElement;
+
+/**
+ * @brief The mark of the calling thread while it runs a chunk of a session: made by the thread
+ * that runs the job, on its stack, for the length of the job's work on the session
+ */
+class ChunkMark {
+public:
+    /// Marks the calling thread as running a chunk of `session`, which outlives the mark.
+    explicit ChunkMark(const SessionElement& session) noexcept ANIRA_NONBLOCKING;
+    /// Gives the thread's chain back to the mark outside this one (none for the outermost).
+    ~ChunkMark();
+    ChunkMark(const ChunkMark&) = delete;
+    ChunkMark& operator=(const ChunkMark&) = delete;
+    ChunkMark(ChunkMark&&) = delete;
+    ChunkMark& operator=(ChunkMark&&) = delete;
+
+    /**
+     * @brief Whether the calling thread runs a chunk of a session of `handler`
+     *
+     * One of the thread's marks names a session made for the handler
+     * (SessionElement::m_handler): its playing session, or the session an add builds for its
+     * variant. A thread without a mark (a control thread, the driver thread) answers false at
+     * once. Reads the thread's own chain alone, never the handler.
+     *
+     * @param handler The handler whose control entry asks
+     */
+    static bool runs_chunk_of(const anira_handler& handler) noexcept ANIRA_NONBLOCKING;
+
+    /**
+     * @brief Makes the calling thread's first access to its chain, so that no mark makes it
+     *
+     * What a platform allocates for a thread at the first access to the library's thread-local
+     * storage (an Apple dynamic library's, a dlopen'ed library's on glibc) it allocates here.
+     * InferenceThread::run_loop calls it before it takes a job.
+     */
+    static void prime_this_thread() noexcept;
+
+private:
+    const SessionElement& m_session;
+    const ChunkMark* m_outer;  ///< the thread's innermost mark when this one was made; nullptr
+};
+
+}  // namespace anira
+
+#endif  // ANIRA_SCHEDULER_CHUNKMARK_H

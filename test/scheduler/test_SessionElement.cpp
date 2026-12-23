@@ -11,6 +11,7 @@
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
 #include "engines/DescriptorAdapter.h"
+#include "scheduler/ChunkMark.h"
 #include "scheduler/ChunkStorage.h"
 #include "scheduler/CompletionWord.h"
 #include "scheduler/Core.h"
@@ -918,7 +919,8 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
         .m_max_instances = 2};
 
     const std::shared_ptr<SessionElement> session =
-        Core::create_session(*prepared.m_pp,
+        Core::create_session(nullptr,
+                             *prepared.m_pp,
                              bounds,
                              prepared.m_derived,
                              nullptr,
@@ -1024,7 +1026,8 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
         .m_internal_latency = std::vector<size_t>(hard_session->num_outputs(), 0),
         .m_max_instances = ANIRA_INSTANCES_AUTO};
     const std::shared_ptr<SessionElement> session =
-        Core::create_session(*prepared.m_pp,
+        Core::create_session(nullptr,
+                             *prepared.m_pp,
                              bounds,
                              prepared.m_derived,
                              nullptr,
@@ -1081,4 +1084,48 @@ TEST(SessionWithoutHardStream, AStatefulOneRunsItsChunkOnItsOwnExecutor) {
 
     Core::release_session(session);
     EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// The mark of a thread that runs a chunk (#307, #319): a session names the C handler it was made
+// for, and ChunkMark::runs_chunk_of answers true for the handler of every session whose mark the
+// calling thread holds, the innermost and each one outside it, and false for any other handler
+// and on any other thread. A mark gives the chain back to the one outside it when it ends.
+TEST(ChunkMark, NamesTheHandlersWhoseSessionsTheThreadRunsAChunkOf) {
+    const anira_test::Context context(2);
+    anira_test::Handler first(context, anira_test::mono_stream_model());
+    anira_test::Handler second(context, anira_test::mono_stream_model());
+    ASSERT_EQ(first.prepare(anira_test::explicit_contract()), ANIRA_OK) << first.m_err.message;
+    ASSERT_EQ(second.prepare(anira_test::explicit_contract()), ANIRA_OK) << second.m_err.message;
+    const std::shared_ptr<SessionElement> first_session = anira_test::session_of(first.m_handler);
+    const std::shared_ptr<SessionElement> second_session = anira_test::session_of(second.m_handler);
+    ASSERT_NE(first_session, nullptr);
+    ASSERT_NE(second_session, nullptr);
+    EXPECT_EQ(first_session->m_handler, first.m_handler);
+    EXPECT_EQ(second_session->m_handler, second.m_handler);
+    const anira_handler& one = *first.m_handler;
+    const anira_handler& two = *second.m_handler;
+    // What another thread answers for `handler` meanwhile.
+    const auto elsewhere = [](const anira_handler& handler) {
+        bool marked = true;
+        std::thread([&marked, &handler] { marked = ChunkMark::runs_chunk_of(handler); }).join();
+        return marked;
+    };
+
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(one));
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(two));
+    {
+        const ChunkMark outer(*first_session);
+        EXPECT_TRUE(ChunkMark::runs_chunk_of(one));
+        EXPECT_FALSE(ChunkMark::runs_chunk_of(two));
+        EXPECT_FALSE(elsewhere(one)) << "another thread runs no chunk";
+        {
+            const ChunkMark inner(*second_session);
+            EXPECT_TRUE(ChunkMark::runs_chunk_of(two));
+            EXPECT_TRUE(ChunkMark::runs_chunk_of(one)) << "the outer mark is in the chain";
+        }
+        EXPECT_TRUE(ChunkMark::runs_chunk_of(one));
+        EXPECT_FALSE(ChunkMark::runs_chunk_of(two)) << "the inner mark gave the chain back";
+    }
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(one));
+    EXPECT_FALSE(ChunkMark::runs_chunk_of(two));
 }

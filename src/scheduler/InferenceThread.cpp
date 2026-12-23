@@ -17,6 +17,7 @@
 #include "../utils/Backoff.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "ChunkMark.h"
 #include "Core.h"
 #include "HardStream.h"
 #include "InstanceWaitList.h"
@@ -354,6 +355,9 @@ void InferenceThread::run_loop() {
     // (src/utils/HighResolutionTimer.h). The object made it; nothing here makes one.
     const detail::HighResolutionTimer::ThreadScope timer_scope(m_timer);
 #endif
+    // Whatever the platform allocates for this thread's chunk marks it allocates here, before the
+    // first job: every job runs inside one (process_job), and none may allocate.
+    ChunkMark::prime_this_thread();
     // Count this thread as inside its loop, and mark the exit on the object, on every
     // platform: natively the active count, everywhere what release_core_if_idle() and
     // (on WebAssembly) the destroy of a user-driven thread consult.
@@ -724,6 +728,9 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
                     return static_cast<const InferenceThread*>(thread)->should_exit();
                 },
             .m_context = this};
+        // The chunk's inference runs inside this thread's mark of the session, as a job's does
+        // (process_job); the ticket's guard holds the session beyond it.
+        const ChunkMark mark(*session);
         Core::run_inference(session, chunk, chunk_slot, instance, stop);
     }
     chunk.m_completion.complete();
@@ -818,6 +825,11 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
     const std::shared_ptr<SessionElement>& session = job.m_session;
     const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct =
         job.m_thread_safe_struct;
+    // This thread runs a chunk of the session from here: a control entry of the session's handler
+    // called inside it (from a processor's inference hook, an engine's call) is refused instead of
+    // waiting for the chunk (ChunkMark). Declared behind the guard, so it ends before the guard
+    // drops the job's hold on the session.
+    const ChunkMark mark(*session);
 
     // Whether the struct's done signal was published: a struct is signalled exactly once,
     // whatever path it takes (a second signal would let a later try_acquire succeed for a
