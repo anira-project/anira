@@ -98,10 +98,10 @@ In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``
 - **Refused** at ``anira_context_create`` and in a context file, with ``ANIRA_ERROR_CONFIG`` naming
   the settings: both groups ``ANIRA_THREADS_SHARED`` (no thread at all; ``0`` and ``0`` is how a
   host brings every thread), and an idle wait or a thread policy set for a ``SHARED`` group (no
-  thread of its own waits or takes it). On WebAssembly, where the normal group's ``ANIRA_THREADS_AUTO`` is ``SHARED``, a realtime
-  ``SHARED`` needs a normal count, and an idle wait or a thread policy set for the normal threads
-  under their ``ANIRA_THREADS_AUTO`` is accepted and without effect (one context file serves both
-  targets).
+  thread of its own waits or takes it). On WebAssembly, where the normal group's
+  ``ANIRA_THREADS_AUTO`` is ``SHARED``, a realtime ``SHARED`` needs a normal count, and an idle wait
+  or a thread policy set for the normal threads under their ``ANIRA_THREADS_AUTO`` is accepted and
+  without effect (one context file serves both targets).
 - **A realtime** ``SHARED`` suits a host that may not hold real-time threads (a container without
   the right to them, an offline tool): every Hard handler's work runs on the normal threads, which
   the kernel schedules as any other thread, while its latency is sized with the pickup margin of the
@@ -206,23 +206,34 @@ fallback; ``apple_relative_priority`` (-15 to 0) refines the QoS class of a leve
   without effect, and refused where they are refused natively.
 
 ``anira_context_create`` and the context file refuse a policy with ``ANIRA_ERROR_CONFIG`` naming
-the field, the same on every platform, so a context file fails the same everywhere: a value out of
-its range (``linux_fifo_priority`` 1 to 99, 0 for the default; ``apple_computation_ms`` 0.05 to
-50 ms and ``apple_constraint_ms`` at least the computation, 0 for the default; ``apple_period_ms``
-0 or more), a field the level does not read (the ``linux_fifo_priority`` and Apple times of
-``REALTIME`` on another level, ``apple_relative_priority`` on ``REALTIME``), a realtime level not
-strictly above the normal level (so the kernel interrupts background work for realtime work),
-unless a group is ``ANIRA_THREADS_SHARED``, and a policy on a group set to
-``ANIRA_THREADS_SHARED`` (as its idle wait; accepted and without effect where the normal threads
-are SHARED by their ``ANIRA_THREADS_AUTO``, WebAssembly). The first context's policies hold while
-the core has users; a later context whose resolved policy differs logs ``thread policy mismatch``,
+the field, the same on every platform, so a context file fails the same everywhere:
+
+- a value out of its range: ``linux_fifo_priority`` 1 to 99 (0 for the default), ``linux_nice``
+  -20 to 19, ``apple_computation_ms`` 0.05 to 50 ms and ``apple_constraint_ms`` from the
+  computation to 4294 ms (0 for the defaults), ``apple_period_ms`` 0 to 4294 ms (the longest the
+  kernel's fields hold), ``apple_relative_priority`` -15 to 0;
+- a field the level does not read: the ``linux_fifo_priority`` and Apple times of ``REALTIME`` on
+  another level, ``apple_relative_priority`` on ``REALTIME``;
+- the realtime threads not strictly above the normal threads, unless a group is
+  ``ANIRA_THREADS_SHARED``, so the kernel interrupts background work for realtime work: their
+  level, and their nice (each level's own when left AUTO, ``REALTIME``'s its fallback's, -10), so a
+  realtime ``REALTIME`` beside a normal ``VERY_HIGH`` is refused (without ``rtprio`` both would
+  run at nice -10);
+- a policy set on a group set to ``ANIRA_THREADS_SHARED``, one of every field AUTO included, as an
+  idle wait set there (accepted and without effect where the normal threads are SHARED by their
+  ``ANIRA_THREADS_AUTO``, WebAssembly).
+
+The first context's policies hold while the core has users; a later context whose policy differs,
+once resolved (a level's own nice spelled out is no difference), logs ``thread policy mismatch``,
 naming the fields.
 
 What the threads got is the prepare's Info record, one per group and start, from what each thread
 read back once it applied its policy, for example ``realtime threads: 2 started at RealTime
-(SCHED_FIFO 4), under the policy RealTime (Linux: SCHED_FIFO 4; Apple: computation 7.5 ms,
-constraint 15 ms, period 0 ms)``, or without ``rtprio`` rights ``realtime threads: 2 started at
-VeryHigh (SCHED_OTHER, nice -10), under the policy ...; the system refused the level asked for``.
+(SCHED_FIFO 4), under the policy RealTime (Linux: SCHED_FIFO 4, nice -10; Apple: computation
+7.5 ms, constraint 15 ms, period 0 ms)``, or without ``rtprio`` rights ``realtime threads: 2
+started at VeryHigh (SCHED_OTHER, nice -10), under the policy ...; the system did not grant the
+policy asked for``. A time constraint the context set is named so (``Apple's time constraint is the
+context's, not anira's default``).
 
 On macOS and iOS the kernel has a fail-safe: a real-time thread that runs for about a second
 without blocking is demoted to the timeshare band for about two seconds. Both wait strategies block
