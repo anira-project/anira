@@ -79,21 +79,22 @@ size_t call_extents(const TensorInfo& slot,
     const size_t elements = anira_tensor_num_elements(&call);
     if (elements == 0) { return 0; }
     if (const std::optional<size_t> data_dependent = slot.data_dependent_axis()) {
-        // The capacity on the data-dependent axis is the call's count over the product of the
-        // other extents, each the template's.
-        size_t others = 1;
+        // The call's own shape, at the engine's rank: the capacity on the data-dependent axis, a
+        // Time extent within the axis's range, every other extent the template's.
+        if (call.ndim != slot.m_dims.size() || call.ndim > ANIRA_MAX_RANK) { return 0; }
+        const bool time_varies = slot.m_time.has_value() && slot.time_varies();
         for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
-            if (axis == *data_dependent) { continue; }
-            const int64_t extent = slot.m_dims[axis];
-            if (extent <= 0 || static_cast<uint64_t>(extent) > SIZE_MAX ||
-                others > SIZE_MAX / static_cast<size_t>(extent)) {
-                return 0;
+            const int64_t extent = call.shape[axis];
+            bool fits = extent == slot.m_dims[axis];
+            if (axis == *data_dependent) {
+                fits = extent > 0;
+            } else if (time_varies && axis == slot.m_time->m_index) {
+                fits = extent >= std::max<int64_t>(slot.m_time->m_min, 1) &&
+                       extent <= slot.m_dims[axis];
             }
-            others *= static_cast<size_t>(extent);
+            if (!fits) { return 0; }
+            dims[axis] = extent;
         }
-        if (elements % others != 0) { return 0; }
-        std::ranges::copy(slot.m_dims, dims.begin());
-        dims[*data_dependent] = static_cast<int64_t>(elements / others);
         return elements;
     }
     // The template's element count, from its own extents (an unbounded or empty extent fits no
@@ -123,12 +124,30 @@ std::string call_extents_refusal(const char* engine,
                                  const TensorInfo& tensor,
                                  const anira_tensor& call) {
     const size_t elements = anira_tensor_num_elements(&call);
-    std::string extents;
-    for (const int64_t extent : tensor.m_dims) {
-        extents += extents.empty() ? "[" : ", ";
-        extents += std::to_string(extent);
+    const auto text_of = [](std::span<const int64_t> dims) {
+        std::string text;
+        for (const int64_t extent : dims) {
+            text += text.empty() ? "[" : ", ";
+            text += std::to_string(extent);
+        }
+        return text + "]";
+    };
+    const std::string extents = text_of(tensor.m_dims);
+    if (const std::optional<size_t> data_dependent = tensor.data_dependent_axis()) {
+        // Read by shape: the call's shape against the template's, the capacity's axis named.
+        std::string message =
+            std::string(engine) + ": " + side + " slot " + std::to_string(slot) + " carries " +
+            text_of(
+                std::span<const int64_t>(call.shape, std::min<size_t>(call.ndim, ANIRA_MAX_RANK))) +
+            ", which its extents " + extents + " do not give: the data-dependent axis " +
+            std::to_string(*data_dependent) +
+            " takes any capacity above 0, every other axis the template's extent";
+        if (tensor.m_time.has_value() && tensor.time_varies()) {
+            message += " (the Time axis " + std::to_string(tensor.m_time->m_index) + " from " +
+                       std::to_string(std::max<int64_t>(tensor.m_time->m_min, 1)) + " up)";
+        }
+        return message;
     }
-    extents += "]";
     std::string message = std::string(engine) + ": " + side + " slot " + std::to_string(slot) +
                           " carries " + std::to_string(elements) + " elements, which its extents " +
                           extents + " do not give";
@@ -144,11 +163,6 @@ std::string call_extents_refusal(const char* engine,
 }  // namespace
 
 CallSlot::Memory CallSlot::memory_of(const anira_tensor& call) {
-    const size_t elements = call_extents(*m_record, call, m_dims);
-    if (elements == 0) {
-        throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                          call_extents_refusal(m_engine, m_side, m_slot, *m_record, call));
-    }
     if (m_record->data_dependent_axis().has_value() &&
         call.ndim != static_cast<uint32_t>(m_record->m_dims.size())) {
         throw StatusError(
@@ -157,6 +171,11 @@ CallSlot::Memory CallSlot::memory_of(const anira_tensor& call) {
                 " has a data-dependent axis, so its "
                 "descriptor carries the engine's rank (" +
                 std::to_string(m_record->m_dims.size()) + "), not " + std::to_string(call.ndim));
+    }
+    const size_t elements = call_extents(*m_record, call, m_dims);
+    if (elements == 0) {
+        throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
+                          call_extents_refusal(m_engine, m_side, m_slot, *m_record, call));
     }
     void* data = host_packed(call, m_record->m_dtype, elements);
     if (data == nullptr) {
@@ -210,6 +229,19 @@ size_t CallSlot::deliver(const Memory& memory,
     const size_t bytes = elements * tensor_run::dtype_size(m_record->m_dtype);
     if (bytes > 0) { std::memcpy(memory.m_data, data, bytes); }
     descriptor.shape[axis] = produced[axis];
+    // Explicit row-major strides (host_packed takes them) follow the produced shape, so the
+    // descriptor describes the packed block at the front; all-zero ones say packed already.
+    bool explicit_strides = false;
+    for (uint32_t d = 0; d < descriptor.ndim; ++d) {
+        explicit_strides = explicit_strides || descriptor.strides[d] != 0;
+    }
+    if (explicit_strides) {
+        int64_t stride = 1;
+        for (uint32_t d = descriptor.ndim; d-- > 0;) {
+            descriptor.strides[d] = stride;
+            stride *= descriptor.shape[d];
+        }
+    }
     return bytes;
 }
 

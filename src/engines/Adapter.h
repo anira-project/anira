@@ -99,7 +99,7 @@ struct TensorInfo {
 
     /// The axis whose extent the model decides (ANIRA_DATA_DEPENDENT in m_dims, D4): an output's,
     /// at most one; none for every other tensor. A call's extent on it is the destination's
-    /// capacity, every other extent the template's (call_extents).
+    /// capacity (call_extents).
     std::optional<size_t> data_dependent_axis() const noexcept;
 
     bool operator==(const TensorInfo& other) const = default;
@@ -117,8 +117,10 @@ struct TensorInfo {
 /// Time extent outside the axis's range, a count the other extents do not divide) and for a
 /// template without an element count (template_elements: an extent that is not positive, or a
 /// product past a size_t). A slot with a data-dependent axis (TensorInfo::data_dependent_axis)
-/// takes any call whose count the product of its other extents divides: its extent there is the
-/// capacity, every other the template's.
+/// reads the call's own shape instead, which is in the engine's order and rank (the produced
+/// extent is written back into it, CallSlot::deliver): any positive extent on that axis, the
+/// destination's capacity; on a Time axis that varies, an extent within its range; on every
+/// other axis the template's. A call of another rank fits none.
 size_t call_extents(const TensorInfo& slot,
                     const anira_tensor& call,
                     std::span<int64_t> dims) noexcept;
@@ -152,8 +154,9 @@ public:
     /// the call's element count and what the slot takes: the template's extents and, for a Time
     /// axis that varies, the range of its extent); that failure path allocates, taking a call does
     /// not. (The slot's binding to the engine's tensor is load's; this is the call's memory.) A
-    /// data-dependent output's descriptor carries the engine's rank, the record's (it takes the
-    /// produced extent back, deliver), else it is refused the same way.
+    /// data-dependent output's descriptor carries the engine's rank and order, the record's (it
+    /// takes the produced extent back, deliver), and is refused the same way, naming the rank,
+    /// where it does not.
     Memory memory_of(const anira_tensor& call);
 
     /// Delivers what the runtime produced on a data-dependent output (D4): `produced`, the
@@ -162,8 +165,10 @@ public:
     /// anira::StatusError(ANIRA_ERROR_ENGINE); past the capacity (the call's extent there) it is
     /// anira::StatusError(ANIRA_ERROR_CAPACITY) naming the engine, the slot, the produced extent
     /// and the capacity, and nothing is copied (nothing truncated). Else the produced elements go
-    /// into the front of the memory, the rest of it untouched, and the produced extent into
-    /// `descriptor`'s shape on that axis, where the caller reads it. Returns the bytes copied.
+    /// into the front of the memory, packed in the produced shape, the rest of it untouched, and
+    /// the produced extent into `descriptor`'s shape on that axis, where the caller reads it
+    /// (explicit row-major strides are rewritten for the produced shape, so the descriptor
+    /// describes the front block). Returns the bytes copied.
     size_t deliver(const Memory& memory,
                    std::span<const int64_t> produced,
                    const void* data,

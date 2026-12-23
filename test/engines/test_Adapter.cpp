@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1209,8 +1210,9 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
 }
 
 // An output whose extent the model decides (ANIRA_DATA_DEPENDENT on one axis, D4): the record
-// names the axis, has no template count, and takes any call the other extents divide, its
-// extent on that axis the capacity.
+// names the axis, has no template count, and reads a call's own shape at the engine's rank: any
+// positive extent on that axis (the capacity), a Time extent within its range, every other extent
+// the template's.
 TEST(Adapter, ADataDependentSlotTakesACallsCapacity) {
     anira::engine::TensorInfo slot;
     slot.m_dims = {2, ANIRA_DATA_DEPENDENT};
@@ -1219,17 +1221,31 @@ TEST(Adapter, ADataDependentSlotTakesACallsCapacity) {
     EXPECT_EQ(slot.template_elements(), 0U);
     std::array<int64_t, 2> dims{};
     std::array<int64_t, 8> memory{};
-    const std::array<int64_t, 2> eight{2, 4};
-    anira_tensor call;
-    anira_tensor_init_host(&call, memory.data(), ANIRA_DTYPE_I64, 2, eight.data());
-    EXPECT_EQ(anira::engine::call_extents(slot, call, dims), 8U);
+    const auto fit = [&](std::span<const int64_t> shape) {
+        anira_tensor call;
+        anira_tensor_init_host(&call,
+                               memory.data(),
+                               ANIRA_DTYPE_I64,
+                               static_cast<uint32_t>(shape.size()),
+                               shape.data());
+        return anira::engine::call_extents(slot, call, dims);
+    };
+    EXPECT_EQ(fit(std::array<int64_t, 2>{2, 4}), 8U);
     EXPECT_EQ(dims, (std::array<int64_t, 2>{2, 4}));
-    const std::array<int64_t, 1> seven{7};
-    anira_tensor_init_host(&call, memory.data(), ANIRA_DTYPE_I64, 1, seven.data());
-    EXPECT_EQ(anira::engine::call_extents(slot, call, dims), 0U) << "2 does not divide 7";
+    EXPECT_EQ(fit(std::array<int64_t, 2>{1, 8}), 0U) << "axis 0 is the template's 2";
+    EXPECT_EQ(fit(std::array<int64_t, 1>{8}), 0U) << "another rank";
+    EXPECT_EQ(fit(std::array<int64_t, 2>{2, 0}), 0U) << "no capacity";
     anira::engine::TensorInfo other;
     other.m_dims = {2, 4};
     EXPECT_FALSE(other.data_dependent_axis().has_value());
+
+    // [T, N]: the job sets T (from 4 to 16), the model decides N.
+    slot.m_dims = {16, ANIRA_DATA_DEPENDENT};
+    slot.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 0, .m_min = 4};
+    EXPECT_EQ(fit(std::array<int64_t, 2>{8, 1}), 8U);
+    EXPECT_EQ(dims, (std::array<int64_t, 2>{8, 1}));
+    EXPECT_EQ(fit(std::array<int64_t, 2>{2, 4}), 0U) << "a Time extent below 4";
+    EXPECT_EQ(fit(std::array<int64_t, 2>{17, 1}), 0U) << "a Time extent above 16";
 }
 
 // CallSlot takes a data-dependent output's descriptor at the engine's rank alone, and delivers
@@ -1276,6 +1292,32 @@ TEST(Adapter, ACallSlotDeliversADataDependentOutputWithinItsCapacity) {
     EXPECT_EQ(slot.deliver(taken, three, produced_data.data(), descriptor), 3 * sizeof(int64_t));
     EXPECT_EQ(memory, (std::array<int64_t, 4>{10, 11, 12, k_guard}));
     EXPECT_EQ(descriptor.shape[1], 3);
+}
+
+// The produced tensor lands packed at the front of the memory when the data-dependent axis is not
+// the outermost one that varies ([2, N]: both rows, one after the other), and a descriptor with
+// explicit row-major strides gets the produced shape's, so it describes that block.
+TEST(Adapter, ACallSlotDeliversAPackedBlockAndItsStrides) {
+    anira::engine::TensorInfo record;
+    record.m_dims = {2, ANIRA_DATA_DEPENDENT};
+    record.m_dtype = ANIRA_DTYPE_F32;
+    anira::engine::CallSlot slot(record, "test", "output", 0);
+    std::array<float, 8> memory{};
+    memory.fill(-1.0F);
+    const std::array<int64_t, 2> capacity{2, 4};
+    anira_tensor descriptor;
+    anira_tensor_init_host(&descriptor, memory.data(), ANIRA_DTYPE_F32, 2, capacity.data());
+    descriptor.strides[0] = 4;
+    descriptor.strides[1] = 1;
+    const anira::engine::CallSlot::Memory taken = slot.memory_of(descriptor);
+    const std::array<float, 6> produced_data{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+    const std::array<int64_t, 2> produced{2, 3};
+    EXPECT_EQ(slot.deliver(taken, produced, produced_data.data(), descriptor), 6 * sizeof(float));
+    EXPECT_EQ(memory, (std::array<float, 8>{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, -1.0F, -1.0F}));
+    EXPECT_EQ(descriptor.shape[0], 2);
+    EXPECT_EQ(descriptor.shape[1], 3);
+    EXPECT_EQ(descriptor.strides[0], 3);
+    EXPECT_EQ(descriptor.strides[1], 1);
 }
 
 // The bound rule takes an output's data-dependent axis (a capacity per call, no template
