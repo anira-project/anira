@@ -258,7 +258,8 @@ State, instances, anchor
   (:ref:`usage-host-blocks`) and an Async contract's ``window_max`` count in its elements, and
   every other tensor's time ratio is stated against it. The default is the first Streamed input,
   else the first Streamed output (a generator), else the first Buffer input with a Time axis; a
-  model with none of them (an image model) has no anchor and runs under an Async contract alone.
+  model with none of them (an image model) has no anchor and runs under an Async contract alone;
+  a time ratio in such a model is ``ANIRA_ERROR_CONFIG``, naming the tensor (name its anchor).
   Name one when the host's stream is another tensor: a decoder of latent frames anchors on its
   audio output, an encoder-decoder under Async on its target. Under an Async contract the anchor
   may be a Buffer tensor with a Time axis; under a Hard contract it is a Streamed tensor, which

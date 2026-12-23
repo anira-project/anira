@@ -397,7 +397,8 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window_quantum(anira_ten
  * hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a
  * ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec
  * without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
- * ratio: ANIRA_ERROR_CONFIG, naming the tensor.
+ * ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG,
+ * naming the tensor.
  * @param spec The spec.
  * @param num This tensor advances num elements ...
  * @param den ... per den anchor elements; (0, 0) = derive (default): a fixed window's ratio
