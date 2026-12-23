@@ -863,11 +863,22 @@ TEST(OneSidedStreamingPrepareStandalone, InvalidReferenceIsRefused) {
     // A name that is no tensor, both directions.
     EXPECT_EQ(create_status(anchored_at(generator_twin_model(), "in5")), ANIRA_ERROR_CONFIG);
     EXPECT_EQ(create_status(anchored_at(generator_twin_model(), "out5")), ANIRA_ERROR_CONFIG);
-    // No streamable tensor anywhere.
-    EXPECT_EQ(create_status(anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}},
-                                                     {{.m_elements = 1, .m_hop = 0}},
-                                                     2)),
-              ANIRA_ERROR_CONFIG);
+    // No streamable tensor anywhere: a model only an Async contract runs (#318), which create
+    // takes and a Hard prepare refuses, naming the missing stream.
+    const anira::ModelConfig scalars = anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}},
+                                                                {{.m_elements = 1, .m_hop = 0}},
+                                                                2);
+    EXPECT_EQ(create_status(scalars), ANIRA_OK);
+    const anira_test::Context context(2);
+    anira_test::Handler handler(context, scalars);
+    ASSERT_NE(handler.m_handler, nullptr) << handler.m_err.message;
+    const anira::ContractHandle contract(anira::Hard{.host_block_min = 2048,
+                                                     .host_block_max = 2048,
+                                                     .host_rate = 48000,
+                                                     .budget = std::chrono::milliseconds(1)});
+    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_CONFIG);
+    EXPECT_NE(std::string(handler.m_err.message).find("no Streamed tensor"), std::string::npos)
+        << handler.m_err.message;
 }
 
 // The contract-neutral part of a session on its own (#315): the core builds and prepares a
