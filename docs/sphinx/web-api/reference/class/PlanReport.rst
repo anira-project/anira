@@ -26,7 +26,11 @@ model's reused figure, an estimate for a variant added at run time, or none;
 ``anira_execution``: worker or inline, the handler's, as
 :js:meth:`InferenceHandler.getExecution` answers it; :ref:`web-inline`), and the pickup margin its
 latency is sized with (``pickupMarginMs``: an idle Worker's worst pickup for a worker plan, 0 for an
-inline one; :ref:`usage-pickup-margin`).
+inline one; :ref:`usage-pickup-margin`), and the window lengths the warm-up measured with its figure
+at each (``measuredLowWindow``, ``measuredMidWindow``, ``measuredHighWindow`` and
+``measuredLowMs``, ``measuredMidMs``, ``measuredHighMs``: a fixed window's one window as both ends,
+a flexible window's smallest, middle and largest, from which every window's time is estimated;
+:ref:`usage-flexible-windows`).
 
 .. js:autoclass:: PlanReport.PlanReport
    :short-name:

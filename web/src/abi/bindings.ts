@@ -6277,54 +6277,59 @@ export class AniraBindings {
    * unprepare is not called for a refused prepare). Then the contract's warm-up pass,
    * unless the warm-up is ANIRA_WARMUP_NONE or FIXED 0: ordinary inferences of every plan
    * of every variant through the session on the inference threads, each timed on its
-   * thread (anira_warmup_mode); under a MEASURED budget each plan's row takes its figure
-   * and the session the slowest, so a switch to any variant runs within the latency the
-   * handler reports. The core keeps what every pass measured as the model's figure (the
-   * pooled model, a model given as bytes by a content hash of its bytes whoever owns
-   * them, a registered engine's id, anira.v2.custom's engine object, and the processor's
-   * inference hooks: anira_processor_desc.id), under either budget kind, for as long as
-   * its state lives: a plan whose model has a figure at least as thorough as the
-   * contract's warm-up (UNTIL_STABLE answers every warm-up, FIXED n a FIXED m <= n) runs
-   * no pass and reports ANIRA_WARMUP_OUTCOME_REUSED with that measurement's counts and
-   * times, so identical handlers report identical latency, and a prepare whose every plan
-   * reuses its figure sizes the session once and needs no running inference thread; two
-   * prepares of one model on two threads measure it once. ANIRA_WARMUP_NONE neither
-   * measures nor reads the figure. The warm-up pass also measures the inference time; a
-   * measured budget is the maximum of its last four inferences; under an explicit budget
-   * the timings are only reported. The session is then sized again for the budget, which
-   * drains it, starts the stream over (a new generation: every exclusive engine is reset
-   * at the stream's first inference) and zeroes every declared State pair, so nothing of
-   * the pass reaches the stream; when that changes the entry count, the registered
-   * engines and the processor are unprepared and prepared again with the final record.
-   * Each plan row then carries what the pass measured and the plan's real-time factor and
-   * verdict (anira_plan_info.warmup_outcome, measured_ms, rt_factor, rt_verdict), and
-   * what the processor's two inference hooks took of the inference time, each hook's own
-   * call timed inside its inference (before_inference_ms, after_inference_ms,
-   * hook_source; a reused figure brings the hook times it was measured with). Last it
-   * logs the measurement (one record per plan of the group anira.capi, at Warning for a
-   * marginal or not real-time plan, a pass that did not settle and an explicit budget
-   * below its measurement, then one record for the session: its budget, the worst
-   * verdict, the latency and the entries, at Warning when the pool cannot keep up), the
-   * report (Info records: the counts and the selected plan, then one record per plan, per
-   * slot and per consumed extension) and re-arms the real-time latches, logging the count
-   * of failures suppressed since the last prepare or reset. A second prepare replaces the
-   * previous session whole: the processor's unprepare of the previous prepare runs once
-   * the old session is released, before the new prepare. It builds the variants the
-   * handler has then: one anira_handler_add_variant added is among them, one
-   * anira_handler_remove_variant took out is not; the remaining variants keep their
-   * indices (anira_plan_info.variant), the plans are numbered anew without a removed row,
-   * and the first variant the handler has takes the role of the first (the form the
-   * others are compared with, the defaults that select the initial plan). A failed
-   * prepare leaves the handler unprepared, the previous prepare's unprepare called all
-   * the same. A model too slow for the stream is not refused: the session is sized as for
-   * an infeasible explicit budget (for one host block's burst), and the plan rows carry
-   * what was measured; the one exception is a forced inline execution (or a forced hybrid
-   * one that resolves to inline) of a flexible window whose calls cannot fit their period
-   * (ANIRA_ERROR_NOT_SUPPORTED naming the block). A prepare that warms up needs an
-   * inference thread inside its loop (a context without a pool needs a host thread in
-   * anira_inference_thread_run_loop; on WebAssembly the pool's Workers must have started)
-   * and fails with ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass
-   * has not completed within 10 s; an inference of the pass that fails fails it with
+   * thread (anira_warmup_mode), for a flexible window one pass at each of three lengths
+   * per plan (the largest window a call runs, the smallest legal window, the legal window
+   * nearest their middle), from which every window's time is estimated
+   * (anira_plan_info.measured_low_window and the five fields beside it); under a MEASURED
+   * budget each plan's row takes its figure and the session the slowest (of a flexible
+   * window the largest its estimate gives any window a call runs), so a switch to any
+   * variant runs within the latency the handler reports. The core keeps what every pass
+   * measured as the model's figure (the pooled model, a model given as bytes by a content
+   * hash of its bytes whoever owns them, a registered engine's id, anira.v2.custom's
+   * engine object, and the processor's inference hooks: anira_processor_desc.id), under
+   * either budget kind, for as long as its state lives: a plan whose model has a figure
+   * at least as thorough as the contract's warm-up (UNTIL_STABLE answers every warm-up,
+   * FIXED n a FIXED m <= n) runs no pass and reports ANIRA_WARMUP_OUTCOME_REUSED with
+   * that measurement's counts and times, so identical handlers report identical latency,
+   * and a prepare whose every plan reuses its figure sizes the session once and needs no
+   * running inference thread; two prepares of one model on two threads measure it once.
+   * ANIRA_WARMUP_NONE neither measures nor reads the figure. The warm-up pass also
+   * measures the inference time; a measured budget is the maximum of its last four
+   * inferences; under an explicit budget the timings are only reported. The session is
+   * then sized again for the budget, which drains it, starts the stream over (a new
+   * generation: every exclusive engine is reset at the stream's first inference) and
+   * zeroes every declared State pair, so nothing of the pass reaches the stream; when
+   * that changes the entry count, the registered engines and the processor are unprepared
+   * and prepared again with the final record. Each plan row then carries what the pass
+   * measured and the plan's real-time factor and verdict (anira_plan_info.warmup_outcome,
+   * measured_ms, rt_factor, rt_verdict), and what the processor's two inference hooks
+   * took of the inference time, each hook's own call timed inside its inference
+   * (before_inference_ms, after_inference_ms, hook_source; a reused figure brings the
+   * hook times it was measured with). Last it logs the measurement (one record per plan
+   * of the group anira.capi, at Warning for a marginal or not real-time plan, a pass that
+   * did not settle and an explicit budget below its measurement, then one record for the
+   * session: its budget, the worst verdict, the latency and the entries, at Warning when
+   * the pool cannot keep up), the report (Info records: the counts and the selected plan,
+   * then one record per plan, per slot and per consumed extension) and re-arms the
+   * real-time latches, logging the count of failures suppressed since the last prepare or
+   * reset. A second prepare replaces the previous session whole: the processor's
+   * unprepare of the previous prepare runs once the old session is released, before the
+   * new prepare. It builds the variants the handler has then: one
+   * anira_handler_add_variant added is among them, one anira_handler_remove_variant took
+   * out is not; the remaining variants keep their indices (anira_plan_info.variant), the
+   * plans are numbered anew without a removed row, and the first variant the handler has
+   * takes the role of the first (the form the others are compared with, the defaults that
+   * select the initial plan). A failed prepare leaves the handler unprepared, the
+   * previous prepare's unprepare called all the same. A model too slow for the stream is
+   * not refused: the session is sized as for an infeasible explicit budget (for one host
+   * block's burst), and the plan rows carry what was measured; the one exception is a
+   * forced inline execution (or a forced hybrid one that resolves to inline) of a
+   * flexible window whose calls cannot fit their period (ANIRA_ERROR_NOT_SUPPORTED naming
+   * the block). A prepare that warms up needs an inference thread inside its loop (a
+   * context without a pool needs a host thread in anira_inference_thread_run_loop; on
+   * WebAssembly the pool's Workers must have started) and fails with
+   * ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass has not
+   * completed within 10 s; an inference of the pass that fails fails it with
    * ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release: an Async contract
    * (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no inference
    * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),

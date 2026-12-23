@@ -1395,7 +1395,10 @@ typedef enum anira_phase {
  * and with no plan left anira_handler_prepare fails with ANIRA_ERROR_NOT_SUPPORTED
  * naming the engine and the tensor (declare a fixed window, window_min = window_max, for
  * an engine without it). With ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it the engine
- * promises no allocation for any legal length after the warm-up at prepare: an inline or
+ * promises no allocation for any legal length after the warm-up at prepare, which runs
+ * the largest window a call runs first, priming the engine for it, then the smallest
+ * legal window and the legal window nearest their middle
+ * (anira_plan_info.measured_low_window and the five fields beside it): an inline or
  * hybrid execution (ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID: forced at prepare,
  * or any at anira_handler_add_variant), which runs lengths on the driver thread, needs
  * both bits for a flexible window, and worker execution this bit alone. Every built-in

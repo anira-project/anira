@@ -262,6 +262,19 @@ its Warnings, the session record and the report. The plan line names the handler
 (:ref:`usage-execution`) and the pickup margin the row carries (``pickup_margin_ms``,
 :ref:`usage-pickup-margin`; 0.000 ms for an inline plan).
 
+**A flexible window's estimate.** Where the calls vary in length (a flexible window,
+:ref:`usage-flexible-windows`) each plan's measurement record is followed by one Info record naming
+the estimate of a window's time its figures read and why: the line through the two measured ends,
+with where the middle point lay; the curve through the three points, with how far the middle lay
+above the line; or, without a measurement, the explicit budget for every window. Its measurement
+record counts every pass's inferences and names the largest window's figure:
+
+.. code-block:: text
+
+    anira_handler_prepare: plan 0 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.226 and 1.858 ms), the middle point (window 2080, 1.037 ms) 0.001 ms above it, within the warm-up's tolerance of 0.207 ms
+    anira_handler_prepare: plan 1 (my.engine, cpu): estimate: curve, the middle point lay 0.471 ms above the line, beyond the warm-up's tolerance of 0.304 ms: the parabola through the windows 64, 2080 and 4128 (0.111, 1.522 and 2.005 ms), only between the two ends
+    anira_handler_prepare: plan 2 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.109 and 1.881 ms), the middle point (window 2080, 0.655 ms) on or below it
+
 **A range counted in steps of its smallest block.** A Hard block range without
 ``host_block_quantum`` whose ``host_block_min`` is below one anchor element (a control-rate model's
 fractional blocks) is counted in multiples of that smallest block; before anything is built the
