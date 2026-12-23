@@ -867,10 +867,11 @@ typedef enum anira_gl_threads {
 } anira_gl_threads;
 
 /**
- * @brief How a thread waits, the v2 WaitStrategy, under two settings: the context's
- * (anira_context_config_set_threads) is how an idle inference thread waits for work, and
- * nothing else; the Hard contract's driver_wait (anira_contract_hard_set_driver_wait) is
- * how the driver thread waits for a result.
+ * @brief How a thread waits, the v2 WaitStrategy, under two kinds of setting: a thread group's
+ * idle wait (anira_context_config_set_realtime_idle_wait,
+ * anira_context_config_set_normal_idle_wait) is how an idle inference thread of the
+ * group waits for work, and nothing else; the Hard contract's driver_wait
+ * (anira_contract_hard_set_driver_wait) is how the driver thread waits for a result.
  */
 #ifdef __cplusplus
 typedef enum anira_wait_strategy : int32_t {
@@ -881,8 +882,8 @@ typedef enum anira_wait_strategy {
      * Polling with a backoff: a few retries at once, then retries behind a CPU pause hint, then
      * a sleep before every retry (the measured schedule of the usage guide); a driver thread's
      * wait never sleeps past its deadline, and on WebAssembly it spins without a sleep. A
-     * submit signals nothing: the context's strategy for a host that keeps its driver thread
-     * free of system calls. The default of both waits on WebAssembly.
+     * submit signals nothing: the idle wait for a host that keeps its driver thread free of
+     * system calls. The default of every wait on WebAssembly.
      */
     ANIRA_WAIT_SPIN_BACKOFF = 0,
     /**
@@ -891,9 +892,9 @@ typedef enum anira_wait_strategy {
      * jobs, so that a call that submits inferences wakes the threads asleep there once, a
      * system call on the submitting thread (on Apple platforms one semaphore_signal per thread
      * woken; the driver thread, outside RealtimeSanitizer's scope); the driver thread on the
-     * chunk's, which a completion releases only for a registered waiter. The default of both
-     * waits natively (the context's and driver_wait); on WebAssembly neither the driver thread
-     * nor an inference thread blocks.
+     * chunk's, which a completion releases only for a registered waiter. The default of every
+     * wait natively (both thread groups' idle waits and driver_wait); on WebAssembly neither
+     * the driver thread nor an inference thread blocks.
      */
     ANIRA_WAIT_BLOCKING = 1,
     ANIRA_WAIT_STRATEGY_FORCE32 = 0x7fffffff
@@ -1056,15 +1057,35 @@ typedef enum anira_memory_kind {
 } anira_memory_kind;
 
 /**
- * @brief num_threads sentinel: the library's default pool size; 0 means bring your own threads.
+ * @brief A thread group's count (anira_context_config_set_realtime_threads,
+ * anira_context_config_set_normal_threads) and its default: the library's, resolved when
+ * the core takes the config: the realtime threads half the hardware threads, at least
+ * one; the normal threads the same count natively and ANIRA_THREADS_SHARED on
+ * WebAssembly. A count of 0 starts none of the group: the host's threads that serve its
+ * class (anira_inference_thread_create) are the ones there are.
  */
 #define ANIRA_THREADS_AUTO 0xffffffffu
 
 /**
+ * @brief A thread group's count: the group has no threads of its own, and its work runs on the
+ * other group's threads at that group's OS class, REALTIME work first. At most one group
+ * is SHARED, and a SHARED group takes no idle wait (anira_context_create and the context
+ * file refuse both with ANIRA_ERROR_CONFIG). A realtime SHARED suits a host that may not
+ * hold real-time threads (a container without the right to them, an offline tool): every
+ * Hard handler's work then runs on the normal threads, which the kernel schedules as any
+ * other thread, so a Hard prepare logs a Warning (the latency is sized with the realtime
+ * threads' pickup margin). A normal SHARED saves threads (the normal group's default on
+ * WebAssembly) and runs NORMAL work on the realtime threads, at the real-time OS class.
+ */
+#define ANIRA_THREADS_SHARED 0xfffffffeu
+
+/**
  * @brief max_instances sentinel and default: as many shared instances of a stateless model as
- * the context's inference pool has threads (at least 1; 1 when the host brings its own
- * threads), resolved when a handler is prepared. Every instance is a full copy of the
- * model in memory.
+ * the thread group that runs the handler's work has threads (the realtime threads for a
+ * Hard handler, the normal threads under a realtime ANIRA_THREADS_SHARED; at least 1; 1
+ * when the host brings that group's threads), resolved at the prepare that loads the
+ * model. A group that grows later leaves the count as it was: fewer instances than
+ * threads, never more. Every instance is a full copy of the model in memory.
  */
 #define ANIRA_INSTANCES_AUTO 0xffffffffu
 

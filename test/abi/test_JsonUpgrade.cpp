@@ -172,8 +172,8 @@ TEST(AbiJsonUpgrade, RaveShapedDocument) {
                                              &err),
               ANIRA_SUCCESS_UPGRADED)
         << err.message;
-    EXPECT_EQ(context_config->m_num_threads, 2u);
-    EXPECT_EQ(context_config->m_wait, ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(context_config->m_realtime_threads, 2u) << "2.x's pool is the realtime threads";
+    EXPECT_EQ(context_config->m_realtime_idle_wait, ANIRA_WAIT_BLOCKING);
     EXPECT_EQ(context_config->m_log_level, ANIRA_LOG_ERROR) << "the bare log_level key upgrades";
     EXPECT_TRUE(context_config->m_upgraded);
     anira_context_config_destroy(context_config);
@@ -203,7 +203,9 @@ TEST(AbiJsonUpgrade, AVersion2DocumentKeepsTheSpinBackoffDefault) {
             expected)
             << err.message;
         anira_wait_strategy wait = ANIRA_WAIT_STRATEGY_FORCE32;
-        if (context_config != nullptr) { wait = context_config->m_wait; }
+        if (context_config != nullptr) {
+            wait = context_config->m_realtime_idle_wait.value_or(anira::capi::k_default_wait);
+        }
         anira_context_config_destroy(context_config);
         return wait;
     };
@@ -216,7 +218,7 @@ TEST(AbiJsonUpgrade, AVersion2DocumentKeepsTheSpinBackoffDefault) {
     EXPECT_EQ(
         wait_of(R"({"context_config": {"wait_strategy": "blocking"}})", ANIRA_SUCCESS_UPGRADED),
         ANIRA_WAIT_BLOCKING);
-    EXPECT_EQ(wait_of(R"({"num_threads": 2})", ANIRA_OK), ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(wait_of(R"({"realtime_threads": 2})", ANIRA_OK), ANIRA_WAIT_BLOCKING);
 }
 
 TEST(AbiJsonUpgrade, HybridShapedDocumentUsesThePerChannelWindow) {
@@ -373,14 +375,14 @@ TEST(AbiJsonUpgrade, RejectionsNameTheKeyPath) {
 TEST(AbiJsonUpgrade, AMixedRootIsRefusedByName) {
     anira_error err = ANIRA_ERROR_INIT;
     anira_context_config* context_config = nullptr;
-    const char* mixed_context = R"({"context_config": {"num_threads": 1}, "num_threads": 2})";
+    const char* mixed_context = R"({"context_config": {"num_threads": 1}, "realtime_threads": 2})";
     EXPECT_EQ(anira_context_config_from_json(mixed_context,
                                              std::strlen(mixed_context),
                                              &context_config,
                                              &err),
               ANIRA_ERROR_JSON);
     EXPECT_EQ(context_config, nullptr);
-    EXPECT_NE(std::strstr(err.message, "num_threads"), nullptr) << err.message;
+    EXPECT_NE(std::strstr(err.message, "realtime_threads"), nullptr) << err.message;
     anira_model_config* cfg = nullptr;
     const char* mixed_model = R"({"inference_config": {"model_data": []}, "models": []})";
     EXPECT_EQ(

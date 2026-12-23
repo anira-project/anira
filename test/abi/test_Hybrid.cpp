@@ -523,7 +523,7 @@ private:
 /// on the calling thread (one offer, one job, with the waiting jobs it runs behind it).
 class PoolThread {
 public:
-    PoolThread() : m_thread(anira::Core::make_inference_thread()) {}
+    PoolThread() : m_thread(anira::Core::make_inference_thread(ANIRA_THREAD_REALTIME)) {}
 
     /// Whether the call took an item of the queue.
     bool execute() { return m_thread->execute(); }

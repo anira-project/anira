@@ -2999,7 +2999,7 @@ ExecutionChoice choose_hybrid(const anira_handler& handler,
         why =
             "the model is stateful (ANIRA_MODEL_STATEFUL, or a declared State pair), so its "
             "inferences run one at a time, in order";
-    } else if (anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
+    } else if (anira::Core::prospective_realtime_work_threads(handler.m_context->m_config) == 0) {
         why =
             "the context starts no inference threads of its own, so no inference thread shares "
             "a call";
@@ -3217,12 +3217,15 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // The processor's init, once per registration, at the first prepare of a handler of the
     // pipeline that survives validation, before any model loads (a refused init throws none of
     // that work away and is tried again by the next prepare), with the facts of the core in
-    // effect: the level, the pool this session will run on, this handler's context.
+    // effect: the level, the thread groups as this session's prepare leaves them, this handler's
+    // context.
     if (processor != nullptr) {
+        const anira::Core::GroupSizes groups =
+            anira::Core::prospective_group_sizes(handler.m_context->m_config);
         anira_init_info init = ANIRA_INIT_INFO_INIT;
         init.log_level = static_cast<uint32_t>(anira::get_log_level());
-        init.num_threads = static_cast<uint32_t>(
-            anira::Core::prospective_thread_pool_size(handler.m_context->m_config));
+        init.realtime_threads = static_cast<uint32_t>(groups.m_realtime);
+        init.normal_threads = static_cast<uint32_t>(groups.m_normal);
         init.context = handler.m_context;
         const anira_status init_status = processor->ensure_init(init);
         if (init_status != ANIRA_OK) {
@@ -3475,7 +3478,7 @@ BuildOutcome build_handler(anira_handler& handler,
     // anira_inference_thread_execute concurrently) can run them. An inline handler waits for
     // nothing: its calls run their inferences themselves.
     if (session.uses_inference_threads() && prepared_hard.m_driver_ratio > 0.0 &&
-        anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
+        anira::Core::prospective_realtime_work_threads(handler.m_context->m_config) == 0) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_prepare: driver_ratio %g, and the context starts no "
                           "inference threads of its own: the ordinary Hard entries wait up to "

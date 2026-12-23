@@ -57,7 +57,7 @@ TEST(UserManagedInferenceThread, ProcessesAudioWithoutAutoPool) {
                                                     .engine_id = anira_test::k_custom}};
     anira_test::Handler handler(context, anira_test::gain_with_custom(), candidates);
 
-    auto user_thread = Core::make_inference_thread();
+    auto user_thread = Core::make_inference_thread(ANIRA_THREAD_REALTIME);
     ASSERT_NE(user_thread, nullptr);
     user_thread->start();
 
@@ -494,7 +494,8 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
     engine.m_caller = std::this_thread::get_id();
     anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, {}, engine.engine());
     ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
-    const std::unique_ptr<scheduler::InferenceThread> lent = Core::make_inference_thread();
+    const std::unique_ptr<scheduler::InferenceThread> lent =
+        Core::make_inference_thread(ANIRA_THREAD_REALTIME);
     ASSERT_NE(lent, nullptr);
     const bool no_pool = scheduler::InferenceThread::get_num_active_threads() == 0;
 

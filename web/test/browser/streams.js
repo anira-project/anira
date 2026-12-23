@@ -137,7 +137,7 @@ const run = async () => {
   const anira = await Anira.create()
   anira.setLogSink(() => {}) // the missed blocks of the second render warn; not shown
   const context = Context.create(anira, {
-    threads: 1,
+    realtimeThreads: 1,
     workerModule: new URL('./streams-worker.js', import.meta.url),
   })
 

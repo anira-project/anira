@@ -2170,7 +2170,7 @@ TEST(AbiExecution, TwoStreamsOfDifferentHopsNeverRunDry) {
 // ---- the C++ handler and the figure index ------------------------------------------------------
 
 TEST(AbiExecution, TheCxxHandlerAnswersTheExecution) {
-    anira::Context context(anira::ContextConfig{}.threads(0).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(0).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = mono_stream_model();
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());

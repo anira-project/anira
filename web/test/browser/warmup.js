@@ -79,7 +79,7 @@ const run = async () => {
   const slowModel = await modelOf(anira, SLOW)
 
   // The Workers start with the context but enter their loops only once this thread yields.
-  const context = Context.create(anira, { threads: 1, workerModule })
+  const context = Context.create(anira, { realtimeThreads: 1, workerModule })
   const early = handlerOf(anira, context, copyModel, COPY)
   const contract = defaults(anira)
   let thrown = null

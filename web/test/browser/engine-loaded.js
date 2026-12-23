@@ -29,6 +29,7 @@ import {
   InferenceHandler,
   ModelConfig,
   Pipeline,
+  ANIRA_THREAD_REALTIME,
   anira_status,
   anira_warmup_mode,
   heap,
@@ -112,7 +113,10 @@ const rendersWeight = (rendered, latency, weight) => {
 }
 
 const handlersInTurn = async (anira, check) => {
-  const context = Context.create(anira, { threads: 1, workerModule: WORKER_MODULE })
+  const context = Context.create(anira, {
+    realtimeThreads: 1,
+    workerModule: WORKER_MODULE,
+  })
   await context.ready()
   const contract = ContractHandle.hard(anira, {
     hostBlockMin: QUANTUM,
@@ -201,9 +205,15 @@ const handlersInTurn = async (anira, check) => {
 // The stop returns when the Worker has left its loop.
 const leavingWorker = async (anira, check) => {
   const { abi } = anira
-  const context = Context.create(anira, { threads: 0, workerModule: WORKER_MODULE })
+  const context = Context.create(anira, {
+    realtimeThreads: 0,
+    workerModule: WORKER_MODULE,
+  })
   const start = async () => {
-    const thread = abi.anira_inference_thread_create(context.native())
+    const thread = abi.anira_inference_thread_create(
+      context.native(),
+      ANIRA_THREAD_REALTIME
+    )
     abi.anira_inference_thread_start(thread)
     await context.ready()
     return thread
@@ -267,7 +277,10 @@ const leavingWorker = async (anira, check) => {
 // natively a load that throws fails the prepare; here the prepare is long over when a Worker
 // loads, so the inference fails, as one whose engine fails does, and the load is tried again.
 const failingLoad = async (anira, check) => {
-  const context = Context.create(anira, { threads: 1, workerModule: WORKER_MODULE })
+  const context = Context.create(anira, {
+    realtimeThreads: 1,
+    workerModule: WORKER_MODULE,
+  })
   await context.ready()
   const contract = ContractHandle.hard(anira, {
     hostBlockMin: QUANTUM,

@@ -84,9 +84,9 @@ int main(int argc, char** argv) {
     anira_handler* handler = NULL;
     anira_contract* contract = NULL;
     check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
-    check_status(anira_context_config_set_threads(config, POOL_THREADS, ANIRA_WAIT_SPIN_BACKOFF),
+    check_status(anira_context_config_set_realtime_threads(config, POOL_THREADS),
                  NULL,
-                 "anira_context_config_set_threads");
+                 "anira_context_config_set_realtime_threads");
     check_status(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
                  NULL,
                  "anira_context_config_set_log_drain");
@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
                  NULL,
                  "anira_contract_hard_set_warmup");
     check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
-    check(anira_num_inference_threads() == POOL_THREADS,
+    check(anira_num_realtime_threads() == POOL_THREADS,
           "the context's pool runs two inference threads");
 
     float in[POOL_BLOCK];
@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
     anira_model_config_destroy(model);
     anira_context_destroy(context);
     anira_context_config_destroy(config);
-    check(anira_num_inference_threads() == 0u, "the pool stopped with the last context");
+    check(anira_num_realtime_threads() == 0u, "the pool stopped with the last context");
     /* A Worker that left its loop by its own return, not one that died inside it: a thread that
      * never unwinds stays counted. */
     check(anira_em_inference_threads_in_loop() == 0u,

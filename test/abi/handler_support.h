@@ -111,13 +111,32 @@ struct Context {
                      uint32_t interval_ms = 10,
                      uint32_t queue_capacity = 0) {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
-        EXPECT_EQ(anira_context_config_set_threads(m_config, threads, wait), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, threads), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_idle_wait(m_config, wait), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_drain(m_config, drain, interval_ms), ANIRA_OK);
         if (queue_capacity > 0) {
             EXPECT_EQ(anira_context_config_set_log_queue_capacity(m_config, queue_capacity),
                       ANIRA_OK);
         }
+        EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
+    }
+
+    /// The two thread groups' counts (a count, 0, ANIRA_THREADS_SHARED or ANIRA_THREADS_AUTO).
+    struct Groups {
+        uint32_t m_realtime = ANIRA_THREADS_AUTO;
+        uint32_t m_normal = ANIRA_THREADS_AUTO;
+    };
+
+    /// A context over the two groups' counts, each group's idle wait the platform's (a SHARED
+    /// group refuses a set one).
+    explicit Context(Groups groups, anira_log_level level = ANIRA_LOG_ERROR) {
+        EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, groups.m_realtime), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_normal_threads(m_config, groups.m_normal), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_log_drain(m_config, ANIRA_LOG_DRAIN_MANUAL, 10),
+                  ANIRA_OK);
         EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
     }
     ~Context() {

@@ -162,9 +162,18 @@ void set_provider_edge(anira_edge_info& edge,
 anira_init_info query_info(const anira_context& context) {
     anira_init_info info = ANIRA_INIT_INFO_INIT;
     info.log_level = static_cast<uint32_t>(anira::get_log_level());
-    info.num_threads = context.m_config.m_num_threads == ANIRA_THREADS_AUTO
-                           ? anira::Core::default_num_threads()
-                           : context.m_config.m_num_threads;
+    // The counts the context asks for, resolved as the core resolves them: ANIRA_THREADS_AUTO is
+    // the default count (the normal threads' is SHARED on WebAssembly), SHARED and 0 start none.
+    const auto asked = [](uint32_t count, [[maybe_unused]] bool normal) -> uint32_t {
+        if (count == ANIRA_THREADS_SHARED) { return 0; }
+        if (count != ANIRA_THREADS_AUTO) { return count; }
+#ifdef __EMSCRIPTEN__
+        if (normal) { return 0; }
+#endif
+        return anira::Core::default_num_threads();
+    };
+    info.realtime_threads = asked(context.m_config.m_realtime_threads, false);
+    info.normal_threads = asked(context.m_config.m_normal_threads, true);
     info.context = &context;
     return info;
 }

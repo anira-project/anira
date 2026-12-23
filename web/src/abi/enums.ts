@@ -447,6 +447,7 @@ export const ANIRA_UNBOUNDED: bigint = -1n
 export const ANIRA_FOURCC = (a: number, b: number, c: number, d: number): number => (a | (b << 8) | (c << 16) | (d << 24)) >>> 0
 export const ANIRA_DRIVER_RATIO_AUTO = -1
 export const ANIRA_THREADS_AUTO = 4294967295
+export const ANIRA_THREADS_SHARED = 4294967294
 export const ANIRA_INSTANCES_AUTO = 4294967295
 export const ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK = 1
 export const ANIRA_LOG_FLAG_TRACE_FAILURES = 2
@@ -463,6 +464,8 @@ export const ANIRA_PREPARE_OWN_EXECUTOR = 4
 export const ANIRA_ENGINE_CALL_OWN_EXECUTOR = 1
 export const ANIRA_LOG_RECORD_REALTIME = 1
 export const ANIRA_LOG_RECORD_CONTRACT_VIOLATION = 2
+export const ANIRA_THREAD_REALTIME = 1
+export const ANIRA_THREAD_NORMAL = 2
 export const ANIRA_VARIANT_ANY = 4294967295
 export const ANIRA_EM_HOOKS_VERSION = 2
 export const ANIRA_EM_PROCESSOR_HOOK_PRE = 1

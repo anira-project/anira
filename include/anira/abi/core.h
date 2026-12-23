@@ -10,10 +10,10 @@
  * @brief The core of this copy of anira: its steady clock and the shutdown family.
  *
  * One core per copy of anira (a shared library has one, every static embedding its own) holds
- * what every context and handler shares: the inference thread pool and queue, the loaded-model
- * pools, the real-time log queue and its drain. It is created by the first call that needs it
- * and lives until the copy is unloaded; a host never creates or destroys it, it only asks it to
- * shut its threads down (anira_shutdown) or to free itself once nothing uses it
+ * what every context and handler shares: the thread groups and the inference queue, the
+ * loaded-model pools, the real-time log queue and its drain. It is created by the first call
+ * that needs it and lives until the copy is unloaded; a host never creates or destroys it, it
+ * only asks it to shut its threads down (anira_shutdown) or to free itself once nothing uses it
  * (anira_release_core_if_idle), both for a static embedding about to be unloaded. anira_now_ms
  * / anira_now_ns are the steady clock deadlines are spelled in.
  */
@@ -75,10 +75,10 @@ ANIRA_API uint64_t ANIRA_CALL anira_now_ns(void) ANIRA_NOEXCEPT ANIRA_NONBLOCKIN
 ANIRA_API anira_status ANIRA_CALL anira_shutdown(void) ANIRA_NOEXCEPT;
 
 /**
- * @brief Frees the core when nothing uses it: no context, no handler, no pool thread, no
- * user-driven inference thread and, on WebAssembly, no inference loop still running.
- * Never blocks; the unload hook's call, after it stopped the pool (see anira_shutdown
- * for an unload with an inference in flight).
+ * @brief Frees the core when nothing uses it: no context, no handler, no thread of anira's
+ * thread groups, no user-driven inference thread and, on WebAssembly, no inference loop
+ * still running. Never blocks; the unload hook's call, after it stopped the pool (see
+ * anira_shutdown for an unload with an inference in flight).
  * @return Nonzero when the core was freed.
  * @par Thread contract
  * [main-thread]

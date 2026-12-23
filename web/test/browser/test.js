@@ -59,7 +59,11 @@ const consoleCounter = (marker) => {
 const BLOCKING_WARNING = 'ANIRA_WAIT_BLOCKING is not supported'
 const warnOnce = (abi) => {
   const config = abi.anira_context_config_create()
-  abi.anira_context_config_set_threads(config, 0, anira_wait_strategy.ANIRA_WAIT_BLOCKING)
+  abi.anira_context_config_set_realtime_threads(config, 0)
+  abi.anira_context_config_set_realtime_idle_wait(
+    config,
+    anira_wait_strategy.ANIRA_WAIT_BLOCKING
+  )
   const context = abi.anira_context_create(config)
   abi.anira_context_config_destroy(config)
   abi.anira_context_destroy(context)
@@ -115,7 +119,7 @@ const run = async () => {
   )
 
   const context = Context.create(anira, {
-    threads: THREADS,
+    realtimeThreads: THREADS,
     workerModule: new URL('./pool-worker.js', import.meta.url),
   })
 
@@ -156,8 +160,8 @@ const run = async () => {
   const latency = handler.getLatency()
   // The first session built the pool.
   check(
-    context.numInferenceThreads() === THREADS,
-    `the context's pool has ${context.numInferenceThreads()} Wasm Workers`
+    context.numRealtimeThreads() === THREADS,
+    `the context's pool has ${context.numRealtimeThreads()} Wasm Workers`
   )
   // An offline render waits for every inference: the Workers must be in their loops first.
   await context.ready()
@@ -231,7 +235,7 @@ const run = async () => {
   contract.destroy()
   model.destroy()
   context.destroy()
-  check(context.numInferenceThreads() === 0, 'the last context stopped the pool')
+  check(context.numRealtimeThreads() === 0, 'the last context stopped the pool')
   return { checks }
 }
 

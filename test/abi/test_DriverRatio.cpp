@@ -206,7 +206,7 @@ TEST(AbiDriverRatio, PrepareResolvesAutoToZeroUnderWorker) {
 }
 
 TEST(AbiDriverRatio, TheCxxHandlerAnswersTheResolvedRatio) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = mono_stream_model();
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -682,11 +682,15 @@ TEST(AbiDriverRatio, AnInputDrivenPopWaitsTheShareOfTheLastPushedBlock) {
 TEST(AbiDriverRatio, TheOrdinaryEntryWaitsForAHostThreadLentThroughExecute) {
     const RatioRig rig(k_slow_rate, 5.0, 1.0, /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
-    ASSERT_EQ(anira_num_inference_threads(), 0U);
+    ASSERT_EQ(anira_num_realtime_threads(), 0U);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U);
     anira_inference_thread* thread = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    ASSERT_EQ(anira_inference_thread_create(rig.m_context.m_context, &thread, &err), ANIRA_OK)
+    ASSERT_EQ(anira_inference_thread_create(rig.m_context.m_context,
+                                            ANIRA_THREAD_REALTIME,
+                                            &thread,
+                                            &err),
+              ANIRA_OK)
         << err.message;
     std::atomic<bool> pumping{true};
     std::thread pump([&] {
@@ -719,7 +723,7 @@ TEST(AbiDriverRatio, WithoutAnyInferenceThreadTheOrdinaryEntryMissesAtItsDeadlin
                        0.5,
                        /*threads=*/0);
     ASSERT_NE(rig.m_session, nullptr);
-    ASSERT_EQ(anira_num_inference_threads(), 0U);
+    ASSERT_EQ(anira_num_realtime_threads(), 0U);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), 0U) << "the ratio covers the budget";
     const auto start = Clock::now();
     EXPECT_EQ(process(rig.h(), ramp(1)).m_status, ANIRA_MISSED) << "nothing runs the chunk";

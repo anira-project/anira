@@ -1155,12 +1155,12 @@ TEST(AbiHandler, HandlerDestroyJoinsThePoolWithTheLastSession) {
             const std::vector<anira_backend_id> candidates = custom_candidates();
             Handler handler(context, model, candidates);
             ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
-            EXPECT_EQ(anira_num_inference_threads(), 2U);
+            EXPECT_EQ(anira_num_realtime_threads(), 2U);
             EXPECT_EQ(anira::Core::get_num_sessions(), 1);
             EXPECT_EQ(anira_shutdown(), ANIRA_ERROR_INVALID_STATE)
                 << "a session, a handler and a context live";
         }
-        EXPECT_EQ(anira_num_inference_threads(), 0U) << "the pool joined with the last session";
+        EXPECT_EQ(anira_num_realtime_threads(), 0U) << "the pool joined with the last session";
         EXPECT_EQ(anira::Core::get_num_sessions(), 0);
         EXPECT_EQ(anira::Core::get_num_handlers(), 0U);
         EXPECT_EQ(anira_shutdown(), ANIRA_ERROR_INVALID_STATE) << "the context still lives";
@@ -1215,7 +1215,7 @@ TEST(AbiHandler, APoolStopDoesNotWaitForAThreadWaitingForABusyInstance) {
     const DestroyFirst destroy_first(handler, &gate);
     ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
     anira_handler* h = handler.m_handler;
-    ASSERT_EQ(anira_num_inference_threads(), 2U);
+    ASSERT_EQ(anira_num_realtime_threads(), 2U);
     anira_drain_log();
     RecordCollector collector;
 
@@ -1250,7 +1250,7 @@ TEST(AbiHandler, APoolStopDoesNotWaitForAThreadWaitingForABusyInstance) {
 
     gate.m_open.store(true);
     stopper.join();
-    EXPECT_EQ(anira_num_inference_threads(), 0U);
+    EXPECT_EQ(anira_num_realtime_threads(), 0U);
     EXPECT_EQ(gate.m_calls.load(), 1) << "the waiter's chunk never reached the engine";
     EXPECT_EQ(gate.m_entered.load(), 1);
     EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_ENGINE) << "the given-up chunk failed";

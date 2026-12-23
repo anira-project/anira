@@ -1527,17 +1527,17 @@
           "kind": "enum",
           "name": "anira_wait_strategy",
           "terminator": "ANIRA_WAIT_STRATEGY_FORCE32",
-          "doc": "How a thread waits, the v2 WaitStrategy, under two settings: the context's (anira_context_config_set_threads) is how an idle inference thread waits for work, and nothing else; the Hard contract's driver_wait (anira_contract_hard_set_driver_wait) is how the driver thread waits for a result.",
+          "doc": "How a thread waits, the v2 WaitStrategy, under two kinds of setting: a thread group's idle wait (anira_context_config_set_realtime_idle_wait, anira_context_config_set_normal_idle_wait) is how an idle inference thread of the group waits for work, and nothing else; the Hard contract's driver_wait (anira_contract_hard_set_driver_wait) is how the driver thread waits for a result.",
           "values": [
             {
               "name": "ANIRA_WAIT_SPIN_BACKOFF",
               "value": 0,
-              "doc": "Polling with a backoff: a few retries at once, then retries behind a CPU pause hint, then a sleep before every retry (the measured schedule of the usage guide); a driver thread's wait never sleeps past its deadline, and on WebAssembly it spins without a sleep. A submit signals nothing: the context's strategy for a host that keeps its driver thread free of system calls. The default of both waits on WebAssembly."
+              "doc": "Polling with a backoff: a few retries at once, then retries behind a CPU pause hint, then a sleep before every retry (the measured schedule of the usage guide); a driver thread's wait never sleeps past its deadline, and on WebAssembly it spins without a sleep. A submit signals nothing: the idle wait for a host that keeps its driver thread free of system calls. The default of every wait on WebAssembly."
             },
             {
               "name": "ANIRA_WAIT_BLOCKING",
               "value": 1,
-              "doc": "The backoff schedule's immediate and paused looks (a few microseconds, no sleep), then asleep on a semaphore: an idle inference thread on the job queue's, which counts the jobs, so that a call that submits inferences wakes the threads asleep there once, a system call on the submitting thread (on Apple platforms one semaphore_signal per thread woken; the driver thread, outside RealtimeSanitizer's scope); the driver thread on the chunk's, which a completion releases only for a registered waiter. The default of both waits natively (the context's and driver_wait); on WebAssembly neither the driver thread nor an inference thread blocks."
+              "doc": "The backoff schedule's immediate and paused looks (a few microseconds, no sleep), then asleep on a semaphore: an idle inference thread on the job queue's, which counts the jobs, so that a call that submits inferences wakes the threads asleep there once, a system call on the submitting thread (on Apple platforms one semaphore_signal per thread woken; the driver thread, outside RealtimeSanitizer's scope); the driver thread on the chunk's, which a completion releases only for a registered waiter. The default of every wait natively (both thread groups' idle waits and driver_wait); on WebAssembly neither the driver thread nor an inference thread blocks."
             },
             {
               "name": "ANIRA_WAIT_STRATEGY_FORCE32",
@@ -1721,13 +1721,19 @@
           "kind": "define",
           "name": "ANIRA_THREADS_AUTO",
           "value": "0xffffffffu",
-          "doc": "num_threads sentinel: the library's default pool size; 0 means bring your own threads."
+          "doc": "A thread group's count (anira_context_config_set_realtime_threads, anira_context_config_set_normal_threads) and its default: the library's, resolved when the core takes the config: the realtime threads half the hardware threads, at least one; the normal threads the same count natively and ANIRA_THREADS_SHARED on WebAssembly. A count of 0 starts none of the group: the host's threads that serve its class (anira_inference_thread_create) are the ones there are."
+        },
+        {
+          "kind": "define",
+          "name": "ANIRA_THREADS_SHARED",
+          "value": "0xfffffffeu",
+          "doc": "A thread group's count: the group has no threads of its own, and its work runs on the other group's threads at that group's OS class, REALTIME work first. At most one group is SHARED, and a SHARED group takes no idle wait (anira_context_create and the context file refuse both with ANIRA_ERROR_CONFIG). A realtime SHARED suits a host that may not hold real-time threads (a container without the right to them, an offline tool): every Hard handler's work then runs on the normal threads, which the kernel schedules as any other thread, so a Hard prepare logs a Warning (the latency is sized with the realtime threads' pickup margin). A normal SHARED saves threads (the normal group's default on WebAssembly) and runs NORMAL work on the realtime threads, at the real-time OS class."
         },
         {
           "kind": "define",
           "name": "ANIRA_INSTANCES_AUTO",
           "value": "0xffffffffu",
-          "doc": "max_instances sentinel and default: as many shared instances of a stateless model as the context's inference pool has threads (at least 1; 1 when the host brings its own threads), resolved when a handler is prepared. Every instance is a full copy of the model in memory."
+          "doc": "max_instances sentinel and default: as many shared instances of a stateless model as the thread group that runs the handler's work has threads (the realtime threads for a Hard handler, the normal threads under a realtime ANIRA_THREADS_SHARED; at least 1; 1 when the host brings that group's threads), resolved at the prepare that loads the model. A group that grows later leaves the count as it was: fewer instances than threads, never more. Every instance is a full copy of the model in memory."
         },
         {
           "kind": "define",
@@ -4374,7 +4380,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.4",
-          "doc": "How the driver thread waits for a result: the ordinary Hard entries under a driver_ratio above 0, the _wait twins, the non-real-time mode of the 2.x class, the warm-up pass of a prepare and of anira_handler_add_variant (on the thread that calls them). ANIRA_WAIT_BLOCKING: the backoff schedule's immediate and paused looks at the chunk's completion word (no sleep), then asleep on the chunk's semaphore, which a completion releases only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling the chunk's completion word with the backoff the inference threads use, no sleep past the deadline. A call that does not wait reads the completion words alone under either. A completion ends a BLOCKING wait at once; a timed one ends as late as the kernel's timer allows on Linux, Android and Apple platforms (the operating system's own wait: a futex, a Mach semaphore), and on Windows on a high-resolution timer of the semaphore's, about half a millisecond past its deadline, where a SPIN_BACKOFF wait sleeps on its session's (the usage guide lists the measured limits). Default BLOCKING; SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's main thread) may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when the handler is prepared, with an Info record, and a wait spins without a sleep. Read at prepare only; every plan slot's wait_strategy reports what the prepare resolved. The inference threads' wait for work is the context's (anira_context_config_set_threads).",
+          "doc": "How the driver thread waits for a result: the ordinary Hard entries under a driver_ratio above 0, the _wait twins, the non-real-time mode of the 2.x class, the warm-up pass of a prepare and of anira_handler_add_variant (on the thread that calls them). ANIRA_WAIT_BLOCKING: the backoff schedule's immediate and paused looks at the chunk's completion word (no sleep), then asleep on the chunk's semaphore, which a completion releases only for a registered waiter; ANIRA_WAIT_SPIN_BACKOFF: polling the chunk's completion word with the backoff the inference threads use, no sleep past the deadline. A call that does not wait reads the completion words alone under either. A completion ends a BLOCKING wait at once; a timed one ends as late as the kernel's timer allows on Linux, Android and Apple platforms (the operating system's own wait: a futex, a Mach semaphore), and on Windows on a high-resolution timer of the semaphore's, about half a millisecond past its deadline, where a SPIN_BACKOFF wait sleeps on its session's (the usage guide lists the measured limits). Default BLOCKING; SPIN_BACKOFF on WebAssembly, where the driver thread (the audio worklet, the page's main thread) may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when the handler is prepared, with an Info record, and a wait spins without a sleep. Read at prepare only; every plan slot's wait_strategy reports what the prepare resolved. The inference threads' wait for work is their thread group's idle wait (anira_context_config_set_realtime_idle_wait).",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a value that is no anira_wait_strategy."
         },
         {
@@ -4716,12 +4722,12 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "Creates a context config with the defaults: ANIRA_THREADS_AUTO threads that wait for work by the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly), log level WARNING, the drain thread every 10 ms, a 512-record queue, no sink, no device blocks.",
+          "doc": "Creates a context config with the defaults: ANIRA_THREADS_AUTO realtime and normal threads, each group waiting for work by the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly), log level WARNING, the drain thread every 10 ms, a 512-record queue, no sink, no device blocks.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out."
         },
         {
           "kind": "function",
-          "name": "anira_context_config_set_threads",
+          "name": "anira_context_config_set_realtime_threads",
           "returns": "anira_status",
           "params": [
             {
@@ -4731,20 +4737,81 @@
             },
             {
               "type": "uint32_t",
-              "name": "num_threads",
-              "doc": "Pool size; ANIRA_THREADS_AUTO = the library default, 0 = bring your own threads."
-            },
-            {
-              "type": "anira_wait_strategy",
-              "name": "wait",
-              "doc": "How an idle inference thread waits for work: BLOCKING (the default natively; a call that submits inferences wakes the threads asleep on the job queue once, a system call on the driver thread) or SPIN_BACKOFF (the default on WebAssembly; a submit signals nothing)."
+              "name": "count",
+              "doc": "The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the default: half the hardware threads, at least one), 0 (none: the host's threads that serve REALTIME work are the ones there are) or ANIRA_THREADS_SHARED (none of its own: REALTIME work runs on the normal threads)."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.2",
-          "doc": "The inference thread pool the first context sizes, and how its idle threads wait for work. The strategy is the inference threads' alone: how the driver thread waits for a result is the Hard contract's driver_wait (anira_contract_hard_set_driver_wait). On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning (an idle Wasm Worker parks on the core's wake word all the same).",
-          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown wait strategy."
+          "since": "0.5",
+          "doc": "The realtime threads (named \"anira-realtime\"): the thread group that runs REALTIME work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts at the first prepare of a handler whose work it runs and stops with the last session; each group's size is the largest count among the live contexts: a prepare grows the group to its context's count, and no running group shrinks. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_set_realtime_idle_wait",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "anira_wait_strategy",
+              "name": "wait",
+              "doc": "BLOCKING (the default natively; a call that submits inferences wakes the threads asleep on the job queue once, a system call on the driver thread) or SPIN_BACKOFF (the default on WebAssembly; a submit signals nothing)."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "How an idle realtime thread waits for work, anira's and a host thread's that serves REALTIME work (anira_inference_thread_create). The strategy is the inference threads' alone: how the driver thread waits for a result is the Hard contract's driver_wait (anira_contract_hard_set_driver_wait). A Hard latency counts its worst pickup once per call (anira_plan_info.pickup_margin_ms). On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning (an idle Wasm Worker parks on the core's wake word all the same). anira_context_create refuses it on a realtime group set to ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits.",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait strategy."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_set_normal_threads",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "uint32_t",
+              "name": "count",
+              "doc": "The normal threads anira starts: a count, ANIRA_THREADS_AUTO (the default: half the hardware threads natively, at least one; ANIRA_THREADS_SHARED on WebAssembly), 0 (none: the host's threads that serve NORMAL work are the ones there are) or ANIRA_THREADS_SHARED (none of its own: NORMAL work runs on the realtime threads)."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The normal threads (named \"anira-normal\"): the thread group that runs NORMAL work (the Async contract's background jobs) at the normal OS class, so that the kernel sets them aside whenever a realtime thread needs the core. The group starts at the first prepare of a handler whose work it runs, so a host of Hard handlers never has normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs here); it grows as the realtime group does and never shrinks while it runs. anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_set_normal_idle_wait",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "anira_wait_strategy",
+              "name": "wait",
+              "doc": "BLOCKING (the default natively; a submit that finds a normal thread asleep wakes it with a system call on the submitting thread) or SPIN_BACKOFF (the default on WebAssembly; a submit signals nothing)."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "How an idle normal thread waits for work, anira's and a host thread's that serves NORMAL work alone (anira_inference_thread_create). Its own setting beside the realtime threads', since a submit may run on an audio thread: a host that keeps that thread out of the kernel chooses SPIN_BACKOFF for both groups. On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning. anira_context_create refuses it on a normal group set to ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits.",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait strategy."
         },
         {
           "kind": "function",
@@ -5750,7 +5817,7 @@
             {
               "type": "uint32_t",
               "name": "max_instances",
-              "doc": "Memory ceiling of loaded model instances; >= 1, or ANIRA_INSTANCES_AUTO (the default): the inference pool's thread count."
+              "doc": "Memory ceiling of loaded model instances; >= 1, or ANIRA_INSTANCES_AUTO (the default): the thread count of the group that runs the handler's work."
             }
           ],
           "thread": "main-thread",
@@ -6172,7 +6239,7 @@
           "status": "promised",
           "since": "0.2",
           "doc": "Loads a context config from JSON text (section 8.2). Device blocks in JSON imply ANIRA_OWNERSHIP_OWNED; borrowed handles are code-only and patched afterwards with the device setters. A version 2 document is upgraded (context_config; the bare log_level key becomes log.level; one that names no wait_strategy keeps 2.x's default, spin_backoff, where a version 3 file reads the platform's) and returns ANIRA_SUCCESS_UPGRADED.",
-          "return_doc": "ANIRA_OK or ANIRA_SUCCESS_UPGRADED; ANIRA_ERROR_JSON with the key path for malformed text, a wrong type or an unknown vocabulary value."
+          "return_doc": "ANIRA_OK or ANIRA_SUCCESS_UPGRADED; ANIRA_ERROR_JSON with the key path for malformed text, a wrong type, an unknown vocabulary value or a 3.0 alpha key (\"num_threads\", \"wait_strategy\": the message names the new ones); ANIRA_ERROR_CONFIG for both thread groups \"shared\" or an idle wait beside a \"shared\" group."
         },
         {
           "kind": "function",
@@ -6611,7 +6678,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "The instance limit anira_model_config_set_max_instances stored, unresolved: ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the pool's thread count when it is prepared; anira_engine_load_info.instances reports the resolved count).",
+          "doc": "The instance limit anira_model_config_set_max_instances stored, unresolved: ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the thread count of the group that runs its work when it is prepared; anira_engine_load_info.instances reports the resolved count).",
           "return_doc": "The limit, at least 1, or ANIRA_INSTANCES_AUTO; 0 for NULL."
         },
         {
@@ -7160,7 +7227,7 @@
         },
         {
           "kind": "function",
-          "name": "anira_context_config_threads",
+          "name": "anira_context_config_realtime_threads",
           "returns": "anira_status",
           "params": [
             {
@@ -7170,19 +7237,80 @@
             },
             {
               "type": "uint32_t*",
-              "name": "num_threads",
-              "doc": "Receives the pool size; ANIRA_THREADS_AUTO when never set."
-            },
-            {
-              "type": "anira_wait_strategy*",
-              "name": "wait",
-              "doc": "Receives the wait strategy."
+              "name": "count",
+              "doc": "Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never set."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.2",
-          "doc": "The pool size and the wait strategy as anira_context_config_set_threads (or a context file) stored them.",
+          "since": "0.5",
+          "doc": "The realtime threads' count as anira_context_config_set_realtime_threads (or a context file's \"realtime_threads\") stored it.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_realtime_idle_wait",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "anira_wait_strategy*",
+              "name": "wait",
+              "doc": "Receives the idle wait as stored: the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly) when never set."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "How the realtime threads wait for work, as anira_context_config_set_realtime_idle_wait (or a context file's \"realtime_idle_wait\") stored it.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_normal_threads",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "uint32_t*",
+              "name": "count",
+              "doc": "Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never set."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The normal threads' count as anira_context_config_set_normal_threads (or a context file's \"normal_threads\") stored it.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_normal_idle_wait",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "anira_wait_strategy*",
+              "name": "wait",
+              "doc": "Receives the idle wait as stored: the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly) when never set."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "How the normal threads wait for work, as anira_context_config_set_normal_idle_wait (or a context file's \"normal_idle_wait\") stored it.",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
         },
         {
@@ -7213,7 +7341,7 @@
       "file": "context.h",
       "guard": "ANIRA_ABI_CONTEXT_H",
       "brief": "The context handle over the core, its capabilities and the probe.",
-      "doc": "anira_context is a refcounted handle over the immortal core, one core per copy of anira (a shared library has one, every static embedding its own). anira_context_create reconciles the context config into the core (the first context's config takes effect whole; later contexts reconcile per field: wait strategy first wins, log level most verbose wins, the thread pool only shrinks and never to zero, drain mode, queue capacity and drain interval first win with a warning), registers the config's log sink and probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two contexts in one copy are two views of one core with two log sinks. Thread pool and inference queue are core-owned and exist exactly while any handler in this copy exists; anira_shutdown is refused while a context or a handler lives. In this pre-release every context is Host-only (the host domain alone): the probe reports the compiled-in engines on the providers their runtimes report usable here (every engine on ANIRA_PROVIDER_CPU, its first row; ONNX Runtime's available execution providers, the enum's value where one fits and ANIRA_PROVIDER_CUSTOM with the runtime's own name in provider_id else; LiteRT's registered accelerators by hardware, \"gpu\", \"npu\", \"webnn\"), and two edges per backend row, from the host domain to the backend and from the backend back to it; a device block on the config is ANIRA_ERROR_NOT_SUPPORTED at create.",
+      "doc": "anira_context is a refcounted handle over the immortal core, one core per copy of anira (a shared library has one, every static embedding its own). anira_context_create reconciles the context config into the core (the first context's config takes effect whole; later contexts reconcile per field: which thread group is ANIRA_THREADS_SHARED and the groups' idle waits first win with a warning, each group's count grows to the largest a prepare's context asks for and never shrinks while the group runs, log level most verbose wins, drain mode, queue capacity and drain interval first win with a warning), registers the config's log sink and probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two contexts in one copy are two views of one core with two log sinks. The thread groups and the inference queue are core-owned; natively a group's threads exist while a session that runs on them does (on WebAssembly the group that runs REALTIME work while a context does too); anira_shutdown is refused while a context or a handler lives. In this pre-release every context is Host-only (the host domain alone): the probe reports the compiled-in engines on the providers their runtimes report usable here (every engine on ANIRA_PROVIDER_CPU, its first row; ONNX Runtime's available execution providers, the enum's value where one fits and ANIRA_PROVIDER_CUSTOM with the runtime's own name in provider_id else; LiteRT's registered accelerators by hardware, \"gpu\", \"npu\", \"webnn\"), and two edges per backend row, from the host domain to the backend and from the backend back to it; a device block on the config is ANIRA_ERROR_NOT_SUPPORTED at create.",
       "includes": [
         "<stddef.h>",
         "<stdint.h>",
@@ -7384,8 +7512,8 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "Creates a context over this copy's core: reconciles the config into the core (see the file comment), registers the config's log sink so that it receives every record from here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and probes the capabilities. A device block on the config is refused in this pre-release. On WebAssembly the pool's threads are Wasm Workers (anira_em_context_config_set_worker_module names the module they import), started here and kept while a context or a handler's session lives (natively the pool starts at a session's prepare); a Worker enters its loop only once the main thread yields, which a prepare that warms up needs (anira_em_inference_threads_in_loop, Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.",
-          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out, ANIRA_ERROR_NOT_SUPPORTED for a device block, ANIRA_ERROR_EXTENSION_UNCONSUMED for a context extension nothing consumes."
+          "doc": "Creates a context over this copy's core: reconciles the config into the core (see the file comment), registers the config's log sink so that it receives every record from here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and probes the capabilities. A device block on the config is refused in this pre-release, and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a realtime SHARED needs a normal count). On WebAssembly the threads of the group that runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names the module they import), started here and kept while a context or a handler's session lives (natively a group starts at a session's prepare); a Worker enters its loop only once the main thread yields, which a prepare that warms up needs (anira_em_inference_threads_in_loop, Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out, ANIRA_ERROR_NOT_SUPPORTED for a device block, ANIRA_ERROR_CONFIG for both thread groups ANIRA_THREADS_SHARED or an idle wait set for a SHARED group (the message names the settings), ANIRA_ERROR_EXTENSION_UNCONSUMED for a context extension nothing consumes."
         },
         {
           "kind": "function",
@@ -7642,7 +7770,7 @@
       "file": "core.h",
       "guard": "ANIRA_ABI_CORE_H",
       "brief": "The core of this copy of anira: its steady clock and the shutdown family.",
-      "doc": "One core per copy of anira (a shared library has one, every static embedding its own) holds what every context and handler shares: the inference thread pool and queue, the loaded-model pools, the real-time log queue and its drain. It is created by the first call that needs it and lives until the copy is unloaded; a host never creates or destroys it, it only asks it to shut its threads down (anira_shutdown) or to free itself once nothing uses it (anira_release_core_if_idle), both for a static embedding about to be unloaded. anira_now_ms / anira_now_ns are the steady clock deadlines are spelled in.",
+      "doc": "One core per copy of anira (a shared library has one, every static embedding its own) holds what every context and handler shares: the thread groups and the inference queue, the loaded-model pools, the real-time log queue and its drain. It is created by the first call that needs it and lives until the copy is unloaded; a host never creates or destroys it, it only asks it to shut its threads down (anira_shutdown) or to free itself once nothing uses it (anira_release_core_if_idle), both for a static embedding about to be unloaded. anira_now_ms / anira_now_ns are the steady clock deadlines are spelled in.",
       "includes": [
         "<stdint.h>",
         "export.h",
@@ -7695,7 +7823,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "Frees the core when nothing uses it: no context, no handler, no pool thread, no user-driven inference thread and, on WebAssembly, no inference loop still running. Never blocks; the unload hook's call, after it stopped the pool (see anira_shutdown for an unload with an inference in flight).",
+          "doc": "Frees the core when nothing uses it: no context, no handler, no thread of anira's thread groups, no user-driven inference thread and, on WebAssembly, no inference loop still running. Never blocks; the unload hook's call, after it stopped the pool (see anira_shutdown for an unload with an inference in flight).",
           "return_doc": "Nonzero when the core was freed."
         },
         {
@@ -7715,7 +7843,7 @@
       "file": "thread.h",
       "guard": "ANIRA_ABI_THREAD_H",
       "brief": "User-driven inference threads, the WebAssembly Worker's primitive.",
-      "doc": "A host that configured its context with num_threads = 0 drives inference itself: it creates anira_inference_thread objects, bound to the core's queue, and either lets anira start a thread for each (anira_inference_thread_start: an OS thread natively, a Wasm Worker on WebAssembly) or runs the loop on a thread of its own (anira_inference_thread_run_loop). The objects outlive the context that created them and must be stopped before the library is unloaded.",
+      "doc": "A host that configured a thread group with a count of 0 (the realtime threads, anira_context_config_set_realtime_threads, or the normal threads) drives that group's work itself: it creates anira_inference_thread objects for the classes of work they serve (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL), bound to the core's queue, and either lets anira start a thread for each (anira_inference_thread_start: an OS thread natively, a Wasm Worker on WebAssembly) or runs the loop on a thread of its own (anira_inference_thread_run_loop). A host thread may also serve beside anira's own. The objects outlive the context that created them and must be stopped before the library is unloaded.",
       "includes": [
         "<stdint.h>",
         "export.h",
@@ -7724,6 +7852,18 @@
       ],
       "entities": [
         {
+          "kind": "define",
+          "name": "ANIRA_THREAD_REALTIME",
+          "value": "1u",
+          "doc": "anira_inference_thread_create's class: the thread serves REALTIME work (every Hard handler's), as the realtime threads do."
+        },
+        {
+          "kind": "define",
+          "name": "ANIRA_THREAD_NORMAL",
+          "value": "2u",
+          "doc": "anira_inference_thread_create's class: the thread serves NORMAL work (the Async contract's background jobs), as the normal threads do. ORed with ANIRA_THREAD_REALTIME, the thread serves both and takes REALTIME work first."
+        },
+        {
           "kind": "function",
           "name": "anira_inference_thread_create",
           "returns": "anira_status",
@@ -7731,7 +7871,12 @@
             {
               "type": "anira_context*",
               "name": "context",
-              "doc": "The context whose core the thread serves; the thread waits with the core's reconciled wait strategy, the first user's."
+              "doc": "The context whose core the thread serves."
+            },
+            {
+              "type": "uint32_t",
+              "name": "classes",
+              "doc": "The work the thread serves: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, or both ORed (REALTIME work first); never implied. The class of a group set to ANIRA_THREADS_SHARED rides with the other: a NORMAL thread serves REALTIME work under a realtime SHARED, a REALTIME thread NORMAL work under a normal SHARED."
             },
             {
               "type": "anira_inference_thread**",
@@ -7746,9 +7891,9 @@
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.2",
-          "doc": "Creates an inference thread bound to the core's queue. Nothing runs until anira_inference_thread_start or anira_inference_thread_run_loop.",
-          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL context or out."
+          "since": "0.5",
+          "doc": "Creates an inference thread bound to the core's queue, a host thread of the group of its classes: the realtime group's for a thread that serves REALTIME work (alone or with NORMAL), the normal group's for NORMAL alone. It waits for work by that group's idle wait as the core reconciled it (the first user's), and anira_inference_thread_start gives it the group's name and OS class. The classes are read against the core's groups as they are now. Nothing runs until anira_inference_thread_start or anira_inference_thread_run_loop. Every Hard handler's work is REALTIME and NORMAL work comes with the Async contract, so until then a thread that serves NORMAL alone, the realtime group not SHARED, takes no work: anira_inference_thread_execute returns 0 and its loop waits for its stop.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL context or out, and for classes 0 or with a bit beside ANIRA_THREAD_REALTIME and ANIRA_THREAD_NORMAL."
         },
         {
           "kind": "function",
@@ -7802,7 +7947,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "Spawns a thread that runs the loop: natively an OS thread at the inference-thread scheduling class (real-time where granted), which this call waits for until it is inside the loop, so a prepare that warms up (its pass needs a thread in its loop) finds it serving; on WebAssembly a Wasm Worker on the module's memory, which imports the context's worker module (anira_em_context_config_set_worker_module) first and enters the loop after this call returned. A second start while the loop runs, and an operating system or browser that refuses the thread, are returned, never silent: is_running stays 0 then.",
+          "doc": "Spawns a thread that runs the loop: natively an OS thread of its group (the classes it serves, anira_inference_thread_create), named and scheduled as the group's own threads: \"anira-realtime\" at the real-time OS class (where granted) for a thread that serves REALTIME work, \"anira-normal\" at the normal class for one that serves NORMAL work alone; a loop on the host's own thread (anira_inference_thread_run_loop, anira_inference_thread_execute) keeps the host's. This call waits for the thread until it is inside the loop, so a prepare that warms up (its pass needs a thread in its loop) finds it serving; on WebAssembly a Wasm Worker on the module's memory, which imports the context's worker module (anira_em_context_config_set_worker_module) first and enters the loop after this call returned. A second start while the loop runs, and an operating system or browser that refuses the thread, are returned, never silent: is_running stays 0 then.",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL thread; ANIRA_ERROR_INVALID_STATE when it is already running; ANIRA_ERROR_OUT_OF_MEMORY when the operating system refused to create the thread (a thread limit or its stack)."
         },
         {
@@ -7893,14 +8038,25 @@
         },
         {
           "kind": "function",
-          "name": "anira_num_inference_threads",
+          "name": "anira_num_realtime_threads",
           "returns": "uint32_t",
           "params": [],
           "thread": "thread-safe",
           "status": "promised",
-          "since": "0.2",
-          "doc": "The size of the default inference thread pool in this copy of anira: the pool exists while a handler does, so 0 before the first handler and when the context brought its own threads. User-driven threads are not counted.",
-          "return_doc": "The pool size."
+          "since": "0.5",
+          "doc": "The realtime threads anira runs in this copy now: a group's threads exist while a session that runs on them does, so 0 before the first prepare of a handler whose work they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group that runs REALTIME work starts with the first context). Host threads (anira_inference_thread_create) are not counted.",
+          "return_doc": "The realtime threads' count."
+        },
+        {
+          "kind": "function",
+          "name": "anira_num_normal_threads",
+          "returns": "uint32_t",
+          "params": [],
+          "thread": "thread-safe",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The normal threads anira runs in this copy now: 0 before the first prepare of a handler whose work they run (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not counted.",
+          "return_doc": "The normal threads' count."
         }
       ]
     },
@@ -7908,7 +8064,7 @@
       "file": "lifecycle.h",
       "guard": "ANIRA_ABI_LIFECYCLE_H",
       "brief": "The two records the processor and the engine descriptors share: what init and prepare receive.",
-      "doc": "The lifecycle of a processor (anira/abi/processor.h) and of a custom engine (anira/abi/engine.h) uses the same words on both sides, and the two callbacks both descriptors carry, init and prepare, receive the same records, declared here once. anira_init_info is what the init slot receives, once per carrier (a processor's registration, an engine object), at the first anira_handler_prepare that reaches it: the facts of the core in effect then (the log level, the size of the inference-thread pool) and the context of that handler. A refused init fails that prepare and leaves the carrier uninitialised, so the next prepare calls init again; release fires whether or not init ever ran. anira_prepare_info is what the prepare slot receives, once per handler (and, for an engine, per loaded model the handler runs on, beside the loaded pointer): the handler, its plan report, its entry count, a template of the model end of every slot, the canonical names and the flags of the prepare, ANIRA_PREPARE_EXCLUSIVE and ANIRA_PREPARE_OWN_EXECUTOR among them (whether the engine builds an executor of its own for the handler). Both records are Tier 2, struct_size first, no implicit padding, filled by anira and valid for the duration of the call: the callee copies what it keeps and never keeps the pointers (the handler and the report of a prepare record stay valid while the handler stays prepared).",
+      "doc": "The lifecycle of a processor (anira/abi/processor.h) and of a custom engine (anira/abi/engine.h) uses the same words on both sides, and the two callbacks both descriptors carry, init and prepare, receive the same records, declared here once. anira_init_info is what the init slot receives, once per carrier (a processor's registration, an engine object), at the first anira_handler_prepare that reaches it: the facts of the core in effect then (the log level, the sizes of the two thread groups) and the context of that handler. A refused init fails that prepare and leaves the carrier uninitialised, so the next prepare calls init again; release fires whether or not init ever ran. anira_prepare_info is what the prepare slot receives, once per handler (and, for an engine, per loaded model the handler runs on, beside the loaded pointer): the handler, its plan report, its entry count, a template of the model end of every slot, the canonical names and the flags of the prepare, ANIRA_PREPARE_EXCLUSIVE and ANIRA_PREPARE_OWN_EXECUTOR among them (whether the engine builds an executor of its own for the handler). Both records are Tier 2, struct_size first, no implicit padding, filled by anira and valid for the duration of the call: the callee copies what it keeps and never keeps the pointers (the handler and the report of a prepare record stay valid while the handler stays prepared).",
       "includes": [
         "<stddef.h>",
         "<stdint.h>",
@@ -7935,14 +8091,14 @@
               "doc": "anira_log_level: the level in effect in this copy of anira (the core reconciles one per process, the most verbose of its contexts')."
             },
             {
-              "name": "num_threads",
+              "name": "realtime_threads",
               "type": "uint32_t",
-              "doc": "The size of the inference-thread pool this copy of anira runs, what anira_num_inference_threads answers; 0 when the context brought its own threads (anira_inference_thread_create) or on a target without threads."
+              "doc": "The realtime threads this copy of anira runs once the prepare that reached the carrier is done, what anira_num_realtime_threads then answers (in an engine's query, the count the context asks for); 0 when the realtime group is ANIRA_THREADS_SHARED or its threads are the host's (anira_inference_thread_create), and on a target without threads."
             },
             {
-              "name": "reserved",
+              "name": "normal_threads",
               "type": "uint32_t",
-              "doc": "0."
+              "doc": "The normal threads likewise (anira_num_normal_threads; in an engine's query, the count the context asks for): 0 when the group runs no work of this prepare (it starts with the first handler whose work it runs: NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED), is ANIRA_THREADS_SHARED or its threads are the host's."
             },
             {
               "name": "context",
@@ -8036,7 +8192,7 @@
       "file": "processor.h",
       "guard": "ANIRA_ABI_PROCESSOR_H",
       "brief": "The ring accessors, the processor context and the processor descriptor (section 7).",
-      "doc": "A processor is a descriptor, not a class: anira_processor_desc names up to four phase callbacks (pre_process, post_process, before_inference, after_inference), a reset, a prepare, an unprepare, an init and a release function, one user_data slot and the real-time phases, and is handed once to anira_pipeline_add_processor, which copies it into a refcounted carrier. A pipeline holds at most one processor (a second anira_pipeline_add_processor is ANIRA_ERROR_INVALID_STATE): the processor owns every phase it fills, for every slot, and composes what it does not handle itself by calling the default bodies, explicitly, in its own code. The processor has no name: with one per pipeline a name identifies nothing, so every record about it says \"the processor\" and the consumer column of its anira_plan_ext rows reads \"processor\". The callbacks are the host's; nothing about a processor is a vtable in the library.\nOne registration serves every handler created from the pipeline. init runs once per registration, at the first anira_handler_prepare of a handler of the pipeline, before that handler's prepare, with an anira_init_info (anira/abi/lifecycle.h: the log level and the thread count in effect, the handler's context); a refused init fails that prepare and the next one calls init again. Each handler is prepared on its own: anira_handler_prepare calls the processor's prepare with an anira_prepare_info (the same header: the handler, the plan report, the entry count, a template of the model end of every slot, the canonical names and the flags of the prepare) and keeps the prepared pointer it hands back for that handler, which every phase call, the reset and the unprepare of that handler receive beside the registration's user_data, as (ctx, prepared, user_data). What a processor keeps per handler (its per-entry scratch, sized by num_entries) lives behind prepared, never behind user_data, which two handlers of one pipeline share. unprepare runs once per successful prepare, at the next anira_handler_prepare and at anira_handler_destroy, after the last phase call; release once, when the last carrier dies, whether or not init ever ran. The first chunk of a new stream (after prepare, after anira_handler_reset) calls the processor's reset before its pre_process, on the thread that runs pre_process, with that chunk's context in ANIRA_PHASE_RESET, where the accessors answer the role only and refuse a ring or a model tensor: what the processor keeps between chunks (a resampler, an overlap buffer, a filter's history) starts over there. The same lifecycle, with the same words, is the engine descriptor's (anira/abi/engine.h).\nThe phases of one chunk. pre_process runs on the thread where the host end is produced (the thread that drives the Hard entries; under an Async contract the inference thread) and takes the host end of every slot, the ring of a Streamed tensor, to the MODEL tensor of that slot: the chunking and every conversion, a spectrogram model's FFT included, live here, in the domain of the host end. Then, on an inference thread: anira feeds the State inputs, before_inference runs, anira crosses the edge into the backend's domain, the engine runs, anira crosses the edge back, after_inference runs, anira captures the State outputs. Then post_process takes the model tensor of every output slot back to the host end, on the thread where the host end is consumed. The edge sits directly before and after the engine and is anira's: a processor never crosses a domain, and in this pre-release every host end and every model tensor is host memory (ANIRA_DOMAIN_HOST, the host domain a contract declares per tensor with anira_contract_set_host_domain), each model tensor in its spec's dtype. One pre_process call forms exactly one chunk; a host block that holds several hops forms several chunks, one call each.\nEvery phase callback receives an anira_processor_ctx that anira fills on its own stack for the duration of the call: the phase, the engine and provider of the plan the chunk was submitted under, the tensor counts of the model's input and output lists, the entry the chunk occupies, and an opaque frame. The tensors and the rings are not in the record: a processor asks per slot, the tensor's position in the model configuration's input or output list (the order the engine binds, and the one number every entry of anira_handler uses). Every accessor returns a status and fills an out-parameter, reset on any status but ANIRA_OK: anira_processor_input_role and anira_processor_output_role answer what the tensor is (the spec's anira_role); anira_processor_input_ring and anira_processor_output_ring hand out the ring of a Streamed tensor in the phase that moves it (pre_process for an input, post_process for an output); anira_processor_input_tensor and anira_processor_output_tensor fill a descriptor of the model end of the slot (the inputs in pre_process and before_inference, the outputs in after_inference and post_process; in pre_process and post_process a State slot has no host end, in the two hooks every slot answers). A slot always has a role. Asking for a ring or a model tensor the slot does not have in this phase is a bug in the processor, not an answer: a processor knows what a slot is, from its model config or by asking the role first, so the accessor answers ANIRA_ERROR_INVALID_STATE and records it in anira_handler_rt_error with one latched record per kind naming the entry, the slot and the phase, as a slot out of range is recorded (ANIRA_ERROR_INVALID_ARGUMENT). The descriptor of a model end is built on every call over the memory the tensor has right now (an engine may swap it between two inferences), so nothing about it may be cached across calls. Further accessors may be appended in a later version; the record's layout does not change for them. The rings stay inside anira: a processor moves elements through the ten anira_ring accessors, which state the dtype they believe the ring holds and move nothing when it is another one (nothing converts, in either direction).\nA NULL phase slot of the descriptor means anira's default body runs for that phase (anira_processor_default_pre_process pops one hop per Streamed input into its model tensor, anira_processor_default_post_process pushes one hop per Streamed output; a Static slot is materialised ahead of pre_process and captured behind post_process by anira itself). A filled slot means the processor owns the phase for every slot with a host end and calls the default itself for what it does not handle. anira counts: after pre_process every Streamed input ring must have given up exactly the slot's hop per channel, after post_process every Streamed output ring must have gained exactly its hop. A shortfall is repaired, so the stream stays aligned (the missing elements are discarded from an input ring, an output ring is topped up with zeros); an excess cannot be undone. Either way anira_handler_rt_error reads ANIRA_ERROR_CONFIG and one latched record names the phase, the tensor, the expected and the moved count. A phase callback that returns anything but ANIRA_OK fails its chunk: the status goes into anira_handler_rt_error with one latched record naming the phase, and the chunk delivers zeros at its stream position (a failed pre_process is not submitted to an engine; a failed before_inference or after_inference skips the rest and zeroes the model outputs; after a failed post_process anira tops every Streamed output ring up to the chunk's hop with zeros, because a ring cannot take a push back).\nThe real-time promise is the descriptor's realtime_phases, per phase, not an attribute of the callback type: the bit of a phase (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of pre_process, post_process, before_inference, after_inference or reset) says that phase allocates nothing, locks nothing and blocks on nothing. anira_handler_prepare checks the promise against the placement: every filled phase the contract runs on the driver thread must carry its bit, else ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are pre_process, post_process and reset, and under inline execution (ANIRA_EXECUTION_INLINE) before_inference and after_inference too; under an Async contract none. A promised phase that is not filled is no error. anira's own side is real-time whatever the bits say: the ring accessors, the eight context accessors and the two default bodies are ANIRA_NONBLOCKING, so a real-time processor body is composed of nonblocking calls, and an author who wants the compiler's check declares the callback [[clang::nonblocking]] (ANIRA_NONBLOCKING) themselves. In this pre-release the contract is Hard, so ticket is ANIRA_TICKET_INVALID. variant is the variant of the chunk's plan: its index in the inference stage's list.",
+      "doc": "A processor is a descriptor, not a class: anira_processor_desc names up to four phase callbacks (pre_process, post_process, before_inference, after_inference), a reset, a prepare, an unprepare, an init and a release function, one user_data slot and the real-time phases, and is handed once to anira_pipeline_add_processor, which copies it into a refcounted carrier. A pipeline holds at most one processor (a second anira_pipeline_add_processor is ANIRA_ERROR_INVALID_STATE): the processor owns every phase it fills, for every slot, and composes what it does not handle itself by calling the default bodies, explicitly, in its own code. The processor has no name: with one per pipeline a name identifies nothing, so every record about it says \"the processor\" and the consumer column of its anira_plan_ext rows reads \"processor\". The callbacks are the host's; nothing about a processor is a vtable in the library.\nOne registration serves every handler created from the pipeline. init runs once per registration, at the first anira_handler_prepare of a handler of the pipeline, before that handler's prepare, with an anira_init_info (anira/abi/lifecycle.h: the log level and the thread groups' sizes in effect, the handler's context); a refused init fails that prepare and the next one calls init again. Each handler is prepared on its own: anira_handler_prepare calls the processor's prepare with an anira_prepare_info (the same header: the handler, the plan report, the entry count, a template of the model end of every slot, the canonical names and the flags of the prepare) and keeps the prepared pointer it hands back for that handler, which every phase call, the reset and the unprepare of that handler receive beside the registration's user_data, as (ctx, prepared, user_data). What a processor keeps per handler (its per-entry scratch, sized by num_entries) lives behind prepared, never behind user_data, which two handlers of one pipeline share. unprepare runs once per successful prepare, at the next anira_handler_prepare and at anira_handler_destroy, after the last phase call; release once, when the last carrier dies, whether or not init ever ran. The first chunk of a new stream (after prepare, after anira_handler_reset) calls the processor's reset before its pre_process, on the thread that runs pre_process, with that chunk's context in ANIRA_PHASE_RESET, where the accessors answer the role only and refuse a ring or a model tensor: what the processor keeps between chunks (a resampler, an overlap buffer, a filter's history) starts over there. The same lifecycle, with the same words, is the engine descriptor's (anira/abi/engine.h).\nThe phases of one chunk. pre_process runs on the thread where the host end is produced (the thread that drives the Hard entries; under an Async contract the inference thread) and takes the host end of every slot, the ring of a Streamed tensor, to the MODEL tensor of that slot: the chunking and every conversion, a spectrogram model's FFT included, live here, in the domain of the host end. Then, on an inference thread: anira feeds the State inputs, before_inference runs, anira crosses the edge into the backend's domain, the engine runs, anira crosses the edge back, after_inference runs, anira captures the State outputs. Then post_process takes the model tensor of every output slot back to the host end, on the thread where the host end is consumed. The edge sits directly before and after the engine and is anira's: a processor never crosses a domain, and in this pre-release every host end and every model tensor is host memory (ANIRA_DOMAIN_HOST, the host domain a contract declares per tensor with anira_contract_set_host_domain), each model tensor in its spec's dtype. One pre_process call forms exactly one chunk; a host block that holds several hops forms several chunks, one call each.\nEvery phase callback receives an anira_processor_ctx that anira fills on its own stack for the duration of the call: the phase, the engine and provider of the plan the chunk was submitted under, the tensor counts of the model's input and output lists, the entry the chunk occupies, and an opaque frame. The tensors and the rings are not in the record: a processor asks per slot, the tensor's position in the model configuration's input or output list (the order the engine binds, and the one number every entry of anira_handler uses). Every accessor returns a status and fills an out-parameter, reset on any status but ANIRA_OK: anira_processor_input_role and anira_processor_output_role answer what the tensor is (the spec's anira_role); anira_processor_input_ring and anira_processor_output_ring hand out the ring of a Streamed tensor in the phase that moves it (pre_process for an input, post_process for an output); anira_processor_input_tensor and anira_processor_output_tensor fill a descriptor of the model end of the slot (the inputs in pre_process and before_inference, the outputs in after_inference and post_process; in pre_process and post_process a State slot has no host end, in the two hooks every slot answers). A slot always has a role. Asking for a ring or a model tensor the slot does not have in this phase is a bug in the processor, not an answer: a processor knows what a slot is, from its model config or by asking the role first, so the accessor answers ANIRA_ERROR_INVALID_STATE and records it in anira_handler_rt_error with one latched record per kind naming the entry, the slot and the phase, as a slot out of range is recorded (ANIRA_ERROR_INVALID_ARGUMENT). The descriptor of a model end is built on every call over the memory the tensor has right now (an engine may swap it between two inferences), so nothing about it may be cached across calls. Further accessors may be appended in a later version; the record's layout does not change for them. The rings stay inside anira: a processor moves elements through the ten anira_ring accessors, which state the dtype they believe the ring holds and move nothing when it is another one (nothing converts, in either direction).\nA NULL phase slot of the descriptor means anira's default body runs for that phase (anira_processor_default_pre_process pops one hop per Streamed input into its model tensor, anira_processor_default_post_process pushes one hop per Streamed output; a Static slot is materialised ahead of pre_process and captured behind post_process by anira itself). A filled slot means the processor owns the phase for every slot with a host end and calls the default itself for what it does not handle. anira counts: after pre_process every Streamed input ring must have given up exactly the slot's hop per channel, after post_process every Streamed output ring must have gained exactly its hop. A shortfall is repaired, so the stream stays aligned (the missing elements are discarded from an input ring, an output ring is topped up with zeros); an excess cannot be undone. Either way anira_handler_rt_error reads ANIRA_ERROR_CONFIG and one latched record names the phase, the tensor, the expected and the moved count. A phase callback that returns anything but ANIRA_OK fails its chunk: the status goes into anira_handler_rt_error with one latched record naming the phase, and the chunk delivers zeros at its stream position (a failed pre_process is not submitted to an engine; a failed before_inference or after_inference skips the rest and zeroes the model outputs; after a failed post_process anira tops every Streamed output ring up to the chunk's hop with zeros, because a ring cannot take a push back).\nThe real-time promise is the descriptor's realtime_phases, per phase, not an attribute of the callback type: the bit of a phase (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of pre_process, post_process, before_inference, after_inference or reset) says that phase allocates nothing, locks nothing and blocks on nothing. anira_handler_prepare checks the promise against the placement: every filled phase the contract runs on the driver thread must carry its bit, else ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are pre_process, post_process and reset, and under inline execution (ANIRA_EXECUTION_INLINE) before_inference and after_inference too; under an Async contract none. A promised phase that is not filled is no error. anira's own side is real-time whatever the bits say: the ring accessors, the eight context accessors and the two default bodies are ANIRA_NONBLOCKING, so a real-time processor body is composed of nonblocking calls, and an author who wants the compiler's check declares the callback [[clang::nonblocking]] (ANIRA_NONBLOCKING) themselves. In this pre-release the contract is Hard, so ticket is ANIRA_TICKET_INVALID. variant is the variant of the chunk's plan: its index in the inference stage's list.",
       "includes": [
         "<stddef.h>",
         "<stdint.h>",
@@ -8939,7 +9095,7 @@
       "file": "engine.h",
       "guard": "ANIRA_ABI_ENGINE_H",
       "brief": "The engine descriptor, its load record and the engine context: a custom engine as an object, added to pipelines.",
-      "doc": "An engine is a descriptor, not a class: anira_engine_desc names a process function, a reset, a prepare, an unprepare, a load, an unload, an init and a release function, one user_data slot, the extension kinds it consumes and its flags. anira_custom_engine_create copies it, under a reverse-URI id, into a refcounted anira_custom_engine, which anira_pipeline_add_engine adds to pipelines: the object is what the engine is, the id is how model entries name it, and both are fixed at create, so an engine has one id in every pipeline it is added to. One engine may be added to any number of pipelines; the pipelines and every handler created from them share it, and the engines of one pipeline have distinct ids. The id is unique per pipeline, not per process: two engine objects may carry one id in two pipelines (two instances of a plugin, each with its own engine). A model entry names the engine as ANIRA_ENGINE_CUSTOM with its id (anira_model_config_add_model_path, anira_model_config_add_model_bytes) and a candidate of anira_pipeline_add_inference with the same pair selects it; wherever the engine-provider pair travels a custom engine is ANIRA_ENGINE_CUSTOM with its id (anira_backend_id, anira_plan_info; a processor reads it with anira_processor_engine). An added engine no entry names is not a plan and not an error; an entry whose id no engine of the pipeline serves is ANIRA_ERROR_NOT_SUPPORTED at anira_handler_create. Which of an engine's declared providers are usable here is its query's answer (anira_engine_query_fn, a tail slot of the descriptor, the engine's own GetAvailableProviders): anira_handler_create checks every candidate's provider of the engine against it (and keeps the answer, which anira_handler_prepare checks the plans against again without a query), and anira_pipeline_capabilities_backends / _edge report the engine's rows beside the context's, so a custom engine's capabilities are declared, measured and visible as a built-in engine's are.\nThe lifecycle is the processor's (anira/abi/processor.h) with one level more, the same words on both sides, from the outermost level in. init runs once per engine object, at the first anira_handler_prepare that reaches it (a row of the engine survives validation), with an anira_init_info (anira/abi/lifecycle.h: the log level and the thread count in effect, the handler's context), before the engine's first load; a refused init fails that prepare and the next one calls init again. load runs once per loaded model anira pools, with an anira_engine_load_info (the variant, the entry's row, a template of every tensor on the engine's side, the name each slot binds to, the shared call slots) and hands back a loaded pointer: this is where the weights are loaded; unload frees them, when the last handler holding the loaded model is re-prepared or destroyed. prepare runs once per handler and loaded model the handler runs on, at anira_handler_prepare, with the anira_prepare_info the processor's prepare receives (the handler, its plan report, its entry count, the model-end templates, the canonical names and the flags of the prepare) and the loaded pointer, and hands back a prepared pointer: what the engine keeps per handler, the executor of the handler's own included when the record's flags carry ANIRA_PREPARE_OWN_EXECUTOR; unprepare gives it back, once per successful prepare, at the handler's next prepare or its destroy, before the loaded model is released. Every process and reset call receives the handler's prepared pointer beside the engine's user_data, as (ctx, prepared, user_data), and the loaded pointer in the context (anira_engine_ctx.loaded). release fires once, when the last reference to the engine dies (its handle, the pipelines it was added to, their handlers, the loaded models), after every unload, whether or not init ever ran.\nTwo handlers share one loaded model when they run the same engine object on an equal model configuration (the whole variant: every entry, spec and extension the engine may read through load's record) resolved to equal tensors, on the same provider, whichever pipelines they were created from; two engine objects never share, even under one id with the same callbacks. The shared call slots of a loaded model are its instances (anira_engine_load_info.instances, the model's max_instances, ANIRA_INSTANCES_AUTO resolved to the pool's thread count): a process call of a handler whose model is stateless claims one of them, and no two calls run at once on one instance. A model declared ANIRA_MODEL_STATEFUL or with a declared State pair is loaded once too, with 0 shared slots: its handlers are exclusive (ANIRA_PREPARE_EXCLUSIVE at their prepare; their inferences run one at a time and in order, under the dispatch gate) and their prepare carries ANIRA_PREPARE_OWN_EXECUTOR: their calls carry ANIRA_ENGINE_CALL_OWN_EXECUTOR with instance 0, claim no shared slot and run on the executor their prepare built. An inline handler (ANIRA_EXECUTION_INLINE) is the same in that: its load has 0 shared slots (another loaded model than a worker handler's of the same stateless model), its prepare carries ANIRA_PREPARE_OWN_EXECUTOR (beside ANIRA_PREPARE_EXCLUSIVE only for a stateful model), and its driver thread runs every call on the own executor. A handler's prepare asks for one executor of its own with ANIRA_PREPARE_OWN_EXECUTOR in anira_prepare_info.flags, beside the load's shared slots: a call carrying ANIRA_ENGINE_CALL_OWN_EXECUTOR runs on it, every other call on the shared slot its instance names, and the two kinds of one handler may run at once, so an engine never lets them meet on one executor or one piece of per-slot state. The engine binds by name where its side has names: the load record carries the name each slot binds to (the entry's tensors record, else the canonical name), and an engine that cannot bind a slot refuses load.\nprocess runs on an inference thread, or on the driver thread of an inline handler (inside the host's Hard entry, and during its prepare's warm-up pass on the preparing thread), in ANIRA_PHASE_INFERENCE, over an anira_engine_ctx, the engine's twin of the processor context (Tier 1, 64 bytes, ANIRA_STRUCT_ENGINE_CTX, on anira's stack for the duration of the call): the instance of the loaded model the call runs on, the chunk's entry, the two tensor arrays in slot order, State tensors included, the ticket, the per-call flags and the loaded pointer. The engine rule: read every extent and every memory handle (data pointer, byte_offset, strides, domain) from the tensors of THIS call, never from a value kept at load or prepare, and never assume a tensor is anira's own buffer (the halves of a declared State pair alternate between two buffers; a later pre-release hands a caller's Buffer tensor over in place). A status other than ANIRA_OK fails the chunk: it lands in anira_handler_rt_error with one latched record, anira zeroes the outputs, the chunk delivers zeros at its stream position, a State pair keeps its last good value (an aliasing engine, ANIRA_ENGINE_FLAG_STATE_ALIAS, writes in place: what a failed call left in the buffer is its own). reset re-initialises the state an engine keeps per handler: for an exclusive handler, at the first inference of a new stream (after prepare, after anira_handler_reset), on that handler's prepared with that inference's context, right before its process; a handler whose model is stateless is never reset. The flags are the engine's promises, reported in anira_plan_info.engine_flags and consumed by later contract options (ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL, ANIRA_ENGINE_FLAG_REALTIME_SAFE, ANIRA_ENGINE_FLAG_DYNAMIC_TIME, ANIRA_ENGINE_FLAG_STATE_ALIAS of anira/abi/enums.h); a bit this header does not define is ANIRA_ERROR_INVALID_ARGUMENT at anira_custom_engine_create. The callback typedefs carry no real-time attribute: whether process is real-time is the engine's own promise, the flag. The C++ face is anira::Engine of anira/anira.hpp.",
+      "doc": "An engine is a descriptor, not a class: anira_engine_desc names a process function, a reset, a prepare, an unprepare, a load, an unload, an init and a release function, one user_data slot, the extension kinds it consumes and its flags. anira_custom_engine_create copies it, under a reverse-URI id, into a refcounted anira_custom_engine, which anira_pipeline_add_engine adds to pipelines: the object is what the engine is, the id is how model entries name it, and both are fixed at create, so an engine has one id in every pipeline it is added to. One engine may be added to any number of pipelines; the pipelines and every handler created from them share it, and the engines of one pipeline have distinct ids. The id is unique per pipeline, not per process: two engine objects may carry one id in two pipelines (two instances of a plugin, each with its own engine). A model entry names the engine as ANIRA_ENGINE_CUSTOM with its id (anira_model_config_add_model_path, anira_model_config_add_model_bytes) and a candidate of anira_pipeline_add_inference with the same pair selects it; wherever the engine-provider pair travels a custom engine is ANIRA_ENGINE_CUSTOM with its id (anira_backend_id, anira_plan_info; a processor reads it with anira_processor_engine). An added engine no entry names is not a plan and not an error; an entry whose id no engine of the pipeline serves is ANIRA_ERROR_NOT_SUPPORTED at anira_handler_create. Which of an engine's declared providers are usable here is its query's answer (anira_engine_query_fn, a tail slot of the descriptor, the engine's own GetAvailableProviders): anira_handler_create checks every candidate's provider of the engine against it (and keeps the answer, which anira_handler_prepare checks the plans against again without a query), and anira_pipeline_capabilities_backends / _edge report the engine's rows beside the context's, so a custom engine's capabilities are declared, measured and visible as a built-in engine's are.\nThe lifecycle is the processor's (anira/abi/processor.h) with one level more, the same words on both sides, from the outermost level in. init runs once per engine object, at the first anira_handler_prepare that reaches it (a row of the engine survives validation), with an anira_init_info (anira/abi/lifecycle.h: the log level and the thread groups' sizes in effect, the handler's context), before the engine's first load; a refused init fails that prepare and the next one calls init again. load runs once per loaded model anira pools, with an anira_engine_load_info (the variant, the entry's row, a template of every tensor on the engine's side, the name each slot binds to, the shared call slots) and hands back a loaded pointer: this is where the weights are loaded; unload frees them, when the last handler holding the loaded model is re-prepared or destroyed. prepare runs once per handler and loaded model the handler runs on, at anira_handler_prepare, with the anira_prepare_info the processor's prepare receives (the handler, its plan report, its entry count, the model-end templates, the canonical names and the flags of the prepare) and the loaded pointer, and hands back a prepared pointer: what the engine keeps per handler, the executor of the handler's own included when the record's flags carry ANIRA_PREPARE_OWN_EXECUTOR; unprepare gives it back, once per successful prepare, at the handler's next prepare or its destroy, before the loaded model is released. Every process and reset call receives the handler's prepared pointer beside the engine's user_data, as (ctx, prepared, user_data), and the loaded pointer in the context (anira_engine_ctx.loaded). release fires once, when the last reference to the engine dies (its handle, the pipelines it was added to, their handlers, the loaded models), after every unload, whether or not init ever ran.\nTwo handlers share one loaded model when they run the same engine object on an equal model configuration (the whole variant: every entry, spec and extension the engine may read through load's record) resolved to equal tensors, on the same provider, whichever pipelines they were created from; two engine objects never share, even under one id with the same callbacks. The shared call slots of a loaded model are its instances (anira_engine_load_info.instances, the model's max_instances, ANIRA_INSTANCES_AUTO resolved to the thread count of the group that runs the handler's work): a process call of a handler whose model is stateless claims one of them, and no two calls run at once on one instance. A model declared ANIRA_MODEL_STATEFUL or with a declared State pair is loaded once too, with 0 shared slots: its handlers are exclusive (ANIRA_PREPARE_EXCLUSIVE at their prepare; their inferences run one at a time and in order, under the dispatch gate) and their prepare carries ANIRA_PREPARE_OWN_EXECUTOR: their calls carry ANIRA_ENGINE_CALL_OWN_EXECUTOR with instance 0, claim no shared slot and run on the executor their prepare built. An inline handler (ANIRA_EXECUTION_INLINE) is the same in that: its load has 0 shared slots (another loaded model than a worker handler's of the same stateless model), its prepare carries ANIRA_PREPARE_OWN_EXECUTOR (beside ANIRA_PREPARE_EXCLUSIVE only for a stateful model), and its driver thread runs every call on the own executor. A handler's prepare asks for one executor of its own with ANIRA_PREPARE_OWN_EXECUTOR in anira_prepare_info.flags, beside the load's shared slots: a call carrying ANIRA_ENGINE_CALL_OWN_EXECUTOR runs on it, every other call on the shared slot its instance names, and the two kinds of one handler may run at once, so an engine never lets them meet on one executor or one piece of per-slot state. The engine binds by name where its side has names: the load record carries the name each slot binds to (the entry's tensors record, else the canonical name), and an engine that cannot bind a slot refuses load.\nprocess runs on an inference thread, or on the driver thread of an inline handler (inside the host's Hard entry, and during its prepare's warm-up pass on the preparing thread), in ANIRA_PHASE_INFERENCE, over an anira_engine_ctx, the engine's twin of the processor context (Tier 1, 64 bytes, ANIRA_STRUCT_ENGINE_CTX, on anira's stack for the duration of the call): the instance of the loaded model the call runs on, the chunk's entry, the two tensor arrays in slot order, State tensors included, the ticket, the per-call flags and the loaded pointer. The engine rule: read every extent and every memory handle (data pointer, byte_offset, strides, domain) from the tensors of THIS call, never from a value kept at load or prepare, and never assume a tensor is anira's own buffer (the halves of a declared State pair alternate between two buffers; a later pre-release hands a caller's Buffer tensor over in place). A status other than ANIRA_OK fails the chunk: it lands in anira_handler_rt_error with one latched record, anira zeroes the outputs, the chunk delivers zeros at its stream position, a State pair keeps its last good value (an aliasing engine, ANIRA_ENGINE_FLAG_STATE_ALIAS, writes in place: what a failed call left in the buffer is its own). reset re-initialises the state an engine keeps per handler: for an exclusive handler, at the first inference of a new stream (after prepare, after anira_handler_reset), on that handler's prepared with that inference's context, right before its process; a handler whose model is stateless is never reset. The flags are the engine's promises, reported in anira_plan_info.engine_flags and consumed by later contract options (ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL, ANIRA_ENGINE_FLAG_REALTIME_SAFE, ANIRA_ENGINE_FLAG_DYNAMIC_TIME, ANIRA_ENGINE_FLAG_STATE_ALIAS of anira/abi/enums.h); a bit this header does not define is ANIRA_ERROR_INVALID_ARGUMENT at anira_custom_engine_create. The callback typedefs carry no real-time attribute: whether process is real-time is the engine's own promise, the flag. The C++ face is anira::Engine of anira/anira.hpp.",
       "includes": [
         "<stddef.h>",
         "<stdint.h>",
@@ -9006,7 +9162,7 @@
             {
               "name": "instances",
               "type": "uint32_t",
-              "doc": "The shared call slots of this loaded model: the process calls that may run at once on them, each on its own instance below this count (anira_engine_ctx.instance), the model's max_instances for a stateless model (ANIRA_INSTANCES_AUTO resolved to the inference pool's thread count, at least 1), at most the pool's thread count; 0 for a model declared ANIRA_MODEL_STATEFUL or with a declared State pair, whose handlers are exclusive and run on the executor their prepare builds (ANIRA_PREPARE_EXCLUSIVE and ANIRA_PREPARE_OWN_EXECUTOR), never on a shared slot, and for the model of an inline handler (ANIRA_EXECUTION_INLINE), which runs every call on the executor its prepare builds and gets no shared slot it would never use. A hybrid handler (ANIRA_EXECUTION_HYBRID) loads the stateless model's ordinary record, the worker's, with its shared slots."
+              "doc": "The shared call slots of this loaded model: the process calls that may run at once on them, each on its own instance below this count (anira_engine_ctx.instance), the model's max_instances for a stateless model (ANIRA_INSTANCES_AUTO resolved to the thread count of the group that runs the handler's work, at least 1), at most that group's thread count; 0 for a model declared ANIRA_MODEL_STATEFUL or with a declared State pair, whose handlers are exclusive and run on the executor their prepare builds (ANIRA_PREPARE_EXCLUSIVE and ANIRA_PREPARE_OWN_EXECUTOR), never on a shared slot, and for the model of an inline handler (ANIRA_EXECUTION_INLINE), which runs every call on the executor its prepare builds and gets no shared slot it would never use. A hybrid handler (ANIRA_EXECUTION_HYBRID) loads the stateless model's ordinary record, the worker's, with its shared slots."
             },
             {
               "name": "provider",
@@ -9296,7 +9452,7 @@
             {
               "type": "const anira_init_info*",
               "name": "info",
-              "doc": "The facts of the core in effect at the call (the log level, the thread count the context asks for, the context asking); valid until the callback returns."
+              "doc": "The facts of the core in effect at the call (the log level, the thread counts the context asks for, the context asking); valid until the callback returns."
             },
             {
               "type": "void*",
@@ -9549,7 +9705,7 @@
             {
               "name": "wait_strategy",
               "type": "uint32_t",
-              "doc": "anira_wait_strategy: how the driver thread waits for a completion on this edge, the handler's driver_wait as the last prepare resolved it (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference threads' wait for work is the context's and is reported by anira_context_config_threads."
+              "doc": "anira_wait_strategy: how the driver thread waits for a completion on this edge, the handler's driver_wait as the last prepare resolved it (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference threads' wait for work is their thread group's idle wait, reported by anira_context_config_realtime_idle_wait."
             },
             {
               "name": "recipe",
@@ -9727,7 +9883,7 @@
             {
               "name": "rt_parallel",
               "type": "uint32_t",
-              "doc": "The inferences of this plan that run at once, n: 1 for an exclusive session (a stateful model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), k for a hybrid one (ANIRA_EXECUTION_HYBRID: 1 + the shared instances below, the driver thread's executor beside them), else the shared instances of the plan's model: the max_instances its variant declares, ANIRA_INSTANCES_AUTO resolved to the inference pool's thread count and a count clamped to it. The variants of a stage declare one value (anira_pipeline_add_inference), so in the rows of a prepare it is the count the session is sized for and the latency is computed with; a row anira_handler_add_variant appends is resolved against the pool as it is at that call. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The inferences of this plan that run at once, n: 1 for an exclusive session (a stateful model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), k for a hybrid one (ANIRA_EXECUTION_HYBRID: 1 + the shared instances below, the driver thread's executor beside them), else the shared instances of the plan's model: the max_instances its variant declares, ANIRA_INSTANCES_AUTO resolved to the thread count of the group that runs the handler's work and a count clamped to it. The variants of a stage declare one value (anira_pipeline_add_inference), so in the rows of a prepare it is the count the session is sized for and the latency is computed with; a row anira_handler_add_variant appends is resolved against the pool as it is at that call. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "rt_factor",
@@ -9777,7 +9933,7 @@
             {
               "name": "pickup_margin_ms",
               "type": "double",
-              "doc": "The pickup margin the plan's latency is sized with, in milliseconds: under ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the plan's inferences, an idle inference thread's worst pickup under the pool's wait strategy (the core's first context's, anira_context_config_set_threads), which the latency counts once per call as a delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's share. The handler's, the same in every row of a report; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The pickup margin the plan's latency is sized with, in milliseconds: under ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the plan's inferences, an idle inference thread's worst pickup under the idle wait of the thread group that runs the plan's inferences (the core's first context's, anira_context_config_set_realtime_idle_wait), which the latency counts once per call as a delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's share. The handler's, the same in every row of a report; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."
             }
           ],
           "init": {
@@ -10129,7 +10285,7 @@
           "thread": "main-thread & !loader-lock",
           "status": "promised",
           "since": "0.2",
-          "doc": "Destroys a handler: releases its session (in-flight inferences are drained, the thread pool joins with the last session of this copy, which is why the call must not run under a loader lock), then calls the processor's unprepare for this handler when its prepare succeeded (no phase call runs afterwards), frees the plan report, stops counting as a user of the core, drops the handler's reference on its context and its share of the processor and engine carriers (the release function of a processor or an engine fires here when this handler held the last one). The driver thread must have stopped calling the Hard entries. A control entry of the handler that runs on another thread (anira_handler_prepare, anira_handler_add_variant, anira_handler_remove_variant) is waited for; called from inside a callback of one, on its thread, the destroy does nothing and logs one Error record (the handler stays alive); so it does from inside a driver-thread entry of the handler (a processor's phase or hook, or the miss callback, which that entry runs on the driver thread), and on an inference thread inside a chunk of the handler's session (a processor's inference hook or an engine's process there), whose drain would wait for that chunk. A plugin must destroy its handlers, then its contexts, before its host unloads it (its instance teardown or module-exit entry point), and never from its own static destructors or DllMain, which run inside the unload under the loader lock."
+          "doc": "Destroys a handler: releases its session (in-flight inferences are drained, the thread groups join with the last session of this copy, which is why the call must not run under a loader lock), then calls the processor's unprepare for this handler when its prepare succeeded (no phase call runs afterwards), frees the plan report, stops counting as a user of the core, drops the handler's reference on its context and its share of the processor and engine carriers (the release function of a processor or an engine fires here when this handler held the last one). The driver thread must have stopped calling the Hard entries. A control entry of the handler that runs on another thread (anira_handler_prepare, anira_handler_add_variant, anira_handler_remove_variant) is waited for; called from inside a callback of one, on its thread, the destroy does nothing and logs one Error record (the handler stays alive); so it does from inside a driver-thread entry of the handler (a processor's phase or hook, or the miss callback, which that entry runs on the driver thread), and on an inference thread inside a chunk of the handler's session (a processor's inference hook or an engine's process there), whose drain would wait for that chunk. A plugin must destroy its handlers, then its contexts, before its host unloads it (its instance teardown or module-exit entry point), and never from its own static destructors or DllMain, which run inside the unload under the loader lock."
         },
         {
           "kind": "function",
@@ -10573,7 +10729,7 @@
           "nonblocking": true,
           "status": "promised",
           "since": "0.2",
-          "doc": "Pushes one block into the input ring of in_slot, submits whatever inferences are due, collects the completed ones and pops one block from the output ring of out_slot into the memory of out; the two sample counts may differ under a time ratio, and the two slots are independent (a model whose stream is input 1 and output 0 calls anira_handler_process(handler, in, 1, out, 0, delivered)). Accepts a planar tensor (ANIRA_TENSOR_PLANAR) as well as one block read by strides (interleaved is strides {1, channels}) or packed, for any channel count; each side has its own description and its own dtype, which must be its slot's ring dtype (nothing converts). A single form is the form of a Streamed slot: the single form of a Static slot is anira_handler_set_static_input / anira_handler_get_static_output, a State tensor is carried by no Hard entry, and an in_slot or out_slot that names a Static or a State tensor is refused (a generator with Static input 0 calls anira_handler_set_static_input(0) and anira_handler_pop_data(0)). Every tensor is validated before anything is pushed, so a refusal pushes nothing. Each tensor carries one host block of the contract's host_block_max at most, ceil(b) samples of the block b on its slot's stream (the header doc): a larger shape[1] is refused, never cut to its tail. A block whose inference has not completed is an on_miss event: the contract's policy fills out (ANIRA_MISS_ZEROS zeros, ANIRA_MISS_HOLD_LAST the last delivered block, ANIRA_MISS_BYPASS min(shape[1] of in, shape[1] of out) samples per channel of the input block when in_slot is the anchored input's slot and zeros past it; any other slot zeros, ANIRA_MISS_CALLBACK what the contract's anira_miss_fn writes) and the call returns ANIRA_MISSED, a success: the memory is valid and the stream stays time-aligned. A refusal is a failure status (ANIRA_FAILED), recorded in anira_handler_rt_error; a miss is not recorded. One tensor handed over as in and out is in place, and ANIRA_MISS_BYPASS leaves it where it is; input and output memory that overlap under two different descriptions (an interleaved input over planar views of the same bytes) are undefined on an ANIRA_MISS_BYPASS miss. release, manager_ctx and acquire of the tensors are not read: the memory is borrowed until the call returns. A model with several Streamed inputs is driven by one call per host block over all of them (anira_handler_process_multi); separate single-slot calls per stream keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other call by the block the last anchored call moved. The submit: a call that submits inferences to the inference threads (worker execution, a hybrid call's offered chunks) wakes the threads asleep on the context's job queue once, for all of them, under the pool's ANIRA_WAIT_BLOCKING (the context's default natively, anira_context_config_set_threads): a system call on the driver thread while an inference thread sleeps there (on Apple platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0 (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under worker execution) the call never waits and reads no clock. Above 0, a call that requests a Streamed output (shape[1] of out above 0) waits for its block from the call's start, at most the ratio's share of the call's block's period (shape[1] of the anchored tensor at the contract's host_rate; a call that does not carry the anchored slot takes the block the last call that carried it moved, at most host_block_max), and only until the block is deliverable, as a _wait twin with a finite timeout waits (anira_handler_process_wait); the latency (anira_handler_get_latency) is sized for that wait, so a block the inference completes within it is delivered and not missed. The wait follows the chunks' completion words by the contract's driver_wait (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the wait alone, and the submit's wake below; the non-real-time mode's wait is not exempt), and is bounded by its deadline whether or not an inference thread is inside its loop: a host thread that lends itself through anira_inference_thread_execute may complete the block meanwhile (on a context that starts no inference threads of its own anira_handler_prepare logs a Warning for a ratio above 0). Each handler's ratio is its own: several handlers on one driver thread may each spend their share of every block. The entry stays ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of that share of each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE) never waits: the call runs the inferences it completes on the handler's own executor, after every pre_process of the call and before it collects, so the block it pops is its own inferences' and nothing it does reads a clock on success; it takes their time on the host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks to the inference threads; at a driver_ratio above 0 a call whose block is not deliverable then waits for the chunks it needs, from its start, at most the ratio's share of its block's period, by the block rule and the contract's driver_wait, outside RealtimeSanitizer's scope, and only where a wait can come (a chunk of an earlier call in flight, or chunks this call shared): a call that runs everything itself reads no clock.",
+          "doc": "Pushes one block into the input ring of in_slot, submits whatever inferences are due, collects the completed ones and pops one block from the output ring of out_slot into the memory of out; the two sample counts may differ under a time ratio, and the two slots are independent (a model whose stream is input 1 and output 0 calls anira_handler_process(handler, in, 1, out, 0, delivered)). Accepts a planar tensor (ANIRA_TENSOR_PLANAR) as well as one block read by strides (interleaved is strides {1, channels}) or packed, for any channel count; each side has its own description and its own dtype, which must be its slot's ring dtype (nothing converts). A single form is the form of a Streamed slot: the single form of a Static slot is anira_handler_set_static_input / anira_handler_get_static_output, a State tensor is carried by no Hard entry, and an in_slot or out_slot that names a Static or a State tensor is refused (a generator with Static input 0 calls anira_handler_set_static_input(0) and anira_handler_pop_data(0)). Every tensor is validated before anything is pushed, so a refusal pushes nothing. Each tensor carries one host block of the contract's host_block_max at most, ceil(b) samples of the block b on its slot's stream (the header doc): a larger shape[1] is refused, never cut to its tail. A block whose inference has not completed is an on_miss event: the contract's policy fills out (ANIRA_MISS_ZEROS zeros, ANIRA_MISS_HOLD_LAST the last delivered block, ANIRA_MISS_BYPASS min(shape[1] of in, shape[1] of out) samples per channel of the input block when in_slot is the anchored input's slot and zeros past it; any other slot zeros, ANIRA_MISS_CALLBACK what the contract's anira_miss_fn writes) and the call returns ANIRA_MISSED, a success: the memory is valid and the stream stays time-aligned. A refusal is a failure status (ANIRA_FAILED), recorded in anira_handler_rt_error; a miss is not recorded. One tensor handed over as in and out is in place, and ANIRA_MISS_BYPASS leaves it where it is; input and output memory that overlap under two different descriptions (an interleaved input over planar views of the same bytes) are undefined on an ANIRA_MISS_BYPASS miss. release, manager_ctx and acquire of the tensors are not read: the memory is borrowed until the call returns. A model with several Streamed inputs is driven by one call per host block over all of them (anira_handler_process_multi); separate single-slot calls per stream keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other call by the block the last anchored call moved. The submit: a call that submits inferences to the inference threads (worker execution, a hybrid call's offered chunks) wakes the threads asleep on the context's job queue once, for all of them, under the realtime threads' ANIRA_WAIT_BLOCKING (the default idle wait natively, anira_context_config_set_realtime_idle_wait): a system call on the driver thread while an inference thread sleeps there (on Apple platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0 (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under worker execution) the call never waits and reads no clock. Above 0, a call that requests a Streamed output (shape[1] of out above 0) waits for its block from the call's start, at most the ratio's share of the call's block's period (shape[1] of the anchored tensor at the contract's host_rate; a call that does not carry the anchored slot takes the block the last call that carried it moved, at most host_block_max), and only until the block is deliverable, as a _wait twin with a finite timeout waits (anira_handler_process_wait); the latency (anira_handler_get_latency) is sized for that wait, so a block the inference completes within it is delivered and not missed. The wait follows the chunks' completion words by the contract's driver_wait (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the wait alone, and the submit's wake below; the non-real-time mode's wait is not exempt), and is bounded by its deadline whether or not an inference thread is inside its loop: a host thread that lends itself through anira_inference_thread_execute may complete the block meanwhile (on a context that starts no inference threads of its own anira_handler_prepare logs a Warning for a ratio above 0). Each handler's ratio is its own: several handlers on one driver thread may each spend their share of every block. The entry stays ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of that share of each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE) never waits: the call runs the inferences it completes on the handler's own executor, after every pre_process of the call and before it collects, so the block it pops is its own inferences' and nothing it does reads a clock on success; it takes their time on the host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks to the inference threads; at a driver_ratio above 0 a call whose block is not deliverable then waits for the chunks it needs, from its start, at most the ratio's share of its block's period, by the block rule and the contract's driver_wait, outside RealtimeSanitizer's scope, and only where a wait can come (a chunk of an earlier call in flight, or chunks this call shared): a call that runs everything itself reads no clock.",
           "return_doc": "ANIRA_OK; ANIRA_MISSED for a missed block (out holds what the miss policy says); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or tensor, an in_slot or out_slot out of range of its list or naming a Static or a State tensor, or a malformed tensor: a rank other than 2 (a zeroed tensor included), a domain other than ANIRA_DOMAIN_HOST and ANIRA_DOMAIN_HOST_PINNED, ANIRA_TENSOR_READ_ONLY on out, shape[0] other than the slot's channel count, a negative shape[1], and with shape[1] above 0: NULL memory, a plane count other than shape[0], a NULL plane, a negative stride, a stride of 0 on an axis longer than 1 unless every stride is 0, a channel that does not start on a multiple of the element size; and a shape[1] above one host block of host_block_max on the slot's stream (ceil of the block); ANIRA_ERROR_NOT_SUPPORTED for a flag bit this library does not know; ANIRA_ERROR_CONFIG for a dtype other than the slot's; ANIRA_ERROR_NOT_PREPARED before a successful prepare. A tensor is checked in the order rank, domain, flags, shape, dtype, memory and strides, then its count against the block, in before out. Every failure but the NULL handler is recorded in anira_handler_rt_error. ANIRA_ERROR_CONCURRENT_CALL, behind every check and before anything moved, when another driver-thread entry of the handler is inside its call (the Hard entries, their _wait twins and anira_handler_get_available_samples read the plan table through one reader slot, each for the length of its call): two threads drive one handler, which the thread contract forbids, recorded like every other failure. One driver thread never meets it."
         },
         {
@@ -11595,7 +11751,7 @@
           "nonblocking": true,
           "status": "promised",
           "since": "0.2",
-          "doc": "The inference threads inside their loops now, the pool's and the user-driven ones alike. A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until this reaches anira_num_inference_threads; natively the pool is inside its loops by the time anira_handler_prepare returns.",
+          "doc": "The inference threads inside their loops now, the pool's and the user-driven ones alike. A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively the pool is inside its loops by the time anira_handler_prepare returns.",
           "return_doc": "The count."
         },
         {

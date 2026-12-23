@@ -65,7 +65,9 @@ class HostLoop {
 public:
     explicit HostLoop(anira_context* context) {
         anira_error err = ANIRA_ERROR_INIT;
-        EXPECT_EQ(anira_inference_thread_create(context, &m_thread, &err), ANIRA_OK) << err.message;
+        EXPECT_EQ(anira_inference_thread_create(context, ANIRA_THREAD_REALTIME, &m_thread, &err),
+                  ANIRA_OK)
+            << err.message;
         m_runner = std::thread([this] { anira_inference_thread_run_loop(m_thread); });
         EXPECT_TRUE(spin_until([] {
             return anira::scheduler::InferenceThread::get_num_loop_active() > 0;

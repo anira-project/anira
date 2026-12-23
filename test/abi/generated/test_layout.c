@@ -329,8 +329,8 @@ _Static_assert(offsetof(anira_init_info, struct_size) == 0, "anira_init_info.str
 _Static_assert(sizeof(anira_init_info) ==
                    sizeof(((const anira_init_info*)0)->struct_size) +
                    sizeof(((const anira_init_info*)0)->log_level) +
-                   sizeof(((const anira_init_info*)0)->num_threads) +
-                   sizeof(((const anira_init_info*)0)->reserved) +
+                   sizeof(((const anira_init_info*)0)->realtime_threads) +
+                   sizeof(((const anira_init_info*)0)->normal_threads) +
                    sizeof(((const anira_init_info*)0)->context),
                "anira_init_info has no implicit padding");
 

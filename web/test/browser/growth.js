@@ -82,7 +82,7 @@ const run = async () => {
   check(initial === 128 * MIB, `the memory starts at ${initial / MIB} MiB`)
 
   const context = Context.create(anira, {
-    threads: 2,
+    realtimeThreads: 2,
     workerModule: new URL('./pool-worker.js', import.meta.url),
   })
   const streamed = (name) => ({

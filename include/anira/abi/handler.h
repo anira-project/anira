@@ -165,7 +165,8 @@ typedef struct anira_plan_slot {
      * anira_wait_strategy: how the driver thread waits for a completion on this edge, the
      * handler's driver_wait as the last prepare resolved it
      * (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference
-     * threads' wait for work is the context's and is reported by anira_context_config_threads.
+     * threads' wait for work is their thread group's idle wait, reported by
+     * anira_context_config_realtime_idle_wait.
      */
     uint32_t wait_strategy;
     /**
@@ -379,12 +380,12 @@ typedef struct anira_plan_info {
      * model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), k for a
      * hybrid one (ANIRA_EXECUTION_HYBRID: 1 + the shared instances below, the driver thread's
      * executor beside them), else the shared instances of the plan's model: the max_instances
-     * its variant declares, ANIRA_INSTANCES_AUTO resolved to the inference pool's thread count
-     * and a count clamped to it. The variants of a stage declare one value
-     * (anira_pipeline_add_inference), so in the rows of a prepare it is the count the session
-     * is sized for and the latency is computed with; a row anira_handler_add_variant appends is
-     * resolved against the pool as it is at that call. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * its variant declares, ANIRA_INSTANCES_AUTO resolved to the thread count of the group that
+     * runs the handler's work and a count clamped to it. The variants of a stage declare one
+     * value (anira_pipeline_add_inference), so in the rows of a prepare it is the count the
+     * session is sized for and the latency is computed with; a row anira_handler_add_variant
+     * appends is resolved against the pool as it is at that call. A tail field: a caller whose
+     * header ends before it gets its rows without it.
      */
     uint32_t rt_parallel;
     /**
@@ -457,14 +458,15 @@ typedef struct anira_plan_info {
     /**
      * The pickup margin the plan's latency is sized with, in milliseconds: under
      * ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the
-     * plan's inferences, an idle inference thread's worst pickup under the pool's wait strategy
-     * (the core's first context's, anira_context_config_set_threads), which the latency counts
-     * once per call as a delay of a job's start beside the inference time; 0 under
-     * ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput:
-     * rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it
-     * once in the driver thread's share. The handler's, the same in every row of a report; a
-     * plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it
-     * said. A tail field: a caller whose header ends before it gets its rows without it.
+     * plan's inferences, an idle inference thread's worst pickup under the idle wait of the
+     * thread group that runs the plan's inferences (the core's first context's,
+     * anira_context_config_set_realtime_idle_wait), which the latency counts once per call as a
+     * delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose
+     * call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's
+     * verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's
+     * share. The handler's, the same in every row of a report; a plan anira_handler_add_variant
+     * adds carries it, and a removed plan's row keeps what it said. A tail field: a caller
+     * whose header ends before it gets its rows without it.
      */
     double pickup_margin_ms;
 } anira_plan_info;
@@ -870,7 +872,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_create(anira_context* context,
 
 /**
  * @brief Destroys a handler: releases its session (in-flight inferences are drained, the thread
- * pool joins with the last session of this copy, which is why the call must not run
+ * groups join with the last session of this copy, which is why the call must not run
  * under a loader lock), then calls the processor's unprepare for this handler when its
  * prepare succeeded (no phase call runs afterwards), frees the plan report, stops
  * counting as a user of the core, drops the handler's reference on its context and its
@@ -1529,10 +1531,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * slot fills zeros on a miss) and measure the driver ratio's wait of the other call by
  * the block the last anchored call moved. The submit: a call that submits inferences to
  * the inference threads (worker execution, a hybrid call's offered chunks) wakes the
- * threads asleep on the context's job queue once, for all of them, under the pool's
- * ANIRA_WAIT_BLOCKING (the context's default natively,
- * anira_context_config_set_threads): a system call on the driver thread while an
- * inference thread sleeps there (on Apple platforms one semaphore_signal per thread
+ * threads asleep on the context's job queue once, for all of them, under the realtime
+ * threads' ANIRA_WAIT_BLOCKING (the default idle wait natively,
+ * anira_context_config_set_realtime_idle_wait): a system call on the driver thread while
+ * an inference thread sleeps there (on Apple platforms one semaphore_signal per thread
  * woken), made outside RealtimeSanitizer's scope (the wake alone); under
  * ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no
  * system call. The wait: at a resolved driver_ratio of 0

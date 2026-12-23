@@ -443,7 +443,8 @@ TEST(AbiContext, LaterContextsReconcilePerField) {
     if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
     RecordCollector collector;
     const Config config_a;
-    ASSERT_EQ(anira_context_config_set_threads(config_a.m_config, 2, ANIRA_WAIT_BLOCKING),
+    ASSERT_EQ(anira_context_config_set_realtime_threads(config_a.m_config, 2), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_realtime_idle_wait(config_a.m_config, ANIRA_WAIT_BLOCKING),
               ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_level(config_a.m_config, ANIRA_LOG_ERROR), ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_drain(config_a.m_config, ANIRA_LOG_DRAIN_MANUAL, 5),
@@ -452,31 +453,160 @@ TEST(AbiContext, LaterContextsReconcilePerField) {
     anira_context* a = create(config_a);
     ASSERT_NE(a, nullptr);
     EXPECT_EQ(thl::Logger::get_level(), thl::Logger::LogLevel::Error);
-    EXPECT_EQ(anira_num_inference_threads(), 0U) << "no handler, no pool";
+    EXPECT_EQ(anira_num_realtime_threads(), 0U) << "no handler, no pool";
 
     const Config config_b;
-    ASSERT_EQ(anira_context_config_set_threads(config_b.m_config, 1, ANIRA_WAIT_SPIN_BACKOFF),
-              ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_realtime_threads(config_b.m_config, 1), ANIRA_OK);
+    ASSERT_EQ(
+        anira_context_config_set_realtime_idle_wait(config_b.m_config, ANIRA_WAIT_SPIN_BACKOFF),
+        ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_level(config_b.m_config, ANIRA_LOG_DEBUG), ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_drain(config_b.m_config, ANIRA_LOG_DRAIN_THREAD, 10),
               ANIRA_OK);
     anira_context* b = create(config_b);
     ASSERT_NE(b, nullptr);
-    // Log level: the most verbose wins. Wait strategy and drain: the first wins, with a
-    // warning each (the level is applied before the warnings are logged).
+    // Log level: the most verbose wins. The realtime threads' idle wait and the drain: the first
+    // wins, with a warning each (the level is applied before the warnings are logged).
     EXPECT_EQ(thl::Logger::get_level(), thl::Logger::LogLevel::Debug);
     if (thl::Logger::is_enabled(thl::Logger::LogLevel::Warning)) {
-        EXPECT_TRUE(collector.has("wait strategy mismatch", "native"));
+        EXPECT_TRUE(collector.has("idle wait mismatch", "native"));
         EXPECT_TRUE(collector.has("log drain mismatch", "native"));
     }
     {
-        // The pool is built by the first session from the configuration in effect: two
-        // threads anchored by the first context, shrunk to one by the second; the session's
-        // own four cannot grow it.
+        // The realtime threads start with the first session, at the largest count among the
+        // live contexts (two and one) and the session's own context's four: a count only grows.
         const Instance instance{4, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_ERROR};
-        EXPECT_EQ(anira_num_inference_threads(), 1U);
+        EXPECT_EQ(anira_num_realtime_threads(), 4U);
+        EXPECT_EQ(anira_num_normal_threads(), 0U) << "no handler runs NORMAL work";
     }
-    EXPECT_EQ(anira_num_inference_threads(), 0U) << "the pool goes with the last session";
+    EXPECT_EQ(anira_num_realtime_threads(), 0U) << "the group goes with the last session";
+    anira_context_destroy(b);
+    anira_context_destroy(a);
+}
+
+// ---- the thread groups (#333) ------------------------------------------------------------------
+
+// anira_context_create refuses the groups that cannot run, with ANIRA_ERROR_CONFIG naming the
+// settings: both ANIRA_THREADS_SHARED (no thread at all; 0 and 0 is how a host brings every
+// thread) and an idle wait set for a SHARED group (no thread of its own waits). The setters take
+// every value in any order. One SHARED group beside the other's count, 0 or AUTO is legal, and so
+// is the idle wait of the group that has threads.
+TEST(AbiContext, TheThreadGroupsThatCannotRunAreRefused) {
+    struct Groups {
+        uint32_t m_realtime;
+        uint32_t m_normal;
+        bool m_realtime_wait;
+        bool m_normal_wait;
+        const char* m_refusal;  ///< nullptr: created
+    };
+    for (const Groups& groups : {
+             Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                    .m_normal = ANIRA_THREADS_SHARED,
+                    .m_realtime_wait = false,
+                    .m_normal_wait = false,
+                    .m_refusal = "both"},
+             Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                    .m_normal = 2,
+                    .m_realtime_wait = true,
+                    .m_normal_wait = false,
+                    .m_refusal = "realtime_idle_wait is set"},
+             Groups{.m_realtime = 2,
+                    .m_normal = ANIRA_THREADS_SHARED,
+                    .m_realtime_wait = false,
+                    .m_normal_wait = true,
+                    .m_refusal = "normal_idle_wait is set"},
+             Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                    .m_normal = 0,
+                    .m_realtime_wait = true,
+                    .m_normal_wait = true,
+                    .m_refusal = "realtime_idle_wait is set"},
+             Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                    .m_normal = 2,
+                    .m_realtime_wait = false,
+                    .m_normal_wait = true,
+                    .m_refusal = nullptr},
+             Groups{.m_realtime = 2,
+                    .m_normal = ANIRA_THREADS_SHARED,
+                    .m_realtime_wait = true,
+                    .m_normal_wait = false,
+                    .m_refusal = nullptr},
+             Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                    .m_normal = 0,
+                    .m_realtime_wait = false,
+                    .m_normal_wait = false,
+                    .m_refusal = nullptr},
+             Groups{.m_realtime = 0,
+                    .m_normal = ANIRA_THREADS_SHARED,
+                    .m_realtime_wait = false,
+                    .m_normal_wait = false,
+                    .m_refusal = nullptr},
+             Groups{.m_realtime = 0,
+                    .m_normal = 0,
+                    .m_realtime_wait = true,
+                    .m_normal_wait = true,
+                    .m_refusal = nullptr},
+             Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                    .m_normal = ANIRA_THREADS_AUTO,
+                    .m_realtime_wait = false,
+                    .m_normal_wait = false,
+                    .m_refusal = nullptr},
+         }) {
+        SCOPED_TRACE(groups.m_refusal != nullptr ? groups.m_refusal : "created");
+        const Config config;
+        ASSERT_EQ(anira_context_config_set_realtime_threads(config.m_config, groups.m_realtime),
+                  ANIRA_OK);
+        ASSERT_EQ(anira_context_config_set_normal_threads(config.m_config, groups.m_normal),
+                  ANIRA_OK);
+        if (groups.m_realtime_wait) {
+            ASSERT_EQ(
+                anira_context_config_set_realtime_idle_wait(config.m_config, ANIRA_WAIT_BLOCKING),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_wait) {
+            ASSERT_EQ(
+                anira_context_config_set_normal_idle_wait(config.m_config, ANIRA_WAIT_BLOCKING),
+                ANIRA_OK);
+        }
+        anira_context* context = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        const anira_status status = anira_context_create(config.m_config, &context, &err);
+        if (groups.m_refusal == nullptr) {
+            EXPECT_EQ(status, ANIRA_OK) << err.message;
+            anira_context_destroy(context);
+            continue;
+        }
+        EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
+        EXPECT_EQ(context, nullptr);
+        EXPECT_NE(std::strstr(err.message, groups.m_refusal), nullptr) << err.message;
+        EXPECT_NE(std::strstr(err.message, "ANIRA_THREADS_SHARED"), nullptr) << err.message;
+    }
+}
+
+// The first context's shape holds for the core while it has users: a later context that sets
+// the other group SHARED, or its own threads for a group the core has SHARED, logs a Warning and
+// changes nothing.
+TEST(AbiContext, ALaterContextWithAnotherSharedGroupIsReported) {
+    if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    RecordCollector collector;
+    const Config first;
+    ASSERT_EQ(anira_context_config_set_normal_threads(first.m_config, ANIRA_THREADS_SHARED),
+              ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_log_level(first.m_config, ANIRA_LOG_WARNING), ANIRA_OK);
+    anira_context* a = create(first);
+    const Config later;
+    ASSERT_EQ(anira_context_config_set_realtime_threads(later.m_config, ANIRA_THREADS_SHARED),
+              ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_normal_threads(later.m_config, 2), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_log_level(later.m_config, ANIRA_LOG_WARNING), ANIRA_OK);
+    anira_context* b = create(later);
+    EXPECT_TRUE(
+        collector.has("thread group mismatch: the core's realtime threads are a group of "
+                      "their own",
+                      "native"));
+    EXPECT_TRUE(
+        collector.has("thread group mismatch: the core's normal threads are "
+                      "ANIRA_THREADS_SHARED",
+                      "native"));
     anira_context_destroy(b);
     anira_context_destroy(a);
 }
@@ -485,7 +615,8 @@ TEST(AbiContext, TheNextContextTakesEffectWholeAfterTheLast) {
     if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
     {
         const Config config;
-        ASSERT_EQ(anira_context_config_set_threads(config.m_config, 3, ANIRA_WAIT_BLOCKING),
+        ASSERT_EQ(anira_context_config_set_realtime_threads(config.m_config, 3), ANIRA_OK);
+        ASSERT_EQ(anira_context_config_set_realtime_idle_wait(config.m_config, ANIRA_WAIT_BLOCKING),
                   ANIRA_OK);
         ASSERT_EQ(anira_context_config_set_log_level(config.m_config, ANIRA_LOG_DEBUG), ANIRA_OK);
         anira_context* first = create(config);
@@ -494,17 +625,20 @@ TEST(AbiContext, TheNextContextTakesEffectWholeAfterTheLast) {
     }
     RecordCollector collector;
     const Config config;
-    ASSERT_EQ(anira_context_config_set_threads(config.m_config, 1, ANIRA_WAIT_SPIN_BACKOFF),
+    ASSERT_EQ(anira_context_config_set_realtime_threads(config.m_config, 1), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_realtime_idle_wait(config.m_config, ANIRA_WAIT_SPIN_BACKOFF),
               ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_level(config.m_config, ANIRA_LOG_WARNING), ANIRA_OK);
     anira_context* second = create(config);
     // Nothing to reconcile against: the level moved to the less verbose request, and no
     // mismatch was reported.
     EXPECT_EQ(thl::Logger::get_level(), thl::Logger::LogLevel::Warning);
-    EXPECT_FALSE(collector.has("wait strategy mismatch", "native"));
+    EXPECT_FALSE(collector.has("idle wait mismatch", "native"));
     {
-        const Instance instance{4, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_ERROR};
-        EXPECT_EQ(anira_num_inference_threads(), 1U);
+        // The destroyed first context's three count no more: the largest of the contexts live
+        // now is one.
+        const Instance instance{1, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_ERROR};
+        EXPECT_EQ(anira_num_realtime_threads(), 1U);
     }
     anira_context_destroy(second);
 }
@@ -923,11 +1057,11 @@ TEST(AbiContext, ShutdownIsRefusedWhileAContextOrASessionLives) {
     {
         const Instance instance{1, ANIRA_WAIT_BLOCKING, ANIRA_LOG_ERROR};
         EXPECT_EQ(anira_shutdown(), ANIRA_ERROR_INVALID_STATE);
-        EXPECT_GE(anira_num_inference_threads(), 1U);
+        EXPECT_GE(anira_num_realtime_threads(), 1U);
     }
     EXPECT_EQ(anira_shutdown(), ANIRA_OK);
     EXPECT_EQ(anira_shutdown(), ANIRA_OK) << "idempotent";
-    EXPECT_EQ(anira_num_inference_threads(), 0U);
+    EXPECT_EQ(anira_num_realtime_threads(), 0U);
     if (anira_has_core() != 0U) { EXPECT_NE(anira_release_core_if_idle(), 0U); }
     EXPECT_EQ(anira_shutdown(), ANIRA_OK) << "without a core";
 }

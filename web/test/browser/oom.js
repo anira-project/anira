@@ -134,7 +134,7 @@ const run = async () => {
 
   const empty = fill(m)
   release(m, empty)
-  const context = Context.create(anira, { threads: 1 })
+  const context = Context.create(anira, { realtimeThreads: 1 })
   const model = await ModelConfig.fromUrl(
     anira,
     new URL(`${MODELS}gain.model.json`, import.meta.url)

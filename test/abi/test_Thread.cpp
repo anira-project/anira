@@ -14,10 +14,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../../extras/models/model_files.h"
+#include "../support/log_record_collector.h"
+#include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
@@ -32,7 +39,9 @@ constexpr int k_timeout_s = 30;
 struct UserThreadContext {
     UserThreadContext() {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK);
-        EXPECT_EQ(anira_context_config_set_threads(m_config, 0, ANIRA_WAIT_SPIN_BACKOFF), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, 0), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_idle_wait(m_config, ANIRA_WAIT_SPIN_BACKOFF),
+                  ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_level(m_config, ANIRA_LOG_ERROR), ANIRA_OK);
         EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
     }
@@ -53,9 +62,11 @@ TEST(AbiInferenceThread, NullArgumentsAreRefused) {
     const UserThreadContext context;
     anira_inference_thread* thread = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    EXPECT_EQ(anira_inference_thread_create(nullptr, &thread, &err), ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_inference_thread_create(context.m_context, nullptr, &err),
+    EXPECT_EQ(anira_inference_thread_create(nullptr, ANIRA_THREAD_REALTIME, &thread, &err),
               ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, nullptr, &err),
+        ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_inference_thread_has_exited(nullptr), 0U);
     EXPECT_EQ(anira_inference_thread_should_exit(nullptr), 0U);
     EXPECT_EQ(anira_inference_thread_is_running(nullptr), 0U);
@@ -70,7 +81,9 @@ TEST(AbiInferenceThread, TheFlagsFollowTheLoop) {
     const UserThreadContext context;
     anira_inference_thread* thread = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    ASSERT_EQ(anira_inference_thread_create(context.m_context, &thread, &err), ANIRA_OK)
+    ASSERT_EQ(
+        anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &thread, &err),
+        ANIRA_OK)
         << err.message;
     EXPECT_EQ(anira_inference_thread_is_running(thread), 0U);
     EXPECT_EQ(anira_inference_thread_should_exit(thread), 0U);
@@ -98,7 +111,9 @@ TEST(AbiInferenceThread, RunLoopOnTheCallersOwnThread) {
     const UserThreadContext context;
     anira_inference_thread* thread = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    ASSERT_EQ(anira_inference_thread_create(context.m_context, &thread, &err), ANIRA_OK)
+    ASSERT_EQ(
+        anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &thread, &err),
+        ANIRA_OK)
         << err.message;
     std::thread worker([thread] { anira_inference_thread_run_loop(thread); });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(k_timeout_s);
@@ -131,7 +146,9 @@ TEST(AbiInferenceThread, ServesASessionWithoutAPool) {
 
     anira_inference_thread* thread = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    ASSERT_EQ(anira_inference_thread_create(context.m_context, &thread, &err), ANIRA_OK)
+    ASSERT_EQ(
+        anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &thread, &err),
+        ANIRA_OK)
         << err.message;
     ASSERT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
 
@@ -139,7 +156,7 @@ TEST(AbiInferenceThread, ServesASessionWithoutAPool) {
                   anira_test::file_contract(k_gain_contract_json, k_buffer_size, k_sample_rate)),
               ANIRA_OK)
         << handler.m_err.message;
-    EXPECT_EQ(anira_num_inference_threads(), 0U) << "no pool: the user's thread serves";
+    EXPECT_EQ(anira_num_realtime_threads(), 0U) << "no pool: the user's thread serves";
 
     std::vector<float> test_buffer(k_buffer_size);
     for (size_t i = 0; i < k_buffer_size; ++i) {
@@ -169,3 +186,164 @@ TEST(AbiInferenceThread, ServesASessionWithoutAPool) {
     EXPECT_NE(anira_inference_thread_has_exited(thread), 0U);
     anira_inference_thread_destroy(thread);
 }
+
+// ---- the two thread groups (#333) ------------------------------------------------------------
+
+namespace {
+
+const std::vector<anira_backend_id> k_custom_only{{.struct_size = sizeof(anira_backend_id),
+                                                   .engine = ANIRA_ENGINE_CUSTOM,
+                                                   .provider = ANIRA_PROVIDER_CPU,
+                                                   .engine_id = anira_test::k_custom}};
+
+/// One host block into the handler's input 0: one inference into the queue.
+void push_block(anira_handler* handler) {
+    const std::vector<float> in = anira_test::ramp(1);
+    const std::array<const float*, 1> in_ptrs{in.data()};
+    const anira_tensor tensor = anira_test::planar_f32(in_ptrs.data(), 1, anira_test::k_block);
+    ASSERT_EQ(anira_handler_push_data(handler, &tensor, 0), ANIRA_OK);
+}
+
+anira_inference_thread* host_thread(const anira_test::Context& context, uint32_t classes) {
+    anira_inference_thread* thread = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_inference_thread_create(context.m_context, classes, &thread, &err), ANIRA_OK)
+        << err.message;
+    return thread;
+}
+
+#if defined(__linux__)
+/// The threads of this process named `name` (/proc/self/task/<tid>/comm); a thread that leaves
+/// while the directory is read is not counted.
+size_t threads_named(const std::string& name) {
+    size_t count = 0;
+    std::error_code error;
+    for (const std::filesystem::directory_entry& task :
+         std::filesystem::directory_iterator("/proc/self/task", error)) {
+        std::ifstream comm(task.path() / "comm");
+        std::string line;
+        if (std::getline(comm, line) && line == name) { ++count; }
+    }
+    return count;
+}
+#endif
+
+}  // namespace
+
+// A host thread declares the classes of work it serves: ANIRA_THREAD_REALTIME,
+// ANIRA_THREAD_NORMAL or both; 0 and any other bit are refused, never read as a default.
+TEST(AbiThreadGroups, AHostThreadDeclaresItsClasses) {
+    const UserThreadContext context;
+    anira_error err = ANIRA_ERROR_INIT;
+    for (const uint32_t refused : {0U, 4U, ANIRA_THREAD_REALTIME | 8U}) {
+        anira_inference_thread* thread = nullptr;
+        EXPECT_EQ(anira_inference_thread_create(context.m_context, refused, &thread, &err),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << refused;
+        EXPECT_EQ(thread, nullptr);
+        EXPECT_NE(std::strstr(err.message, "ANIRA_THREAD_REALTIME"), nullptr) << err.message;
+    }
+    for (const uint32_t classes : {ANIRA_THREAD_REALTIME,
+                                   ANIRA_THREAD_NORMAL,
+                                   ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL}) {
+        anira_inference_thread* thread = nullptr;
+        ASSERT_EQ(anira_inference_thread_create(context.m_context, classes, &thread, &err),
+                  ANIRA_OK)
+            << err.message;
+        anira_inference_thread_destroy(thread);
+    }
+}
+
+// Every Hard handler's work is REALTIME. A host thread that serves NORMAL work alone takes none
+// of it while the realtime group has threads of its own to bring (NORMAL work comes with the
+// Async contract): its execute runs nothing and its loop waits for its stop, counted by no wait.
+// A thread of the REALTIME class takes the block. Under a realtime ANIRA_THREADS_SHARED the
+// normal threads run REALTIME work, a NORMAL host thread among them. A prepare whose work no
+// thread serves yet says so.
+TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared) {
+    for (const bool shared : {false, true}) {
+        SCOPED_TRACE(shared ? "realtime threads SHARED" : "realtime threads 0");
+        ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+        anira_test::RecordCollector collector;
+        const anira_test::Context context(
+            anira_test::Context::Groups{.m_realtime = shared ? ANIRA_THREADS_SHARED : 0U,
+                                        .m_normal = 0U},
+            ANIRA_LOG_WARNING);
+        anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_TRUE(collector.has("no thread serves REALTIME work yet", "native"));
+        EXPECT_EQ(collector.has("runs its REALTIME work on the normal threads", "native"), shared);
+        EXPECT_EQ(anira_num_realtime_threads(), 0U);
+        EXPECT_EQ(anira_num_normal_threads(), 0U);
+
+        anira_inference_thread* normal = host_thread(context, ANIRA_THREAD_NORMAL);
+        anira_inference_thread* realtime = host_thread(context, ANIRA_THREAD_REALTIME);
+        push_block(handler.m_handler);
+        if (shared) {
+            EXPECT_EQ(anira_inference_thread_execute(normal), 1U) << "a normal thread runs it";
+        } else {
+            for (int i = 0; i < 10; ++i) {
+                EXPECT_EQ(anira_inference_thread_execute(normal), 0U) << "no NORMAL work exists";
+            }
+            // Its loop waits for its stop and counts as no thread in its loop.
+            std::thread lent([normal] { anira_inference_thread_run_loop(normal); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            EXPECT_EQ(scheduler::InferenceThread::get_num_loop_active(), 0U);
+            EXPECT_EQ(anira_inference_thread_has_exited(normal), 0U);
+            EXPECT_EQ(anira_inference_thread_execute(realtime), 1U) << "a realtime thread runs it";
+            anira_inference_thread_stop(normal);
+            lent.join();
+            EXPECT_NE(anira_inference_thread_has_exited(normal), 0U);
+        }
+        anira_inference_thread_destroy(realtime);
+        anira_inference_thread_destroy(normal);
+    }
+}
+
+#if defined(__linux__)
+// The threads of a group carry its name: the realtime threads "anira-realtime", the normal threads
+// "anira-normal" (under a realtime SHARED they run every Hard handler's work), and a host thread
+// started by anira the name of the group of its classes.
+TEST(AbiThreadGroups, AGroupsThreadsCarryItsName) {
+    {
+        ASSERT_TRUE(anira_test::fresh_core());
+        const anira_test::Context context(anira_test::Context::Groups{.m_realtime = 2U});
+        anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira_num_realtime_threads(), 2U);
+        EXPECT_EQ(anira_num_normal_threads(), 0U) << "a host of Hard handlers has none";
+        EXPECT_EQ(threads_named("anira-realtime"), 2U);
+        EXPECT_EQ(threads_named("anira-normal"), 0U);
+    }
+    {
+        ASSERT_TRUE(anira_test::fresh_core());
+        const anira_test::Context context(
+            anira_test::Context::Groups{.m_realtime = ANIRA_THREADS_SHARED, .m_normal = 2U});
+        anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
+        ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
+            << handler.m_err.message;
+        EXPECT_EQ(anira_num_realtime_threads(), 0U);
+        EXPECT_EQ(anira_num_normal_threads(), 2U) << "they run the Hard handler's work";
+        EXPECT_EQ(threads_named("anira-normal"), 2U);
+        EXPECT_EQ(threads_named("anira-realtime"), 0U);
+    }
+    ASSERT_TRUE(anira_test::fresh_core());
+    const UserThreadContext context;
+    anira_error err = ANIRA_ERROR_INIT;
+    for (const auto& [classes, name] :
+         {std::pair{ANIRA_THREAD_REALTIME, "anira-realtime"},
+          std::pair{ANIRA_THREAD_NORMAL, "anira-normal"},
+          std::pair{ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL, "anira-realtime"}}) {
+        anira_inference_thread* thread = nullptr;
+        ASSERT_EQ(anira_inference_thread_create(context.m_context, classes, &thread, &err),
+                  ANIRA_OK)
+            << err.message;
+        ASSERT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
+        EXPECT_EQ(threads_named(name), 1U) << classes;
+        anira_inference_thread_destroy(thread);
+        EXPECT_EQ(threads_named(name), 0U) << classes;
+    }
+}
+#endif

@@ -99,8 +99,8 @@ static void round_trip(void) {
     desc.process = copy_engine;
 
     REQUIRE(anira_context_config_create(&config, &err), "anira_context_config_create");
-    REQUIRE(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
-            "anira_context_config_set_threads");
+    REQUIRE(anira_context_config_set_realtime_threads(config, 0),
+            "anira_context_config_set_realtime_threads");
     REQUIRE(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
             "anira_context_config_set_log_drain");
     REQUIRE(anira_context_create(config, &context, &err), "anira_context_create");
@@ -168,8 +168,8 @@ static void check_worker_control_entry(void) {
     desc.process = copy_engine;
 
     REQUIRE(anira_context_config_create(&config, &err), "anira_context_config_create");
-    REQUIRE(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
-            "anira_context_config_set_threads");
+    REQUIRE(anira_context_config_set_realtime_threads(config, 0),
+            "anira_context_config_set_realtime_threads");
     REQUIRE(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
             "anira_context_config_set_log_drain");
     REQUIRE(anira_context_create(config, &context, &err), "anira_context_create");
@@ -226,7 +226,7 @@ int main(void) {
     }
     run_rounds();
     pthread_join(thread, NULL);
-    if (anira_num_inference_threads() != 0u) {
+    if (anira_num_realtime_threads() != 0u) {
         printf("FAILED: the core keeps a thread pool after every context is gone\n");
         atomic_fetch_add(&s_failures, 1);
     }

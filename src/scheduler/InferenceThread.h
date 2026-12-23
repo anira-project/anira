@@ -2,6 +2,7 @@
 #define ANIRA_INFERENCETHREAD_H
 
 #include <anira/abi/enums.h>
+#include <anira/abi/thread.h>
 
 #include <atomic>
 #include <chrono>
@@ -37,6 +38,18 @@ class InstanceWaitList;  // src/scheduler/InstanceWaitList.h: the jobs waiting f
 namespace scheduler {
 
 /**
+ * @brief The two thread groups of a context (anira_context_config_set_realtime_threads,
+ * anira_context_config_set_normal_threads): the realtime threads run REALTIME work at the
+ * real-time OS class, the normal threads NORMAL work at the normal one. A thread's group is its
+ * name and OS class (InferenceThread::start) and the idle wait it runs; the work it takes is its
+ * work classes (InferenceThread::work_classes), which a group set to ANIRA_THREADS_SHARED widens.
+ */
+enum class ThreadGroup : uint8_t { Realtime = 0, Normal = 1 };
+
+/// The OS thread name of a group's threads: "anira-realtime", "anira-normal".
+const char* thread_name(ThreadGroup group) noexcept;
+
+/**
  * @brief Thread class for executing neural network inference operations.
  *
  * The InferenceThread class provides a dedicated thread
@@ -44,10 +57,11 @@ namespace scheduler {
  * It manages a concurrent queue of inference requests and processes them with minimal
  * latency while maintaining thread safety and real-time performance guarantees.
  *
- * On native builds start() runs the loop on a thl::core::Thread at
- * thl::core::ThreadPriority::RealTime, which on Apple platforms is the Mach time-constraint
- * policy (no period, computation 7.5 ms, constraint 15 ms: realtime_constraint(), anira's choice
- * with no setting, which #255 will derive from the prepared sessions). On
+ * On native builds start() runs the loop on a thl::core::Thread named for the thread's group: a
+ * realtime thread ("anira-realtime") at thl::core::ThreadPriority::RealTime, which on Apple
+ * platforms is the Mach time-constraint policy (no period, computation 7.5 ms, constraint 15 ms:
+ * realtime_constraint(), anira's choice with no setting, which #255 will derive from the prepared
+ * sessions), a normal thread ("anira-normal") at thl::core::ThreadPriority::Normal. On
  * WebAssembly start() runs it on a Wasm Worker on the
  * module's shared memory (src/platform/emscripten/em_worker.h), with a stack and thread-local
  * block of its own, which first imports the worker module (set_worker_module(): the
@@ -86,9 +100,15 @@ public:
      *                      inference data structures to process
      * @param wait_strategy How run_loop() waits for new work when the queue is
      *                      empty (anira_wait_strategy: spin with backoff, or spin and then
-     *                      block on the queue's semaphore): the core's, the context's
-     *                      (ANIRA_WAIT_BLOCKING natively unless set). Ignored on WebAssembly
-     *                      builds, where an idle Wasm Worker parks on the wake word.
+     *                      block on the queue's semaphore): the idle wait of the thread's group as
+     *                      the core reconciled it (ANIRA_WAIT_BLOCKING natively unless set).
+     *                      Ignored on WebAssembly builds, where an idle Wasm Worker parks on the
+     *                      wake word.
+     * @param group The thread's group: its name and OS class at start()
+     * @param work_classes The work the thread takes (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL,
+     *                     ORed): the queue carries REALTIME work, every Hard handler's, so a
+     *                     thread without ANIRA_THREAD_REALTIME takes nothing from it (execute()
+     *                     returns false, run_loop() waits for its stop) until NORMAL work exists
      * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()),
      *                and whose spin (its immediate and paused looks) the blocking wait spins
      *                before it sleeps (wait_for_job()): the library's own for every thread anira
@@ -97,7 +117,23 @@ public:
      */
     InferenceThread(InferenceQueue& next_inference,
                     anira_wait_strategy wait_strategy,
+                    ThreadGroup group = ThreadGroup::Realtime,
+                    uint32_t work_classes = ANIRA_THREAD_REALTIME,
                     const detail::BackoffSchedule& backoff = detail::k_backoff_schedule);
+
+    /// The thread's group (its name and OS class).
+    ThreadGroup group() const noexcept { return m_group; }
+
+    /// The work the thread takes: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, ORed.
+    uint32_t work_classes() const noexcept { return m_work_classes; }
+
+    /// Whether the thread takes the queue's work, REALTIME work (every Hard handler's).
+    bool takes_queue_work() const noexcept { return (m_work_classes & ANIRA_THREAD_REALTIME) != 0; }
+
+    /// The objects alive in the process that take the queue's work (takes_queue_work()), started
+    /// or not: with a group of 0 threads, the host's threads that serve REALTIME work (a prepare
+    /// warns when there is none).
+    static unsigned int num_queue_takers() noexcept;
 
     ~InferenceThread();
 
@@ -391,6 +427,14 @@ private:
     /// the scope it holds for its whole life.
     bool run_next_job();
 
+    /**
+     * @brief The loop of a thread that takes none of the queue's work (takes_queue_work()
+     * false: a host thread of ANIRA_THREAD_NORMAL alone while the realtime group has threads of
+     * its own): waits for should_exit() in slices, natively of 5 ms (the blocking wait's
+     * exit-check interval), on WebAssembly parked on the wake word, which a stop bumps.
+     */
+    void wait_for_stop();
+
 #ifndef __EMSCRIPTEN__
     /**
      * @brief Processing loop for ANIRA_WAIT_BLOCKING
@@ -579,6 +623,8 @@ private:
     InferenceData m_inference_data;       ///< Current inference data being processed by this thread
     anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for new work when the queue
                                           ///< is empty
+    ThreadGroup m_group;                  ///< The thread's name and OS class
+    uint32_t m_work_classes;              ///< The work it takes (ANIRA_THREAD_* bits)
     detail::BackoffSchedule m_backoff;    ///< The schedule of exponential_backoff()
 #if defined(_WIN32)
     /// The timer the thread's backoffs sleep on (src/utils/HighResolutionTimer.h): made with the

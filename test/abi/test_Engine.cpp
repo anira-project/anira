@@ -296,7 +296,8 @@ struct GainEngine {
     // What init saw.
     uint32_t m_init_struct_size = 0;
     uint32_t m_init_log_level = 0;
-    uint32_t m_init_num_threads = 0;
+    uint32_t m_init_realtime_threads = 0;
+    uint32_t m_init_normal_threads = ~0U;
     const anira_context* m_init_context = nullptr;
 
     // What process saw: the descriptors against the templates, the scalars of the context.
@@ -417,7 +418,8 @@ anira_status ANIRA_CALL gain_init(const anira_init_info* info, void* user_data) 
     if (info == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     engine->m_init_struct_size = info->struct_size;
     engine->m_init_log_level = info->log_level;
-    engine->m_init_num_threads = info->num_threads;
+    engine->m_init_realtime_threads = info->realtime_threads;
+    engine->m_init_normal_threads = info->normal_threads;
     engine->m_init_context = info->context;
     return ANIRA_OK;
 }
@@ -1175,7 +1177,8 @@ TEST(AbiEngine, PassthroughOnEveryLeg) {
     EXPECT_EQ(gain.m_init_struct_size, sizeof(anira_init_info));
     EXPECT_EQ(gain.m_init_log_level, static_cast<uint32_t>(ANIRA_LOG_ERROR))
         << "the context's level, the one in effect";
-    EXPECT_EQ(gain.m_init_num_threads, 2U) << "the pool of the context";
+    EXPECT_EQ(gain.m_init_realtime_threads, 2U) << "the realtime threads of the context";
+    EXPECT_EQ(gain.m_init_normal_threads, 0U) << "no NORMAL work: no normal threads";
     EXPECT_EQ(gain.m_init_context, context.m_context);
     ASSERT_EQ(gain.m_loaded_out.size(), 1U);
     ASSERT_EQ(gain.m_handed_out.size(), 1U);
@@ -2700,7 +2703,9 @@ TEST(AbiEngine, ThePipelinesCapabilitiesListTheCustomEnginesRows) {
 struct OptionsContext {
     explicit OptionsContext(const char* sets_json) {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
-        EXPECT_EQ(anira_context_config_set_threads(m_config, 2, ANIRA_WAIT_SPIN_BACKOFF), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, 2), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_idle_wait(m_config, ANIRA_WAIT_SPIN_BACKOFF),
+                  ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_level(m_config, ANIRA_LOG_ERROR), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_drain(m_config, ANIRA_LOG_DRAIN_MANUAL, 10),
                   ANIRA_OK);
@@ -3851,7 +3856,7 @@ TEST(AbiEngine, InitOncePerEngineObjectAtTheFirstPrepareThatReachesIt) {
     EXPECT_EQ(gain.m_init_struct_size, sizeof(anira_init_info));
     EXPECT_EQ(gain.m_init_log_level, static_cast<uint32_t>(ANIRA_LOG_ERROR))
         << "the context's level, the one in effect";
-    EXPECT_EQ(gain.m_init_num_threads, 2U) << "the pool of the context";
+    EXPECT_EQ(gain.m_init_realtime_threads, 2U) << "the pool of the context";
     EXPECT_EQ(gain.m_init_context, context.m_context);
     ASSERT_EQ(anira_handler_prepare(second_handler, contract.native(), &err), ANIRA_OK)
         << err.message;

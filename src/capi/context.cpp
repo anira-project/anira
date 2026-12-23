@@ -28,6 +28,7 @@
 #include "capi_internal.h"
 #include "enumerate.h"
 #include "ext_registry.h"
+#include "handles.h"
 #include "memory.h"
 #include "providers.h"
 #include "validate.h"
@@ -220,6 +221,8 @@ anira_status ANIRA_CALL anira_context_create(const anira_context_config* config,
                        ANIRA_ERROR_NOT_SUPPORTED,
                        "context: device blocks (cuda, gl, vulkan, metal, d3d12, webgpu) are not "
                        "supported in this pre-release; the context is Host-only");
+    const std::string refusal = anira::capi::thread_groups_refusal(*config);
+    ANIRA_CAPI_REQUIRE(refusal.empty(), err, ANIRA_ERROR_CONFIG, "context: %s", refusal.c_str());
     auto context = std::make_unique<anira_context>();
     context->m_config = *config;
     // The consumed-or-fail walk over the context's extensions runs here once; the core reads
@@ -236,7 +239,7 @@ anira_status ANIRA_CALL anira_context_create(const anira_context_config* config,
         probe(context->m_capabilities, context->m_config);
     } catch (...) {
         apply_log_flags(*context, false);
-        if (context->m_registered) { anira::Core::unregister_context(); }
+        if (context->m_registered) { anira::Core::unregister_context(context->m_config); }
         anira::detail::remove_log_sink(context->m_sink);
         throw;
     }
@@ -258,7 +261,7 @@ void ANIRA_CALL anira_context_destroy(anira_context* context) ANIRA_NOEXCEPT try
     // queued before the destroy reach it.
     if (context->m_registered) {
         context->m_registered = false;
-        anira::Core::unregister_context();
+        anira::Core::unregister_context(context->m_config);
     }
     anira::detail::remove_log_sink(context->m_sink);
     context->m_sink = 0;

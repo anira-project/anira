@@ -75,7 +75,11 @@ void process_block(anira_handler* handler, size_t block) {
 struct HostThread {
     explicit HostThread(const anira_test::Context& context) {
         anira_error err = ANIRA_ERROR_INIT;
-        EXPECT_EQ(anira_inference_thread_create(context.m_context, &m_thread, &err), ANIRA_OK)
+        EXPECT_EQ(anira_inference_thread_create(context.m_context,
+                                                ANIRA_THREAD_REALTIME,
+                                                &m_thread,
+                                                &err),
+                  ANIRA_OK)
             << err.message;
     }
     ~HostThread() { anira_inference_thread_destroy(m_thread); }

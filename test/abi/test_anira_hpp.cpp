@@ -173,7 +173,7 @@ TEST(AbiCxx, MoveCarriesTheUpgradedFlagAndTheHandleContents) {
     ContextConfig target;
     target = ContextConfig::from_json(anira_test::k_rave_v2);
     EXPECT_TRUE(target.upgraded());
-    EXPECT_EQ(target.native()->m_num_threads, 2u);
+    EXPECT_EQ(target.native()->m_realtime_threads, 2u);
     ContractHandle contract = ContractHandle::from_json(anira_test::k_simple_gain_v2);
     EXPECT_TRUE(contract.upgraded());
     contract = ContractHandle(anira::Async{});
@@ -228,9 +228,9 @@ TEST(AbiCxx, LoaderFailuresCarryTheParsersMessage) {
     EXPECT_NE(key_path.m_what.find("models[0].engine"), std::string::npos) << key_path.m_what;
 
     const Thrown context =
-        thrown_by([] { ContextConfig::from_json(R"({"wait_strategy": "nap"})"); });
+        thrown_by([] { ContextConfig::from_json(R"({"realtime_idle_wait": "nap"})"); });
     EXPECT_EQ(context.m_status, ANIRA_ERROR_JSON);
-    EXPECT_NE(context.m_what.find("wait_strategy"), std::string::npos) << context.m_what;
+    EXPECT_NE(context.m_what.find("realtime_idle_wait"), std::string::npos) << context.m_what;
 
     const Thrown contract =
         thrown_by([] { ContractHandle::from_json(R"({"hard": {}, "async": {}})"); });
@@ -622,38 +622,52 @@ TEST(AbiCxx, ContractHandleFromJsonReportsAnUpgrade) {
 TEST(AbiCxx, ContextConfigSettersLandInTheHandle) {
     ContextConfig context;
     const anira_context_config& defaults = *context.native();
-    EXPECT_EQ(defaults.m_num_threads, ANIRA_THREADS_AUTO);
-    EXPECT_EQ(defaults.m_wait, ANIRA_WAIT_BLOCKING) << "the native default (#302)";
+    EXPECT_EQ(defaults.m_realtime_threads, ANIRA_THREADS_AUTO);
+    EXPECT_EQ(defaults.m_normal_threads, ANIRA_THREADS_AUTO);
+    EXPECT_FALSE(defaults.m_realtime_idle_wait.has_value()) << "the platform's default";
+    EXPECT_FALSE(defaults.m_normal_idle_wait.has_value()) << "the platform's default";
     EXPECT_EQ(defaults.m_log_level, ANIRA_LOG_WARNING);
     EXPECT_FALSE(context.upgraded());
 
-    // threads() without a strategy sets the platform's default, BLOCKING natively.
-    context.threads(4, ANIRA_WAIT_SPIN_BACKOFF);
-    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_SPIN_BACKOFF);
-    context.threads(3);
-    EXPECT_EQ(context.native()->m_num_threads, 3u);
-    EXPECT_EQ(context.native()->m_wait, ANIRA_WAIT_BLOCKING) << "the default argument";
+    // A setter per fact: a count alone leaves the idle wait as it was.
+    context.realtime_threads(4).realtime_idle_wait(ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(context.native()->m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    context.realtime_threads(3);
+    EXPECT_EQ(context.native()->m_realtime_threads, 3u);
+    EXPECT_EQ(context.native()->m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF) << "kept";
+    context.normal_threads(ANIRA_THREADS_SHARED).normal_idle_wait(ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(context.native()->m_normal_threads, ANIRA_THREADS_SHARED);
+    EXPECT_EQ(context.native()->m_normal_idle_wait, ANIRA_WAIT_BLOCKING);
+    EXPECT_EQ(thrown_by([&context] {
+                  context.normal_idle_wait(static_cast<anira_wait_strategy>(9));
+              }).m_status,
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    context.normal_threads(1);
 
-    context.threads(2, ANIRA_WAIT_SPIN_BACKOFF)
+    context.realtime_threads(2)
+        .realtime_idle_wait(ANIRA_WAIT_SPIN_BACKOFF)
         .log_level(ANIRA_LOG_ERROR)
         .log_drain(ANIRA_LOG_DRAIN_MANUAL, 25)
         .log_queue_capacity(1024);
     const anira_context_config& fields = *context.native();
-    EXPECT_EQ(fields.m_num_threads, 2u);
-    EXPECT_EQ(fields.m_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(fields.m_realtime_threads, 2u);
+    EXPECT_EQ(fields.m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF);
     EXPECT_EQ(fields.m_log_level, ANIRA_LOG_ERROR);
     EXPECT_EQ(fields.m_log_drain, ANIRA_LOG_DRAIN_MANUAL);
     EXPECT_EQ(fields.m_drain_interval_ms, 25u);
     EXPECT_EQ(fields.m_queue_capacity, 1024u);
     const std::string text = context.to_json();
-    EXPECT_NE(text.find("\"num_threads\": 2"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"realtime_threads\": 2"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"realtime_idle_wait\": \"spin_backoff\""), std::string::npos) << text;
+    EXPECT_NE(text.find("\"normal_threads\": 1"), std::string::npos) << text;
+    EXPECT_NE(text.find("\"normal_idle_wait\": \"blocking\""), std::string::npos) << text;
     EXPECT_NE(text.find("\"drain\": \"manual\""), std::string::npos) << text;
 }
 
 TEST(AbiCxx, ContextConfigFromJsonRoundTripsByteStably) {
     const ContextConfig context = ContextConfig::from_json(anira_test::k_context_v3);
     EXPECT_FALSE(context.upgraded());
-    EXPECT_EQ(context.native()->m_num_threads, 0u) << "0 = bring your own threads";
+    EXPECT_EQ(context.native()->m_realtime_threads, 0u) << "0 = bring your own threads";
     EXPECT_EQ(context.native()->m_queue_capacity, 512u);
     EXPECT_TRUE(context.native()->m_cuda.has_value());
     EXPECT_TRUE(context.native()->m_vulkan.has_value());
@@ -1005,7 +1019,7 @@ TEST(AbiCxx, RegisteredExtKindsListsEntry) {
 // the custom row: each returns the C status, moves one axis of the selection and keeps the
 // other; a pair without a plan is ANIRA_ERROR_NOT_FOUND with the selection as it was.
 TEST(AbiCxx, SetModelAndSetBackendMoveOneAxisOfTheSelection) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = anira_test::gain_with_custom(false);
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -1049,7 +1063,7 @@ TEST(AbiCxx, SetModelAndSetBackendMoveOneAxisOfTheSelection) {
 // ANIRA_PLAN_REMOVED, and find and the selection entries pass over them; a refusal is an
 // anira::Error with the C status and its message, and changes nothing.
 TEST(AbiCxx, AddVariantAndRemoveVariantChangeTheVariantsOfAHandler) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = anira_test::gain_with_custom(false);
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -1181,7 +1195,8 @@ TEST(AbiCxx, PipelineIsMoveOnlyAndHoldsOneInferenceStage) {
     // Several variants are one inference stage; that they have one form is the handler's
     // question at create (ANIRA_ERROR_CONFIG naming the variant and the property).
     {
-        anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+        anira::Context context(
+            anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
         anira::Pipeline two;
         anira_test::add_passthrough(two.native());
         two.add_inference({std::cref(model), std::cref(model)}, {});
@@ -1279,7 +1294,7 @@ TEST(AbiCxx, PlanReportRoundTripsOverAPreparedHandler) {
 // report on it (nullopt for an engine without a row); a provider alone; the variant; a query
 // that breaks the pair rule is nullopt; a null report finds nothing.
 TEST(AbiCxx, PlanReportFindIsTheFirstRowWithTheQuerysProperties) {
-    anira::Context context(anira::ContextConfig{}.threads(2).log_level(ANIRA_LOG_ERROR));
+    anira::Context context(anira::ContextConfig{}.realtime_threads(2).log_level(ANIRA_LOG_ERROR));
     const anira::ModelConfig model = anira_test::gain_with_custom(false);
     anira::Pipeline pipe;
     anira_test::add_passthrough(pipe.native());
@@ -1499,7 +1514,7 @@ public:
     void init(const anira::InitInfo& info) override {
         ++m_inited;
         m_init_log_level = info.log_level();
-        m_init_num_threads = info.num_threads();
+        m_init_realtime_threads = info.realtime_threads();
         m_init_context = info.context();
         if (m_init_throws) {
             throw anira::Error(ANIRA_ERROR_NOT_SUPPORTED, "the processor refuses");
@@ -1559,7 +1574,7 @@ public:
     int m_inited = 0;
     int m_prepared = 0;
     anira_log_level m_init_log_level = ANIRA_LOG_DEBUG;
-    uint32_t m_init_num_threads = 0;
+    uint32_t m_init_realtime_threads = 0;
     const anira_context* m_init_context = nullptr;
     std::vector<std::shared_ptr<PreparedCounts>> m_counts;  ///< one per prepare, in order
 };
@@ -2463,7 +2478,7 @@ public:
     void init(const anira::InitInfo& info) override {
         ++m_inited;
         m_init_log_level = info.log_level();
-        m_init_num_threads = info.num_threads();
+        m_init_realtime_threads = info.realtime_threads();
         m_init_context = info.context();
         if (m_init_throws) { throw anira::Error(ANIRA_ERROR_NOT_SUPPORTED, "the engine refuses"); }
     }
@@ -2537,7 +2552,7 @@ public:
     int m_loaded = 0;
     int m_prepared = 0;
     anira_log_level m_init_log_level = ANIRA_LOG_DEBUG;
-    uint32_t m_init_num_threads = 0;
+    uint32_t m_init_realtime_threads = 0;
     const anira_context* m_init_context = nullptr;
     std::vector<std::shared_ptr<EngineLoadCounts>> m_loads;       ///< one per load, in order
     std::vector<std::shared_ptr<EnginePreparedCounts>> m_counts;  ///< one per prepare, in order
@@ -2695,7 +2710,7 @@ TEST(AbiCxx, AnEngineSubclassRunsThroughACHandler) {
     EXPECT_EQ(engine->m_inited, 1);
     EXPECT_EQ(engine->m_loaded, 1);
     EXPECT_EQ(engine->m_prepared, 1);
-    EXPECT_EQ(engine->m_init_num_threads, 2U) << "the pool of the context";
+    EXPECT_EQ(engine->m_init_realtime_threads, 2U) << "the pool of the context";
     EXPECT_EQ(engine->m_init_context, context.m_context);
     ASSERT_EQ(engine->m_loads.size(), 1U);
     ASSERT_EQ(engine->m_counts.size(), 1U);
@@ -2907,10 +2922,10 @@ TEST(AbiCxx, InitRunsOncePerRegistrationAndAThrowFailsThePrepare) {
         EXPECT_EQ(processor->m_inited, 2) << "once per add";
         // The facts: the pool of the context and the context of the handler whose prepare
         // reached the registrations.
-        EXPECT_EQ(engine->m_init_num_threads, 2U);
+        EXPECT_EQ(engine->m_init_realtime_threads, 2U);
         EXPECT_EQ(engine->m_init_context, context.m_context);
         EXPECT_EQ(engine->m_init_log_level, ANIRA_LOG_ERROR) << "the context's level";
-        EXPECT_EQ(processor->m_init_num_threads, 2U);
+        EXPECT_EQ(processor->m_init_realtime_threads, 2U);
         EXPECT_EQ(processor->m_init_context, context.m_context);
         EXPECT_EQ(processor->m_init_log_level, ANIRA_LOG_ERROR);
         std::vector<float> in;
@@ -3596,7 +3611,8 @@ namespace {
 /// An anira.hpp context: MANUAL drain, as anira_test::Context, and `threads` pool threads.
 anira::ContextConfig hpp_context_config(uint32_t threads = 2) {
     anira::ContextConfig config;
-    config.threads(threads, ANIRA_WAIT_SPIN_BACKOFF)
+    config.realtime_threads(threads)
+        .realtime_idle_wait(ANIRA_WAIT_SPIN_BACKOFF)
         .log_level(ANIRA_LOG_ERROR)
         .log_drain(ANIRA_LOG_DRAIN_MANUAL);
     return config;
@@ -3885,8 +3901,9 @@ TEST(AbiCxx, AnInferenceThreadRunsTheHandlersInferences) {
     ASSERT_EQ(handler.prepare(anira_test::explicit_contract()).num_plans(), 1U);
     const size_t latency = handler.get_latency(0);
     StereoStream stream;
-    expect_move_semantics(anira::InferenceThread(context), anira::InferenceThread(context));
-    anira::InferenceThread thread(context);
+    expect_move_semantics(anira::InferenceThread(context, ANIRA_THREAD_REALTIME),
+                          anira::InferenceThread(context, ANIRA_THREAD_NORMAL));
+    anira::InferenceThread thread(context, ANIRA_THREAD_REALTIME);
     EXPECT_FALSE(thread.is_running());
     EXPECT_FALSE(thread.has_exited());
     EXPECT_FALSE(thread.should_exit());

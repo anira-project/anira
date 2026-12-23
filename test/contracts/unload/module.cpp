@@ -344,7 +344,8 @@ Instance* make_instance(Kind kind,
     anira_error err = ANIRA_ERROR_INIT;
     bool ok =
         anira_context_config_create(&instance->m_config, &err) == ANIRA_OK &&
-        anira_context_config_set_threads(instance->m_config, 2, ANIRA_WAIT_SPIN_BACKOFF) ==
+        anira_context_config_set_realtime_threads(instance->m_config, 2) == ANIRA_OK &&
+        anira_context_config_set_realtime_idle_wait(instance->m_config, ANIRA_WAIT_SPIN_BACKOFF) ==
             ANIRA_OK &&
         anira_context_config_set_log_level(instance->m_config, ANIRA_LOG_WARNING) == ANIRA_OK &&
         anira_context_create(instance->m_config, &instance->m_context, &err) == ANIRA_OK;
@@ -512,7 +513,7 @@ int unloadtest_create_throwing(void) {
 }
 
 unsigned int unloadtest_num_inference_threads(void) {
-    return anira_num_inference_threads();
+    return anira_num_realtime_threads();
 }
 
 int unloadtest_has_core(void) {
@@ -538,7 +539,9 @@ void unloadtest_leak_thread(void) {
     anira_error err = ANIRA_ERROR_INIT;
     if (anira_context_config_create(&config, &err) != ANIRA_OK) { return; }
     if (anira_context_create(config, &context, &err) != ANIRA_OK) { return; }
-    if (anira_inference_thread_create(context, &thread, &err) != ANIRA_OK) { return; }
+    if (anira_inference_thread_create(context, ANIRA_THREAD_REALTIME, &thread, &err) != ANIRA_OK) {
+        return;
+    }
     static_cast<void>(anira_inference_thread_start(thread, &err));
 }
 }

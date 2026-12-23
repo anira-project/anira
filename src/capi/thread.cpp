@@ -21,6 +21,7 @@ struct anira_inference_thread {
 };
 
 anira_status ANIRA_CALL anira_inference_thread_create(anira_context* context,
+                                                      uint32_t classes,
                                                       anira_inference_thread** out,
                                                       anira_error* err) ANIRA_NOEXCEPT try {
     ANIRA_CAPI_REQUIRE(context != nullptr,
@@ -31,8 +32,16 @@ anira_status ANIRA_CALL anira_inference_thread_create(anira_context* context,
                        err,
                        ANIRA_ERROR_INVALID_ARGUMENT,
                        "inference thread: NULL out");
+    // Selectable, never implied: a class or both, nothing else.
+    constexpr uint32_t k_classes = ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL;
+    ANIRA_CAPI_REQUIRE(classes != 0 && (classes & ~k_classes) == 0,
+                       err,
+                       ANIRA_ERROR_INVALID_ARGUMENT,
+                       "inference thread: classes 0x%x; ANIRA_THREAD_REALTIME, "
+                       "ANIRA_THREAD_NORMAL or both ORed",
+                       classes);
     auto thread = std::make_unique<anira_inference_thread>();
-    thread->m_thread = anira::Core::make_inference_thread();
+    thread->m_thread = anira::Core::make_inference_thread(classes);
     *out = thread.release();
     return ANIRA_OK;
 } catch (...) { return translate_exception(err, __func__); }
@@ -106,8 +115,17 @@ void ANIRA_CALL anira_inference_thread_destroy(anira_inference_thread* thread) A
     delete thread;
 } catch (...) { anira::capi::report_void_failure(__func__); }
 
-uint32_t ANIRA_CALL anira_num_inference_threads(void) ANIRA_NOEXCEPT try {
-    return static_cast<uint32_t>(anira::Core::get_thread_pool_size());
+uint32_t ANIRA_CALL anira_num_realtime_threads(void) ANIRA_NOEXCEPT try {
+    return static_cast<uint32_t>(
+        anira::Core::get_group_size(anira::scheduler::ThreadGroup::Realtime));
+} catch (...) {
+    anira::capi::report_void_failure(__func__);
+    return 0;
+}
+
+uint32_t ANIRA_CALL anira_num_normal_threads(void) ANIRA_NOEXCEPT try {
+    return static_cast<uint32_t>(
+        anira::Core::get_group_size(anira::scheduler::ThreadGroup::Normal));
 } catch (...) {
     anira::capi::report_void_failure(__func__);
     return 0;
