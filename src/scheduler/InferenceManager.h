@@ -3,6 +3,7 @@
 
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
+#include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
 #include <chrono>
@@ -75,6 +76,7 @@ public:
      * against the configuration in effect) and the handler's real-time latch. The table is
      * the session's for its life: nothing replaces it.
      *
+     * @param handler The C handler the session is made for (SessionElement::m_handler)
      * @param processor The handler's processor runner: the phases of every chunk, and the port
      * vectors that hold the session's rings (it outlives the manager)
      * @param bounds What sizes the session over the handler's variants (VariantBounds), copied
@@ -90,7 +92,8 @@ public:
      * manager); nullptr gives the session its own
      * @throws std::invalid_argument for an empty request list
      */
-    InferenceManager(capi::ProcessorRunner& processor,
+    InferenceManager(const anira_handler& handler,
+                     capi::ProcessorRunner& processor,
                      const VariantBounds& bounds,
                      const capi::Derived& derived,
                      const capi::HardContract& hard,

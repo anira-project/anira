@@ -129,6 +129,7 @@ public:
      * session is not fully initialized until prepare() is called.
      *
      * @param new_session_id Unique identifier for this session
+     * @param handler The C handler the session is made for (see m_handler), nullptr for none
      * @param processor The handler's processor runner: every phase of a chunk runs on it, and
      * its port vectors hold the Hard stream's rings (it outlives the session)
      * @param internal_latency The model's own latency of every output, the largest over the
@@ -152,6 +153,7 @@ public:
      * (a 2.x session) gives the session its own (m_current_plan_own). Set to 0 here.
      */
     SessionElement(int new_session_id,
+                   const anira_handler* handler,
                    capi::ProcessorRunner& processor,
                    std::vector<size_t> internal_latency,
                    const capi::Derived& derived,
@@ -974,6 +976,11 @@ public:
      */
     ThreadSafeStruct* ticket_chunk(uint32_t entry, uint32_t sequence) const noexcept;
 
+    /// The C handler the session is made for (its playing session, or the session an add builds
+    /// for its variant), nullptr for a session built without one (a test's): what a control
+    /// entry of a handler compares the sessions of the calling thread's chunks with
+    /// (ChunkMark::runs_chunk_of). Never dereferenced by the session.
+    const anira_handler* const m_handler;
     capi::ProcessorRunner& m_processor;  ///< The handler's processor runner: the four phases of
                                          ///< every chunk, and the port vectors of the rings
     /// The model's own latency of every output, in samples of its stream: the largest over the

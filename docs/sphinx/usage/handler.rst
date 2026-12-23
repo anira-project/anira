@@ -686,6 +686,16 @@ refused the same way: ``prepare``, ``add_variant`` and ``remove_variant`` return
 would wait for the entry it is called from, and the others would tear down what that entry runs
 on. Control entries belong on a control thread, beside the stream.
 
+**On an inference thread inside a chunk** of the same handler's session (a processor's
+``before_inference`` or ``after_inference`` under worker execution, or for a chunk of a hybrid
+call that an inference thread took, and an engine's ``process`` there; the inferences of a warm-up
+pass on the inference threads too) every control entry is refused the same way: ``prepare``,
+``add_variant`` and ``remove_variant`` return ``ANIRA_ERROR_INVALID_STATE``, and ``destroy``
+does nothing and logs one Error record. A removal of the chunk's own variant would wait
+for that chunk, a prepare or a destroy for the session's inferences in flight, the chunk among
+them, and any of them for a control entry of another thread that waits for the chunk. So every
+control entry is refused there, whatever it names: the refusal follows the thread, not the hook.
+
 .. _usage-variant-cost:
 
 Warnings and cost

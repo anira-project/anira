@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Hard contract (#317):** a `host_block_max` of 2^63 hops or more (1e300, which the setter takes) reached an undefined cast to int64 while prepare rationalised the blocks (on x86 a refusal as "too small to represent"); prepare refuses a `host_block_max` above 2^48 anchor elements as `ANIRA_ERROR_CONFIG`, naming the block, before anything rationalises it.
 - **JSON (#316):** a number that overflows a double (`1e999`) in any document is `ANIRA_ERROR_JSON` ("malformed JSON", the parser's message), not `ANIRA_ERROR_INTERNAL`.
+- **C ABI, handler (#307, #319):** a control entry called on an inference thread while that thread runs a chunk of the same handler's session (a processor's `before_inference` or `after_inference` under worker execution or in a hybrid call's chunk an inference thread took, an engine's `process` there, an inference of a warm-up pass) is refused as one from inside a driver-thread entry: prepare, add and remove return `ANIRA_ERROR_INVALID_STATE`, `anira_handler_destroy` does nothing and logs an Error. A removal of the chunk's own variant waited forever for that chunk, a prepare or destroy for the session's drain, and a control entry from a warm-up pass's hook hung the prepare.
 
 ## [v3.0.0-alpha.4] - 2026-12-22
 

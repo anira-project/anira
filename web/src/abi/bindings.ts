@@ -5085,7 +5085,10 @@ export class AniraBindings {
   /**
    * One step of the loop: dequeues and dispatches one inference if any is pending. The
    * dequeue is allocation-free; the engine call and host callbacks may allocate and
-   * block.
+   * block. A thread's first call may allocate what its platform allocates at a thread's
+   * first access to the library's thread-local storage (an Apple dynamic library, a
+   * dlopen'ed library on glibc); later calls do not, but on glibc one may once after the
+   * process loaded or unloaded another library with thread-local storage.
    *
    * @param thread The object.
    * @returns Nonzero when an inference was dispatched.
@@ -6217,9 +6220,11 @@ export class AniraBindings {
    * anira_handler_remove_variant) is waited for; called from inside a callback of one, on
    * its thread, the destroy does nothing and logs one Error record (the handler stays
    * alive); so it does from inside a driver-thread entry of the handler (a processor's
-   * phase or hook, or the miss callback, which that entry runs on the driver thread). A
-   * plugin must destroy its handlers, then its contexts, before its host unloads it (its
-   * instance teardown or module-exit entry point), and never from its own static
+   * phase or hook, or the miss callback, which that entry runs on the driver thread), and
+   * on an inference thread inside a chunk of the handler's session (a processor's
+   * inference hook or an engine's process there), whose drain would wait for that chunk.
+   * A plugin must destroy its handlers, then its contexts, before its host unloads it
+   * (its instance teardown or module-exit entry point), and never from its own static
    * destructors or DllMain, which run inside the unload under the loader lock.
    *
    * @param handler The handle; NULL is a no-op.
@@ -6341,9 +6346,11 @@ export class AniraBindings {
    *   anira_em_audio_node_prepare), and when called from inside a callback of a control
    *   entry of the same handler, or from inside a driver-thread entry of it (a processor's
    *   phase or hook, or the miss callback, which that entry runs on the driver thread: the
-   *   call would wait for the entry it runs in, or tear down what that entry runs on) (the
-   *   handler as that entry leaves it). A failed status throws an AniraError with the
-   *   entry's message.
+   *   call would wait for the entry it runs in, or tear down what that entry runs on), or
+   *   on an inference thread inside a chunk of its session (a processor's inference hook or
+   *   an engine's process, which run there inside the chunk, a warm-up pass's included: the
+   *   call could wait for that chunk) (the handler as that entry leaves it). A failed
+   *   status throws an AniraError with the entry's message.
    * Thread: [main-thread & !processing]
    */
   anira_handler_prepare(handler: number, contract: number): number {
@@ -6860,11 +6867,13 @@ export class AniraBindings {
    *   variant of the selected plan, and when called from inside a callback of a control
    *   entry of the same handler, or from inside a driver-thread entry of it (a processor's
    *   phase or hook, or the miss callback, which that entry runs on the driver thread: the
-   *   call would wait for the entry it runs in, or tear down what that entry runs on). A
-   *   refused call changes nothing, and neither does one that runs out of memory
-   *   (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates exists before the first
-   *   row is marked, so the variant is still there and still runs. A failed status throws
-   *   an AniraError with the entry's message.
+   *   call would wait for the entry it runs in, or tear down what that entry runs on), or
+   *   on an inference thread inside a chunk of its session (a processor's inference hook or
+   *   an engine's process, which run there inside the chunk, a warm-up pass's included: the
+   *   call could wait for that chunk). A refused call changes nothing, and neither does one
+   *   that runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates
+   *   exists before the first row is marked, so the variant is still there and still runs.
+   *   A failed status throws an AniraError with the entry's message.
    * Thread: [main-thread]
    */
   anira_handler_remove_variant(handler: number, variant: number): number {

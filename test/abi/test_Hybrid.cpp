@@ -33,6 +33,7 @@
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
 #include <anira/abi/lifecycle.h>
+#include <anira/abi/log.h>
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
@@ -2216,5 +2217,107 @@ TEST(AbiHybrid, AStaticOutputAHelperCapturedArrivesWithALaterCall) {
     EXPECT_EQ(anira_handler_pop_data(handler.m_handler, &out_tensor, 0, &delivered), ANIRA_OK);
     EXPECT_EQ(out, block);
     EXPECT_EQ(static_output(handler.m_handler, 1), 2.0F) << "the helper's capture, a call later";
+    EXPECT_EQ(engine.m_timeouts.load(), 0);
+}
+
+// ---- a control entry from a helper's chunk (#307) ----------------------------------------------
+
+namespace {
+
+/// What helper_reentering_hook() calls on its handler from a helper's chunk, once it is armed,
+/// and what it got back.
+struct HelperReentry {
+    anira_handler* m_handler = nullptr;
+    std::thread::id m_driver;  ///< the driver thread, whose chunks the hook leaves alone
+    const anira::ModelConfig* m_model = nullptr;
+    const anira::ContractHandle* m_contract = nullptr;
+    std::atomic<bool> m_armed{false};
+    std::atomic<bool> m_done{false};
+    std::thread::id m_thread;  ///< the thread the armed call ran on
+    std::array<anira_status, 3> m_statuses{ANIRA_OK, ANIRA_OK, ANIRA_OK};  ///< remove, add, prepare
+    std::array<std::string, 3> m_messages;
+};
+
+/// A before_inference that, armed, calls the four control entries of its handler once from the
+/// first chunk an inference thread runs: anira_handler_remove_variant (variants[0], refused before
+/// it is looked at), anira_handler_add_variant, anira_handler_prepare and anira_handler_destroy.
+anira_status ANIRA_CALL helper_reentering_hook(const anira_processor_ctx* /*ctx*/,
+                                               void* /*prepared*/,
+                                               void* user_data) noexcept {
+    auto& reentry = *static_cast<HelperReentry*>(user_data);
+    if (std::this_thread::get_id() == reentry.m_driver || !reentry.m_armed.exchange(false)) {
+        return ANIRA_OK;
+    }
+    // Unsafe on purpose: the refusals make their messages on this thread.
+    const anira_test::RtsanDisabled unchecked;
+    reentry.m_thread = std::this_thread::get_id();
+    std::array<anira_error, 3> errors{ANIRA_ERROR_INIT, ANIRA_ERROR_INIT, ANIRA_ERROR_INIT};
+    reentry.m_statuses[0] = anira_handler_remove_variant(reentry.m_handler, 0, errors.data());
+    uint32_t variant = 0;
+    reentry.m_statuses[1] = anira_handler_add_variant(reentry.m_handler,
+                                                      reentry.m_model->native(),
+                                                      &variant,
+                                                      &errors[1]);
+    reentry.m_statuses[2] =
+        anira_handler_prepare(reentry.m_handler, reentry.m_contract->native(), &errors[2]);
+    for (size_t entry = 0; entry < errors.size(); ++entry) {
+        reentry.m_messages.at(entry) = errors.at(entry).message;
+    }
+    anira_handler_destroy(reentry.m_handler);
+    reentry.m_done.store(true);
+    return ANIRA_OK;
+}
+
+}  // namespace
+
+// #307 under hybrid execution: a control entry called from a processor's hook on an inference
+// thread that took an offered chunk is refused as on a worker's inference thread (prepare, add and
+// remove ANIRA_ERROR_INVALID_STATE, the message saying why; destroy does nothing and logs one
+// Error), instead of waiting for that chunk. The driver thread's own first chunk waits until a
+// helper's shared call has entered, so a helper runs a chunk of the first call, and its hook calls
+// the four control entries once (the driver thread's chunks run inside its Hard entry, refused
+// there: VariantSet.AControlEntryFromInsideAnInlineCallIsRefused). The stream is exact throughout.
+TEST(AbiHybrid, AControlEntryFromAHelpersChunkIsRefused) {
+    const Context context(k_pool);
+    HybridEngine engine;
+    engine.expect_driver(std::this_thread::get_id());
+    HelperReentry reentry;
+    anira_processor_desc hook = ANIRA_PROCESSOR_DESC_INIT;
+    hook.user_data = &reentry;
+    hook.before_inference = helper_reentering_hook;
+    hook.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_BEFORE_INFERENCE);
+    const std::array<anira_processor_desc, 1> processors{hook};
+    anira_drain_log();
+    anira_test::RecordCollector collector;
+    const anira::ModelConfig model = hybrid_model();
+    Handler handler(context, model, custom_only(), processors, engine.engine());
+    const anira::ContractHandle contract = contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 5.0);
+    ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(anira_handler_get_execution(handler.m_handler), ANIRA_EXECUTION_HYBRID);
+    reentry.m_handler = handler.m_handler;
+    reentry.m_driver = std::this_thread::get_id();
+    reentry.m_model = &model;
+    reentry.m_contract = &contract;
+
+    reentry.m_armed.store(true);
+    engine.arm_own_wait();
+    stream(handler.m_handler, std::vector<size_t>(4, k_call));
+    ASSERT_TRUE(reentry.m_done.load()) << "no helper ran a chunk of the first call";
+    EXPECT_NE(reentry.m_thread, std::this_thread::get_id());
+    const char* inside_chunk =
+        "called on an inference thread inside a chunk of the same handler's session";
+    for (size_t entry = 0; entry < reentry.m_statuses.size(); ++entry) {
+        SCOPED_TRACE(entry);
+        EXPECT_EQ(reentry.m_statuses.at(entry), ANIRA_ERROR_INVALID_STATE);
+        EXPECT_NE(reentry.m_messages.at(entry).find(inside_chunk), std::string::npos)
+            << reentry.m_messages.at(entry);
+    }
+    anira_drain_log();
+#ifdef ENABLE_LOGGING
+    const std::string destroyed = std::string("anira_handler_destroy: ") + inside_chunk;
+    EXPECT_EQ(anira_test::count_records(collector, destroyed.c_str(), "native"), 1U);
+#endif
+    EXPECT_GE(engine.m_shared_calls.load(), 1);
+    EXPECT_EQ(rows_of(handler.m_handler).size(), 1U) << "a refused add added";
     EXPECT_EQ(engine.m_timeouts.load(), 0);
 }

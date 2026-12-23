@@ -416,6 +416,7 @@ target_sources(anira_objects
         # Scheduler
         src/scheduler/InferenceManager.cpp
         src/scheduler/InferenceThread.cpp
+        src/scheduler/ChunkMark.cpp
         src/scheduler/CompletionWord.cpp
         src/scheduler/Core.cpp
         src/scheduler/SessionElement.cpp

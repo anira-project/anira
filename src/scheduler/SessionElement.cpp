@@ -39,6 +39,7 @@ SessionElement::PlanSlot::PlanSlot() = default;
 SessionElement::PlanSlot::~PlanSlot() = default;
 
 SessionElement::SessionElement(int new_session_id,
+                               const anira_handler* handler,
                                capi::ProcessorRunner& processor,
                                std::vector<size_t> internal_latency,
                                const capi::Derived& derived,
@@ -50,6 +51,7 @@ SessionElement::SessionElement(int new_session_id,
     : m_current_plan(selection != nullptr ? *selection : m_current_plan_own)
     , m_session_id(new_session_id)
     , m_producer_token(std::move(producer_token))
+    , m_handler(handler)
     , m_processor(processor)
     , m_internal_latency(std::move(internal_latency))
     , m_derived(derived)
