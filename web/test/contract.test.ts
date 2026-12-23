@@ -23,7 +23,11 @@
 // ContractHandle.async reaches the deadline's setter only when it is given and the policy's always,
 // asyncDeadline and asyncPolicy set them on a handle, and async() reads the contract back into
 // options that mint an equal contract (anira::ContractHandle::async()); on a Hard contract each
-// throws WRONG_CONTRACT. A stand-in module with the few exports the contract calls.
+// throws WRONG_CONTRACT. The host's limit on one inference, anira::Async::window_max's twin, the
+// same way: left out, no limit (the setter is never called), given, it reaches
+// anira_contract_async_set_window_max as a 64-bit integer, undefined restores ANIRA_UNBOUNDED,
+// and a fractional one throws INVALID_ARGUMENT before the C entry. A stand-in module with the few
+// exports the contract calls.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -54,7 +58,13 @@ const fakes = () => {
   // the enum does not name INVALID_ARGUMENT; the edge cost is common to both kinds.
   const HARD = 77
   const ASYNC = 78
-  const asyncFields = { deadlineMs: -1, onLate: 0, parallel: 0, maxTickets: 0 }
+  const asyncFields = {
+    deadlineMs: -1,
+    onLate: 0,
+    parallel: 0,
+    maxTickets: 0,
+    windowMax: -1n,
+  }
   const edgeCosts = new Map<number, number>()
   const buffer = new ArrayBuffer(1 << 16)
   const u8 = new Uint8Array(buffer)
@@ -63,6 +73,7 @@ const fakes = () => {
     HEAPU8: u8,
     HEAPU32: new Uint32Array(buffer),
     HEAPF64: new Float64Array(buffer),
+    HEAP64: new BigInt64Array(buffer),
     stackSave: () => sp,
     stackRestore: (value: number) => {
       sp = value
@@ -96,6 +107,7 @@ const fakes = () => {
         onLate: 0,
         parallel: 0,
         maxTickets: 0,
+        windowMax: -1n,
       })
       edgeCosts.delete(ASYNC)
       module.HEAPU32[out >>> 2] = ASYNC
@@ -121,6 +133,20 @@ const fakes = () => {
       if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
       if (onLate !== 0 && onLate !== 1) return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
       Object.assign(asyncFields, { onLate, parallel, maxTickets })
+      return anira_status.ANIRA_OK
+    },
+    // The library's rule: a positive count up to 2^53 - 1, or ANIRA_UNBOUNDED (-1).
+    _anira_contract_async_set_window_max: (contract: number, windowMax: bigint) => {
+      calls.push(`window_max ${contract} ${windowMax}`)
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      if ((windowMax <= 0n && windowMax !== -1n) || windowMax > 9007199254740991n)
+        return anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+      asyncFields.windowMax = windowMax
+      return anira_status.ANIRA_OK
+    },
+    _anira_contract_async_window_max: (contract: number, windowMax: number) => {
+      if (contract !== ASYNC) return anira_status.ANIRA_ERROR_WRONG_CONTRACT
+      module.HEAP64[windowMax >>> 3] = asyncFields.windowMax
       return anira_status.ANIRA_OK
     },
     _anira_contract_async_deadline: (contract: number, deadlineMs: number) => {
@@ -367,18 +393,22 @@ test("an Async contract's fields reach the setters; left out, the library's defa
       onLate: anira_late_policy.ANIRA_LATE_DROP,
       parallel: 2,
       maxTickets: 3,
+      windowMax: 48000,
       edgeCost: anira_edge_class.ANIRA_EDGE_COPY,
     }
   )
   assert.deepEqual(calls.slice(1), [
     `deadline ${ASYNC} 16.6`,
     `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_DROP} 2 3`,
+    `window_max ${ASYNC} 48000`,
   ])
   assert.deepEqual(costs, [[ASYNC, anira_edge_class.ANIRA_EDGE_COPY]])
   assert.equal(contract.asyncDeadline(undefined), contract)
-  assert.equal(calls[3], `deadline ${ASYNC} -1`, 'undefined: none')
+  assert.equal(calls[4], `deadline ${ASYNC} -1`, 'undefined: none')
   assert.equal(contract.asyncPolicy(anira_late_policy.ANIRA_LATE_FINISH, 1, 4), contract)
-  assert.equal(calls[4], `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_FINISH} 1 4`)
+  assert.equal(calls[5], `policy ${ASYNC} ${anira_late_policy.ANIRA_LATE_FINISH} 1 4`)
+  assert.equal(contract.asyncWindowMax(undefined), contract)
+  assert.equal(calls[6], `window_max ${ASYNC} -1`, 'undefined: no limit, ANIRA_UNBOUNDED')
   contract.destroy()
 })
 
@@ -389,6 +419,7 @@ test('an Async contract reads back into its options, and minting them gives an e
     onLate: anira_late_policy.ANIRA_LATE_DROP,
     parallel: 2,
     maxTickets: 3,
+    windowMax: 4096,
     edgeCost: anira_edge_class.ANIRA_EDGE_ZERO_COPY,
   }
   const contract = ContractHandle.async({ abi }, options)
@@ -406,6 +437,7 @@ test('an Async contract reads back into its options, and minting them gives an e
     onLate: anira_late_policy.ANIRA_LATE_FINISH,
     parallel: 0,
     maxTickets: 0,
+    windowMax: undefined,
     edgeCost: undefined,
   })
   offline.destroy()
@@ -424,6 +456,7 @@ test("an Async contract's read-back and setters on a Hard contract throw WRONG_C
   wrong(() => hard.async())
   wrong(() => hard.asyncDeadline(5))
   wrong(() => hard.asyncPolicy(anira_late_policy.ANIRA_LATE_FINISH, 0, 0))
+  wrong(() => hard.asyncWindowMax(4096))
   hard.destroy()
 })
 
@@ -459,5 +492,45 @@ test('an Async deadline past the bound, NaN or infinite throws INVALID_ARGUMENT 
     contract,
     'the bound itself is taken'
   )
+  contract.destroy()
+})
+
+test('an Async window_max of 0, below 0 or fractional throws INVALID_ARGUMENT and leaves the stored one', () => {
+  const { abi, calls, destroyed, ASYNC } = fakes()
+  const invalid = (call: () => unknown) =>
+    assert.throws(
+      call,
+      (error: unknown) =>
+        error instanceof AniraError &&
+        error.status === anira_status.ANIRA_ERROR_INVALID_ARGUMENT
+    )
+  invalid(() => ContractHandle.async({ abi }, { windowMax: 0 }))
+  assert.deepEqual(destroyed, [ASYNC], 'the refused contract is destroyed')
+  const contract = ContractHandle.async({ abi }, { windowMax: 512 })
+  invalid(() => contract.asyncWindowMax(-3))
+  // No limit is spelled undefined: -1 (ANIRA_UNBOUNDED as a number) is refused like 0, and
+  // reaches the C entry as 0.
+  invalid(() => contract.asyncWindowMax(-1))
+  assert.equal(calls[calls.length - 1], `window_max ${ASYNC} 0`)
+  const before = calls.length
+  invalid(() => contract.asyncWindowMax(1.5))
+  invalid(() => contract.asyncWindowMax(Number.NaN))
+  // Past Number.MAX_SAFE_INTEGER a number is no exact integer, and 2^64 + 4096 would wrap to 4096
+  // at the i64 boundary: refused before the C entry.
+  invalid(() => contract.asyncWindowMax(2 ** 53))
+  invalid(() => contract.asyncWindowMax(2 ** 64 + 4096))
+  assert.equal(
+    calls.length,
+    before,
+    'a fractional, NaN or unsafe limit never reaches the C entry'
+  )
+  assert.equal(contract.async().windowMax, 512, 'the refusals left the limit')
+  // The bound itself is taken, and reads back exactly, so it mints again.
+  contract.asyncWindowMax(Number.MAX_SAFE_INTEGER)
+  const largest = contract.async()
+  assert.equal(largest.windowMax, Number.MAX_SAFE_INTEGER)
+  const again = ContractHandle.async({ abi }, largest)
+  assert.equal(again.async().windowMax, Number.MAX_SAFE_INTEGER)
+  again.destroy()
   contract.destroy()
 })

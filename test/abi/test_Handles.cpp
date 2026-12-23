@@ -111,6 +111,16 @@ TEST(AbiTensorSpec, DefaultsAndSetters) {
     EXPECT_EQ(anira_tensor_spec_set_time_ratio(s.m_spec, 0, 0), ANIRA_OK) << "(0, 0) = derive";
     EXPECT_EQ(anira_tensor_spec_set_latency(s.m_spec, 2048), ANIRA_OK);
     EXPECT_EQ(s.m_spec->m_latency, 2048);
+    // The window quantum: none until set, a second set replaces, 0 declares none again.
+    EXPECT_EQ(s.m_spec->m_window_quantum, 0);
+    EXPECT_EQ(anira_tensor_spec_set_window_quantum(s.m_spec, 128), ANIRA_OK);
+    EXPECT_EQ(s.m_spec->m_window_quantum, 128);
+    EXPECT_EQ(anira_tensor_spec_set_window_quantum(s.m_spec, 0), ANIRA_OK);
+    EXPECT_EQ(s.m_spec->m_window_quantum, 0);
+    // The data-dependent marker on any axis: where it may stand is validation's question.
+    EXPECT_EQ(anira_tensor_spec_set_axis(s.m_spec, 0, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT),
+              ANIRA_OK);
+    EXPECT_EQ(s.m_spec->m_axes[0].m_extent, ANIRA_DATA_DEPENDENT);
 }
 
 TEST(AbiTensorSpec, SingleArgumentRejections) {
@@ -121,9 +131,14 @@ TEST(AbiTensorSpec, SingleArgumentRejections) {
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_tensor_spec_set_axis(s.m_spec, 0, ANIRA_AXIS_TIME, 0),
               ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(anira_tensor_spec_set_axis(s.m_spec, 0, ANIRA_AXIS_TIME, -2),
-              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_tensor_spec_set_axis(s.m_spec, 0, ANIRA_AXIS_TIME, -3),
+              ANIRA_ERROR_INVALID_ARGUMENT)
+        << "below ANIRA_DATA_DEPENDENT: no marker";
     EXPECT_EQ(s.m_spec->m_ndim, 0u) << "a rejected call leaves the spec as it was";
+    EXPECT_EQ(anira_tensor_spec_set_window_quantum(s.m_spec, 64), ANIRA_OK);
+    EXPECT_EQ(anira_tensor_spec_set_window_quantum(s.m_spec, -1), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(s.m_spec->m_window_quantum, 64) << "a rejected quantum leaves the stored one";
+    EXPECT_EQ(anira_tensor_spec_set_window_quantum(nullptr, 64), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_tensor_spec_set_window(s.m_spec, -1, 0, 0), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_tensor_spec_set_window(s.m_spec, 1, -2, 0), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_tensor_spec_set_window(s.m_spec, 1, 1, -1), ANIRA_ERROR_INVALID_ARGUMENT);
@@ -939,6 +954,28 @@ TEST(AbiContract, HardAndAsyncGateTheirSetters) {
     EXPECT_EQ(anira_contract_async_set_policy(nullptr, ANIRA_LATE_DROP, 0, 0),
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(async_contract->asynchronous()->m_parallel, 2u) << "a refusal leaves the policy";
+    // The host's limit on one inference: unbounded until set, a positive count or ANIRA_UNBOUNDED;
+    // 0 and any other negative value are refused and leave the stored one.
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, ANIRA_UNBOUNDED);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, 48000), ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, 0), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, -2),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, INT64_MIN),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, 48000) << "a refusal leaves it";
+    // At most 2^53 - 1, which a JavaScript number holds exactly: every TS read-back mints again.
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, (int64_t{1} << 53) - 1),
+              ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, int64_t{1} << 53),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, INT64_MAX),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, (int64_t{1} << 53) - 1);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, ANIRA_UNBOUNDED), ANIRA_OK);
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, ANIRA_UNBOUNDED);
+    EXPECT_EQ(anira_contract_async_set_window_max(hard, 48000), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_set_window_max(nullptr, 48000), ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_contract_set_edge_cost(async_contract, ANIRA_EDGE_ZERO_COPY), ANIRA_OK);
     EXPECT_EQ(anira_contract_set_edge_cost(hard, bad_enum<anira_edge_class>(4)),
               ANIRA_ERROR_INVALID_ARGUMENT);

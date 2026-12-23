@@ -253,6 +253,53 @@ TEST(AbiJsonModel, AWindowIsWrittenBackExactlyWhenDeclared) {
     EXPECT_EQ(model_text(second.m_config), once);
 }
 
+// What one inference accepts, in a model file (D3, D4): a Buffer tensor's window on a dynamic
+// Time axis, a window quantum, and a data-dependent output axis by its word. Each is read into the
+// spec, written back as it was declared and reads back the same.
+TEST(AbiJsonModel, TheDeclarationsOfOneInferenceRoundTrip) {
+    constexpr const char* k_text = R"({
+        "models": [{"engine": "onnxruntime", "path": "detector.onnx"}],
+        "inputs": [
+            {"name": "tokens", "dtype": "int64", "role": "buffer",
+             "axes": [["batch", 1], ["time", "dynamic"]], "window": {"min": 1, "max": 512},
+             "window_quantum": 8},
+            {"name": "audio", "dtype": "float32", "role": "streamed",
+             "axes": [["time", "dynamic"]], "window_quantum": 128}
+        ],
+        "outputs": [
+            {"name": "boxes", "dtype": "float32", "role": "buffer",
+             "axes": [["batch", 1], ["any", "data_dependent"], ["feature", 6]]}
+        ],
+        "anchor": "tokens"
+    })";
+    const Loaded first(k_text);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_err.message;
+    const anira_model_config& cfg = *first.m_config;
+    EXPECT_TRUE(cfg.m_inputs[0].window_declared());
+    EXPECT_EQ(cfg.m_inputs[0].m_window_max, 512);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(&cfg.m_inputs[0]), 8);
+    EXPECT_FALSE(cfg.m_inputs[1].window_declared());
+    EXPECT_EQ(anira_tensor_spec_window_quantum(&cfg.m_inputs[1]), 128);
+    EXPECT_EQ(cfg.m_outputs[0].m_axes[1].m_extent, ANIRA_DATA_DEPENDENT);
+
+    const std::string once = model_text(first.m_config);
+    EXPECT_NE(once.find("\"window_quantum\": 8"), std::string::npos) << once;
+    EXPECT_NE(once.find("\"window_quantum\": 128"), std::string::npos) << once;
+    EXPECT_NE(once.find("\"data_dependent\""), std::string::npos) << once;
+    EXPECT_NE(once.find("\"max\": 512"), std::string::npos) << "the Buffer's window:\n" << once;
+    const Loaded second(once.c_str());
+    ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_err.message;
+    EXPECT_EQ(model_text(second.m_config), once);
+
+    // A Buffer's overlap without a window, which validation refuses, is kept as it was read.
+    const Loaded overlapped(R"({"inputs": [{"name": "clip", "role": "buffer",
+                                           "axes": [["time", 64]], "overlap": 16}]})");
+    ASSERT_EQ(overlapped.m_status, ANIRA_OK) << overlapped.m_err.message;
+    const std::string kept = model_text(overlapped.m_config);
+    EXPECT_NE(kept.find("\"overlap\": 16"), std::string::npos) << kept;
+    EXPECT_EQ(kept.find("\"window\""), std::string::npos) << kept;
+}
+
 TEST(AbiJsonModel, StateSourceRejectionsNameTheKeyPath) {
     // The pairing is stated on the input: the key on an output spec is refused where it stands.
     EXPECT_EQ(load_fails(R"({"outputs": [{"name": "h_out", "role": "state",
@@ -342,6 +389,19 @@ TEST(AbiJsonModel, RejectionsNameTheKeyPath) {
         ANIRA_ERROR_JSON);
     EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "axes": [["sideways", 1]]}]})",
                          "inputs[0].axes[0][0]"),
+              ANIRA_ERROR_JSON);
+    EXPECT_EQ(load_fails(R"({"outputs": [{"name": "a", "axes": [["any", "data-dependent"]]}]})",
+                         R"(an extent is a positive integer, "dynamic" or "data_dependent")"),
+              ANIRA_ERROR_JSON);
+    EXPECT_EQ(load_fails(R"({"outputs": [{"name": "a", "axes": [["any", -2]]}]})",
+                         "outputs[0].axes[0][1]"),
+              ANIRA_ERROR_JSON)
+        << "the markers are words, never the C values";
+    EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "window_quantum": -1}]})",
+                         "inputs[0].window_quantum"),
+              ANIRA_ERROR_JSON);
+    EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "window_quantum": 1.5}]})",
+                         "inputs[0].window_quantum"),
               ANIRA_ERROR_JSON);
     EXPECT_EQ(load_fails(R"({"inputs": [{"name": "a", "latency": 3}]})", "inputs[0].latency"),
               ANIRA_ERROR_JSON);
@@ -552,8 +612,26 @@ TEST(AbiJsonContract, HardAndAsyncFiles) {
     EXPECT_EQ(async_contract->asynchronous()->m_on_late, ANIRA_LATE_DROP);
     EXPECT_EQ(async_contract->asynchronous()->m_parallel, 2u);
     EXPECT_EQ(async_contract->asynchronous()->m_max_tickets, 3u);
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, 48000);
     EXPECT_EQ(async_contract->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
     anira_contract_destroy(async_contract);
+
+    // The bound itself is taken.
+    const char* bound_text = R"({"async": {"window_max": 9007199254740991}})";
+    ASSERT_EQ(anira_contract_from_json(bound_text, std::strlen(bound_text), &async_contract, &err),
+              ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, (int64_t{1} << 53) - 1);
+    anira_contract_destroy(async_contract);
+
+    // The host's limit spells no limit as a spec window's maximum does; absent, none.
+    for (const char* text : {R"({"async": {"window_max": "unbounded"}})", R"({"async": {}})"}) {
+        ASSERT_EQ(anira_contract_from_json(text, std::strlen(text), &async_contract, &err),
+                  ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(async_contract->asynchronous()->m_window_max, ANIRA_UNBOUNDED) << text;
+        anira_contract_destroy(async_contract);
+    }
 
     const char* explicit_text =
         R"({"hard": {"budget": {"ms": 1.8}, "warmup": {"fixed": 200}, "on_miss": "zeros"}})";
@@ -831,6 +909,14 @@ TEST(AbiJsonContract, Rejections) {
         {R"({"async": {"deadline_ms": 1e13}})", "a deadline of at most 9223372036854 ms"},
         // A number that overflows a double is the text's fault, never an infinite deadline.
         {R"({"async": {"deadline_ms": 1e999}})", "number overflow"},
+        // The setter's rule: a positive count of anchor elements up to 2^53 - 1, or "unbounded"
+        // (-1, the C value, is no word of the file).
+        {R"({"async": {"window_max": 0}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": -1}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": 9007199254740992}})",
+         "a window_max is a positive integer of at most 9007199254740991 (2^53 - 1)"},
+        {R"({"async": {"window_max": "none"}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": 1.5}})", "async.window_max"},
         // The names before the decided ones are unknown keys.
         {R"({"async": {"lanes": 2}})", "async.lanes"},
         {R"({"async": {"max_in_flight": 2}})", "async.max_in_flight"},

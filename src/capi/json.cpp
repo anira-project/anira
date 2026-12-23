@@ -286,19 +286,24 @@ void load_spec_v3(const Json& node,
                     fail_json(axis_path, "an axis is [tag, extent], got " + axis.dump());
                 }
                 const anira_axis_tag tag = vocabulary(axis[0], index(axis_path, 0), k_axis_tags);
+                // The two markers by their words: "dynamic" (ANIRA_DYNAMIC, set by the job) and
+                // "data_dependent" (ANIRA_DATA_DEPENDENT, decided by the model); where each may
+                // stand is validate's question.
+                constexpr const char* k_extent_rule =
+                    R"(an extent is a positive integer, "dynamic" or "data_dependent")";
                 int64_t extent = 0;
                 if (axis[1].is_string()) {
-                    if (axis[1].get<std::string>() != "dynamic") {
-                        fail_json(index(axis_path, 1),
-                                  R"(an extent is a positive integer or "dynamic")");
+                    const std::string word = axis[1].get<std::string>();
+                    if (word == "dynamic") {
+                        extent = ANIRA_DYNAMIC;
+                    } else if (word == "data_dependent") {
+                        extent = ANIRA_DATA_DEPENDENT;
+                    } else {
+                        fail_json(index(axis_path, 1), k_extent_rule);
                     }
-                    extent = ANIRA_DYNAMIC;
                 } else {
                     extent = require_i64(axis[1], index(axis_path, 1));
-                    if (extent <= 0) {
-                        fail_json(index(axis_path, 1),
-                                  R"(an extent is a positive integer or "dynamic")");
-                    }
+                    if (extent <= 0) { fail_json(index(axis_path, 1), k_extent_rule); }
                 }
                 spec.m_axes[i] =
                     anira::capi::Axis{.m_tag = tag, .m_extent = extent, .m_written = true};
@@ -328,6 +333,11 @@ void load_spec_v3(const Json& node,
         } else if (key == "overlap") {
             spec.m_overlap = require_i64(value, key_path);
             if (spec.m_overlap < 0) { fail_json(key_path, "must not be negative"); }
+        } else if (key == "window_quantum") {
+            // The setter's rule (anira_tensor_spec_set_window_quantum); whether the role has a
+            // window, and whether the window holds a multiple, is validate's question.
+            spec.m_window_quantum = require_i64(value, key_path);
+            if (spec.m_window_quantum < 0) { fail_json(key_path, "must not be negative"); }
         } else if (key == "latency") {
             if (!is_output) { fail_json(key_path, "latency is an output key"); }
             spec.m_latency = require_i64(value, key_path);
@@ -875,6 +885,23 @@ void load_async_v3(const Json& node,
             async_part.m_parallel = require_u32(value, key_path);
         } else if (key == "max_tickets") {
             async_part.m_max_tickets = require_u32(value, key_path);
+        } else if (key == "window_max") {
+            // The setter's rule (valid_async_window_max), "unbounded" spelled as a spec window's.
+            constexpr const char* k_window_max_rule =
+                R"(a window_max is a positive integer of at most 9007199254740991 (2^53 - 1), or "unbounded")";
+            if (value.is_string()) {
+                if (value.get<std::string>() != "unbounded") {
+                    fail_json(key_path, k_window_max_rule);
+                }
+                async_part.m_window_max = ANIRA_UNBOUNDED;
+            } else {
+                const int64_t window_max = require_i64(value, key_path);
+                if (!anira::capi::valid_async_window_max(window_max) ||
+                    window_max == ANIRA_UNBOUNDED) {
+                    fail_json(key_path, k_window_max_rule);
+                }
+                async_part.m_window_max = window_max;
+            }
         } else {
             fail_json(key_path, "unknown async contract key");
         }
@@ -1384,6 +1411,8 @@ Json spec_to_json(const anira_tensor_spec& spec, bool is_output) {
         axis.push_back(word_of(spec.m_axes[i].m_tag, k_axis_tags));
         if (spec.m_axes[i].m_extent == ANIRA_DYNAMIC) {
             axis.push_back("dynamic");
+        } else if (spec.m_axes[i].m_extent == ANIRA_DATA_DEPENDENT) {
+            axis.push_back("data_dependent");
         } else {
             axis.push_back(spec.m_axes[i].m_extent);
         }
@@ -1392,8 +1421,11 @@ Json spec_to_json(const anira_tensor_spec& spec, bool is_output) {
     object["axes"] = axes;
     // A window is written back exactly when the spec declares one: the window a validation
     // derives lives in the derived form alone. An overlap without a window (which validation
-    // refuses) is kept as it is.
-    if (spec.m_role == ANIRA_ROLE_STREAMED && spec.window_declared()) {
+    // refuses) is kept as it is. A Streamed and a Buffer spec have a window; the quantum is
+    // written wherever one is set.
+    const bool windowed_role =
+        spec.m_role == ANIRA_ROLE_STREAMED || spec.m_role == ANIRA_ROLE_BUFFER;
+    if (windowed_role && spec.window_declared()) {
         Json window = Json::object();
         window["min"] = spec.m_window_min;
         if (spec.m_window_max == ANIRA_UNBOUNDED) {
@@ -1403,9 +1435,10 @@ Json spec_to_json(const anira_tensor_spec& spec, bool is_output) {
         }
         object["window"] = window;
         object["overlap"] = spec.m_overlap;
-    } else if (spec.m_role == ANIRA_ROLE_STREAMED && spec.m_overlap != 0) {
+    } else if (windowed_role && spec.m_overlap != 0) {
         object["overlap"] = spec.m_overlap;
     }
+    if (spec.m_window_quantum != 0) { object["window_quantum"] = spec.m_window_quantum; }
     if (is_output && spec.m_latency != 0) { object["latency"] = spec.m_latency; }
     if (!is_output && !spec.m_state_source.empty()) {
         object["state_source"] = spec.m_state_source;

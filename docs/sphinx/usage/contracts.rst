@@ -82,6 +82,10 @@ window without one), and a fixed window without a ratio keeps its own hop.
 - A fixed anchor window is the anchor hop whatever the block.
 - What no hop satisfies is ``ANIRA_ERROR_CONFIG``, naming the tensor, the hops it needs and the hops
   the tensors before it allow.
+- The pinning does not read a tensor's window quantum (:ref:`usage-windows`): a pinned window
+  (the hop plus the overlap) that is no multiple of it is ``ANIRA_ERROR_CONFIG``, naming the
+  tensor, the window and the quantum. Choose host blocks whose anchor hop lands on the grid (a
+  quantum of 64 and a block of 512), or declare a fixed window that is a multiple.
 
 A model whose audio input is flexible and whose latent output runs at ``time_ratio(1, 2048)`` gets
 an anchor hop of 2048 under a block of 3000 (one or two inferences per call), of 4096 under 4096,
@@ -636,6 +640,19 @@ pre-release; its fields are declared, stored and read back.
 - **Max tickets** (``max_tickets``; ``"max_tickets"``): the most tickets the handler holds open,
   from a job's submit to its ticket's close; a submit beyond it is ``ANIRA_ERROR_CAPACITY``. 0, the
   default, is auto: ``parallel + 1`` under a deadline, 64 without.
+- **Window max** (``window_max``; C ``anira_contract_async_set_window_max`` /
+  ``anira_contract_async_window_max``; ``"window_max"``): the host's limit on one inference of a
+  job, what it can hold in memory, in Time-axis elements of the model's anchor tensor
+  (:ref:`usage-instances`), from 1 to 2^53 - 1 (9007199254740991, which every read-back holds
+  exactly, TypeScript's included). ``std::nullopt``, the default, is no limit (the C value
+  ``ANIRA_UNBOUNDED``, ``"unbounded"`` in a file). A maximum only: the smallest window is the
+  model's ``window_min``. Three limits meet in one inference: the model's in the tensor's window
+  (:ref:`usage-windows`), the engine's, and the host's here; the effective window of one inference
+  is the job's extent clamped to ``[window_min, min(the spec's window_max, this)]`` on the window
+  quantum's grid. A Streamed job longer than that is cut into windows of at most that size (a
+  10-minute file through a model with a 1 s cap runs as windows of at most 1 s); a Buffer job above
+  it is refused. A limit of 0 or below, or above the bound, is ``ANIRA_ERROR_INVALID_ARGUMENT``
+  (``ANIRA_ERROR_JSON`` in a contract file).
 - **Edge cost** (``edge_cost``), as above.
 
 ``parallel``, ``max_tickets`` and the late policy are one C call,
@@ -643,7 +660,8 @@ pre-release; its fields are declared, stored and read back.
 ``anira_contract_async_policy(contract, &on_late, &parallel, &max_tickets)``; an auto value reads
 0, as stored, and the prepare resolves it. ``contract.async()`` reads an Async handle back into
 the aggregate, a loaded contract file's alike (the deadline rounded to the nanosecond, a negative
-one as ``std::nullopt``), and minting it gives an equal contract; a Hard handle throws
-``ANIRA_ERROR_WRONG_CONTRACT``, as the Async getters answer on a Hard contract. On the web
-``ContractHandle.async(anira, {deadlineMs, onLate, parallel, maxTickets, edgeCost})`` builds one and
+one and an unbounded ``window_max`` as ``std::nullopt``), and minting it gives an equal contract; a
+Hard handle throws ``ANIRA_ERROR_WRONG_CONTRACT``, as the Async getters answer on a Hard contract.
+On the web ``ContractHandle.async(anira, {deadlineMs, onLate, parallel, maxTickets, windowMax,
+edgeCost})`` builds one (``asyncWindowMax`` patches the limit, ``undefined`` restoring none) and
 ``contract.async()`` reads it back into those options.

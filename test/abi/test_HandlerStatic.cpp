@@ -352,6 +352,44 @@ TEST(AbiHandlerStatic, ABufferSpecUnderAHardContractIsRefusedAtPrepare) {
     EXPECT_EQ(anira_handler_get_latency(h, 0), 0U);
 }
 
+// A model of Buffer tensors alone (an image model, a whole-clip model on a dynamic Time axis) is
+// the Async contract's: create takes it (its anchor, if any, is a Buffer input with a Time axis),
+// and prepare under a Hard contract refuses it with the Buffer rule's NOT_SUPPORTED, naming the
+// tensor, ahead of the Hard rules such a model breaks too (no Streamed anchor).
+TEST(AbiHandlerStatic, AModelOfBufferTensorsAloneIsCreatedAndRefusedUnderAHardContract) {
+    const anira_test::Context context;
+    const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
+                                                    .engine = ANIRA_ENGINE_CUSTOM,
+                                                    .provider = ANIRA_PROVIDER_CPU,
+                                                    .engine_id = anira_test::k_custom}};
+    anira::ModelConfig image;
+    image.add_model_path(anira_test::k_custom, "model.custom");
+    image.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_HEIGHT, 8)
+                    .axis(1, ANIRA_AXIS_WIDTH, 8));
+    image.output(
+        TensorSpec("classes", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_FEATURE, 10));
+    anira::ModelConfig clip;
+    clip.add_model_path(anira_test::k_custom, "model.custom");
+    clip.input(TensorSpec("audio", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                   .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC)
+                   .window(1, 48000, 0)
+                   .window_quantum(128));
+    clip.output(TensorSpec("stems", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC));
+    for (const anira::ModelConfig* model : {&image, &clip}) {
+        anira_test::Handler handler(context, *model, candidates);
+        ASSERT_NE(handler.m_handler, nullptr) << handler.m_err.message;
+        const anira::ContractHandle contract =
+            anira_test::explicit_contract(k_hop, k_rate, ANIRA_MISS_ZEROS, 0.0, 1.0);
+        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_NOT_SUPPORTED);
+        const std::string message = handler.m_err.message;
+        EXPECT_NE(message.find(model == &image ? "'frame'" : "'audio'"), std::string::npos)
+            << message;
+        EXPECT_NE(message.find("Async contract"), std::string::npos) << message;
+    }
+}
+
 TEST(AbiHandlerStatic, ValuesSetBeforePrepareSurviveAndTheOutputSurvivesResetAndPrepare) {
     GateRig rig(ANIRA_MISS_ZEROS, nullptr, nullptr, /*prepare_now=*/false);
     // Legal from create on: the store is the handler's, built with it.

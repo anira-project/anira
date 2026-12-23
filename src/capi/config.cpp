@@ -264,7 +264,11 @@ anira_status ANIRA_CALL anira_tensor_spec_set_axis(anira_tensor_spec* spec,
                                                    int64_t extent) ANIRA_NOEXCEPT try {
     if (spec == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (i >= ANIRA_MAX_RANK || !valid_axis_tag(tag)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    if (extent <= 0 && extent != ANIRA_DYNAMIC) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    // Which axis and role a marker may stand on is validate's question (check_spec): the spec
+    // does not know its side here.
+    if (extent <= 0 && extent != ANIRA_DYNAMIC && extent != ANIRA_DATA_DEPENDENT) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     spec->m_axes[i] = anira::capi::Axis{.m_tag = tag, .m_extent = extent, .m_written = true};
     spec->m_ndim = std::max(spec->m_ndim, i + 1);
     return ANIRA_OK;
@@ -280,6 +284,15 @@ anira_status ANIRA_CALL anira_tensor_spec_set_window(anira_tensor_spec* spec,
     spec->m_window_min = window_min;
     spec->m_window_max = window_max;
     spec->m_overlap = overlap;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+// Whether the role has a window and whether the window holds a multiple is validate's question
+// (check_spec): the spec's window may be set after its quantum.
+anira_status ANIRA_CALL anira_tensor_spec_set_window_quantum(anira_tensor_spec* spec,
+                                                             int64_t quantum) ANIRA_NOEXCEPT try {
+    if (spec == nullptr || quantum < 0) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    spec->m_window_quantum = quantum;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -556,6 +569,16 @@ anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract* contract
     async_part->m_on_late = on_late;
     async_part->m_parallel = parallel;
     async_part->m_max_tickets = max_tickets;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_contract* contract,
+                                                            int64_t window_max) ANIRA_NOEXCEPT try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_async_window_max(window_max)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    async_part->m_window_max = window_max;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1321,6 +1344,10 @@ anira_status ANIRA_CALL anira_tensor_spec_window(const anira_tensor_spec* spec,
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+int64_t ANIRA_CALL anira_tensor_spec_window_quantum(const anira_tensor_spec* spec) ANIRA_NOEXCEPT {
+    return spec == nullptr ? 0 : spec->m_window_quantum;
+}
+
 anira_status ANIRA_CALL anira_tensor_spec_time_ratio(const anira_tensor_spec* spec,
                                                      int64_t* num,
                                                      int64_t* den) ANIRA_NOEXCEPT try {
@@ -1633,6 +1660,15 @@ anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contra
     *on_late = async_part->m_on_late;
     *parallel = async_part->m_parallel;
     *max_tickets = async_part->m_max_tickets;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_async_window_max(const anira_contract* contract,
+                                                        int64_t* window_max) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || window_max == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *window_max = async_part->m_window_max;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

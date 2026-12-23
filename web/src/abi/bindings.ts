@@ -43,6 +43,7 @@ export interface AbiModule {
   _anira_tensor_spec_create(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_tensor_spec_set_axis(_0: number, _1: number, _2: number, _3: bigint): number
   _anira_tensor_spec_set_window(_0: number, _1: bigint, _2: bigint, _3: bigint): number
+  _anira_tensor_spec_set_window_quantum(_0: number, _1: bigint): number
   _anira_tensor_spec_set_time_ratio(_0: number, _1: bigint, _2: bigint): number
   _anira_tensor_spec_set_latency(_0: number, _1: bigint): number
   _anira_tensor_spec_set_state_source(_0: number, _1: number): number
@@ -65,6 +66,7 @@ export interface AbiModule {
   _anira_contract_hard_set_execution(_0: number, _1: number): number
   _anira_contract_async_set_deadline(_0: number, _1: number): number
   _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number): number
+  _anira_contract_async_set_window_max(_0: number, _1: bigint): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
   _anira_contract_set_host_domain(_0: number, _1: number, _2: number): number
   _anira_contract_set_ext(_0: number, _1: number, _2: number): number
@@ -132,6 +134,7 @@ export interface AbiModule {
   _anira_tensor_spec_ndim(_0: number): number
   _anira_tensor_spec_axis(_0: number, _1: number, _2: number, _3: number): number
   _anira_tensor_spec_window(_0: number, _1: number, _2: number, _3: number): number
+  _anira_tensor_spec_window_quantum(_0: number): bigint
   _anira_tensor_spec_time_ratio(_0: number, _1: number, _2: number): number
   _anira_tensor_spec_latency(_0: number): bigint
   _anira_tensor_spec_state_source(_0: number): number
@@ -163,6 +166,7 @@ export interface AbiModule {
   _anira_contract_hard_execution(_0: number, _1: number): number
   _anira_contract_async_deadline(_0: number, _1: number): number
   _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
+  _anira_contract_async_window_max(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
   _anira_context_config_threads(_0: number, _1: number, _2: number): number
   _anira_context_config_log(_0: number, _1: number): number
@@ -1024,17 +1028,20 @@ export class AniraBindings {
 
   /**
    * Sets one axis; axis index order is model memory order (NCHW vs NHWC is just axis
-   * order).
+   * order). Which axis and role a marker may stand on is checked when the model is
+   * validated (anira_handler_create, anira_handler_prepare), ANIRA_ERROR_CONFIG naming
+   * the tensor.
    *
    * @param spec The spec.
    * @param i Axis index in model memory order; i < ANIRA_MAX_RANK; ndim becomes max(i +
    *   1).
    * @param tag The axis' meaning.
-   * @param extent Extent > 0, or ANIRA_DYNAMIC on the Time axis of a Streamed or Buffer
-   *   spec.
+   * @param extent Extent > 0; ANIRA_DYNAMIC (set by the job) on the Time axis of a
+   *   Streamed or Buffer spec; ANIRA_DATA_DEPENDENT (decided by the model) on one axis of a
+   *   Buffer output.
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for i >= ANIRA_MAX_RANK, an
-   *   unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC. A failed status
-   *   throws an AniraError.
+   *   unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC nor
+   *   ANIRA_DATA_DEPENDENT. A failed status throws an AniraError.
    * Thread: [main-thread]
    */
   anira_tensor_spec_set_axis(
@@ -1052,12 +1059,20 @@ export class AniraBindings {
   }
 
   /**
-   * The window of a Streamed spec, in elements along the Time axis; the fixed case is
-   * window_min == window_max. Optional: a Streamed spec without a window (this setter
-   * never called, or called with (0, 0)) has one derived at validation, the fixed window
-   * of its Time extent, or, on a dynamic Time axis, the flexible window [1,
-   * ANIRA_UNBOUNDED] that the anchor hop pins like any flexible window; the overlap is 0
-   * then. A declared window always wins. The derivation never writes into the spec:
+   * The window of a Streamed or Buffer spec: the Time extents one inference accepts, in
+   * elements along the Time axis; the fixed case is window_min == window_max, and a
+   * window quantum (anira_tensor_spec_set_window_quantum) narrows it to its multiples.
+   * Beyond window_max the role decides: a Streamed job is cut into windows advancing by
+   * the hop, a Buffer job (one inference, never cut) is refused at submit. A Buffer's
+   * overlap is 0 (one object has no previous window): any other is ANIRA_ERROR_CONFIG,
+   * naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis,
+   * without a window (this setter never called, or called with (0, 0)) has one derived at
+   * validation, the fixed window of its Time extent, or, on a dynamic Time axis, the
+   * flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract
+   * the anchor hop pins like any flexible window; the overlap is 0 then. A declared
+   * window always wins. A Static or State spec, a Buffer spec without a Time axis and a
+   * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
+   * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
    * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window
    * back, and the window in use is the plan report's (anira_plan_slot.window,
    * window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG,
@@ -1092,11 +1107,50 @@ export class AniraBindings {
   }
 
   /**
-   * The tensor's Time advance relative to the anchor tensor. A flexible window is pinned
-   * at prepare from the anchor hop, the anchor elements one inference consumes, chosen
-   * once for the whole model: the tensor's hop is the anchor hop times this ratio, so the
-   * anchor hop is a multiple of den (the ratio reduced); a ratio of 0 is
-   * ANIRA_ERROR_CONFIG at prepare.
+   * The window quantum of a Streamed or Buffer spec (the model file's "window_quantum"):
+   * the legal windows, the Time extents one inference accepts, are the multiples of the
+   * quantum inside [window_min, window_max], the window declared or derived
+   * (anira_tensor_spec_set_window); the two ends need not be multiples (a quantum of 128
+   * over [100, 1000] admits 128, 256, ..., 896). What a model needs of its length is
+   * divisibility (a U-Net's multiples of 128), so the grid starts at 0, not at
+   * window_min. Checked when the model is validated (anira_handler_create,
+   * anira_handler_prepare), ANIRA_ERROR_CONFIG naming the tensor: a window with no
+   * multiple of the quantum inside it, and a quantum above 1 on a spec without a window
+   * (Static, State, a Buffer without a Time axis, a data-dependent Time axis). Under an
+   * Async contract a job whose extent is off the grid is refused or padded by the job's
+   * pad option (anira_job_options_set_pad). A Hard contract pins one window per flexible
+   * Streamed tensor at prepare in this pre-release, and refuses a pinned window that is
+   * not a multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and
+   * the quantum): declare host blocks whose anchor hop lands on the grid, or a fixed
+   * window on it. A second call replaces the quantum.
+   *
+   * @param spec The spec.
+   * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default)
+   *   declares none, and 1 means the same.
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a negative
+   *   quantum. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_tensor_spec_set_window_quantum(spec: number, quantum: bigint): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_tensor_spec_set_window_quantum(spec, quantum),
+      'anira_tensor_spec_set_window_quantum'
+    )
+  }
+
+  /**
+   * The tensor's Time advance relative to the anchor tensor
+   * (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time
+   * axis: a Buffer output's Time extent follows the anchor's by it. A flexible window is
+   * pinned at prepare under a Hard contract from the anchor hop, the anchor elements one
+   * inference consumes, chosen once for the whole model: the tensor's hop is the anchor
+   * hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a
+   * ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec
+   * without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
+   * ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG,
+   * naming the tensor.
    *
    * @param spec The spec.
    * @param num This tensor advances num elements ...
@@ -1326,7 +1380,8 @@ export class AniraBindings {
 
   /**
    * Creates an Async contract: no deadline (the offline posture), FINISH on late,
-   * parallel and max_tickets auto (0), no edge-cost limit (ANIRA_EDGE_UNKNOWN).
+   * parallel and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no edge-cost
+   * limit (ANIRA_EDGE_UNKNOWN).
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -1849,6 +1904,42 @@ export class AniraBindings {
       m,
       m._anira_contract_async_set_policy(contract, on_late, parallel, max_tickets),
       'anira_contract_async_set_policy'
+    )
+  }
+
+  /**
+   * The host's limit on one inference of an Async job (the contract file's "window_max"
+   * of the async object), what it can hold in memory: a maximum only (the smallest window
+   * is the model's window_min; a job below it is the job's pad option's,
+   * anira_job_options_set_pad). Three limits meet in one inference: the model's in the
+   * spec's window (anira_tensor_spec_set_window), the engine's as a refusal of an
+   * unbounded load, and the host's here; the effective window of one inference is the
+   * job's extent clamped to [window_min, min(the spec's window_max, this window_max)] on
+   * the window quantum's grid (anira_tensor_spec_set_window_quantum), the tensors other
+   * than the anchor following by their time ratios. A Streamed job longer than the
+   * effective maximum is cut into windows of at most that size; a Buffer job above it is
+   * refused at submit. An unbounded effective maximum stages nothing of the job's size:
+   * prepare refuses a slot that could need staging, naming this field. Read at
+   * anira_handler_prepare, which refuses an Async contract in this pre-release
+   * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was.
+   *
+   * @param contract An Async contract.
+   * @param window_max The largest window one inference of a job takes, in Time-axis
+   *   elements of the model's anchor tensor (anira_model_config_set_anchor), from 1 to
+   *   9007199254740991 (2^53 - 1, which every read-back holds exactly, TypeScript's number
+   *   included); ANIRA_UNBOUNDED (the default) sets no limit.
+   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a window_max of 0, negative
+   *   other than ANIRA_UNBOUNDED, or above 9007199254740991. A failed status throws an
+   *   AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_set_window_max(contract: number, window_max: bigint): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_contract_async_set_window_max(contract, window_max),
+      'anira_contract_async_set_window_max'
     )
   }
 
@@ -3101,17 +3192,26 @@ export class AniraBindings {
   }
 
   /**
-   * The anchor: the streamed tensor whose Time axis is the model's clock. A Hard
-   * contract's host blocks and host rate (host_block_min, host_block_max, host_rate) are
-   * counted in its elements, and every other streamed tensor's time ratio is stated
-   * against it (v2's HostConfig reference stream). Default: the first streamed input, or,
-   * for a model without one (a generator), the first streamed output. Resolved at
-   * prepare, where a name that is not a streamed tensor of this config fails with
-   * ANIRA_ERROR_CONFIG.
+   * The anchor: the tensor whose Time axis is the model's clock. A Hard contract's host
+   * blocks and host rate (host_block_min, host_block_max, host_rate) and an Async
+   * contract's window_max (anira_contract_async_set_window_max) are counted in its
+   * elements, and every other tensor's time ratio is stated against it (v2's HostConfig
+   * reference stream). A Streamed tensor, or under an Async contract a Buffer tensor with
+   * a Time axis (an encoder-decoder anchors its target; a Buffer output's Time extent
+   * follows the anchor's by its ratio). Default: the first Streamed input, else, for a
+   * model without one (a generator), the first Streamed output, else, for a model without
+   * a Streamed tensor, the first Buffer input with a Time axis; a model with none of them
+   * (an image model) has no anchor and runs under an Async contract alone. Resolved when
+   * the model is validated (anira_handler_create, anira_handler_prepare): a name that is
+   * no tensor of this config, a Static or State tensor, a Buffer tensor without a Time
+   * axis or with a data-dependent one (ANIRA_DATA_DEPENDENT) fails with
+   * ANIRA_ERROR_CONFIG. Under a Hard contract a Buffer anchor, like every Buffer spec, is
+   * refused first with ANIRA_ERROR_NOT_SUPPORTED (ANIRA_ROLE_BUFFER), and a model without
+   * a Streamed tensor is ANIRA_ERROR_CONFIG.
    *
    * @param config The config.
-   * @param canonical Your canonical name of a streamed tensor, copied; NULL or empty
-   *   restores the default.
+   * @param canonical Your canonical name of a Streamed tensor, or of a Buffer tensor with
+   *   a Time axis, copied; NULL or empty restores the default.
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config. A failed status
    *   throws an AniraError.
    * Thread: [main-thread]
@@ -3203,9 +3303,9 @@ export class AniraBindings {
   }
 
   /**
-   * Creates job options with the defaults: no head trim, tail flush on, REJECT below the
-   * window minimum. Build once, reuse across submits; never mutate concurrently with a
-   * submit that reads it.
+   * Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
+   * for a job whose extent is no legal window. Build once, reuse across submits; never
+   * mutate concurrently with a submit that reads it.
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -3269,9 +3369,10 @@ export class AniraBindings {
 
   /**
    * What happens to a job whose extent is no legal window, a submitted buffer shorter
-   * than the window minimum: ANIRA_PAD_REJECT (the default) refuses it at submit,
-   * ANIRA_PAD_ZEROS pads it with zeros up to the window minimum (staged), its outputs
-   * trimmed back by their ratios.
+   * than the window minimum or off the window quantum's grid
+   * (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at
+   * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
+   * outputs trimmed back by their ratios.
    *
    * @param options The options.
    * @param policy REJECT (default) or ZEROS.
@@ -3354,13 +3455,16 @@ export class AniraBindings {
   }
 
   /**
-   * Loads a model config from JSON text (section 8.1). A version 2 document is upgraded
-   * (section 8.4): the result carries the models, tensors and scalars, holds back
-   * max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for
-   * anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio,
-   * one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per
-   * process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions
-   * and fail prepare by name.
+   * Loads a model config from JSON text (section 8.1): an axis extent is a positive
+   * integer, "dynamic" (ANIRA_DYNAMIC) or "data_dependent" (ANIRA_DATA_DEPENDENT), a
+   * tensor's "window" is {"min": n, "max": n or "unbounded"} beside its "overlap", and
+   * its "window_quantum" an integer >= 0 (anira_tensor_spec_set_window_quantum). A
+   * version 2 document is upgraded (section 8.4): the result carries the models, tensors
+   * and scalars, holds back max_inference_time / warm_up / blocking_ratio as a legacy
+   * Hard contract for anira_model_config_take_legacy_contract (blocking_ratio as its
+   * driver_ratio, one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one
+   * warning per process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as
+   * extensions and fail prepare by name.
    *
    * @param utf8 The document text (a v3 model file, or a v2 document with an
    *   inference_config root).
@@ -3573,9 +3677,11 @@ export class AniraBindings {
    * (anira_contract_hard_set_variant_state), host_block_quantum is a number, under the
    * setter's rule (anira_contract_hard_set_host_block_quantum; absent: none), driver_wait
    * is "blocking" or "spin_backoff" (anira_contract_hard_set_driver_wait; absent: the
-   * platform's default, blocking natively and spin_backoff on WebAssembly); a file with
-   * both roots or neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy
-   * Hard contract directly (ANIRA_SUCCESS_UPGRADED).
+   * platform's default, blocking natively and spin_backoff on WebAssembly), the async
+   * object's window_max is an integer from 1 to 9007199254740991 or "unbounded"
+   * (anira_contract_async_set_window_max; absent: unbounded); a file with both roots or
+   * neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract
+   * directly (ANIRA_SUCCESS_UPGRADED).
    *
    * @param utf8 The document text: {"hard": {...}} or {"async": {...}} with an optional
    *   top-level edge_cost (the worst edge class allowed, by its word: "zero_copy", "copy",
@@ -3691,8 +3797,8 @@ export class AniraBindings {
 
   /**
    * The window as anira_tensor_spec_set_window stored it; 0, 0, 0 until it ran, on every
-   * role. Never the window a validation derives for a Streamed spec without one: that one
-   * is the plan report's (anira_plan_slot.window).
+   * role. Never the window a validation derives for a spec without one: that one is the
+   * plan report's (anira_plan_slot.window).
    *
    * @param spec The spec.
    * @returns What the entry writes to window_min, window_max, overlap. A failed status
@@ -3721,6 +3827,19 @@ export class AniraBindings {
     } finally {
       m.stackRestore(sp)
     }
+  }
+
+  /**
+   * The window quantum as anira_tensor_spec_set_window_quantum or the model file's
+   * "window_quantum" stored it; 0 (none) when never set.
+   *
+   * @param spec The spec.
+   * @returns The quantum; 0 for a spec without one and for a NULL spec.
+   * Thread: [main-thread]
+   */
+  anira_tensor_spec_window_quantum(spec: number): bigint {
+    const m = this.module
+    return m._anira_tensor_spec_window_quantum(spec)
   }
 
   /**
@@ -3924,7 +4043,8 @@ export class AniraBindings {
 
   /**
    * The anchor's canonical name as anira_model_config_set_anchor wrote it, unresolved:
-   * whether it names a streamed tensor is prepare's question.
+   * whether it names a tensor that may be the anchor is validation's question
+   * (anira_handler_create, anira_handler_prepare).
    *
    * @param config The config.
    * @returns Object-owned; NULL for the default anchor and for NULL.
@@ -4451,6 +4571,30 @@ export class AniraBindings {
         parallel: heap(m).HEAPU32[parallel_ >>> 2],
         max_tickets: heap(m).HEAPU32[max_tickets_ >>> 2],
       }
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The limit on one inference of a job as anira_contract_async_set_window_max or the
+   * contract file's "window_max" stored it: ANIRA_UNBOUNDED (no limit) when never set.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to window_max. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_window_max(contract: number): bigint {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const window_max_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_window_max(contract, window_max_),
+        'anira_contract_async_window_max'
+      )
+      return heap(m).HEAP64[window_max_ >>> 3]
     } finally {
       m.stackRestore(sp)
     }

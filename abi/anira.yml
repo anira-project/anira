@@ -394,12 +394,17 @@ headers:
         name: ANIRA_DYNAMIC
         value: "((int64_t)-1)"
         ts: "-1n"
-        doc: "A spec extent that is decided at run time; legal on the Time axis of a Streamed or Buffer spec only."
+        doc: "A spec extent set by the job: the Time extent of each call or job, within the tensor's window (anira_tensor_spec_set_window), which a Hard contract pins at prepare and an Async job carries. Legal on the Time axis of a Streamed or Buffer spec only; ANIRA_DATA_DEPENDENT is an output's extent the model decides."
+      - kind: define
+        name: ANIRA_DATA_DEPENDENT
+        value: "((int64_t)-2)"
+        ts: "-2n"
+        doc: "A spec extent the model decides while it runs (a detector's box count, a sequence generated inside one call): legal on one axis of a Buffer output, of any tag, through anira_tensor_spec_set_axis, and the model file's \"data_dependent\". Such an output has no time ratio (its extent follows no anchor), and a data-dependent Time axis has no window and no window quantum (the job sets none of it). Validation refuses, ANIRA_ERROR_CONFIG naming the tensor, the marker on an input, on another role and on a second axis of one output, a time ratio on such an output, and a window or a window quantum above 1 on a data-dependent Time axis. Under an Async contract the destination's extent on that axis is the job's capacity, every other axis checked at submit, and anira copies the produced elements into its front (in this pre-release an Async contract is refused at prepare, and a Hard contract refuses every Buffer spec)."
       - kind: define
         name: ANIRA_UNBOUNDED
         value: "((int64_t)-1)"
         ts: "-1n"
-        doc: "window_max without an upper limit."
+        doc: "window_max without an upper limit: a tensor spec's (anira_tensor_spec_set_window), or an Async contract's (anira_contract_async_set_window_max)."
       - kind: enum
         name: anira_domain
         terminator: ANIRA_DOMAIN_FORCE32
@@ -521,7 +526,7 @@ headers:
         values:
           - {name: ANIRA_AXIS_BATCH, value: 0, doc: "Batch."}
           - {name: ANIRA_AXIS_CHANNEL, value: 1, doc: "Channel."}
-          - {name: ANIRA_AXIS_TIME, value: 2, doc: "Time: the axis a Streamed spec is consumed along."}
+          - {name: ANIRA_AXIS_TIME, value: 2, doc: "Time: the axis a Streamed spec is consumed along, and the axis a Buffer spec's window counts (anira_tensor_spec_set_window); the anchor's is the model's clock."}
           - {name: ANIRA_AXIS_HEIGHT, value: 3, doc: "Image height."}
           - {name: ANIRA_AXIS_WIDTH, value: 4, doc: "Image width."}
           - {name: ANIRA_AXIS_FEATURE, value: 5, doc: "Feature."}
@@ -533,7 +538,7 @@ headers:
         doc: "How a tensor spec is fed and drained."
         values:
           - {name: ANIRA_ROLE_STREAMED, value: 0, doc: "Has a Time axis consumed window-wise (inputs and outputs)."}
-          - {name: ANIRA_ROLE_BUFFER, value: 1, doc: "The whole submitted buffer is one model tensor, no Time axis (frames, images): a per-job payload, which arrives with the Async contract. The spec is valid in a model config and a model file; anira_handler_prepare refuses it under a Hard contract with ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is ANIRA_ROLE_STATIC)."}
+          - {name: ANIRA_ROLE_BUFFER, value: 1, doc: "One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an image, a token sequence, a whole clip), a per-job payload of the Async contract. With a Time axis its Time extent lies within the tensor's window (anira_tensor_spec_set_window, overlap 0; without one declared, the window is derived as a Streamed tensor's: a fixed Time extent T gives [T, T], ANIRA_DYNAMIC gives [1, ANIRA_UNBOUNDED]) and on its quantum's grid (anira_tensor_spec_set_window_quantum), a job above the window refused at submit; such a tensor may carry a time ratio, stated against the anchor, and may be the anchor itself (anira_model_config_set_anchor). Without a Time axis, or with an ANIRA_DATA_DEPENDENT one, it has no window, quantum or time ratio. A Buffer output may declare one axis ANIRA_DATA_DEPENDENT. The spec is valid in a model config and a model file; anira_handler_prepare refuses it under a Hard contract with ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is ANIRA_ROLE_STATIC)."}
           - {name: ANIRA_ROLE_STATIC, value: 2, doc: "No time semantics: conditioning in, scalar or embedding out; one value per job."}
           - {name: ANIRA_ROLE_STATE, value: 3, doc: "Declared state: one half of a pair of a state input and a state output with equal dtype and shape, paired by anira_tensor_spec_set_state_source on the input. anira keeps the state in the handler, on the port of the state input, in the spec's shape and dtype (the store of a Static tensor with another life), feeds it into the model input ahead of the processor's before_inference and captures the model output into it behind the processor's after_inference, on the inference thread; the value is zeroed at create and at prepare and re-initialised by anira_handler_reset. A State spec may stand anywhere in its list and has a slot like every other tensor, its position in the model config's list, but no Hard entry carries it: a single form that names its slot is ANIRA_ERROR_INVALID_ARGUMENT, and its position in an array of a _multi form must be the empty tensor (a rank of 1 or more with an extent of 0). A processor sees it at the same slot. No Time axis, window, time ratio or latency; the value takes the spec's dtype, like every model tensor."}
           - {name: ANIRA_ROLE_FORCE32, value: "0x7fffffff"}
@@ -784,10 +789,10 @@ headers:
       - kind: enum
         name: anira_pad_policy
         terminator: ANIRA_PAD_POLICY_FORCE32
-        doc: "What happens to a submitted buffer shorter than the window minimum."
+        doc: "What happens to a job whose extent is no legal window: below the window minimum, or off the window quantum's grid (anira_tensor_spec_set_window_quantum)."
         values:
           - {name: ANIRA_PAD_REJECT, value: 0, doc: "Refuse the job (default)."}
-          - {name: ANIRA_PAD_ZEROS, value: 1, doc: "Pad with zeros."}
+          - {name: ANIRA_PAD_ZEROS, value: 1, doc: "Pad with zeros up to the next legal window."}
           - {name: ANIRA_PAD_POLICY_FORCE32, value: "0x7fffffff"}
       - kind: define
         name: ANIRA_TICKET_INVALID
@@ -1571,12 +1576,12 @@ headers:
           - {type: anira_tensor_spec*, name: spec, doc: "The spec."}
           - {type: uint32_t, name: i, doc: "Axis index in model memory order; i < ANIRA_MAX_RANK; ndim becomes max(i + 1)."}
           - {type: anira_axis_tag, name: tag, doc: "The axis' meaning."}
-          - {type: int64_t, name: extent, doc: "Extent > 0, or ANIRA_DYNAMIC on the Time axis of a Streamed or Buffer spec."}
+          - {type: int64_t, name: extent, doc: "Extent > 0; ANIRA_DYNAMIC (set by the job) on the Time axis of a Streamed or Buffer spec; ANIRA_DATA_DEPENDENT (decided by the model) on one axis of a Buffer output."}
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "Sets one axis; axis index order is model memory order (NCHW vs NHWC is just axis order)."
-        return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for i >= ANIRA_MAX_RANK, an unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC."
+        doc: "Sets one axis; axis index order is model memory order (NCHW vs NHWC is just axis order). Which axis and role a marker may stand on is checked when the model is validated (anira_handler_create, anira_handler_prepare), ANIRA_ERROR_CONFIG naming the tensor."
+        return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for i >= ANIRA_MAX_RANK, an unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC nor ANIRA_DATA_DEPENDENT."
       - kind: function
         name: anira_tensor_spec_set_window
         returns: anira_status
@@ -1588,8 +1593,19 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "The window of a Streamed spec, in elements along the Time axis; the fixed case is window_min == window_max. Optional: a Streamed spec without a window (this setter never called, or called with (0, 0)) has one derived at validation, the fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1, ANIRA_UNBOUNDED] that the anchor hop pins like any flexible window; the overlap is 0 then. A declared window always wins. The derivation never writes into the spec: anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window back, and the window in use is the plan report's (anira_plan_slot.window, window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min, window_max >= window_min) is checked at prepare."
+        doc: "The window of a Streamed or Buffer spec: the Time extents one inference accepts, in elements along the Time axis; the fixed case is window_min == window_max, and a window quantum (anira_tensor_spec_set_window_quantum) narrows it to its multiples. Beyond window_max the role decides: a Streamed job is cut into windows advancing by the hop, a Buffer job (one inference, never cut) is refused at submit. A Buffer's overlap is 0 (one object has no previous window): any other is ANIRA_ERROR_CONFIG, naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis, without a window (this setter never called, or called with (0, 0)) has one derived at validation, the fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract the anchor hop pins like any flexible window; the overlap is 0 then. A declared window always wins. A Static or State spec, a Buffer spec without a Time axis and a data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec: anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window back, and the window in use is the plan report's (anira_plan_slot.window, window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min, window_max >= window_min) is checked at prepare."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a negative value other than ANIRA_UNBOUNDED as window_max."
+      - kind: function
+        name: anira_tensor_spec_set_window_quantum
+        returns: anira_status
+        params:
+          - {type: anira_tensor_spec*, name: spec, doc: "The spec."}
+          - {type: int64_t, name: quantum, doc: "The quantum in elements along the Time axis, >= 0; 0 (the default) declares none, and 1 means the same."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The window quantum of a Streamed or Buffer spec (the model file's \"window_quantum\"): the legal windows, the Time extents one inference accepts, are the multiples of the quantum inside [window_min, window_max], the window declared or derived (anira_tensor_spec_set_window); the two ends need not be multiples (a quantum of 128 over [100, 1000] admits 128, 256, ..., 896). What a model needs of its length is divisibility (a U-Net's multiples of 128), so the grid starts at 0, not at window_min. Checked when the model is validated (anira_handler_create, anira_handler_prepare), ANIRA_ERROR_CONFIG naming the tensor: a window with no multiple of the quantum inside it, and a quantum above 1 on a spec without a window (Static, State, a Buffer without a Time axis, a data-dependent Time axis). Under an Async contract a job whose extent is off the grid is refused or padded by the job's pad option (anira_job_options_set_pad). A Hard contract pins one window per flexible Streamed tensor at prepare in this pre-release, and refuses a pinned window that is not a multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and the quantum): declare host blocks whose anchor hop lands on the grid, or a fixed window on it. A second call replaces the quantum."
+        return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a negative quantum."
       - kind: function
         name: anira_tensor_spec_set_time_ratio
         returns: anira_status
@@ -1600,7 +1616,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "The tensor's Time advance relative to the anchor tensor. A flexible window is pinned at prepare from the anchor hop, the anchor elements one inference consumes, chosen once for the whole model: the tensor's hop is the anchor hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a ratio of 0 is ANIRA_ERROR_CONFIG at prepare."
+        doc: "The tensor's Time advance relative to the anchor tensor (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time axis: a Buffer output's Time extent follows the anchor's by it. A flexible window is pinned at prepare under a Hard contract from the anchor hop, the anchor elements one inference consumes, chosen once for the whole model: the tensor's hop is the anchor hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG, naming the tensor."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a negative value or den == 0 with num != 0."
       - kind: function
         name: anira_tensor_spec_set_latency
@@ -1683,7 +1699,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel and max_tickets auto (0), no edge-cost limit (ANIRA_EDGE_UNKNOWN)."
+        doc: "Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no edge-cost limit (ANIRA_EDGE_UNKNOWN)."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out."
       - kind: function
         name: anira_contract_hard_set_host_blocks
@@ -1861,6 +1877,17 @@ headers:
         since: "0.5"
         doc: "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which refuses an Async contract in this pre-release (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was."
         return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy does not name."
+      - kind: function
+        name: anira_contract_async_set_window_max
+        returns: anira_status
+        params:
+          - {type: anira_contract*, name: contract, doc: "An Async contract."}
+          - {type: int64_t, name: window_max, doc: "The largest window one inference of a job takes, in Time-axis elements of the model's anchor tensor (anira_model_config_set_anchor), from 1 to 9007199254740991 (2^53 - 1, which every read-back holds exactly, TypeScript's number included); ANIRA_UNBOUNDED (the default) sets no limit."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The host's limit on one inference of an Async job (the contract file's \"window_max\" of the async object), what it can hold in memory: a maximum only (the smallest window is the model's window_min; a job below it is the job's pad option's, anira_job_options_set_pad). Three limits meet in one inference: the model's in the spec's window (anira_tensor_spec_set_window), the engine's as a refusal of an unbounded load, and the host's here; the effective window of one inference is the job's extent clamped to [window_min, min(the spec's window_max, this window_max)] on the window quantum's grid (anira_tensor_spec_set_window_quantum), the tensors other than the anchor following by their time ratios. A Streamed job longer than the effective maximum is cut into windows of at most that size; a Buffer job above it is refused at submit. An unbounded effective maximum stages nothing of the job's size: prepare refuses a slot that could need staging, naming this field. Read at anira_handler_prepare, which refuses an Async contract in this pre-release (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a window_max of 0, negative other than ANIRA_UNBOUNDED, or above 9007199254740991."
       - kind: function
         name: anira_contract_set_edge_cost
         returns: anira_status
@@ -2396,11 +2423,11 @@ headers:
         returns: anira_status
         params:
           - {type: anira_model_config*, name: config, doc: "The config."}
-          - {type: const char*, name: canonical, doc: "Your canonical name of a streamed tensor, copied; NULL or empty restores the default."}
+          - {type: const char*, name: canonical, doc: "Your canonical name of a Streamed tensor, or of a Buffer tensor with a Time axis, copied; NULL or empty restores the default."}
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "The anchor: the streamed tensor whose Time axis is the model's clock. A Hard contract's host blocks and host rate (host_block_min, host_block_max, host_rate) are counted in its elements, and every other streamed tensor's time ratio is stated against it (v2's HostConfig reference stream). Default: the first streamed input, or, for a model without one (a generator), the first streamed output. Resolved at prepare, where a name that is not a streamed tensor of this config fails with ANIRA_ERROR_CONFIG."
+        doc: "The anchor: the tensor whose Time axis is the model's clock. A Hard contract's host blocks and host rate (host_block_min, host_block_max, host_rate) and an Async contract's window_max (anira_contract_async_set_window_max) are counted in its elements, and every other tensor's time ratio is stated against it (v2's HostConfig reference stream). A Streamed tensor, or under an Async contract a Buffer tensor with a Time axis (an encoder-decoder anchors its target; a Buffer output's Time extent follows the anchor's by its ratio). Default: the first Streamed input, else, for a model without one (a generator), the first Streamed output, else, for a model without a Streamed tensor, the first Buffer input with a Time axis; a model with none of them (an image model) has no anchor and runs under an Async contract alone. Resolved when the model is validated (anira_handler_create, anira_handler_prepare): a name that is no tensor of this config, a Static or State tensor, a Buffer tensor without a Time axis or with a data-dependent one (ANIRA_DATA_DEPENDENT) fails with ANIRA_ERROR_CONFIG. Under a Hard contract a Buffer anchor, like every Buffer spec, is refused first with ANIRA_ERROR_NOT_SUPPORTED (ANIRA_ROLE_BUFFER), and a model without a Streamed tensor is ANIRA_ERROR_CONFIG."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
       - kind: function
         name: anira_model_config_set_ext
@@ -2447,7 +2474,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "Creates job options with the defaults: no head trim, tail flush on, REJECT below the window minimum. Build once, reuse across submits; never mutate concurrently with a submit that reads it."
+        doc: "Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT for a job whose extent is no legal window. Build once, reuse across submits; never mutate concurrently with a submit that reads it."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out."
       - kind: function
         name: anira_job_options_set_head_trim
@@ -2481,7 +2508,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.5"
-        doc: "What happens to a job whose extent is no legal window, a submitted buffer shorter than the window minimum: ANIRA_PAD_REJECT (the default) refuses it at submit, ANIRA_PAD_ZEROS pads it with zeros up to the window minimum (staged), its outputs trimmed back by their ratios."
+        doc: "What happens to a job whose extent is no legal window, a submitted buffer shorter than the window minimum or off the window quantum's grid (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its outputs trimmed back by their ratios."
         return_doc: "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy."
       - kind: function
         name: anira_job_options_set_ext
@@ -2529,7 +2556,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "Loads a model config from JSON text (section 8.1). A version 2 document is upgraded (section 8.4): the result carries the models, tensors and scalars, holds back max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio, one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions and fail prepare by name."
+        doc: "Loads a model config from JSON text (section 8.1): an axis extent is a positive integer, \"dynamic\" (ANIRA_DYNAMIC) or \"data_dependent\" (ANIRA_DATA_DEPENDENT), a tensor's \"window\" is {\"min\": n, \"max\": n or \"unbounded\"} beside its \"overlap\", and its \"window_quantum\" an integer >= 0 (anira_tensor_spec_set_window_quantum). A version 2 document is upgraded (section 8.4): the result carries the models, tensors and scalars, holds back max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio, one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions and fail prepare by name."
         return_doc: "ANIRA_OK or ANIRA_SUCCESS_UPGRADED; ANIRA_ERROR_JSON with the key path and the offending value in err for malformed text, a wrong type, or a string outside a key's vocabulary; ANIRA_ERROR_EXTENSION_VERSION for a known extension at an unregistered version."
       - kind: function
         name: anira_model_config_from_json_file
@@ -2604,7 +2631,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.1"
-        doc: "Loads a contract from JSON text (section 8.3): budget is \"measured\" or {\"ms\": x}, warmup is \"until_stable\", \"none\" or {\"fixed\": n}, variant_state is \"fresh\" or \"keep\" (anira_contract_hard_set_variant_state), host_block_quantum is a number, under the setter's rule (anira_contract_hard_set_host_block_quantum; absent: none), driver_wait is \"blocking\" or \"spin_backoff\" (anira_contract_hard_set_driver_wait; absent: the platform's default, blocking natively and spin_backoff on WebAssembly); a file with both roots or neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract directly (ANIRA_SUCCESS_UPGRADED)."
+        doc: "Loads a contract from JSON text (section 8.3): budget is \"measured\" or {\"ms\": x}, warmup is \"until_stable\", \"none\" or {\"fixed\": n}, variant_state is \"fresh\" or \"keep\" (anira_contract_hard_set_variant_state), host_block_quantum is a number, under the setter's rule (anira_contract_hard_set_host_block_quantum; absent: none), driver_wait is \"blocking\" or \"spin_backoff\" (anira_contract_hard_set_driver_wait; absent: the platform's default, blocking natively and spin_backoff on WebAssembly), the async object's window_max is an integer from 1 to 9007199254740991 or \"unbounded\" (anira_contract_async_set_window_max; absent: unbounded); a file with both roots or neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract directly (ANIRA_SUCCESS_UPGRADED)."
         return_doc: "ANIRA_OK or ANIRA_SUCCESS_UPGRADED, or ANIRA_ERROR_JSON with the key path."
       # ---- read-back: what the setters and the loaders stored ----
       # Two shapes. A value getter answers a count, a pointer or an enum whose no-value answer
@@ -2676,8 +2703,18 @@ headers:
         thread: main-thread
         status: promised
         since: "0.2"
-        doc: "The window as anira_tensor_spec_set_window stored it; 0, 0, 0 until it ran, on every role. Never the window a validation derives for a Streamed spec without one: that one is the plan report's (anira_plan_slot.window)."
+        doc: "The window as anira_tensor_spec_set_window stored it; 0, 0, 0 until it ran, on every role. Never the window a validation derives for a spec without one: that one is the plan report's (anira_plan_slot.window)."
         return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a NULL out-parameter."
+      - kind: function
+        name: anira_tensor_spec_window_quantum
+        returns: int64_t
+        params:
+          - {type: const anira_tensor_spec*, name: spec, doc: "The spec."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The window quantum as anira_tensor_spec_set_window_quantum or the model file's \"window_quantum\" stored it; 0 (none) when never set."
+        return_doc: "The quantum; 0 for a spec without one and for a NULL spec."
       - kind: function
         name: anira_tensor_spec_time_ratio
         returns: anira_status
@@ -2804,7 +2841,7 @@ headers:
         thread: main-thread
         status: promised
         since: "0.2"
-        doc: "The anchor's canonical name as anira_model_config_set_anchor wrote it, unresolved: whether it names a streamed tensor is prepare's question."
+        doc: "The anchor's canonical name as anira_model_config_set_anchor wrote it, unresolved: whether it names a tensor that may be the anchor is validation's question (anira_handler_create, anira_handler_prepare)."
         return_doc: "Object-owned; NULL for the default anchor and for NULL."
       - kind: function
         name: anira_model_config_tensor_name
@@ -3028,6 +3065,17 @@ headers:
         status: promised
         since: "0.5"
         doc: "The scheduling policy as anira_contract_async_set_policy or the contract file's \"on_late\", \"parallel\" and \"max_tickets\" stored it: ANIRA_LATE_FINISH, 0 and 0 when never set. An auto value stays 0 here: a prepare resolves it."
+        return_doc: "As anira_contract_async_deadline."
+      - kind: function
+        name: anira_contract_async_window_max
+        returns: anira_status
+        params:
+          - {type: const anira_contract*, name: contract, doc: "An Async contract."}
+          - {type: int64_t*, name: window_max, doc: "Receives the limit in anchor elements as stored; ANIRA_UNBOUNDED for none."}
+        thread: main-thread
+        status: promised
+        since: "0.5"
+        doc: "The limit on one inference of a job as anira_contract_async_set_window_max or the contract file's \"window_max\" stored it: ANIRA_UNBOUNDED (no limit) when never set."
         return_doc: "As anira_contract_async_deadline."
       - kind: function
         name: anira_contract_edge_cost
@@ -4432,9 +4480,9 @@ headers:
           - {name: dtype, type: anira_dtype, doc: "The slot's spec's dtype: the model tensor's, what the engine binds and the chunk stores. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: ring_dtype, type: anira_dtype, doc: "The dtype the slot's ring holds, the host end of a Streamed tensor: the spec's unless the contract names another (anira_contract_hard_set_ring_dtype), which a converting processor goes with; 0 for a slot without a ring (Static, State). A host tensor of another dtype is refused per call. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: moved_by, type: uint32_t, doc: "anira_mover_flags bits: who executes the slot's moves, an OR of ANIRA_MOVER_ANIRA where anira's own code copies the slot (an engine adapter's copy, what anira counts) and ANIRA_MOVER_ENGINE where the runtime moves it (a copy its own API makes, a device provider's upload and readback, a registered engine's code); ANIRA_MOVER_NONE on a zero-copy edge. A tail field: a caller whose header ends before it gets its rows without it."}
-          - {name: window_derived, type: uint32_t, doc: "1 where the slot's window was derived, its Streamed spec declaring none (anira_tensor_spec_set_window never called or given (0, 0), a model file without \"window\"): from a fixed Time extent the window of that extent, from a dynamic one a flexible window pinned to the anchor hop; 0 for a declared window and for a slot without a window. The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."}
-          - {name: window, type: int64_t, doc: "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one pinned to the anchor hop from the contract's host blocks, declared or derived alike (window_derived); 0 for a slot without a window (Static, State). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."}
-          - {name: hop, type: int64_t, doc: "The elements along the Time axis the slot advances per inference: its window less the overlap; 0 for a slot without a window. The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."}
+          - {name: window_derived, type: uint32_t, doc: "1 where the slot's window was derived, its Streamed or Buffer spec declaring none (anira_tensor_spec_set_window never called or given (0, 0), a model file without \"window\"): from a fixed Time extent the window of that extent, from a dynamic one a flexible window, a Streamed one pinned to the anchor hop; 0 for a declared window and for a slot without a window. The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."}
+          - {name: window, type: int64_t, doc: "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one pinned to the anchor hop from the contract's host blocks, declared or derived alike (window_derived); for a Buffer slot (Async) its effective maximum, the smaller of its window_max and the contract's (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a Buffer without a Time axis or with a data-dependent one). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."}
+          - {name: hop, type: int64_t, doc: "The elements along the Time axis the slot advances per inference: its window less the overlap; 0 for a slot that never advances (Static, State, Buffer). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."}
         init:
           name: ANIRA_PLAN_SLOT_INIT
           value: "sizeof(anira_plan_slot), 0u, 0u, ANIRA_DOMAIN_HOST, ANIRA_DOMAIN_HOST, ANIRA_EDGE_ZERO_COPY, ANIRA_EDGE_ZERO_COPY, ANIRA_WAIT_SPIN_BACKOFF, NULL, NULL, ANIRA_ROLE_STREAMED, ANIRA_BINDING_POSITION, 0u, 0u, ANIRA_MOVER_NONE, 0u, 0, 0"

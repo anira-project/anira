@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../support/v2_documents.h"
@@ -152,6 +153,18 @@ Outcome derive(const ModelConfig& model,
 Outcome derive(const ModelConfig& model, const Hard& hard = explicit_hard()) {
     const ContractHandle contract(hard);
     return derive(model, contract);
+}
+
+/// What the validator derives without a contract: anira_handler_create's structural pass, whose
+/// anchor rules are the Async contract's (a Buffer anchor, a model without an anchor).
+Outcome derive_structural(const ModelConfig& model) {
+    Outcome outcome;
+    anira_error err = ANIRA_ERROR_INIT;
+    outcome.m_status = classified(&err, [&] {
+        anira::capi::validate(*model.native(), nullptr, nullptr, 0, outcome.m_derived);
+    });
+    outcome.m_message = err.message;
+    return outcome;
 }
 
 /// The facts of one side of a derivation, per slot, in the shape of the expectations below.
@@ -838,18 +851,41 @@ TEST(AbiValidate, DynamicExtentRules) {
     batch.output(streamed("out"));
     Outcome outcome = derive(batch);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
-    expect_contains(outcome.m_message, "tensor 'in': axis 0 is dynamic");
+    expect_contains(outcome.m_message,
+                    "tensor 'in': axis 0 is dynamic; only the Time axis of a Streamed or Buffer "
+                    "tensor may be");
 
-    // Dynamic Time on a Buffer tensor: the 2.x runtime binds a fixed shape.
+    // Dynamic Time on a Buffer tensor: the job sets it, within the window derived from it, [1,
+    // unbounded]; the extent stays dynamic (a Buffer pins nothing) and the tensor never advances.
+    // (A Hard prepare refuses the Buffer spec itself, before validate: check_buffer_specs.)
     ModelConfig buffer;
     buffer.add_model_path(k_custom, "model.custom");
     buffer.input(streamed("in"));
     buffer.input(TensorSpec("whole", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
                      .axis(0, ANIRA_AXIS_TIME, ANIRA_DYNAMIC));
     buffer.output(streamed("out"));
-    outcome = derive(buffer);
-    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(outcome.m_message, "tensor 'whole': a dynamic Time extent on a Buffer tensor");
+    for (const Outcome& derived : {derive(buffer), derive_structural(buffer)}) {
+        ASSERT_EQ(derived.m_status, ANIRA_OK) << derived.m_message;
+        const anira::capi::DerivedSpec& whole = derived.m_derived.m_inputs[1];
+        EXPECT_EQ(whole.m_window_min, 1);
+        EXPECT_EQ(whole.m_window_max, ANIRA_UNBOUNDED);
+        EXPECT_TRUE(whole.m_window_derived);
+        EXPECT_EQ(whole.m_hop, 0);
+        EXPECT_EQ(whole.m_window_used, 0) << "nothing pinned";
+        EXPECT_EQ(whole.m_dims, (std::vector<int64_t>{ANIRA_DYNAMIC}));
+    }
+
+    // Dynamic off the Time axis of a Buffer tensor: every axis but Time stays fixed.
+    ModelConfig image;
+    image.add_model_path(k_custom, "model.custom");
+    image.input(streamed("in"));
+    image.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_HEIGHT, ANIRA_DYNAMIC)
+                    .axis(1, ANIRA_AXIS_WIDTH, 64));
+    image.output(streamed("out"));
+    outcome = derive_structural(image);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message, "tensor 'frame': axis 0 is dynamic");
 }
 
 TEST(AbiValidate, WindowRules) {
@@ -1007,6 +1043,8 @@ TEST(AbiValidate, StaticAndBufferRules) {
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message, "tensor 'gain': a Static tensor has no window");
 
+    // A Buffer tensor with a Time axis states its Time against the anchor; one without a Time
+    // axis has none to state.
     ModelConfig ratio;
     ratio.add_model_path(k_custom, "model.custom");
     ratio.input(streamed("in"));
@@ -1015,8 +1053,30 @@ TEST(AbiValidate, StaticAndBufferRules) {
                     .time_ratio(1, 2));
     ratio.output(streamed("out"));
     outcome = derive(ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    ModelConfig timeless_ratio;
+    timeless_ratio.add_model_path(k_custom, "model.custom");
+    timeless_ratio.input(streamed("in"));
+    timeless_ratio.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                             .axis(0, ANIRA_AXIS_HEIGHT, 64)
+                             .time_ratio(1, 2));
+    timeless_ratio.output(streamed("out"));
+    outcome = derive(timeless_ratio);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
-    expect_contains(outcome.m_message, "tensor 'whole': a Buffer tensor has no time ratio");
+    expect_contains(outcome.m_message,
+                    "tensor 'frame': a Buffer tensor without a Time axis has no time ratio");
+    ModelConfig zero_ratio;
+    zero_ratio.add_model_path(k_custom, "model.custom");
+    zero_ratio.input(streamed("in"));
+    zero_ratio.input(TensorSpec("whole", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                         .axis(0, ANIRA_AXIS_TIME, 64)
+                         .time_ratio(0, 3));
+    zero_ratio.output(streamed("out"));
+    outcome = derive(zero_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'whole': time ratio 0/3: a Buffer tensor's Time extent follows the "
+                    "anchor's");
 
     // Two Channel axes stay refused on a non-Streamed tensor too.
     ModelConfig channels;
@@ -1052,6 +1112,458 @@ TEST(AbiValidate, StaticAndBufferRules) {
     outcome = derive(buffer);
     ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
     EXPECT_EQ(hops(outcome.m_derived.m_inputs), (std::vector<size_t>{512, 0}));
+}
+
+namespace {
+/// A model of one Buffer input `whole` (the spec given) beside a Streamed pair.
+ModelConfig beside_a_stream(const TensorSpec& whole) {
+    ModelConfig model;
+    model.add_model_path(k_custom, "model.custom");
+    model.input(streamed("in"));
+    model.input(whole);
+    model.output(streamed("out"));
+    return model;
+}
+
+/// A Buffer float32 spec [batch 1, time <time>].
+TensorSpec buffer_spec(std::string_view name, int64_t time) {
+    TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+    spec.axis(0, ANIRA_AXIS_BATCH, 1).axis(1, ANIRA_AXIS_TIME, time);
+    return spec;
+}
+}  // namespace
+
+// The window of a Buffer tensor (D3): the Time extents one inference accepts, declared or derived
+// as a Streamed tensor's (a fixed Time extent T gives [T, T], a dynamic one [1, unbounded]); its
+// overlap is 0, naming the tensor; a Buffer without a Time axis has no window. A Buffer never
+// advances: hop 0, and nothing is pinned.
+TEST(AbiValidate, ABufferTensorHasAWindowWithoutOverlap) {
+    // BERT: a dynamic token axis with the model's 512 positions.
+    Outcome outcome =
+        derive_structural(beside_a_stream(buffer_spec("tokens", ANIRA_DYNAMIC).window(1, 512, 0)));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(window_of(outcome.m_derived.m_inputs[1]),
+              (Window{.m_values = {1, 512, 0, 0, 0}, .m_derived = false}));
+    EXPECT_EQ(outcome.m_derived.m_inputs[1].m_dims, (std::vector<int64_t>{1, ANIRA_DYNAMIC}));
+
+    // Derived from a fixed Time extent.
+    outcome = derive_structural(beside_a_stream(buffer_spec("clip", 4096)));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(window_of(outcome.m_derived.m_inputs[1]),
+              (Window{.m_values = {4096, 4096, 0, 0, 0}, .m_derived = true}));
+
+    // An overlap, declared with a window or without one, names the tensor.
+    TensorSpec declared = buffer_spec("clip", ANIRA_DYNAMIC);
+    declared.window(64, 4096, 16);
+    TensorSpec bare = buffer_spec("clip", 4096);
+    bare.window(0, 0, 16);
+    for (const TensorSpec* spec : {&declared, &bare}) {
+        outcome = derive_structural(beside_a_stream(*spec));
+        EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+        expect_contains(outcome.m_message,
+                        "tensor 'clip': overlap 16 on a Buffer tensor, whose overlap is 0");
+    }
+
+    // The declared window's own rules, as a Streamed tensor's.
+    outcome =
+        derive_structural(beside_a_stream(buffer_spec("clip", ANIRA_DYNAMIC).window(512, 256, 0)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message, "tensor 'clip': window_max 256 is below window_min 512");
+
+    // No Time axis, no window.
+    outcome =
+        derive_structural(beside_a_stream(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                                              .axis(0, ANIRA_AXIS_HEIGHT, 64)
+                                              .window(64, 64, 0)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'frame': a Buffer tensor without a Time axis has no window");
+}
+
+// The window quantum (D3): the legal windows are its multiples inside the window, declared or
+// derived, whose ends need not be multiples; a window without a multiple is CONFIG, naming the
+// tensor, its window and the quantum; 0 and 1 declare none; a tensor without a window has no
+// quantum either.
+TEST(AbiValidate, TheWindowQuantumNeedsAMultipleInsideTheWindow) {
+    const auto with_input = [](const TensorSpec& spec) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(spec);
+        model.output(streamed("out"));
+        return derive_structural(model);
+    };
+    // [100, 1000] admits 128 to 896; an unbounded window always has a multiple; 1 is no quantum.
+    Outcome outcome = with_input(flexible("in", 100, 1000).window_quantum(128));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_quantum, 128);
+    EXPECT_EQ(with_input(flexible("in", 100).window_quantum(1 << 20)).m_status, ANIRA_OK);
+    EXPECT_EQ(with_input(flexible("in", 3, 5).window_quantum(1)).m_status, ANIRA_OK);
+    EXPECT_EQ(with_input(streamed("in", 512).window_quantum(128)).m_status, ANIRA_OK);
+    EXPECT_EQ(with_input(flexible("in", 1000, 1024).window_quantum(1024)).m_status, ANIRA_OK)
+        << "the upper end itself is a multiple";
+
+    outcome = with_input(flexible("in", 100, 120).window_quantum(128));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'in': window [100, 120] holds no multiple of its window_quantum 128");
+    outcome = with_input(streamed("in", 500).window_quantum(128));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'in': window 500 holds no multiple of its window_quantum 128");
+    outcome = with_input(unwindowed("in", 500).window_quantum(128));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'in': window 500 (derived from the Time extent) holds no multiple of "
+                    "its window_quantum 128");
+    // A window near the top of int64_t forms no product past it.
+    EXPECT_EQ(
+        with_input(flexible("in", INT64_MAX - 1, INT64_MAX).window_quantum(INT64_MAX)).m_status,
+        ANIRA_OK);
+    outcome = with_input(flexible("in", INT64_MAX - 2, INT64_MAX - 1).window_quantum(INT64_MAX));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+
+    // A Buffer tensor's quantum, as a Streamed one's.
+    outcome = derive_structural(
+        beside_a_stream(buffer_spec("clip", ANIRA_DYNAMIC).window(1, 1000, 0).window_quantum(128)));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_inputs[1].m_window_quantum, 128);
+
+    // No window, no quantum.
+    outcome =
+        derive_structural(beside_a_stream(TensorSpec("gain", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC)
+                                              .axis(0, ANIRA_AXIS_ANY, 1)
+                                              .window_quantum(64)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'gain': a Static tensor has no window quantum (got 64)");
+    // 0 and 1 declare none on every tensor, one without a window included.
+    EXPECT_EQ(
+        derive_structural(beside_a_stream(TensorSpec("gain", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC)
+                                              .axis(0, ANIRA_AXIS_ANY, 1)
+                                              .window_quantum(1)))
+            .m_status,
+        ANIRA_OK);
+    outcome =
+        derive_structural(beside_a_stream(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                                              .axis(0, ANIRA_AXIS_HEIGHT, 64)
+                                              .window_quantum(64)));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'frame': a Buffer tensor without a Time axis has no window quantum");
+}
+
+// Until each call chooses its windows, a Hard contract pins one window per flexible Streamed
+// tensor from its host blocks, without regard to the quantum: a pinned window off the quantum's
+// grid is refused, naming the tensor, the window and the quantum; one on it passes. The
+// structural pass (no contract) pins provisionally and checks nothing.
+TEST(AbiValidate, AWindowAHardContractPinsOffTheQuantumsGridIsRefused) {
+    ModelConfig model;
+    model.add_model_path(k_custom, "model.custom");
+    model.input(flexible("in", 1).window_quantum(64));
+    model.output(flexible("out", 1));
+    Outcome outcome = derive(model, host_blocks(512));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_used, 512);
+
+    outcome = derive(model, host_blocks(500));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'in': window [1, unbounded] is pinned to 500 by the anchor hop, no "
+                    "multiple of its window_quantum 64");
+
+    outcome = derive_structural(model);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_window_used, 1) << "provisional, not checked";
+
+    // With an overlap the pinned window is the hop plus the overlap.
+    ModelConfig overlapped;
+    overlapped.add_model_path(k_custom, "model.custom");
+    overlapped.input(flexible("in", 64, ANIRA_UNBOUNDED, 32).window_quantum(64));
+    overlapped.output(flexible("out", 1));
+    EXPECT_EQ(derive(overlapped, host_blocks(480)).m_status, ANIRA_OK) << "window 512";
+    outcome = derive(overlapped, host_blocks(512));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message, "is pinned to 544 by the anchor hop");
+
+    // An output's pinned window, as an input's.
+    ModelConfig output_side;
+    output_side.add_model_path(k_custom, "model.custom");
+    output_side.input(flexible("in", 1));
+    output_side.output(flexible("out", 1).window_quantum(48));
+    EXPECT_EQ(derive(output_side, host_blocks(480)).m_status, ANIRA_OK);
+    outcome = derive(output_side, host_blocks(500));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'out': window [1, unbounded] is pinned to 500 by the anchor hop, no "
+                    "multiple of its window_quantum 48");
+}
+
+// ANIRA_DATA_DEPENDENT (D4): an extent the model decides, on one axis of a Buffer output, any
+// tag; refused on an input, on another role, on a second axis, beside a time ratio, and on a Time
+// axis beside a window or a quantum. A data-dependent Time axis has no window.
+TEST(AbiValidate, ADataDependentAxisIsABufferOutputsAlone) {
+    const auto with_output = [](const TensorSpec& spec) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(streamed("in"));
+        model.output(streamed("out"));
+        model.output(spec);
+        return derive_structural(model);
+    };
+    // A detector's boxes [1, N, 6], and a sequence generated inside one call [1, T].
+    const auto boxes = [] {
+        TensorSpec spec("boxes", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        spec.axis(0, ANIRA_AXIS_BATCH, 1)
+            .axis(1, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT)
+            .axis(2, ANIRA_AXIS_FEATURE, 6);
+        return spec;
+    };
+    Outcome outcome = with_output(boxes());
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_outputs[1].m_dims,
+              (std::vector<int64_t>{1, ANIRA_DATA_DEPENDENT, 6}));
+    EXPECT_EQ(outcome.m_derived.m_outputs[1].m_window_min, 0) << "no Time axis, no window";
+    outcome = with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT));
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(window_of(outcome.m_derived.m_outputs[1]),
+              (Window{.m_values = {0, 0, 0, 0, 0}, .m_derived = false}))
+        << "a data-dependent Time axis has no window";
+    EXPECT_EQ(derive(beside_a_stream(boxes())).m_status, ANIRA_ERROR_CONFIG)
+        << "an input is no output";
+
+    const auto refused = [](const Outcome& result, std::string_view needle) {
+        EXPECT_EQ(result.m_status, ANIRA_ERROR_CONFIG);
+        expect_contains(result.m_message, needle);
+    };
+    // On an input, on a Streamed or Static output.
+    refused(derive_structural(beside_a_stream(buffer_spec("whole", ANIRA_DATA_DEPENDENT))),
+            "tensor 'whole': axis 1 is data-dependent (ANIRA_DATA_DEPENDENT), which only an axis "
+            "of a Buffer output may be");
+    refused(with_output(TensorSpec("tail", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
+                            .axis(0, ANIRA_AXIS_TIME, 512)
+                            .axis(1, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT)),
+            "tensor 'tail': axis 1 is data-dependent");
+    refused(with_output(TensorSpec("score", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC)
+                            .axis(0, ANIRA_AXIS_ANY, ANIRA_DATA_DEPENDENT)),
+            "tensor 'score': axis 0 is data-dependent");
+    // Two axes of one output.
+    refused(with_output(TensorSpec("grid", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                            .axis(0, ANIRA_AXIS_HEIGHT, ANIRA_DATA_DEPENDENT)
+                            .axis(1, ANIRA_AXIS_WIDTH, ANIRA_DATA_DEPENDENT)),
+            "tensor 'grid': axes 0 and 1 are both data-dependent (ANIRA_DATA_DEPENDENT); an "
+            "output has at most one");
+    // A time ratio, on a Time axis or beside one.
+    refused(with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT).time_ratio(1, 2)),
+            "tensor 'sequence': an output with a data-dependent axis (ANIRA_DATA_DEPENDENT) has "
+            "no time ratio");
+    refused(with_output(boxes().axis(3, ANIRA_AXIS_TIME, 64).time_ratio(1, 1)),
+            "tensor 'boxes': an output with a data-dependent axis");
+    // A window or a quantum on a data-dependent Time axis.
+    refused(with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT).window(1, 64, 0)),
+            "tensor 'sequence': a Buffer output whose Time axis is data-dependent has no window");
+    refused(with_output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT).window_quantum(8)),
+            "tensor 'sequence': a Buffer output whose Time axis is data-dependent has no window "
+            "quantum");
+}
+
+// The anchor on a Buffer tensor (D3): without a contract (and under Async) the anchor may be a
+// Buffer tensor whose Time axis the job sets, named or as the default of a model without a
+// Streamed tensor; a model with neither (an image model) has no anchor. Under a Hard contract the
+// anchor is a Streamed tensor, which the model must have.
+TEST(AbiValidate, TheAnchorMayBeABufferTensorWithoutAHardContract) {
+    // A whole-clip model: Buffer in, Buffer out, both on a dynamic Time axis.
+    ModelConfig clip;
+    clip.add_model_path(k_custom, "model.custom");
+    clip.input(TensorSpec("gain", ANIRA_DTYPE_F32, ANIRA_ROLE_STATIC).axis(0, ANIRA_AXIS_ANY, 1));
+    clip.input(buffer_spec("audio", ANIRA_DYNAMIC));
+    clip.output(buffer_spec("stems", ANIRA_DYNAMIC));
+    Outcome outcome = derive_structural(clip);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_TRUE(outcome.m_derived.m_has_anchor);
+    EXPECT_FALSE(outcome.m_derived.m_anchor_named);
+    EXPECT_TRUE(outcome.m_derived.m_anchor_is_input);
+    EXPECT_EQ(outcome.m_derived.m_anchor_index, 1U) << "the first Buffer input with a Time axis";
+    outcome = derive(clip);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "no Streamed tensor: a Hard contract's reference stream needs one on either "
+                    "side (a model without one runs under an Async contract)");
+
+    // An encoder-decoder anchors its target, a Buffer output.
+    ModelConfig named = std::move(clip);
+    named.anchor("stems");
+    outcome = derive_structural(named);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_TRUE(outcome.m_derived.m_anchor_named);
+    EXPECT_FALSE(outcome.m_derived.m_anchor_is_input);
+    EXPECT_EQ(outcome.m_derived.m_anchor_index, 0U);
+
+    // An image model has no Time axis and no anchor.
+    ModelConfig image;
+    image.add_model_path(k_custom, "model.custom");
+    image.input(TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                    .axis(0, ANIRA_AXIS_BATCH, 1)
+                    .axis(1, ANIRA_AXIS_CHANNEL, 3)
+                    .axis(2, ANIRA_AXIS_HEIGHT, 224)
+                    .axis(3, ANIRA_AXIS_WIDTH, 224));
+    image.output(TensorSpec("classes", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER)
+                     .axis(0, ANIRA_AXIS_BATCH, 1)
+                     .axis(1, ANIRA_AXIS_FEATURE, 1000));
+    outcome = derive_structural(image);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_FALSE(outcome.m_derived.m_has_anchor);
+    // Without an anchor a time ratio has nothing to be stated against.
+    ModelConfig unanchored_ratio;
+    unanchored_ratio.add_model_path(k_custom, "model.custom");
+    unanchored_ratio.input(
+        TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 8));
+    unanchored_ratio.output(buffer_spec("sequence", ANIRA_DYNAMIC).time_ratio(2, 1));
+    outcome = derive_structural(unanchored_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'sequence': a time ratio is stated against the anchor, and the model "
+                    "has none");
+    unanchored_ratio.anchor("sequence");
+    outcome = derive_structural(unanchored_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG)
+        << "named, it is the anchor, whose ratio is 1:1";
+    expect_contains(outcome.m_message, "the anchor's time ratio is 1:1 by definition");
+
+    // A named Buffer anchor beside a stream: the structural pass takes it, a Hard contract does
+    // not; a Buffer without a Time axis, or with a data-dependent one, is never the anchor.
+    ModelConfig beside = beside_a_stream(buffer_spec("whole", 64));
+    beside.anchor("whole");
+    outcome = derive_structural(beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_anchor_index, 1U);
+    EXPECT_EQ(outcome.m_derived.m_inputs[0].m_hop, 512) << "a fixed window keeps its hop";
+    // A Buffer anchor pins nothing: a flexible Streamed tensor beside it stays unpinned (no
+    // window used, no hop, its dynamic extent unresolved); what such a stream does under Async is
+    // M3-C's.
+    ModelConfig flexible_beside;
+    flexible_beside.add_model_path(k_custom, "model.custom");
+    flexible_beside.input(flexible("in", 64, 4096));
+    flexible_beside.input(buffer_spec("whole", ANIRA_DYNAMIC));
+    flexible_beside.output(flexible("out", 64, 4096));
+    flexible_beside.anchor("whole");
+    outcome = derive_structural(flexible_beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    for (const anira::capi::DerivedSpec& spec :
+         {outcome.m_derived.m_inputs[0], outcome.m_derived.m_outputs[0]}) {
+        EXPECT_EQ(window_of(spec), (Window{.m_values = {64, 4096, 0, 0, 0}, .m_derived = false}));
+        EXPECT_EQ(spec.m_dims, (std::vector<int64_t>{ANIRA_DYNAMIC}));
+    }
+    // Nor does it check a Streamed tensor's time ratio against the Buffer: no anchor hop is
+    // chosen, so a ratio no hop could satisfy is taken here (M3-C chooses the Async windows).
+    ModelConfig ratio_beside;
+    ratio_beside.add_model_path(k_custom, "model.custom");
+    ratio_beside.input(buffer_spec("whole", 64));
+    ratio_beside.output(flexible("out", 64, 64).time_ratio(1, 3));
+    ratio_beside.anchor("whole");
+    outcome = derive_structural(ratio_beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_outputs[0].m_hop, 64)
+        << "a fixed window keeps its own hop; the ratio is not folded";
+    outcome = derive(beside);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "anchor 'whole' is a Buffer tensor; under a Hard contract the anchor is a "
+                    "Streamed tensor");
+    ModelConfig timeless = beside_a_stream(
+        TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 64));
+    timeless.anchor("frame");
+    outcome = derive_structural(timeless);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "anchor 'frame' is a Buffer tensor without a Time axis; the anchor is a "
+                    "Streamed tensor, or under an Async contract a Buffer tensor whose Time axis "
+                    "the job sets");
+    ModelConfig decided;
+    decided.add_model_path(k_custom, "model.custom");
+    decided.input(streamed("in"));
+    decided.output(buffer_spec("sequence", ANIRA_DATA_DEPENDENT));
+    decided.anchor("sequence");
+    outcome = derive_structural(decided);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "anchor 'sequence' is a Buffer output whose Time axis is data-dependent");
+
+    // A Static model has no anchor without a contract; a Hard contract refuses it.
+    ModelConfig scalars;
+    scalars.add_model_path(k_custom, "model.custom");
+    scalars.input(scalar("gain"));
+    scalars.output(scalar("gain_out"));
+    outcome = derive_structural(scalars);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_FALSE(outcome.m_derived.m_has_anchor);
+}
+
+// The form rule compares the window quantum (0 and 1 alike) and whether there is an anchor.
+TEST(AbiValidate, TheFormRuleComparesTheQuantumAndTheAnchor) {
+    const auto model_with = [](int64_t quantum) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(flexible("in", 1).window_quantum(quantum));
+        model.output(flexible("out", 1));
+        return model;
+    };
+    const ModelConfig none = model_with(0);
+    const ModelConfig one = model_with(1);
+    const ModelConfig grid = model_with(64);
+    const Outcome first = derive_structural(none);
+    ASSERT_EQ(first.m_status, ANIRA_OK) << first.m_message;
+    const auto compare = [&](const ModelConfig& other) {
+        const Outcome derived = derive_structural(other);
+        Outcome outcome;
+        anira_error err = ANIRA_ERROR_INIT;
+        outcome.m_status = classified(&err, [&] {
+            anira::capi::check_same_form(*none.native(),
+                                         first.m_derived,
+                                         *other.native(),
+                                         derived.m_derived,
+                                         1);
+        });
+        outcome.m_message = err.message;
+        return outcome;
+    };
+    EXPECT_EQ(compare(one).m_status, ANIRA_OK) << "0 and 1 declare the same";
+    const Outcome refused = compare(grid);
+    EXPECT_EQ(refused.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(
+        refused.m_message,
+        "variants[1]: input slot 0 'in': the window quantum is 64, but 0 in variants[0]");
+
+    // An image-to-sequence model has no anchor by default; one variant naming its Buffer output
+    // the anchor is of another form than one that does not.
+    const auto sequence_model = [](bool anchored) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(
+            TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 8));
+        model.output(buffer_spec("sequence", 64));
+        if (anchored) { model.anchor("sequence"); }
+        return model;
+    };
+    const ModelConfig unanchored = sequence_model(false);
+    const ModelConfig anchored = sequence_model(true);
+    const Outcome without = derive_structural(unanchored);
+    const Outcome with = derive_structural(anchored);
+    ASSERT_EQ(without.m_status, ANIRA_OK) << without.m_message;
+    ASSERT_EQ(with.m_status, ANIRA_OK) << with.m_message;
+    EXPECT_FALSE(without.m_derived.m_has_anchor);
+    EXPECT_TRUE(with.m_derived.m_has_anchor);
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(classified(&err,
+                         [&] {
+                             anira::capi::check_same_form(*unanchored.native(),
+                                                          without.m_derived,
+                                                          *anchored.native(),
+                                                          with.m_derived,
+                                                          1);
+                         }),
+              ANIRA_ERROR_CONFIG);
+    expect_contains(err.message,
+                    "variants[1]: the anchor is output slot 0 'sequence', but none in variants[0]");
 }
 
 TEST(AbiValidate, LatencyIsAnOutputProperty) {
@@ -1139,7 +1651,7 @@ TEST(AbiValidate, AnchorRules) {
     not_streamed.anchor("gain");
     outcome = derive(not_streamed);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
-    expect_contains(outcome.m_message, "anchor 'gain' is Static");
+    expect_contains(outcome.m_message, "anchor 'gain' is a Static tensor");
 
     ModelConfig ratio;
     ratio.add_model_path(k_custom, "model.custom");

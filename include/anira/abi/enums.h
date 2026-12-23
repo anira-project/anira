@@ -139,13 +139,31 @@ typedef enum anira_dtype_code {
 #define ANIRA_MAX_RANK 8
 
 /**
- * @brief A spec extent that is decided at run time; legal on the Time axis of a Streamed or
- * Buffer spec only.
+ * @brief A spec extent set by the job: the Time extent of each call or job, within the tensor's
+ * window (anira_tensor_spec_set_window), which a Hard contract pins at prepare and an
+ * Async job carries. Legal on the Time axis of a Streamed or Buffer spec only;
+ * ANIRA_DATA_DEPENDENT is an output's extent the model decides.
  */
 #define ANIRA_DYNAMIC ((int64_t)-1)
 
 /**
- * @brief window_max without an upper limit.
+ * @brief A spec extent the model decides while it runs (a detector's box count, a sequence
+ * generated inside one call): legal on one axis of a Buffer output, of any tag, through
+ * anira_tensor_spec_set_axis, and the model file's "data_dependent". Such an output has
+ * no time ratio (its extent follows no anchor), and a data-dependent Time axis has no
+ * window and no window quantum (the job sets none of it). Validation refuses,
+ * ANIRA_ERROR_CONFIG naming the tensor, the marker on an input, on another role and on a
+ * second axis of one output, a time ratio on such an output, and a window or a window
+ * quantum above 1 on a data-dependent Time axis. Under an Async contract the
+ * destination's extent on that axis is the job's capacity, every other axis checked at
+ * submit, and anira copies the produced elements into its front (in this pre-release an
+ * Async contract is refused at prepare, and a Hard contract refuses every Buffer spec).
+ */
+#define ANIRA_DATA_DEPENDENT ((int64_t)-2)
+
+/**
+ * @brief window_max without an upper limit: a tensor spec's (anira_tensor_spec_set_window), or
+ * an Async contract's (anira_contract_async_set_window_max).
  */
 #define ANIRA_UNBOUNDED ((int64_t)-1)
 
@@ -339,7 +357,11 @@ typedef enum anira_axis_tag {
 #endif
     ANIRA_AXIS_BATCH = 0,  /**< Batch. */
     ANIRA_AXIS_CHANNEL = 1,  /**< Channel. */
-    ANIRA_AXIS_TIME = 2,  /**< Time: the axis a Streamed spec is consumed along. */
+    /**
+     * Time: the axis a Streamed spec is consumed along, and the axis a Buffer spec's window
+     * counts (anira_tensor_spec_set_window); the anchor's is the model's clock.
+     */
+    ANIRA_AXIS_TIME = 2,
     ANIRA_AXIS_HEIGHT = 3,  /**< Image height. */
     ANIRA_AXIS_WIDTH = 4,  /**< Image width. */
     ANIRA_AXIS_FEATURE = 5,  /**< Feature. */
@@ -357,9 +379,17 @@ typedef enum anira_role {
 #endif
     ANIRA_ROLE_STREAMED = 0,  /**< Has a Time axis consumed window-wise (inputs and outputs). */
     /**
-     * The whole submitted buffer is one model tensor, no Time axis (frames, images): a per-job
-     * payload, which arrives with the Async contract. The spec is valid in a model config and a
-     * model file; anira_handler_prepare refuses it under a Hard contract with
+     * One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an
+     * image, a token sequence, a whole clip), a per-job payload of the Async contract. With a
+     * Time axis its Time extent lies within the tensor's window (anira_tensor_spec_set_window,
+     * overlap 0; without one declared, the window is derived as a Streamed tensor's: a fixed
+     * Time extent T gives [T, T], ANIRA_DYNAMIC gives [1, ANIRA_UNBOUNDED]) and on its
+     * quantum's grid (anira_tensor_spec_set_window_quantum), a job above the window refused at
+     * submit; such a tensor may carry a time ratio, stated against the anchor, and may be the
+     * anchor itself (anira_model_config_set_anchor). Without a Time axis, or with an
+     * ANIRA_DATA_DEPENDENT one, it has no window, quantum or time ratio. A Buffer output may
+     * declare one axis ANIRA_DATA_DEPENDENT. The spec is valid in a model config and a model
+     * file; anira_handler_prepare refuses it under a Hard contract with
      * ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is
      * ANIRA_ROLE_STATIC).
      */
@@ -1118,7 +1148,8 @@ typedef enum anira_ticket_status {
 } anira_ticket_status;
 
 /**
- * @brief What happens to a submitted buffer shorter than the window minimum.
+ * @brief What happens to a job whose extent is no legal window: below the window minimum, or
+ * off the window quantum's grid (anira_tensor_spec_set_window_quantum).
  */
 #ifdef __cplusplus
 typedef enum anira_pad_policy : int32_t {
@@ -1126,7 +1157,7 @@ typedef enum anira_pad_policy : int32_t {
 typedef enum anira_pad_policy {
 #endif
     ANIRA_PAD_REJECT = 0,  /**< Refuse the job (default). */
-    ANIRA_PAD_ZEROS = 1,  /**< Pad with zeros. */
+    ANIRA_PAD_ZEROS = 1,  /**< Pad with zeros up to the next legal window. */
     ANIRA_PAD_POLICY_FORCE32 = 0x7fffffff
 } anira_pad_policy;
 

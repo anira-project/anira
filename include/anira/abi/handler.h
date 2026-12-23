@@ -220,26 +220,29 @@ typedef struct anira_plan_slot {
      */
     uint32_t moved_by;
     /**
-     * 1 where the slot's window was derived, its Streamed spec declaring none
+     * 1 where the slot's window was derived, its Streamed or Buffer spec declaring none
      * (anira_tensor_spec_set_window never called or given (0, 0), a model file without
      * "window"): from a fixed Time extent the window of that extent, from a dynamic one a
-     * flexible window pinned to the anchor hop; 0 for a declared window and for a slot without
-     * a window. The same in every plan of the report. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * flexible window, a Streamed one pinned to the anchor hop; 0 for a declared window and for
+     * a slot without a window. The same in every plan of the report. A tail field: a caller
+     * whose header ends before it gets its rows without it.
      */
     uint32_t window_derived;
     /**
      * The window the slot runs at, in elements along its Time axis per inference: a fixed
      * window as it is, a flexible one pinned to the anchor hop from the contract's host blocks,
-     * declared or derived alike (window_derived); 0 for a slot without a window (Static,
-     * State). The same in every plan of the report. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * declared or derived alike (window_derived); for a Buffer slot (Async) its effective
+     * maximum, the smaller of its window_max and the contract's
+     * (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a
+     * Buffer without a Time axis or with a data-dependent one). The same in every plan of the
+     * report. A tail field: a caller whose header ends before it gets its rows without it.
      */
     int64_t window;
     /**
      * The elements along the Time axis the slot advances per inference: its window less the
-     * overlap; 0 for a slot without a window. The same in every plan of the report. A tail
-     * field: a caller whose header ends before it gets its rows without it.
+     * overlap; 0 for a slot that never advances (Static, State, Buffer). The same in every plan
+     * of the report. A tail field: a caller whose header ends before it gets its rows without
+     * it.
      */
     int64_t hop;
 } anira_plan_slot;
