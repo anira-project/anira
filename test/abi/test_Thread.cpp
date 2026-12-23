@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -349,6 +350,28 @@ TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared
     }
 }
 
+// A host thread waits by the idle wait of the group whose work it runs: under a realtime
+// ANIRA_THREADS_SHARED a thread of the REALTIME class runs the normal threads' work and waits by
+// their idle wait, the one the latency's pickup margin follows, not by the realtime threads'
+// default.
+TEST(AbiThreadGroups, AHostThreadOfASharedGroupWaitsByTheServingGroupsIdleWait) {
+    ASSERT_TRUE(anira_test::fresh_core()) << "the groups' shape is the first context's";
+    const anira_test::Context context(
+        anira_test::Context::Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                                    .m_normal = 0U,
+                                    .m_normal_idle_wait = ANIRA_WAIT_SPIN_BACKOFF},
+        ANIRA_LOG_ERROR);
+    anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    for (const uint32_t classes : {ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL}) {
+        SCOPED_TRACE(classes == ANIRA_THREAD_REALTIME ? "REALTIME" : "NORMAL");
+        const std::unique_ptr<scheduler::InferenceThread> thread =
+            Core::make_inference_thread(classes);
+        EXPECT_EQ(thread->wait_strategy(), ANIRA_WAIT_SPIN_BACKOFF);
+        EXPECT_TRUE(thread->takes_queue_work()) << "the normal threads run REALTIME work";
+    }
+}
+
 #if defined(__linux__)
 // The threads of a group carry its name and its OS class: the realtime threads "anira-realtime",
 // the normal threads "anira-normal" (under a realtime SHARED they run every Hard handler's work) at
@@ -380,10 +403,19 @@ TEST(AbiThreadGroups, AGroupsThreadsCarryItsNameAndClass) {
         EXPECT_EQ(count_settled("anira-normal", 2U), 2U);
         EXPECT_EQ(count_settled("anira-realtime", 0U), 0U);
         const TaskClass creator = this_thread_class();
-        for (const TaskClass& normal : threads_named("anira-normal")) {
-            EXPECT_EQ(normal.m_policy, creator.m_policy) << "no real-time policy";
-            EXPECT_NE(normal.m_policy, SCHED_FIFO);
-            EXPECT_NE(normal.m_policy, SCHED_RR);
+        // The creator's class, whatever it is; no real-time policy unless the test runs under
+        // one itself (chrt, a real-time harness).
+        const bool creator_realtime =
+            creator.m_policy == SCHED_FIFO || creator.m_policy == SCHED_RR;
+        const std::vector<TaskClass> normals = threads_named("anira-normal");
+        ASSERT_EQ(normals.size(), 2U) << "both threads' classes are read";
+        for (const TaskClass& normal : normals) {
+            EXPECT_EQ(normal.m_policy, creator.m_policy)
+                << "the policy of the thread that started it";
+            if (!creator_realtime) {
+                EXPECT_NE(normal.m_policy, SCHED_FIFO);
+                EXPECT_NE(normal.m_policy, SCHED_RR);
+            }
             EXPECT_EQ(normal.m_nice, creator.m_nice) << "the nice of the thread that started it";
         }
     }

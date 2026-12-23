@@ -77,8 +77,8 @@ ANIRA_API anira_status ANIRA_CALL anira_shutdown(void) ANIRA_NOEXCEPT;
 /**
  * @brief Frees the core when nothing uses it: no context, no handler, no thread of anira's
  * thread groups, no user-driven inference thread and, on WebAssembly, no inference loop
- * still running. Never blocks; the unload hook's call, after it stopped the pool (see
- * anira_shutdown for an unload with an inference in flight).
+ * still running. Never blocks; the unload hook's call, after it stopped the thread
+ * groups (see anira_shutdown for an unload with an inference in flight).
  * @return Nonzero when the core was freed.
  * @par Thread contract
  * [main-thread]

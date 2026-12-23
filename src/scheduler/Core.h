@@ -1076,11 +1076,13 @@ public:
      * live context asks for some: a group grows to the largest count among them), then create
      * and manage threads themselves via this factory.
      *
-     * The thread is of the group of its classes: the realtime group's (its idle wait, and at
-     * start() the name "anira-realtime" and the real-time OS class) for one that serves
+     * The thread is of the group of its classes, whose name and OS class it takes at start():
+     * the realtime group's ("anira-realtime", the real-time OS class) for one that serves
      * REALTIME work, alone or with NORMAL, the normal group's for NORMAL alone. It takes the
      * work of its classes, and of a SHARED group's class beside the other's (the core's groups
-     * as they are now): a NORMAL thread under a realtime SHARED takes REALTIME work.
+     * as they are now): a NORMAL thread under a realtime SHARED takes REALTIME work. It waits by
+     * the idle wait of the group that runs its group's work: its own group's, or the other's
+     * when its own is SHARED.
      *
      * The returned thread references the global inference queue, which lives in the
      * immortal core — so the thread remains valid even after all sessions have

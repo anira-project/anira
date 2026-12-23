@@ -1073,9 +1073,10 @@ typedef enum anira_memory_kind {
  * file refuse both with ANIRA_ERROR_CONFIG). A realtime SHARED suits a host that may not
  * hold real-time threads (a container without the right to them, an offline tool): every
  * Hard handler's work then runs on the normal threads, which the kernel schedules as any
- * other thread, so a Hard prepare logs a Warning (the latency is sized with the realtime
- * threads' pickup margin). A normal SHARED saves threads (the normal group's default on
- * WebAssembly) and runs NORMAL work on the realtime threads, at the real-time OS class.
+ * other thread, so a Hard prepare logs a Warning (the latency is sized with the pickup
+ * margin of the normal threads' idle wait, which counts an idle thread that wakes at
+ * once). A normal SHARED saves threads (the normal group's default on WebAssembly) and
+ * runs NORMAL work on the realtime threads, at the real-time OS class.
  */
 #define ANIRA_THREADS_SHARED 0xfffffffeu
 

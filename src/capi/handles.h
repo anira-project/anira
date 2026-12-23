@@ -414,8 +414,8 @@ struct anira_model_config {
     std::string m_default_provider_id;
     anira_model_state m_state = ANIRA_MODEL_STATELESS;
     /// The shared instances of a stateless model: a count of at least 1, or
-    /// ANIRA_INSTANCES_AUTO (the default), which Core::create_session resolves to the inference
-    /// pool's thread count when the handler is prepared.
+    /// ANIRA_INSTANCES_AUTO (the default), which Core::create_session resolves to the thread count
+    /// of the group that runs the handler's work when the handler is prepared.
     uint32_t m_max_instances = ANIRA_INSTANCES_AUTO;
     std::string m_anchor;  ///< canonical name of the clock tensor; empty = the first streamed
     anira::capi::ExtBag m_ext;

@@ -2,8 +2,8 @@
 // ContractHandle.hard without budgetMs asks for the measured budget and, without warmup, for
 // UNTIL_STABLE, as the library's defaults; budgetMs is an explicit budget, warmup and
 // warmupIterations reach the setter as given; hardBudget and hardWarmup set them on a handle
-// afterwards. Context.ready() waits for every pool Worker and, without a pool, for one thread in
-// its loop. Stand-in modules with the few exports the calls make.
+// afterwards. Context.ready() waits for every Worker of both thread groups and, without one, for
+// one thread in its loop. Stand-in modules with the few exports the calls make.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -106,14 +106,16 @@ test('hardBudget and hardWarmup set the budget and the warm-up of a handle', () 
   contract.destroy()
 })
 
-// A context over a module whose realtime threads are `pool` and whose loop count is `inLoop()`,
-// created with `options` (`realtimeThreads: pool` unless they say otherwise); every call of a
-// thread group's setter lands in `setThreads` as [the setter, its value].
+// A context over a module whose realtime threads are `pool`, whose normal threads are `normal` and
+// whose loop count is `inLoop()`, created with `options` (`realtimeThreads: pool` unless they say
+// otherwise); every call of a thread group's setter lands in `setThreads` as [the setter, its
+// value].
 const contextOn = (
   pool: number,
   inLoop: () => number,
   options: ContextOptions = { realtimeThreads: pool },
-  setThreads: Array<[string, number]> = []
+  setThreads: Array<[string, number]> = [],
+  normal = 0
 ) => {
   const buffer = new ArrayBuffer(1 << 16)
   let sp = buffer.byteLength
@@ -154,7 +156,7 @@ const contextOn = (
       return anira_status.ANIRA_OK
     },
     _anira_num_realtime_threads: () => pool,
-    _anira_num_normal_threads: () => 0,
+    _anira_num_normal_threads: () => normal,
     _anira_em_inference_threads_in_loop: () => inLoop(),
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
@@ -194,7 +196,7 @@ test('Context.create sets each thread group field it is given, and nothing else'
   ])
 })
 
-test('ready() waits for every Worker of the pool', async () => {
+test('ready() waits for every Worker of the realtime threads', async () => {
   let inLoop = 0
   const context = contextOn(2, () => inLoop)
   let resolved = false
@@ -209,7 +211,22 @@ test('ready() waits for every Worker of the pool', async () => {
   assert.equal(resolved, true)
 })
 
-test('without a pool, ready() waits for one thread of the page in its loop', async () => {
+// Under a realtime SHARED the normal threads' Workers run the Hard handlers' work: ready() counts
+// the Workers of both groups.
+test('ready() waits for the Workers of both thread groups', async () => {
+  let inLoop = 0
+  const context = contextOn(1, () => inLoop, { realtimeThreads: 1 }, [], 2)
+  let resolved = false
+  const ready = context.ready(2000).then(() => (resolved = true))
+  inLoop = 2
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(resolved, false, 'two of three')
+  inLoop = 3
+  await ready
+  assert.equal(resolved, true)
+})
+
+test('without threads of its own, ready() waits for one thread of the page in its loop', async () => {
   let inLoop = 0
   const context = contextOn(0, () => inLoop)
   let resolved = false

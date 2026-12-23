@@ -818,8 +818,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_driver_ratio(anira_con
  * main thread) may not block: there a BLOCKING that is set resolves to SPIN_BACKOFF when
  * the handler is prepared, with an Info record, and a wait spins without a sleep. Read
  * at prepare only; every plan slot's wait_strategy reports what the prepare resolved.
- * The inference threads' wait for work is their thread group's idle wait
- * (anira_context_config_set_realtime_idle_wait).
+ * The inference threads' wait for work is the idle wait of the thread group that runs
+ * the handler's work (anira_context_config_set_realtime_idle_wait;
+ * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED).
  * @param contract A Hard contract.
  * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF (the
  *        default on WebAssembly).
@@ -1192,8 +1193,9 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_threads(anir
 
 /**
  * @brief How an idle realtime thread waits for work, anira's and a host thread's that serves
- * REALTIME work (anira_inference_thread_create). The strategy is the inference threads'
- * alone: how the driver thread waits for a result is the Hard contract's driver_wait
+ * REALTIME work (anira_inference_thread_create), and a NORMAL host thread's under a
+ * normal ANIRA_THREADS_SHARED. The strategy is the inference threads' alone: how the
+ * driver thread waits for a result is the Hard contract's driver_wait
  * (anira_contract_hard_set_driver_wait). A Hard latency counts its worst pickup once per
  * call (anira_plan_info.pickup_margin_ms). On WebAssembly BLOCKING becomes SPIN_BACKOFF,
  * with a Warning (an idle Wasm Worker parks on the core's wake word all the same).
@@ -1236,11 +1238,15 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_threads(anira_
 
 /**
  * @brief How an idle normal thread waits for work, anira's and a host thread's that serves
- * NORMAL work alone (anira_inference_thread_create). Its own setting beside the realtime
- * threads', since a submit may run on an audio thread: a host that keeps that thread out
- * of the kernel chooses SPIN_BACKOFF for both groups. On WebAssembly BLOCKING becomes
- * SPIN_BACKOFF, with a Warning. anira_context_create refuses it on a normal group set to
- * ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits.
+ * NORMAL work alone (anira_inference_thread_create), and under a realtime
+ * ANIRA_THREADS_SHARED every host thread's, since the normal threads then run the
+ * REALTIME work. Its own setting beside the realtime threads', since a submit may run on
+ * an audio thread: a host that keeps that thread out of the kernel chooses SPIN_BACKOFF
+ * for both groups. On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning.
+ * anira_context_create refuses it on a normal group set to ANIRA_THREADS_SHARED
+ * (ANIRA_ERROR_CONFIG): no thread of its own waits. Under the normal threads'
+ * ANIRA_THREADS_AUTO on WebAssembly, SHARED there, it is accepted and without effect, so
+ * one context file serves both targets.
  * @param config The config.
  * @param wait BLOCKING (the default natively; a submit that finds a normal thread asleep wakes
  *        it with a system call on the submitting thread) or SPIN_BACKOFF (the default on

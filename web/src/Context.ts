@@ -62,10 +62,10 @@ const pageUrl = (): string | undefined =>
 
 /**
  * A context (`anira_context`), the web twin of `anira::Context`: the core the handlers run on
- * and its pool of inference threads, Wasm Workers on the web. Where the web differs: the
+ * and its two groups of inference threads, Wasm Workers on the web. Where the web differs: the
  * options are the context config's fields in one object (`anira::ContextConfig` on the C++
  * side), the worker module is a web-only field, the log is drained by the host
- * (`ANIRA_LOG_DRAIN_MANUAL`: `anira.startLogPump()`), the pool's Workers start with the context
+ * (`ANIRA_LOG_DRAIN_MANUAL`: `anira.startLogPump()`), the realtime threads' Workers start with the context
  * and `ready()` waits for them, since they enter their loops only once the main thread yields, and
  * the context is destroyed with `destroy()`.
  */
@@ -166,7 +166,7 @@ export class Context {
     return this.context
   }
 
-  /** Destroy the context; the last one stops the pool. */
+  /** Destroy the context; the last one stops the thread groups. */
   destroy(): void {
     this.abi.anira_context_destroy(this.context)
   }

@@ -405,9 +405,9 @@ void wait_for_inferences_or_abort(const std::vector<const scheduler::InferenceTh
 namespace detail {
 
 std::vector<const scheduler::InferenceThread*> UnloadHook::stop_groups() {
-    std::vector<const scheduler::InferenceThread*> pool;
+    std::vector<const scheduler::InferenceThread*> stopping;
     void* existing = s_state.load(std::memory_order_acquire);
-    if (existing == nullptr) { return pool; }
+    if (existing == nullptr) { return stopping; }
     Core::State& state = *static_cast<Core::State*>(existing);
     // Not waited for when this thread holds it: exit() from inside a lifecycle call.
     const std::unique_lock<LifecycleMutex> lifecycle_lock =
@@ -415,10 +415,10 @@ std::vector<const scheduler::InferenceThread*> UnloadHook::stop_groups() {
     for (const GroupThreads& group : state.m_groups) {
         for (const std::unique_ptr<scheduler::InferenceThread>& thread : group) {
             thread->request_stop();
-            pool.push_back(thread.get());
+            stopping.push_back(thread.get());
         }
     }
-    return pool;
+    return stopping;
 }
 
 std::unique_ptr<LogDrainLoop> UnloadHook::take_log_drain() {
@@ -584,16 +584,17 @@ bool is_shared(const anira_context_config& config, scheduler::ThreadGroup group)
 
 /// The group whose threads run REALTIME work, every Hard handler's: the realtime threads, or the
 /// normal threads under a realtime ANIRA_THREADS_SHARED.
-scheduler::ThreadGroup realtime_work_group(const anira_context_config& shape) noexcept {
-    return is_shared(shape, scheduler::ThreadGroup::Realtime) ? scheduler::ThreadGroup::Normal
-                                                              : scheduler::ThreadGroup::Realtime;
-}
-
 /// The group whose threads run `group`'s work and whose idle wait they wait by: `group`, or the
 /// other group when `group` is ANIRA_THREADS_SHARED (which has no idle wait of its own).
 scheduler::ThreadGroup serving_group(const anira_context_config& shape,
                                      scheduler::ThreadGroup group) noexcept {
     return is_shared(shape, group) ? other(group) : group;
+}
+
+/// The group whose threads run REALTIME work, every Hard handler's: the realtime threads, or the
+/// normal threads under a realtime ANIRA_THREADS_SHARED.
+scheduler::ThreadGroup realtime_work_group(const anira_context_config& shape) noexcept {
+    return serving_group(shape, scheduler::ThreadGroup::Realtime);
 }
 
 /// A group's class of work, its ANIRA_THREAD_* bit.
@@ -684,6 +685,9 @@ scheduler::GroupSizes Core::register_context(const anira_context_config& context
     State& state = get_state();
     const anira_context_config config = sanitize_config(context_config);
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
+    // Room for the context's counts first: a failing allocation after the first user's config
+    // applied (its log drain thread started) would leave the drain without a user.
+    state.m_context_counts.reserve(state.m_context_counts.size() + 1);
     // Apply the log level before anything (including this function) logs.
     apply_log_level_locked(state, config);
     apply_or_compare_config_locked(state, config, /*grows_group=*/false);
@@ -808,8 +812,14 @@ size_t Core::prospective_realtime_work_threads(const anira_context_config& conte
 }
 
 unsigned int Core::default_num_threads() noexcept {
-    const unsigned int hardware = std::thread::hardware_concurrency();
-    return hardware / 2 > 0 ? hardware / 2 : 1;
+    // Read once per process, so that every resolution of ANIRA_THREADS_AUTO (a context's
+    // registration, its prepares, an engine's query, the init record) agrees while CPUs come and
+    // go.
+    static const unsigned int k_count = [] {
+        const unsigned int hardware = std::thread::hardware_concurrency();
+        return hardware / 2 > 0 ? hardware / 2 : 1;
+    }();
+    return k_count;
 }
 
 uint32_t Core::resolved_count(const anira_context_config& config,
@@ -1151,7 +1161,7 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
     }
     State& state = get_state();
     // Whole function locked: applies or reconciles the configuration, hands out shared
-    // loaded models from the pool, builds the thread pool for a first session and
+    // loaded models from the pool, grows the thread group that runs the session's work and
     // registers the session — one decision, one critical section.
     const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
     const anira_context_config config = sanitize_config(context_config);
@@ -1160,17 +1170,17 @@ std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handle
 
     int const session_id = state.m_next_id.fetch_add(1) + 1;
 
-    // The pool is the thread group that runs the session's work, REALTIME work (every session's
-    // so far): the realtime threads, or the normal threads under a realtime SHARED (D7). It
-    // grows at registration (the last step), so clamp against the size it will have. An empty
-    // group means the caller brings its own threads: no clamp. The instance count of every
-    // requested model takes the same clamp: no loaded model runs more calls at once than the
-    // group has threads. ANIRA_INSTANCES_AUTO (a model config that names no count, the default)
-    // is resolved first, silently, to the group's size, at least 1 (1 without threads of its
-    // own): before the session is built (its pending queue is sized from the count) and before
-    // the requests meet the pool's keys, so two handlers that leave the count to the group share
-    // one loaded model. A group that grows later leaves the count pessimistic, never optimistic:
-    // no running group shrinks.
+    // The thread group that runs the session's work, REALTIME work (every session's so far): the
+    // realtime threads, or the normal threads under a realtime SHARED (D7). It grows at
+    // registration (the last step), so clamp against the size it will have. An empty group means
+    // the caller brings its own threads: no clamp. The instance count of every requested model
+    // takes the same clamp: no loaded model runs more calls at once than the group has threads.
+    // ANIRA_INSTANCES_AUTO (a model config that names no count, the default) is resolved first,
+    // silently, to the group's size, at least 1 (1 without threads of its own): before the session
+    // is built (its pending queue is sized from the count) and before the requests meet the
+    // loaded-model pool's keys, so two handlers that leave the count to the group share one loaded
+    // model. A group that grows later leaves the count pessimistic, never optimistic: no running
+    // group shrinks.
     const scheduler::ThreadGroup work_group = realtime_work_group(*shape_locked(state, &config));
     const scheduler::GroupSizes group_sizes = prospective_group_sizes_locked(state, config);
     const size_t group_size = group_sizes.of(work_group);
@@ -2463,10 +2473,13 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
 #else
         throw StatusError(ANIRA_ERROR_INVALID_STATE,
                           "a warm-up needs a running inference thread, and none is inside its "
-                          "loop: a context whose realtime threads are 0 needs a host thread of "
-                          "the REALTIME class (anira_inference_thread_create with "
-                          "ANIRA_THREAD_REALTIME) in anira_inference_thread_run_loop before a "
-                          "prepare that warms up (or set the warmup to ANIRA_WARMUP_NONE with an "
+                          "loop: a context whose thread group that runs REALTIME work (the "
+                          "realtime threads, or the normal threads under a realtime "
+                          "ANIRA_THREADS_SHARED) has no threads of its own needs a host thread "
+                          "that serves REALTIME work (ANIRA_THREAD_REALTIME, or "
+                          "ANIRA_THREAD_NORMAL under a realtime ANIRA_THREADS_SHARED) in "
+                          "anira_inference_thread_run_loop before a prepare that warms up (or set "
+                          "the warmup to ANIRA_WARMUP_NONE with an "
                           "explicit budget)");
 #endif
     }

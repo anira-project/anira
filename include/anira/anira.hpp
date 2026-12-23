@@ -1888,8 +1888,8 @@ public:
     }
     /// As set; a model with a declared State pair runs as ANIRA_MODEL_STATEFUL anyway.
     anira_model_state state() const noexcept { return anira_model_config_state(m_config); }
-    /// As set: a count, or ANIRA_INSTANCES_AUTO (the default, the pool's thread count once a
-    /// handler is prepared).
+    /// As set: a count, or ANIRA_INSTANCES_AUTO (the default: the thread count of the group that
+    /// runs the handler's work once a handler is prepared).
     uint32_t max_instances() const noexcept { return anira_model_config_max_instances(m_config); }
     /// The anchor's canonical name as set; empty for the default.
     std::string_view anchor() const noexcept {
@@ -2140,7 +2140,8 @@ public:
         return *this;
     }
     /// How an idle normal thread waits for work; the platform's default as realtime_idle_wait.
-    /// Refused by the Context for a normal group set to ANIRA_THREADS_SHARED.
+    /// Refused by the Context for a normal group set to ANIRA_THREADS_SHARED (accepted and without
+    /// effect under ANIRA_THREADS_AUTO on WebAssembly, where that is SHARED).
     ContextConfig& normal_idle_wait(anira_wait_strategy wait) {
         detail::check(anira_context_config_set_normal_idle_wait(m_config, wait),
                       "anira_context_config_set_normal_idle_wait");

@@ -205,31 +205,35 @@ bool valid_wait_strategy(anira_wait_strategy wait) noexcept {
 }
 
 std::string thread_groups_refusal(const anira_context_config& config) {
-    // The counts as the core resolves them: ANIRA_THREADS_AUTO is SHARED for the normal threads
-    // on WebAssembly (Core::resolved_count), so the same rules hold there.
+    // No group with threads of its own: the counts as the core resolves them, since
+    // ANIRA_THREADS_AUTO is SHARED for the normal threads on WebAssembly (Core::resolved_count).
     const bool realtime_shared =
         anira::Core::resolved_count(config, anira::scheduler::ThreadGroup::Realtime) ==
         ANIRA_THREADS_SHARED;
     const bool normal_shared =
         anira::Core::resolved_count(config, anira::scheduler::ThreadGroup::Normal) ==
         ANIRA_THREADS_SHARED;
-    // The note of a normal group that is SHARED by its ANIRA_THREADS_AUTO (WebAssembly).
-    const std::string normal_auto = config.m_normal_threads == ANIRA_THREADS_AUTO
-                                        ? " (normal_threads ANIRA_THREADS_AUTO is "
-                                          "ANIRA_THREADS_SHARED on WebAssembly)"
-                                        : "";
     if (realtime_shared && normal_shared) {
-        return "realtime_threads and normal_threads are both ANIRA_THREADS_SHARED" + normal_auto +
+        // The note of a normal group that is SHARED by its ANIRA_THREADS_AUTO (WebAssembly).
+        const char* const normal_auto = config.m_normal_threads == ANIRA_THREADS_AUTO
+                                            ? " (normal_threads ANIRA_THREADS_AUTO is "
+                                              "ANIRA_THREADS_SHARED on WebAssembly)"
+                                            : "";
+        return std::string("realtime_threads and normal_threads are both ANIRA_THREADS_SHARED") +
+               normal_auto +
                ": one group must have threads of its own (a count, or 0 for the host's threads)";
     }
-    if (realtime_shared && config.m_realtime_idle_wait.has_value()) {
+    // An idle wait for a group the config sets SHARED. One for the normal threads SHARED by their
+    // ANIRA_THREADS_AUTO (WebAssembly) is accepted and without effect, so that one context file
+    // serves both targets.
+    if (config.m_realtime_threads == ANIRA_THREADS_SHARED &&
+        config.m_realtime_idle_wait.has_value()) {
         return "realtime_idle_wait is set for realtime_threads ANIRA_THREADS_SHARED: the group has "
                "no thread of its own to wait (the normal threads' normal_idle_wait applies)";
     }
-    if (normal_shared && config.m_normal_idle_wait.has_value()) {
-        return "normal_idle_wait is set for normal_threads ANIRA_THREADS_SHARED" + normal_auto +
-               ": the group has no thread of its own to wait (the realtime threads' "
-               "realtime_idle_wait applies)";
+    if (config.m_normal_threads == ANIRA_THREADS_SHARED && config.m_normal_idle_wait.has_value()) {
+        return "normal_idle_wait is set for normal_threads ANIRA_THREADS_SHARED: the group has no "
+               "thread of its own to wait (the realtime threads' realtime_idle_wait applies)";
     }
     return {};
 }

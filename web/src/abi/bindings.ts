@@ -1664,8 +1664,10 @@ export class AniraBindings {
    * the page's main thread) may not block: there a BLOCKING that is set resolves to
    * SPIN_BACKOFF when the handler is prepared, with an Info record, and a wait spins
    * without a sleep. Read at prepare only; every plan slot's wait_strategy reports what
-   * the prepare resolved. The inference threads' wait for work is their thread group's
-   * idle wait (anira_context_config_set_realtime_idle_wait).
+   * the prepare resolved. The inference threads' wait for work is the idle wait of the
+   * thread group that runs the handler's work
+   * (anira_context_config_set_realtime_idle_wait;
+   * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED).
    *
    * @param contract A Hard contract.
    * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF
@@ -2172,8 +2174,9 @@ export class AniraBindings {
 
   /**
    * How an idle realtime thread waits for work, anira's and a host thread's that serves
-   * REALTIME work (anira_inference_thread_create). The strategy is the inference threads'
-   * alone: how the driver thread waits for a result is the Hard contract's driver_wait
+   * REALTIME work (anira_inference_thread_create), and a NORMAL host thread's under a
+   * normal ANIRA_THREADS_SHARED. The strategy is the inference threads' alone: how the
+   * driver thread waits for a result is the Hard contract's driver_wait
    * (anira_contract_hard_set_driver_wait). A Hard latency counts its worst pickup once
    * per call (anira_plan_info.pickup_margin_ms). On WebAssembly BLOCKING becomes
    * SPIN_BACKOFF, with a Warning (an idle Wasm Worker parks on the core's wake word all
@@ -2227,12 +2230,15 @@ export class AniraBindings {
 
   /**
    * How an idle normal thread waits for work, anira's and a host thread's that serves
-   * NORMAL work alone (anira_inference_thread_create). Its own setting beside the
-   * realtime threads', since a submit may run on an audio thread: a host that keeps that
-   * thread out of the kernel chooses SPIN_BACKOFF for both groups. On WebAssembly
-   * BLOCKING becomes SPIN_BACKOFF, with a Warning. anira_context_create refuses it on a
-   * normal group set to ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own
-   * waits.
+   * NORMAL work alone (anira_inference_thread_create), and under a realtime
+   * ANIRA_THREADS_SHARED every host thread's, since the normal threads then run the
+   * REALTIME work. Its own setting beside the realtime threads', since a submit may run
+   * on an audio thread: a host that keeps that thread out of the kernel chooses
+   * SPIN_BACKOFF for both groups. On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a
+   * Warning. anira_context_create refuses it on a normal group set to
+   * ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits. Under the
+   * normal threads' ANIRA_THREADS_AUTO on WebAssembly, SHARED there, it is accepted and
+   * without effect, so one context file serves both targets.
    *
    * @param config The config.
    * @param wait BLOCKING (the default natively; a submit that finds a normal thread
@@ -5135,8 +5141,8 @@ export class AniraBindings {
   /**
    * Frees the core when nothing uses it: no context, no handler, no thread of anira's
    * thread groups, no user-driven inference thread and, on WebAssembly, no inference loop
-   * still running. Never blocks; the unload hook's call, after it stopped the pool (see
-   * anira_shutdown for an unload with an inference in flight).
+   * still running. Never blocks; the unload hook's call, after it stopped the thread
+   * groups (see anira_shutdown for an unload with an inference in flight).
    *
    * @returns Nonzero when the core was freed.
    * Thread: [main-thread]
@@ -7076,12 +7082,13 @@ export class AniraBindings {
    * call by the block the last anchored call moved. The submit: a call that submits
    * inferences to the inference threads (worker execution, a hybrid call's offered
    * chunks) wakes the threads asleep on the context's job queue once, for all of them,
-   * under the realtime threads' ANIRA_WAIT_BLOCKING (the default idle wait natively,
-   * anira_context_config_set_realtime_idle_wait): a system call on the driver thread
-   * while an inference thread sleeps there (on Apple platforms one semaphore_signal per
-   * thread woken), made outside RealtimeSanitizer's scope (the wake alone); under
-   * ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no
-   * system call. The wait: at a resolved driver_ratio of 0
+   * under ANIRA_WAIT_BLOCKING, the idle wait of the thread group that runs the handler's
+   * work (the default natively: anira_context_config_set_realtime_idle_wait;
+   * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED): a
+   * system call on the driver thread while an inference thread sleeps there (on Apple
+   * platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's
+   * scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread
+   * sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0
    * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
    * worker execution) the call never waits and reads no clock. Above 0, a call that
    * requests a Streamed output (shape[1] of out above 0) waits for its block from the
@@ -8201,8 +8208,8 @@ export class AniraBindings {
    * is imported and booted: a host that waits for the inferences of a prepared handler on
    * the main thread (an offline render, anira_handler_process_wait) first waits,
    * yielding, until this reaches anira_num_realtime_threads plus
-   * anira_num_normal_threads; natively the pool is inside its loops by the time
-   * anira_handler_prepare returns.
+   * anira_num_normal_threads; natively the thread groups are inside their loops by the
+   * time anira_handler_prepare returns.
    *
    * @returns The count.
    * Thread: [thread-safe] ANIRA_NONBLOCKING

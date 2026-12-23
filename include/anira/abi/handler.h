@@ -1533,13 +1533,14 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * slot fills zeros on a miss) and measure the driver ratio's wait of the other call by
  * the block the last anchored call moved. The submit: a call that submits inferences to
  * the inference threads (worker execution, a hybrid call's offered chunks) wakes the
- * threads asleep on the context's job queue once, for all of them, under the realtime
- * threads' ANIRA_WAIT_BLOCKING (the default idle wait natively,
- * anira_context_config_set_realtime_idle_wait): a system call on the driver thread while
- * an inference thread sleeps there (on Apple platforms one semaphore_signal per thread
- * woken), made outside RealtimeSanitizer's scope (the wake alone); under
- * ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no
- * system call. The wait: at a resolved driver_ratio of 0
+ * threads asleep on the context's job queue once, for all of them, under
+ * ANIRA_WAIT_BLOCKING, the idle wait of the thread group that runs the handler's work
+ * (the default natively: anira_context_config_set_realtime_idle_wait;
+ * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED): a
+ * system call on the driver thread while an inference thread sleeps there (on Apple
+ * platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's
+ * scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread
+ * sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0
  * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
  * worker execution) the call never waits and reads no clock. Above 0, a call that
  * requests a Streamed output (shape[1] of out above 0) waits for its block from the

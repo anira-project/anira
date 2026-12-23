@@ -119,6 +119,10 @@ public:
     /// The work the thread takes: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, ORed.
     uint32_t work_classes() const noexcept { return m_work_classes; }
 
+    /// How run_loop() waits while the queue is empty: the idle wait of the group whose work the
+    /// thread runs (Core::make_inference_thread).
+    anira_wait_strategy wait_strategy() const noexcept { return m_wait_strategy; }
+
     /// Whether the thread takes the queue's work, REALTIME work (every Hard handler's).
     bool takes_queue_work() const noexcept { return (m_work_classes & ANIRA_THREAD_REALTIME) != 0; }
 
