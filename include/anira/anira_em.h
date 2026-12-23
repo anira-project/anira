@@ -339,11 +339,11 @@ ANIRA_API void ANIRA_CALL anira_em_set_log_hook(anira_bool enable) ANIRA_NOEXCEP
  * globalThis[Symbol.for('anira.registry')] (the package's defineEngine and
  * defineProcessor), and awaits the registry's boot (the engines' async init) before the
  * loop. A module that fails to load, or a boot that fails (an engine's init), is
- * recorded (anira_em_inference_thread_boot_failure, which a prepare of a session on the
- * inference threads is refused with) and reported on the console, and the Worker runs
- * its loop without it. Like the wait strategy, the first context's module is the one in
- * effect for the process's pool; a later context naming another is warned about. Not
- * part of the context config's JSON.
+ * recorded (anira_em_inference_thread_boot_failure, which Context.ready() rejects with
+ * and a prepare of a session on the inference threads is refused with), not logged, and
+ * the Worker runs its loop without it. Like the wait strategy, the first context's
+ * module is the one in effect for the process's pool; a later context naming another is
+ * warned about. Not part of the context config's JSON.
  * @param config The config.
  * @param url The absolute URL of an ES module, copied; NULL or empty for none.
  * @param err Nullable.

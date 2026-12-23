@@ -61,8 +61,9 @@ std::array<char, k_failure_bytes> s_failure{};
 
 // Called back by the bootstrap when the worker's module failed to load or its registry's boot
 // failed, with the message in the record, before the entry: the first failure of the pool is
-// kept, and later ones are dropped. A cancelled worker records nothing (its pool stopped, and
-// nobody waits for it). Its cancel and this record race, and so do the clear of a stopped pool
+// kept, and later ones are dropped silently (nothing logs them: the first is what ready() and the
+// prepare hand back). A cancelled worker records nothing (its pool stopped, and nobody waits for
+// it). Its cancel and this record race, and so do the clear of a stopped pool
 // and this record: the word goes to k_failure_writing before the boot's state is looked at
 // again, all in one total order (seq_cst), so either this call sees the cancel and gives the
 // word back, or the clear, which comes after the cancel, sees the word taken and waits for it.
@@ -158,8 +159,10 @@ size_t round_up(size_t bytes, size_t align) {
 // the boot are asynchronous: the entry runs from a later task of the worker. A failed import or
 // boot writes its message into the record's buffer (`failure`, `failure_bytes`), calls `fail` with
 // the record (record_failure: the main thread reads it, Context.ready() rejects with it, a prepare
-// refuses with it), reports it on the console with the error's stack, and enters the loop all the
-// same: the stop and the reaper count on every worker that was not cancelled entering it.
+// refuses with it) and enters the loop all the same: the stop and the reaper count on every worker
+// that was not cancelled entering it. It logs nothing: the failure is handed back (ready(), the
+// prepare), and a call that hands a failure back stays quiet (logging.rst, "The rule"). A failure
+// that loses to the pool's first one, and a cancelled worker's, is dropped without a word.
 // `failed` renders the error as errorText() of web/src/errorText.ts does (an Error's message after
 // its name unless that is the plain Error, else String(e)), which this body cannot import: change
 // the two together.
@@ -184,7 +187,6 @@ EM_JS(void,
                   'the inference Worker module ' + (url || '(none)') + ' ' + what + ': ' + text;
               stringToUTF8(message, failure, failure_bytes);
               getWasmTableEntry(fail)(boot);
-              console.error('anira: ' + message, e);
           };
           // A template literal: Vite's dev server rewrites a dynamic import of a bare variable
           // into one through its client, which a worklet scope cannot load. Vite cannot analyse
