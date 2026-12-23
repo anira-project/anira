@@ -530,7 +530,8 @@ void Instance::bind(const Model& model,
         m_input_slots.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
         m_input_block_bytes.push_back(model.m_inputs[slot].template_elements() *
                                       tensor_run::dtype_size(model.m_inputs[slot].m_dtype));
-        rank = std::max(rank, model.m_inputs[slot].m_dims.size());
+        // Parenthesised: <comdef.h> brings windows.h's max macro in on MSVC.
+        rank = (std::max)(rank, model.m_inputs[slot].m_dims.size());
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         const std::string& name = out_names[outputs[slot].m_index];
