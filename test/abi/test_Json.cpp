@@ -616,6 +616,14 @@ TEST(AbiJsonContract, HardAndAsyncFiles) {
     EXPECT_EQ(async_contract->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
     anira_contract_destroy(async_contract);
 
+    // The bound itself is taken.
+    const char* bound_text = R"({"async": {"window_max": 9007199254740991}})";
+    ASSERT_EQ(anira_contract_from_json(bound_text, std::strlen(bound_text), &async_contract, &err),
+              ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, (int64_t{1} << 53) - 1);
+    anira_contract_destroy(async_contract);
+
     // The host's limit spells no limit as a spec window's maximum does; absent, none.
     for (const char* text : {R"({"async": {"window_max": "unbounded"}})", R"({"async": {}})"}) {
         ASSERT_EQ(anira_contract_from_json(text, std::strlen(text), &async_contract, &err),

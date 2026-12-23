@@ -1453,6 +1453,17 @@ TEST(AbiValidate, TheAnchorMayBeABufferTensorWithoutAHardContract) {
         EXPECT_EQ(window_of(spec), (Window{.m_values = {64, 4096, 0, 0, 0}, .m_derived = false}));
         EXPECT_EQ(spec.m_dims, (std::vector<int64_t>{ANIRA_DYNAMIC}));
     }
+    // Nor does it check a Streamed tensor's time ratio against the Buffer: no anchor hop is
+    // chosen, so a ratio no hop could satisfy is taken here (M3-C chooses the Async windows).
+    ModelConfig ratio_beside;
+    ratio_beside.add_model_path(k_custom, "model.custom");
+    ratio_beside.input(buffer_spec("whole", 64));
+    ratio_beside.output(flexible("out", 64, 64).time_ratio(1, 3));
+    ratio_beside.anchor("whole");
+    outcome = derive_structural(ratio_beside);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_derived.m_outputs[0].m_hop, 64)
+        << "a fixed window keeps its own hop; the ratio is not folded";
     outcome = derive(beside);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message,
