@@ -2504,9 +2504,17 @@ public:
     /// what the warm-up measured for the plan (measured_ms, median_ms) and what the processor's
     /// own before_inference and after_inference took of it (before_inference_ms,
     /// after_inference_ms, with hook_source, an anira_hook_source, saying where the two come
-    /// from), where its inferences run (execution, an anira_execution) and the pickup margin its
+    /// from), where its inferences run (execution, an anira_execution), the pickup margin its
     /// latency is sized with (pickup_margin_ms: an idle inference thread's worst pickup under the
-    /// pool's wait strategy for a worker or hybrid plan, 0 for an inline one).
+    /// pool's wait strategy for a worker or hybrid plan, 0 for an inline one) and the window
+    /// lengths the warm-up measured (measured_low_window, measured_mid_window,
+    /// measured_high_window, each the anchor's window, and measured_low_ms, measured_mid_ms,
+    /// measured_high_ms): for a flexible window the smallest legal window, the legal one nearest
+    /// the middle and the largest a call runs, from which every window's inference time is
+    /// estimated (the line through the two ends, or the parabola through all three where the
+    /// middle lies above that line beyond the warm-up's tolerance), and with it budget_ms (the
+    /// largest window's) and rt_factor (the worst window's); for a fixed window its one window as
+    /// both ends and no middle.
     std::vector<anira_plan_info> plans() const {
         return detail::enumerate<anira_plan_info>(
             [this](uint32_t* count, anira_plan_info* out) {

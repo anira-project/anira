@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -2050,6 +2051,18 @@ anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
     return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
 }
 
+// The measured points of a row (its six tail fields, anira_plan_info.measured_low_window and the
+// five beside it): the window lengths the warm-up measured and its figure at each (WarmupFigure::
+// m_points), all 0 without a measurement.
+void set_measured_points(anira_plan_info& info, const anira::MeasuredPoints& points) noexcept {
+    info.measured_low_window = points.m_low.m_window;
+    info.measured_mid_window = points.m_mid.m_window;
+    info.measured_high_window = points.m_high.m_window;
+    info.measured_low_ms = points.m_low.m_ms;
+    info.measured_mid_ms = points.m_mid.m_ms;
+    info.measured_high_ms = points.m_high.m_ms;
+}
+
 // The warm-up, hook and real-time fields of one plan row: what the pass measured, or the model's
 // figure an earlier prepare measured (`reused`; ANIRA_WARMUP_OUTCOME_REUSED, the stored
 // measurement's counts and times), nothing without either; what the processor's two inference
@@ -2076,6 +2089,7 @@ void set_real_time(anira_plan_info& info,
         info.before_inference_ms = 0.0;
         info.after_inference_ms = 0.0;
         info.hook_source = ANIRA_HOOK_SOURCE_NONE;
+        set_measured_points(info, anira::MeasuredPoints{});
         info.rt_factor = anira::LatencyCalculator::hop_periods(derived, hard, info.budget_ms);
         info.rt_verdict = ANIRA_RT_UNMEASURED;
         return;
@@ -2091,6 +2105,7 @@ void set_real_time(anira_plan_info& info,
     info.before_inference_ms = figure->m_before_inference_ms;
     info.after_inference_ms = figure->m_after_inference_ms;
     info.hook_source = static_cast<uint32_t>(hook_source);
+    set_measured_points(info, figure->m_points);
     info.rt_factor = anira::LatencyCalculator::hop_periods(derived, hard, figure->m_measured_ms);
     // Inline: the inline load against the driver ratio. Hybrid: the worse of a worker's verdict
     // of its k parallel inferences (rt_parallel) and the driver thread's share against the ratio.
@@ -2198,6 +2213,11 @@ void add_hook_estimate(PlanMeasurement& measurement, const HookEstimate& estimat
     figure.m_measured_ms += hooks_ms;
     figure.m_median_ms += hooks_ms;
     figure.m_fastest_ms += hooks_ms;
+    // Every inference of every measured window length runs the hooks: each point takes them too.
+    for (anira::MeasuredPoint* point :
+         {&figure.m_points.m_low, &figure.m_points.m_mid, &figure.m_points.m_high}) {
+        if (point->m_window != 0) { point->m_ms += hooks_ms; }
+    }
     figure.m_before_inference_ms = estimate.m_before_inference_ms;
     figure.m_after_inference_ms = estimate.m_after_inference_ms;
     measurement.m_hook_source = ANIRA_HOOK_SOURCE_ESTIMATED;

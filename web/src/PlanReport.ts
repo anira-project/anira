@@ -45,7 +45,9 @@ export type PlanInfo = {
   engineId: string | null
   /**
    * The per-inference budget of this plan, in milliseconds: what the warm-up pass measured for it
-   * under a measured budget, the contract's figure under an explicit one.
+   * under a measured budget, the contract's figure under an explicit one. For a flexible window,
+   * whose calls vary in length, under a measured budget the estimate at the largest window a call
+   * runs, `measuredHighMs`.
    */
   budgetMs: number
   /**
@@ -63,12 +65,16 @@ export type PlanInfo = {
    * browser exposes no memory kind), its slots `ANIRA_EDGE_UNKNOWN`.
    */
   memoryKind: number
-  /** The inferences the warm-up pass ran for this plan at this prepare; 0 without a pass. */
+  /**
+   * The inferences the warm-up pass ran for this plan at this prepare, for a flexible window every
+   * measured length's pass together; 0 without a pass.
+   */
   warmupIterations: number
   /**
    * The maximum of the pass's last four inference times in milliseconds, each timed on the
    * Worker that ran it (under inline execution on the page's main thread, which runs the pass
-   * inside `prepare`: its figure stands in for the audio worklet's); 0 without a pass.
+   * inside `prepare`: its figure stands in for the audio worklet's); for a flexible window the
+   * pass at the largest window a call runs (`measuredHighMs`); 0 without a pass.
    */
   measuredMs: number
   /** The median of the same times; 0 without a pass. */
@@ -82,7 +88,10 @@ export type PlanInfo = {
   rtParallel: number
   /**
    * The real-time factor: the plan's inference time (`measuredMs`, else `budgetMs`) over the
-   * anchor's hop period; the plan keeps up while `rtFactor / rtParallel` stays below 1.
+   * anchor's hop period; the plan keeps up while `rtFactor / rtParallel` stays below 1. For a
+   * flexible window the worst over the windows its calls run, each window's time estimated from
+   * the measured points (usually at the smallest window, where an inference's overhead weighs
+   * most).
    */
   rtFactor: number
   /**
@@ -141,6 +150,36 @@ export type PlanInfo = {
    * carries it, and a removed plan's row keeps what it said.
    */
   pickupMarginMs: number
+  /**
+   * The smallest window the warm-up measured, the anchor's window in anchor elements: for a
+   * flexible window, whose calls vary in length, the smallest legal window; for a fixed window its
+   * one window, which `measuredHighWindow` repeats; 0 without a measurement. Every window's
+   * inference time is estimated from the measured points: the line through the low and the high
+   * point, or where the middle point lies above it by more than the warm-up's stability tolerance
+   * (20 % of `measuredMidMs`) the parabola through all three, only inside [`measuredLowWindow`,
+   * `measuredHighWindow`]. The prepare's log says which.
+   */
+  measuredLowWindow: number
+  /**
+   * The middle window the warm-up measured: for a flexible window the legal window nearest the
+   * middle of the two ends; 0 for a fixed window, for a flexible one without a legal window
+   * between its ends, and without a measurement.
+   */
+  measuredMidWindow: number
+  /**
+   * The largest window the warm-up measured: for a flexible window the largest window a call runs,
+   * measured first; for a fixed window its one window; 0 without a measurement.
+   */
+  measuredHighWindow: number
+  /** What the warm-up measured at `measuredLowWindow`, in milliseconds; 0 without that point. */
+  measuredLowMs: number
+  /** What the warm-up measured at `measuredMidWindow`, in milliseconds; 0 without that point. */
+  measuredMidMs: number
+  /**
+   * What the warm-up measured at `measuredHighWindow`, in milliseconds: `measuredMs`; 0 without a
+   * measurement.
+   */
+  measuredHighMs: number
 }
 
 /** One slot of a plan (`anira_plan_slot`): the edge its tensor takes into the engine. */
@@ -214,12 +253,14 @@ export type PlanExtension = {
 // double of anira_plan_info at 24, its memory_kind in the tail at 44, the warm-up and
 // real-time fields behind it (the doubles at 56, 64 and 80), the state at 96 (behind
 // reserved2 at 92, with reserved3 at 100) and the hook fields behind that (the two doubles at
-// 104 and 112, their source at 120, the execution at 124; the pickup margin's double at 128 ends
-// the record), the two int64_t of anira_plan_slot's tail at 64 and 72. The rows are enumerated
+// 104 and 112, their source at 120, the execution at 124, the pickup margin's double at 128) and
+// the measured points behind them (three int64_t windows at 136, 144 and 152, their three
+// doubles at 160, 168 and 176, which end the record), the two int64_t of anira_plan_slot's tail at
+// 64 and 72. The rows are enumerated
 // at these strides (the entries take the caller's element size and write the fields the stride
 // covers).
 const PLAN_INFO = {
-  size: 136,
+  size: 184,
   variant: 4,
   engine: 8,
   provider: 12,
@@ -243,6 +284,12 @@ const PLAN_INFO_TAIL = {
   hookSource: 120,
   execution: 124,
   pickupMarginMs: 128,
+  measuredLowWindow: 136,
+  measuredMidWindow: 144,
+  measuredHighWindow: 152,
+  measuredLowMs: 160,
+  measuredMidMs: 168,
+  measuredHighMs: 176,
 }
 const PLAN_SLOT = {
   size: 80,
@@ -327,6 +374,8 @@ export class PlanReport {
    * (`ANIRA_PLAN_READY` for every plan that runs). A prepare numbers the plans anew.
    */
   plans(): PlanInfo[] {
+    const i64 = (m: AniraBindings['module'], row: number, offset: number) =>
+      Number(heap(m).HEAP64[(row + offset) >>> 3])
     return this.rows(
       PLAN_INFO.size,
       (count, out) =>
@@ -354,6 +403,12 @@ export class PlanReport {
         hookSource: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.hookSource) >>> 2],
         execution: heap(m).HEAPU32[(row + PLAN_INFO_TAIL.execution) >>> 2],
         pickupMarginMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.pickupMarginMs) >>> 3],
+        measuredLowWindow: i64(m, row, PLAN_INFO_TAIL.measuredLowWindow),
+        measuredMidWindow: i64(m, row, PLAN_INFO_TAIL.measuredMidWindow),
+        measuredHighWindow: i64(m, row, PLAN_INFO_TAIL.measuredHighWindow),
+        measuredLowMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.measuredLowMs) >>> 3],
+        measuredMidMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.measuredMidMs) >>> 3],
+        measuredHighMs: heap(m).HEAPF64[(row + PLAN_INFO_TAIL.measuredHighMs) >>> 3],
       })
     )
   }

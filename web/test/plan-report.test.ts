@@ -193,7 +193,7 @@ test('a slot row reads the mover beside the class and the window in its tail, at
   assert.equal(row.hop, 2048)
 })
 
-test('a plan row reads the memory kind, the state, the hook times, the execution and the pickup margin in its tail, at the wasm32 offsets of anira_plan_info', () => {
+test('a plan row reads the memory kind, the state, the hook times, the execution, the pickup margin and the measured points in its tail, at the wasm32 offsets of anira_plan_info', () => {
   const buffer = new ArrayBuffer(65536)
   const u32 = new Uint32Array(buffer)
   let next = 1024
@@ -201,6 +201,7 @@ test('a plan row reads the memory kind, the state, the hook times, the execution
     HEAPU8: new Uint8Array(buffer),
     HEAPU32: u32,
     HEAPF64: new Float64Array(buffer),
+    HEAP64: new BigInt64Array(buffer),
     _malloc: (bytes: number) => {
       const at = next
       next += (bytes + 15) & ~15
@@ -240,14 +241,27 @@ test('a plan row reads the memory kind, the state, the hook times, the execution
       u32[(out + 88) >>> 2] = anira_rt_verdict.ANIRA_RT_COMFORTABLE
       // The hook fields behind the state: the two times at 104 and 112, their source at 120,
       // behind reserved3 at 100, which a reader one word off would see; the execution at 124,
-      // then the pickup margin's double at 128 ends the record, the next row's struct_size
-      // right behind it.
+      // then the pickup margin's double at 128, and behind it the measured points: three
+      // int64_t windows at 136, 144 and 152 and their doubles at 160, 168 and 176, which end
+      // the record, the next row's struct_size right behind it. The first row a fixed window's
+      // one point (no middle), the second a flexible window's three.
       u32[(out + 100) >>> 2] = 0xdead
       f64[(out + 104) >>> 3] = 0.804
       f64[(out + 112) >>> 3] = 0.203
       u32[(out + 120) >>> 2] = anira_hook_source.ANIRA_HOOK_SOURCE_MEASURED
       u32[(out + 124) >>> 2] = anira_execution.ANIRA_EXECUTION_INLINE
       f64[(out + 128) >>> 3] = 0
+      const i64 = new BigInt64Array(buffer)
+      i64[(out + 136) >>> 3] = 512n
+      i64[(out + 152) >>> 3] = 512n
+      f64[(out + 160) >>> 3] = 1.842
+      f64[(out + 176) >>> 3] = 1.842
+      i64[(second + 136) >>> 3] = 64n
+      i64[(second + 144) >>> 3] = 2080n
+      i64[(second + 152) >>> 3] = 4096n
+      f64[(second + 160) >>> 3] = 0.125
+      f64[(second + 168) >>> 3] = 1.5
+      f64[(second + 176) >>> 3] = 2.25
       f64[(second + 104) >>> 3] = 0.75
       f64[(second + 112) >>> 3] = 0.25
       u32[(second + 120) >>> 2] = anira_hook_source.ANIRA_HOOK_SOURCE_ESTIMATED
@@ -257,7 +271,7 @@ test('a plan row reads the memory kind, the state, the hook times, the execution
     },
   } as unknown as AniraBindings
   const [plan, removed] = new PlanReport(abi, 1024).plans()
-  assert.deepEqual(strides, [136, 136], 'the caller passes its sizeof as the stride')
+  assert.deepEqual(strides, [184, 184], 'the caller passes its sizeof as the stride')
   assert.equal(plan.state, anira_plan_state.ANIRA_PLAN_READY)
   assert.equal(removed.variant, 1, 'the second row starts one stride behind the first')
   assert.equal(removed.state, anira_plan_state.ANIRA_PLAN_REMOVED)
@@ -279,4 +293,17 @@ test('a plan row reads the memory kind, the state, the hook times, the execution
   assert.equal(removed.execution, anira_execution.ANIRA_EXECUTION_WORKER)
   assert.equal(plan.pickupMarginMs, 0, 'an inline plan picks up nothing')
   assert.equal(removed.pickupMarginMs, 0.1)
+  // A fixed window's one point, both ends, no middle; a flexible window's three.
+  assert.equal(plan.measuredLowWindow, 512)
+  assert.equal(plan.measuredMidWindow, 0)
+  assert.equal(plan.measuredHighWindow, 512)
+  assert.equal(plan.measuredLowMs, 1.842)
+  assert.equal(plan.measuredMidMs, 0)
+  assert.equal(plan.measuredHighMs, 1.842)
+  assert.equal(removed.measuredLowWindow, 64)
+  assert.equal(removed.measuredMidWindow, 2080)
+  assert.equal(removed.measuredHighWindow, 4096)
+  assert.equal(removed.measuredLowMs, 0.125)
+  assert.equal(removed.measuredMidMs, 1.5)
+  assert.equal(removed.measuredHighMs, 2.25)
 })

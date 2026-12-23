@@ -292,7 +292,17 @@ typedef struct anira_plan_ext {
  * inference hooks took of it, and the real-time fields (rt_factor, rt_parallel,
  * rt_verdict) whether the plan keeps up on this machine, an estimate at prepare;
  * pickup_margin_ms is the pickup margin the latency is sized with beside the budget. The
- * rows are read at any time after the prepare.
+ * measured points (measured_low_window, measured_mid_window, measured_high_window and
+ * their times) are the window lengths the warm-up measured, from which every window's
+ * inference time is estimated: for a flexible window, whose calls vary in length, an
+ * inference of the anchor's window L takes T_est(L) = max(line(L), parabola(L)), the
+ * line through the low and the high point, the parabola through all three, which counts
+ * only where the middle point lies above the line by more than the warm-up's stability
+ * tolerance (20 % of measured_mid_ms, at least one clock step), evaluated only inside
+ * [measured_low_window, measured_high_window], never extrapolated; a fixed window's one
+ * window is one point. The estimate's coefficients are not in the row: they follow from
+ * the points, and the prepare's Info record per plan says which estimate it is and why.
+ * The rows are read at any time after the prepare.
  */
 typedef struct anira_plan_info {
     uint32_t struct_size;  /**< sizeof(anira_plan_info) of the caller's header. */
@@ -320,7 +330,10 @@ typedef struct anira_plan_info {
     /**
      * The per-inference budget of this plan in milliseconds: its warm-up figure under a
      * MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's
-     * figure under an EXPLICIT one.
+     * figure under an EXPLICIT one. For a flexible window, whose calls vary in length, under a
+     * MEASURED budget the estimate at the largest window a call runs, measured_high_ms (the
+     * line's value there); the session is sized for the largest the estimate gives any window a
+     * call runs, which is that unless the curve peaks between the ends.
      */
     double budget_ms;
     /**
@@ -348,8 +361,10 @@ typedef struct anira_plan_info {
     uint32_t memory_kind;
     /**
      * The inferences the warm-up pass ran for this plan at this prepare (those of the stored
-     * measurement under ANIRA_WARMUP_OUTCOME_REUSED); 0 without a pass. A tail field: a caller
-     * whose header ends before it gets its rows without it.
+     * measurement under ANIRA_WARMUP_OUTCOME_REUSED), for a flexible window every pass's
+     * together (one per measured window length, each under the contract's warm-up rule); 0
+     * without a pass. A tail field: a caller whose header ends before it gets its rows without
+     * it.
      */
     uint32_t warmup_iterations;
     /**
@@ -357,12 +372,14 @@ typedef struct anira_plan_info {
      * inference times (of all of them below four), each timed on the inference thread that ran
      * it (the declared state's feed and capture, the processor's before_inference and
      * after_inference, the engine call), never below one clock step; under an explicit budget
-     * the observation beside the declared figure; 0 without a pass. What the processor's two
-     * hooks took of it is in before_inference_ms and after_inference_ms. For a plan
-     * anira_handler_add_variant brought, whose pass does not call the processor, it is the
-     * engine's pass plus the two hook times the row reports as an estimate (hook_source
-     * ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header ends before it gets its
-     * rows without it.
+     * the observation beside the declared figure; 0 without a pass. For a flexible window the
+     * figure of the pass at the largest window a call runs (measured_high_ms), as median_ms,
+     * the hook fields and, of a pass that did not settle, the times its Warning names are that
+     * pass's. What the processor's two hooks took of it is in before_inference_ms and
+     * after_inference_ms. For a plan anira_handler_add_variant brought, whose pass does not
+     * call the processor, it is the engine's pass plus the two hook times the row reports as an
+     * estimate (hook_source ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header
+     * ends before it gets its rows without it.
      */
     double measured_ms;
     /**
@@ -392,9 +409,13 @@ typedef struct anira_plan_info {
     /**
      * The real-time factor: the plan's inference time over the anchor's hop period (T *
      * host_rate / (1000 * hop), the latency model's kappa), T being measured_ms, or budget_ms
-     * without a measurement (ANIRA_RT_UNMEASURED). 1.0 is an inference as long as the audio it
-     * produces; the plan keeps up while rt_factor / rt_parallel stays below 1. A tail field: a
-     * caller whose header ends before it gets its rows without it.
+     * without a measurement (ANIRA_RT_UNMEASURED). For a flexible window, whose calls vary in
+     * length, the worst over the windows they run: the largest T_est(L) * host_rate / (1000 *
+     * h) over the legal anchor hops h, L the anchor's window at h and T_est the estimate
+     * through the measured points (budget_ms for every window without a measurement), usually
+     * at the smallest window, where an inference's overhead weighs most. 1.0 is an inference as
+     * long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays
+     * below 1. A tail field: a caller whose header ends before it gets its rows without it.
      */
     double rt_factor;
     /**
@@ -469,11 +490,58 @@ typedef struct anira_plan_info {
      * said. A tail field: a caller whose header ends before it gets its rows without it.
      */
     double pickup_margin_ms;
+    /**
+     * The smallest window the warm-up measured, the anchor's window in anchor elements: for a
+     * flexible window, whose calls vary in length, the smallest legal window; for a fixed
+     * window its one window, which measured_high_window repeats; 0 without a measurement (no
+     * pass and no stored figure: ANIRA_RT_UNMEASURED). A reused figure
+     * (ANIRA_WARMUP_OUTCOME_REUSED) brings the points it was measured with. A tail field: a
+     * caller whose header ends before it gets its rows without it.
+     */
+    int64_t measured_low_window;
+    /**
+     * The middle window the warm-up measured, the anchor's window in anchor elements: for a
+     * flexible window the legal window nearest the middle of measured_low_window and
+     * measured_high_window (the lower of two equally near), the point that decides between the
+     * line and the curve; 0 for a fixed window, for a flexible one with no legal window between
+     * its two ends, and without a measurement. A tail field: a caller whose header ends before
+     * it gets its rows without it.
+     */
+    int64_t measured_mid_window;
+    /**
+     * The largest window the warm-up measured, the anchor's window in anchor elements: for a
+     * flexible window the largest window a call runs (fewer anchor elements than the smallest
+     * legal window may wait beside a block of host_block_max), measured first, which primes the
+     * engine's memory for the largest; for a fixed window its one window; 0 without a
+     * measurement. A tail field: a caller whose header ends before it gets its rows without it.
+     */
+    int64_t measured_high_window;
+    /**
+     * What the warm-up measured at measured_low_window, in milliseconds: the figure of that
+     * window's pass, the maximum of its last four inference times, as measured_ms is of the
+     * largest window's (for a plan anira_handler_add_variant brought, with the hooks' estimate
+     * added, hook_source ANIRA_HOOK_SOURCE_ESTIMATED); 0 without a measurement. A tail field: a
+     * caller whose header ends before it gets its rows without it.
+     */
+    double measured_low_ms;
+    /**
+     * What the warm-up measured at measured_mid_window, in milliseconds, as measured_low_ms; 0
+     * without that point. The estimate is the curve where it lies above the line through the
+     * two ends by more than 20 % of itself (at least one clock step). A tail field: a caller
+     * whose header ends before it gets its rows without it.
+     */
+    double measured_mid_ms;
+    /**
+     * What the warm-up measured at measured_high_window, in milliseconds, as measured_low_ms:
+     * measured_ms, and under a MEASURED budget budget_ms; 0 without a measurement. A tail
+     * field: a caller whose header ends before it gets its rows without it.
+     */
+    double measured_high_ms;
 } anira_plan_info;
 /**
  * @brief No plan.
  */
-#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0)
+#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0, 0, 0, 0, 0.0, 0.0, 0.0)
 
 /**
  * @brief The variant of an anira_plan_query that matches every variant (0 is a variant: the

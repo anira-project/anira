@@ -1286,7 +1286,7 @@
           "kind": "enum",
           "name": "anira_rt_verdict",
           "terminator": "ANIRA_RT_VERDICT_FORCE32",
-          "doc": "Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict), from its real-time factor over the inferences that run at once: under worker execution the load, rt_factor / rt_parallel, the share of the session's parallel capacity one hop's inference takes, and so under hybrid execution with rt_parallel k, the driver thread beside the shared slots, where the verdict is the worse of that and the driver thread's share (the largest share of a host block's period its ceil(c / k) inferences of a call of c hops, or where the calls vary in length of c windows, at the figure and an idle inference thread's worst pickup, once per call, take, over the blocks the inline load counts) against the resolved driver_ratio, as the inline load is; under inline execution the inline load, the largest share of a host block's period the inferences that block completes take on the driver thread, over every block of the contract's range (rt_factor * max over the blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a range's two ends as they are and every multiple of its quantum between them, the blocks the worker latency counts, the quantum host_block_quantum or, without one, one anchor element, or host_block_min where that is smaller; rt_factor * ceil(rho) / rho for a fixed block of rho hops, and for a range from 1 sample the inference time over one sample's period; where the calls vary in length, a flexible window, a block's inferences are its call's windows, at most r of a block of b, each at the figure: rt_factor * max over the blocks b of r * R / b, R the smallest anchor hop, which may be below rt_factor), against the resolved driver_ratio. An estimate at prepare, measured under that moment's load: below the limit a likelihood, above it a certainty. anira owns the thresholds, so every host applies the same rule; an offline render, which does not run against the clock, is never gated by it.",
+          "doc": "Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict), from its real-time factor over the inferences that run at once: under worker execution the load, rt_factor / rt_parallel, the share of the session's parallel capacity one hop's inference takes, and so under hybrid execution with rt_parallel k, the driver thread beside the shared slots, where the verdict is the worse of that and the driver thread's share (the largest share of a host block's period its ceil(c / k) inferences of a call of c hops, or where the calls vary in length of c windows, each at most the largest the estimate gives a window the call can run, and an idle inference thread's worst pickup, once per call, take, over the blocks the inline load counts) against the resolved driver_ratio, as the inline load is; under inline execution the inline load, the largest share of a host block's period the inferences that block completes take on the driver thread, over every block of the contract's range (rt_factor * max over the blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a range's two ends as they are and every multiple of its quantum between them, the blocks the worker latency counts, the quantum host_block_quantum or, without one, one anchor element, or host_block_min where that is smaller; rt_factor * ceil(rho) / rho for a fixed block of rho hops, and for a range from 1 sample the inference time over one sample's period; where the calls vary in length, a flexible window, a block's inferences are its call's windows, each at its own length's estimate (the line or the curve through the row's measured points, anira_plan_info.measured_low_window and the five beside it): the largest sum of the estimates over the windows a call forms from at most window_min - 1 + b anchor elements, over the block's period, which a call of short windows keeps below the largest window's time), against the resolved driver_ratio. An estimate at prepare, measured under that moment's load: below the limit a likelihood, above it a certainty. anira owns the thresholds, so every host applies the same rule; an offline render, which does not run against the clock, is never gated by it.",
           "values": [
             {
               "name": "ANIRA_RT_UNMEASURED",
@@ -9652,7 +9652,7 @@
           "name": "anira_plan_info",
           "tier": 2,
           "struct_id": "ANIRA_STRUCT_PLAN_INFO",
-          "doc": "One plan of the report, addressed by its dense index: the variant it runs, the backend it runs on and its budget. Tier 2, struct_size first; enumerated by anira_plan_report_plans at the caller's stride. budget_ms is the budget of this one plan: under a MEASURED budget what the warm-up pass measured for it, under an EXPLICIT one the contract's figure; the Hard promise is the worst case across every plan, the session sized for the largest. The warm-up fields (warmup_iterations, warmup_outcome, measured_ms, median_ms) say what the pass measured, the hook fields (before_inference_ms, after_inference_ms, hook_source) what the processor's two inference hooks took of it, and the real-time fields (rt_factor, rt_parallel, rt_verdict) whether the plan keeps up on this machine, an estimate at prepare; pickup_margin_ms is the pickup margin the latency is sized with beside the budget. The rows are read at any time after the prepare.",
+          "doc": "One plan of the report, addressed by its dense index: the variant it runs, the backend it runs on and its budget. Tier 2, struct_size first; enumerated by anira_plan_report_plans at the caller's stride. budget_ms is the budget of this one plan: under a MEASURED budget what the warm-up pass measured for it, under an EXPLICIT one the contract's figure; the Hard promise is the worst case across every plan, the session sized for the largest. The warm-up fields (warmup_iterations, warmup_outcome, measured_ms, median_ms) say what the pass measured, the hook fields (before_inference_ms, after_inference_ms, hook_source) what the processor's two inference hooks took of it, and the real-time fields (rt_factor, rt_parallel, rt_verdict) whether the plan keeps up on this machine, an estimate at prepare; pickup_margin_ms is the pickup margin the latency is sized with beside the budget. The measured points (measured_low_window, measured_mid_window, measured_high_window and their times) are the window lengths the warm-up measured, from which every window's inference time is estimated: for a flexible window, whose calls vary in length, an inference of the anchor's window L takes T_est(L) = max(line(L), parabola(L)), the line through the low and the high point, the parabola through all three, which counts only where the middle point lies above the line by more than the warm-up's stability tolerance (20 % of measured_mid_ms, at least one clock step), evaluated only inside [measured_low_window, measured_high_window], never extrapolated; a fixed window's one window is one point. The estimate's coefficients are not in the row: they follow from the points, and the prepare's Info record per plan says which estimate it is and why. The rows are read at any time after the prepare.",
           "fields": [
             {
               "name": "struct_size",
@@ -9682,7 +9682,7 @@
             {
               "name": "budget_ms",
               "type": "double",
-              "doc": "The per-inference budget of this plan in milliseconds: its warm-up figure under a MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's figure under an EXPLICIT one."
+              "doc": "The per-inference budget of this plan in milliseconds: its warm-up figure under a MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's figure under an EXPLICIT one. For a flexible window, whose calls vary in length, under a MEASURED budget the estimate at the largest window a call runs, measured_high_ms (the line's value there); the session is sized for the largest the estimate gives any window a call runs, which is that unless the curve peaks between the ends."
             },
             {
               "name": "engine_flags",
@@ -9707,12 +9707,12 @@
             {
               "name": "warmup_iterations",
               "type": "uint32_t",
-              "doc": "The inferences the warm-up pass ran for this plan at this prepare (those of the stored measurement under ANIRA_WARMUP_OUTCOME_REUSED); 0 without a pass. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The inferences the warm-up pass ran for this plan at this prepare (those of the stored measurement under ANIRA_WARMUP_OUTCOME_REUSED), for a flexible window every pass's together (one per measured window length, each under the contract's warm-up rule); 0 without a pass. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "measured_ms",
               "type": "double",
-              "doc": "What the pass measured for this plan, in milliseconds: the maximum of its last four inference times (of all of them below four), each timed on the inference thread that ran it (the declared state's feed and capture, the processor's before_inference and after_inference, the engine call), never below one clock step; under an explicit budget the observation beside the declared figure; 0 without a pass. What the processor's two hooks took of it is in before_inference_ms and after_inference_ms. For a plan anira_handler_add_variant brought, whose pass does not call the processor, it is the engine's pass plus the two hook times the row reports as an estimate (hook_source ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "What the pass measured for this plan, in milliseconds: the maximum of its last four inference times (of all of them below four), each timed on the inference thread that ran it (the declared state's feed and capture, the processor's before_inference and after_inference, the engine call), never below one clock step; under an explicit budget the observation beside the declared figure; 0 without a pass. For a flexible window the figure of the pass at the largest window a call runs (measured_high_ms), as median_ms, the hook fields and, of a pass that did not settle, the times its Warning names are that pass's. What the processor's two hooks took of it is in before_inference_ms and after_inference_ms. For a plan anira_handler_add_variant brought, whose pass does not call the processor, it is the engine's pass plus the two hook times the row reports as an estimate (hook_source ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "median_ms",
@@ -9732,7 +9732,7 @@
             {
               "name": "rt_factor",
               "type": "double",
-              "doc": "The real-time factor: the plan's inference time over the anchor's hop period (T * host_rate / (1000 * hop), the latency model's kappa), T being measured_ms, or budget_ms without a measurement (ANIRA_RT_UNMEASURED). 1.0 is an inference as long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays below 1. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The real-time factor: the plan's inference time over the anchor's hop period (T * host_rate / (1000 * hop), the latency model's kappa), T being measured_ms, or budget_ms without a measurement (ANIRA_RT_UNMEASURED). For a flexible window, whose calls vary in length, the worst over the windows they run: the largest T_est(L) * host_rate / (1000 * h) over the legal anchor hops h, L the anchor's window at h and T_est the estimate through the measured points (budget_ms for every window without a measurement), usually at the smallest window, where an inference's overhead weighs most. 1.0 is an inference as long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays below 1. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "rt_verdict",
@@ -9778,11 +9778,41 @@
               "name": "pickup_margin_ms",
               "type": "double",
               "doc": "The pickup margin the plan's latency is sized with, in milliseconds: under ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the plan's inferences, an idle inference thread's worst pickup under the pool's wait strategy (the core's first context's, anira_context_config_set_threads), which the latency counts once per call as a delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's share. The handler's, the same in every row of a report; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."
+            },
+            {
+              "name": "measured_low_window",
+              "type": "int64_t",
+              "doc": "The smallest window the warm-up measured, the anchor's window in anchor elements: for a flexible window, whose calls vary in length, the smallest legal window; for a fixed window its one window, which measured_high_window repeats; 0 without a measurement (no pass and no stored figure: ANIRA_RT_UNMEASURED). A reused figure (ANIRA_WARMUP_OUTCOME_REUSED) brings the points it was measured with. A tail field: a caller whose header ends before it gets its rows without it."
+            },
+            {
+              "name": "measured_mid_window",
+              "type": "int64_t",
+              "doc": "The middle window the warm-up measured, the anchor's window in anchor elements: for a flexible window the legal window nearest the middle of measured_low_window and measured_high_window (the lower of two equally near), the point that decides between the line and the curve; 0 for a fixed window, for a flexible one with no legal window between its two ends, and without a measurement. A tail field: a caller whose header ends before it gets its rows without it."
+            },
+            {
+              "name": "measured_high_window",
+              "type": "int64_t",
+              "doc": "The largest window the warm-up measured, the anchor's window in anchor elements: for a flexible window the largest window a call runs (fewer anchor elements than the smallest legal window may wait beside a block of host_block_max), measured first, which primes the engine's memory for the largest; for a fixed window its one window; 0 without a measurement. A tail field: a caller whose header ends before it gets its rows without it."
+            },
+            {
+              "name": "measured_low_ms",
+              "type": "double",
+              "doc": "What the warm-up measured at measured_low_window, in milliseconds: the figure of that window's pass, the maximum of its last four inference times, as measured_ms is of the largest window's (for a plan anira_handler_add_variant brought, with the hooks' estimate added, hook_source ANIRA_HOOK_SOURCE_ESTIMATED); 0 without a measurement. A tail field: a caller whose header ends before it gets its rows without it."
+            },
+            {
+              "name": "measured_mid_ms",
+              "type": "double",
+              "doc": "What the warm-up measured at measured_mid_window, in milliseconds, as measured_low_ms; 0 without that point. The estimate is the curve where it lies above the line through the two ends by more than 20 % of itself (at least one clock step). A tail field: a caller whose header ends before it gets its rows without it."
+            },
+            {
+              "name": "measured_high_ms",
+              "type": "double",
+              "doc": "What the warm-up measured at measured_high_window, in milliseconds, as measured_low_ms: measured_ms, and under a MEASURED budget budget_ms; 0 without a measurement. A tail field: a caller whose header ends before it gets its rows without it."
             }
           ],
           "init": {
             "name": "ANIRA_PLAN_INFO_INIT",
-            "value": "sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0",
+            "value": "sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0, 0, 0, 0, 0.0, 0.0, 0.0",
             "doc": "No plan."
           }
         },
