@@ -55,11 +55,13 @@ const retryDelay = (
  * its way (the request or the body read throws: a network error, a body shorter than its
  * Content-Length) or with a status a server answers for a passing condition (408, 429, 5xx) is
  * made again, 4 attempts in all, 0.5, 1 and 2 s apart (`DOWNLOAD_RETRY_DELAYS_MS`); any other
- * status (a 404) is final at once. Each retry is one warning through `log.warn`: `logWarning(abi)`, a
- * Warning record through anira's log (the host's sinks, `anira.setLogSink`, the platform sink
- * unless a context's ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK holds it off), never a console call of
- * its own. After the last attempt it throws an Error naming the URL, the number of attempts and
- * the last cause (its `cause`). `log.label` starts every message ("anira", "onnxruntime-web").
+ * status (a 404) is final at once. Each retry is one warning through `log.warn`, never a console
+ * call of its own: `logWarning(abi)` writes a Warning record through anira's log, which a
+ * download on the main thread reports through the page's sink (`anira.setLogSink`, else the
+ * console), and one inside an inference Worker on that Worker's console, or through the sink its
+ * module sets with `scopeRegistry().logSink`. After the last attempt it throws an Error naming
+ * the URL, the number of attempts and the last cause (its `cause`). `log.label` starts every
+ * message ("anira", "onnxruntime-web").
  */
 export const download = async (
   url: string | URL,
