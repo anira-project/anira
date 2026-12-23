@@ -3041,14 +3041,13 @@ TEST(VariantSet, ARemovalBesideAnInlineStreamWaitsForTheRunningCallAlone) {
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
-// An add beside a stream whose inline execution ANIRA_EXECUTION_AUTO chose keeps the execution,
-// and names in one record per add every plan it brings that auto would not have chosen inline
-// for, with what it lacks: the real-time promise of its engine (the second engine sets no flag;
-// the add also writes #266's record of where such a plan's calls run), an inline load not below
-// the driver ratio (a model that sleeps 1.2 hop periods: above 1 whatever the machine), both at
-// once, and two plans of one variant in one record. A promised plan that fits is named nowhere.
-// The stream plays through every add.
-TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
+namespace {
+
+/// The case of AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose, with the calls of
+/// the second engine's two plans (plan 2 and plan 6, the ones named for their engine alone)
+/// busy-waiting `unpromised_busy_us` first: 0 there, 0.6 hop periods in
+/// AnAutoInlineAddNamesAPlansMissingPromiseWhateverItsLoad.
+void expect_auto_inline_add_records(int unpromised_busy_us) {
     ASSERT_TRUE(anira_test::fresh_core());
     const auto hop = static_cast<int64_t>(k_hop);
     const anira::ModelConfig one = gain_model("1");
@@ -3067,6 +3066,8 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
     rig.m_engine.m_sleep_us.at(8).store(12'000);
     rig.m_second.m_sleep_us.at(16).store(12'000);
     rig.m_engine.m_sleep_us.at(32).store(12'000);
+    rig.m_second.m_busy_us.at(4).store(unpromised_busy_us);
+    rig.m_second.m_busy_us.at(64).store(unpromised_busy_us);
     ASSERT_EQ(rig.prepare(auto_contract()), ANIRA_OK) << rig.m_message;
     ASSERT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE) << "auto chose worker";
     EXPECT_EQ(anira_handler_get_driver_ratio(rig.h()), 0.5);
@@ -3077,14 +3078,22 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
     EXPECT_EQ(fits.m_auto, "") << "a promised plan that fits";
     EXPECT_EQ(fits.m_unpromised, 0U);
 
+    // A plan on the second engine is named for the promise its engine lacks, whatever its own
+    // inline load: what the warm-up measured may name it for its load too (a fast plan's pass on
+    // a loaded machine, or the busy wait), so the promise clause is matched alone, and the
+    // record's end on its own.
     const std::string second(k_second_engine);
     const std::string first(k_engine);
+    const std::string promise_clause =
+        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE";
+    const std::string load_clause =
+        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an inline load of ";
     const AddRecords promise = add_records(rig, collector, unpromised);
-    expect_contains(promise.m_auto,
-                    "for its plan: plan 2 (" + second +
-                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next "
-                        "prepare resolves the "
-                        "execution again");
+    expect_contains(promise.m_auto, "for its plan: plan 2 (" + second + promise_clause);
+    expect_contains(promise.m_auto, "; the next prepare resolves the execution again");
+    if (unpromised_busy_us > 0) {
+        expect_contains(promise.m_auto, "for its plan: plan 2 (" + second + load_clause);
+    }
     EXPECT_EQ(promise.m_unpromised, 1U) << "where its calls run, #266's record";
 
     const AddRecords load = add_records(rig, collector, slow);
@@ -3095,18 +3104,16 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
     EXPECT_EQ(load.m_unpromised, 0U);
 
     const AddRecords combined = add_records(rig, collector, both);
-    expect_contains(combined.m_auto,
-                    "for its plan: plan 4 (" + second +
-                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, and an "
-                        "inline load of ");
+    expect_contains(combined.m_auto, "for its plan: plan 4 (" + second + load_clause);
     EXPECT_EQ(combined.m_unpromised, 1U);
 
     const AddRecords two = add_records(rig, collector, two_plans);
     expect_contains(two.m_auto, "for its plans: plan 5 (" + first + "): an inline load of ");
-    expect_contains(two.m_auto,
-                    "; plan 6 (" + second +
-                        "): runs on an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE; the next "
-                        "prepare resolves");
+    expect_contains(two.m_auto, "; plan 6 (" + second + promise_clause);
+    expect_contains(two.m_auto, "; the next prepare resolves the execution again");
+    if (unpromised_busy_us > 0) {
+        expect_contains(two.m_auto, "; plan 6 (" + second + load_clause);
+    }
     EXPECT_EQ(two.m_unpromised, 1U);
 
     driver.stop();
@@ -3121,6 +3128,28 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
         EXPECT_EQ(row.execution, static_cast<uint32_t>(ANIRA_EXECUTION_INLINE));
     }
     EXPECT_EQ(rows[3].rt_verdict, static_cast<uint32_t>(ANIRA_RT_NOT_REALTIME));
+}
+
+}  // namespace
+
+// An add beside a stream whose inline execution ANIRA_EXECUTION_AUTO chose keeps the execution,
+// and names in one record per add every plan it brings that auto would not have chosen inline
+// for, with what it lacks: the real-time promise of its engine (the second engine sets no flag;
+// the add also writes #266's record of where such a plan's calls run), an inline load not below
+// the driver ratio (a model that sleeps 1.2 hop periods: above 1 whatever the machine), both at
+// once, and two plans of one variant in one record. A promised plan that fits is named nowhere.
+// The stream plays through every add.
+TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
+    expect_auto_inline_add_records(0);
+}
+
+// A plan named for the promise its engine lacks is named for it whatever its load: with the
+// second engine's calls busy-waiting 0.6 hop periods (an inline load above the driver ratio 0.5
+// whatever the machine), plans 2 and 6 are named for their engine and their load at once, and
+// the case above holds as it is. A fast plan's warm-up on a loaded machine does the same (plan 6
+// measured an inline load of 0.52 once), which a record matched up to its end failed on.
+TEST(VariantSet, AnAutoInlineAddNamesAPlansMissingPromiseWhateverItsLoad) {
+    expect_auto_inline_add_records(6'000);
 }
 
 // Under an explicit driver ratio auto's rule reads that ratio: a plan whose inline load lies
