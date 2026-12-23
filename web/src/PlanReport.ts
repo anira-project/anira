@@ -48,7 +48,11 @@ export type PlanInfo = {
    * under a measured budget, the contract's figure under an explicit one.
    */
   budgetMs: number
-  /** A custom engine's `ANIRA_ENGINE_FLAG_*` promises; 0 for a built-in engine. */
+  /**
+   * The `ANIRA_ENGINE_FLAG_*` promises of the plan's engine: a custom engine's descriptor's; 0 for
+   * a built-in engine on the web (natively, every built-in engine sets
+   * `ANIRA_ENGINE_FLAG_DYNAMIC_TIME` on the CPU path; no probe ran them under WebAssembly).
+   */
   engineFlags: number
   /** The name of the plan's custom provider, null for one the enum names. */
   providerId: string | null

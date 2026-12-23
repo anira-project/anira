@@ -1142,6 +1142,15 @@ std::vector<int64_t> engine_dims_of(const anira_tensor_spec& spec,
     return engine_dims(resolved_spec(spec, derived), layout);
 }
 
+std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
+                                       const std::vector<uint32_t>& layout) {
+    if (!derived.m_time_axis.has_value() || layout.empty()) { return derived.m_time_axis; }
+    for (size_t engine_axis = 0; engine_axis < layout.size(); ++engine_axis) {
+        if (layout[engine_axis] == *derived.m_time_axis) { return engine_axis; }
+    }
+    return std::nullopt;
+}
+
 std::string engine_label(const ModelEntry& row) {
     return engine_label(row.m_engine, row.m_engine_id);
 }

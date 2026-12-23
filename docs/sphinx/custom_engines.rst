@@ -416,8 +416,9 @@ the tensor accessors are ``ANIRA_NONBLOCKING``, so a body made of them keeps it.
 Flags and the engine in the report
 ----------------------------------
 
-The flags are reported in ``anira_plan_info.engine_flags`` of every plan of the engine (0 for a
-built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMENT`` at create.
+The flags are reported in ``anira_plan_info.engine_flags`` of every plan of the engine (a
+built-in one's are its own, below); a bit the header does not define is
+``ANIRA_ERROR_INVALID_ARGUMENT`` at create.
 
 - ``ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL``: an entry may have no source, neither path nor bytes
   (``ModelConfig::add_model(id)``, a NULL path in C, a JSON entry without ``"path"``); the load reads
@@ -436,11 +437,44 @@ built-in one); a bit the header does not define is ``ANIRA_ERROR_INVALID_ARGUMEN
   :ref:`usage-execution`); a handler with a plan on an engine without it runs worker. Which
   engines anira ships promise it: :ref:`engines-realtime`.
 - ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: ``process`` accepts a Time extent that varies per call at or
-  below the template's. Reported.
+  below the template's: it reads each call's extents from that call's tensors, as the engine rule
+  says. Reported.
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
-No built-in engine sets any of them. ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
+Every built-in engine sets ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the CPU path of a native build,
+not on another provider nor under WebAssembly, where no probe ran them; none sets another. Each
+call runs at its own extents, every slot bound as at a fixed extent: in place on ONNX Runtime,
+TensorFlow Lite and LiteRT (on their boundaries; a LiteRT output the runtime sizes only in the
+run, a dynamic one, is copied out of the template's buffer for a call below the template),
+LibTorch's outputs copied once, ExecuTorch's inputs in place where the memory plan leaves them
+out, an unplanned output in place where the call's memory holds the export's bound (a kernel
+resizes its output within that bound alone), and the rest copied. ONNX Runtime, LibTorch and
+ExecuTorch (a portable export, the one the probe ran) ask for no more allocations at a new length
+than at a steady one once an executor warmed up; TensorFlow Lite and
+LiteRT plan the call's shape again at every change of length, so they never pair the flag with
+``ANIRA_ENGINE_FLAG_REALTIME_SAFE``. Every built-in engine refuses at load a template without a
+bound (``ANIRA_ERROR_NOT_SUPPORTED``: it runs every call at or below its template), and every
+executor of a record whose calls vary in length warms up at the smallest extents too, so a model
+that cannot run them (a static export) fails the load. A call whose output descriptor does not
+carry what the model makes at its input's extents is ``ANIRA_ERROR_ENGINE`` and writes nothing
+past the output. ExecuTorch runs at or below the bound its export planned (a template above it is
+``ANIRA_ERROR_CONFIG``); TensorFlow Lite refuses a record whose calls vary in length over a model
+with variable tensors (``ANIRA_ERROR_NOT_SUPPORTED``), whose state it zeroes whenever it plans a
+new length; state a model keeps in resource variables carries across a change of length.
+
+An output axis the model decides (``ANIRA_DATA_DEPENDENT``, :ref:`usage-tensor-specs`) is returned
+by ONNX Runtime and LibTorch: the runtime allocates the output, and the adapter copies the produced
+elements into the front of the destination, whose extent on that axis is the capacity (every other
+axis exact), packed in the produced shape and the rest untouched, and writes the produced extent
+into the destination's descriptor. The plan row's slot reads ``ANIRA_EDGE_COPY`` with
+``ANIRA_MOVER_ANIRA`` and a reason that says so (ONNX Runtime's beside its provider's readback off
+the host path). A result past the capacity is ``ANIRA_ERROR_CAPACITY``, the needed extent in the
+message, and nothing is copied into that output. TensorFlow Lite, LiteRT, ExecuTorch and a
+registered engine refuse the marker at load (``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine):
+``process`` has no way yet to state the extent it produced.
+
+``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the
 pair is ``ANIRA_ENGINE_CUSTOM`` with the id and the plan's provider beside it (``ANIRA_PROVIDER_CUSTOM``
@@ -479,7 +513,8 @@ As measured, no built-in engine qualifies: each one's call allocates inside the 
      - no
      - ``Ort::Value::CreateTensor`` per slot and call (an ``OrtValue`` over the chunk's memory);
        ``Session::Run`` allocates its execution frame and its feed names, and locks the session's
-       memory-pattern mutex and the CPU arena's.
+       memory-pattern mutex and the CPU arena's; an output whose extent the model decides
+       (``ANIRA_DATA_DEPENDENT``) is the runtime's own allocation on every call.
      - `#273 <https://github.com/anira-project/anira/issues/273>`_
    * - LibTorch 2.12.0
      - no

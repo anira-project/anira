@@ -106,7 +106,9 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
 
 - **One** ``anira_plan_info`` **per plan:** ``variant``, ``engine`` / ``engine_id``, ``provider`` /
   ``provider_id``, the engine's ``engine_flags`` (its promises as its loaded model answers them:
-  a registered engine's descriptor's, a built-in engine's own, 0 for each in this pre-release),
+  a registered engine's descriptor's, a built-in engine's own: ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``
+  on the CPU path of a native build, 0 on another provider and on the web in this
+  pre-release),
   ``budget_ms``, the device's ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured and
   what the processor's inference hooks took of it (below), ``state`` (``ANIRA_PLAN_READY``, or
   ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant), ``execution`` (``anira_execution``:

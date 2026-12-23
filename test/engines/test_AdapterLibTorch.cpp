@@ -3,8 +3,9 @@
 // hand: no Context, no threads), on the paths the end-to-end suites never take: a model handed
 // over as bytes instead of a path, a named entry (warm-up and steady state), a load failure, a
 // module returning a tuple of tensors, the inputs bound to the method's arguments by name, a
-// method with a defaulted argument, an output of another shape than the record's, and the
-// engine's init pinning OpenBLAS (the Linux aarch64 package's BLAS) to one thread.
+// method with a defaulted argument, an output of another shape than the record's, the
+// engine's init pinning OpenBLAS (the Linux aarch64 package's BLAS) to one thread, and each call
+// at its own Time extent.
 
 #ifdef USE_LIBTORCH
 
@@ -31,6 +32,7 @@
 #include <dlfcn.h>
 #endif
 
+#include "data_dependent_models.h"
 #include "engine_test_support.h"
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
@@ -438,6 +440,103 @@ TEST(AdapterLibTorch, InitPinsOpenBlasToOneThread) {
 #else
     GTEST_SKIP() << "OpenBLAS ships with the Linux aarch64 LibTorch package alone";
 #endif
+}
+
+// Per-call extents (#323): a record whose Time axis varies runs every call at the extents its
+// descriptors carry, from the smallest to the template's, each input a view in place and each
+// output copied once (a module returns its own tensors); a call outside the range is refused.
+TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_LIBTORCH, "pt", 1);
+}
+
+// An output whose extent the model decides (D4, #325): a NonZero module fills the front of its
+// destination's capacity and reports the produced extent; past the capacity it fails with
+// ANIRA_ERROR_CAPACITY and copies nothing. The plan row says the adapter copies.
+TEST(AdapterLibTorch, ADataDependentOutputFillsTheFrontOfItsCapacity) {
+    anira_test::expect_a_data_dependent_output_fills_the_front_of_its_capacity(
+        ANIRA_ENGINE_LIBTORCH,
+        anira_test::k_zero_positions_pt.data(),
+        anira_test::k_zero_positions_pt.size());
+}
+
+// A TorchScript method may return another dtype from call to call: the zero-position module
+// returns int32 for an input whose first element is negative, which the call refuses
+// (ANIRA_ERROR_ENGINE) without writing the destination; the next call of the record's dtype runs.
+TEST(AdapterLibTorch, AResultOfAnotherDtypeFailsTheCall) {
+    const anira_test::OwnExecutorSession session(
+        anira_test::zero_positions_record(ANIRA_ENGINE_LIBTORCH,
+                                          anira_test::k_zero_positions_pt.data(),
+                                          anira_test::k_zero_positions_pt.size()));
+    anira_test::ZeroPositionsCall call;
+    EXPECT_EQ(call(session, {3}, -1.0F), ANIRA_ERROR_ENGINE);
+    EXPECT_EQ(call.extent, anira_test::ZeroPositionsCall::k_capacity);
+    call.expect_front({});
+    EXPECT_EQ(call(session, {3}), ANIRA_OK);
+    EXPECT_EQ(call.extent, 1);
+    call.expect_front({3});
+}
+
+// A call whose output descriptor is at another legal extent than its input's fails
+// (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
+TEST(AdapterLibTorch, AnOutputAtAnotherExtentThanItsInputIsRefused) {
+    anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_LIBTORCH, "pt");
+}
+
+// A template without a bound on its Time axis (an unbounded window's), on either side, is
+// refused at load, naming the engine (every built-in adapter runs a call at or below its
+// template).
+TEST(AdapterLibTorch, AnUnboundedTemplateIsRefusedAtLoad) {
+    anira_test::expect_an_unbounded_template_is_refused_at_load(ANIRA_ENGINE_LIBTORCH,
+                                                                "pt",
+                                                                "libtorch");
+}
+
+// An output descriptor the adapter cannot take (another dtype than the record's, no memory) fails
+// the call with ANIRA_ERROR_INVALID_ARGUMENT: nothing is copied into it and no copy is counted. The
+// descriptor is taken before the result's dtype and size are checked: a call whose result does not
+// fit either (an input of 512 beside an output of 4096) is the descriptor's refusal, not
+// ANIRA_ERROR_ENGINE. The same session then takes an output it can, with one copy.
+TEST(AdapterLibTorch, AnOutputDescriptorTheAdapterCannotTakeFailsTheCall) {
+    const anira_test::OwnExecutorSession session(
+        anira_test::variant_gain_double_record(ANIRA_ENGINE_LIBTORCH,
+                                               "pt",
+                                               anira_test::k_call_min,
+                                               anira_test::k_call_max));
+    ASSERT_NE(session.loaded(), nullptr);
+    ASSERT_NE(session.own(), nullptr);
+    const auto count = static_cast<size_t>(anira_test::k_call_max);
+    std::vector<float> input(count, 0.5F);
+    std::vector<double> wrong_dtype(count, -1.0);
+    const std::array<int64_t, 3> dims{1, 1, anira_test::k_call_max};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    const uint64_t copies_out = session.own()->copies_out();
+    anira_tensor_init_host(&outputs[0], wrong_dtype.data(), ANIRA_DTYPE_F64, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(wrong_dtype, std::vector<double>(count, -1.0)) << "something was copied";
+    anira_tensor_init_host(&outputs[0], nullptr, ANIRA_DTYPE_F32, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(session.own()->copies_out(), copies_out) << "a refused output counted a copy";
+
+    const std::array<int64_t, 3> short_dims{1, 1, 512};
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, short_dims.data());
+    anira_tensor_init_host(&outputs[0], wrong_dtype.data(), ANIRA_DTYPE_F64, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_INVALID_ARGUMENT)
+        << "the descriptor's refusal comes before the result's";
+
+    std::vector<float> output(count, -1.F);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_OK);
+    EXPECT_EQ(output, std::vector<float>(count, 1.F));
+    EXPECT_EQ(session.own()->copies_out(), copies_out + 1);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterLibTorch, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_LIBTORCH, "pt");
 }
 
 #endif  // USE_LIBTORCH

@@ -215,8 +215,11 @@ four inferences; under an explicit budget the timings are only reported.
   guard). An inference of the pass that fails fails the prepare with ``ANIRA_ERROR_ENGINE`` naming
   the plan. anira's prepare never answers ``ANIRA_ERROR_DEADLINE`` (an Async job's error,
   :ref:`usage-async`) for a slow model. Apart from the pass, every executor of a built-in engine
-  runs one inference over its own scratch when it is made (at load, or at an exclusive handler's
-  prepare).
+  warms up over its own scratch when it is made (at load, or at an exclusive handler's prepare): one
+  inference at the template's extents (two for LibTorch, whose graph executor profiles a method's
+  first call and optimises at its second), and one more at the smallest extents for a model whose
+  calls vary in length, which also checks at load that the model runs them (a static export fails
+  the load there).
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass
 measured, under either budget kind, keyed like its pool of loaded models (the engine, the provider

@@ -11,7 +11,8 @@
  * DescriptorPrepared (prepare calls the engine's prepare slot with the shared prepare record
  * and the loaded pointer, keeping the prepared pointer; every inference is one process call
  * with the context the scheduler built, the loaded pointer in it and the engine-side extents of
- * the load record's templates on its descriptors (engine_view); the reset slot runs where the
+ * the call on its descriptors (engine_view: the load record's templates, with the call's Time
+ * extent where the record's Time axis varies, call_extents); the reset slot runs where the
  * scheduler asks for it, over the same view; the destructor gives the prepared pointer back to the
  * engine's unprepare).
  */
@@ -136,8 +137,9 @@ private:
 /// prepare); a status other than ANIRA_OK is anira::StatusError with it, naming the engine.
 /// process is the descriptor's process over the call as (ctx, prepared, user_data), reset its
 /// reset when the slot is filled, both over the engine's view of the call (engine_view: the
-/// chunk's descriptors with the engine-side extents of the load record's templates, over the
-/// same memory); a call the handle has no view for reaches neither (process refuses it as the
+/// chunk's descriptors with the engine-side extents of the call, the load record's templates
+/// with the call's Time extent where the record's Time axis varies, over the same memory); a
+/// call the handle has no view for reaches neither (process refuses it as the
 /// built-in engines do), and the destructor calls unprepare once for a successful prepare.
 class DescriptorPrepared final : public Prepared {
 public:
@@ -160,8 +162,9 @@ protected:
 
 private:
     /// The engine's view of one call: the context with its descriptors copied and given the
-    /// engine-side extents of the record (the load record's templates: the entry's layout
-    /// applied to the spec's), over the chunk's memory as it is. One per shared slot, since a
+    /// engine-side extents of the call (call_extents: the load record's templates, the entry's
+    /// layout applied to the spec's, with the call's Time extent where the record's Time axis
+    /// varies), over the chunk's memory as it is. One per shared slot, since a
     /// handle's shared calls run on distinct slots at once, and one more, the last, for the
     /// calls on the handle's own executor (ANIRA_ENGINE_CALL_OWN_EXECUTOR), which may run beside
     /// them; sized at prepare, so nothing is allocated per call.

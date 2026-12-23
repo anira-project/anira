@@ -201,6 +201,7 @@ anira_add_test_binary(test_engines WHITE_BOX
 	engines/test_ExecuTorchModelFunction.cpp
 	engines/test_AdapterExecuTorch.cpp
 	engines/test_AdapterLibTorch.cpp
+	engines/test_DescriptorAdapter.cpp
 )
 # The engine room (src/engines/Adapter.h and the adapters) for test_Adapter.
 # test_AdapterLibTorch looks OpenBLAS up with dlsym; glibc before 2.34 keeps it in libdl
@@ -314,6 +315,43 @@ if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_
     )
     set_target_properties(test_clock PROPERTIES ENABLE_EXPORTS ON)
     target_link_libraries(test_clock ${CMAKE_DL_LIBS})
+endif()
+
+# What each built-in engine's runtime does with a Time extent that changes per call and with an
+# output whose extent the model decides (engines/extent_probe.h, #322), and what anira's adapter
+# over it adds where the adapter sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (#323): an executable of its own,
+# because support/malloc_probe.cpp defines the C library's allocation entries (malloc and its
+# siblings), which count every request of the process while a probe counts and forward to glibc's
+# own allocator; ELF symbol interposition binds every runtime's shared library to them
+# (ENABLE_EXPORTS puts them into the dynamic symbol table). The probes ask the runtimes themselves
+# through their own APIs, so the binary links every engine's anira::<engine> target for its headers,
+# as a consumer whose own code calls an engine does (anira_link_backends' list), beside the
+# library's objects (WHITE_BOX: the same closure of engine libraries as test_engines). Built:
+#   - on Linux alone: the interposition is ELF's and the forwarding glibc's (__libc_malloc);
+#   - not under AddressSanitizer, ThreadSanitizer, LeakSanitizer or RealtimeSanitizer, whose
+#     runtimes define the allocation entries themselves (and their trees carry no engine or not
+#     all of them).
+if(TANH_OPERATING_SYSTEM STREQUAL "Linux" AND NOT ANIRA_WITH_ASAN AND NOT ANIRA_WITH_TSAN
+   AND NOT ANIRA_WITH_LSAN AND NOT ANIRA_WITH_RTSAN)
+    anira_add_test_binary(test_engine_extents WHITE_BOX
+        engines/test_ExtentsOnnxRuntime.cpp
+        engines/test_ExtentsLibTorch.cpp
+        engines/test_ExtentsLiteRt.cpp
+        engines/test_ExtentsTFLite.cpp
+        engines/test_ExtentsExecuTorch.cpp
+        support/malloc_probe.cpp
+        support/test_MallocProbe.cpp
+    )
+    set_target_properties(test_engine_extents PROPERTIES ENABLE_EXPORTS ON)
+    # anira_link_backends' engines, in the plain signature anira_add_test_binary links with.
+    foreach(_anira_engine onnxruntime tflite litert executorch libtorch)
+        string(TOUPPER "${_anira_engine}" _anira_engine_upper)
+        if(ANIRA_WITH_${_anira_engine_upper})
+            target_link_libraries(test_engine_extents anira::${_anira_engine})
+        endif()
+    endforeach()
+    unset(_anira_engine)
+    unset(_anira_engine_upper)
 endif()
 
 # Host-shaped library-unload test: a plugin-like module embedding anira is dlopen'ed,

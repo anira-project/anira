@@ -79,7 +79,7 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
        n inferences per instance when the model loaded; 3.x runs n per plan at prepare, through
        the session on the inference threads, and times them (the warm-up pass,
        :ref:`usage-budget-warmup`; the default is ``ANIRA_WARMUP_UNTIL_STABLE``). Every executor
-       still runs one inference when it is made.
+       still warms up when it is made (one inference; LibTorch's two).
    * - ``anira::InferenceConfig::blocking_ratio``
      - ``hard.driver_ratio`` (``anira_contract_hard_set_driver_ratio``), one-to-one from 0 to 1; a
        ratio above 1 is clamped to 1 with a Warning. The ordinary ``process`` and ``pop_data``

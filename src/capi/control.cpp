@@ -946,16 +946,22 @@ anira::engine::Model model_of_row(const anira_model_config& model,
             const auto binding = row.m_tensors.find(specs[i].m_name);
             const bool bound = binding != row.m_tensors.end();
             if (bound) { info.m_export_name = binding->second.m_name; }
-            info.m_dims = anira::capi::engine_dims_of(
-                specs[i],
-                rows[i],
-                bound ? binding->second.m_layout : std::vector<uint32_t>{});
+            const std::vector<uint32_t> layout =
+                bound ? binding->second.m_layout : std::vector<uint32_t>{};
+            info.m_dims = anira::capi::engine_dims_of(specs[i], rows[i], layout);
             info.m_dtype = specs[i].m_dtype;
             size_t elements = 1;
             for (const int64_t extent : info.m_dims) {
                 elements *= extent > 0 ? static_cast<size_t>(extent) : 0U;
             }
             info.m_num_elements = elements;
+            // The Time axis in the engine's order. The template's extent there is the largest a
+            // call carries; under the Hard contract every call carries the window prepare pins,
+            // so it is the smallest too, and no call varies in length.
+            if (const std::optional<size_t> time = anira::capi::engine_time_axis(rows[i], layout)) {
+                info.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = *time,
+                                                                  .m_min = info.m_dims[*time]};
+            }
             tensors.push_back(std::move(info));
         }
         return tensors;
