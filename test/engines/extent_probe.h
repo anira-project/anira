@@ -4,8 +4,8 @@
 // The shared part of the engine extent probes (#322, the first ticket of M3-B, digest D3, D4, D31,
 // D33): what every built-in engine's runtime does with a Time extent that changes from call to
 // call, asked of the runtime itself through its own API, over memory of the caller's, as an adapter
-// binds a chunk's; and, for the engines whose adapter sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME (#323),
-// asked of anira's adapter over it (AdapterRunner). Each test file (test_Extents<Engine>.cpp)
+// binds a chunk's; and asked of anira's adapter over it (AdapterRunner; every built-in adapter
+// sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, #323 and #324). Each test file (test_Extents<Engine>.cpp)
 // implements an ExtentRunner for its runtime and runs the procedures below on it:
 //
 // - a bounded template (the effective maximum k_max is known at load, as prepare knows it for a
@@ -78,9 +78,6 @@ inline constexpr int k_fixed_calls = 8;
 inline constexpr size_t k_guard = 64;
 inline constexpr float k_guard_value = -1234.5F;
 
-/// anira's chunk alignment: what every built-in engine binds a chunk's buffer at.
-inline constexpr size_t k_alignment = anira::engine::Loaded::k_default_buffer_alignment;
-
 /// One engine's call at an extent of the caller's choosing, over the caller's memory.
 class ExtentRunner {
 public:
@@ -98,25 +95,11 @@ public:
     virtual bool run(int64_t extent, const float* input, float* output) = 0;
 };
 
-/// A 64-byte aligned float buffer of k_max + k_guard elements.
-class AlignedFloats {
+/// A float buffer of k_max + k_guard elements on anira's chunk alignment
+/// (anira_test::AlignedFloats).
+class ProbeBuffer : public anira_test::AlignedFloats {
 public:
-    AlignedFloats() : m_data(static_cast<float*>(std::aligned_alloc(k_alignment, k_bytes))) {
-        if (m_data == nullptr) { throw std::bad_alloc(); }
-    }
-    float* data() noexcept { return m_data.get(); }
-    const float* data() const noexcept { return m_data.get(); }
-    float& operator[](size_t index) noexcept { return m_data.get()[index]; }
-    float operator[](size_t index) const noexcept { return m_data.get()[index]; }
-
-private:
-    // A multiple of the alignment, as aligned_alloc takes it.
-    static constexpr size_t k_bytes =
-        ((k_max + k_guard) * sizeof(float) + k_alignment - 1) / k_alignment * k_alignment;
-    struct Free {
-        void operator()(float* data) const noexcept { std::free(data); }
-    };
-    std::unique_ptr<float, Free> m_data;
+    ProbeBuffer() : anira_test::AlignedFloats(static_cast<size_t>(k_max) + k_guard) {}
 };
 
 /// The most allocation requests (of the process: every thread) and bytes one call of a group asked
@@ -154,19 +137,19 @@ struct ExtentRecord {
 };
 
 /// The input ramp of a call: small integers and halves, so 2 * x is exact.
-inline void fill_input(AlignedFloats& input, int64_t extent) {
+inline void fill_input(ProbeBuffer& input, int64_t extent) {
     for (int64_t n = 0; n < extent; ++n) {
         input[static_cast<size_t>(n)] = static_cast<float>((n % 64) - 32) * 0.5F;
     }
 }
 
 /// The output before a call: the guard value everywhere.
-inline void fill_guard(AlignedFloats& output) {
+inline void fill_guard(ProbeBuffer& output) {
     for (size_t n = 0; n < k_max + k_guard; ++n) { output[n] = k_guard_value; }
 }
 
 /// Whether the call doubled its input and left everything past its extent alone.
-inline bool check_call(const AlignedFloats& input, const AlignedFloats& output, int64_t extent) {
+inline bool check_call(const ProbeBuffer& input, const ProbeBuffer& output, int64_t extent) {
     for (int64_t n = 0; n < extent; ++n) {
         const auto index = static_cast<size_t>(n);
         if (output[index] != k_weight * input[index]) { return false; }
@@ -181,8 +164,8 @@ inline bool check_call(const AlignedFloats& input, const AlignedFloats& output, 
 /// adds its allocations to `cost` (none: not counted).
 inline void call(ExtentRunner& runner,
                  int64_t extent,
-                 AlignedFloats& input,
-                 AlignedFloats& output,
+                 ProbeBuffer& input,
+                 ProbeBuffer& output,
                  ExtentRecord& record,
                  CallCost* cost = nullptr) {
     fill_input(input, extent);
@@ -211,8 +194,8 @@ inline void call(ExtentRunner& runner,
 /// length once, counted, then each once more, counted; the three extents once more.
 inline ExtentRecord probe_bounded(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     for (int pass = 0; pass < 2; ++pass) {
         call(runner, k_min, input, output, record);
         call(runner, k_max, input, output, record);
@@ -240,8 +223,8 @@ inline ExtentRecord probe_bounded(ExtentRunner& runner) {
 /// increasing order, each counted at its first call, then each again twice, the second counted.
 inline ExtentRecord probe_unbounded(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     const std::array<int64_t, 3> increasing{k_min, k_mid, k_max};
     for (size_t i = 0; i < increasing.size(); ++i) {
         call(runner, increasing[i], input, output, record, &record.m_first[i]);
@@ -260,8 +243,8 @@ inline ExtentRecord probe_unbounded(ExtentRunner& runner) {
 /// then k_fixed_calls more at it, counted as steady.
 inline ExtentRecord probe_after_creation(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     for (const int64_t extent : {k_min, k_max}) {
         call(runner, extent, input, output, record, &record.m_change);
     }
@@ -282,8 +265,8 @@ inline ExtentRecord probe_after_creation(ExtentRunner& runner) {
 /// counted as steady: what a fixed record's runner asks of its executor's own warm-up.
 inline ExtentRecord probe_first_call(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     call(runner, k_max, input, output, record, &record.m_first_call);
     for (int n = 0; n < k_fixed_calls; ++n) {
         call(runner, k_max, input, output, record, &record.m_steady);
@@ -334,8 +317,7 @@ inline void print_bounded(const char* engine, const char* label, const ExtentRec
     };
     std::printf(
         "[extents] %s %s bounded: correct %d, in place %u of %u calls; allocation requests per "
-        "call after the "
-        "warm-up at both ends: steady %llu, a change between run lengths %llu, an unseen length "
+        "call after the warm-up: steady %llu, a change between run lengths %llu, an unseen length "
         "%llu (%llu bytes), the unseen lengths again %llu; on other threads %d\n",
         engine,
         label,

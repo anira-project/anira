@@ -25,6 +25,8 @@
 
 #ifdef USE_LITERT
 
+#include <anira/abi/enums.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -295,6 +297,42 @@ TEST(ExtentsLiteRt, ABoundedTemplateRunsEveryExtentInPlaceWithABufferPerCall) {
     }
 }
 
+// anira's adapter over the runtime (#324), a record whose Time axis varies (k_min to k_max),
+// counted from the first call after the executor's own warm-up: every length runs in place over a
+// tensor buffer typed at the call's extents, and every change of length allocates more than a call
+// at a steady length (a buffer at the new extents, the shape planned again).
+TEST(ExtentsLiteRt, TheAdapterRunsEveryLengthInPlaceAndEveryChangeAllocates) {
+    anira_test::extents::AdapterRunner runner(ANIRA_ENGINE_LITERT, "tflite");
+    ASSERT_TRUE(runner.ready());
+    const ExtentRecord record = anira_test::extents::probe_after_creation(runner);
+    anira_test::extents::print_bounded("litert", "adapter after creation", record);
+    anira_test::extents::expect_every_extent(record, true);
+    anira_test::extents::expect_the_counter_sees_the_runtime(record);
+    EXPECT_GT(record.m_change.m_requests, record.m_steady.m_requests);
+    EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests);
+}
+
+// The executor's warm-up ends with a call at the template, so the first call there after
+// creation plans nothing anew: a record whose calls vary asks for no more on that call than a
+// fixed record's first call (both after the executor's own warm-up; the first call's own buffer
+// counted on both).
+TEST(ExtentsLiteRt, TheAdaptersFirstCallAtTheTemplatePlansNothingAnew) {
+    anira_test::extents::AdapterRunner varying(ANIRA_ENGINE_LITERT, "tflite");
+    anira_test::extents::AdapterRunner fixed(ANIRA_ENGINE_LITERT,
+                                             "tflite",
+                                             anira_test::extents::k_max);
+    ASSERT_TRUE(varying.ready());
+    ASSERT_TRUE(fixed.ready());
+    const ExtentRecord varying_record = anira_test::extents::probe_first_call(varying);
+    const ExtentRecord fixed_record = anira_test::extents::probe_first_call(fixed);
+    std::printf(
+        "[extents] litert adapter: the first call at the template after creation %llu "
+        "allocation requests for a record whose calls vary, %llu for a fixed one\n",
+        static_cast<unsigned long long>(varying_record.m_first_call.m_requests),
+        static_cast<unsigned long long>(fixed_record.m_first_call.m_requests));
+    EXPECT_LE(varying_record.m_first_call.m_requests, fixed_record.m_first_call.m_requests);
+}
+
 // Per-call extents, unbounded: likewise, with nothing sized at load.
 TEST(ExtentsLiteRt, AnUnboundedTemplateRunsEveryExtentInPlaceWithABufferPerCall) {
     for (const Binding binding : {Binding::PerCallBuffers, Binding::ResizeThenBuffers}) {
@@ -315,8 +353,8 @@ TEST(ExtentsLiteRt, ABuffersDimsAreTheExtentTheRuntimeRuns) {
     using anira_test::extents::k_max;
     using anira_test::extents::k_min;
     LiteRtRunner runner(Binding::ResizeWithKeptBuffers, true);
-    anira_test::extents::AlignedFloats input;
-    anira_test::extents::AlignedFloats output;
+    anira_test::extents::ProbeBuffer input;
+    anira_test::extents::ProbeBuffer output;
     anira_test::extents::fill_input(input, k_max);
     anira_test::extents::fill_guard(output);
     runner.run(k_max, input.data(), output.data());  // keeps the buffers at k_max

@@ -399,4 +399,44 @@ TEST(AdapterExecuTorch, TheEngineInitLeavesTheRuntimesThreadPoolWithoutWorkers) 
         << "the calling thread alone, no worker threads";
 }
 
+// Per-call extents (#324): a record whose Time axis varies runs every call at the extents its
+// descriptors carry (the kept input re-pointed and resized in place, within the export's planned
+// bound); the planned input is set_input's copy (the runtime's, not counted) and the planned
+// output the adapter's one copy; a call outside the range is refused.
+TEST(AdapterExecuTorch, EachCallRunsAtItsOwnTimeExtentWithTheOutputCopied) {
+    anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_EXECUTORCH, "pte", 1);
+}
+
+// A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
+// below the template.
+TEST(AdapterExecuTorch, AFixedRecordRefusesAShorterCall) {
+    anira_test::expect_a_fixed_record_refuses_a_shorter_call(ANIRA_ENGINE_EXECUTORCH, "pte");
+}
+
+// A call whose output descriptor is at another legal extent than its input's fails
+// (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
+TEST(AdapterExecuTorch, AnOutputAtAnotherExtentThanItsInputIsRefused) {
+    anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_EXECUTORCH, "pte");
+}
+
+// A template without a bound on its Time axis (an unbounded window's), on either side, is
+// refused at load, naming the engine (every built-in adapter runs a call at or below its
+// template).
+// A template above the export's bound is ANIRA_ERROR_CONFIG instead
+// (TheMethodMetasPlannedBoundsAreTheCheck).
+TEST(AdapterExecuTorch, AnUnboundedTemplateIsRefusedAtLoad) {
+    anira_test::expect_an_unbounded_template_is_refused_at_load(ANIRA_ENGINE_EXECUTORCH,
+                                                                "pte",
+                                                                "executorch");
+}
+
+// A record whose Time axis varies over an export whose Time axis is fixed fails at load: the
+// warm-up at the smallest extents is a call the export cannot run.
+TEST(AdapterExecuTorch, AStaticExportRefusesAVaryingRecordAtLoad) {
+    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(
+        ANIRA_ENGINE_EXECUTORCH,
+        "pte",
+        "executorch: Module::execute");
+}
+
 #endif  // USE_EXECUTORCH

@@ -410,6 +410,26 @@ void require_f32(const Model& model, const char* engine) {
     });
 }
 
+void require_bounded(const Model& model, const char* engine) {
+    const auto check = [engine](const std::vector<TensorInfo>& tensors, const char* side) {
+        for (size_t slot = 0; slot < tensors.size(); ++slot) {
+            const std::vector<int64_t>& dims = tensors[slot].m_dims;
+            for (size_t axis = 0; axis < dims.size(); ++axis) {
+                if (dims[axis] > 0) { continue; }
+                throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                                  std::string(engine) + ": " + side + " slot " +
+                                      std::to_string(slot) + " '" + tensors[slot].m_name +
+                                      "': the template has no positive extent on axis " +
+                                      std::to_string(axis) + " (" + std::to_string(dims[axis]) +
+                                      "): a built-in engine runs every call at or below its "
+                                      "template, so the window needs a maximum");
+            }
+        }
+    };
+    check(model.m_inputs, "input");
+    check(model.m_outputs, "output");
+}
+
 namespace {
 
 // "'a', 'b'" of the engine's names; "none" for an empty side, and what a side without names

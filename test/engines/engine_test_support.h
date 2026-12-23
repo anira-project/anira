@@ -19,10 +19,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <ios>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +33,7 @@
 #include "engines/Adapters.h"
 #include "gtest/gtest.h"
 #include "utils/Logger.h"
+#include "utils/StatusError.h"
 
 namespace anira_test {
 
@@ -306,18 +309,47 @@ inline constexpr int64_t k_call_max = 4096;
 inline constexpr std::array<int64_t, 7>
     k_call_extents{k_call_min, 512, k_call_max, 100, 4095, 38, 1000};
 
+/// `count` floats on anira's chunk alignment (Loaded::k_default_buffer_alignment), as a chunk's
+/// buffer is: memory every built-in adapter binds in place where its runtime takes it.
+class AlignedFloats {
+public:
+    explicit AlignedFloats(size_t count)
+        : m_count(count)
+        , m_data(static_cast<float*>(std::aligned_alloc(
+              k_alignment,
+              (count * sizeof(float) + k_alignment - 1) / k_alignment * k_alignment))) {
+        if (m_data == nullptr) { throw std::bad_alloc(); }
+    }
+    float* data() noexcept { return m_data.get(); }
+    const float* data() const noexcept { return m_data.get(); }
+    size_t size() const noexcept { return m_count; }
+    float& operator[](size_t index) noexcept { return m_data.get()[index]; }
+    float operator[](size_t index) const noexcept { return m_data.get()[index]; }
+
+private:
+    static constexpr size_t k_alignment = anira::engine::Loaded::k_default_buffer_alignment;
+    struct Free {
+        void operator()(float* data) const noexcept { std::free(data); }
+    };
+    size_t m_count;
+    std::unique_ptr<float, Free> m_data;
+};
+
 /// One call of `session` (a record of the double variant) at Time extent `extent` over a ramp,
-/// the output buffer longer than the call with a guard value past its extent. Returns the
-/// call's status; `doubled` says whether the output is twice the input and the guard untouched.
+/// on buffers of anira's chunk alignment, the output buffer longer than the call with a guard
+/// value past its extent. Returns the call's status; `doubled` says whether the output is twice
+/// the input and the guard untouched.
 inline anira_status run_double_at(const OwnExecutorSession& session,
                                   int64_t extent,
                                   bool& doubled) {
-    std::vector<float> input(static_cast<size_t>(extent));
-    for (size_t n = 0; n < input.size(); ++n) {
+    const auto count = static_cast<size_t>(extent);
+    AlignedFloats input(count);
+    for (size_t n = 0; n < count; ++n) {
         input[n] = static_cast<float>(static_cast<int64_t>(n % 64) - 32) * 0.5F;
     }
     constexpr float k_guard = -1234.5F;
-    std::vector<float> output(static_cast<size_t>(extent) + 16, k_guard);
+    AlignedFloats output(count + 16);
+    for (size_t n = 0; n < output.size(); ++n) { output[n] = k_guard; }
     const std::array<int64_t, 3> dims{1, 1, extent};
     std::vector<anira_tensor> inputs(1);
     std::vector<anira_tensor> outputs(1);
@@ -325,10 +357,8 @@ inline anira_status run_double_at(const OwnExecutorSession& session,
     anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
     const anira_status status = session.run(inputs, outputs);
     doubled = true;
-    for (size_t n = 0; n < input.size(); ++n) { doubled = doubled && output[n] == 2.0F * input[n]; }
-    for (size_t n = input.size(); n < output.size(); ++n) {
-        doubled = doubled && output[n] == k_guard;
-    }
+    for (size_t n = 0; n < count; ++n) { doubled = doubled && output[n] == 2.0F * input[n]; }
+    for (size_t n = count; n < output.size(); ++n) { doubled = doubled && output[n] == k_guard; }
     return status;
 }
 
@@ -375,6 +405,190 @@ inline void expect_a_fixed_record_refuses_a_shorter_call(anira_engine engine,
     EXPECT_EQ(run_double_at(session, k_call_max, doubled), ANIRA_OK);
     EXPECT_TRUE(doubled);
     EXPECT_EQ(run_double_at(session, 512, doubled), ANIRA_ERROR_INVALID_ARGUMENT);
+}
+
+/// A record of the double variant whose Time axis varies (k_call_min to k_call_max) on `engine`,
+/// a call with its input at 512 and its output descriptor at another legal extent, shorter or
+/// longer: the model makes 512 samples, which that output does not hold or does not fill, so the
+/// call fails with ANIRA_ERROR_ENGINE and writes nothing past the output's memory.
+inline void expect_an_output_at_another_extent_is_refused(anira_engine engine,
+                                                          const char* extension) {
+    const OwnExecutorSession session(
+        variant_gain_double_record(engine, extension, k_call_min, k_call_max));
+    ASSERT_NE(session.loaded(), nullptr);
+    constexpr int64_t k_input_extent = 512;
+    constexpr float k_guard = -1234.5F;
+    AlignedFloats input(static_cast<size_t>(k_input_extent));
+    for (size_t n = 0; n < input.size(); ++n) { input[n] = 0.25F; }
+    for (const int64_t extent : {int64_t{100}, int64_t{1000}}) {
+        AlignedFloats output(static_cast<size_t>(extent) + 16);
+        for (size_t n = 0; n < output.size(); ++n) { output[n] = k_guard; }
+        const std::array<int64_t, 3> input_dims{1, 1, k_input_extent};
+        const std::array<int64_t, 3> output_dims{1, 1, extent};
+        std::vector<anira_tensor> inputs(1);
+        std::vector<anira_tensor> outputs(1);
+        anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, input_dims.data());
+        anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, output_dims.data());
+        EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE) << "output extent " << extent;
+        for (size_t n = static_cast<size_t>(extent); n < output.size(); ++n) {
+            ASSERT_EQ(output[n], k_guard) << "output extent " << extent << ", written at " << n;
+        }
+    }
+}
+
+/// A record of the double variant on `engine` whose template has no bound on its Time axis (-1,
+/// as an unbounded window makes it), on the input side or on the output side alone, is refused
+/// at load: ANIRA_ERROR_NOT_SUPPORTED naming `word` (the engine's), the side, slot 0 and axis 2.
+inline void expect_an_unbounded_template_is_refused_at_load(anira_engine engine,
+                                                            const char* extension,
+                                                            const char* word) {
+    for (const bool input_side : {true, false}) {
+        anira::engine::Model model =
+            variant_gain_double_record(engine, extension, k_call_min, k_call_max);
+        anira::engine::TensorInfo& tensor = input_side ? model.m_inputs[0] : model.m_outputs[0];
+        tensor.m_dims[2] = -1;
+        tensor.m_num_elements = 0;
+        const std::string expected =
+            std::string(word) + ": " + (input_side ? "input" : "output") + " slot 0";
+        try {
+            const OwnExecutorSession session(model);
+            ADD_FAILURE() << expected << ": an unbounded template loaded";
+        } catch (const anira::StatusError& error) {
+            const std::string message = error.what();
+            EXPECT_EQ(error.status(), ANIRA_ERROR_NOT_SUPPORTED) << message;
+            EXPECT_NE(message.find(expected), std::string::npos) << message;
+            EXPECT_NE(message.find("no positive extent on axis 2 (-1)"), std::string::npos)
+                << message;
+        }
+    }
+}
+
+/// The bundled RAVE encoder (RaveDjembe) in the format of `extension`, an export whose every
+/// extent is fixed (audio [1, 1, 1024] in, the latent [1, 2, 8] out, the stream's state
+/// [1, 7136] on both sides), under a record whose audio and latent Time axes vary per call (down
+/// to 512 and 4): the executor's warm-up at the smallest extents is a call the export cannot
+/// run, so the load fails (ANIRA_ERROR_ENGINE) rather than the first short call, the message
+/// naming `refusal` (the engine's own refusal of the shorter call) and the warm-up's pass.
+inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine engine,
+                                                                    const char* extension,
+                                                                    const char* refusal) {
+    anira::engine::Model model =
+        model_record(engine,
+                     std::string(ANIRA_EXTRAS_MODELS_DIR) +
+                         "/model-pool/example-models/third-party/ircam-acids/RAVE/RaveDjembe/"
+                         "models/rave_encoder." +
+                         extension,
+                     {{1, 1, 1024}, {1, 7136}},
+                     {{1, 2, 8}, {1, 7136}});
+    model.m_inputs[0].m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 512};
+    model.m_outputs[0].m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 4};
+    try {
+        const OwnExecutorSession session(model);
+        ADD_FAILURE() << "a varying record over a static export loaded";
+    } catch (const anira::StatusError& error) {
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_ENGINE) << message;
+        EXPECT_NE(message.find(refusal), std::string::npos) << message;
+        EXPECT_NE(message.find("the warm-up at the smallest extents"), std::string::npos)
+            << message;
+    }
+}
+
+/// The bundled stateful LSTM (stateful-rnn, [1, T, 1] in and out, its state in resource
+/// variables, its output sized only in the run: a WHILE loop) on `engine`, its Time axis (axis 1)
+/// taking any extent from `smallest` to 12 per call.
+inline anira::engine::Model stateful_lstm_record(anira_engine engine, int64_t smallest) {
+    anira::engine::Model model =
+        model_record(engine,
+                     std::string(ANIRA_EXTRAS_MODELS_DIR) +
+                         "/stateful-rnn/stateful-lstm/models/model_0/stateful-lstm-dynamic.tflite",
+                     {{1, 12, 1}},
+                     {{1, 12, 1}});
+    for (anira::engine::TensorInfo* tensor : {&model.m_inputs[0], &model.m_outputs[0]}) {
+        tensor->m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 1, .m_min = smallest};
+    }
+    return model;
+}
+
+/// One call of `session` (a record of the stateful LSTM) over samples [first, first + extent) of
+/// one input stream; returns the output.
+inline std::vector<float> stateful_lstm_call(const OwnExecutorSession& session,
+                                             int64_t first,
+                                             int64_t extent) {
+    AlignedFloats input(static_cast<size_t>(extent));
+    AlignedFloats output(static_cast<size_t>(extent));
+    for (size_t n = 0; n < input.size(); ++n) {
+        input[n] = 0.25F * static_cast<float>((static_cast<size_t>(first) + n) % 5) - 0.5F;
+    }
+    const std::array<int64_t, 3> dims{1, extent, 1};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_OK) << "extent " << extent;
+    return std::vector<float>(output.data(), output.data() + output.size());
+}
+
+/// The stateful LSTM on `engine`, a record whose calls vary from 4 to 12: a call of 8 samples
+/// and then one of 4 on one executor answer as the last 4 samples of one call of 12 on another
+/// (both warmed up alike), so the state the first call left carries across the change of length
+/// (the plan made again for it), and the record loads (no variable tensors).
+inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
+    anira_engine engine) {
+    const OwnExecutorSession split(stateful_lstm_record(engine, 4));
+    const OwnExecutorSession whole(stateful_lstm_record(engine, 4));
+    ASSERT_NE(split.own(), nullptr);
+    ASSERT_NE(whole.own(), nullptr);
+    static_cast<void>(stateful_lstm_call(split, 0, 8));
+    const std::vector<float> after_change = stateful_lstm_call(split, 8, 4);
+    const std::vector<float> one_call = stateful_lstm_call(whole, 0, 12);
+    for (size_t n = 0; n < after_change.size(); ++n) {
+        EXPECT_NEAR(after_change[n], one_call[8 + n], 1e-6F) << "sample " << n;
+    }
+}
+
+/// The stateful LSTM's output, sized only in the run, on `engine`: under a record whose calls
+/// vary, its plan row says `varying_edge` and a call below the template counts
+/// `copies_below_template` copies out (in place where the engine binds it so, TensorFlow Lite's
+/// custom allocation verified again in the invoke; copied out of the template's buffer where it
+/// cannot, LiteRT); under a fixed record it is bound in place (ZERO_COPY).
+inline void expect_a_run_sized_outputs_row_and_copies(anira_engine engine,
+                                                      anira_edge_class varying_edge,
+                                                      uint64_t copies_below_template) {
+    const OwnExecutorSession varying(stateful_lstm_record(engine, 4));
+    ASSERT_NE(varying.own(), nullptr);
+    EXPECT_EQ(varying.loaded()->slot_edge(false, 0).m_class, varying_edge);
+    const uint64_t copies = varying.own()->copies_out();
+    static_cast<void>(stateful_lstm_call(varying, 0, 4));
+    EXPECT_EQ(varying.own()->copies_out() - copies, copies_below_template);
+    const OwnExecutorSession fixed(stateful_lstm_record(engine, 12));
+    ASSERT_NE(fixed.own(), nullptr);
+    EXPECT_EQ(fixed.loaded()->slot_edge(false, 0).m_class, ANIRA_EDGE_ZERO_COPY);
+}
+
+/// The stateful LSTM's output, sized only in the run, on `engine`, a record whose calls vary: a
+/// call after one at 8/8 whose output descriptor carries the last run's count (8) for an input
+/// at another (4) fails (ANIRA_ERROR_ENGINE: the model makes 4) and writes nothing past the
+/// output's memory.
+inline void expect_a_run_sized_output_is_checked_after_a_change_of_length(anira_engine engine) {
+    const OwnExecutorSession session(stateful_lstm_record(engine, 4));
+    ASSERT_NE(session.own(), nullptr);
+    constexpr float k_guard = -1234.5F;
+    AlignedFloats input(4);
+    AlignedFloats output(8 + 16);
+    for (size_t n = 0; n < input.size(); ++n) { input[n] = 0.25F; }
+    for (size_t n = 0; n < output.size(); ++n) { output[n] = k_guard; }
+    const std::array<int64_t, 3> input_dims{1, 4, 1};
+    const std::array<int64_t, 3> output_dims{1, 8, 1};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, input_dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, output_dims.data());
+    static_cast<void>(stateful_lstm_call(session, 0, 8));
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE);
+    for (size_t n = 8; n < output.size(); ++n) {
+        ASSERT_EQ(output[n], k_guard) << "written at " << n;
+    }
 }
 
 }  // namespace anira_test

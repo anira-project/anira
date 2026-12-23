@@ -187,5 +187,5 @@ a time and in order with a reset at every stream start), never one of the shared
 carrying ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` runs on it, every other call on the shared instance it
 names. Each warms every executor it makes up over its own scratch (one inference at the template's
 extents, LibTorch's two, and one more at the smallest extents for a model whose calls vary in
-length), so none is handed out cold. A registered engine should draw the same line between its ``Loaded`` and its
-``Prepared`` (:doc:`custom_engines`).
+length, which also checks at load that the model runs them), so none is handed out cold. A registered engine should draw the
+same line between its ``Loaded`` and its ``Prepared`` (:doc:`custom_engines`).

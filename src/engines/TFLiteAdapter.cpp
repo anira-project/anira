@@ -7,11 +7,14 @@
  * file without signatures) and by the signature's key order (the runner's names, sorted)
  * otherwise, the inputs resized to the record's engine dims where the file's differ, every
  * tensor checked against its allocated dims and dtype at load, and every slot bound in place
- * per call: the slot's memory is the tensor's custom allocation
+ * per call at the extents its descriptor carries (a Time extent up to the template's,
+ * ANIRA_ENGINE_FLAG_DYNAMIC_TIME: CallSlot): an input whose extents differ from its tensor's is
+ * resized first, then the slot's memory is the tensor's custom allocation
  * (TfLiteInterpreterSetCustomAllocationForTensor, then AllocateTensors, which re-plans nothing
- * when only an allocation moved) where it starts on TFLite's 64-byte boundary, as a chunk's
- * buffer does, and an aligned block of the executor's own, copied into or out of, where it does
- * not. reset re-initialises the interpreter's variable tensors.
+ * when only an allocation moved, and re-plans every operator after a resize: a change of length
+ * allocates) where it starts on TFLite's 64-byte boundary, as a chunk's buffer does, and an
+ * aligned block of the executor's own, copied into or out of, where it does not. reset
+ * re-initialises the interpreter's variable tensors.
  * File-local over anira::engine::Model: nothing of TensorFlow Lite enters a public header.
  */
 #ifdef USE_TFLITE
@@ -19,16 +22,17 @@
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
-#include <anira/abi/tensor.h>
 #include <tensorflow/lite/core/c/c_api.h>
 #include <tensorflow/lite/core/c/c_api_types.h>
 #include <tensorflow/lite/core/c/common.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,14 +50,17 @@
 #include <comdef.h>
 #endif
 
-// TfLiteInterpreterResetVariableTensors, the tensor indices of the interpreter's inputs and
-// outputs and TfLiteInterpreterSetCustomAllocationForTensor live in
-// tensorflow/lite/core/c/c_api_experimental.h, which includes tensorflow/lite/c/c_api_types.h,
-// a path the pinned 2.17 include tree does not carry; the symbols are exported by the prebuilt
-// library (checked with nm), so their prototypes are declared here as that header declares them.
+// TfLiteInterpreterResetVariableTensors, TfLiteInterpreterGetVariableTensorCount, the tensor
+// indices of the interpreter's inputs and outputs and TfLiteInterpreterSetCustomAllocationForTensor
+// live in tensorflow/lite/core/c/c_api_experimental.h, which includes
+// tensorflow/lite/c/c_api_types.h, a path the pinned 2.17 include tree does not carry; the symbols
+// are exported by the prebuilt library (checked with nm), so their prototypes are declared here as
+// that header declares them.
 // NOLINTBEGIN(readability-identifier-naming) TFLite's C API spells the names
 extern "C" TFL_CAPI_EXPORT TfLiteStatus
     TfLiteInterpreterResetVariableTensors(TfLiteInterpreter* interpreter);
+extern "C" TFL_CAPI_EXPORT int32_t
+    TfLiteInterpreterGetVariableTensorCount(const TfLiteInterpreter* interpreter);
 extern "C" TFL_CAPI_EXPORT int32_t
     TfLiteInterpreterGetInputTensorIndex(const TfLiteInterpreter* interpreter, int32_t input_index);
 extern "C" TFL_CAPI_EXPORT int32_t
@@ -85,6 +92,15 @@ void tflite_check(TfLiteStatus status,
                               what,
                               "returned TfLiteStatus " + std::to_string(static_cast<int>(status))));
     }
+}
+
+// Whether `tensor` is at `dims`: its rank and every extent.
+bool has_dims(const TfLiteTensor* tensor, std::span<const int64_t> dims) noexcept {
+    if (std::cmp_not_equal(TfLiteTensorNumDims(tensor), dims.size())) { return false; }
+    for (size_t d = 0; d < dims.size(); ++d) {
+        if (TfLiteTensorDim(tensor, static_cast<int32_t>(d)) != dims[d]) { return false; }
+    }
+    return true;
 }
 
 // The anira dtype of a TFLite element type; 0 for one anira has no code for.
@@ -245,12 +261,18 @@ public:
         return (is_input ? m_input_index : m_output_index)[slot] >= 0;
     }
 
-    /// The FIXED warm-up of the record (zeros in); a failing invoke is
+    /// The FIXED warm-up of the record (zeros in) at the template, then, for a record whose
+    /// calls vary in length (Model::time_varies), as many calls at the smallest extents through
+    /// the process path (warm_up_over_scratch): the load's check that the model runs a shorter
+    /// call (a static export refuses the resize), and one call at the template again through it,
+    /// so that a first call there plans nothing anew. A failing invoke is
     /// StatusError(ANIRA_ERROR_ENGINE).
     void warm_up(uint32_t iterations) override;
 
-    /// One inference over the context's descriptors: ANIRA_ERROR_INVALID_ARGUMENT for a
-    /// descriptor this adapter cannot hand the engine, ANIRA_ERROR_ENGINE for a failing call.
+    /// One inference over the context's descriptors, each at the extents it carries:
+    /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
+    /// ANIRA_ERROR_ENGINE for a failing call or an output the model sizes otherwise than its
+    /// descriptor.
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
     /// Re-initialises the model's variable tensors (the state a stateful export keeps between
@@ -261,7 +283,10 @@ private:
     bool has_signature() const noexcept { return m_runner != nullptr; }
     TfLiteTensor* input_tensor(const std::string& name, size_t index);
     const TfLiteTensor* output_tensor(const std::string& name, size_t index);
-    TfLiteStatus resize_input(const std::string& name, size_t index, const std::vector<int>& dims);
+    TfLiteStatus resize_input(const std::string& name, size_t index, std::span<const int> dims);
+    /// Resizes input slot `slot`'s tensor to `dims` where its dims differ; false when the
+    /// interpreter refuses.
+    bool resize_to(size_t slot, std::span<const int64_t> dims);
     TfLiteStatus invoke();
     TfLiteStatus allocate();
     /// The index among the interpreter's tensors of one of its inputs (or outputs), matched by
@@ -281,14 +306,23 @@ private:
     TfLiteInterpreter* m_interpreter = nullptr;
     TfLiteSignatureRunner* m_runner = nullptr;  ///< the first signature's; NULL without one
 
+    /// The record bind was given (the loaded model's, which outlives this executor): what the
+    /// warm-up at the smallest extents runs over.
+    const Model* m_record = nullptr;
     std::vector<TfLiteTensor*> m_inputs;         ///< per input slot: the tensor it fills
     std::vector<const TfLiteTensor*> m_outputs;  ///< per output slot: the tensor it reads
-    std::vector<size_t> m_input_elements;
-    std::vector<size_t> m_output_elements;
-    std::vector<anira_dtype> m_input_dtypes;  ///< per input slot: the record's dtype
-    std::vector<anira_dtype> m_output_dtypes;
-    std::vector<size_t> m_input_bytes;  ///< per input slot: elements times the dtype's size
-    std::vector<size_t> m_output_bytes;
+    std::vector<std::string> m_input_names;      ///< per input slot: its signature key or name
+    std::vector<size_t> m_input_positions;       ///< per input slot: its signature index
+    std::vector<CallSlot> m_input_slots;         ///< per input slot: the call's memory
+    std::vector<CallSlot> m_output_slots;        ///< per output slot: the call's memory
+    /// Per slot: this call's memory, taken before any tensor is resized or allocated.
+    std::vector<CallSlot::Memory> m_input_memory;
+    std::vector<CallSlot::Memory> m_output_memory;
+    /// The dims a resize hands the interpreter, sized to the largest rank at bind (a resize
+    /// allocates nothing of the adapter's).
+    std::vector<int> m_resize_dims;
+    std::vector<size_t> m_input_block_bytes;  ///< per input slot: its block's (the template's)
+    std::vector<size_t> m_output_block_bytes;
     std::vector<int> m_input_index;  ///< per input slot: its tensor's index; -1 copies through it
     std::vector<int> m_output_index;
     std::vector<ChunkBlock> m_input_blocks;  ///< per input slot: the executor's aligned block
@@ -379,7 +413,7 @@ const TfLiteTensor* Instance::output_tensor(const std::string& name, size_t inde
 
 TfLiteStatus Instance::resize_input(const std::string& name,
                                     size_t index,
-                                    const std::vector<int>& dims) {
+                                    std::span<const int> dims) {
     return has_signature()
                ? TfLiteSignatureRunnerResizeInputTensor(m_runner,
                                                         name.c_str(),
@@ -428,6 +462,21 @@ bool Instance::set_allocation(int index, void* memory, size_t bytes) {
 void Instance::bind(const Model& model,
                     const std::vector<SlotBinding>& inputs,
                     const std::vector<SlotBinding>& outputs) {
+    // A record whose calls vary in length plans the interpreter again at every change of
+    // length, and AllocateTensors zeroes the model's variable tensors whenever it plans (the
+    // state reset() zeroes at a stream's start): the stream would lose its state mid-way. The
+    // count is the primary subgraph's (what TfLiteInterpreterGetVariableTensorCount reads): a
+    // first signature over another subgraph of a multi-signature file is not counted. State in
+    // resource variables (VAR_HANDLE) survives a plan.
+    const int32_t variables = TfLiteInterpreterGetVariableTensorCount(m_interpreter);
+    if (model.time_varies() && variables > 0) {
+        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                          std::string(k_engine) + ": the model keeps its state in " +
+                              std::to_string(variables) +
+                              " variable tensors, which TensorFlow Lite zeroes whenever it plans "
+                              "a new length: a record whose calls vary in length needs a model "
+                              "without them");
+    }
     const std::vector<std::string> in_names = input_names();
     const std::vector<std::string> out_names = output_names();
     // Every input the record's engine dims differ from is resized to them (a dynamic extent
@@ -438,13 +487,9 @@ void Instance::bind(const Model& model,
         const TfLiteTensor* tensor = input_tensor(name, inputs[slot].m_index);
         if (tensor == nullptr) { continue; }  // the check below names it
         const std::vector<int64_t>& dims = model.m_inputs[slot].m_dims;
-        bool same = static_cast<size_t>(TfLiteTensorNumDims(tensor)) == dims.size();
-        for (int32_t d = 0; same && d < TfLiteTensorNumDims(tensor); ++d) {
-            same = TfLiteTensorDim(tensor, d) == dims[d];
-        }
-        if (same) { continue; }
+        if (has_dims(tensor, dims)) { continue; }
         const std::vector<int> wanted(dims.begin(), dims.end());
-        if (resize_input(name, inputs[slot].m_index, wanted) != kTfLiteOk) {
+        if (resize_input(name, inputs[slot].m_index, std::span<const int>(wanted)) != kTfLiteOk) {
             check_engine_tensor(model.m_inputs[slot],
                                 engine_tensor_of(tensor, name),
                                 ExtentRule::Exact,
@@ -461,14 +506,16 @@ void Instance::bind(const Model& model,
                  has_signature() ? "TfLiteSignatureRunnerAllocateTensors"
                                  : "TfLiteInterpreterAllocateTensors");
     // The check of the binding rule against the allocated tensors, and the per-slot tensors.
+    m_record = &model;
     m_inputs.clear();
     m_outputs.clear();
-    m_input_elements.clear();
-    m_output_elements.clear();
-    m_input_dtypes.clear();
-    m_output_dtypes.clear();
-    m_input_bytes.clear();
-    m_output_bytes.clear();
+    m_input_names.clear();
+    m_input_positions.clear();
+    m_input_slots.clear();
+    m_output_slots.clear();
+    m_input_block_bytes.clear();
+    m_output_block_bytes.clear();
+    size_t rank = 0;
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         const std::string& name = in_names[inputs[slot].m_index];
         TfLiteTensor* tensor = input_tensor(name, inputs[slot].m_index);
@@ -478,10 +525,12 @@ void Instance::bind(const Model& model,
                             k_engine,
                             "input");
         m_inputs.push_back(tensor);
-        m_input_elements.push_back(model.m_inputs[slot].m_num_elements);
-        m_input_dtypes.push_back(model.m_inputs[slot].m_dtype);
-        m_input_bytes.push_back(model.m_inputs[slot].m_num_elements *
-                                tensor_run::dtype_size(model.m_inputs[slot].m_dtype));
+        m_input_names.push_back(name);
+        m_input_positions.push_back(inputs[slot].m_index);
+        m_input_slots.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
+        m_input_block_bytes.push_back(model.m_inputs[slot].template_elements() *
+                                      tensor_run::dtype_size(model.m_inputs[slot].m_dtype));
+        rank = std::max(rank, model.m_inputs[slot].m_dims.size());
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         const std::string& name = out_names[outputs[slot].m_index];
@@ -492,11 +541,13 @@ void Instance::bind(const Model& model,
                             k_engine,
                             "output");
         m_outputs.push_back(tensor);
-        m_output_elements.push_back(model.m_outputs[slot].m_num_elements);
-        m_output_dtypes.push_back(model.m_outputs[slot].m_dtype);
-        m_output_bytes.push_back(model.m_outputs[slot].m_num_elements *
-                                 tensor_run::dtype_size(model.m_outputs[slot].m_dtype));
+        m_output_slots.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
+        m_output_block_bytes.push_back(model.m_outputs[slot].template_elements() *
+                                       tensor_run::dtype_size(model.m_outputs[slot].m_dtype));
     }
+    m_input_memory.assign(m_inputs.size(), CallSlot::Memory{});
+    m_output_memory.assign(m_outputs.size(), CallSlot::Memory{});
+    m_resize_dims.assign(rank, 0);
     // In place: each tensor's index among the interpreter's, and the executor's aligned block as
     // its custom allocation until a call binds the slot's memory; a tensor without an index or
     // one the interpreter refuses the allocation for is copied through instead.
@@ -504,7 +555,7 @@ void Instance::bind(const Model& model,
         const size_t count = is_input ? m_inputs.size() : m_outputs.size();
         std::vector<int>& indices = is_input ? m_input_index : m_output_index;
         std::vector<ChunkBlock>& blocks = is_input ? m_input_blocks : m_output_blocks;
-        const std::vector<size_t>& bytes = is_input ? m_input_bytes : m_output_bytes;
+        const std::vector<size_t>& bytes = is_input ? m_input_block_bytes : m_output_block_bytes;
         indices.assign(count, -1);
         blocks.clear();
         blocks.reserve(count);
@@ -526,10 +577,18 @@ void Instance::bind(const Model& model,
     m_output_target.assign(m_outputs.size(), nullptr);
 }
 
+bool Instance::resize_to(size_t slot, std::span<const int64_t> dims) {
+    if (has_dims(m_inputs[slot], dims)) { return true; }
+    for (size_t d = 0; d < dims.size(); ++d) { m_resize_dims[d] = static_cast<int>(dims[d]); }
+    return resize_input(m_input_names[slot],
+                        m_input_positions[slot],
+                        std::span<const int>(m_resize_dims.data(), dims.size())) == kTfLiteOk;
+}
+
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0) { return; }
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
-        const std::vector<std::byte> zeros(m_input_bytes[slot], std::byte{0});
+        const std::vector<std::byte> zeros(m_input_block_bytes[slot], std::byte{0});
         tflite_check(TfLiteTensorCopyFromBuffer(m_inputs[slot], zeros.data(), zeros.size()),
                      "TfLiteTensorCopyFromBuffer (warm-up)");
     }
@@ -537,6 +596,13 @@ void Instance::warm_up(uint32_t iterations) {
         // A warm-up that fails fails prepare: the model cannot run.
         tflite_check(invoke(), "TfLiteInterpreterInvoke (warm-up)");
     }
+    // A record whose calls vary in length: the smallest extents too, through the process path,
+    // so that a model that cannot run them fails at load and not at its first short call.
+    if (m_record == nullptr || !m_record->time_varies()) { return; }
+    const auto call = [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); };
+    warm_up_over_scratch(*m_record, 0, iterations, call);
+    // Then one call at the template again, so that a first call there plans nothing anew.
+    warm_up_over_scratch(*m_record, 1, 0, call);
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {
@@ -548,67 +614,89 @@ void Instance::run(const anira_engine_ctx& ctx) {
                 " inputs and " + std::to_string(ctx.num_outputs) + " outputs for a model of " +
                 std::to_string(m_inputs.size()) + " and " + std::to_string(m_outputs.size()));
     }
-    const auto packed = [this](const anira_tensor& tensor, bool is_input, size_t slot) {
-        const anira_dtype dtype = is_input ? m_input_dtypes[slot] : m_output_dtypes[slot];
-        const size_t elements = is_input ? m_input_elements[slot] : m_output_elements[slot];
-        void* data = host_packed(tensor, dtype, elements);
-        if (data == nullptr) {
-            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                              std::string(k_engine) + ": " + (is_input ? "input" : "output") +
-                                  " slot " + std::to_string(slot) + " is not a packed " +
-                                  capi::dtype_word(dtype) + " host block of " +
-                                  std::to_string(elements) + " elements");
+    // Every slot's memory at the extents its descriptor carries, taken first; an input whose
+    // extents differ from its tensor's is resized (the AllocateTensors below re-plans then).
+    for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
+        m_input_memory[slot] = m_input_slots[slot].memory_of(ctx.inputs[slot]);
+        if (!resize_to(slot, m_input_memory[slot].m_dims)) {
+            throw StatusError(ANIRA_ERROR_ENGINE,
+                              std::string(k_engine) + ": input slot " + std::to_string(slot) +
+                                  ": the interpreter refused the call's extents");
         }
-        return data;
+    }
+    for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
+        m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
+    }
+    const auto bytes_of = [](const CallSlot& slot, const CallSlot::Memory& memory) {
+        return memory.m_elements * tensor_run::dtype_size(slot.record().m_dtype);
     };
     // In: the slot's memory is the tensor's allocation where it is on TFLite's boundary, else
     // it is copied into the executor's block (the tensor's allocation then), or through the
-    // tensor for a slot bind could not bind.
+    // tensor, after the allocation, for a slot bind could not bind.
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
-        void* data = packed(ctx.inputs[slot], true, slot);
-        const size_t bytes = m_input_bytes[slot];
+        void* data = m_input_memory[slot].m_data;
+        const size_t bytes = bytes_of(m_input_slots[slot], m_input_memory[slot]);
         const int index = m_input_index[slot];
-        if (index >= 0 && aligned_to(data, k_tensor_alignment) &&
-            set_allocation(index, data, bytes)) {
+        if (index < 0) { continue; }
+        if (aligned_to(data, k_tensor_alignment) && set_allocation(index, data, bytes)) {
             continue;
         }
-        if (index >= 0) {
-            std::memcpy(m_input_blocks[slot].data(), data, bytes);
-            if (!set_allocation(index, m_input_blocks[slot].data(), bytes)) {
-                throw StatusError(ANIRA_ERROR_ENGINE,
-                                  std::string(k_engine) + ": input slot " + std::to_string(slot) +
-                                      ": the interpreter refused the executor's own block");
-            }
-        } else {
-            tflite_check(TfLiteTensorCopyFromBuffer(m_inputs[slot], data, bytes),
-                         "TfLiteTensorCopyFromBuffer");
+        std::memcpy(m_input_blocks[slot].data(), data, bytes);
+        if (!set_allocation(index, m_input_blocks[slot].data(), bytes)) {
+            throw StatusError(ANIRA_ERROR_ENGINE,
+                              std::string(k_engine) + ": input slot " + std::to_string(slot) +
+                                  ": the interpreter refused the executor's own block");
         }
         count_copy_in();
     }
     // Out: likewise; what is not bound in place is copied out after the invoke.
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        void* data = packed(ctx.outputs[slot], false, slot);
+        void* data = m_output_memory[slot].m_data;
+        const size_t bytes = bytes_of(m_output_slots[slot], m_output_memory[slot]);
         m_output_target[slot] = data;
         const int index = m_output_index[slot];
         if (index < 0) { continue; }
-        if (aligned_to(data, k_tensor_alignment) &&
-            set_allocation(index, data, m_output_bytes[slot])) {
+        if (aligned_to(data, k_tensor_alignment) && set_allocation(index, data, bytes)) {
             continue;
         }
-        if (!set_allocation(index, m_output_blocks[slot].data(), m_output_bytes[slot])) {
+        if (!set_allocation(index, m_output_blocks[slot].data(), bytes)) {
             throw StatusError(ANIRA_ERROR_ENGINE,
                               std::string(k_engine) + ": output slot " + std::to_string(slot) +
                                   ": the interpreter refused the executor's own block");
         }
     }
     tflite_check(allocate(), "AllocateTensors (the call's allocations)");
+    for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
+        if (m_input_index[slot] >= 0) { continue; }
+        tflite_check(
+            TfLiteTensorCopyFromBuffer(m_inputs[slot],
+                                       m_input_memory[slot].m_data,
+                                       bytes_of(m_input_slots[slot], m_input_memory[slot])),
+            "TfLiteTensorCopyFromBuffer");
+        count_copy_in();
+    }
     tflite_check(invoke(), "TfLiteInterpreterInvoke");
+    // Every output as the invoke sized it must be its descriptor's bytes: one the runtime
+    // planned larger than a custom allocation failed AllocateTensors above, and one it sizes
+    // in the invoke (a dynamic output, copied through its tensor) is known only now.
+    for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
+        const size_t bytes = bytes_of(m_output_slots[slot], m_output_memory[slot]);
+        if (TfLiteTensorByteSize(m_outputs[slot]) != bytes) {
+            throw StatusError(
+                ANIRA_ERROR_ENGINE,
+                std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                    ": the model made " + std::to_string(TfLiteTensorByteSize(m_outputs[slot])) +
+                    " bytes there in this call, its descriptor holds " + std::to_string(bytes));
+        }
+    }
     // A result the runtime left elsewhere than the slot's memory (the executor's block, the
     // interpreter's own tensor, or a tensor an in-place operator re-pointed) is copied.
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
         const void* result = TfLiteTensorData(m_outputs[slot]);
         if (result == m_output_target[slot]) { continue; }
-        std::memcpy(m_output_target[slot], result, m_output_bytes[slot]);
+        std::memcpy(m_output_target[slot],
+                    result,
+                    bytes_of(m_output_slots[slot], m_output_memory[slot]));
         count_copy_out();
     }
 }
@@ -685,6 +773,7 @@ public:
 protected:
     void do_load(const Model& model) override {
         require_dtypes(model, k_engine, carries);
+        require_bounded(model, k_engine);
         m_shared = std::make_shared<const SharedModel>(model);
         auto probe = std::make_unique<Instance>(m_shared);
         const std::vector<std::string> in_names = probe->input_names();

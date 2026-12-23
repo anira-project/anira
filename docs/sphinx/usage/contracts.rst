@@ -204,7 +204,8 @@ four inferences; under an explicit budget the timings are only reported.
   the pass, every executor of a built-in engine warms up over its own scratch when it is made (at
   load, or at an exclusive handler's prepare): one inference at the template's extents (two for
   LibTorch, whose graph executor profiles a method's first call and optimises at its second),
-  and one more at the smallest extents for a model whose calls vary in length.
+  and one more at the smallest extents for a model whose calls vary in length, which also checks
+  at load that the model runs them (a static export fails the load there).
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass
 measured, under either budget kind, keyed like its pool of loaded models (the engine, the provider

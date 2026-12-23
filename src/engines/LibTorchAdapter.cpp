@@ -549,6 +549,7 @@ public:
 protected:
     void do_load(const Model& model) override {
         require_dtypes(model, k_engine, carries);
+        require_bounded(model, k_engine);
         auto probe = std::make_unique<Instance>(model);
         const Instance& first = *probe;
 

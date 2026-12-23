@@ -4019,8 +4019,8 @@ TEST(AbiEngine, ADetachedHandleNamesTheEngineWhileSomethingHoldsIt) {
 
 // The engine's flags travel into anira_plan_info.engine_flags of every plan of the engine; a
 // built-in engine's plan reads its adapter's promises on the plan's provider
-// (engine::builtin_flags: ANIRA_ENGINE_FLAG_DYNAMIC_TIME for ONNX Runtime and LibTorch on the CPU
-// path, nothing else), and ANIRA_PLAN_INFO_INIT's tail is 0.
+// (engine::builtin_flags: ANIRA_ENGINE_FLAG_DYNAMIC_TIME for every built-in engine on the CPU
+// path of a native build, nothing else), and ANIRA_PLAN_INFO_INIT's tail is 0.
 TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
     const anira_plan_info init = ANIRA_PLAN_INFO_INIT;
     EXPECT_EQ(init.engine_flags, 0U);
@@ -4087,8 +4087,7 @@ TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
                                                    static_cast<anira_provider>(row.provider));
             EXPECT_EQ(row.engine_flags, promised) << "engine " << static_cast<int>(row.engine);
 #if !defined(__EMSCRIPTEN__)  // a WebAssembly build's built-in plans report no flag
-            if (row.provider == ANIRA_PROVIDER_CPU &&
-                (row.engine == ANIRA_ENGINE_ONNXRUNTIME || row.engine == ANIRA_ENGINE_LIBTORCH)) {
+            if (row.provider == ANIRA_PROVIDER_CPU && row.engine != ANIRA_ENGINE_CUSTOM) {
                 EXPECT_EQ(row.engine_flags, static_cast<uint32_t>(ANIRA_ENGINE_FLAG_DYNAMIC_TIME))
                     << "engine " << static_cast<int>(row.engine);
             }

@@ -440,10 +440,26 @@ built-in one's are its own, below); a bit the header does not define is
 - ``ANIRA_ENGINE_FLAG_STATE_ALIAS``: the engine keeps its own aliasing of a State pair: one stable
   buffer as both halves, never flipped (:ref:`engines-state`). Honoured per plan.
 
-Of the built-in engines, ONNX Runtime and LibTorch set ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the
-CPU path of a native build, not under WebAssembly, where no probe ran them (every input in place
-at the call's extent; ONNX Runtime's outputs in place too, LibTorch's copied once, as at a fixed
-extent); none sets another.
+Every built-in engine sets ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on the CPU path of a native build,
+not on another provider nor under WebAssembly, where no probe ran them; none sets another. Each
+call runs at its own extents, every slot bound as at a fixed extent: in place on ONNX Runtime,
+TensorFlow Lite and LiteRT (on their boundaries; a LiteRT output the runtime sizes only in the
+run, a dynamic one, is copied out of the template's buffer for a call below the template),
+LibTorch's outputs copied once, ExecuTorch's inputs in place where the memory plan leaves them
+out, an unplanned output in place where the call's memory holds the export's bound (a kernel
+resizes its output within that bound alone), and the rest copied. ONNX Runtime, LibTorch and
+ExecuTorch (a portable export, the one the probe ran) ask for no more allocations at a new length
+than at a steady one once an executor warmed up; TensorFlow Lite and
+LiteRT plan the call's shape again at every change of length, so they never pair the flag with
+``ANIRA_ENGINE_FLAG_REALTIME_SAFE``. Every built-in engine refuses at load a template without a
+bound (``ANIRA_ERROR_NOT_SUPPORTED``: it runs every call at or below its template), and every
+executor of a record whose calls vary in length warms up at the smallest extents too, so a model
+that cannot run them (a static export) fails the load. A call whose output descriptor does not
+carry what the model makes at its input's extents is ``ANIRA_ERROR_ENGINE`` and writes nothing
+past the output. ExecuTorch runs at or below the bound its export planned (a template above it is
+``ANIRA_ERROR_CONFIG``); TensorFlow Lite refuses a record whose calls vary in length over a model
+with variable tensors (``ANIRA_ERROR_NOT_SUPPORTED``), whose state it zeroes whenever it plans a
+new length; state a model keeps in resource variables carries across a change of length.
 ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the

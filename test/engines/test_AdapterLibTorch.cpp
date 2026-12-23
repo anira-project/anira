@@ -448,6 +448,21 @@ TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
     anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_LIBTORCH, "pt", 1);
 }
 
+// A call whose output descriptor is at another legal extent than its input's fails
+// (ANIRA_ERROR_ENGINE) and writes nothing past the output's memory.
+TEST(AdapterLibTorch, AnOutputAtAnotherExtentThanItsInputIsRefused) {
+    anira_test::expect_an_output_at_another_extent_is_refused(ANIRA_ENGINE_LIBTORCH, "pt");
+}
+
+// A template without a bound on its Time axis (an unbounded window's), on either side, is
+// refused at load, naming the engine (every built-in adapter runs a call at or below its
+// template).
+TEST(AdapterLibTorch, AnUnboundedTemplateIsRefusedAtLoad) {
+    anira_test::expect_an_unbounded_template_is_refused_at_load(ANIRA_ENGINE_LIBTORCH,
+                                                                "pt",
+                                                                "libtorch");
+}
+
 // An output descriptor the adapter cannot take (another dtype than the record's, no memory) fails
 // the call with ANIRA_ERROR_INVALID_ARGUMENT: nothing is copied into it and no copy is counted. The
 // descriptor is taken before the result's dtype and size are checked: a call whose result does not
