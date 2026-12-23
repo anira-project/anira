@@ -2141,9 +2141,9 @@ TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheQuantumNeverMissesInline) {
 
 // A quantum whose blocks the latency cannot count on is refused at prepare with ANIRA_ERROR_CONFIG,
 // naming why: a common denominator above 2^31 units per hop (1/1048573 to 1 frame by 1/1048571),
-// a block or quantum rationalize() reads as 0 (1e-7 of a frame). Ends a relative 1e-6 apart are
-// one block, the fixed contract's, whatever the quantum: they prepare at the fixed block's
-// latency.
+// a block or quantum rationalize() reads as 0 (1e-7 of a frame), the default quantum's grid alike.
+// Ends a relative 1e-6 apart are one block, the fixed contract's, whatever the quantum: they
+// prepare at the fixed block's latency.
 TEST(AbiHandlerTensor, AQuantumsGridItCannotCountOnIsConfigAtPrepare) {
     const anira_test::Context context(2);
     const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
@@ -2182,6 +2182,19 @@ TEST(AbiHandlerTensor, AQuantumsGridItCannotCountOnIsConfigAtPrepare) {
     EXPECT_NE(tiny.m_message.find("too small to represent"), std::string::npos) << tiny.m_message;
     const Prepared fine = prepare(1, 1.0 / 2048.0, 1.0, 1.0 / 2048.0);
     EXPECT_EQ(fine.m_status, ANIRA_OK) << fine.m_message;
+    // Without a quantum the default's grid is held to the same rules: ends whose denominators share
+    // no grid of 2^31 steps (1/1048573 to 3/1048571), a smallest block read as 0 (1e-7 of a frame).
+    const Prepared coarse_default = prepare(1, 1.0 / 1048573.0, 3.0 / 1048571.0, 0.0);
+    EXPECT_EQ(coarse_default.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(coarse_default.m_message.find("share no grid of at most 2^31 steps per hop"),
+              std::string::npos)
+        << coarse_default.m_message;
+    const Prepared tiny_default = prepare(1, 1e-7, 1.0, 0.0);
+    EXPECT_EQ(tiny_default.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(tiny_default.m_message.find("too small to represent"), std::string::npos)
+        << tiny_default.m_message;
+    const Prepared fine_default = prepare(1, 1.0 / 2048.0, 1.0, 0.0);
+    EXPECT_EQ(fine_default.m_status, ANIRA_OK) << fine_default.m_message;
 
     const Prepared fixed = prepare(4, 0.25, 0.25, 0.0);
     ASSERT_EQ(fixed.m_status, ANIRA_OK) << fixed.m_message;
