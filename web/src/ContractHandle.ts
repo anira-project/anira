@@ -448,7 +448,7 @@ export class ContractHandle {
     if (windowMax !== undefined && !Number.isSafeInteger(windowMax)) {
       throw new AniraError(
         anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
-        `anira_contract_async_set_window_max: a window_max is a positive integer, got ${windowMax}`
+        `anira_contract_async_set_window_max: a window_max is a positive integer of at most ${Number.MAX_SAFE_INTEGER}, got ${windowMax}`
       )
     }
     // A limit not above 0 reaches the C entry as 0, which it refuses: ANIRA_UNBOUNDED (-1) is

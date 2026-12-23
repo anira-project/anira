@@ -608,9 +608,10 @@ void resolve_anchor(const anira_model_config& model, const HardContract* hard, D
     if (spec == nullptr) { config_error("anchor '" + model.m_anchor + "' names no tensor"); }
     const bool buffer_anchor = buffer_with_job_time(*spec, derived_of(is_input, index));
     if (spec->m_role != ANIRA_ROLE_STREAMED && !buffer_anchor) {
-        const std::string what =
-            // A Buffer that is not the job's with a Time axis has a data-dependent one.
-            windowless(spec->m_role, derived_of(is_input, index).m_time_axis.has_value());
+        // A Buffer whose Time axis the job does not set, yet which has one, has a data-dependent
+        // one.
+        const bool data_dependent_time = derived_of(is_input, index).m_time_axis.has_value();
+        const std::string what = windowless(spec->m_role, data_dependent_time);
         config_error("anchor '" + model.m_anchor + "' is " + what +
                      "; the anchor is a Streamed tensor, or under an Async contract a Buffer "
                      "tensor whose Time axis the job sets");
