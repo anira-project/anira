@@ -49,18 +49,24 @@ struct DerivedSpec {
                                             ///< element type of its chunk buffer
     int64_t m_channels = 1;                 ///< Streamed: the Channel axis extent, 1 without one;
                                             ///< Static and Buffer: 1 (the tag names an axis there)
-    /// Streamed only: the window in effect, [m_window_min, m_window_max] and m_overlap. The
-    /// spec's when it declares one (window_min > 0); else derived (m_window_derived): from a
-    /// fixed Time extent E the fixed window E, from a dynamic one the flexible window [1,
-    /// ANIRA_UNBOUNDED], overlap 0 either way. The spec itself is never written, so a model
-    /// config written back keeps whether it declared a window.
+    /// A Streamed tensor, and a Buffer tensor whose Time axis the job sets (it has one, not
+    /// ANIRA_DATA_DEPENDENT): the window in effect, [m_window_min, m_window_max] and m_overlap
+    /// (always 0 on a Buffer); 0, 0, 0 for every other tensor. The spec's when it declares one
+    /// (window_min > 0); else derived (m_window_derived): from a fixed Time extent E the fixed
+    /// window E, from a dynamic one the flexible window [1, ANIRA_UNBOUNDED], overlap 0 either
+    /// way. The spec itself is never written, so a model config written back keeps whether it
+    /// declared a window.
     int64_t m_window_min = 0;
     int64_t m_window_max = 0;
     int64_t m_overlap = 0;
     bool m_window_derived = false;
+    /// The spec's window quantum on a tensor with a window: the legal windows are its multiples
+    /// inside [m_window_min, m_window_max] (0 and 1 declare none); check_spec refused a window
+    /// that holds none.
+    int64_t m_window_quantum = 0;
     int64_t m_window_used = 0;  ///< Streamed only: the window, a flexible one pinned from the
-                                ///< anchor hop (pin_anchor_hop)
-    int64_t m_hop = 0;          ///< Streamed: window_used - overlap; Static and Buffer: 0
+                                ///< anchor hop (pin_anchor_hop); 0 until pinned, and on a Buffer
+    int64_t m_hop = 0;          ///< Streamed: window_used - overlap; Static, State and Buffer: 0
     std::optional<size_t> m_time_axis;  ///< the Time axis, when the spec has one
 };
 
@@ -87,8 +93,15 @@ struct Derived {
     std::vector<PlanKey> m_plans;  ///< the plan table: the plans of every surviving row, in
                                    ///< entry order and, within a row, candidate order; the
                                    ///< dense plan index of the handler is the position here
-    bool m_anchor_named = false;   ///< false: the first Streamed input, else the first
-                                   ///< Streamed output (2.x k_first_streamable)
+    /// Whether the model has an anchor: false for a model with neither a Streamed tensor nor a
+    /// Buffer input whose Time axis the job sets (an image model), which only an Async contract
+    /// runs; the two fields below then name input 0 and mean nothing.
+    bool m_has_anchor = true;
+    bool m_anchor_named = false;  ///< false: the first Streamed input, else the first Streamed
+                                  ///< output (2.x k_first_streamable), else the first Buffer
+                                  ///< input whose Time axis the job sets
+    /// The anchor: a Streamed tensor, or (without a contract, and under Async) a Buffer tensor
+    /// whose Time axis the job sets, which pins no hop (pin_anchor_hop).
     bool m_anchor_is_input = true;
     size_t m_anchor_index = 0;
     /// The model carries state from one inference to the next: a stateful model, or one with a
@@ -199,8 +212,10 @@ std::string engine_label(const ModelEntry& row);
 std::vector<anira_engine> enabled_engines();
 
 /// Runs every section-2 rule the 2.x runtime can honour, in order, and derives the
-/// per-tensor quantities; contract may be NULL (no contract rule runs, flexible windows
-/// take the smallest anchor hop the windows and time ratios allow). The candidates narrow
+/// per-tensor quantities; contract may be NULL (no contract rule runs, the anchor rules are the
+/// Async contract's, which admit a Buffer anchor and a model without one, and flexible windows
+/// take the smallest anchor hop the windows and time ratios allow, without the quantum check a
+/// Hard contract makes of its pinned windows). The candidates narrow
 /// the model entries and make the plan table
 /// (Derived::m_plans): NULL keeps every row as one plan (the bridge's rule; the handler always
 /// names its set), a built-in engine keeps its rows, ANIRA_ENGINE_CUSTOM with an engine_id
@@ -230,8 +245,9 @@ void validate(const anira_model_config& model,
 /// one set of State buffers, one latency model). Compares what the validator derived for the
 /// variant `other_variant` under the contract the first was derived under: the number of tensors
 /// per side and, at every position, the role, the canonical name, the dtype, the resolved extents,
-/// the channel count, the window in effect (its minimum, its maximum, the overlap and the
-/// value a flexible one is pinned to), the hop and the Time axis; then the anchor, the State
+/// the channel count, the window in effect (its minimum, its maximum, the overlap, the window
+/// quantum, 0 and 1 alike, and the value a flexible one is pinned to), the hop and the Time
+/// axis; then the anchor (or that there is none), the State
 /// pairs (which output feeds which input) and whether the model is stateful; and, for a
 /// stateless model, max_instances. The comparison is on the resolved quantities,
 /// so two configs that spell a window differently (declared against derived from the Time

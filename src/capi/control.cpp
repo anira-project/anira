@@ -395,7 +395,8 @@ void check_miss_policy(const anira::capi::HardContract& hard,
     }
 }
 
-// The Buffer rule of prepare, after validate. A Buffer tensor is a per-job payload: the whole
+// The Buffer rule of a Hard prepare, ahead of validate (whose Hard rules a model of Buffer
+// tensors alone breaks too: no Streamed anchor). A Buffer tensor is a per-job payload: the whole
 // submitted buffer is one tensor, which is what an Async submit carries. A Hard contract streams
 // blocks and has no job to attach it to, so the handler refuses the model here, where the
 // contract is first known. The spec itself stays valid (create and the model files take it),
@@ -3127,6 +3128,10 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     const anira::capi::ProcessorFacts processors = anira::capi::processor_facts(processor);
     const anira::capi::EngineFacts engines =
         anira::capi::engine_facts(handler.m_pipeline.m_engines);
+    // The Buffer rule first, ahead of the rules a model of Buffer tensors alone breaks under a
+    // Hard contract (no Streamed anchor, a Buffer anchor): such a model is the Async contract's,
+    // NOT_SUPPORTED here, as every Buffer spec under a Hard contract is.
+    if (snapshot.is_hard()) { check_buffer_specs(model); }
     std::vector<anira::capi::Derived> variants =
         validate_variants(handler.m_pipeline, &snapshot, processors, engines);
     const anira::capi::Derived& derived = variants[first_variant];
@@ -3167,7 +3172,6 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                        "may not block, so its waits spin");
     }
     const anira::capi::HardContract& hard = *snapshot.hard();
-    check_buffer_specs(model);
     // The processor's promise for the phases the execution runs on the driver thread: under auto
     // those every Hard execution runs there, the inference hooks being auto's own question
     // (missing_inline_promise).
