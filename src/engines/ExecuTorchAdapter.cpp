@@ -440,9 +440,9 @@ private:
     /// to the call's extents first), executes, and copies every result that did not land in its
     /// descriptor's memory; throws StatusError.
     void run(const anira_engine_ctx& ctx);
-    /// Re-points input slot `slot`'s kept tensor at `data` and resizes it to `dims` where its
-    /// element count differs (in place, within the template it was made at).
-    void point_input(size_t slot, void* data, std::span<const int64_t> dims);
+    /// Sets input slot `slot`'s kept tensor to the call's memory: its data, and its extents
+    /// where the element count differs (resized in place, within the template it was made at).
+    void set_input_memory(size_t slot, const CallSlot::Memory& memory);
     /// Whether the plan owns each tensor of a side, and an output's capacity (its meta's bytes,
     /// the planned upper bound), from the method's meta.
     std::vector<bool> planned(bool is_input);
@@ -671,16 +671,15 @@ void Instance::bind(const Model& model,
     m_output_memory.assign(outputs.size(), CallSlot::Memory{});
 }
 
-void Instance::point_input(size_t slot, void* data, std::span<const int64_t> dims) {
+void Instance::set_input_memory(size_t slot, const CallSlot::Memory& memory) {
     const executorch::extension::TensorPtr& tensor = m_input_tensors[slot];
-    tensor->unsafeGetTensorImpl()->set_data(data);
-    size_t elements = 1;
-    for (const int64_t extent : dims) { elements *= static_cast<size_t>(extent); }
-    if (std::cmp_equal(tensor->numel(), elements)) { return; }
-    executorch_check(executorch::runtime::resize_tensor(
-                         *tensor,
-                         executorch::aten::ArrayRef<int64_t>(dims.data(), dims.size())),
-                     "resize_tensor (input)");
+    tensor->unsafeGetTensorImpl()->set_data(memory.m_data);
+    if (std::cmp_equal(tensor->numel(), memory.m_elements)) { return; }
+    executorch_check(
+        executorch::runtime::resize_tensor(
+            *tensor,
+            executorch::aten::ArrayRef<int64_t>(memory.m_dims.data(), memory.m_dims.size())),
+        "resize_tensor (input)");
 }
 
 void Instance::warm_up(uint32_t iterations) {
@@ -713,7 +712,7 @@ void Instance::run(const anira_engine_ctx& ctx) {
     // for a planned one (the runtime's copy, not the adapter's: nothing counted).
     for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
         const CallSlot::Memory memory = m_input_slots[slot].memory_of(ctx.inputs[slot]);
-        point_input(slot, memory.m_data, memory.m_dims);
+        set_input_memory(slot, memory);
     }
     // Out: every slot's memory at the call's extents; every output the plan leaves out bound to
     // it, the method's own output resized to the call's extents first (set_output_data_ptr

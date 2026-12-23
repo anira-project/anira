@@ -558,8 +558,9 @@ private:
     /// run over another buffer type than its first run's, probe P2g). Throws StatusError for a
     /// descriptor neither can take.
     LiteRtTensorBuffer buffer_for(const CallSlot::Memory& memory, size_t slot, bool is_input);
-    /// Destroys every kept buffer over a slot's memory (no-op on empty entries).
-    void drop_kept() noexcept;
+    /// Destroys every buffer made for calls: the kept ones over a slot's memory and the
+    /// slots' extent buffers (no-op on empty entries).
+    void drop_call_buffers() noexcept;
     /// Destroys every LiteRT handle this executor owns (no-op on nulls).
     void release() noexcept;
 
@@ -635,7 +636,7 @@ Instance::~Instance() {
     release();
 }
 
-void Instance::drop_kept() noexcept {
+void Instance::drop_call_buffers() noexcept {
     for (std::vector<KeptTable>* tables : {&m_kept_inputs, &m_kept_outputs}) {
         for (KeptTable& table : *tables) {
             for (KeptBuffer& kept : table.m_entries) {
@@ -654,7 +655,7 @@ void Instance::drop_kept() noexcept {
 }
 
 void Instance::release() noexcept {
-    drop_kept();
+    drop_call_buffers();
     for (auto& buffer : m_input_buffers) {
         if (buffer) { LiteRtDestroyTensorBuffer(buffer); }
     }
@@ -738,7 +739,7 @@ void Instance::bind(const Model& model,
     }
     m_call_inputs.assign(m_input_buffers.size(), nullptr);
     m_call_outputs.assign(m_output_buffers.size(), nullptr);
-    drop_kept();
+    drop_call_buffers();
     m_kept_inputs.assign(inputs.size(), KeptTable{});
     m_kept_outputs.assign(outputs.size(), KeptTable{});
     m_input_extent_buffers.assign(inputs.size(), ExtentBuffer{});
@@ -899,7 +900,7 @@ void Instance::warm_up(uint32_t iterations) {
                          0,
                          iterations,
                          [this](const anira_engine_ctx& ctx, bool /*first*/) { run(ctx); });
-    drop_kept();
+    drop_call_buffers();
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {

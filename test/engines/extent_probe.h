@@ -97,9 +97,9 @@ public:
 
 /// A float buffer of k_max + k_guard elements on anira's chunk alignment
 /// (anira_test::AlignedFloats).
-class AlignedFloats : public anira_test::AlignedFloats {
+class ProbeBuffer : public anira_test::AlignedFloats {
 public:
-    AlignedFloats() : anira_test::AlignedFloats(static_cast<size_t>(k_max) + k_guard) {}
+    ProbeBuffer() : anira_test::AlignedFloats(static_cast<size_t>(k_max) + k_guard) {}
 };
 
 /// The most allocation requests (of the process: every thread) and bytes one call of a group asked
@@ -137,19 +137,19 @@ struct ExtentRecord {
 };
 
 /// The input ramp of a call: small integers and halves, so 2 * x is exact.
-inline void fill_input(AlignedFloats& input, int64_t extent) {
+inline void fill_input(ProbeBuffer& input, int64_t extent) {
     for (int64_t n = 0; n < extent; ++n) {
         input[static_cast<size_t>(n)] = static_cast<float>((n % 64) - 32) * 0.5F;
     }
 }
 
 /// The output before a call: the guard value everywhere.
-inline void fill_guard(AlignedFloats& output) {
+inline void fill_guard(ProbeBuffer& output) {
     for (size_t n = 0; n < k_max + k_guard; ++n) { output[n] = k_guard_value; }
 }
 
 /// Whether the call doubled its input and left everything past its extent alone.
-inline bool check_call(const AlignedFloats& input, const AlignedFloats& output, int64_t extent) {
+inline bool check_call(const ProbeBuffer& input, const ProbeBuffer& output, int64_t extent) {
     for (int64_t n = 0; n < extent; ++n) {
         const auto index = static_cast<size_t>(n);
         if (output[index] != k_weight * input[index]) { return false; }
@@ -164,8 +164,8 @@ inline bool check_call(const AlignedFloats& input, const AlignedFloats& output, 
 /// adds its allocations to `cost` (none: not counted).
 inline void call(ExtentRunner& runner,
                  int64_t extent,
-                 AlignedFloats& input,
-                 AlignedFloats& output,
+                 ProbeBuffer& input,
+                 ProbeBuffer& output,
                  ExtentRecord& record,
                  CallCost* cost = nullptr) {
     fill_input(input, extent);
@@ -194,8 +194,8 @@ inline void call(ExtentRunner& runner,
 /// length once, counted, then each once more, counted; the three extents once more.
 inline ExtentRecord probe_bounded(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     for (int pass = 0; pass < 2; ++pass) {
         call(runner, k_min, input, output, record);
         call(runner, k_max, input, output, record);
@@ -223,8 +223,8 @@ inline ExtentRecord probe_bounded(ExtentRunner& runner) {
 /// increasing order, each counted at its first call, then each again twice, the second counted.
 inline ExtentRecord probe_unbounded(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     const std::array<int64_t, 3> increasing{k_min, k_mid, k_max};
     for (size_t i = 0; i < increasing.size(); ++i) {
         call(runner, increasing[i], input, output, record, &record.m_first[i]);
@@ -243,8 +243,8 @@ inline ExtentRecord probe_unbounded(ExtentRunner& runner) {
 /// then k_fixed_calls more at it, counted as steady.
 inline ExtentRecord probe_after_creation(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     for (const int64_t extent : {k_min, k_max}) {
         call(runner, extent, input, output, record, &record.m_change);
     }
@@ -265,8 +265,8 @@ inline ExtentRecord probe_after_creation(ExtentRunner& runner) {
 /// counted as steady: what a fixed record's runner asks of its executor's own warm-up.
 inline ExtentRecord probe_first_call(ExtentRunner& runner) {
     ExtentRecord record;
-    AlignedFloats input;
-    AlignedFloats output;
+    ProbeBuffer input;
+    ProbeBuffer output;
     call(runner, k_max, input, output, record, &record.m_first_call);
     for (int n = 0; n < k_fixed_calls; ++n) {
         call(runner, k_max, input, output, record, &record.m_steady);

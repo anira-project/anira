@@ -52,10 +52,10 @@
 
 // TfLiteInterpreterResetVariableTensors, TfLiteInterpreterGetVariableTensorCount, the tensor
 // indices of the interpreter's inputs and outputs and TfLiteInterpreterSetCustomAllocationForTensor
-// live in
-// tensorflow/lite/core/c/c_api_experimental.h, which includes tensorflow/lite/c/c_api_types.h,
-// a path the pinned 2.17 include tree does not carry; the symbols are exported by the prebuilt
-// library (checked with nm), so their prototypes are declared here as that header declares them.
+// live in tensorflow/lite/core/c/c_api_experimental.h, which includes
+// tensorflow/lite/c/c_api_types.h, a path the pinned 2.17 include tree does not carry; the symbols
+// are exported by the prebuilt library (checked with nm), so their prototypes are declared here as
+// that header declares them.
 // NOLINTBEGIN(readability-identifier-naming) TFLite's C API spells the names
 extern "C" TFL_CAPI_EXPORT TfLiteStatus
     TfLiteInterpreterResetVariableTensors(TfLiteInterpreter* interpreter);
@@ -92,6 +92,15 @@ void tflite_check(TfLiteStatus status,
                               what,
                               "returned TfLiteStatus " + std::to_string(static_cast<int>(status))));
     }
+}
+
+// Whether `tensor` is at `dims`: its rank and every extent.
+bool has_dims(const TfLiteTensor* tensor, std::span<const int64_t> dims) noexcept {
+    if (std::cmp_not_equal(TfLiteTensorNumDims(tensor), dims.size())) { return false; }
+    for (size_t d = 0; d < dims.size(); ++d) {
+        if (TfLiteTensorDim(tensor, static_cast<int32_t>(d)) != dims[d]) { return false; }
+    }
+    return true;
 }
 
 // The anira dtype of a TFLite element type; 0 for one anira has no code for.
@@ -474,11 +483,7 @@ void Instance::bind(const Model& model,
         const TfLiteTensor* tensor = input_tensor(name, inputs[slot].m_index);
         if (tensor == nullptr) { continue; }  // the check below names it
         const std::vector<int64_t>& dims = model.m_inputs[slot].m_dims;
-        bool same = static_cast<size_t>(TfLiteTensorNumDims(tensor)) == dims.size();
-        for (int32_t d = 0; same && d < TfLiteTensorNumDims(tensor); ++d) {
-            same = TfLiteTensorDim(tensor, d) == dims[d];
-        }
-        if (same) { continue; }
+        if (has_dims(tensor, dims)) { continue; }
         const std::vector<int> wanted(dims.begin(), dims.end());
         if (resize_input(name, inputs[slot].m_index, std::span<const int>(wanted)) != kTfLiteOk) {
             check_engine_tensor(model.m_inputs[slot],
@@ -569,12 +574,7 @@ void Instance::bind(const Model& model,
 }
 
 bool Instance::resize_to(size_t slot, std::span<const int64_t> dims) {
-    const TfLiteTensor* tensor = m_inputs[slot];
-    bool same = std::cmp_equal(TfLiteTensorNumDims(tensor), dims.size());
-    for (size_t d = 0; same && d < dims.size(); ++d) {
-        same = TfLiteTensorDim(tensor, static_cast<int32_t>(d)) == dims[d];
-    }
-    if (same) { return true; }
+    if (has_dims(m_inputs[slot], dims)) { return true; }
     for (size_t d = 0; d < dims.size(); ++d) { m_resize_dims[d] = static_cast<int>(dims[d]); }
     return resize_input(m_input_names[slot],
                         m_input_positions[slot],

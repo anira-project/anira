@@ -332,8 +332,8 @@ TEST(ExtentsLiteRt, ABuffersDimsAreTheExtentTheRuntimeRuns) {
     using anira_test::extents::k_max;
     using anira_test::extents::k_min;
     LiteRtRunner runner(Binding::ResizeWithKeptBuffers, true);
-    anira_test::extents::AlignedFloats input;
-    anira_test::extents::AlignedFloats output;
+    anira_test::extents::ProbeBuffer input;
+    anira_test::extents::ProbeBuffer output;
     anira_test::extents::fill_input(input, k_max);
     anira_test::extents::fill_guard(output);
     runner.run(k_max, input.data(), output.data());  // keeps the buffers at k_max
