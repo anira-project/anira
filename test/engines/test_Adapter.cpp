@@ -2029,8 +2029,21 @@ TEST(AdapterTFLite, AStaticExportRefusesAVaryingRecordAtLoad) {
 // the plan made again for the new length leaves it alone.
 TEST(AdapterTFLite, AStatefulExportKeepsItsStateAcrossAChangeOfLength) {
     anira_test::expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
-        ANIRA_ENGINE_TFLITE,
-        ANIRA_EDGE_ZERO_COPY);
+        ANIRA_ENGINE_TFLITE);
+}
+
+// An output the runtime sizes only in the run: its plan row and its copies, under a record
+// whose calls vary and under a fixed one.
+TEST(AdapterTFLite, ARunSizedOutputsRowSaysHowItIsBound) {
+    anira_test::expect_a_run_sized_outputs_row_and_copies(ANIRA_ENGINE_TFLITE,
+                                                          ANIRA_EDGE_ZERO_COPY,
+                                                          0);
+}
+
+// An output the runtime sizes only in the run is checked after a change of length: its
+// descriptor at the last run's count for an input at another is refused.
+TEST(AdapterTFLite, ARunSizedOutputIsCheckedAfterAChangeOfLength) {
+    anira_test::expect_a_run_sized_output_is_checked_after_a_change_of_length(ANIRA_ENGINE_TFLITE);
 }
 
 // Off TFLite's boundary, a call at another extent than the template's is copied through the
@@ -2222,14 +2235,26 @@ TEST(AdapterLiteRt, AStaticExportRefusesAVaryingRecordAtLoad) {
 // the plan made again for the new length leaves it alone.
 TEST(AdapterLiteRt, AStatefulExportKeepsItsStateAcrossAChangeOfLength) {
     anira_test::expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
-        ANIRA_ENGINE_LITERT,
-        ANIRA_EDGE_COPY);
+        ANIRA_ENGINE_LITERT);
 }
 
-// A call refused for one of its descriptors (here the gain's dtype) after another input's extent
-// changed plans nothing: every slot's memory is taken before the plan, so the next call at the
-// same extents, its descriptors right, runs (no stale output count refuses it).
-TEST(AdapterLiteRt, ACallRefusedForADescriptorLeavesThePlanAsItWas) {
+// An output the runtime sizes only in the run: its plan row and its copies, under a record
+// whose calls vary and under a fixed one.
+TEST(AdapterLiteRt, ARunSizedOutputsRowSaysHowItIsBound) {
+    anira_test::expect_a_run_sized_outputs_row_and_copies(ANIRA_ENGINE_LITERT, ANIRA_EDGE_COPY, 1);
+}
+
+// An output the runtime sizes only in the run is checked after a change of length: its
+// descriptor at the last run's count for an input at another is refused.
+TEST(AdapterLiteRt, ARunSizedOutputIsCheckedAfterAChangeOfLength) {
+    anira_test::expect_a_run_sized_output_is_checked_after_a_change_of_length(ANIRA_ENGINE_LITERT);
+}
+
+// After a call refused for one of its descriptors (here the gain's dtype) at another input
+// extent than the last, the same call with its descriptors right runs: no output count left
+// behind the plan refuses it (every slot's memory is taken before the plan, and a plan made
+// again is read before the next call's check).
+TEST(AdapterLiteRt, TheCallAfterOneRefusedForADescriptorRuns) {
     Model model = tensorflow_gain_model(ANIRA_ENGINE_LITERT);
     for (anira::engine::TensorInfo* tensor : {&model.m_inputs[0], &model.m_outputs[0]}) {
         tensor->m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 2, .m_min = 64};

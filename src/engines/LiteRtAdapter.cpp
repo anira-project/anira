@@ -526,7 +526,8 @@ public:
     /// The FIXED warm-up of the record over the managed buffers (zeros in) at the template,
     /// then, for a record whose calls vary in length (Model::time_varies), as many calls at the
     /// smallest extents through the process path (warm_up_over_scratch): the load's check that
-    /// the model runs a shorter call (a static export refuses the resize). A failing run is
+    /// the model runs a shorter call (a static export refuses the resize), and one call at the
+    /// template again through it, so that a first call there plans nothing anew. A failing run is
     /// StatusError(ANIRA_ERROR_ENGINE) with the status named.
     void warm_up(uint32_t iterations) override;
 
@@ -613,13 +614,17 @@ private:
     std::vector<LiteRtLayout> m_output_layouts;  ///< the plan's, in the signature's index order
     /// Per output slot: whether the runtime sizes it only in the run (a dynamic output: its plan
     /// at bind said less than the record's template, a placeholder, and a plan made again keeps
-    /// the last run's dims), so no plan bounds it before a run; and whether this call's
-    /// descriptor carries other than the plan said, so the run's own count is compared after it.
+    /// the last run's dims), so no plan bounds it before a run; and whether this call's output
+    /// is compared with the run's own count after it (its descriptor carries other than the
+    /// plan said, or it is run-sized and its count stale).
     std::vector<bool> m_output_run_sized;
     std::vector<bool> m_output_checked_after_run;
     /// Whether an input was planned again since the outputs' counts were last read (a read that
-    /// threw, or a later slot's refusal, leaves it set for the next call).
+    /// threw, or a later slot's refusal, leaves it set for the next call); and since a run's own
+    /// counts were last read after it (a run-sized output's count before a run is the last
+    /// run's until then: a call refused before its run leaves it set too).
     bool m_output_plan_stale = false;
+    bool m_run_sized_stale = false;
     std::array<int, LITERT_TENSOR_MAX_RANK> m_resize_dims{};  ///< a resize's extents
     std::vector<CallSlot::Memory> m_input_memory;             ///< per input slot: this call's
     std::vector<KeptTable> m_kept_inputs;                     ///< per input slot
@@ -809,6 +814,7 @@ bool Instance::plan_input(size_t slot, const CallSlot::Memory& memory) {
     for (size_t d = 0; d < rank; ++d) { m_resize_dims[d] = static_cast<int>(memory.m_dims[d]); }
     m_planned_input_elements[slot] = 0;
     m_output_plan_stale = true;
+    m_run_sized_stale = true;
     litert_check(LiteRtCompiledModelResizeInputTensor(m_compiled_model,
                                                       /*signature_index=*/0,
                                                       m_buffer_of_input_slot[slot],
@@ -954,18 +960,18 @@ void Instance::run(const anira_engine_ctx& ctx) {
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
         m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
     }
-    // A run-sized output's count before the run is the last run's: after a plan made again it
-    // says nothing of this call, so the run's own count is compared after it.
-    bool planned_again = false;
+    // A run-sized output's count before the run is the last run's: after a plan made again (in
+    // this call or in one refused before its run) it says nothing of this call, so the run's own
+    // count is compared after it.
     for (size_t slot = 0; slot < m_buffer_of_input_slot.size(); ++slot) {
-        planned_again = plan_input(slot, m_input_memory[slot]) || planned_again;
+        plan_input(slot, m_input_memory[slot]);
     }
     if (m_output_plan_stale) { read_output_plan(/*update_allocation=*/true); }
     bool check_after_run = false;
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
         const size_t made = m_planned_output_elements[m_buffer_of_output_slot[slot]];
-        m_output_checked_after_run[slot] =
-            m_output_memory[slot].m_elements != made || (m_output_run_sized[slot] && planned_again);
+        m_output_checked_after_run[slot] = m_output_memory[slot].m_elements != made ||
+                                           (m_output_run_sized[slot] && m_run_sized_stale);
         check_after_run = check_after_run || m_output_checked_after_run[slot];
         if (m_output_run_sized[slot] || m_output_memory[slot].m_elements >= made) { continue; }
         throw StatusError(ANIRA_ERROR_ENGINE,
@@ -995,6 +1001,7 @@ void Instance::run(const anira_engine_ctx& ctx) {
     // output (its descriptor's tail never written) or one the run sized only now.
     if (check_after_run) {
         read_output_plan(/*update_allocation=*/false);
+        m_run_sized_stale = false;
         for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
             if (!m_output_checked_after_run[slot]) { continue; }
             const size_t made = m_planned_output_elements[m_buffer_of_output_slot[slot]];
@@ -1085,18 +1092,20 @@ public:
     /// buffer over the slot's memory, kept per memory: Instance::buffer_for): zero-copy on the
     /// CPU, on a GPU or an NPU the accelerator's own upload of an input and readback of an output
     /// (the provider rule of the slot's direction, provider_edge). The exception: an output the
-    /// runtime sizes only in the run, of a record whose calls vary in length, is COPY: a call
-    /// below the template's count lands in the template's managed buffer.
+    /// runtime sizes only in the run whose Time axis varies is copied by the adapter too (a call
+    /// below the template's count lands in the template's managed buffer): COPY with the
+    /// adapter's bit, beside the provider's move under the worse class off the host path.
     SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
-        if (!is_input && slot < m_output_copied.size() && m_output_copied[slot]) {
-            return SlotEdge{.m_class = ANIRA_EDGE_COPY,
-                            .m_moved_by = ANIRA_MOVER_ANIRA,
-                            .m_reason =
-                                "litert: the runtime sizes the output in the run, so a "
-                                "call below the template's count lands in the "
-                                "template's managed buffer"};
+        SlotEdge edge = provider_edge(is_input);
+        if (is_input || slot >= m_output_in_place.size() || m_output_in_place[slot]) {
+            return edge;
         }
-        return provider_edge(is_input);
+        edge.m_class = std::max(edge.m_class, ANIRA_EDGE_COPY);
+        edge.m_moved_by |= ANIRA_MOVER_ANIRA;
+        edge.m_reason =
+            "litert: the runtime sizes the output in the run, so a call below the template's "
+            "count lands in the template's managed buffer";
+        return edge;
     }
 
     /// LiteRT's boundary for a buffer over host memory, which every chunk's buffer meets.
@@ -1139,10 +1148,10 @@ protected:
         m_input_bindings = bind_side_in_key_order(model.m_inputs, inputs, "input");
         m_output_bindings = bind_side_in_key_order(model.m_outputs, outputs, "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
-        m_output_copied.assign(model.m_outputs.size(), false);
+        m_output_in_place.assign(model.m_outputs.size(), true);
         for (size_t slot = 0; slot < model.m_outputs.size(); ++slot) {
-            m_output_copied[slot] =
-                probe->run_sized_outputs()[slot] && model.m_outputs[slot].time_varies();
+            m_output_in_place[slot] =
+                !(probe->run_sized_outputs()[slot] && model.m_outputs[slot].time_varies());
         }
         set_bindings(bindings_of(m_input_bindings, m_output_bindings));
         adopt(std::move(probe));
@@ -1159,7 +1168,7 @@ private:
     std::shared_ptr<const SharedModel> m_shared;  ///< freed with the last executor over it
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
-    std::vector<bool> m_output_copied;  ///< per output slot: a run-sized output of a varying record
+    std::vector<bool> m_output_in_place;  ///< per output slot: bound in place at every call
 };
 
 }  // namespace

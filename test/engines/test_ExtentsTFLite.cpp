@@ -32,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -187,6 +188,27 @@ TEST(ExtentsTFLite, TheAdapterRunsEveryLengthInPlaceAndEveryChangeAllocates) {
     anira_test::extents::expect_every_extent(record, true);
     EXPECT_GT(record.m_change.m_requests, record.m_steady.m_requests);
     EXPECT_GT(record.m_unseen_again.m_requests, record.m_steady.m_requests);
+}
+
+// The executor's warm-up ends with a call at the template, so the first call there after
+// creation plans nothing anew: a record whose calls vary asks for no more on that call than a
+// fixed record's first call (both after the executor's own warm-up; the first call's own buffer
+// counted on both).
+TEST(ExtentsTFLite, TheAdaptersFirstCallAtTheTemplatePlansNothingAnew) {
+    anira_test::extents::AdapterRunner varying(ANIRA_ENGINE_TFLITE, "tflite");
+    anira_test::extents::AdapterRunner fixed(ANIRA_ENGINE_TFLITE,
+                                             "tflite",
+                                             anira_test::extents::k_max);
+    ASSERT_TRUE(varying.ready());
+    ASSERT_TRUE(fixed.ready());
+    const ExtentRecord varying_record = anira_test::extents::probe_first_call(varying);
+    const ExtentRecord fixed_record = anira_test::extents::probe_first_call(fixed);
+    std::printf(
+        "[extents] tflite adapter: the first call at the template after creation %llu "
+        "allocation requests for a record whose calls vary, %llu for a fixed one\n",
+        static_cast<unsigned long long>(varying_record.m_first_call.m_requests),
+        static_cast<unsigned long long>(fixed_record.m_first_call.m_requests));
+    EXPECT_LE(varying_record.m_first_call.m_requests, fixed_record.m_first_call.m_requests);
 }
 
 // Per-call extents, unbounded: allocated at the file's own shape, every extent runs in place.

@@ -264,7 +264,8 @@ public:
     /// The FIXED warm-up of the record (zeros in) at the template, then, for a record whose
     /// calls vary in length (Model::time_varies), as many calls at the smallest extents through
     /// the process path (warm_up_over_scratch): the load's check that the model runs a shorter
-    /// call (a static export refuses the resize). A failing invoke is
+    /// call (a static export refuses the resize), and one call at the template again through it,
+    /// so that a first call there plans nothing anew. A failing invoke is
     /// StatusError(ANIRA_ERROR_ENGINE).
     void warm_up(uint32_t iterations) override;
 

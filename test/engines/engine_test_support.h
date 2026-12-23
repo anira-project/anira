@@ -495,15 +495,9 @@ inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine
 }
 
 /// The bundled stateful LSTM (stateful-rnn, [1, T, 1] in and out, its state in resource
-/// variables) on `engine`, a record whose Time axis (axis 1) varies from 4 to 12: a call of 8
-/// samples and then one of 4 on one executor answer as the last 4 samples of one call of 12 on
-/// another (both warmed up alike), so the state the first call left carries across the change of
-/// length (the plan made again for it), and the record loads (no variable tensors). Its output is
-/// one the runtime sizes only in the run: a call whose output descriptor carries the last run's
-/// count for an input at another is refused all the same.
-inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
-    anira_engine engine,
-    anira_edge_class output_edge) {
+/// variables, its output sized only in the run: a WHILE loop) on `engine`, its Time axis (axis 1)
+/// taking any extent from `smallest` to 12 per call.
+inline anira::engine::Model stateful_lstm_record(anira_engine engine, int64_t smallest) {
     anira::engine::Model model =
         model_record(engine,
                      std::string(ANIRA_EXTRAS_MODELS_DIR) +
@@ -511,41 +505,74 @@ inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
                      {{1, 12, 1}},
                      {{1, 12, 1}});
     for (anira::engine::TensorInfo* tensor : {&model.m_inputs[0], &model.m_outputs[0]}) {
-        tensor->m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 1, .m_min = 4};
+        tensor->m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 1, .m_min = smallest};
     }
-    // Samples [first, first + extent) of one input stream.
-    const auto call = [](const OwnExecutorSession& session, int64_t first, int64_t extent) {
-        AlignedFloats input(static_cast<size_t>(extent));
-        AlignedFloats output(static_cast<size_t>(extent));
-        for (size_t n = 0; n < input.size(); ++n) {
-            input[n] = 0.25F * static_cast<float>((static_cast<size_t>(first) + n) % 5) - 0.5F;
-        }
-        const std::array<int64_t, 3> dims{1, extent, 1};
-        std::vector<anira_tensor> inputs(1);
-        std::vector<anira_tensor> outputs(1);
-        anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
-        anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
-        EXPECT_EQ(session.run(inputs, outputs), ANIRA_OK) << "extent " << extent;
-        return std::vector<float>(output.data(), output.data() + output.size());
-    };
-    const OwnExecutorSession split(model);
-    const OwnExecutorSession whole(model);
+    return model;
+}
+
+/// One call of `session` (a record of the stateful LSTM) over samples [first, first + extent) of
+/// one input stream; returns the output.
+inline std::vector<float> stateful_lstm_call(const OwnExecutorSession& session,
+                                             int64_t first,
+                                             int64_t extent) {
+    AlignedFloats input(static_cast<size_t>(extent));
+    AlignedFloats output(static_cast<size_t>(extent));
+    for (size_t n = 0; n < input.size(); ++n) {
+        input[n] = 0.25F * static_cast<float>((static_cast<size_t>(first) + n) % 5) - 0.5F;
+    }
+    const std::array<int64_t, 3> dims{1, extent, 1};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_OK) << "extent " << extent;
+    return std::vector<float>(output.data(), output.data() + output.size());
+}
+
+/// The stateful LSTM on `engine`, a record whose calls vary from 4 to 12: a call of 8 samples
+/// and then one of 4 on one executor answer as the last 4 samples of one call of 12 on another
+/// (both warmed up alike), so the state the first call left carries across the change of length
+/// (the plan made again for it), and the record loads (no variable tensors).
+inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
+    anira_engine engine) {
+    const OwnExecutorSession split(stateful_lstm_record(engine, 4));
+    const OwnExecutorSession whole(stateful_lstm_record(engine, 4));
     ASSERT_NE(split.own(), nullptr);
     ASSERT_NE(whole.own(), nullptr);
-    // The output, sized only in the run: in place where the engine binds it so (TensorFlow Lite's
-    // custom allocation, verified again in the invoke), copied out of the template's buffer below
-    // it where it cannot (LiteRT); its plan row says which.
-    EXPECT_EQ(split.loaded()->slot_edge(false, 0).m_class, output_edge);
-    static_cast<void>(call(split, 0, 8));
-    const std::vector<float> after_change = call(split, 8, 4);
-    const std::vector<float> one_call = call(whole, 0, 12);
+    static_cast<void>(stateful_lstm_call(split, 0, 8));
+    const std::vector<float> after_change = stateful_lstm_call(split, 8, 4);
+    const std::vector<float> one_call = stateful_lstm_call(whole, 0, 12);
     for (size_t n = 0; n < after_change.size(); ++n) {
         EXPECT_NEAR(after_change[n], one_call[8 + n], 1e-6F) << "sample " << n;
     }
+}
 
-    // An output the runtime sizes only in the run, its descriptor at the last run's count (8)
-    // for an input at another (4): the model makes 4, so the call fails (ANIRA_ERROR_ENGINE)
-    // and writes nothing past the output's memory.
+/// The stateful LSTM's output, sized only in the run, on `engine`: under a record whose calls
+/// vary, its plan row says `varying_edge` and a call below the template counts
+/// `copies_below_template` copies out (in place where the engine binds it so, TensorFlow Lite's
+/// custom allocation verified again in the invoke; copied out of the template's buffer where it
+/// cannot, LiteRT); under a fixed record it is bound in place (ZERO_COPY).
+inline void expect_a_run_sized_outputs_row_and_copies(anira_engine engine,
+                                                      anira_edge_class varying_edge,
+                                                      uint64_t copies_below_template) {
+    const OwnExecutorSession varying(stateful_lstm_record(engine, 4));
+    ASSERT_NE(varying.own(), nullptr);
+    EXPECT_EQ(varying.loaded()->slot_edge(false, 0).m_class, varying_edge);
+    const uint64_t copies = varying.own()->copies_out();
+    static_cast<void>(stateful_lstm_call(varying, 0, 4));
+    EXPECT_EQ(varying.own()->copies_out() - copies, copies_below_template);
+    const OwnExecutorSession fixed(stateful_lstm_record(engine, 12));
+    ASSERT_NE(fixed.own(), nullptr);
+    EXPECT_EQ(fixed.loaded()->slot_edge(false, 0).m_class, ANIRA_EDGE_ZERO_COPY);
+}
+
+/// The stateful LSTM's output, sized only in the run, on `engine`, a record whose calls vary: a
+/// call after one at 8/8 whose output descriptor carries the last run's count (8) for an input
+/// at another (4) fails (ANIRA_ERROR_ENGINE: the model makes 4) and writes nothing past the
+/// output's memory.
+inline void expect_a_run_sized_output_is_checked_after_a_change_of_length(anira_engine engine) {
+    const OwnExecutorSession session(stateful_lstm_record(engine, 4));
+    ASSERT_NE(session.own(), nullptr);
     constexpr float k_guard = -1234.5F;
     AlignedFloats input(4);
     AlignedFloats output(8 + 16);
@@ -557,8 +584,8 @@ inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
     std::vector<anira_tensor> outputs(1);
     anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, input_dims.data());
     anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, output_dims.data());
-    static_cast<void>(call(split, 12, 8));
-    EXPECT_EQ(split.run(inputs, outputs), ANIRA_ERROR_ENGINE);
+    static_cast<void>(stateful_lstm_call(session, 0, 8));
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE);
     for (size_t n = 8; n < output.size(); ++n) {
         ASSERT_EQ(output[n], k_guard) << "written at " << n;
     }
