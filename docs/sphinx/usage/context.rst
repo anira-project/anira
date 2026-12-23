@@ -211,14 +211,15 @@ the field, the same on every platform, so a context file fails the same everywhe
 - a value out of its range: ``linux_fifo_priority`` 1 to 99 (0 for the default), ``linux_nice``
   -20 to 19, ``apple_computation_ms`` 0.05 to 50 ms and ``apple_constraint_ms`` from the
   computation to 4294 ms (0 for the defaults), ``apple_period_ms`` 0 to 4294 ms (the longest the
-  kernel's fields hold), ``apple_relative_priority`` -15 to 0;
+  kernel's fields hold on every Mac), ``apple_relative_priority`` -15 to 0;
 - a field the level does not read: the ``linux_fifo_priority`` and Apple times of ``REALTIME`` on
   another level, ``apple_relative_priority`` on ``REALTIME``;
-- the realtime threads not strictly above the normal threads, unless a group is
-  ``ANIRA_THREADS_SHARED``, so the kernel interrupts background work for realtime work: their
-  level, and their nice (each level's own when left AUTO, ``REALTIME``'s its fallback's, -10), so a
-  realtime ``REALTIME`` beside a normal ``VERY_HIGH`` is refused (without ``rtprio`` both would
-  run at nice -10);
+- a realtime level not strictly above the normal level, unless a group is
+  ``ANIRA_THREADS_SHARED``, so realtime work keeps its precedence (``SCHED_FIFO``) or the larger
+  share of a core (a lower nice) over background work. The level
+  alone counts: a ``linux_nice`` is outside the rule, and a realtime ``REALTIME`` that falls back
+  without ``rtprio`` runs at nice -10, level with a normal ``VERY_HIGH`` (keep the normal threads at
+  ``HIGH`` or below where that matters);
 - a policy set on a group set to ``ANIRA_THREADS_SHARED``, one of every field AUTO included, as an
   idle wait set there (accepted and without effect where the normal threads are SHARED by their
   ``ANIRA_THREADS_AUTO``, WebAssembly).

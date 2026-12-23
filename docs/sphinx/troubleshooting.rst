@@ -179,7 +179,8 @@ under the policy ...``.
 - **The realtime threads cannot get** ``SCHED_FIFO`` (a Warning of group ``thl.thread``:
   ``SCHED_FIFO 4 refused (error 1): give the user rtprio rights``): they run at ``VERY_HIGH``,
   nice -10, below every real-time audio thread, which keeps the order; a nice below 0 needs
-  ``RLIMIT_NICE``, else they keep the nice they inherit (the Warning says so too). To grant both,
+  ``RLIMIT_NICE``, else they keep the nice they inherit (the Warning says so too), level with
+  normal threads at ``NORMAL``. To grant both,
   add the user to the ``audio`` or ``realtime`` group or to ``/etc/security/limits.conf``, and log
   in again:
 
