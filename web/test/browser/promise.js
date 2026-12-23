@@ -4,9 +4,9 @@
 // on the Workers' registry, each 2 * x: one with an asynchronous init, which the Worker's boot
 // awaits, and a synchronous process; one whose process is an `async` method that writes its
 // output and never awaits. promise-worklet.js defines a processor whose preProcess is such a
-// method around anira's default body, and this page one whose prepare is. Each runs in a Hard
-// handler on a context of one Worker, so one scope runs each callback, rendered through the
-// handler's node in an OfflineAudioContext:
+// method around anira's default body, and this page one whose prepare is and one whose init
+// is. Each runs in a Hard handler on a context of one Worker, so one scope runs each callback,
+// rendered through the handler's node in an OfflineAudioContext:
 //
 // 1. the asynchronous init: the render is 2 * x after the latency, rtError() ANIRA_OK;
 // 2. the asynchronous process: every inference fails, the render is silent, rtError()
@@ -14,11 +14,12 @@
 // 3. the asynchronous preProcess, in the audio worklet: every chunk fails, the render is
 //    silent, rtError() ANIRA_ERROR_UNKNOWN (the status of a throw), one record names the
 //    processor;
-// 4. the asynchronous prepare, on the main thread: the handler's prepare throws
-//    ANIRA_ERROR_UNKNOWN, and one record names the processor.
+// 4. the asynchronous prepare, and the asynchronous init, on the main thread: the handler's
+//    prepare throws ANIRA_ERROR_UNKNOWN, and one record names the processor.
 //
 // The verdict is window.anira_test_result.
 import {
+  ANIRA_EM_PROCESSOR_HOOK_INIT,
   ANIRA_EM_PROCESSOR_HOOK_PRE,
   ANIRA_EM_PROCESSOR_HOOK_PREPARE,
   ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL,
@@ -41,12 +42,16 @@ const ASYNC_INIT = 'org.anira-test.async-init'
 const ASYNC_PROCESS = 'org.anira-test.async-process'
 const ASYNC_PRE = 'org.anira-test.async-pre'
 const ASYNC_PREPARE = 'org.anira-test.async-prepare'
+const ASYNC_INIT_PROCESSOR = 'org.anira-test.async-init-processor'
 const WORKLET_MODULE = new URL('./promise-worklet.js', import.meta.url)
 
-// The main thread runs a processor's prepare: this scope defines the processor whose prepare
-// is an `async` method.
+// The main thread runs a processor's prepare and init: this scope defines a processor whose
+// prepare is an `async` method and one whose init is.
 defineProcessor(ASYNC_PREPARE, () => ({
   async prepare() {},
+}))
+defineProcessor(ASYNC_INIT_PROCESSOR, () => ({
+  async init() {},
 }))
 
 const streamed = (name) => ({
@@ -182,7 +187,7 @@ const run = async () => {
     )
     check(
       named.length === 1 &&
-        named[0].message.includes('process returned a Promise') &&
+        named[0].message.includes('its process;') &&
         named[0].message.includes('M4'),
       `one record names the engine, for ${QUANTA} failed inferences: ` +
         `${named.map(({ message }) => message).join(' | ') || 'none'}`
@@ -208,7 +213,7 @@ const run = async () => {
     )
     check(
       named.length === 1 &&
-        named[0].message.includes('preProcess returned a Promise') &&
+        named[0].message.includes('its preProcess;') &&
         named[0].message.includes('M4'),
       `one record names the processor, for ${QUANTA} failed chunks: ` +
         `${named.map(({ message }) => message).join(' | ') || 'none'}`
@@ -216,27 +221,27 @@ const run = async () => {
     handler.destroy()
   }
 
-  // 4. A processor's asynchronous prepare, on this thread.
-  {
-    const handler = await handlerOf(anira, context, ASYNC_INIT, {
-      name: ASYNC_PREPARE,
-      phases: ANIRA_EM_PROCESSOR_HOOK_PREPARE,
-    })
+  // 4. A processor's asynchronous prepare, and another's asynchronous init, on this thread.
+  for (const [name, method, phases] of [
+    [ASYNC_PREPARE, 'prepare', ANIRA_EM_PROCESSOR_HOOK_PREPARE],
+    [ASYNC_INIT_PROCESSOR, 'init', ANIRA_EM_PROCESSOR_HOOK_INIT],
+  ]) {
+    const handler = await handlerOf(anira, context, ASYNC_INIT, { name, phases })
     let thrown = null
     try {
       handler.prepare(contract)
     } catch (error) {
       thrown = error
     }
-    const named = promised(ASYNC_PREPARE)
+    const named = promised(name)
     check(
       thrown instanceof AniraError && thrown.status === anira_status.ANIRA_ERROR_UNKNOWN,
-      `a processor whose prepare returns a Promise fails the handler's prepare: ` +
+      `a processor whose ${method} returns a Promise fails the handler's prepare: ` +
         `${thrown?.status} (${thrown?.message})`
     )
     check(
-      named.length === 1 && named[0].message.includes('prepare returned a Promise'),
-      `one record names the processor: ` +
+      named.length === 1 && named[0].message.includes(`its ${method};`),
+      `one record names the processor and its ${method}: ` +
         `${named.map(({ message }) => message).join(' | ') || 'none'}`
     )
     handler.destroy()
