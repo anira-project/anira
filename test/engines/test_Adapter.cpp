@@ -2014,6 +2014,13 @@ TEST(AdapterTFLite, AStaticExportRefusesAVaryingRecordAtLoad) {
                                                                         "tflite");
 }
 
+// A stateful export (state in resource variables) keeps its state across a change of length:
+// the plan made again for the new length leaves it alone.
+TEST(AdapterTFLite, AStatefulExportKeepsItsStateAcrossAChangeOfLength) {
+    anira_test::expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
+        ANIRA_ENGINE_TFLITE);
+}
+
 // Off TFLite's boundary, a call at another extent than the template's is copied through the
 // executor's block at the call's bytes, after the resize: every call doubles its input, each side
 // copied once.
@@ -2195,6 +2202,13 @@ TEST(AdapterLiteRt, AnUnboundedTemplateIsRefusedAtLoad) {
 TEST(AdapterLiteRt, AStaticExportRefusesAVaryingRecordAtLoad) {
     anira_test::expect_a_static_export_refuses_a_varying_record_at_load(ANIRA_ENGINE_LITERT,
                                                                         "tflite");
+}
+
+// A stateful export (state in resource variables) keeps its state across a change of length:
+// the plan made again for the new length leaves it alone.
+TEST(AdapterLiteRt, AStatefulExportKeepsItsStateAcrossAChangeOfLength) {
+    anira_test::expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
+        ANIRA_ENGINE_LITERT);
 }
 
 // LiteRT writes the output its plan makes into the buffer it is handed, whatever that buffer's

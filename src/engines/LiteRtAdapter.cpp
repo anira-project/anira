@@ -604,9 +604,15 @@ private:
     std::vector<size_t> m_planned_input_elements;
     std::vector<size_t> m_planned_output_elements;
     std::vector<LiteRtLayout> m_output_layouts;  ///< the plan's, in the signature's index order
-    /// Per output slot: whether this call's descriptor carries more than the plan said, so the
-    /// run's own count is compared after it.
+    /// Per output slot: whether the runtime sizes it only in the run (a dynamic output: its plan
+    /// at bind said less than the record's template, a placeholder, and a plan made again keeps
+    /// the last run's dims), so no plan bounds it before a run; and whether this call's
+    /// descriptor carries other than the plan said, so the run's own count is compared after it.
+    std::vector<bool> m_output_run_sized;
     std::vector<bool> m_output_checked_after_run;
+    /// Whether an input was planned again since the outputs' counts were last read (a read that
+    /// threw, or a later slot's refusal, leaves it set for the next call).
+    bool m_output_plan_stale = false;
     std::array<int, LITERT_TENSOR_MAX_RANK> m_resize_dims{};  ///< a resize's extents
     std::vector<CallSlot::Memory> m_input_memory;             ///< per input slot: this call's
     std::vector<KeptTable> m_kept_inputs;                     ///< per input slot
@@ -773,11 +779,13 @@ void Instance::bind(const Model& model,
     }
     m_output_layouts.assign(outputs.size(), LiteRtLayout{});
     m_planned_output_elements.assign(outputs.size(), 0);
+    m_output_run_sized.assign(outputs.size(), false);
     m_output_checked_after_run.assign(outputs.size(), false);
     read_output_plan(/*update_allocation=*/true);
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         const size_t planned = m_planned_output_elements[outputs[slot].m_index];
         const size_t expected = model.m_outputs[slot].template_elements();
+        m_output_run_sized[slot] = planned < expected;
         if (planned <= expected) { continue; }
         throw StatusError(ANIRA_ERROR_CONFIG,
                           std::string(k_engine) + ": output slot " + std::to_string(slot) + " '" +
@@ -793,6 +801,7 @@ bool Instance::plan_input(size_t slot, const CallSlot::Memory& memory) {
     const size_t rank = std::min(memory.m_dims.size(), m_resize_dims.size());
     for (size_t d = 0; d < rank; ++d) { m_resize_dims[d] = static_cast<int>(memory.m_dims[d]); }
     m_planned_input_elements[slot] = 0;
+    m_output_plan_stale = true;
     litert_check(LiteRtCompiledModelResizeInputTensor(m_compiled_model,
                                                       /*signature_index=*/0,
                                                       m_buffer_of_input_slot[slot],
@@ -813,6 +822,7 @@ void Instance::read_output_plan(bool update_allocation) {
     for (size_t index = 0; index < m_output_layouts.size(); ++index) {
         m_planned_output_elements[index] = elements_of(m_output_layouts[index]);
     }
+    m_output_plan_stale = false;
 }
 
 LiteRtTensorBuffer Instance::buffer_for(const CallSlot::Memory& memory,
@@ -821,12 +831,17 @@ LiteRtTensorBuffer Instance::buffer_for(const CallSlot::Memory& memory,
     const CallSlot& call_slot = is_input ? m_input_slots[slot] : m_output_slots[slot];
     const anira_dtype dtype = call_slot.record().m_dtype;
     const size_t bytes = memory.m_elements * tensor_run::dtype_size(dtype);
+    // A run-sized output may come out at any count up to the template's, so it is bound only to
+    // memory that holds the template's, else to the template's managed buffer.
+    const bool run_sized = !is_input && m_output_run_sized[slot];
+    const bool holds_template = memory.m_elements >= call_slot.record().template_elements();
     if (!is_input) { m_output_copied_from[slot] = nullptr; }
     // In place: a tensor buffer over the descriptor's memory, the caller's (no deallocator),
     // typed at the call's extents, where it starts on LiteRT's boundary, as a chunk's buffer
     // always does; the one kept for the memory at those extents, or a new one in the table's
     // oldest entry.
-    if (aligned_to(memory.m_data, LITERT_HOST_MEMORY_BUFFER_ALIGNMENT)) {
+    if (aligned_to(memory.m_data, LITERT_HOST_MEMORY_BUFFER_ALIGNMENT) &&
+        (!run_sized || holds_template)) {
         KeptTable& table = is_input ? m_kept_inputs[slot] : m_kept_outputs[slot];
         for (const KeptBuffer& kept : table.m_entries) {
             if (kept.m_data == memory.m_data && kept.m_elements == memory.m_elements) {
@@ -846,11 +861,11 @@ LiteRtTensorBuffer Instance::buffer_for(const CallSlot::Memory& memory,
         return made;
     }
     // Else through a managed buffer of the call's extents: the template's at the template's
-    // count, the slot's own at another (made at the first call at that extent); an input copied
-    // in now, an output after the run.
+    // count (and for a run-sized output at every count), the slot's own at another (made at the
+    // first call at that extent); an input copied in now, an output after the run.
     LiteRtTensorBuffer managed = is_input ? m_input_buffers[m_buffer_of_input_slot[slot]]
                                           : m_output_buffers[m_buffer_of_output_slot[slot]];
-    if (memory.m_elements != call_slot.record().template_elements()) {
+    if (!run_sized && memory.m_elements != call_slot.record().template_elements()) {
         ExtentBuffer& own = is_input ? m_input_extent_buffers[slot] : m_output_extent_buffers[slot];
         if (own.m_elements != memory.m_elements) {
             if (own.m_buffer) { LiteRtDestroyTensorBuffer(own.m_buffer); }
@@ -899,6 +914,7 @@ void Instance::warm_up(uint32_t iterations) {
                                             m_output_buffers.data()),
                      "LiteRtRunCompiledModel (warm-up)");
     }
+    read_output_plan(/*update_allocation=*/false);
     // A record whose calls vary in length: the smallest extents too, through the process path,
     // so that a model that cannot run them fails at load and not at its first short call;
     // nothing kept over the warm-up's scratch outlives it.
@@ -921,22 +937,26 @@ void Instance::run(const anira_engine_ctx& ctx) {
                               std::to_string(m_buffer_of_input_slot.size()) + " and " +
                               std::to_string(m_buffer_of_output_slot.size()));
     }
-    // The plan at the call's input extents, planned again where one changed; every output
-    // descriptor must hold what the plan makes there: the runtime writes it into the buffer it
-    // is handed, past the end of a shorter one.
-    bool planned = false;
+    // Every slot's memory first (a refusal leaves the plan as it was), then the plan at the
+    // call's input extents, made again where one changed; every output descriptor must hold what
+    // the plan makes there (the runtime writes it into the buffer it is handed, past the end of
+    // a shorter one), unless the runtime sizes the output only in the run.
     for (size_t slot = 0; slot < m_buffer_of_input_slot.size(); ++slot) {
         m_input_memory[slot] = m_input_slots[slot].memory_of(ctx.inputs[slot]);
-        planned = plan_input(slot, m_input_memory[slot]) || planned;
     }
-    if (planned) { read_output_plan(/*update_allocation=*/true); }
-    bool check_after_run = false;
     for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
         m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
+    }
+    for (size_t slot = 0; slot < m_buffer_of_input_slot.size(); ++slot) {
+        plan_input(slot, m_input_memory[slot]);
+    }
+    if (m_output_plan_stale) { read_output_plan(/*update_allocation=*/true); }
+    bool check_after_run = false;
+    for (size_t slot = 0; slot < m_buffer_of_output_slot.size(); ++slot) {
         const size_t made = m_planned_output_elements[m_buffer_of_output_slot[slot]];
         m_output_checked_after_run[slot] = m_output_memory[slot].m_elements != made;
         check_after_run = check_after_run || m_output_checked_after_run[slot];
-        if (m_output_memory[slot].m_elements >= made) { continue; }
+        if (m_output_run_sized[slot] || m_output_memory[slot].m_elements >= made) { continue; }
         throw StatusError(ANIRA_ERROR_ENGINE,
                           std::string(k_engine) + ": output slot " + std::to_string(slot) +
                               ": the model makes " + std::to_string(made) +
@@ -960,7 +980,7 @@ void Instance::run(const anira_engine_ctx& ctx) {
                                         m_call_outputs.data()),
                  "LiteRtRunCompiledModel");
 
-    // An output whose descriptor carries more than the plan said before the run: a shorter
+    // An output whose descriptor carries other than the plan said before the run: a shorter
     // output (its descriptor's tail never written) or one the run sized only now.
     if (check_after_run) {
         read_output_plan(/*update_allocation=*/false);

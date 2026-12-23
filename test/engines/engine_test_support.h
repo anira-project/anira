@@ -488,6 +488,49 @@ inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine
     }
 }
 
+/// The bundled stateful LSTM (stateful-rnn, [1, T, 1] in and out, its state in resource
+/// variables) on `engine`, a record whose Time axis (axis 1) varies from 4 to 12: a call of 8
+/// samples and then one of 4 on one executor answer as the last 4 samples of one call of 12 on
+/// another (both warmed up alike), so the state the first call left carries across the change of
+/// length (the plan made again for it), and the record loads (no variable tensors).
+inline void expect_a_stateful_export_keeps_its_state_across_a_change_of_length(
+    anira_engine engine) {
+    anira::engine::Model model =
+        model_record(engine,
+                     std::string(ANIRA_EXTRAS_MODELS_DIR) +
+                         "/stateful-rnn/stateful-lstm/models/model_0/stateful-lstm-dynamic.tflite",
+                     {{1, 12, 1}},
+                     {{1, 12, 1}});
+    for (anira::engine::TensorInfo* tensor : {&model.m_inputs[0], &model.m_outputs[0]}) {
+        tensor->m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 1, .m_min = 4};
+    }
+    // Samples [first, first + extent) of one input stream.
+    const auto call = [](const OwnExecutorSession& session, int64_t first, int64_t extent) {
+        AlignedFloats input(static_cast<size_t>(extent));
+        AlignedFloats output(static_cast<size_t>(extent));
+        for (size_t n = 0; n < input.size(); ++n) {
+            input[n] = 0.25F * static_cast<float>((static_cast<size_t>(first) + n) % 5) - 0.5F;
+        }
+        const std::array<int64_t, 3> dims{1, extent, 1};
+        std::vector<anira_tensor> inputs(1);
+        std::vector<anira_tensor> outputs(1);
+        anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 3, dims.data());
+        anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 3, dims.data());
+        EXPECT_EQ(session.run(inputs, outputs), ANIRA_OK) << "extent " << extent;
+        return std::vector<float>(output.data(), output.data() + output.size());
+    };
+    const OwnExecutorSession split(model);
+    const OwnExecutorSession whole(model);
+    ASSERT_NE(split.own(), nullptr);
+    ASSERT_NE(whole.own(), nullptr);
+    static_cast<void>(call(split, 0, 8));
+    const std::vector<float> after_change = call(split, 8, 4);
+    const std::vector<float> one_call = call(whole, 0, 12);
+    for (size_t n = 0; n < after_change.size(); ++n) {
+        EXPECT_NEAR(after_change[n], one_call[8 + n], 1e-6F) << "sample " << n;
+    }
+}
+
 }  // namespace anira_test
 
 #endif  // ANIRA_TEST_ENGINES_ENGINE_TEST_SUPPORT_H
