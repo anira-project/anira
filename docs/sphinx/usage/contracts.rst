@@ -226,7 +226,8 @@ four inferences; under an explicit budget the timings are only reported.
 - A measured latency depends on the machine and its load at the prepare; an explicit budget gives a
   reproducible one. A model too slow for the stream is not refused: the session is sized for one
   host block's burst, the stream misses blocks under the miss policy, and the plan's real-time
-  verdict says so (:ref:`usage-plan-report`).
+  verdict says so (:ref:`usage-plan-report`). The one exception is an inline execution of a
+  flexible window whose calls cannot fit their period (:ref:`usage-flexible-windows`).
 - The pass needs an inference thread in its loop, unless the handler runs inline (its pass runs
   on the preparing thread, :ref:`usage-execution`): a context without a pool needs a host thread in
   ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()`` first), else

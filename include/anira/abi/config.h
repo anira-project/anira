@@ -330,20 +330,22 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_axis(anira_tensor_spec* 
  * (this setter never called, or called with (0, 0)) has one derived at validation, the
  * fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1,
  * ANIRA_UNBOUNDED], which for a Streamed spec follows the anchor hops like any flexible
- * window; the overlap is 0 then. A flexible window on a Streamed spec is a promise that
- * the model runs any legal length per call (no host block pins one): every plan's engine
- * sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else anira_handler_prepare drops or refuses the
- * plan; a model of one length declares a fixed window. Every inference of the tensor
- * runs a legal window: the anchor hops a Hard session's calls run are the joint grid of
- * the time ratios and the window quanta within every window, and the window in use is
- * the one at the smallest. A declared window always wins. A Static or State spec, a
- * Buffer spec without a Time axis and a data-dependent Time axis (ANIRA_DATA_DEPENDENT)
- * have no window: a declared one is ANIRA_ERROR_CONFIG, naming the tensor. The
- * derivation never writes into the spec: anira_tensor_spec_window reads (0, 0, 0),
- * anira_model_config_to_json writes no window back, and the window in use is the plan
- * report's (anira_plan_slot.window, window_derived). An overlap without a window is not
- * derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field legality
- * (overlap < window_min, window_max >= window_min) is checked at prepare.
+ * window; the overlap is 0 then. A flexible window on the dynamic Time axis of a
+ * Streamed spec (a flexible window on a fixed Time extent is ANIRA_ERROR_CONFIG, naming
+ * the tensor) is a promise that the model runs any legal length per call (no host block
+ * pins one): every plan's engine sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else
+ * anira_handler_prepare drops or refuses the plan; a model of one length declares a
+ * fixed window. Every inference of the tensor runs a legal window: the anchor hops a
+ * Hard session's calls run are the joint grid of the time ratios and the window quanta
+ * within every window, and the window in use is the one at the smallest. A declared
+ * window always wins. A Static or State spec, a Buffer spec without a Time axis and a
+ * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
+ * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
+ * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window
+ * back, and the window in use is the plan report's (anira_plan_slot.window,
+ * window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG,
+ * naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min,
+ * window_max >= window_min) is checked at prepare.
  * @param spec The spec.
  * @param window_min The model's smallest legal Time extent, in elements; 0 with a window_max of
  *        0: no window.

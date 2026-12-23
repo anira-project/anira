@@ -112,7 +112,8 @@ axis have a window; beyond its maximum the role decides: a Streamed job is cut i
 advancing by the hop, a Buffer job (one inference) is refused.
 
 - ``window_min == window_max`` is a fixed window; ``window_max = ANIRA_UNBOUNDED`` an open one. A
-  flexible window promises that the model runs any legal length per call: its engine needs
+  flexible window, on a dynamic Time axis (on a fixed Time extent it is
+  ``ANIRA_ERROR_CONFIG``), promises that the model runs any legal length per call: its engine needs
   ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``, and a model of one length declares a fixed window
   (:ref:`usage-flexible-windows`).
 - **The window is optional.** Without one, a fixed Time extent is the window (overlap 0), and a

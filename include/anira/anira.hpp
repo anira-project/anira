@@ -853,7 +853,8 @@ public:
     /// overlap kept (a Buffer's is 0). Beyond window_max a Streamed job is cut into windows, a
     /// Buffer job refused. Optional: without it the window is derived at validation (the fixed
     /// Time extent, or [1, ANIRA_UNBOUNDED] on a dynamic Time axis); an overlap needs a window.
-    /// A flexible window on a Streamed tensor promises that the model runs any legal length per
+    /// A flexible window on a Streamed tensor's dynamic Time axis (ANIRA_ERROR_CONFIG on a fixed
+    /// Time extent) promises that the model runs any legal length per
     /// call: its plans need an engine with ANIRA_ENGINE_FLAG_DYNAMIC_TIME (prepare drops or
     /// refuses the others), and it runs at the smallest anchor hop the model allows; a model of
     /// one length declares a fixed window (window_min == window_max).
