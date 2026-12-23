@@ -386,11 +386,12 @@ typedef enum anira_role {
      * Time extent T gives [T, T], ANIRA_DYNAMIC gives [1, ANIRA_UNBOUNDED]) and on its
      * quantum's grid (anira_tensor_spec_set_window_quantum), a job above the window refused at
      * submit; such a tensor may carry a time ratio, stated against the anchor, and may be the
-     * anchor itself (anira_model_config_set_anchor). Without a Time axis it has no window,
-     * quantum or time ratio. A Buffer output may declare one axis ANIRA_DATA_DEPENDENT. The
-     * spec is valid in a model config and a model file; anira_handler_prepare refuses it under
-     * a Hard contract with ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard
-     * contract is ANIRA_ROLE_STATIC).
+     * anchor itself (anira_model_config_set_anchor). Without a Time axis, or with an
+     * ANIRA_DATA_DEPENDENT one, it has no window, quantum or time ratio. A Buffer output may
+     * declare one axis ANIRA_DATA_DEPENDENT. The spec is valid in a model config and a model
+     * file; anira_handler_prepare refuses it under a Hard contract with
+     * ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is
+     * ANIRA_ROLE_STATIC).
      */
     ANIRA_ROLE_BUFFER = 1,
     /**

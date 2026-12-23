@@ -234,8 +234,8 @@ typedef struct anira_plan_slot {
      * declared or derived alike (window_derived); for a Buffer slot (Async) its effective
      * maximum, the smaller of its window_max and the contract's
      * (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a
-     * Buffer without a Time axis). The same in every plan of the report. A tail field: a caller
-     * whose header ends before it gets its rows without it.
+     * Buffer without a Time axis or with a data-dependent one). The same in every plan of the
+     * report. A tail field: a caller whose header ends before it gets its rows without it.
      */
     int64_t window;
     /**

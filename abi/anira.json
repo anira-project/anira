@@ -1124,7 +1124,7 @@
             {
               "name": "ANIRA_ROLE_BUFFER",
               "value": 1,
-              "doc": "One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an image, a token sequence, a whole clip), a per-job payload of the Async contract. With a Time axis its Time extent lies within the tensor's window (anira_tensor_spec_set_window, overlap 0; without one declared, the window is derived as a Streamed tensor's: a fixed Time extent T gives [T, T], ANIRA_DYNAMIC gives [1, ANIRA_UNBOUNDED]) and on its quantum's grid (anira_tensor_spec_set_window_quantum), a job above the window refused at submit; such a tensor may carry a time ratio, stated against the anchor, and may be the anchor itself (anira_model_config_set_anchor). Without a Time axis it has no window, quantum or time ratio. A Buffer output may declare one axis ANIRA_DATA_DEPENDENT. The spec is valid in a model config and a model file; anira_handler_prepare refuses it under a Hard contract with ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is ANIRA_ROLE_STATIC)."
+              "doc": "One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an image, a token sequence, a whole clip), a per-job payload of the Async contract. With a Time axis its Time extent lies within the tensor's window (anira_tensor_spec_set_window, overlap 0; without one declared, the window is derived as a Streamed tensor's: a fixed Time extent T gives [T, T], ANIRA_DYNAMIC gives [1, ANIRA_UNBOUNDED]) and on its quantum's grid (anira_tensor_spec_set_window_quantum), a job above the window refused at submit; such a tensor may carry a time ratio, stated against the anchor, and may be the anchor itself (anira_model_config_set_anchor). Without a Time axis, or with an ANIRA_DATA_DEPENDENT one, it has no window, quantum or time ratio. A Buffer output may declare one axis ANIRA_DATA_DEPENDENT. The spec is valid in a model config and a model file; anira_handler_prepare refuses it under a Hard contract with ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is ANIRA_ROLE_STATIC)."
             },
             {
               "name": "ANIRA_ROLE_STATIC",
@@ -9594,7 +9594,7 @@
             {
               "name": "window",
               "type": "int64_t",
-              "doc": "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one pinned to the anchor hop from the contract's host blocks, declared or derived alike (window_derived); for a Buffer slot (Async) its effective maximum, the smaller of its window_max and the contract's (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a Buffer without a Time axis). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one pinned to the anchor hop from the contract's host blocks, declared or derived alike (window_derived); for a Buffer slot (Async) its effective maximum, the smaller of its window_max and the contract's (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a Buffer without a Time axis or with a data-dependent one). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "hop",
