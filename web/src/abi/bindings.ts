@@ -5085,7 +5085,9 @@ export class AniraBindings {
   /**
    * One step of the loop: dequeues and dispatches one inference if any is pending. The
    * dequeue is allocation-free; the engine call and host callbacks may allocate and
-   * block.
+   * block. A thread's first call may allocate what its platform allocates at a thread's
+   * first access to the library's thread-local storage (an Apple dynamic library, a
+   * dlopen'ed library on glibc); later calls do not.
    *
    * @param thread The object.
    * @returns Nonzero when an inference was dispatched.

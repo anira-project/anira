@@ -4273,9 +4273,8 @@ private:
  * called from inside a driver-thread entry of the handler (a processor's phase or hook, the miss
  * callback), or on an inference thread inside a chunk of the handler's session (a processor's
  * inference hook, an engine's process), is refused the same way (the destructor cannot be, so do
- * not destroy there). prepare
- * and the destructor need the driver thread to have stopped calling; add_variant and remove_variant
- * are made to run beside it.
+ * not destroy there). prepare and the destructor need the driver thread to have stopped calling;
+ * add_variant and remove_variant are made to run beside it.
  */
 class InferenceHandler {
 public:
