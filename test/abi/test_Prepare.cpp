@@ -1355,11 +1355,11 @@ TEST(AbiPrepare, ThePlanReportShowsTheWindowInUseAndWhetherItWasDerived) {
         {{.m_name = "out",
           .m_derived = 1U,
           .m_window = k_block_size,
-          .m_log = ", window 512 (derived, flexible, at the smallest anchor hop), hop 512, bound"},
+          .m_log = ", window 512 (derived, flexible: the smallest a call runs), hop 512, bound"},
          {.m_name = "env",
           .m_derived = 0U,
           .m_window = k_block_size,
-          .m_log = ", window 512 (flexible, at the smallest anchor hop), hop 512, bound"}}};
+          .m_log = ", window 512 (flexible: the smallest a call runs), hop 512, bound"}}};
     for (uint32_t plan = 0; plan < num_plans; ++plan) {
         for (const bool is_input : {true, false}) {
             std::array<anira_plan_slot, 2> rows{};

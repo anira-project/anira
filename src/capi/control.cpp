@@ -315,7 +315,7 @@ void publish_latencies(anira_handler& handler) noexcept {
 
 // The host-block rule of prepare: the session is sized for the contract's host_block_max at its
 // host_rate, so both must be set. A contract without host blocks is legal at create and to the
-// validator (a flexible window runs at the smallest anchor hop); prepare is where it is first
+// validator (the anchor hops are the model's, whatever the blocks); prepare is where it is first
 // needed.
 void check_host_blocks(const anira::capi::HardContract& hard) {
     if (!(hard.m_host_block_max > 0.0) || !(hard.m_host_rate > 0.0)) {
@@ -1044,14 +1044,11 @@ anira::engine::Model model_of_row(const anira_model_config& model,
             // The Time axis in the engine's order. The template's extent there is the largest a
             // call carries, its smallest the window at the smallest anchor hop (the derived one):
             // where the calls vary, a dynamic Time extent that follows the anchor hop runs every
-            // window between the two, the template at the largest a call can hold; else no call
-            // varies in length.
-            const std::optional<size_t> spec_time = rows[i].m_time_axis;
+            // window between the two, the template at the largest a call can hold
+            // (CallAnchorHops::varying_time_axis); else no call varies in length.
             if (const std::optional<size_t> time = anira::capi::engine_time_axis(rows[i], layout)) {
                 const int64_t smallest = info.m_dims[*time];
-                const bool follows = rows[i].m_follow_den > 0 && spec_time.has_value() &&
-                                     specs[i].m_axes[*spec_time].m_extent == ANIRA_DYNAMIC;
-                if (follows && calls.varies()) {
+                if (calls.varying_time_axis(rows[i]).has_value()) {
                     info.m_dims[*time] =
                         anira::capi::window_at_anchor_hop(rows[i], calls.m_largest);
                 }
@@ -1669,16 +1666,17 @@ const char* binding_word(uint32_t binding) {
 
 // The window of a slot line: nothing for a slot without one; else the window it runs at, how it
 // was chosen where it was not declared as it is (derived from the Time extent, or flexible, derived
-// or declared, at the smallest anchor hop) and its hop.
+// or declared, whose row gives the smallest a call runs: each call runs its largest legal windows,
+// D22) and its hop.
 std::string window_text(const anira_plan_slot& slot, const anira::capi::DerivedSpec* derived) {
     if (slot.window == 0) { return {}; }
     const bool flexible = derived != nullptr && derived->m_window_min != derived->m_window_max;
     std::string text = ", window " + std::to_string(slot.window);
     if (slot.window_derived != 0) {
-        text += flexible ? " (derived, flexible, at the smallest anchor hop)"
+        text += flexible ? " (derived, flexible: the smallest a call runs)"
                          : " (derived from the Time extent)";
     } else if (flexible) {
-        text += " (flexible, at the smallest anchor hop)";
+        text += " (flexible: the smallest a call runs)";
     }
     return text + ", hop " + std::to_string(slot.hop);
 }
@@ -1986,7 +1984,7 @@ void refuse_unfit_inline_calls(const char* subject,
     if (!flexible.has_value()) { return; }
     const anira::LatencyCalculator::InlineBlock worst =
         anira::LatencyCalculator::worst_inline_block(form, hard);
-    if (worst.m_hops == 0) { return; }
+    if (worst.m_inferences == 0) { return; }
     for (size_t plan = 0; plan < rows.size(); ++plan) {
         const anira_plan_info& info = rows[plan].m_info;
         const double load = info.rt_factor * worst.m_factor;
@@ -2002,7 +2000,7 @@ void refuse_unfit_inline_calls(const char* subject,
                           "%lld inferences of %.3f ms, beyond its period of %.3f ms (an inline "
                           "load of %.2f); ",
                           worst.m_block,
-                          static_cast<long long>(worst.m_hops),
+                          static_cast<long long>(worst.m_inferences),
                           time_ms,
                           period_ms,
                           load));
@@ -2860,19 +2858,33 @@ std::vector<anira_tensor> empty_tensors(const anira::capi::Ports& ports,
     return tensors;
 }
 
+// The anchor hops the calls of a session run (HardStream::m_call_hops; none without a Hard stream).
+anira::capi::CallAnchorHops call_hops_of(const anira::SessionElement& session) noexcept {
+    return session.has_hard_stream() ? session.hard_stream().m_call_hops
+                                     : anira::capi::CallAnchorHops{};
+}
+
 // The template of the model end of every slot of one side, for the processor's prepare record: the
 // spec's dtype and the extents the validator derived (what anira_processor_input_tensor fills at
-// run time, over the struct's memory), all-zero strides, the slot's declared host domain, no
-// memory. State slots included: one template per tensor of the list.
+// run time, over the struct's memory), a Streamed slot's Time extent at the largest window a call
+// runs where the calls vary (D22, `calls`: the session's chunks are built for it), all-zero
+// strides, the slot's declared host domain, no memory. State slots included: one template per
+// tensor of the list.
 std::vector<anira_tensor> model_end_templates(const std::vector<anira::capi::DerivedSpec>& derived,
                                               const std::vector<anira_tensor_spec>& specs,
-                                              const std::vector<anira_domain>& domains) {
+                                              const std::vector<anira_domain>& domains,
+                                              const anira::capi::CallAnchorHops& calls) {
     std::vector<anira_tensor> templates(specs.size());
     for (size_t slot = 0; slot < specs.size(); ++slot) {
         const bool has_shape = slot < derived.size();
         const uint32_t ndim = has_shape ? static_cast<uint32_t>(derived[slot].m_dims.size()) : 0U;
         const int64_t* extents = has_shape ? derived[slot].m_dims.data() : nullptr;
         anira_tensor_init_host(&templates[slot], nullptr, specs[slot].m_dtype, ndim, extents);
+        if (const std::optional<size_t> time =
+                has_shape ? calls.varying_time_axis(derived[slot]) : std::nullopt) {
+            templates[slot].shape[*time] =
+                anira::capi::window_at_anchor_hop(derived[slot], calls.m_largest);
+        }
         if (slot < domains.size()) {
             templates[slot].domain = static_cast<uint32_t>(domains[slot]);
         }
@@ -2905,10 +2917,14 @@ struct PrepareRecord {
                   const anira::capi::HostDomains& host_domains,
                   const anira_plan_report& report,
                   uint32_t flags)
-        : m_input_templates(
-              model_end_templates(form.m_inputs, model.m_inputs, host_domains.m_inputs))
-        , m_output_templates(
-              model_end_templates(form.m_outputs, model.m_outputs, host_domains.m_outputs))
+        : m_input_templates(model_end_templates(form.m_inputs,
+                                                model.m_inputs,
+                                                host_domains.m_inputs,
+                                                call_hops_of(session)))
+        , m_output_templates(model_end_templates(form.m_outputs,
+                                                 model.m_outputs,
+                                                 host_domains.m_outputs,
+                                                 call_hops_of(session)))
         , m_input_names(canonical_names(model.m_inputs))
         , m_output_names(canonical_names(model.m_outputs)) {
         m_info.num_entries = handler.m_num_entries.load(std::memory_order_relaxed);
@@ -3148,10 +3164,10 @@ void refuse_javascript_engines_inline(const anira_handler& handler,
 // one Info record naming why (QH3, D22): a stateful model (a declared State pair included),
 // whose inferences run one at a time and in order; a context without a pool of its own, which
 // leaves the driver thread's executor alone (k = 1); a host block range in which no call
-// completes two hops (LatencyCalculator::most_hops_per_call), which has no second chunk to
-// share. Else hybrid. `form` is the stream's derivation (every variant is stateful alike, the
-// form rule), `hard` the Hard half as validated. (A WebAssembly build refused hybrid before:
-// prepare_handler.)
+// runs two inferences (LatencyCalculator::most_inferences_per_call: two hops, or where the calls
+// vary in length two windows), which has no second chunk to share. Else hybrid. `form` is the
+// stream's derivation (every variant is stateful alike, the form rule), `hard` the Hard half as
+// validated. (A WebAssembly build refused hybrid before: prepare_handler.)
 ExecutionChoice choose_hybrid(const anira_handler& handler,
                               const anira::capi::Derived& form,
                               const anira::capi::HardContract& hard) {
@@ -3164,15 +3180,16 @@ ExecutionChoice choose_hybrid(const anira_handler& handler,
         why =
             "the context starts no inference threads of its own, so no inference thread shares "
             "a call";
-    } else if (const int64_t hops = anira::LatencyCalculator::most_hops_per_call(form, hard);
-               hops < 2) {
+    } else if (const int64_t inferences =
+                   anira::LatencyCalculator::most_inferences_per_call(form, hard);
+               inferences < 2) {
         std::array<char, 160> numbers{};
         static_cast<void>(std::snprintf(numbers.data(),
                                         numbers.size(),
-                                        "no call of the host block range completes two hops "
+                                        "no call of the host block range runs two inferences "
                                         "(host_block_max %g samples of the anchor: %lld at most)",
                                         hard.m_host_block_max,
-                                        static_cast<long long>(hops)));
+                                        static_cast<long long>(inferences)));
         why = numbers.data();
     }
     if (why.empty()) { return {.m_execution = ANIRA_EXECUTION_HYBRID}; }

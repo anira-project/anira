@@ -103,10 +103,12 @@ typedef struct anira_prepare_info {
     const anira_plan_report* report;
     /**
      * num_inputs templates in slot order, State tensors included: the MODEL end of every input,
-     * the spec's dtype and shape at the window in use, all-zero strides, the slot's host
-     * domain, no memory (never dereferenced). What anira_processor_input_tensor will fill,
-     * minus the data; an engine's process sees the ENGINE side of the same slots, the templates
-     * of its load record.
+     * the spec's dtype and shape at the largest window a call runs (where the model declares a
+     * flexible window each call runs the largest legal windows its elements allow, its Time
+     * extent varying per chunk up to that one), all-zero strides, the slot's host domain, no
+     * memory (never dereferenced). What anira_processor_input_tensor will fill, minus the data;
+     * an engine's process sees the ENGINE side of the same slots, the templates of its load
+     * record.
      */
     const anira_tensor* inputs;
     const anira_tensor* outputs;  /**< num_outputs templates, likewise. */

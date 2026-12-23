@@ -739,6 +739,17 @@ void ProcessorRunner::reset_if_new_stream(const Chunk& chunk) noexcept ANIRA_NON
     m_processor->desc().reset(&ctx, m_prepared, m_processor->desc().user_data);
 }
 
+void ProcessorRunner::set_hops(Ports& ports,
+                               bool input,
+                               const Chunk& chunk) noexcept ANIRA_NONBLOCKING {
+    for (size_t slot = 0; slot < ports.size(); ++slot) {
+        auto* stream = std::get_if<StreamPort>(&ports[slot]);
+        if (stream == nullptr) { continue; }
+        stream->m_ring.set_hop(input ? m_session->input_hop_at(slot, chunk.m_anchor_hop)
+                                     : m_session->output_hop_at(slot, chunk.m_anchor_hop));
+    }
+}
+
 void ProcessorRunner::snapshot(const Ports& ports) noexcept ANIRA_NONBLOCKING {
     size_t entry = 0;
     for (const Port& port : ports) {
@@ -849,6 +860,8 @@ anira_status ProcessorRunner::pre_process(Chunk& chunk) noexcept {
     const ProcessorFrame frame = make_frame_with_inputs(chunk);
     const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_PRE_PROCESS, chunk, frame);
 
+    // Each Streamed input gives up the chunk's hop of its slot (D22: the chunk's window).
+    set_hops(m_input_ports, /*input=*/true, chunk);
     snapshot(m_input_ports);
     anira_status status = ANIRA_OK;
     if (m_fills_pre) {
@@ -869,6 +882,8 @@ anira_status ProcessorRunner::post_process(Chunk& chunk) noexcept {
     const ProcessorFrame frame = make_frame_with_outputs(chunk);
     const anira_processor_ctx ctx = make_ctx(ANIRA_PHASE_POST_PROCESS, chunk, frame);
 
+    // Each Streamed output gains the chunk's hop of its slot.
+    set_hops(m_output_ports, /*input=*/false, chunk);
     snapshot(m_output_ports);
     anira_status status = ANIRA_OK;
     if (m_fills_post) {

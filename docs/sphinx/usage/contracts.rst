@@ -87,10 +87,26 @@ depend on the model alone:
   follow, and a Hard contract refuses it (``ANIRA_ERROR_CONFIG``, naming the tensor): declare its
   time ratio, or a fixed window on the anchor.
 
-A flexible window runs at the window of the smallest anchor hop, whatever the blocks (the plan
-report's ``window``). The engine's load record spans its windows from there to the largest a call
-can hold: fewer elements than the smallest anchor hop waiting, beside one block of
-``host_block_max``.
+**Each call runs the largest legal windows its elements allow.** The anchor elements a call brings
+join those waiting; while at least the smallest anchor hop waits, the call runs the largest legal
+anchor hop at or below what waits, one window after the other, and fewer than the smallest wait for
+the next call. A small block accumulates: under a window ``[64, 256]`` two blocks of 32 run as one
+window of 64. A large block splits: a block of 512 runs as two windows of 256. A block between runs
+at once as one window of its own length. Every inference runs at its own Time extent, on the window
+quantum's multiples, the overlap read from the stream's history whatever the window before it. This
+holds under worker, inline and hybrid execution, and a generator's windows follow the samples its
+pops ask for. The largest window a call can hold is the largest legal one at or below the smallest
+anchor hop less one, the most that waits, plus one block of ``host_block_max``. The engine's load
+record spans the windows from the smallest to that one, every chunk's buffers are built for it, and
+a warm-up pass measures the plan's figure there. The plan report's ``window`` of a flexible slot is
+the smallest a call runs.
+
+**The latency.** Hard reports one latency per session. Where the declared blocks hold sizes below
+the smallest legal window, what waits for the next call counts in every call's latency: fewer than
+the smallest anchor hop. A model whose smallest window is 1 waits for nothing, so an inline session
+whose every block is a legal window adds no latency, the classic plugin mode. Under worker and
+hybrid execution the latency adds the calls a window's inference may take, every window's time
+taken as the plan's figure, over every block of the contract's grid as a constant block.
 
 **What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
 that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
@@ -181,9 +197,9 @@ block or quantum too small to represent (below about 1e-6 of a hop), and a range
 block is too large to count on that grid (``ANIRA_ERROR_CONFIG``). A fixed block, and two ends a
 relative 1e-6 apart, ignore it.
 
-A flexible window under a fractional block runs at the smallest anchor hop, as under any block: a
-latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an output at
-``time_ratio(2, 1)`` beside it gets a window of 2.
+A flexible window under a fractional block runs the windows its calls allow, as under any block: a
+latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, the one element a
+call can hold, and an output at ``time_ratio(2, 1)`` beside it gets a window of 2.
 
 .. _usage-budget-warmup:
 
@@ -286,7 +302,7 @@ Where inference runs
     pinned.execution = ANIRA_EXECUTION_WORKER;  // on the inference threads, whatever is promised
 
     anira::Hard shared{.host_block_min = 2048, .host_block_max = 2048, .host_rate = 48000};
-    shared.execution = ANIRA_EXECUTION_HYBRID;  // inline, a call's hops shared with the inference threads
+    shared.execution = ANIRA_EXECUTION_HYBRID;  // inline, a call's inferences shared with the inference threads
 
 The **execution** (``execution``, ``hard_execution``; ``"execution"`` in the file,
 ``anira_contract_hard_set_execution``) says where a handler's inferences run. It is the handler's,
@@ -309,8 +325,8 @@ real-time safety, a handler that says nothing runs worker.
   samples). A block is delivered by the call that asks for it, so a varying block sequence never
   misses. The success path never waits and reads no clock; an inference that takes too long is the
   host's overrun, which anira does not see.
-- ``ANIRA_EXECUTION_HYBRID`` (``"hybrid"``): inline, with a call that completes several hops
-  sharing its inferences with the inference threads (below). Never chosen by ``auto``; natively
+- ``ANIRA_EXECUTION_HYBRID`` (``"hybrid"``): inline, with a call that runs several inferences
+  sharing them with the inference threads (below). Never chosen by ``auto``; natively
   only.
 - ``ANIRA_EXECUTION_AUTO`` (``"auto"``, the default): the prepare chooses inline where every engine
   and hook promised real-time safety and every plan fits the host's callback, else worker
@@ -373,9 +389,10 @@ on the host's callback).
 
 .. _usage-hybrid:
 
-**Hybrid execution.** ``ANIRA_EXECUTION_HYBRID`` is inline for a call that completes one hop, and
-shares a call that completes several (a block of 2048 over a hop of 512 completes four) between the
-driver thread and the inference threads:
+**Hybrid execution.** ``ANIRA_EXECUTION_HYBRID`` is inline for a call that runs one inference, and
+shares a call that runs several (a block of 2048 over a hop of 512 completes four hops; where the
+calls vary in length a call runs its windows, :ref:`usage-flexible-windows`) between the driver
+thread and the inference threads:
 
 - **The call.** Every ``pre_process`` of the call runs first, as under inline. Then every chunk but
   the first is offered to the inference threads, in the queue's order behind other handlers' jobs
@@ -430,8 +447,8 @@ driver thread and the inference threads:
 - **The verdict** is the worse of two: a worker's of ``k`` parallel inferences, ``rt_factor / k``
   against 0.75 and 1 (``NOT_REALTIME``: even ``k`` executors cannot keep up, the stream misses), and
   the inline verdict of the driver thread's share against the driver ratio: the largest share of a
-  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops and the pickup margin
-  once take, the inferences at the figure, over every block the contract allows
+  host block's period its ``ceil(c / k)`` inferences of a call of ``c`` hops (where the calls vary
+  in length, ``c`` windows) and the pickup margin once take, the inferences at the figure, over every block the contract allows
   (comfortable below the ratio, marginal below 1, else the host's callback overruns). Over hop 512 at 48 kHz, blocks of 2048 and ``k = 4`` at the default ratio: a 5 ms
   inference is comfortable (share 0.12), a 30 ms one marginal (share 0.71, above the ratio, though
   its four parallel inferences keep up). The measurement record prints both loads, the largest
@@ -441,9 +458,10 @@ driver thread and the inference threads:
   (they run on the driver thread, and on the inference threads at the same time), and an engine
   without ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` runs with the Warning.
 - **The resolution.** A stateful model (``ANIRA_MODEL_STATEFUL`` or a declared State pair), a host
-  block range in which no call completes two hops (``host_block_max`` at most one hop), and a context
-  that starts no inference threads of its own resolve a forced hybrid to inline, with an Info
-  record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
+  block range in which no call runs two inferences (``host_block_max`` at most one hop, or where
+  the calls vary in length one window: a flexible window from 1 runs every block of a range up to
+  its largest as one), and a context that starts no inference threads of its own resolve a forced
+  hybrid to inline, with an Info record naming why. On WebAssembly ``prepare`` refuses it (``ANIRA_ERROR_NOT_SUPPORTED``).
 - **A removal** (``anira_handler_remove_variant``) waits, as for the variant's chunks in flight,
   for every chunk of the variant still offered in the inference queue: with every inference thread
   busy it returns once they take the offers, which they let go at once.

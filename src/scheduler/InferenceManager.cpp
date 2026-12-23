@@ -578,7 +578,7 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
             // clock.
             if (!m_stream.m_time_stamps.empty()) { return true; }
             if (!share) { return false; }
-            return hops_formable(inputs) >= 2;
+            return forms_several_chunks(inputs);
         case ANIRA_EXECUTION_WORKER: return requests_wait();
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: break;
@@ -587,24 +587,42 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
     return requests_wait();
 }
 
-size_t InferenceManager::hops_formable(const anira_tensor* inputs) const {
+bool InferenceManager::forms_several_chunks(const anira_tensor* inputs) const {
+    const capi::CallAnchorHops& calls = m_stream.m_call_hops;
+    const auto in_anchor_elements = [](size_t elements) {
+        return static_cast<int64_t>(std::min<size_t>(elements, static_cast<size_t>(INT64_MAX)));
+    };
     if (!m_stream.m_input_driven) {
-        // A generator: the demand and this call's request on the reference output.
+        // A generator: the demand and this call's request on the reference output, the anchor.
         const size_t slot = m_session->reference_slot();
-        const size_t hop = m_session->output_hop(slot);
-        if (hop == 0) { return 0; }
-        return (m_stream.m_pending_pull_samples + m_output_counts[slot]) / hop;
+        if (m_session->output_hop(slot) == 0) { return false; }
+        const size_t held = m_stream.m_pending_pull_samples + m_output_counts[slot];
+        return calls.windows_over(in_anchor_elements(held), 2) >= 2;
     }
     // A pop of an input-driven session pushes nothing and forms nothing.
-    if (inputs == nullptr) { return 0; }
-    size_t hops = SIZE_MAX;
-    for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
-        const size_t hop = m_session->input_hop(slot);
-        if (hop == 0) { continue; }
-        const size_t held = m_stream.send_ring(slot).available(0) + m_input_counts[slot];
-        hops = std::min(hops, held / hop);
+    if (inputs == nullptr) { return false; }
+    // One legal anchor hop: whole hops of every slot, the fewest over the inputs.
+    if (!calls.varies()) {
+        size_t hops = SIZE_MAX;
+        for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
+            const size_t hop = m_session->input_hop(slot);
+            if (hop == 0) { continue; }
+            hops = std::min(hops,
+                            (m_stream.send_ring(slot).available(0) + m_input_counts[slot]) / hop);
+        }
+        return hops != SIZE_MAX && hops >= 2;
     }
-    return hops == SIZE_MAX ? 0 : hops;
+    // Where the calls vary every Streamed input follows the anchor hop (capi::check_own_hops):
+    // the anchor elements each holds, the fewest over the inputs.
+    int64_t anchor_elements = INT64_MAX;
+    for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
+        if (m_session->input_hop(slot) == 0) { continue; }
+        const size_t held = m_stream.send_ring(slot).available(0) + m_input_counts[slot];
+        anchor_elements =
+            std::min(anchor_elements,
+                     m_session->input_anchor_elements(slot, held).value_or(INT64_MAX));
+    }
+    return calls.windows_over(anchor_elements, 2) >= 2;
 }
 
 std::chrono::steady_clock::duration InferenceManager::ratio_budget(

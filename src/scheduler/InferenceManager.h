@@ -455,7 +455,7 @@ public:
      * - Hybrid: only when a wait can come, so that a call that runs everything itself reads no
      *   clock: a chunk of an earlier call is still in flight (the inference threads hold it, or
      *   it is done and not collected yet), or this call shares its chunks (`share`, and the call
-     *   can complete two hops or more, hops_formable()).
+     *   can form two chunks or more, forms_several_chunks()).
      *
      * Reads the counts its entry loaded (load_call_counts(), at the top of process() and
      * pop_data()); loads nothing.
@@ -480,19 +480,22 @@ public:
     bool shares_call() const noexcept;
 
     /**
-     * @brief How many hops the call could form before it forms any, an upper bound: what decides
-     * whether a hybrid call shares its chunks
+     * @brief Whether the call could form two chunks or more before it forms any (an upper bound:
+     * the call forms fewer when the struct pool runs out): what decides whether a hybrid call
+     * shares its chunks
      *
-     * An input-driven session: per Streamed input the samples its send ring holds and the call
-     * pushes, in whole hops, the smallest count over the inputs (a pop pushes nothing and forms
-     * nothing). A generator: the demand and the call's request on the reference output, in whole
-     * hops. The call forms fewer when the struct pool runs out. Reads the counts the call's
-     * entry loaded (load_call_counts()); no clock.
+     * The windows the call forms (D22, capi::CallAnchorHops::windows_over over the Hard stream's
+     * call hops) over its anchor elements: an input-driven session's, per Streamed input the
+     * samples its send ring holds and the call pushes, in anchor elements (a slot that follows the
+     * anchor hop by its ratio; where only one anchor hop is legal in whole hops of each slot),
+     * the fewest over the inputs (a pop pushes nothing and forms nothing); a generator's, the
+     * demand and the call's request on the reference output. Reads the counts the call's entry
+     * loaded (load_call_counts()); no clock.
      *
      * @param inputs One tensor per input slot, or NULL for a pop
-     * @return The hops
+     * @return Whether the call forms two chunks or more
      */
-    size_t hops_formable(const anira_tensor* inputs) const;
+    bool forms_several_chunks(const anira_tensor* inputs) const;
 
     /**
      * @brief The wait of one ordinary call under the driver ratio: the ratio's share of the

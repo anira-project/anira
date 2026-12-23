@@ -189,7 +189,13 @@ smaller (:ref:`usage-fractional-blocks`). A fixed block of whole hops
 gives :math:`\lambda` = ``rt_factor``; a block range from 256 to 512 over a hop of 512 twice that;
 a range from 1 sample
 :math:`\lambda = T \cdot f_s`, the inference time over one sample's period (20.8 µs at 48 kHz),
-so such a range keeps an inline plan comfortable only below 10.4 µs at the default ratio. The
+so such a range keeps an inline plan comfortable only below 10.4 µs at the default ratio. Where
+the calls vary in length (a flexible window, :ref:`usage-flexible-windows`) a call runs its windows
+rather than one inference per hop, and the load counts them: :math:`\lambda = \kappa \cdot \max_b
+r R / b`, :math:`r` the most windows a call of :math:`b` forms and :math:`R` the smallest anchor
+hop, each window at the plan's figure; a call that runs a few long windows weighs less than its
+hops, so :math:`\lambda` may fall below the real-time factor: under a window [64, 256] a fixed
+block of 512 runs two windows rather than eight hops of 64, :math:`\lambda = \kappa / 4`. The
 verdict is ``COMFORTABLE`` below the resolved ``driver_ratio`` (0.5 unless set), ``MARGINAL``
 below 1 (the host's callback may overrun under load; at a ratio of 0 a plan is at best
 marginal), and ``NOT_REALTIME`` from 1: a block's inferences take longer than its period, and the
@@ -255,8 +261,8 @@ plan line name the pickup margin the row carries.
     ...
 
 A slot line names how a window was chosen where the spec did not fix it: ``derived from the Time
-extent``, ``derived, flexible, at the smallest anchor hop`` or ``flexible, at the smallest anchor
-hop`` (:ref:`usage-flexible-windows`).
+extent``, ``derived, flexible: the smallest a call runs`` or ``flexible: the smallest a call runs``
+(each call runs the largest legal windows its elements allow, :ref:`usage-flexible-windows`).
 
 .. _usage-select-plan:
 

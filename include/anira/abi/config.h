@@ -337,8 +337,12 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_axis(anira_tensor_spec* 
  * anira_handler_prepare drops or refuses the plan; a model of one length declares a
  * fixed window. Every inference of the tensor runs a legal window: the anchor hops a
  * Hard session's calls run are the joint grid of the time ratios and the window quanta
- * within every window, and the window in use is the one at the smallest. A declared
- * window always wins. A Static or State spec, a Buffer spec without a Time axis and a
+ * within every window, and each call runs the largest legal windows its elements allow
+ * (they accumulate until the window at the smallest anchor hop, a small host block
+ * waiting for the next, and every window is then the largest legal one at or below what
+ * has accumulated, up to the largest a call can hold, so a large block runs as several
+ * inferences, each at its own Time extent, the overlap retained). A declared window
+ * always wins. A Static or State spec, a Buffer spec without a Time axis and a
  * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
  * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
  * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window
@@ -936,22 +940,23 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_co
  * (anira_em_pipeline_add_js_engine), which runs on the inference threads alone: a forced
  * INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare, naming the plan and the
  * engine, and so is anira_handler_add_variant of such a variant beside an inline stream,
- * forced or chosen by AUTO. HYBRID: as INLINE, a call that completes several hops
- * sharing its inferences with the inference threads, its latency sized as a worker's
- * with the driver thread as one more parallel inference (natively only: a WebAssembly
- * build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host
- * block range in which no call completes two hops and a context without a pool resolve
- * it to INLINE with an Info record). A processor that fills before_inference or
- * after_inference must promise them in realtime_phases under INLINE and HYBRID, since
- * they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare otherwise; under
- * HYBRID they run on an inference thread too, at once with the driver thread's); an
- * engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside
- * RealtimeSanitizer's scope. AUTO, the default: the prepare chooses inline where every
- * plan's engine and every filled inference hook promise real-time safety and every
- * plan's inline load is below the driver_ratio, worker otherwise, with an Info record
- * (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at anira_handler_prepare with
- * the rest of the contract; the handler's, for every plan of its table
- * (anira_handler_get_execution, anira_plan_info.execution).
+ * forced or chosen by AUTO. HYBRID: as INLINE, a call that runs several inferences
+ * (several hops, or where the calls vary in length several windows) sharing them with
+ * the inference threads, its latency sized as a worker's with the driver thread as one
+ * more parallel inference (natively only: a WebAssembly build refuses it at prepare with
+ * ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host block range in which no call
+ * runs two inferences and a context without a pool resolve it to INLINE with an Info
+ * record). A processor that fills before_inference or after_inference must promise them
+ * in realtime_phases under INLINE and HYBRID, since they run on the driver thread then
+ * (ANIRA_ERROR_CONFIG at prepare otherwise; under HYBRID they run on an inference thread
+ * too, at once with the driver thread's); an engine that does not set
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's
+ * scope. AUTO, the default: the prepare chooses inline where every plan's engine and
+ * every filled inference hook promise real-time safety and every plan's inline load is
+ * below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO);
+ * it never chooses HYBRID. Read at anira_handler_prepare with the rest of the contract;
+ * the handler's, for every plan of its table (anira_handler_get_execution,
+ * anira_plan_info.execution).
  * @param contract A Hard contract.
  * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID or
  *        ANIRA_EXECUTION_AUTO (default).

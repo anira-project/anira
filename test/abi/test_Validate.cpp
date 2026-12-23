@@ -435,9 +435,10 @@ TEST(AbiValidate, ADynamicTimeExtentResolvesToTheWindow) {
 
 // No host block pins a flexible window (D31): the anchor hops are the model's, every hop its
 // windows and time ratios allow, and a flexible window's window_used is the one at the smallest of
-// them, whatever the blocks. A call runs at most the largest legal anchor hop at or below what it
-// can hold: fewer elements than the smallest waiting beside one host block's (call_anchor_hops).
-TEST(AbiValidate, AFlexibleWindowRunsAtTheSmallestAnchorHopWhateverTheBlocks) {
+// them, whatever the blocks: the smallest a call runs (each runs its largest legal windows, D22).
+// A call runs at most the largest legal anchor hop at or below what it can hold: fewer elements
+// than the smallest waiting beside one host block's (call_anchor_hops).
+TEST(AbiValidate, AFlexibleWindowIsDerivedAtTheSmallestAnchorHopWhateverTheBlocks) {
     ModelConfig model;
     model.add_model_path(k_custom, "model.custom");
     model.input(TensorSpec("in", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED)
@@ -462,6 +463,7 @@ TEST(AbiValidate, AFlexibleWindowRunsAtTheSmallestAnchorHopWhateverTheBlocks) {
     const anira::capi::CallAnchorHops calls =
         anira::capi::call_anchor_hops(outcome.m_derived, *contract.native()->hard());
     EXPECT_EQ(calls.m_smallest, 192);
+    EXPECT_EQ(calls.m_step, 1);
     EXPECT_EQ(calls.m_largest, 703);
     EXPECT_EQ(anira::capi::window_at_anchor_hop(outcome.m_derived.m_inputs[0], calls.m_largest),
               767);
@@ -2202,4 +2204,81 @@ TEST(AbiValidate, EnabledEnginesMatchTheBuild) {
     }
     EXPECT_FALSE(anira::capi::engine_enabled(ANIRA_ENGINE_CUSTOM))
         << "a custom row is served by the pipeline's engines";
+}
+
+namespace {
+
+/// The legal anchor hops m_first + i m_step up to m_last (0: unbounded), and the largest of them at
+/// or below a count of elements found by walking down: independent of capi::CallAnchorHops.
+struct WalkedHops {
+    int64_t m_first = 1;
+    int64_t m_step = 1;
+    int64_t m_last = 0;
+
+    int64_t largest_at_or_below(int64_t available) const {
+        const int64_t top = m_last > 0 ? std::min(available, m_last) : available;
+        for (int64_t hop = top; hop >= m_first; --hop) {
+            if ((hop - m_first) % m_step == 0) { return hop; }
+        }
+        return 0;
+    }
+};
+
+}  // namespace
+
+// The windows of a call (D22): the elements accumulate until the smallest legal anchor hop, and
+// every window is then the largest legal one at or below what has accumulated, one after the
+// other, until fewer than the smallest are left. anira::capi::CallAnchorHops::next_hop gives the
+// walk's hop at every count, and windows_over its count.
+TEST(AbiValidate, TheNextHopIsTheLargestLegalOneAtOrBelowTheElements) {
+    for (const WalkedHops& hops : {WalkedHops{.m_first = 64, .m_step = 1, .m_last = 256},
+                                   WalkedHops{.m_first = 64, .m_step = 32, .m_last = 256},
+                                   WalkedHops{.m_first = 10, .m_step = 100, .m_last = 410},
+                                   WalkedHops{.m_first = 1, .m_step = 1, .m_last = 0}}) {
+        const anira::capi::CallAnchorHops calls{.m_smallest = hops.m_first,
+                                                .m_step = hops.m_step,
+                                                .m_largest = hops.m_last > 0 ? hops.m_last : 4096};
+        const WalkedHops capped{.m_first = hops.m_first,
+                                .m_step = hops.m_step,
+                                .m_last = calls.m_largest};
+        for (int64_t available = 0; available <= 1000; ++available) {
+            EXPECT_EQ(calls.next_hop(available), capped.largest_at_or_below(available))
+                << "smallest " << hops.m_first << ", step " << hops.m_step << ", " << available;
+        }
+    }
+    // Accumulate, run one, split: 32 waits, 100 runs at once, 600 runs 256, 256, 64 and leaves 24.
+    const anira::capi::CallAnchorHops calls{.m_smallest = 64, .m_step = 1, .m_largest = 256};
+    EXPECT_EQ(calls.windows_over(32, 8), 0);
+    EXPECT_EQ(calls.windows_over(100, 8), 1);
+    EXPECT_EQ(calls.windows_over(600, 8), 3);
+    EXPECT_EQ(calls.windows_over(600, 2), 2) << "counted up to at_most";
+}
+
+// most_windows bounds every count windows_over gives a call: for every block and every leftover
+// below the smallest anchor hop, the windows over them are at most most_windows(block).
+TEST(AbiValidate, MostWindowsBoundsEveryCallsCount) {
+    for (const WalkedHops& hops : {WalkedHops{.m_first = 64, .m_step = 1, .m_last = 256},
+                                   WalkedHops{.m_first = 64, .m_step = 32, .m_last = 256},
+                                   WalkedHops{.m_first = 10, .m_step = 100, .m_last = 410},
+                                   WalkedHops{.m_first = 7, .m_step = 3, .m_last = 52},
+                                   WalkedHops{.m_first = 1, .m_step = 1, .m_last = 512}}) {
+        const anira::capi::CallAnchorHops calls{.m_smallest = hops.m_first,
+                                                .m_step = hops.m_step,
+                                                .m_largest = hops.m_last};
+        for (int64_t brought = 1; brought <= 1200; ++brought) {
+            int64_t most = 0;
+            for (int64_t waiting = 0; waiting < hops.m_first; ++waiting) {
+                most = std::max(most, calls.windows_over(waiting + brought, INT64_MAX));
+            }
+            EXPECT_GE(calls.most_windows(brought), most) << "smallest " << hops.m_first << ", step "
+                                                         << hops.m_step << ", brought " << brought;
+            if (hops.m_step == 1) {
+                EXPECT_LE(calls.most_windows(brought), most + 1) << "tight to one window";
+            }
+        }
+    }
+    // A block of the largest window from an empty call: one window, the main plugin case.
+    const anira::capi::CallAnchorHops plugin{.m_smallest = 1, .m_step = 1, .m_largest = 512};
+    EXPECT_EQ(plugin.most_windows(512), 1);
+    EXPECT_EQ(plugin.most_windows(1), 1);
 }
