@@ -1908,6 +1908,39 @@ TEST(AdapterOnnxRuntime, ADataDependentOutputFillsTheFrontOfItsCapacity) {
         anira_test::k_zero_positions_onnx.size());
 }
 
+// A malformed model whose output's declared rank (8, ANIRA_MAX_RANK) is below the rank it makes
+// (9; ONNX Runtime only warns): the call fails with ANIRA_ERROR_ENGINE and writes nothing. The
+// adapter reads the produced shape one extent past a record's rank, so a higher rank never
+// passes for the record's by its leading extents.
+TEST(AdapterOnnxRuntime, AProducedRankPastTheRecordsFailsTheCall) {
+    anira::engine::Model model =
+        anira_test::model_record(ANIRA_ENGINE_ONNXRUNTIME, "", {{9}}, {{1, 1, 1, 1, 1, 1, 1, 1}});
+    model.m_inputs[0].m_name = "shape";
+    model.m_inputs[0].m_dtype = ANIRA_DTYPE_I64;
+    model.m_outputs[0].m_name = "out";
+    model.m_outputs[0].m_dims = {1, 1, 1, 1, 1, 1, 1, ANIRA_DATA_DEPENDENT};
+    model.m_outputs[0].m_num_elements = 0;
+    // The bytes are static (data_dependent_models.h): the record points at them.
+    model.m_path.clear();
+    model.m_bytes = anira_test::k_rank_past_record_onnx.data();
+    model.m_num_bytes = anira_test::k_rank_past_record_onnx.size();
+    const anira_test::OwnExecutorSession session(model);
+
+    // ConstantOfShape(shape + 1): [1, 1, 1, 1, 1, 1, 1, 1, 2], rank 9.
+    std::array<int64_t, 9> shape{0, 0, 0, 0, 0, 0, 0, 0, 1};
+    std::array<float, 6> output{};
+    output.fill(-7.0F);
+    const std::array<int64_t, 1> input_dims{9};
+    const std::array<int64_t, 8> output_dims{1, 1, 1, 1, 1, 1, 1, 4};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], shape.data(), ANIRA_DTYPE_I64, 1, input_dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 8, output_dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE);
+    EXPECT_EQ(outputs[0].shape[7], 4) << "the descriptor's extent kept";
+    for (const float value : output) { EXPECT_EQ(value, -7.0F) << "nothing written"; }
+}
+
 // A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
 // below the template.
 TEST(AdapterOnnxRuntime, AFixedRecordRefusesAShorterCall) {

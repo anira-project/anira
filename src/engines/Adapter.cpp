@@ -82,6 +82,11 @@ std::string slot_text(const char* engine, const char* side, size_t slot) {
     return std::string(engine) + ": " + side + " slot " + std::to_string(slot);
 }
 
+// "onnxruntime: input slot 0 'audio_in': ": where a load's refusal names its slot.
+std::string at_slot(const char* engine, const char* side, size_t slot, const TensorInfo& info) {
+    return slot_text(engine, side, slot) + " '" + info.m_name + "': ";
+}
+
 }  // namespace
 
 size_t TensorInfo::template_elements() const noexcept {
@@ -194,8 +199,7 @@ CallSlot::Memory CallSlot::memory_of(const anira_tensor& call) {
     void* data = host_packed(call, m_record->m_dtype, elements);
     if (data == nullptr) {
         throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                          std::string(m_engine) + ": " + m_side + " slot " +
-                              std::to_string(m_slot) + " is not a packed " +
+                          slot_text(m_engine, m_side, m_slot) + " is not a packed " +
                               capi::dtype_word(m_record->m_dtype) + " host block of " +
                               std::to_string(elements) + " elements");
     }
@@ -545,9 +549,8 @@ void require_bounded(const Model& model, const char* engine) {
             for (size_t axis = 0; axis < dims.size(); ++axis) {
                 if (dims[axis] > 0 || axis == marked) { continue; }
                 throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                                  std::string(engine) + ": " + side + " slot " +
-                                      std::to_string(slot) + " '" + tensors[slot].m_name +
-                                      "': the template has no positive extent on axis " +
+                                  at_slot(engine, side, slot, tensors[slot]) +
+                                      "the template has no positive extent on axis " +
                                       std::to_string(axis) + " (" + std::to_string(dims[axis]) +
                                       "): a built-in engine runs every call at or below its "
                                       "template, so the window needs a maximum");
@@ -564,8 +567,8 @@ void require_no_data_dependent(const Model& model, const char* engine) {
         const std::optional<size_t> axis = tensor.data_dependent_axis();
         if (!axis.has_value()) { continue; }
         throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                          std::string(engine) + ": output slot " + std::to_string(slot) + " '" +
-                              tensor.m_name + "': axis " + std::to_string(*axis) +
+                          at_slot(engine, "output", slot, tensor) + "axis " +
+                              std::to_string(*axis) +
                               " is data-dependent (ANIRA_DATA_DEPENDENT), an extent the model "
                               "decides, which the " +
                               engine + " engine does not return (ONNX Runtime and LibTorch do)");
@@ -586,12 +589,6 @@ std::string list_names(const std::vector<std::string>& names) {
     }
     if (names.empty()) { return "none"; }
     return any_named ? text : "unnamed: the side binds by position alone";
-}
-
-// "onnxruntime: input slot 0 'audio_in': ".
-std::string at_slot(const char* engine, const char* side, size_t slot, const TensorInfo& info) {
-    return std::string(engine) + ": " + side + " slot " + std::to_string(slot) + " '" +
-           info.m_name + "': ";
 }
 
 }  // namespace

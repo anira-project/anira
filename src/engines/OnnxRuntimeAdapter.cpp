@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -378,6 +379,8 @@ private:
     /// one more than a record's rank can be, so a result of a higher rank reads as one.
     std::vector<CallSlot::Memory> m_output_memory;
     std::array<int64_t, ANIRA_MAX_RANK + 1> m_produced{};
+    static_assert(std::tuple_size_v<decltype(m_produced)> > ANIRA_MAX_RANK,
+                  "a produced rank past a record's must read as one (no clamp to a record's)");
     bool m_discarding = false;  ///< the warm-up's runs: what a data-dependent output makes is
                                 ///< dropped
 };
@@ -474,7 +477,7 @@ void Instance::run(const anira_engine_ctx& ctx) {
         m_inputs[slot] = value_over(ctx.inputs[slot], m_input_slots[slot]);
     }
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        if (!m_output_slots[slot].record().data_dependent_axis().has_value()) {
+        if (!m_record->output_is_data_dependent(slot)) {
             m_outputs[slot] = value_over(ctx.outputs[slot], m_output_slots[slot]);
             continue;
         }
@@ -495,7 +498,7 @@ void Instance::run(const anira_engine_ctx& ctx) {
     if (m_discarding) { return; }
     // What the runtime produced on each such output, into the front of its descriptor's memory.
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        if (!m_output_slots[slot].record().data_dependent_axis().has_value()) { continue; }
+        if (!m_record->output_is_data_dependent(slot)) { continue; }
         // The element type is the graph's, checked against the record at load. The rank is
         // what the run made: the C API reads its extents without a vector (the C++
         // GetDimensions is deprecated), at most one past a record's rank, so a result of

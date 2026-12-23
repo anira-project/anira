@@ -119,9 +119,8 @@ struct TensorInfo {
 /// product past a size_t). A slot with a data-dependent axis (TensorInfo::data_dependent_axis)
 /// reads the call's own shape instead, which is in the engine's order and rank (the produced
 /// extent is written back into it, CallSlot::deliver_data_dependent): any positive extent on
-/// that axis, the
-/// destination's capacity; on a Time axis that varies, an extent within its range; on every
-/// other axis the template's. A call of another rank fits none.
+/// that axis, the destination's capacity; on a Time axis that varies, an extent within its
+/// range; on every other axis the template's. A call of another rank fits none.
 size_t call_extents(const TensorInfo& slot,
                     const anira_tensor& call,
                     std::span<int64_t> dims) noexcept;
