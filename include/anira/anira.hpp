@@ -12,19 +12,19 @@
  *
  * Scope at this pre-release: the configuration half (tensor specs, model, context and
  * contract configuration, job options) with their read-back (SpecView, the ModelConfig
- * getters, ContractHandle::hard()), the Context over the core, the pipeline half of section 6
- * (Pipeline: add_inference, add_processor, add_engine; PlanReport), the handler half of section 6
- * (InferenceHandler over anira/abi/handler.h: prepare returning the PlanReport, the Hard
- * entries and their _wait twins over Tensor, the Static pair, the latencies, reset, rt_error,
- * set_plan / get_plan, set_variant / set_backend, add_variant / remove_variant; InferenceThread
- * over anira/abi/thread.h; log_rt), the processors and the
- * custom engines of section 7 (Processor, Processor::Prepared, ProcessorContext and RingView over
+ * getters, ContractHandle::hard() and ContractHandle::async()), the Context over the core, the
+ * pipeline half of section 6 (Pipeline: add_inference, add_processor, add_engine; PlanReport), the
+ * handler half of section 6 (InferenceHandler over anira/abi/handler.h: prepare returning the
+ * PlanReport, the Hard entries and their _wait twins over Tensor, the Static pair, the latencies,
+ * reset, rt_error, set_plan / get_plan, set_variant / set_backend, add_variant / remove_variant;
+ * InferenceThread over anira/abi/thread.h; log_rt), the processors and the custom engines of
+ * section 7 (Processor, Processor::Prepared, ProcessorContext and RingView over
  * anira/abi/processor.h; Engine, Engine::Loaded, Engine::Prepared, EngineLoadInfo and
  * EngineContext over anira/abi/engine.h, added through Pipeline::add_engine; InitInfo and
  * PrepareInfo, the records both share, over
  * anira/abi/lifecycle.h) and the runtime tensor of section 1: Tensor and SyncToken, the C
- * structs of anira/abi/tensor.h with factories on them. The Async entries (submit, poll,
- * Ticket) arrive with the Async pump.
+ * structs of anira/abi/tensor.h with factories on them. The Async entries (submit, Ticket, end
+ * and close) arrive with the Async pump.
  *
  * Deviations from the architecture document, section 6 (stated here and on the docs page):
  * anira::JsonConfigLoader is not declared (use ModelConfig::from_file,
@@ -37,8 +37,9 @@
  * ContractHandle, JobOptionsHandle and the upgraded() queries are additions; set_model_bytes
  * chains (the document's returns void); add_model_bytes and set_model_bytes carry the
  * (release, ctx) pair of the C entry and have custom-engine twins; JobOptions has no
- * on_complete yet (it arrives with Ticket); a contract file loads into a ContractHandle,
- * patched with hard_host_blocks and the other setters, which hard() reads back into a Hard;
+ * on_end yet (it arrives with Ticket); a contract file loads into a ContractHandle,
+ * patched with hard_host_blocks and the other setters, which hard() reads back into a Hard
+ * and async() into an Async;
  * Tensor has data(DType) beside data_f32, and from_host_planar / plane<T> for planar host
  * memory (typed by the element, which the document does not have); from_metal, from_iosurface,
  * from_ahardwarebuffer and from_d3d12 are not declared and there is no anira_all.hpp (the draft
@@ -754,7 +755,7 @@ public:
     // NOLINTBEGIN(readability-identifier-naming) the aggregates spell the setters' parameters
     struct Axis {
         AxisTag tag = ANIRA_AXIS_ANY;
-        int64_t extent = 0;  ///< ANIRA_DYNAMIC where it was set so
+        int64_t extent = 0;  ///< ANIRA_DYNAMIC or ANIRA_DATA_DEPENDENT where it was set so
     };
     struct Window {
         int64_t min = 0;
@@ -783,8 +784,8 @@ public:
         if (anira_tensor_spec_axis(m_spec, i, &out.tag, &out.extent) != ANIRA_OK) { return {}; }
         return out;
     }
-    /// 0, 0, 0 until TensorSpec::window ran; never the window a validation derives for a
-    /// streamed spec without one (PlanReport::slots carries the window in use).
+    /// 0, 0, 0 until TensorSpec::window ran; never the window a validation derives for a spec
+    /// without one, Streamed or Buffer (PlanReport::slots carries the window in use).
     Window window() const noexcept {
         Window out;
         if (anira_tensor_spec_window(m_spec, &out.min, &out.max, &out.overlap) != ANIRA_OK) {
@@ -792,6 +793,8 @@ public:
         }
         return out;
     }
+    /// The window quantum as set (TensorSpec::window_quantum); 0, none, until then.
+    int64_t window_quantum() const noexcept { return anira_tensor_spec_window_quantum(m_spec); }
     TimeRatio time_ratio() const noexcept {
         TimeRatio out;
         if (anira_tensor_spec_time_ratio(m_spec, &out.num, &out.den) != ANIRA_OK) { return {}; }
@@ -812,8 +815,9 @@ private:
 
 /**
  * @brief One input or output of the model: your canonical name, the data type, the role, the
- * tagged axes in the model's memory order, and, for a streamed tensor, the window and overlap
- * it is consumed with. Move-only; copied into a ModelConfig by input()/output().
+ * tagged axes in the model's memory order, and, for a Streamed tensor or a Buffer tensor with a
+ * Time axis, the window one inference accepts, its quantum and the overlap. Move-only; copied
+ * into a ModelConfig by input()/output().
  */
 class TensorSpec {
 public:
@@ -837,19 +841,33 @@ public:
         return *this;
     }
 
-    /// Axis i (model memory order) with its tag and extent (ANIRA_DYNAMIC on a streamed
-    /// Time axis). @throws Error{ANIRA_ERROR_INVALID_ARGUMENT}
+    /// Axis i (model memory order) with its tag and extent: ANIRA_DYNAMIC on the Time axis of a
+    /// Streamed or Buffer spec (set by the job), ANIRA_DATA_DEPENDENT on one axis of a Buffer
+    /// output (decided by the model). @throws Error{ANIRA_ERROR_INVALID_ARGUMENT}
     TensorSpec& axis(uint32_t i, AxisTag tag, int64_t extent) {
         detail::check(anira_tensor_spec_set_axis(m_spec, i, tag, extent),
                       "anira_tensor_spec_set_axis");
         return *this;
     }
-    /// Streamed only: elements along the Time axis per inference and the overlap kept. Optional:
-    /// without it the window is derived at validation (the fixed Time extent, or a flexible
-    /// window pinned to the anchor hop on a dynamic Time axis); an overlap needs a window.
+    /// Streamed, or Buffer with a Time axis: the Time extents one inference accepts, and the
+    /// overlap kept (a Buffer's is 0). Beyond window_max a Streamed job is cut into windows, a
+    /// Buffer job refused. Optional: without it the window is derived at validation (the fixed
+    /// Time extent, or [1, ANIRA_UNBOUNDED] on a dynamic Time axis, which a Hard contract pins
+    /// to the anchor hop for a Streamed tensor); an overlap needs a window.
     TensorSpec& window(int64_t window_min, int64_t window_max, int64_t overlap) {
         detail::check(anira_tensor_spec_set_window(m_spec, window_min, window_max, overlap),
                       "anira_tensor_spec_set_window");
+        return *this;
+    }
+    /// Streamed, or Buffer with a Time axis: the legal windows are the multiples of `quantum`
+    /// inside the window, its ends need not be (anira_tensor_spec_set_window_quantum); 0, the
+    /// default, declares none, and 1 means the same. A window without a multiple, and a quantum
+    /// above 1 on a tensor without a window, are ANIRA_ERROR_CONFIG when the model is validated;
+    /// so, in this pre-release, is a window a Hard contract pins off the grid. @throws
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT} for a negative quantum.
+    TensorSpec& window_quantum(int64_t quantum) {
+        detail::check(anira_tensor_spec_set_window_quantum(m_spec, quantum),
+                      "anira_tensor_spec_set_window_quantum");
         return *this;
     }
     /// Time advance against the anchor: num elements per den anchor elements.
@@ -958,16 +976,17 @@ struct Hard {
     /// file's keys of the same names. What the host must provide carries the host_ prefix.
     double host_block_min = 0;
     double host_block_max = 0;
-    /// The step between two blocks of the range, in elements of the anchor tensor
-    /// (anira_contract_hard_set_host_block_step, the contract file's "host_block_step"): the
-    /// range's blocks are its two ends and every block host_block_min + k * host_block_step
-    /// between them, and the worker latency, the inline load and verdict, hybrid's figures and
-    /// auto's time rule count exactly those. For a range of fractional blocks: audio blocks of 1
-    /// to 512 samples over a control-rate anchor at 1/2048 of the audio rate are
-    /// `.host_block_min = 1 / 2048.0, .host_block_max = 512 / 2048.0, .host_block_step =
-    /// 1 / 2048.0`. 0, the default, declares none: whole samples of the finest stream, as before
-    /// the step existed. At most the range's width; a fixed block ignores it.
-    double host_block_step = 0;
+    /// The quantum of the range, in elements of the anchor tensor
+    /// (anira_contract_hard_set_host_block_quantum, the contract file's "host_block_quantum"):
+    /// the range's blocks are its two ends and every multiple of host_block_quantum between them,
+    /// and the worker latency, the inline load and verdict, hybrid's figures and auto's time rule
+    /// count exactly those. The ends need not be multiples (a quantum of 64 over 32 to 64 is the
+    /// blocks 32 and 64). For a range of fractional blocks: audio blocks of 1 to 512 samples over
+    /// a control-rate anchor at 1/2048 of the audio rate are `.host_block_min = 1 / 2048.0,
+    /// .host_block_max = 512 / 2048.0, .host_block_quantum = 1 / 2048.0`. 0, the default,
+    /// declares none: one anchor element, or host_block_min where that is smaller (prepare logs a
+    /// Warning then; a host with finer blocks declares them). A fixed block ignores it.
+    double host_block_quantum = 0;
     /// The anchor's elements per second the host runs at: the sample rate for an audio anchor,
     /// sample_rate / 2048.0 for a control-rate one. The contract file's "host_rate".
     double host_rate = 0;
@@ -1044,14 +1063,34 @@ struct Hard {
     std::optional<anira_edge_class> edge_cost{};
 };
 
-/// Jobs without a real-time deadline: the offline posture.
+/// Jobs without a real-time deadline: the offline posture. An Async contract is refused at
+/// prepare in this pre-release; ContractHandle::async() reads one back.
 struct Async {
-    std::optional<std::chrono::nanoseconds> deadline;  ///< absent = no deadline
+    /// The per-job deadline, the clock starting at submit (anira_contract_async_set_deadline,
+    /// the contract file's "deadline_ms"); std::nullopt, the default, is none. At most
+    /// 9223372036854 ms (about 292 years), a little below std::chrono::nanoseconds::max(): a
+    /// longer one makes the ContractHandle throw Error{ANIRA_ERROR_INVALID_ARGUMENT}.
+    std::optional<std::chrono::nanoseconds> deadline;
+    /// What a job past its deadline does (the contract file's "on_late"): ANIRA_LATE_FINISH, the
+    /// default, runs it to its end; ANIRA_LATE_DROP cancels it at a chunk boundary or at
+    /// admission.
     anira_late_policy on_late = ANIRA_LATE_FINISH;
-    anira_priority priority = ANIRA_PRIORITY_AUTO;
-    uint32_t lanes = 0;
-    uint32_t max_in_flight = 0;
-    anira_delivery delivery = ANIRA_DELIVERY_POLLED;
+    /// The most inferences of the handler that run at once (anira_contract_async_set_policy, the
+    /// contract file's "parallel"): 0, the default, is auto, the instance count of the load the
+    /// handler runs on; a stateful handler runs one at a time.
+    uint32_t parallel = 0;
+    /// The most tickets the handler holds open, from submit to close
+    /// (anira_contract_async_set_policy, the contract file's "max_tickets"): 0, the default, is
+    /// auto, parallel + 1 under a deadline and 64 without.
+    uint32_t max_tickets = 0;
+    /// The host's limit on one inference of a job, in Time-axis elements of the model's anchor
+    /// tensor (anira_contract_async_set_window_max, the contract file's "window_max"), from 1 to
+    /// 2^53 - 1 (the bound every read-back, TypeScript's included, holds exactly): a Streamed
+    /// job is cut into windows of at most min(the spec's window_max, this), a Buffer job above it
+    /// refused. std::nullopt, the default, is no limit (the C value ANIRA_UNBOUNDED, which as a
+    /// value is refused like 0 and like a value past the bound:
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT}).
+    std::optional<int64_t> window_max{};
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
     std::optional<anira_edge_class> edge_cost{};
@@ -1063,7 +1102,9 @@ using Contract = std::variant<Hard, Async>;
 struct JobOptions {
     std::vector<int64_t> head_trim;
     bool tail_flush = true;
-    anira_pad_policy below_min = ANIRA_PAD_REJECT;
+    /// What a job whose extent is no legal window does (anira_job_options_set_pad):
+    /// ANIRA_PAD_REJECT, the default, refuses it at submit; ANIRA_PAD_ZEROS pads it with zeros.
+    anira_pad_policy pad = ANIRA_PAD_REJECT;
 };
 
 // NOLINTEND(readability-identifier-naming)
@@ -1073,6 +1114,29 @@ namespace detail {
 template <class Duration>
 double milliseconds_of(const Duration& value) {
     return std::chrono::duration<double, std::milli>(value).count();
+}
+
+/// The inverse of milliseconds_of for a figure a contract stores as double milliseconds (a
+/// budget, a deadline): rounded to the nanosecond, since a duration_cast truncates whenever the
+/// product of the double and 1e6 falls just below the integer.
+inline std::chrono::nanoseconds nanoseconds_of(double milliseconds) {
+    return std::chrono::round<std::chrono::nanoseconds>(
+        std::chrono::duration<double, std::milli>(milliseconds));
+}
+
+/// A contract's edge cost as the aggregates hold it: std::nullopt for no limit
+/// (ANIRA_EDGE_UNKNOWN).
+inline std::optional<anira_edge_class> edge_cost_of(const anira_contract* contract) noexcept {
+    const anira_edge_class limit = anira_contract_edge_cost(contract);
+    return limit == ANIRA_EDGE_UNKNOWN ? std::nullopt : std::optional<anira_edge_class>(limit);
+}
+
+/// An Async window_max as anira_contract_async_set_window_max takes it: ANIRA_UNBOUNDED for
+/// std::nullopt, the limit otherwise, and 0, which the setter refuses, for a limit not above 0:
+/// no limit has one spelling, std::nullopt, so ANIRA_UNBOUNDED (-1) as a value is refused too.
+inline int64_t window_max_of(std::optional<int64_t> window_max) noexcept {
+    if (!window_max.has_value()) { return ANIRA_UNBOUNDED; }
+    return *window_max > 0 ? *window_max : 0;
 }
 
 /// A Hard aggregate as a handle; the handle is destroyed before a throw.
@@ -1086,8 +1150,8 @@ inline anira_contract* mint(const Hard& hard) {
                                      &err),
           err);
     try {
-        check(anira_contract_hard_set_host_block_step(contract, hard.host_block_step),
-              "anira_contract_hard_set_host_block_step");
+        check(anira_contract_hard_set_host_block_quantum(contract, hard.host_block_quantum),
+              "anira_contract_hard_set_host_block_quantum");
         check(anira_contract_hard_set_budget(contract,
                                              hard.budget.kind(),
                                              milliseconds_of(hard.budget.value())),
@@ -1138,11 +1202,11 @@ inline anira_contract* mint(const Async& async) {
               "anira_contract_async_set_deadline");
         check(anira_contract_async_set_policy(contract,
                                               async.on_late,
-                                              async.priority,
-                                              async.lanes,
-                                              async.max_in_flight,
-                                              async.delivery),
+                                              async.parallel,
+                                              async.max_tickets),
               "anira_contract_async_set_policy");
+        check(anira_contract_async_set_window_max(contract, window_max_of(async.window_max)),
+              "anira_contract_async_set_window_max");
         check(anira_contract_set_edge_cost(contract, async.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
     } catch (...) {
@@ -1232,19 +1296,18 @@ public:
                       "anira_contract_hard_set_host_blocks");
         return *this;
     }
-    /// hard_host_blocks() with the step between two blocks of the range (Hard::host_block_step),
-    /// the step checked against the new blocks; a refusal of either leaves the host blocks and the
-    /// step as they were. For the fractional blocks of a control-rate anchor,
-    /// `hard_host_blocks(1 / 2048.0, block / 2048.0, rate / 2048.0, 1 / 2048.0)`.
-    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for host blocks the rules refuse or a step that
-    /// is not finite and above 0 (0 declares none) or is wider than the range,
-    /// Error{ANIRA_ERROR_WRONG_CONTRACT} on an Async handle.
+    /// hard_host_blocks() with the quantum of the range (Hard::host_block_quantum); a refusal of
+    /// either leaves the host blocks and the quantum as they were. For the fractional blocks of a
+    /// control-rate anchor, `hard_host_blocks(1 / 2048.0, block / 2048.0, rate / 2048.0,
+    /// 1 / 2048.0)`.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for host blocks the rules refuse or a quantum
+    /// that is not finite and above 0 (0 declares none), Error{ANIRA_ERROR_WRONG_CONTRACT} on an
+    /// Async handle.
     ContractHandle& hard_host_blocks(double host_block_min,
                                      double host_block_max,
                                      double host_rate,
-                                     double host_block_step) {
-        // The step's setter checks it against the blocks stored: store the new ones, and put the
-        // old ones back where the step is refused.
+                                     double host_block_quantum) {
+        // Store the new blocks, and put the old ones back where the quantum is refused.
         double old_min = 0.0;
         double old_max = 0.0;
         double old_rate = 0.0;
@@ -1252,21 +1315,21 @@ public:
                       "anira_contract_hard_host_blocks");
         hard_host_blocks(host_block_min, host_block_max, host_rate);
         const anira_status status =
-            anira_contract_hard_set_host_block_step(m_contract, host_block_step);
+            anira_contract_hard_set_host_block_quantum(m_contract, host_block_quantum);
         if (status != ANIRA_OK) {
             static_cast<void>(
                 anira_contract_hard_set_host_blocks(m_contract, old_min, old_max, old_rate));
-            detail::check(status, "anira_contract_hard_set_host_block_step");
+            detail::check(status, "anira_contract_hard_set_host_block_quantum");
         }
         return *this;
     }
-    /// The step between two blocks of the range (anira_contract_hard_set_host_block_step; see
-    /// Hard::host_block_step), checked against the host blocks stored now; 0 declares none.
-    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a step that is not finite and above 0 or
-    /// is wider than the stored range, Error{ANIRA_ERROR_WRONG_CONTRACT} on an Async handle.
-    ContractHandle& hard_host_block_step(double host_block_step) {
-        detail::check(anira_contract_hard_set_host_block_step(m_contract, host_block_step),
-                      "anira_contract_hard_set_host_block_step");
+    /// The quantum of the range (anira_contract_hard_set_host_block_quantum; see
+    /// Hard::host_block_quantum), whatever the host blocks; 0 declares none.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a quantum that is not finite and above 0,
+    /// Error{ANIRA_ERROR_WRONG_CONTRACT} on an Async handle.
+    ContractHandle& hard_host_block_quantum(double host_block_quantum) {
+        detail::check(anira_contract_hard_set_host_block_quantum(m_contract, host_block_quantum),
+                      "anira_contract_hard_set_host_block_quantum");
         return *this;
     }
     /// The ring dtype of one tensor under this Hard contract, by canonical name: the element
@@ -1349,7 +1412,9 @@ public:
                       "anira_contract_hard_set_variant_state");
         return *this;
     }
-    /// The per-job deadline of an Async contract; nullopt = none.
+    /// The per-job deadline of an Async contract (anira_contract_async_set_deadline; see
+    /// Async::deadline); std::nullopt = none. @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a
+    /// deadline above 9223372036854 ms, Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
     ContractHandle& async_deadline(std::optional<std::chrono::nanoseconds> deadline) {
         detail::check(
             anira_contract_async_set_deadline(m_contract,
@@ -1357,18 +1422,25 @@ public:
             "anira_contract_async_set_deadline");
         return *this;
     }
+    /// The scheduling policy of an Async contract (anira_contract_async_set_policy): the late
+    /// policy, parallel and max_tickets, 0 for auto (see Async::parallel and
+    /// Async::max_tickets). @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for an on_late
+    /// anira_late_policy does not name, Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
     ContractHandle& async_policy(anira_late_policy on_late,
-                                 anira_priority priority,
-                                 uint32_t lanes,
-                                 uint32_t max_in_flight,
-                                 anira_delivery delivery) {
-        detail::check(anira_contract_async_set_policy(m_contract,
-                                                      on_late,
-                                                      priority,
-                                                      lanes,
-                                                      max_in_flight,
-                                                      delivery),
+                                 uint32_t parallel,
+                                 uint32_t max_tickets) {
+        detail::check(anira_contract_async_set_policy(m_contract, on_late, parallel, max_tickets),
                       "anira_contract_async_set_policy");
+        return *this;
+    }
+    /// The host's limit on one inference of a job (anira_contract_async_set_window_max; see
+    /// Async::window_max), in anchor elements; std::nullopt = no limit.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a limit not above 0 or above 2^53 - 1,
+    /// Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
+    ContractHandle& async_window_max(std::optional<int64_t> window_max) {
+        detail::check(
+            anira_contract_async_set_window_max(m_contract, detail::window_max_of(window_max)),
+            "anira_contract_async_set_window_max");
         return *this;
     }
     /// The worst edge class a plan may take for any slot, on either contract kind
@@ -1429,16 +1501,15 @@ public:
         detail::check(anira_contract_hard_budget(m_contract, &budget_kind, &budget_ms),
                       "anira_contract_hard_budget");
         Hard out{.budget = budget_kind == ANIRA_BUDGET_EXPLICIT
-                               ? Budget(std::chrono::round<std::chrono::nanoseconds>(
-                                     std::chrono::duration<double, std::milli>(budget_ms)))
+                               ? Budget(detail::nanoseconds_of(budget_ms))
                                : Budget::measured()};
         detail::check(anira_contract_hard_host_blocks(m_contract,
                                                       &out.host_block_min,
                                                       &out.host_block_max,
                                                       &out.host_rate),
                       "anira_contract_hard_host_blocks");
-        detail::check(anira_contract_hard_host_block_step(m_contract, &out.host_block_step),
-                      "anira_contract_hard_host_block_step");
+        detail::check(anira_contract_hard_host_block_quantum(m_contract, &out.host_block_quantum),
+                      "anira_contract_hard_host_block_quantum");
         detail::check(anira_contract_hard_warmup(m_contract, &out.warmup, &out.warmup_iterations),
                       "anira_contract_hard_warmup");
         detail::check(anira_contract_hard_on_miss(m_contract, &out.on_miss),
@@ -1471,10 +1542,34 @@ public:
         }
         detail::check(anira_contract_hard_variant_state(m_contract, &out.variant_state),
                       "anira_contract_hard_variant_state");
-        if (const anira_edge_class limit = anira_contract_edge_cost(m_contract);
-            limit != ANIRA_EDGE_UNKNOWN) {
-            out.edge_cost = limit;
-        }
+        out.edge_cost = detail::edge_cost_of(m_contract);
+        return out;
+    }
+
+    /// The Async aggregate this handle holds, minted or loaded from a contract file alike: every
+    /// field the read-back of anira/abi/config.h answers (anira_contract_async_deadline,
+    /// anira_contract_async_policy, anira_contract_async_window_max, anira_contract_edge_cost), a
+    /// negative stored deadline and an ANIRA_UNBOUNDED window_max as std::nullopt, and a deadline
+    /// rounded to the nanosecond (the handle stores double milliseconds; rounded as hard() rounds
+    /// the budget). An auto parallel or max_tickets reads 0, as stored. Minting the result gives
+    /// an equal contract.
+    /// @throws Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle,
+    /// Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty one.
+    Async async() const {
+        // An empty handle is the getter's INVALID_ARGUMENT, thrown by the first check.
+        double deadline_ms = -1.0;
+        detail::check(anira_contract_async_deadline(m_contract, &deadline_ms),
+                      "anira_contract_async_deadline");
+        Async out{};
+        if (deadline_ms >= 0.0) { out.deadline = detail::nanoseconds_of(deadline_ms); }
+        detail::check(
+            anira_contract_async_policy(m_contract, &out.on_late, &out.parallel, &out.max_tickets),
+            "anira_contract_async_policy");
+        int64_t window_max = ANIRA_UNBOUNDED;
+        detail::check(anira_contract_async_window_max(m_contract, &window_max),
+                      "anira_contract_async_window_max");
+        if (window_max != ANIRA_UNBOUNDED) { out.window_max = window_max; }
+        out.edge_cost = detail::edge_cost_of(m_contract);
         return out;
     }
 
@@ -1909,7 +2004,10 @@ public:
                       "anira_model_config_set_max_instances");
         return *this;
     }
-    /// The streamed tensor that is the model's clock, by canonical name; empty = default.
+    /// The tensor whose Time axis is the model's clock, by canonical name; empty = default (the
+    /// first Streamed input, else output, else the first Buffer input with a Time axis). A
+    /// Streamed tensor, or under an Async contract a Buffer tensor with a Time axis the job sets,
+    /// not ANIRA_DATA_DEPENDENT (anira_model_config_set_anchor).
     ModelConfig& anchor(std::string_view canonical) {
         const std::string name(canonical);
         detail::check(
@@ -4592,8 +4690,8 @@ public:
             }
             detail::check(anira_job_options_set_tail_flush(m_options, options.tail_flush ? 1u : 0u),
                           "anira_job_options_set_tail_flush");
-            detail::check(anira_job_options_set_below_min(m_options, options.below_min),
-                          "anira_job_options_set_below_min");
+            detail::check(anira_job_options_set_pad(m_options, options.pad),
+                          "anira_job_options_set_pad");
         } catch (...) {
             anira_job_options_destroy(m_options);
             throw;

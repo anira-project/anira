@@ -1,5 +1,13 @@
 import type { AniraBindings } from './abi/bindings'
-import { anira_budget_kind, anira_edge_class, anira_warmup_mode } from './abi/enums'
+import {
+  ANIRA_UNBOUNDED,
+  anira_budget_kind,
+  anira_edge_class,
+  anira_late_policy,
+  anira_status,
+  anira_warmup_mode,
+} from './abi/enums'
+import { AniraError } from './AniraError'
 import type { Fetcher, WithAbi } from './ModelConfig'
 
 /**
@@ -16,16 +24,18 @@ export type HardContractOptions = {
   /** The largest; default `hostBlockMin` (a fixed block, the render quantum). */
   hostBlockMax?: number
   /**
-   * The step between two blocks of the range, in elements of the anchor tensor
-   * (`anira::Hard::host_block_step`, `anira_contract_hard_set_host_block_step`): the range's
-   * blocks are its two ends and every block `hostBlockMin + k * hostBlockStep` between them, and
-   * the latency, the inline load and auto's time rule count exactly those. For a range of
-   * fractional blocks: audio blocks of 1 to 512 samples on a control-rate anchor at 1/2048 of the
-   * audio rate are `hostBlockMin: 1 / 2048`, `hostBlockMax: 512 / 2048`, `hostBlockStep:
-   * 1 / 2048`. Left out (the default), none is declared and no setter is called: whole samples of
-   * the finest stream. At most the range's width; a fixed block ignores it.
+   * The quantum of the range, in elements of the anchor tensor
+   * (`anira::Hard::host_block_quantum`, `anira_contract_hard_set_host_block_quantum`): the
+   * range's blocks are its two ends and every multiple of `hostBlockQuantum` between them, and
+   * the latency, the inline load and auto's time rule count exactly those. The ends need not be
+   * multiples. For a range of fractional blocks: audio blocks of 1 to 512 samples on a
+   * control-rate anchor at 1/2048 of the audio rate are `hostBlockMin: 1 / 2048`,
+   * `hostBlockMax: 512 / 2048`, `hostBlockQuantum: 1 / 2048`. Left out (the default), none is
+   * declared and no setter is called: one anchor element, or `hostBlockMin` where that is smaller
+   * (prepare logs a Warning then; a host with finer blocks declares them). A fixed block ignores
+   * it.
    */
-  hostBlockStep?: number
+  hostBlockQuantum?: number
   /**
    * The anchor's elements per second the host runs at (the context's sample rate for an audio
    * anchor).
@@ -124,12 +134,66 @@ export type HardContractOptions = {
 }
 
 /**
+ * The fields of an Async contract, the web's `anira::Async`: what `ContractHandle.async` sets and
+ * what a handle's `async()` reads back, the same fields (camelCase) and the same defaults, with
+ * the deadline in milliseconds (`std::chrono` on the C++ side). Jobs without a real-time
+ * deadline, the offline posture; an Async contract is refused at prepare in this pre-release.
+ */
+export type AsyncContractOptions = {
+  /**
+   * The per-job deadline in milliseconds, the clock starting at submit
+   * (`anira::Async::deadline`, `anira_contract_async_set_deadline`, the contract file's
+   * `"deadline_ms"`), at most 9223372036854 (about 292 years); a larger one, a NaN or an infinite
+   * one throws an `AniraError` with `ANIRA_ERROR_INVALID_ARGUMENT`. Left out (the default): none,
+   * the offline posture.
+   */
+  deadlineMs?: number
+  /**
+   * What a job past its deadline does (`anira::Async::on_late`; an `anira_late_policy` value):
+   * `ANIRA_LATE_FINISH` (the default, also when left out) runs it to its end, `ANIRA_LATE_DROP`
+   * cancels it at a chunk boundary or at admission.
+   */
+  onLate?: number
+  /**
+   * The most inferences of the handler that run at once (`anira::Async::parallel`,
+   * `anira_contract_async_set_policy`, the contract file's `"parallel"`): 0 (the default, also
+   * when left out) is auto, the instance count of the load the handler runs on; a stateful
+   * handler runs one at a time.
+   */
+  parallel?: number
+  /**
+   * The most tickets the handler holds open, from submit to close (`anira::Async::max_tickets`,
+   * `anira_contract_async_set_policy`, the contract file's `"max_tickets"`): 0 (the default, also
+   * when left out) is auto, `parallel + 1` under a deadline and 64 without.
+   */
+  maxTickets?: number
+  /**
+   * The host's limit on one inference of a job, in Time-axis elements of the model's anchor
+   * tensor (`anira::Async::window_max`, `anira_contract_async_set_window_max`, the contract
+   * file's `"window_max"`), an integer from 1 to `Number.MAX_SAFE_INTEGER` (2^53 - 1, the C
+   * entry's bound too, so every stored limit reads back exactly): a Streamed job is cut into
+   * windows of at most the smaller of the spec's window maximum and this, a Buffer job above it
+   * is refused. Left out (the default): no limit (`ANIRA_UNBOUNDED` to the C entry); 0, a
+   * negative value (-1 included), a fractional one and one above the bound throw an `AniraError`
+   * with `ANIRA_ERROR_INVALID_ARGUMENT`. A number, where the C entry takes a 64-bit integer.
+   */
+  windowMax?: number
+  /**
+   * The worst edge class a plan may take for any slot, as `HardContractOptions.edgeCost`
+   * (`anira::Async::edge_cost`). Left out (the default): no limit.
+   */
+  edgeCost?: number
+}
+
+/**
  * A contract (`anira_contract`), the web twin of `anira::ContractHandle`: the host's terms for a
  * handler's prepare, from the same `*.contract.json` a native host loads or built field by
- * field. A Hard contract file may leave the host blocks to the host (the bundled `extras/models`
- * ones do): `hardHostBlocks` gives the host blocks and the host rate the audio context runs at.
- * Where the web differs: `fromUrl` fetches the file (`from_file` reads a path), and the handle is
- * destroyed with `destroy()` after the prepare that takes it (no RAII).
+ * field (`ContractHandle.hard`, `ContractHandle.async`). A Hard contract file may leave the host
+ * blocks to the host (the bundled `extras/models` ones do): `hardHostBlocks` gives the host
+ * blocks and the host rate the audio context runs at. `async()` reads an Async contract back into
+ * its options, as `anira::ContractHandle::async()` does. Where the web differs: `fromUrl` fetches
+ * the file (`from_file` reads a path), and the handle is destroyed with `destroy()` after the
+ * prepare that takes it (no RAII).
  */
 export class ContractHandle {
   readonly abi: AniraBindings
@@ -175,8 +239,8 @@ export class ContractHandle {
     )
     try {
       // The library's defaults where the options leave a field out, as anira::Hard's.
-      if (options.hostBlockStep !== undefined)
-        contract.hardHostBlockStep(options.hostBlockStep)
+      if (options.hostBlockQuantum !== undefined)
+        contract.hardHostBlockQuantum(options.hostBlockQuantum)
       if (options.budgetMs === undefined) {
         contract.hardBudget(anira_budget_kind.ANIRA_BUDGET_MEASURED)
       } else {
@@ -203,24 +267,46 @@ export class ContractHandle {
   }
 
   /**
+   * An Async contract (`anira_contract_create_async`) with the given fields, the twin of
+   * `anira::ContractHandle(anira::Async{...})`; the library's defaults where the options leave a
+   * field out. `ContractHandle.async(anira, contract.async())` gives an equal contract.
+   */
+  static async(anira: WithAbi, options: AsyncContractOptions = {}): ContractHandle {
+    const { abi } = anira
+    const contract = new ContractHandle(abi, abi.anira_contract_create_async())
+    try {
+      if (options.deadlineMs !== undefined) contract.asyncDeadline(options.deadlineMs)
+      contract.asyncPolicy(
+        options.onLate ?? anira_late_policy.ANIRA_LATE_FINISH,
+        options.parallel ?? 0,
+        options.maxTickets ?? 0
+      )
+      if (options.windowMax !== undefined) contract.asyncWindowMax(options.windowMax)
+      if (options.edgeCost !== undefined) contract.edgeCost(options.edgeCost)
+    } catch (error) {
+      contract.destroy()
+      throw error
+    }
+    return contract
+  }
+
+  /**
    * Patch a Hard contract's host blocks (`anira_contract_hard_set_host_blocks`): the smallest and
    * largest block in elements of the model's anchor tensor and the host rate, the anchor's
    * elements per second (a block may be fractional). What the host provides carries the host
-   * prefix (`hostBlockMin`, `hostBlockMax`, `hostRate`). With `hostBlockStep`, the step between
-   * two blocks of the range too, checked against the new blocks; a refusal of either leaves the
-   * host blocks and the step as they were (the four-argument
-   * `anira::ContractHandle::hard_host_blocks`).
+   * prefix (`hostBlockMin`, `hostBlockMax`, `hostRate`). With `hostBlockQuantum`, the quantum of
+   * the range too; a refusal of either leaves the host blocks and the quantum as they were (the
+   * four-argument `anira::ContractHandle::hard_host_blocks`).
    */
   hardHostBlocks(
     hostBlockMin: number,
     hostBlockMax: number,
     hostRate: number,
-    hostBlockStep?: number
+    hostBlockQuantum?: number
   ): this {
-    // The step's setter checks it against the blocks stored: store the new ones, and put the old
-    // ones back where the step is refused.
+    // Store the new blocks, and put the old ones back where the quantum is refused.
     const old =
-      hostBlockStep === undefined
+      hostBlockQuantum === undefined
         ? undefined
         : this.abi.anira_contract_hard_host_blocks(this.contract)
     this.abi.anira_contract_hard_set_host_blocks(
@@ -229,9 +315,9 @@ export class ContractHandle {
       hostBlockMax,
       hostRate
     )
-    if (hostBlockStep !== undefined && old !== undefined) {
+    if (hostBlockQuantum !== undefined && old !== undefined) {
       try {
-        this.hardHostBlockStep(hostBlockStep)
+        this.hardHostBlockQuantum(hostBlockQuantum)
       } catch (error) {
         this.abi.anira_contract_hard_set_host_blocks(
           this.contract,
@@ -246,13 +332,12 @@ export class ContractHandle {
   }
 
   /**
-   * The step between two blocks of this Hard contract's range
-   * (`anira_contract_hard_set_host_block_step`, `anira::ContractHandle::hard_host_block_step`),
-   * checked against the host blocks stored now; 0 declares none. See
-   * `HardContractOptions.hostBlockStep`.
+   * The quantum of this Hard contract's range (`anira_contract_hard_set_host_block_quantum`,
+   * `anira::ContractHandle::hard_host_block_quantum`), whatever the host blocks; 0 declares none.
+   * See `HardContractOptions.hostBlockQuantum`.
    */
-  hardHostBlockStep(hostBlockStep: number): this {
-    this.abi.anira_contract_hard_set_host_block_step(this.contract, hostBlockStep)
+  hardHostBlockQuantum(hostBlockQuantum: number): this {
+    this.abi.anira_contract_hard_set_host_block_quantum(this.contract, hostBlockQuantum)
     return this
   }
 
@@ -328,6 +413,75 @@ export class ContractHandle {
   hardVariantState(state: number): this {
     this.abi.anira_contract_hard_set_variant_state(this.contract, state)
     return this
+  }
+
+  /**
+   * The per-job deadline of this Async contract in milliseconds
+   * (`anira_contract_async_set_deadline`, `anira::ContractHandle::async_deadline`); `undefined`
+   * restores none. See `AsyncContractOptions.deadlineMs`.
+   */
+  asyncDeadline(deadlineMs: number | undefined): this {
+    this.abi.anira_contract_async_set_deadline(this.contract, deadlineMs ?? -1)
+    return this
+  }
+
+  /**
+   * The scheduling policy of this Async contract (`anira_contract_async_set_policy`,
+   * `anira::ContractHandle::async_policy`): an `anira_late_policy`, `parallel` and `maxTickets`,
+   * 0 for auto. See `AsyncContractOptions`.
+   */
+  asyncPolicy(onLate: number, parallel: number, maxTickets: number): this {
+    this.abi.anira_contract_async_set_policy(this.contract, onLate, parallel, maxTickets)
+    return this
+  }
+
+  /**
+   * The host's limit on one inference of a job under this Async contract, in anchor elements
+   * (`anira_contract_async_set_window_max`, `anira::ContractHandle::async_window_max`);
+   * `undefined` restores no limit (`ANIRA_UNBOUNDED`), which no number spells: -1 is refused
+   * like 0. See `AsyncContractOptions.windowMax`.
+   */
+  asyncWindowMax(windowMax: number | undefined): this {
+    // A fractional or non-finite value, and one past Number.MAX_SAFE_INTEGER (the C entry's bound,
+    // which a number above it could wrap past at the i64 boundary), is refused as the C entry
+    // refuses 0: INVALID_ARGUMENT.
+    if (windowMax !== undefined && !Number.isSafeInteger(windowMax)) {
+      throw new AniraError(
+        anira_status.ANIRA_ERROR_INVALID_ARGUMENT,
+        `anira_contract_async_set_window_max: a window_max is a positive integer of at most ${Number.MAX_SAFE_INTEGER}, got ${windowMax}`
+      )
+    }
+    // A limit not above 0 reaches the C entry as 0, which it refuses: ANIRA_UNBOUNDED (-1) is
+    // spelled undefined here, as std::nullopt in anira::Async.
+    this.abi.anira_contract_async_set_window_max(
+      this.contract,
+      windowMax === undefined ? ANIRA_UNBOUNDED : BigInt(windowMax > 0 ? windowMax : 0)
+    )
+    return this
+  }
+
+  /**
+   * The Async contract this handle holds, read back into its options
+   * (`anira_contract_async_deadline`, `anira_contract_async_policy`,
+   * `anira_contract_async_window_max`, `anira_contract_edge_cost`; `anira::ContractHandle::async()`),
+   * a loaded one alike: every field present, an auto `parallel` or `maxTickets` as 0, and
+   * `deadlineMs`, `windowMax` and `edgeCost` `undefined` for none, no limit (`ANIRA_UNBOUNDED`)
+   * and no limit. Passing it to `ContractHandle.async` gives an equal contract. Throws an
+   * `AniraError` with `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract.
+   */
+  async(): AsyncContractOptions {
+    const deadlineMs = this.abi.anira_contract_async_deadline(this.contract)
+    const policy = this.abi.anira_contract_async_policy(this.contract)
+    const windowMax = this.abi.anira_contract_async_window_max(this.contract)
+    const edgeCost = this.abi.anira_contract_edge_cost(this.contract)
+    return {
+      deadlineMs: deadlineMs < 0 ? undefined : deadlineMs,
+      onLate: policy.on_late,
+      parallel: policy.parallel,
+      maxTickets: policy.max_tickets,
+      windowMax: windowMax === ANIRA_UNBOUNDED ? undefined : Number(windowMax),
+      edgeCost: edgeCost === anira_edge_class.ANIRA_EDGE_UNKNOWN ? undefined : edgeCost,
+    }
   }
 
   /**

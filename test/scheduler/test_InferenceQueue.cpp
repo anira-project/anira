@@ -25,6 +25,7 @@
 #include "../support/log_record_collector.h"
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/QueueCapacity.h"
 #include "scheduler/SessionElement.h"
 
@@ -605,7 +606,7 @@ TEST(InferenceQueue, AChunkAQueueHasNoRoomForIsADroppedHop) {
     const std::shared_ptr<SessionElement::ThreadSafeStruct> chunk = session->m_struct_pool[0];
     size_t parked = 0;
     while (anira_handler_rt_error(handler.m_handler) == ANIRA_OK && parked <= 2 * pool + 64) {
-        session->enqueue_pending_dispatch(chunk);
+        session->hard_stream().enqueue_pending_dispatch(chunk);
         ++parked;
     }
     EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_ERROR_CAPACITY);
@@ -680,10 +681,10 @@ struct SteppedStatefulStream {
     /// this state alone.
     void call_parking_every_chunk() {
         const uint64_t held =
-            m_session->m_stateful_dispatch_gate.load() | SessionElement::k_dispatch_busy;
-        m_session->m_stateful_dispatch_gate.store(held);
+            m_session->hard_stream().m_stateful_dispatch_gate.load() | HardStream::k_dispatch_busy;
+        m_session->hard_stream().m_stateful_dispatch_gate.store(held);
         call();
-        m_session->release_dispatch(held);
+        m_session->hard_stream().release_dispatch(held);
     }
 
     /// A call of the driving thread that forms no chunk: it collects, which kicks the chain.
@@ -694,20 +695,21 @@ struct SteppedStatefulStream {
     }
 
     /// The chunks waiting in the pending queue.
-    size_t parked() const { return m_session->m_dispatch_pending.size_approx(); }
+    size_t parked() const { return m_session->hard_stream().m_dispatch_pending.size_approx(); }
 
     /// Takes the parked chunks out, oldest first (white-box: nothing dispatches meanwhile).
     std::vector<std::shared_ptr<Chunk>> take_parked() const {
         std::vector<std::shared_ptr<Chunk>> chunks;
         std::shared_ptr<Chunk> chunk;
-        while (m_session->m_dispatch_pending.try_dequeue(chunk)) {
+        while (m_session->hard_stream().m_dispatch_pending.try_dequeue(chunk)) {
             chunks.push_back(std::move(chunk));
         }
         return chunks;
     }
 
     bool gate_free() const {
-        return (m_session->m_stateful_dispatch_gate.load() & SessionElement::k_dispatch_busy) == 0;
+        return (m_session->hard_stream().m_stateful_dispatch_gate.load() &
+                HardStream::k_dispatch_busy) == 0;
     }
 
     /// The first sample of window `hop` of the first call.
@@ -815,7 +817,8 @@ std::shared_ptr<Chunk> refuse_the_oldest_once(const SteppedStatefulStream& strea
                                               const Refusal& refusal) {
     const std::vector<std::shared_ptr<Chunk>> parked = stream.take_parked();
     for (size_t i = 0; i < parked.size(); ++i) {
-        stream.m_session->enqueue_pending_dispatch(i == 0 ? refusal.lifting(parked[i]) : parked[i]);
+        stream.m_session->hard_stream().enqueue_pending_dispatch(i == 0 ? refusal.lifting(parked[i])
+                                                                        : parked[i]);
     }
     return parked.empty() ? nullptr : parked.front();
 }

@@ -861,7 +861,7 @@ TEST(AbiHandler, ThePortsKeepTheirAddressesAcrossPrepares) {
 }
 
 // Every tensor with a stream has a stream port, the invariant every reader of a ring relies on
-// (SessionElement::send_ring / receive_ring): it holds for a prepared handler over a Streamed
+// (HardStream::send_ring / receive_ring): it holds for a prepared handler over a Streamed
 // and a Static tensor per side, and stream_port_refusal, what create and prepare refuse on
 // (ANIRA_ERROR_INTERNAL), names a derivation that gives the Static slot a hop and one whose
 // count is not the ports'.

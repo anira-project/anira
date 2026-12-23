@@ -657,7 +657,7 @@ int anira_header_cxx20_probe() {
     // The aggregates as a consumer spells them; the defaults stand for what is not named.
     const anira::Hard hard{.host_block_min = 64,
                            .host_block_max = 2048,
-                           .host_block_step = 64,
+                           .host_block_quantum = 64,
                            .host_rate = 48000.0,
                            .budget = std::chrono::milliseconds(5)};
     // The two maps in their place between driver_ratio and edge_cost.

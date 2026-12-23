@@ -182,7 +182,7 @@ public:
     }
 
     /// The handler's ports, indexed by slot; the session reads the rings of its Streamed slots
-    /// through them (SessionElement::send_ring / receive_ring).
+    /// through them (HardStream::send_ring / receive_ring).
     Ports& input_ports() noexcept { return m_input_ports; }
     Ports& output_ports() noexcept { return m_output_ports; }
 

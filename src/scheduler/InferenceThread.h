@@ -265,29 +265,29 @@ public:
     static uint64_t num_spin_waits() noexcept;
 
     /**
-     * @brief The hybrid tickets the process's inference threads served and dropped (test seams)
+     * @brief The hybrid offers the process's inference threads served and dropped (test seams)
      *
-     * num_tickets_served() counts the tickets whose chunk an inference thread claimed and ran;
-     * num_tickets_dropped() those it dropped (the chunk claimed already or of another formation
-     * by then, its session not initialised, no shared slot free at once, or jobs of the model
-     * waiting for one). A dropped ticket's chunk is the driver thread's to run. A ticket never
-     * goes on a wait list; a drain's ticket counts in neither. Counted in a build with tests
-     * (ANIRA_TEST_SEAMS), 0 in a build without tests: one relaxed increment per ticket.
+     * num_offers_served() counts the offers whose offered chunk an inference thread claimed and
+     * ran; num_offers_dropped() those it dropped (the chunk claimed already or of another
+     * formation by then, its session not initialised, no shared slot free at once, or jobs of
+     * the model waiting for one). A dropped offer's chunk is the driver thread's to run.
+     * An offer never goes on a wait list; a drain's offer counts in neither. Counted in a build
+     * with tests (ANIRA_TEST_SEAMS), 0 in a build without tests: one relaxed increment per offer.
      */
-    static uint64_t num_tickets_served() noexcept;
-    static uint64_t num_tickets_dropped() noexcept;
+    static uint64_t num_offers_served() noexcept;
+    static uint64_t num_offers_dropped() noexcept;
 
     /**
      * @brief A test seam of serve_ticket(): `seam(context)` is called on the serving thread once
-     * it claimed a shared slot for a ticket, before it looks at the model's wait list and claims
-     * the chunk; nullptr removes it
+     * it claimed a shared slot for an offer, before it looks at the model's wait list and claims
+     * the offered chunk; nullptr removes it
      *
-     * The white-box tests of a ticket's #197 paths make a job wait for the model there, or let
+     * The white-box tests of an offer's #197 paths make a job wait for the model there, or let
      * the driver thread claim the chunk first. Only a build with tests (ANIRA_TEST_SEAMS) calls
-     * it; any other build stores it and never looks. Set and removed while no thread serves a
-     * ticket.
+     * it; any other build stores it and never looks. Set and removed while no thread serves an
+     * offer.
      */
-    static void set_ticket_claimed_seam(void (*seam)(void* context), void* context) noexcept;
+    static void set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept;
 
     /**
      * @brief The longest an idle inference thread takes to pick up a job enqueued for it, by the
@@ -311,7 +311,7 @@ public:
      * where a thread keeps the kernel's default (about 50 us) or Windows' timer tick (15.6 ms)
      * where Windows gives no high-resolution timer. The sizing of a worker or hybrid session counts
      * it once per call, as a delay of a job's start beside the inference time
-     * (SessionElement::m_pickup_margin_ms).
+     * (HardStream::m_pickup_margin_ms).
      *
      * @param wait The pool's wait strategy (the core's, the first context's)
      * @return The margin
@@ -320,7 +320,7 @@ public:
 
     /**
      * @brief worst_pickup() in milliseconds: the pickup margin a session on the inference
-     * threads is sized for (SessionElement::m_pickup_margin_ms, set by Core::create_session).
+     * threads is sized for (HardStream::m_pickup_margin_ms, set by Core::create_session).
      *
      * @param wait The pool's wait strategy (the core's, the first context's)
      * @return The margin in milliseconds

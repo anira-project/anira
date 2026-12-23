@@ -132,13 +132,13 @@ struct HardContract {
     /// fractional ones included (host_blocks_refusal).
     double m_host_block_min = 0.0;
     double m_host_block_max = 0.0;
-    /// The step between two blocks of the host block range, in elements of the anchor tensor
-    /// (anira_contract_hard_set_host_block_step, the JSON key "host_block_step"): 0, the default,
-    /// declares none, and a range's blocks are whole samples of the finest stream as before the
-    /// step existed; above 0 they are the range's two ends and every block host_block_min +
-    /// k * step between them (LatencyCalculator::block_grid). A fixed contract's one block is
-    /// what it is, whatever the step (host_block_step_refusal).
-    double m_host_block_step = 0.0;
+    /// The quantum of the host block range, in elements of the anchor tensor
+    /// (anira_contract_hard_set_host_block_quantum, the JSON key "host_block_quantum"): 0, the
+    /// default, declares none: the quantum is one anchor element, or host_block_min where that is
+    /// smaller. A range's blocks are its two ends and every multiple of the quantum between them
+    /// (LatencyCalculator::block_grid). A fixed contract's one block is what it is, whatever the
+    /// quantum (host_block_quantum_refusal).
+    double m_host_block_quantum = 0.0;
     double m_host_rate = 0.0;
     anira_budget_kind m_budget = ANIRA_BUDGET_MEASURED;
     double m_budget_ms = 0.0;
@@ -208,19 +208,44 @@ struct HardContract {
 /// legal.
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate);
 
-/// The host_block_step rule of anira_contract_hard_set_host_block_step, shared by the C setter,
-/// the JSON loader and the validator: 0 (no step declared), or finite and > 0 and, where the host
-/// blocks are set and form a range (host_block_min < host_block_max), at most its width,
-/// host_block_max - host_block_min. The broken rule as a message naming the values (without a
-/// "contract: " prefix), or the empty string when the step is legal beside those blocks.
-std::string host_block_step_refusal(double host_block_min,
-                                    double host_block_max,
-                                    double host_block_step);
+/// A host block, quantum or rate in a refusal's words: %g names NaN, inf and every fraction a host
+/// can have meant (0.25, 0.333333, 1e+300).
+std::string figure_text(double value);
+
+/// The host_block_quantum rule of anira_contract_hard_set_host_block_quantum, shared by the C
+/// setter and the JSON loader: 0 (no quantum declared), or finite and > 0, whatever the host
+/// blocks (the ends need not be multiples, and a quantum at or above host_block_max leaves the two
+/// ends alone). The broken rule as a message naming the value (without a "contract: " prefix), or
+/// the empty string when the quantum is legal.
+std::string host_block_quantum_refusal(double host_block_quantum);
 
 /// The driver_ratio rule of anira_contract_hard_set_driver_ratio, shared by the C setter, the
 /// JSON loader and the validator: ANIRA_DRIVER_RATIO_AUTO, or a share from 0 to 1 (NaN is
 /// neither).
 bool valid_driver_ratio(double ratio) noexcept;
+
+/// The largest Async deadline in milliseconds: the range of a signed 64-bit count of nanoseconds
+/// (std::chrono::nanoseconds, which anira::ContractHandle::async() reads a deadline back into),
+/// about 292 years.
+inline constexpr double k_max_async_deadline_ms = 9223372036854.0;
+
+/// The deadline rule of anira_contract_async_set_deadline, shared by the C setter and the JSON
+/// loader: a negative value (none) or a finite one up to k_max_async_deadline_ms; NaN and the
+/// infinities are refused, since no read-back could mint them again.
+bool valid_async_deadline(double deadline_ms) noexcept;
+
+/// The largest Async window_max in anchor elements, 2^53 - 1: the largest integer a JavaScript
+/// number holds exactly, so the TypeScript read-back (ContractHandle.async()) mints every stored
+/// limit again, as the C++ one does (about 5900 years of a 48 kHz anchor).
+inline constexpr int64_t k_max_async_window_max = (int64_t{1} << 53) - 1;
+
+/// The window_max rule of anira_contract_async_set_window_max, shared by the C setter and the
+/// JSON loader: a positive count of anchor elements up to k_max_async_window_max, or
+/// ANIRA_UNBOUNDED for no limit.
+constexpr bool valid_async_window_max(int64_t window_max) noexcept {
+    return (window_max > 0 && window_max <= k_max_async_window_max) ||
+           window_max == ANIRA_UNBOUNDED;
+}
 
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
 /// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
@@ -289,14 +314,16 @@ bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
 /// may not block (a BLOCKING there is always one the host set: the prepare logs it as Info).
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
-/// The Async half of a contract.
+/// The Async half of a contract (anira_contract_async_set_deadline and
+/// anira_contract_async_set_policy, the contract file's "async" object); read back as stored.
 struct AsyncContract {
-    double m_deadline_ms = -1.0;
+    double m_deadline_ms = -1.0;  ///< relative, from submit; negative = none
     anira_late_policy m_on_late = ANIRA_LATE_FINISH;
-    anira_priority m_priority = ANIRA_PRIORITY_AUTO;
-    uint32_t m_lanes = 0;
-    uint32_t m_max_in_flight = 0;
-    anira_delivery m_delivery = ANIRA_DELIVERY_POLLED;
+    uint32_t m_parallel = 0;     ///< 0 = auto, resolved at prepare
+    uint32_t m_max_tickets = 0;  ///< 0 = auto, resolved at prepare
+    /// The host's limit on one inference, in anchor elements (anira_contract_async_set_window_max,
+    /// the JSON key "window_max"): > 0, or ANIRA_UNBOUNDED for none.
+    int64_t m_window_max = ANIRA_UNBOUNDED;
 };
 
 }  // namespace anira::capi
@@ -315,6 +342,9 @@ struct anira_tensor_spec {
     int64_t m_window_min = 0;
     int64_t m_window_max = 0;
     int64_t m_overlap = 0;
+    /// The legal windows are the multiples of it inside the window
+    /// (anira_tensor_spec_set_window_quantum, the JSON key "window_quantum"); 0 declares none.
+    int64_t m_window_quantum = 0;
     int64_t m_ratio_num = 0;
     int64_t m_ratio_den = 0;
     int64_t m_latency = 0;
@@ -412,7 +442,7 @@ struct anira_context_config {
 struct anira_job_options {
     std::vector<int64_t> m_head_trim;
     bool m_tail_flush = true;
-    anira_pad_policy m_below_min = ANIRA_PAD_REJECT;
+    anira_pad_policy m_pad = ANIRA_PAD_REJECT;
     std::vector<const anira_ext_header*> m_borrowed_ext;  ///< set_ext: borrowed until submit
                                                           ///< returns
     anira::capi::ExtBag m_json_ext;                       ///< set_ext_json: owned

@@ -37,6 +37,7 @@
 #include "capi/validate.h"
 #include "float_face.h"
 #include "handler_support.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/SessionElement.h"
 
@@ -344,11 +345,13 @@ TEST(AbiGetters, TheValueGettersAnswerFromTheHandlersOwnAtomics) {
     ASSERT_NE(session, nullptr);
     EXPECT_EQ(&session->m_current_plan, &h->m_selected_plan)
         << "the session's selection is the handler's atomic";
-    ASSERT_FALSE(session->m_latency.empty());
-    EXPECT_GT(session->m_latency[0], 0U);
+    ASSERT_FALSE(session->hard_stream().m_latency.empty());
+    EXPECT_GT(session->hard_stream().m_latency[0], 0U);
     for (uint32_t slot = 0; slot < 2; ++slot) {
         const uint32_t expected =
-            slot < session->m_latency.size() ? static_cast<uint32_t>(session->m_latency[slot]) : 0U;
+            slot < session->hard_stream().m_latency.size()
+                ? static_cast<uint32_t>(session->hard_stream().m_latency[slot])
+                : 0U;
         EXPECT_EQ(h->m_latencies[slot].load(), expected) << "slot " << slot;
         EXPECT_EQ(anira_handler_get_latency(h, slot), expected) << "slot " << slot;
     }
@@ -357,7 +360,7 @@ TEST(AbiGetters, TheValueGettersAnswerFromTheHandlersOwnAtomics) {
     uint32_t count = 1;
     EXPECT_EQ(anira_handler_get_latencies(h, &count, latencies.data()), ANIRA_INCOMPLETE);
     EXPECT_EQ(count, 2U);
-    EXPECT_EQ(latencies[0], session->m_latency[0]);
+    EXPECT_EQ(latencies[0], session->hard_stream().m_latency[0]);
     EXPECT_GT(anira_handler_num_entries(h), 0U);
     EXPECT_EQ(anira_handler_num_entries(h), h->m_pp->num_entries());
     EXPECT_EQ(anira_handler_num_entries(h), h->m_num_entries.load());

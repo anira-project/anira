@@ -139,13 +139,31 @@ typedef enum anira_dtype_code {
 #define ANIRA_MAX_RANK 8
 
 /**
- * @brief A spec extent that is decided at run time; legal on the Time axis of a Streamed or
- * Buffer spec only.
+ * @brief A spec extent set by the job: the Time extent of each call or job, within the tensor's
+ * window (anira_tensor_spec_set_window), which a Hard contract pins at prepare and an
+ * Async job carries. Legal on the Time axis of a Streamed or Buffer spec only;
+ * ANIRA_DATA_DEPENDENT is an output's extent the model decides.
  */
 #define ANIRA_DYNAMIC ((int64_t)-1)
 
 /**
- * @brief window_max without an upper limit.
+ * @brief A spec extent the model decides while it runs (a detector's box count, a sequence
+ * generated inside one call): legal on one axis of a Buffer output, of any tag, through
+ * anira_tensor_spec_set_axis, and the model file's "data_dependent". Such an output has
+ * no time ratio (its extent follows no anchor), and a data-dependent Time axis has no
+ * window and no window quantum (the job sets none of it). Validation refuses,
+ * ANIRA_ERROR_CONFIG naming the tensor, the marker on an input, on another role and on a
+ * second axis of one output, a time ratio on such an output, and a window or a window
+ * quantum above 1 on a data-dependent Time axis. Under an Async contract the
+ * destination's extent on that axis is the job's capacity, every other axis checked at
+ * submit, and anira copies the produced elements into its front (in this pre-release an
+ * Async contract is refused at prepare, and a Hard contract refuses every Buffer spec).
+ */
+#define ANIRA_DATA_DEPENDENT ((int64_t)-2)
+
+/**
+ * @brief window_max without an upper limit: a tensor spec's (anira_tensor_spec_set_window), or
+ * an Async contract's (anira_contract_async_set_window_max).
  */
 #define ANIRA_UNBOUNDED ((int64_t)-1)
 
@@ -339,7 +357,11 @@ typedef enum anira_axis_tag {
 #endif
     ANIRA_AXIS_BATCH = 0,  /**< Batch. */
     ANIRA_AXIS_CHANNEL = 1,  /**< Channel. */
-    ANIRA_AXIS_TIME = 2,  /**< Time: the axis a Streamed spec is consumed along. */
+    /**
+     * Time: the axis a Streamed spec is consumed along, and the axis a Buffer spec's window
+     * counts (anira_tensor_spec_set_window); the anchor's is the model's clock.
+     */
+    ANIRA_AXIS_TIME = 2,
     ANIRA_AXIS_HEIGHT = 3,  /**< Image height. */
     ANIRA_AXIS_WIDTH = 4,  /**< Image width. */
     ANIRA_AXIS_FEATURE = 5,  /**< Feature. */
@@ -357,9 +379,17 @@ typedef enum anira_role {
 #endif
     ANIRA_ROLE_STREAMED = 0,  /**< Has a Time axis consumed window-wise (inputs and outputs). */
     /**
-     * The whole submitted buffer is one model tensor, no Time axis (frames, images): a per-job
-     * payload, which arrives with the Async contract. The spec is valid in a model config and a
-     * model file; anira_handler_prepare refuses it under a Hard contract with
+     * One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an
+     * image, a token sequence, a whole clip), a per-job payload of the Async contract. With a
+     * Time axis its Time extent lies within the tensor's window (anira_tensor_spec_set_window,
+     * overlap 0; without one declared, the window is derived as a Streamed tensor's: a fixed
+     * Time extent T gives [T, T], ANIRA_DYNAMIC gives [1, ANIRA_UNBOUNDED]) and on its
+     * quantum's grid (anira_tensor_spec_set_window_quantum), a job above the window refused at
+     * submit; such a tensor may carry a time ratio, stated against the anchor, and may be the
+     * anchor itself (anira_model_config_set_anchor). Without a Time axis, or with an
+     * ANIRA_DATA_DEPENDENT one, it has no window, quantum or time ratio. A Buffer output may
+     * declare one axis ANIRA_DATA_DEPENDENT. The spec is valid in a model config and a model
+     * file; anira_handler_prepare refuses it under a Hard contract with
      * ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is
      * ANIRA_ROLE_STATIC).
      */
@@ -539,9 +569,9 @@ typedef enum anira_hook_source {
  * largest share of a host block's period the inferences that block completes take on the
  * driver thread, over every block of the contract's range (rt_factor * max over the
  * blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a
- * range's two ends as they are and every block between them the worker latency counts,
- * host_block_min + k * host_block_step under a declared step, else every whole sample of
- * the finest stream, of the largest hop H, a step of P / H; rt_factor * ceil(rho) / rho
+ * range's two ends as they are and every multiple of its quantum between them, the
+ * blocks the worker latency counts, the quantum host_block_quantum or, without one, one
+ * anchor element, or host_block_min where that is smaller; rt_factor * ceil(rho) / rho
  * for a fixed block of rho hops, and for a range from 1 sample the inference time over
  * one sample's period), against the resolved driver_ratio. An estimate at prepare,
  * measured under that moment's load: below the limit a likelihood, above it a certainty.
@@ -686,22 +716,21 @@ typedef enum anira_execution {
      * host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO:
      * 0.5). A range from 1 sample makes the inline load the inference time times the host rate:
      * at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The blocks
-     * of a range are those the worker latency counts: its two ends and every block
-     * host_block_min + k * host_block_step between them under a declared step
-     * (anira_contract_hard_set_host_block_step), else whole samples of the stream with the
-     * largest hop. The figure is the plan's warm-up figure, the hooks included; without a
-     * warm-up the explicit budget. Before anything is built every figure already known decides:
-     * the explicit budget, or a plan's inline figure in the model's figure index (an earlier
-     * inline prepare of the model and hooks); one that does not fit is worker, with nothing
-     * built inline, whatever the other plans' figures. Where every known figure fits and the
-     * index lacks some, an inline build's pass measures them on the preparing thread, and where
-     * a plan does not fit prepare gives that build back and builds the handler once more as
-     * worker within the same call. One Info record per prepare names the resolution and, for
-     * worker, the first reason (a replaced inline build's included). A prepared handler's
-     * anira_handler_get_execution and every plan row's execution say what it resolved, never
-     * AUTO; an unprepared or NULL handler, which has no plan rows, reads AUTO from
-     * anira_handler_get_execution, as anira_handler_get_driver_ratio answers
-     * ANIRA_DRIVER_RATIO_AUTO.
+     * of a range are those the worker latency counts: its two ends and every multiple of its
+     * quantum between them, host_block_quantum (anira_contract_hard_set_host_block_quantum) or,
+     * without one, one anchor element, or host_block_min where that is smaller. The figure is
+     * the plan's warm-up figure, the hooks included; without a warm-up the explicit budget.
+     * Before anything is built every figure already known decides: the explicit budget, or a
+     * plan's inline figure in the model's figure index (an earlier inline prepare of the model
+     * and hooks); one that does not fit is worker, with nothing built inline, whatever the
+     * other plans' figures. Where every known figure fits and the index lacks some, an inline
+     * build's pass measures them on the preparing thread, and where a plan does not fit prepare
+     * gives that build back and builds the handler once more as worker within the same call.
+     * One Info record per prepare names the resolution and, for worker, the first reason (a
+     * replaced inline build's included). A prepared handler's anira_handler_get_execution and
+     * every plan row's execution say what it resolved, never AUTO; an unprepared or NULL
+     * handler, which has no plan rows, reads AUTO from anira_handler_get_execution, as
+     * anira_handler_get_driver_ratio answers ANIRA_DRIVER_RATIO_AUTO.
      */
     ANIRA_EXECUTION_AUTO = 0,
     /**
@@ -769,33 +798,6 @@ typedef enum anira_late_policy {
     ANIRA_LATE_DROP = 1,  /**< Cancel at chunk boundaries; enables admission control at dispatch. */
     ANIRA_LATE_POLICY_FORCE32 = 0x7fffffff
 } anira_late_policy;
-
-/**
- * @brief Scheduling priority of Async jobs.
- */
-#ifdef __cplusplus
-typedef enum anira_priority : int32_t {
-#else
-typedef enum anira_priority {
-#endif
-    ANIRA_PRIORITY_AUTO = 0,  /**< INTERACTIVE iff a deadline is set, else BATCH (default). */
-    ANIRA_PRIORITY_INTERACTIVE = 1,  /**< Interactive. */
-    ANIRA_PRIORITY_BATCH = 2,  /**< Batch. */
-    ANIRA_PRIORITY_FORCE32 = 0x7fffffff
-} anira_priority;
-
-/**
- * @brief Where an Async completion callback runs.
- */
-#ifdef __cplusplus
-typedef enum anira_delivery : int32_t {
-#else
-typedef enum anira_delivery {
-#endif
-    ANIRA_DELIVERY_POLLED = 0,  /**< In the caller of anira_handler_poll / ticket_wait (default). */
-    ANIRA_DELIVERY_IMMEDIATE = 1,  /**< On the inference thread. */
-    ANIRA_DELIVERY_FORCE32 = 0x7fffffff
-} anira_delivery;
 
 /**
  * @brief timeout_ms sentinel of the _wait twins: wait without limit, and for every inference in
@@ -1085,8 +1087,9 @@ typedef enum anira_model_state {
 #endif
     ANIRA_MODEL_STATELESS = 0,  /**< Stateless (default). */
     /**
-     * Stateful: session-exclusive, lanes forced to 1; the v2 session_exclusive_processor. A
-     * model with a declared state pair (ANIRA_ROLE_STATE) runs this way whatever it says here.
+     * Stateful: session-exclusive, one inference at a time (an Async contract's parallel is 1);
+     * the v2 session_exclusive_processor. A model with a declared state pair (ANIRA_ROLE_STATE)
+     * runs this way whatever it says here.
      */
     ANIRA_MODEL_STATEFUL = 1,
     ANIRA_MODEL_STATE_FORCE32 = 0x7fffffff
@@ -1117,23 +1120,36 @@ typedef enum anira_bytes_ownership {
 #define ANIRA_AXIS_INSERT 0xffffffffu
 
 /**
- * @brief The state of an Async job.
+ * @brief The state of an Async job: PENDING from its submit until anira ends it, then one of
+ * the four end states, which is final (the job has ended: its outputs are written and
+ * anira no longer touches the host's memory).
  */
 #ifdef __cplusplus
 typedef enum anira_ticket_status : int32_t {
 #else
 typedef enum anira_ticket_status {
 #endif
-    ANIRA_TICKET_PENDING = 0,  /**< Not yet terminal. */
-    ANIRA_TICKET_MET = 1,  /**< Completed within the deadline. */
-    ANIRA_TICKET_LATE = 2,  /**< Completed past the deadline. */
-    ANIRA_TICKET_DROPPED = 3,  /**< Cancelled by the late policy. */
-    ANIRA_TICKET_FAILED = 4,  /**< Failed; anira_handler_ticket_error has the reason. */
+    ANIRA_TICKET_PENDING = 0,  /**< Submitted, not ended. */
+    ANIRA_TICKET_DONE = 1,  /**< Completed, within its deadline or without one. */
+    ANIRA_TICKET_LATE = 2,  /**< Completed past its deadline, under ANIRA_LATE_FINISH. */
+    /**
+     * Cancelled before it completed: by ANIRA_LATE_DROP at a chunk boundary or at admission
+     * (ANIRA_ERROR_DEADLINE), by the host's anira_handler_ticket_cancel, by the removal of its
+     * variant (ANIRA_ERROR_NOT_FOUND), or by a prepare or destroy of the handler with the job
+     * outstanding (ANIRA_ERROR_INVALID_STATE); anira_handler_ticket_error has the reason.
+     */
+    ANIRA_TICKET_CANCELLED = 3,
+    /**
+     * Failed: a processor phase, the engine or a refusal at run time;
+     * anira_handler_ticket_error has the reason.
+     */
+    ANIRA_TICKET_FAILED = 4,
     ANIRA_TICKET_STATUS_FORCE32 = 0x7fffffff
 } anira_ticket_status;
 
 /**
- * @brief What happens to a submitted buffer shorter than the window minimum.
+ * @brief What happens to a job whose extent is no legal window: below the window minimum, or
+ * off the window quantum's grid (anira_tensor_spec_set_window_quantum).
  */
 #ifdef __cplusplus
 typedef enum anira_pad_policy : int32_t {
@@ -1141,7 +1157,7 @@ typedef enum anira_pad_policy : int32_t {
 typedef enum anira_pad_policy {
 #endif
     ANIRA_PAD_REJECT = 0,  /**< Refuse the job (default). */
-    ANIRA_PAD_ZEROS = 1,  /**< Pad with zeros. */
+    ANIRA_PAD_ZEROS = 1,  /**< Pad with zeros up to the next legal window. */
     ANIRA_PAD_POLICY_FORCE32 = 0x7fffffff
 } anira_pad_policy;
 

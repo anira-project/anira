@@ -1,5 +1,5 @@
 // What anira_handler_add_variant and anira_handler_remove_variant ask the allocator for, and
-// what an allocation that fails does to them (src/capi/handler.cpp, "the variants of a
+// what an allocation that fails does to them (src/capi/control.cpp, "the variants of a
 // handler"). Either entry does everything that can fail first, the allocations of its two
 // publications included (thl::RCU::stage_replace), and ends in a part that cannot fail and
 // allocates nothing (commit_added_plans, finish_removal). What the suite pins:
@@ -184,7 +184,7 @@ anira_status ANIRA_CALL quiet_hook(const anira_processor_ctx* /*ctx*/,
 
 /// A processor that fills both inference hooks, under an id. The rows of a handler prepared
 /// over it have hook times, so an add on it takes the hooks' estimate from them and adds it to
-/// the figures of its own plans (handler.cpp, add_hook_estimate): the part of an add that a
+/// the figures of its own plans (control.cpp, add_hook_estimate): the part of an add that a
 /// pipeline without such a processor never runs.
 anira_processor_desc hooked_processor() {
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;

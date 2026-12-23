@@ -4115,7 +4115,7 @@ TEST(AbiEngine, AFailingProcessDeliversZerosAndLatchesItsStatus) {
 
     ASSERT_NO_FATAL_FAILURE(run_ramp(handler, 2));
     // The inference of block 3 fails: block 4's call delivers its zeros.
-    gain.m_fail_next.store(ANIRA_ERROR_BUDGET);
+    gain.m_fail_next.store(ANIRA_ERROR_DEADLINE);
     {
         std::vector<float> block = anira_test::ramp(3);
         const std::array<float*, 1> ptrs{block.data()};
@@ -4145,7 +4145,7 @@ TEST(AbiEngine, AFailingProcessDeliversZerosAndLatchesItsStatus) {
     EXPECT_EQ(anira_test::count_records(collector, "the engine of plan 0 returned", "rt"), 1U);
     const RecordCollector::Record record =
         anira_test::find_record(collector, "the engine of plan 0 returned", "rt");
-    EXPECT_NE(record.m_message.find(anira_status_string(ANIRA_ERROR_BUDGET)), std::string::npos)
+    EXPECT_NE(record.m_message.find(anira_status_string(ANIRA_ERROR_DEADLINE)), std::string::npos)
         << record.m_message;
 #endif
     anira_handler_destroy(handler);

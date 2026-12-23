@@ -157,10 +157,10 @@
               "doc": "No edge connects the tensor's domain with the selected backend (section 7)."
             },
             {
-              "name": "ANIRA_ERROR_BUDGET",
+              "name": "ANIRA_ERROR_DEADLINE",
               "value": -13,
-              "text": "the hard contract's budget cannot be met",
-              "doc": "Reserved for the Async contract's deadlines (a deadline the measured time cannot meet). A Hard prepare never returns it: a model too slow for the stream prepares, sized as an infeasible explicit budget is (for one host block's burst), and its plan rows carry what the warm-up pass measured."
+              "text": "the job's deadline cannot be met",
+              "doc": "An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP cancelled, at the first chunk boundary past the job's deadline or at admission, when the plan's measured figure says the job cannot end in time (the message carries the numbers). anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model for slowness, under either contract (a model too slow for a Hard stream prepares, sized as an infeasible explicit budget is, for one host block's burst, and its plan rows carry what the warm-up pass measured); a processor's or an engine's own prepare that returns it fails the prepare with it, as with any status."
             },
             {
               "name": "ANIRA_ERROR_CAPACITY",
@@ -638,14 +638,21 @@
           "name": "ANIRA_DYNAMIC",
           "value": "((int64_t)-1)",
           "ts": "-1n",
-          "doc": "A spec extent that is decided at run time; legal on the Time axis of a Streamed or Buffer spec only."
+          "doc": "A spec extent set by the job: the Time extent of each call or job, within the tensor's window (anira_tensor_spec_set_window), which a Hard contract pins at prepare and an Async job carries. Legal on the Time axis of a Streamed or Buffer spec only; ANIRA_DATA_DEPENDENT is an output's extent the model decides."
+        },
+        {
+          "kind": "define",
+          "name": "ANIRA_DATA_DEPENDENT",
+          "value": "((int64_t)-2)",
+          "ts": "-2n",
+          "doc": "A spec extent the model decides while it runs (a detector's box count, a sequence generated inside one call): legal on one axis of a Buffer output, of any tag, through anira_tensor_spec_set_axis, and the model file's \"data_dependent\". Such an output has no time ratio (its extent follows no anchor), and a data-dependent Time axis has no window and no window quantum (the job sets none of it). Validation refuses, ANIRA_ERROR_CONFIG naming the tensor, the marker on an input, on another role and on a second axis of one output, a time ratio on such an output, and a window or a window quantum above 1 on a data-dependent Time axis. Under an Async contract the destination's extent on that axis is the job's capacity, every other axis checked at submit, and anira copies the produced elements into its front (in this pre-release an Async contract is refused at prepare, and a Hard contract refuses every Buffer spec)."
         },
         {
           "kind": "define",
           "name": "ANIRA_UNBOUNDED",
           "value": "((int64_t)-1)",
           "ts": "-1n",
-          "doc": "window_max without an upper limit."
+          "doc": "window_max without an upper limit: a tensor spec's (anira_tensor_spec_set_window), or an Async contract's (anira_contract_async_set_window_max)."
         },
         {
           "kind": "enum",
@@ -1075,7 +1082,7 @@
             {
               "name": "ANIRA_AXIS_TIME",
               "value": 2,
-              "doc": "Time: the axis a Streamed spec is consumed along."
+              "doc": "Time: the axis a Streamed spec is consumed along, and the axis a Buffer spec's window counts (anira_tensor_spec_set_window); the anchor's is the model's clock."
             },
             {
               "name": "ANIRA_AXIS_HEIGHT",
@@ -1117,7 +1124,7 @@
             {
               "name": "ANIRA_ROLE_BUFFER",
               "value": 1,
-              "doc": "The whole submitted buffer is one model tensor, no Time axis (frames, images): a per-job payload, which arrives with the Async contract. The spec is valid in a model config and a model file; anira_handler_prepare refuses it under a Hard contract with ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is ANIRA_ROLE_STATIC)."
+              "doc": "One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an image, a token sequence, a whole clip), a per-job payload of the Async contract. With a Time axis its Time extent lies within the tensor's window (anira_tensor_spec_set_window, overlap 0; without one declared, the window is derived as a Streamed tensor's: a fixed Time extent T gives [T, T], ANIRA_DYNAMIC gives [1, ANIRA_UNBOUNDED]) and on its quantum's grid (anira_tensor_spec_set_window_quantum), a job above the window refused at submit; such a tensor may carry a time ratio, stated against the anchor, and may be the anchor itself (anira_model_config_set_anchor). Without a Time axis, or with an ANIRA_DATA_DEPENDENT one, it has no window, quantum or time ratio. A Buffer output may declare one axis ANIRA_DATA_DEPENDENT. The spec is valid in a model config and a model file; anira_handler_prepare refuses it under a Hard contract with ANIRA_ERROR_NOT_SUPPORTED (a persistent side input under a Hard contract is ANIRA_ROLE_STATIC)."
             },
             {
               "name": "ANIRA_ROLE_STATIC",
@@ -1279,7 +1286,7 @@
           "kind": "enum",
           "name": "anira_rt_verdict",
           "terminator": "ANIRA_RT_VERDICT_FORCE32",
-          "doc": "Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict), from its real-time factor over the inferences that run at once: under worker execution the load, rt_factor / rt_parallel, the share of the session's parallel capacity one hop's inference takes, and so under hybrid execution with rt_parallel k, the driver thread beside the shared slots, where the verdict is the worse of that and the driver thread's share (the largest share of a host block's period its ceil(c / k) inferences of a call of c hops at the figure and an idle inference thread's worst pickup, once per call, take, over the blocks the inline load counts) against the resolved driver_ratio, as the inline load is; under inline execution the inline load, the largest share of a host block's period the inferences that block completes take on the driver thread, over every block of the contract's range (rt_factor * max over the blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a range's two ends as they are and every block between them the worker latency counts, host_block_min + k * host_block_step under a declared step, else every whole sample of the finest stream, of the largest hop H, a step of P / H; rt_factor * ceil(rho) / rho for a fixed block of rho hops, and for a range from 1 sample the inference time over one sample's period), against the resolved driver_ratio. An estimate at prepare, measured under that moment's load: below the limit a likelihood, above it a certainty. anira owns the thresholds, so every host applies the same rule; an offline render, which does not run against the clock, is never gated by it.",
+          "doc": "Whether a plan keeps up with the stream on this machine (anira_plan_info.rt_verdict), from its real-time factor over the inferences that run at once: under worker execution the load, rt_factor / rt_parallel, the share of the session's parallel capacity one hop's inference takes, and so under hybrid execution with rt_parallel k, the driver thread beside the shared slots, where the verdict is the worse of that and the driver thread's share (the largest share of a host block's period its ceil(c / k) inferences of a call of c hops at the figure and an idle inference thread's worst pickup, once per call, take, over the blocks the inline load counts) against the resolved driver_ratio, as the inline load is; under inline execution the inline load, the largest share of a host block's period the inferences that block completes take on the driver thread, over every block of the contract's range (rt_factor * max over the blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a range's two ends as they are and every multiple of its quantum between them, the blocks the worker latency counts, the quantum host_block_quantum or, without one, one anchor element, or host_block_min where that is smaller; rt_factor * ceil(rho) / rho for a fixed block of rho hops, and for a range from 1 sample the inference time over one sample's period), against the resolved driver_ratio. An estimate at prepare, measured under that moment's load: below the limit a likelihood, above it a certainty. anira owns the thresholds, so every host applies the same rule; an offline render, which does not run against the clock, is never gated by it.",
           "values": [
             {
               "name": "ANIRA_RT_UNMEASURED",
@@ -1392,7 +1399,7 @@
             {
               "name": "ANIRA_EXECUTION_AUTO",
               "value": 0,
-              "doc": "The default: anira chooses at anira_handler_prepare, for the handler as a whole: inline where every promise and every plan's figure allow it, worker otherwise; never refused. The promises, checked before anything loads: every plan's engine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE (no built-in engine does; on WebAssembly a JavaScript engine never counts, whatever flags it declared), and every filled inference hook (before_inference, after_inference) has its bit in the processor's realtime_phases; without one the handler runs worker, and nothing is built inline. The time rule: every plan's inline load (anira_rt_verdict: the largest share of a host block's period the inferences that block completes take, over every block from host_block_min to host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO: 0.5). A range from 1 sample makes the inline load the inference time times the host rate: at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The blocks of a range are those the worker latency counts: its two ends and every block host_block_min + k * host_block_step between them under a declared step (anira_contract_hard_set_host_block_step), else whole samples of the stream with the largest hop. The figure is the plan's warm-up figure, the hooks included; without a warm-up the explicit budget. Before anything is built every figure already known decides: the explicit budget, or a plan's inline figure in the model's figure index (an earlier inline prepare of the model and hooks); one that does not fit is worker, with nothing built inline, whatever the other plans' figures. Where every known figure fits and the index lacks some, an inline build's pass measures them on the preparing thread, and where a plan does not fit prepare gives that build back and builds the handler once more as worker within the same call. One Info record per prepare names the resolution and, for worker, the first reason (a replaced inline build's included). A prepared handler's anira_handler_get_execution and every plan row's execution say what it resolved, never AUTO; an unprepared or NULL handler, which has no plan rows, reads AUTO from anira_handler_get_execution, as anira_handler_get_driver_ratio answers ANIRA_DRIVER_RATIO_AUTO."
+              "doc": "The default: anira chooses at anira_handler_prepare, for the handler as a whole: inline where every promise and every plan's figure allow it, worker otherwise; never refused. The promises, checked before anything loads: every plan's engine sets ANIRA_ENGINE_FLAG_REALTIME_SAFE (no built-in engine does; on WebAssembly a JavaScript engine never counts, whatever flags it declared), and every filled inference hook (before_inference, after_inference) has its bit in the processor's realtime_phases; without one the handler runs worker, and nothing is built inline. The time rule: every plan's inline load (anira_rt_verdict: the largest share of a host block's period the inferences that block completes take, over every block from host_block_min to host_block_max) is below the driver_ratio as inline resolves it (ANIRA_DRIVER_RATIO_AUTO: 0.5). A range from 1 sample makes the inline load the inference time times the host rate: at 48 kHz inline takes a model below 10.4 microseconds at the default ratio. The blocks of a range are those the worker latency counts: its two ends and every multiple of its quantum between them, host_block_quantum (anira_contract_hard_set_host_block_quantum) or, without one, one anchor element, or host_block_min where that is smaller. The figure is the plan's warm-up figure, the hooks included; without a warm-up the explicit budget. Before anything is built every figure already known decides: the explicit budget, or a plan's inline figure in the model's figure index (an earlier inline prepare of the model and hooks); one that does not fit is worker, with nothing built inline, whatever the other plans' figures. Where every known figure fits and the index lacks some, an inline build's pass measures them on the preparing thread, and where a plan does not fit prepare gives that build back and builds the handler once more as worker within the same call. One Info record per prepare names the resolution and, for worker, the first reason (a replaced inline build's included). A prepared handler's anira_handler_get_execution and every plan row's execution say what it resolved, never AUTO; an unprepared or NULL handler, which has no plan rows, reads AUTO from anira_handler_get_execution, as anira_handler_get_driver_ratio answers ANIRA_DRIVER_RATIO_AUTO."
             },
             {
               "name": "ANIRA_EXECUTION_WORKER",
@@ -1433,55 +1440,6 @@
             },
             {
               "name": "ANIRA_LATE_POLICY_FORCE32",
-              "value": "0x7fffffff"
-            }
-          ]
-        },
-        {
-          "kind": "enum",
-          "name": "anira_priority",
-          "terminator": "ANIRA_PRIORITY_FORCE32",
-          "doc": "Scheduling priority of Async jobs.",
-          "values": [
-            {
-              "name": "ANIRA_PRIORITY_AUTO",
-              "value": 0,
-              "doc": "INTERACTIVE iff a deadline is set, else BATCH (default)."
-            },
-            {
-              "name": "ANIRA_PRIORITY_INTERACTIVE",
-              "value": 1,
-              "doc": "Interactive."
-            },
-            {
-              "name": "ANIRA_PRIORITY_BATCH",
-              "value": 2,
-              "doc": "Batch."
-            },
-            {
-              "name": "ANIRA_PRIORITY_FORCE32",
-              "value": "0x7fffffff"
-            }
-          ]
-        },
-        {
-          "kind": "enum",
-          "name": "anira_delivery",
-          "terminator": "ANIRA_DELIVERY_FORCE32",
-          "doc": "Where an Async completion callback runs.",
-          "values": [
-            {
-              "name": "ANIRA_DELIVERY_POLLED",
-              "value": 0,
-              "doc": "In the caller of anira_handler_poll / ticket_wait (default)."
-            },
-            {
-              "name": "ANIRA_DELIVERY_IMMEDIATE",
-              "value": 1,
-              "doc": "On the inference thread."
-            },
-            {
-              "name": "ANIRA_DELIVERY_FORCE32",
               "value": "0x7fffffff"
             }
           ]
@@ -1797,7 +1755,7 @@
             {
               "name": "ANIRA_MODEL_STATEFUL",
               "value": 1,
-              "doc": "Stateful: session-exclusive, lanes forced to 1; the v2 session_exclusive_processor. A model with a declared state pair (ANIRA_ROLE_STATE) runs this way whatever it says here."
+              "doc": "Stateful: session-exclusive, one inference at a time (an Async contract's parallel is 1); the v2 session_exclusive_processor. A model with a declared state pair (ANIRA_ROLE_STATE) runs this way whatever it says here."
             },
             {
               "name": "ANIRA_MODEL_STATE_FORCE32",
@@ -1837,32 +1795,32 @@
           "kind": "enum",
           "name": "anira_ticket_status",
           "terminator": "ANIRA_TICKET_STATUS_FORCE32",
-          "doc": "The state of an Async job.",
+          "doc": "The state of an Async job: PENDING from its submit until anira ends it, then one of the four end states, which is final (the job has ended: its outputs are written and anira no longer touches the host's memory).",
           "values": [
             {
               "name": "ANIRA_TICKET_PENDING",
               "value": 0,
-              "doc": "Not yet terminal."
+              "doc": "Submitted, not ended."
             },
             {
-              "name": "ANIRA_TICKET_MET",
+              "name": "ANIRA_TICKET_DONE",
               "value": 1,
-              "doc": "Completed within the deadline."
+              "doc": "Completed, within its deadline or without one."
             },
             {
               "name": "ANIRA_TICKET_LATE",
               "value": 2,
-              "doc": "Completed past the deadline."
+              "doc": "Completed past its deadline, under ANIRA_LATE_FINISH."
             },
             {
-              "name": "ANIRA_TICKET_DROPPED",
+              "name": "ANIRA_TICKET_CANCELLED",
               "value": 3,
-              "doc": "Cancelled by the late policy."
+              "doc": "Cancelled before it completed: by ANIRA_LATE_DROP at a chunk boundary or at admission (ANIRA_ERROR_DEADLINE), by the host's anira_handler_ticket_cancel, by the removal of its variant (ANIRA_ERROR_NOT_FOUND), or by a prepare or destroy of the handler with the job outstanding (ANIRA_ERROR_INVALID_STATE); anira_handler_ticket_error has the reason."
             },
             {
               "name": "ANIRA_TICKET_FAILED",
               "value": 4,
-              "doc": "Failed; anira_handler_ticket_error has the reason."
+              "doc": "Failed: a processor phase, the engine or a refusal at run time; anira_handler_ticket_error has the reason."
             },
             {
               "name": "ANIRA_TICKET_STATUS_FORCE32",
@@ -1874,7 +1832,7 @@
           "kind": "enum",
           "name": "anira_pad_policy",
           "terminator": "ANIRA_PAD_POLICY_FORCE32",
-          "doc": "What happens to a submitted buffer shorter than the window minimum.",
+          "doc": "What happens to a job whose extent is no legal window: below the window minimum, or off the window quantum's grid (anira_tensor_spec_set_window_quantum).",
           "values": [
             {
               "name": "ANIRA_PAD_REJECT",
@@ -1884,7 +1842,7 @@
             {
               "name": "ANIRA_PAD_ZEROS",
               "value": 1,
-              "doc": "Pad with zeros."
+              "doc": "Pad with zeros up to the next legal window."
             },
             {
               "name": "ANIRA_PAD_POLICY_FORCE32",
@@ -2748,7 +2706,7 @@
             }
           ],
           "thread": "thread-safe, !audio-thread",
-          "doc": "The release callback of a tensor. A function type, not a pointer type: the slot is ANIRA_PTR(anira_tensor_release_proc, release). It unmaps, unregisters, recycles or frees what the producer attached through manager_ctx. anira calls a non-NULL release exactly once per submitted copy: on an inference thread when the job reaches a terminal state, on the caller of the poll and wait entries under polled delivery, or on the caller of anira_handler_prepare or anira_handler_destroy for a job still outstanding then; never on the driver thread, and never for a tensor it did not receive through a submit or a bind. Not real-time: it may block and free. In this pre-release no entry point takes ownership of a tensor, so anira never calls it and the holder of a descriptor with a non-NULL release calls it once itself."
+          "doc": "The release callback of a tensor. A function type, not a pointer type: the slot is ANIRA_PTR(anira_tensor_release_proc, release). It unmaps, unregisters, recycles or frees what the producer attached through manager_ctx. No entry point takes ownership of a tensor, so anira never calls it: the holder of a descriptor with a non-NULL release calls it once itself, under an Async contract once the job's ticket has ended (anira no longer touches the memory then), or, for a ticket a wrapper closed while its job was pending, once the wrapper reaps it. Not real-time: it may block and free."
         },
         {
           "kind": "struct",
@@ -2810,7 +2768,7 @@
             {
               "name": "release",
               "ptr": "anira_tensor_release_proc",
-              "doc": "NULL = borrowed: the memory is the caller's and stays valid until the ticket is terminal (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees; see anira_tensor_release_proc."
+              "doc": "NULL = borrowed: the memory is the caller's and stays valid until the job's ticket has ended (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees; see anira_tensor_release_proc."
             },
             {
               "name": "acquire",
@@ -3905,14 +3863,14 @@
             {
               "type": "int64_t",
               "name": "extent",
-              "doc": "Extent > 0, or ANIRA_DYNAMIC on the Time axis of a Streamed or Buffer spec."
+              "doc": "Extent > 0; ANIRA_DYNAMIC (set by the job) on the Time axis of a Streamed or Buffer spec; ANIRA_DATA_DEPENDENT (decided by the model) on one axis of a Buffer output."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Sets one axis; axis index order is model memory order (NCHW vs NHWC is just axis order).",
-          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for i >= ANIRA_MAX_RANK, an unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC."
+          "doc": "Sets one axis; axis index order is model memory order (NCHW vs NHWC is just axis order). Which axis and role a marker may stand on is checked when the model is validated (anira_handler_create, anira_handler_prepare), ANIRA_ERROR_CONFIG naming the tensor.",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for i >= ANIRA_MAX_RANK, an unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC nor ANIRA_DATA_DEPENDENT."
         },
         {
           "kind": "function",
@@ -3943,8 +3901,30 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "The window of a Streamed spec, in elements along the Time axis; the fixed case is window_min == window_max. Optional: a Streamed spec without a window (this setter never called, or called with (0, 0)) has one derived at validation, the fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1, ANIRA_UNBOUNDED] that the anchor hop pins like any flexible window; the overlap is 0 then. A declared window always wins. The derivation never writes into the spec: anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window back, and the window in use is the plan report's (anira_plan_slot.window, window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min, window_max >= window_min) is checked at prepare.",
+          "doc": "The window of a Streamed or Buffer spec: the Time extents one inference accepts, in elements along the Time axis; the fixed case is window_min == window_max, and a window quantum (anira_tensor_spec_set_window_quantum) narrows it to its multiples. Beyond window_max the role decides: a Streamed job is cut into windows advancing by the hop, a Buffer job (one inference, never cut) is refused at submit. A Buffer's overlap is 0 (one object has no previous window): any other is ANIRA_ERROR_CONFIG, naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis, without a window (this setter never called, or called with (0, 0)) has one derived at validation, the fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract the anchor hop pins like any flexible window; the overlap is 0 then. A declared window always wins. A Static or State spec, a Buffer spec without a Time axis and a data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec: anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window back, and the window in use is the plan report's (anira_plan_slot.window, window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min, window_max >= window_min) is checked at prepare.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a negative value other than ANIRA_UNBOUNDED as window_max."
+        },
+        {
+          "kind": "function",
+          "name": "anira_tensor_spec_set_window_quantum",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "anira_tensor_spec*",
+              "name": "spec",
+              "doc": "The spec."
+            },
+            {
+              "type": "int64_t",
+              "name": "quantum",
+              "doc": "The quantum in elements along the Time axis, >= 0; 0 (the default) declares none, and 1 means the same."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The window quantum of a Streamed or Buffer spec (the model file's \"window_quantum\"): the legal windows, the Time extents one inference accepts, are the multiples of the quantum inside [window_min, window_max], the window declared or derived (anira_tensor_spec_set_window); the two ends need not be multiples (a quantum of 128 over [100, 1000] admits 128, 256, ..., 896). What a model needs of its length is divisibility (a U-Net's multiples of 128), so the grid starts at 0, not at window_min. Checked when the model is validated (anira_handler_create, anira_handler_prepare), ANIRA_ERROR_CONFIG naming the tensor: a window with no multiple of the quantum inside it, and a quantum above 1 on a spec without a window (Static, State, a Buffer without a Time axis, a data-dependent Time axis). Under an Async contract a job whose extent is off the grid is refused or padded by the job's pad option (anira_job_options_set_pad). A Hard contract pins one window per flexible Streamed tensor at prepare in this pre-release, and refuses a pinned window that is not a multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and the quantum): declare host blocks whose anchor hop lands on the grid, or a fixed window on it. A second call replaces the quantum.",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a negative quantum."
         },
         {
           "kind": "function",
@@ -3970,7 +3950,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "The tensor's Time advance relative to the anchor tensor. A flexible window is pinned at prepare from the anchor hop, the anchor elements one inference consumes, chosen once for the whole model: the tensor's hop is the anchor hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a ratio of 0 is ANIRA_ERROR_CONFIG at prepare.",
+          "doc": "The tensor's Time advance relative to the anchor tensor (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time axis: a Buffer output's Time extent follows the anchor's by it. A flexible window is pinned at prepare under a Hard contract from the anchor hop, the anchor elements one inference consumes, chosen once for the whole model: the tensor's hop is the anchor hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG, naming the tensor.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a negative value or den == 0 with num != 0."
         },
         {
@@ -4131,7 +4111,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, driver_wait ANIRA_WAIT_BLOCKING (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), auto execution (ANIRA_EXECUTION_AUTO), no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here) or both finite and > 0 with host_block_min <= host_block_max; host_block_min < host_block_max allows every smaller block (whole samples of the finest stream, unless anira_contract_hard_set_host_block_step declares the step between them). A block need not be whole: a fractional block (for a model with no stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a stream only once a whole one has accumulated: after its k-th call it has pushed and popped floor(k * b) elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call); under a range of fractional blocks, floor(b_1 + ... + b_k) of the blocks so far, the same rule for a varying block, and such a range declares its step (anira_contract_hard_set_host_block_step: audio blocks of 1 to 512 samples over 2048 are the range 1/2048 to 512/2048 with the step 1/2048).",
+          "doc": "Creates a Hard (real-time) contract with the host blocks; the fixed-block host earns the tight latency. The defaults: MEASURED budget, UNTIL_STABLE warmup, BYPASS on miss, driver_ratio ANIRA_DRIVER_RATIO_AUTO, driver_wait ANIRA_WAIT_BLOCKING (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), auto execution (ANIRA_EXECUTION_AUTO), no edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here) or both finite and > 0 with host_block_min <= host_block_max (anira_handler_prepare refuses a host_block_max above 2^48 anchor elements, ANIRA_ERROR_CONFIG); host_block_min < host_block_max allows the blocks between them on the range's quantum (anira_contract_hard_set_host_block_quantum: its multiples; without one, every whole anchor element, or every multiple of host_block_min where that is below one anchor element, so a host that may pass blocks below its announced minimum announces a smaller one). A block need not be whole: a fractional block (for a model with no stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a stream only once a whole one has accumulated: after its k-th call it has pushed and popped floor(k * b) elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call); under a range of fractional blocks, floor(b_1 + ... + b_k) of the blocks so far, the same rule for a varying block, and such a range declares its quantum (anira_contract_hard_set_host_block_quantum: audio blocks of 1 to 512 samples over 2048 are the range 1/2048 to 512/2048 with the quantum 1/2048).",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a block that is NaN, infinite or negative, one block 0 and the other not, host_block_min > host_block_max, a negative host_rate, or a NULL out; the message names the value."
         },
         {
@@ -4153,7 +4133,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Creates an Async contract: no deadline (the offline posture), FINISH on late, AUTO priority, auto lanes and depth, POLLED delivery, no edge-cost limit (ANIRA_EDGE_UNKNOWN).",
+          "doc": "Creates an Async contract: no deadline (the offline posture), FINISH on late, parallel and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no edge-cost limit (ANIRA_EDGE_UNKNOWN).",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out."
         },
         {
@@ -4185,12 +4165,12 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Patches the host blocks, e.g. of a contract loaded from a file (section 8), under the rules of anira_contract_create_hard; a refusal leaves the host blocks as they were. A stored host_block_step stays: a range narrower than it is refused at anira_handler_prepare (ANIRA_ERROR_CONFIG); patch the step with the blocks (anira_contract_hard_set_host_block_step).",
+          "doc": "Patches the host blocks, e.g. of a contract loaded from a file (section 8), under the rules of anira_contract_create_hard; a refusal leaves the host blocks as they were. A stored host_block_quantum stays: its multiples between the new ends are the new range's blocks (anira_contract_hard_set_host_block_quantum).",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a block that is NaN, infinite or negative, one block 0 and the other not, host_block_min > host_block_max, or a negative host_rate."
         },
         {
           "kind": "function",
-          "name": "anira_contract_hard_set_host_block_step",
+          "name": "anira_contract_hard_set_host_block_quantum",
           "returns": "anira_status",
           "params": [
             {
@@ -4200,15 +4180,15 @@
             },
             {
               "type": "double",
-              "name": "host_block_step",
-              "doc": "The step between two blocks of the host block range, in Time-axis elements of the anchor tensor, finite and > 0; 0 (the default) declares none."
+              "name": "host_block_quantum",
+              "doc": "The quantum of the host block range, in Time-axis elements of the anchor tensor, finite and > 0; 0 (the default) declares none."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.4",
-          "doc": "The step between two blocks of the host block range: a range's blocks are its two ends as they are and every block host_block_min + k * host_block_step between them (k = 1, 2, ...), and the worker latency and inference-slot count, the inline load and its verdict (anira_rt_verdict), hybrid execution's delay and verdict and ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. For a range of fractional blocks, whose blocks no grid of whole samples finds: audio blocks of 1 to 512 samples on a control-rate anchor at 1/2048 of the audio rate are the range 1/2048 to 512/2048 with the step 1/2048 (a range from 64 samples has the smallest block 1/32, and 65/2048 occurs). The host moves a stream's elements by the accumulation rule, floor(b_1 + ... + b_k) by its k-th call, whatever block each call carries (anira_contract_create_hard). With a step or without, under worker execution the latency covers each block of the range held from call to call, and a sequence that varies the block can need more (issue #228); inline, a varying sequence never misses. 0, the default, declares none: the blocks between the ends are whole samples of the finest stream (the stream of the largest hop), and the worker latency counts every such block from one sample up, as before the step existed. A fixed contract (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one block whatever the step. Read at prepare, which refuses a step wider than the range (ANIRA_ERROR_CONFIG) and one whose blocks share no common denominator of at most 2^31 per hop with the anchor's hop. The contract file's \"host_block_step\".",
-          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a step that is NaN, infinite or negative, or one above the width of the contract's range (host_block_max - host_block_min, where the host blocks are set and differ); a refusal leaves the step as it was."
+          "since": "0.5",
+          "doc": "The quantum of the host block range: a range's blocks are its two ends as they are and every multiple of host_block_quantum between them (the rule of a tensor's window quantum), and the worker latency and inference-slot count, the inline load and its verdict (anira_rt_verdict), hybrid execution's delay and verdict and ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. The ends need not be multiples: a quantum of 64 over the range 32 to 64 gives the blocks 32 and 64 (40 gives 32, 40 and 64), and a quantum at or above host_block_max, of any finite size, its two ends alone. For a range of fractional blocks, whose blocks no grid of whole samples finds: audio blocks of 1 to 512 samples on a control-rate anchor at 1/2048 of the audio rate are the range 1/2048 to 512/2048 with the quantum 1/2048 (a range from 64 samples has the smallest block 1/32, and 65/2048 occurs). The host moves a stream's elements by the accumulation rule, floor(b_1 + ... + b_k) by its k-th call, whatever block each call carries (anira_contract_create_hard). With a quantum or without, under worker execution the latency covers each block of the range held from call to call, and a sequence that varies the block can need more (issue #228); inline, a varying sequence never misses. 0, the default, declares none: the quantum is then one anchor element, or host_block_min where that is smaller (the blocks of a range from 1/2048 are its multiples), counted from host_block_min on every figure; a range whose host_block_min is below one anchor element logs one Warning at anira_handler_prepare naming that step and this field. Known limit: a host whose blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a control-rate frame, where 65/2048 occurs) is under-counted, which anira cannot detect: it declares its quantum. A fixed contract (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one block whatever the quantum. Read at prepare, which refuses blocks and a quantum, declared or the default, that share no common denominator of at most 2^31 per hop with the anchor's hop, a block or quantum too small to represent (below about 1e-6 of a hop), and a range whose largest block is too large to count on that grid (ANIRA_ERROR_CONFIG). The contract file's \"host_block_quantum\".",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a quantum that is NaN, infinite or negative; a refusal leaves the quantum as it was."
         },
         {
           "kind": "function",
@@ -4508,14 +4488,14 @@
             {
               "type": "double",
               "name": "deadline_ms",
-              "doc": "< 0 (default) = none, the offline posture; the clock starts at submit."
+              "doc": "The relative deadline in milliseconds, the clock starting at submit, at most 9223372036854 (about 292 years, the range of a signed 64-bit count of nanoseconds); < 0 (the default) = none, the offline posture."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "The per-job deadline of an Async contract; an absolute per-job override is the deadline_ms argument of anira_handler_submit.",
-          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract."
+          "doc": "The per-job deadline of an Async contract (the contract file's \"deadline_ms\" of the async object); an absolute per-job override is the deadline_ms argument of anira_handler_submit. A refusal leaves the deadline as it was.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a deadline that is NaN, infinite or above 9223372036854 ms (no read-back could hold it)."
         },
         {
           "kind": "function",
@@ -4533,31 +4513,43 @@
               "doc": "FINISH (default) or DROP (cancels at chunk boundaries, enables admission control)."
             },
             {
-              "type": "anira_priority",
-              "name": "priority",
-              "doc": "AUTO (default): INTERACTIVE iff a deadline is set, else BATCH."
+              "type": "uint32_t",
+              "name": "parallel",
+              "doc": "The most inferences of the handler that run at once, the plan row's rt_parallel; 0 (the default) = auto, the resolved instance count of the load the handler runs on (max_instances), so a stateless job's chunks fill every instance. A stateful handler runs one at a time on its own executor, and above 1 it is ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves threads to everything else (an offline render beside a stream)."
             },
             {
               "type": "uint32_t",
-              "name": "lanes",
-              "doc": "Parallel plan instances; 0 = auto (1 if STATEFUL, else min(max_instances, pool-derived))."
-            },
-            {
-              "type": "uint32_t",
-              "name": "max_in_flight",
-              "doc": "Per-lane pipelining; 0 = auto (shallow iff deadline, else deep)."
-            },
-            {
-              "type": "anira_delivery",
-              "name": "delivery",
-              "doc": "POLLED (default) or IMMEDIATE."
+              "name": "max_tickets",
+              "doc": "The most tickets the handler holds open: a ticket is open from its submit to its close (anira_handler_ticket_close), and one closed while its job is pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0 (the default) = auto: parallel + 1 under a contract deadline (one job per parallel inference and the next one), 64 without."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.1",
-          "doc": "The scheduling policy of an Async contract.",
-          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for an unknown enum value."
+          "since": "0.5",
+          "doc": "The scheduling policy of an Async contract: what a job past its deadline does, how many of the handler's inferences run at once, and how many tickets it holds open (the contract file's \"on_late\", \"parallel\" and \"max_tickets\" of the async object). Read at anira_handler_prepare, which refuses an Async contract in this pre-release (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy does not name."
+        },
+        {
+          "kind": "function",
+          "name": "anira_contract_async_set_window_max",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "anira_contract*",
+              "name": "contract",
+              "doc": "An Async contract."
+            },
+            {
+              "type": "int64_t",
+              "name": "window_max",
+              "doc": "The largest window one inference of a job takes, in Time-axis elements of the model's anchor tensor (anira_model_config_set_anchor), from 1 to 9007199254740991 (2^53 - 1, which every read-back holds exactly, TypeScript's number included); ANIRA_UNBOUNDED (the default) sets no limit."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The host's limit on one inference of an Async job (the contract file's \"window_max\" of the async object), what it can hold in memory: a maximum only (the smallest window is the model's window_min; a job below it is the job's pad option's, anira_job_options_set_pad). Three limits meet in one inference: the model's in the spec's window (anira_tensor_spec_set_window), the engine's as a refusal of an unbounded load, and the host's here; the effective window of one inference is the job's extent clamped to [window_min, min(the spec's window_max, this window_max)] on the window quantum's grid (anira_tensor_spec_set_window_quantum), the tensors other than the anchor following by their time ratios. A Streamed job longer than the effective maximum is cut into windows of at most that size; a Buffer job above it is refused at submit. An unbounded effective maximum stages nothing of the job's size: prepare refuses a slot that could need staging, naming this field. Read at anira_handler_prepare, which refuses an Async contract in this pre-release (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a window_max of 0, negative other than ANIRA_UNBOUNDED, or above 9007199254740991."
         },
         {
           "kind": "function",
@@ -5736,7 +5728,7 @@
             {
               "type": "anira_model_state",
               "name": "state",
-              "doc": "STATELESS (default) or STATEFUL (session-exclusive, lanes forced to 1)."
+              "doc": "STATELESS (default) or STATEFUL (session-exclusive, one inference at a time)."
             }
           ],
           "thread": "main-thread",
@@ -5764,7 +5756,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "The ceiling within which the planner allocates lanes and pool instances (v2's num_parallel_processors). Each instance is a full copy of the model in memory; set 1 to keep one. A stateful model (or one with a declared State pair) has no shared instance whatever it says: each of its handlers runs on its own. The variants of one inference stage declare the same value, unless their handler is exclusive (the form rule of anira_pipeline_add_inference).",
+          "doc": "The ceiling within which the planner allocates pool instances (v2's num_parallel_processors), and so the most inferences an Async handler of the model runs at once (anira_contract_async_set_policy's parallel). Each instance is a full copy of the model in memory; set 1 to keep one. A stateful model (or one with a declared State pair) has no shared instance whatever it says: each of its handlers runs on its own. The variants of one inference stage declare the same value, unless their handler is exclusive (the form rule of anira_pipeline_add_inference).",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for 0."
         },
         {
@@ -5780,13 +5772,13 @@
             {
               "type": "const char*",
               "name": "canonical",
-              "doc": "Your canonical name of a streamed tensor, copied; NULL or empty restores the default."
+              "doc": "Your canonical name of a Streamed tensor, or of a Buffer tensor with a Time axis, copied; NULL or empty restores the default."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "The anchor: the streamed tensor whose Time axis is the model's clock. A Hard contract's host blocks and host rate (host_block_min, host_block_max, host_rate) are counted in its elements, and every other streamed tensor's time ratio is stated against it (v2's HostConfig reference stream). Default: the first streamed input, or, for a model without one (a generator), the first streamed output. Resolved at prepare, where a name that is not a streamed tensor of this config fails with ANIRA_ERROR_CONFIG.",
+          "doc": "The anchor: the tensor whose Time axis is the model's clock. A Hard contract's host blocks and host rate (host_block_min, host_block_max, host_rate) and an Async contract's window_max (anira_contract_async_set_window_max) are counted in its elements, and every other tensor's time ratio is stated against it (v2's HostConfig reference stream). A Streamed tensor, or under an Async contract a Buffer tensor with a Time axis (an encoder-decoder anchors its target; a Buffer output's Time extent follows the anchor's by its ratio). Default: the first Streamed input, else, for a model without one (a generator), the first Streamed output, else, for a model without a Streamed tensor, the first Buffer input with a Time axis; a model with none of them (an image model) has no anchor and runs under an Async contract alone. Resolved when the model is validated (anira_handler_create, anira_handler_prepare): a name that is no tensor of this config, a Static or State tensor, a Buffer tensor without a Time axis or with a data-dependent one (ANIRA_DATA_DEPENDENT) fails with ANIRA_ERROR_CONFIG. Under a Hard contract a Buffer anchor, like every Buffer spec, is refused first with ANIRA_ERROR_NOT_SUPPORTED (ANIRA_ROLE_BUFFER), and a model without a Streamed tensor is ANIRA_ERROR_CONFIG.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config."
         },
         {
@@ -5888,7 +5880,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Creates job options with the defaults: no head trim, tail flush on, REJECT below the window minimum. Build once, reuse across submits; never mutate concurrently with a submit that reads it.",
+          "doc": "Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT for a job whose extent is no legal window. Build once, reuse across submits; never mutate concurrently with a submit that reads it.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL out."
         },
         {
@@ -5942,7 +5934,7 @@
         },
         {
           "kind": "function",
-          "name": "anira_job_options_set_below_min",
+          "name": "anira_job_options_set_pad",
           "returns": "anira_status",
           "params": [
             {
@@ -5958,8 +5950,8 @@
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.1",
-          "doc": "What happens to a submitted buffer shorter than the window minimum.",
+          "since": "0.5",
+          "doc": "What happens to a job whose extent is no legal window, a submitted buffer shorter than the window minimum or off the window quantum's grid (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its outputs trimmed back by their ratios.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown policy."
         },
         {
@@ -6066,7 +6058,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Loads a model config from JSON text (section 8.1). A version 2 document is upgraded (section 8.4): the result carries the models, tensors and scalars, holds back max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio, one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions and fail prepare by name.",
+          "doc": "Loads a model config from JSON text (section 8.1): an axis extent is a positive integer, \"dynamic\" (ANIRA_DYNAMIC) or \"data_dependent\" (ANIRA_DATA_DEPENDENT), a tensor's \"window\" is {\"min\": n, \"max\": n or \"unbounded\"} beside its \"overlap\", and its \"window_quantum\" an integer >= 0 (anira_tensor_spec_set_window_quantum). A version 2 document is upgraded (section 8.4): the result carries the models, tensors and scalars, holds back max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio, one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions and fail prepare by name.",
           "return_doc": "ANIRA_OK or ANIRA_SUCCESS_UPGRADED; ANIRA_ERROR_JSON with the key path and the offending value in err for malformed text, a wrong type, or a string outside a key's vocabulary; ANIRA_ERROR_EXTENSION_VERSION for a known extension at an unregistered version."
         },
         {
@@ -6243,7 +6235,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.1",
-          "doc": "Loads a contract from JSON text (section 8.3): budget is \"measured\" or {\"ms\": x}, warmup is \"until_stable\", \"none\" or {\"fixed\": n}, variant_state is \"fresh\" or \"keep\" (anira_contract_hard_set_variant_state), host_block_step is a number, under the setter's rule against the file's host blocks (anira_contract_hard_set_host_block_step; absent: none), driver_wait is \"blocking\" or \"spin_backoff\" (anira_contract_hard_set_driver_wait; absent: the platform's default, blocking natively and spin_backoff on WebAssembly); a file with both roots or neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract directly (ANIRA_SUCCESS_UPGRADED).",
+          "doc": "Loads a contract from JSON text (section 8.3): budget is \"measured\" or {\"ms\": x}, warmup is \"until_stable\", \"none\" or {\"fixed\": n}, variant_state is \"fresh\" or \"keep\" (anira_contract_hard_set_variant_state), host_block_quantum is a number, under the setter's rule (anira_contract_hard_set_host_block_quantum; absent: none), driver_wait is \"blocking\" or \"spin_backoff\" (anira_contract_hard_set_driver_wait; absent: the platform's default, blocking natively and spin_backoff on WebAssembly), the async object's window_max is an integer from 1 to 9007199254740991 or \"unbounded\" (anira_contract_async_set_window_max; absent: unbounded); a file with both roots or neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract directly (ANIRA_SUCCESS_UPGRADED).",
           "return_doc": "ANIRA_OK or ANIRA_SUCCESS_UPGRADED, or ANIRA_ERROR_JSON with the key path."
         },
         {
@@ -6375,8 +6367,25 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "The window as anira_tensor_spec_set_window stored it; 0, 0, 0 until it ran, on every role. Never the window a validation derives for a Streamed spec without one: that one is the plan report's (anira_plan_slot.window).",
+          "doc": "The window as anira_tensor_spec_set_window stored it; 0, 0, 0 until it ran, on every role. Never the window a validation derives for a spec without one: that one is the plan report's (anira_plan_slot.window).",
           "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a NULL out-parameter."
+        },
+        {
+          "kind": "function",
+          "name": "anira_tensor_spec_window_quantum",
+          "returns": "int64_t",
+          "params": [
+            {
+              "type": "const anira_tensor_spec*",
+              "name": "spec",
+              "doc": "The spec."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The window quantum as anira_tensor_spec_set_window_quantum or the model file's \"window_quantum\" stored it; 0 (none) when never set.",
+          "return_doc": "The quantum; 0 for a spec without one and for a NULL spec."
         },
         {
           "kind": "function",
@@ -6619,7 +6628,7 @@
           "thread": "main-thread",
           "status": "promised",
           "since": "0.2",
-          "doc": "The anchor's canonical name as anira_model_config_set_anchor wrote it, unresolved: whether it names a streamed tensor is prepare's question.",
+          "doc": "The anchor's canonical name as anira_model_config_set_anchor wrote it, unresolved: whether it names a tensor that may be the anchor is validation's question (anira_handler_create, anira_handler_prepare).",
           "return_doc": "Object-owned; NULL for the default anchor and for NULL."
         },
         {
@@ -6747,7 +6756,7 @@
         },
         {
           "kind": "function",
-          "name": "anira_contract_hard_host_block_step",
+          "name": "anira_contract_hard_host_block_quantum",
           "returns": "anira_status",
           "params": [
             {
@@ -6757,14 +6766,14 @@
             },
             {
               "type": "double*",
-              "name": "host_block_step",
-              "doc": "Receives the step as stored; 0 when none is declared."
+              "name": "host_block_quantum",
+              "doc": "Receives the quantum as stored; 0 when none is declared."
             }
           ],
           "thread": "main-thread",
           "status": "promised",
-          "since": "0.4",
-          "doc": "The step between two blocks of the host block range as anira_contract_hard_set_host_block_step or the contract file's \"host_block_step\" stored it: 0, the default, when none is declared.",
+          "since": "0.5",
+          "doc": "The quantum of the host block range as anira_contract_hard_set_host_block_quantum or the contract file's \"host_block_quantum\" stored it: 0, the default, when none is declared.",
           "return_doc": "As anira_contract_hard_host_blocks."
         },
         {
@@ -7055,6 +7064,82 @@
           "since": "0.4",
           "doc": "The execution as anira_contract_hard_set_execution or the JSON key \"execution\" stored it; ANIRA_EXECUTION_AUTO when never set. What a prepared handler runs is anira_handler_get_execution's to say.",
           "return_doc": "As anira_contract_hard_host_blocks."
+        },
+        {
+          "kind": "function",
+          "name": "anira_contract_async_deadline",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_contract*",
+              "name": "contract",
+              "doc": "An Async contract."
+            },
+            {
+              "type": "double*",
+              "name": "deadline_ms",
+              "doc": "Receives the relative deadline in milliseconds as stored; a negative value is none."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The per-job deadline as anira_contract_async_set_deadline or the contract file's \"deadline_ms\" stored it: -1 (none, the offline posture) when never set.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a NULL out-parameter."
+        },
+        {
+          "kind": "function",
+          "name": "anira_contract_async_policy",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_contract*",
+              "name": "contract",
+              "doc": "An Async contract."
+            },
+            {
+              "type": "anira_late_policy*",
+              "name": "on_late",
+              "doc": "Receives the late policy."
+            },
+            {
+              "type": "uint32_t*",
+              "name": "parallel",
+              "doc": "Receives parallel as stored; 0 (auto) when never set."
+            },
+            {
+              "type": "uint32_t*",
+              "name": "max_tickets",
+              "doc": "Receives max_tickets as stored; 0 (auto) when never set."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The scheduling policy as anira_contract_async_set_policy or the contract file's \"on_late\", \"parallel\" and \"max_tickets\" stored it: ANIRA_LATE_FINISH, 0 and 0 when never set. An auto value stays 0 here: a prepare resolves it.",
+          "return_doc": "As anira_contract_async_deadline."
+        },
+        {
+          "kind": "function",
+          "name": "anira_contract_async_window_max",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_contract*",
+              "name": "contract",
+              "doc": "An Async contract."
+            },
+            {
+              "type": "int64_t*",
+              "name": "window_max",
+              "doc": "Receives the limit in anchor elements as stored; ANIRA_UNBOUNDED for none."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The limit on one inference of a job as anira_contract_async_set_window_max or the contract file's \"window_max\" stored it: ANIRA_UNBOUNDED (no limit) when never set.",
+          "return_doc": "As anira_contract_async_deadline."
         },
         {
           "kind": "function",
@@ -9406,7 +9491,7 @@
       "file": "handler.h",
       "guard": "ANIRA_ABI_HANDLER_H",
       "brief": "The pipeline, the handler, the plan report and the Hard entries (section 6).",
-      "doc": "A pipeline is a config object: one inference stage (a model configuration and its candidate backends), at most one processor around it, the custom pre- and post-processing (anira_pipeline_add_processor, the descriptor of anira/abi/processor.h), and the custom engines of the pipeline, which the inference stage's model entries name by id (anira_custom_engine_create over the descriptor of anira/abi/engine.h, then anira_pipeline_add_engine), copied by anira_handler_create and destroyable right after. A handler is the runtime object over one context: anira_handler_prepare takes a Hard contract, validates the configuration against it, loads the models of the surviving candidates, sizes the rings and builds the plan report; from then on the driver thread pumps samples through the Hard entries, which are ANIRA_NONBLOCKING and never wait, and a thread that may wait calls their _wait twins. A _wait twin is its bare form with double timeout_ms appended as the last parameter, and nothing else differs in the signature. The entries under the bare names (anira_handler_process, push_data, pop_data, their _multi forms and the _wait twins) carry the Streamed tensors: they take a host block as an anira_tensor of anira/abi/tensor.h, one tensor per slot: the logical shape is [channels, samples], the sample count is shape[1], the dtype must be the slot's ring dtype (nothing converts) and the memory is host memory in one of three descriptions, for any channel count: planar (ANIRA_TENSOR_PLANAR, one pointer per channel), one block read by strides in elements (contiguous is {samples, 1}, interleaved is {1, channels}), or one block with all-zero strides (packed row-major). Every description is copied straight between the host memory and the ring. A descriptor is never written, an output's included (the memory it names is), so a host builds its tensors once and reuses them; in place is the same tensor as input and output; an empty tensor (shape[1] == 0, its memory arm not read, NULL legal) leaves a slot out. release, manager_ctx and acquire are not read: the memory is borrowed until the call returns. A host that holds float channel pointers (float* const*, what an audio host hands out) builds one planar tensor over its pointer array with anira_tensor_init_host_planar, once, and stores shape[1] before each call. Every Hard entry returns an anira_status: ANIRA_OK, ANIRA_MISSED for a block the miss policy filled (a success), or a failure. The delivered counts come back through a nullable size_t* delivered, a pure out parameter written on every return: zeroed first, then on ANIRA_OK shape[1] of each Streamed output; 0 on ANIRA_MISSED and on a failure. It is never read: the request is shape[1] of the output tensor. The count of one call on a Streamed slot is what the Hard contract's host blocks sized the latency and the rings for: host_block_max samples of the anchor at most, scaled by its hop to the hop of every other stream. A block b may be fractional on a stream (a fractional host block, or a time ratio): the host then moves a sample only once a whole one has accumulated, floor(k * b) samples by its k-th call, so one call carries floor(b) or ceil(b) of them (0 or 1 under 0.25, the 1 on every fourth call); under a block range the floor of the blocks so far, floor(b_1 + ... + b_k), the same rule for a varying block (anira_contract_hard_set_host_block_step). ceil(b) of host_block_max is an enforced upper bound: a Streamed tensor whose shape[1] is above it, on the push side or the pop side of any Hard entry, is refused with ANIRA_ERROR_INVALID_ARGUMENT before anything moves (no ring is touched, nothing is submitted), recorded in anira_handler_rt_error, never cut to its tail; a host declares the largest block it passes as host_block_max. A count within the bound that the stream cannot cover is a miss (ANIRA_MISSED). A Buffer spec under a Hard contract is ANIRA_ERROR_NOT_SUPPORTED at anira_handler_prepare: a Buffer tensor is a per-job payload and arrives with the Async contract; a persistent side input under a Hard contract is the Static role. A Static tensor has one description everywhere: the whole tensor in the spec's shape and dtype, any dtype, a Channel axis of any extent included. The handler holds its value in a store of its own, zeroed at anira_handler_create and untouched by prepare and by reset: anira_handler_set_static_input writes an input, which every inference submitted afterwards sees whole (it is materialised into the model's input tensor ahead of the processor's pre_process); anira_handler_get_static_output reads the value the latest collected inference produced (captured from the model's output tensor behind the processor's post_process; a chunk that completed as zeros, dropped or failed, captures nothing). Both work from create on, prepared or not, and a processor's prepare may call them. The _multi forms accept such a tensor as the element of its slot, the whole tensor or an empty one, and are defined as the sequence they abbreviate: set_static_input for every non-empty Static input element, the streamed call over the Streamed elements, get_static_output for every non-empty Static output element. A single form names a Streamed slot only. A slot number is the spec's position in its list. Real-time refusals carry no anira_error: the entry returns the failure status, records it in anira_handler_rt_error and logs once through the real-time queue. The variants of a handler's inference stage may change while its stream runs: anira_handler_add_variant builds and measures the plans of one more model of the stage's form beside the stream and appends them to the plan table, and anira_handler_remove_variant takes a variant's plans out and frees its models. They are control entries, like anira_handler_prepare and anira_handler_destroy: one of them runs on a handler at a time (a second one on another thread waits for the first), none is real-time, and one called from inside a callback of another (an engine's or a processor's init, load, prepare, unprepare or unload, on the thread of the running entry) is refused with ANIRA_ERROR_INVALID_STATE (anira_handler_destroy then does nothing). The indices a host holds stay what they were between two prepares: plans are only appended, a removed plan keeps its row, marked ANIRA_PLAN_REMOVED (anira_plan_info.state), and a variant's index is never given to another variant. A handler counts as a user of the core: anira_shutdown is refused while one lives. In this pre-release every handler is Host-only (every backend's domain is the host's), its plans are one per variant, model entry of that variant and candidate naming that entry's engine and a provider it accepts (anira_pipeline_add_inference: the variants of an inference stage are models of one form, which one stream runs and anira_handler_set_plan switches between), an Async contract is refused at prepare, and a ring dtype that differs from its spec's dtype is refused at prepare unless the pipeline's processor fills the phase that moves that ring (pre_process for an input, post_process for an output), since nothing in anira converts. Every tensor of either side has one declared host-end domain (anira_contract_set_host_domain, default ANIRA_DOMAIN_HOST): the domain anira allocates the ring, the model tensor, the Static store and, overriding the backend's domain of the plans that run the pair (host memory for every backend of this pre-release), the state buffers of the slot in, and the domain all four processor phases work in; the plan report's slot rows carry it as from_domain of an input and to_domain of an output, against the backend's domain on the other side. Anything but ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.",
+      "doc": "A pipeline is a config object: one inference stage (a model configuration and its candidate backends), at most one processor around it, the custom pre- and post-processing (anira_pipeline_add_processor, the descriptor of anira/abi/processor.h), and the custom engines of the pipeline, which the inference stage's model entries name by id (anira_custom_engine_create over the descriptor of anira/abi/engine.h, then anira_pipeline_add_engine), copied by anira_handler_create and destroyable right after. A handler is the runtime object over one context: anira_handler_prepare takes a Hard contract, validates the configuration against it, loads the models of the surviving candidates, sizes the rings and builds the plan report; from then on the driver thread pumps samples through the Hard entries, which are ANIRA_NONBLOCKING and never wait, and a thread that may wait calls their _wait twins. A _wait twin is its bare form with double timeout_ms appended as the last parameter, and nothing else differs in the signature. The entries under the bare names (anira_handler_process, push_data, pop_data, their _multi forms and the _wait twins) carry the Streamed tensors: they take a host block as an anira_tensor of anira/abi/tensor.h, one tensor per slot: the logical shape is [channels, samples], the sample count is shape[1], the dtype must be the slot's ring dtype (nothing converts) and the memory is host memory in one of three descriptions, for any channel count: planar (ANIRA_TENSOR_PLANAR, one pointer per channel), one block read by strides in elements (contiguous is {samples, 1}, interleaved is {1, channels}), or one block with all-zero strides (packed row-major). Every description is copied straight between the host memory and the ring. A descriptor is never written, an output's included (the memory it names is), so a host builds its tensors once and reuses them; in place is the same tensor as input and output; an empty tensor (shape[1] == 0, its memory arm not read, NULL legal) leaves a slot out. release, manager_ctx and acquire are not read: the memory is borrowed until the call returns. A host that holds float channel pointers (float* const*, what an audio host hands out) builds one planar tensor over its pointer array with anira_tensor_init_host_planar, once, and stores shape[1] before each call. Every Hard entry returns an anira_status: ANIRA_OK, ANIRA_MISSED for a block the miss policy filled (a success), or a failure. The delivered counts come back through a nullable size_t* delivered, a pure out parameter written on every return: zeroed first, then on ANIRA_OK shape[1] of each Streamed output; 0 on ANIRA_MISSED and on a failure. It is never read: the request is shape[1] of the output tensor. The count of one call on a Streamed slot is what the Hard contract's host blocks sized the latency and the rings for: host_block_max samples of the anchor at most, scaled by its hop to the hop of every other stream. A block b may be fractional on a stream (a fractional host block, or a time ratio): the host then moves a sample only once a whole one has accumulated, floor(k * b) samples by its k-th call, so one call carries floor(b) or ceil(b) of them (0 or 1 under 0.25, the 1 on every fourth call); under a block range the floor of the blocks so far, floor(b_1 + ... + b_k), the same rule for a varying block (anira_contract_hard_set_host_block_quantum). ceil(b) of host_block_max is an enforced upper bound: a Streamed tensor whose shape[1] is above it, on the push side or the pop side of any Hard entry, is refused with ANIRA_ERROR_INVALID_ARGUMENT before anything moves (no ring is touched, nothing is submitted), recorded in anira_handler_rt_error, never cut to its tail; a host declares the largest block it passes as host_block_max. A count within the bound that the stream cannot cover is a miss (ANIRA_MISSED). A Buffer spec under a Hard contract is ANIRA_ERROR_NOT_SUPPORTED at anira_handler_prepare: a Buffer tensor is a per-job payload and arrives with the Async contract; a persistent side input under a Hard contract is the Static role. A Static tensor has one description everywhere: the whole tensor in the spec's shape and dtype, any dtype, a Channel axis of any extent included. The handler holds its value in a store of its own, zeroed at anira_handler_create and untouched by prepare and by reset: anira_handler_set_static_input writes an input, which every inference submitted afterwards sees whole (it is materialised into the model's input tensor ahead of the processor's pre_process); anira_handler_get_static_output reads the value the latest collected inference produced (captured from the model's output tensor behind the processor's post_process; a chunk that completed as zeros, dropped or failed, captures nothing). Both work from create on, prepared or not, and a processor's prepare may call them. The _multi forms accept such a tensor as the element of its slot, the whole tensor or an empty one, and are defined as the sequence they abbreviate: set_static_input for every non-empty Static input element, the streamed call over the Streamed elements, get_static_output for every non-empty Static output element. A single form names a Streamed slot only. A slot number is the spec's position in its list. Real-time refusals carry no anira_error: the entry returns the failure status, records it in anira_handler_rt_error and logs once through the real-time queue. The variants of a handler's inference stage may change while its stream runs: anira_handler_add_variant builds and measures the plans of one more model of the stage's form beside the stream and appends them to the plan table, and anira_handler_remove_variant takes a variant's plans out and frees its models. They are control entries, like anira_handler_prepare and anira_handler_destroy: one of them runs on a handler at a time (a second one on another thread waits for the first), none is real-time, and one called from inside a callback of another (an engine's or a processor's init, load, prepare, unprepare or unload, on the thread of the running entry) is refused with ANIRA_ERROR_INVALID_STATE (anira_handler_destroy then does nothing). The indices a host holds stay what they were between two prepares: plans are only appended, a removed plan keeps its row, marked ANIRA_PLAN_REMOVED (anira_plan_info.state), and a variant's index is never given to another variant. A handler counts as a user of the core: anira_shutdown is refused while one lives. In this pre-release every handler is Host-only (every backend's domain is the host's), its plans are one per variant, model entry of that variant and candidate naming that entry's engine and a provider it accepts (anira_pipeline_add_inference: the variants of an inference stage are models of one form, which one stream runs and anira_handler_set_plan switches between), an Async contract is refused at prepare, and a ring dtype that differs from its spec's dtype is refused at prepare unless the pipeline's processor fills the phase that moves that ring (pre_process for an input, post_process for an output), since nothing in anira converts. Every tensor of either side has one declared host-end domain (anira_contract_set_host_domain, default ANIRA_DOMAIN_HOST): the domain anira allocates the ring, the model tensor, the Static store and, overriding the backend's domain of the plans that run the pair (host memory for every backend of this pre-release), the state buffers of the slot in, and the domain all four processor phases work in; the plan report's slot rows carry it as from_domain of an input and to_domain of an output, against the backend's domain on the other side. Anything but ANIRA_DOMAIN_HOST is ANIRA_ERROR_NOT_SUPPORTED at prepare in this pre-release.",
       "includes": [
         "<stddef.h>",
         "<stdint.h>",
@@ -9504,17 +9589,17 @@
             {
               "name": "window_derived",
               "type": "uint32_t",
-              "doc": "1 where the slot's window was derived, its Streamed spec declaring none (anira_tensor_spec_set_window never called or given (0, 0), a model file without \"window\"): from a fixed Time extent the window of that extent, from a dynamic one a flexible window pinned to the anchor hop; 0 for a declared window and for a slot without a window. The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "1 where the slot's window was derived, its Streamed or Buffer spec declaring none (anira_tensor_spec_set_window never called or given (0, 0), a model file without \"window\"): from a fixed Time extent the window of that extent, from a dynamic one a flexible window, a Streamed one pinned to the anchor hop; 0 for a declared window and for a slot without a window. The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "window",
               "type": "int64_t",
-              "doc": "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one pinned to the anchor hop from the contract's host blocks, declared or derived alike (window_derived); 0 for a slot without a window (Static, State). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The window the slot runs at, in elements along its Time axis per inference: a fixed window as it is, a flexible one pinned to the anchor hop from the contract's host blocks, declared or derived alike (window_derived); for a Buffer slot (Async) its effective maximum, the smaller of its window_max and the contract's (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a Buffer without a Time axis or with a data-dependent one). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
             },
             {
               "name": "hop",
               "type": "int64_t",
-              "doc": "The elements along the Time axis the slot advances per inference: its window less the overlap; 0 for a slot without a window. The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
+              "doc": "The elements along the Time axis the slot advances per inference: its window less the overlap; 0 for a slot that never advances (Static, State, Buffer). The same in every plan of the report. A tail field: a caller whose header ends before it gets its rows without it."
             }
           ],
           "init": {
@@ -10488,7 +10573,7 @@
           "nonblocking": true,
           "status": "promised",
           "since": "0.2",
-          "doc": "Pushes one block into the input ring of in_slot, submits whatever inferences are due, collects the completed ones and pops one block from the output ring of out_slot into the memory of out; the two sample counts may differ under a time ratio, and the two slots are independent (a model whose stream is input 1 and output 0 calls anira_handler_process(handler, in, 1, out, 0, delivered)). Accepts a planar tensor (ANIRA_TENSOR_PLANAR) as well as one block read by strides (interleaved is strides {1, channels}) or packed, for any channel count; each side has its own description and its own dtype, which must be its slot's ring dtype (nothing converts). A single form is the form of a Streamed slot: the single form of a Static slot is anira_handler_set_static_input / anira_handler_get_static_output, a State tensor is carried by no Hard entry, and an in_slot or out_slot that names a Static or a State tensor is refused (a generator with Static input 0 calls anira_handler_set_static_input(0) and anira_handler_pop_data(0)). Every tensor is validated before anything is pushed, so a refusal pushes nothing. Each tensor carries one host block of the contract's host_block_max at most, ceil(b) samples of the block b on its slot's stream (the header doc): a larger shape[1] is refused, never cut to its tail. A block whose inference has not completed is an on_miss event: the contract's policy fills out (ANIRA_MISS_ZEROS zeros, ANIRA_MISS_HOLD_LAST the last delivered block, ANIRA_MISS_BYPASS min(shape[1] of in, shape[1] of out) samples per channel of the input block when in_slot is the anchored input's slot and zeros past it; any other slot zeros, ANIRA_MISS_CALLBACK what the contract's anira_miss_fn writes) and the call returns ANIRA_MISSED, a success: the memory is valid and the stream stays time-aligned. A refusal is a failure status (ANIRA_FAILED), recorded in anira_handler_rt_error; a miss is not recorded. One tensor handed over as in and out is in place, and ANIRA_MISS_BYPASS leaves it where it is; input and output memory that overlap under two different descriptions (an interleaved input over planar views of the same bytes) are undefined on an ANIRA_MISS_BYPASS miss. release, manager_ctx and acquire of the tensors are not read: the memory is borrowed until the call returns. A model with several Streamed inputs is driven by one call per host block over all of them (anira_handler_process_multi); separate single-slot calls per stream keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other call by the block the last anchored call moved. The submit: a call that submits inferences to the inference threads (worker execution, a hybrid call's shared chunks) wakes the threads asleep on the context's job queue once, for all of them, under the pool's ANIRA_WAIT_BLOCKING (the context's default natively, anira_context_config_set_threads): a system call on the driver thread while an inference thread sleeps there (on Apple platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0 (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under worker execution) the call never waits and reads no clock. Above 0, a call that requests a Streamed output (shape[1] of out above 0) waits for its block from the call's start, at most the ratio's share of the call's block's period (shape[1] of the anchored tensor at the contract's host_rate; a call that does not carry the anchored slot takes the block the last call that carried it moved, at most host_block_max), and only until the block is deliverable, as a _wait twin with a finite timeout waits (anira_handler_process_wait); the latency (anira_handler_get_latency) is sized for that wait, so a block the inference completes within it is delivered and not missed. The wait follows the chunks' completion words by the contract's driver_wait (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the wait alone, and the submit's wake below; the non-real-time mode's wait is not exempt), and is bounded by its deadline whether or not an inference thread is inside its loop: a host thread that lends itself through anira_inference_thread_execute may complete the block meanwhile (on a context that starts no inference threads of its own anira_handler_prepare logs a Warning for a ratio above 0). Each handler's ratio is its own: several handlers on one driver thread may each spend their share of every block. The entry stays ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of that share of each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE) never waits: the call runs the inferences it completes on the handler's own executor, after every pre_process of the call and before it collects, so the block it pops is its own inferences' and nothing it does reads a clock on success; it takes their time on the host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks to the inference threads; at a driver_ratio above 0 a call whose block is not deliverable then waits for the chunks it needs, from its start, at most the ratio's share of its block's period, by the block rule and the contract's driver_wait, outside RealtimeSanitizer's scope, and only where a wait can come (a chunk of an earlier call in flight, or chunks this call shared): a call that runs everything itself reads no clock.",
+          "doc": "Pushes one block into the input ring of in_slot, submits whatever inferences are due, collects the completed ones and pops one block from the output ring of out_slot into the memory of out; the two sample counts may differ under a time ratio, and the two slots are independent (a model whose stream is input 1 and output 0 calls anira_handler_process(handler, in, 1, out, 0, delivered)). Accepts a planar tensor (ANIRA_TENSOR_PLANAR) as well as one block read by strides (interleaved is strides {1, channels}) or packed, for any channel count; each side has its own description and its own dtype, which must be its slot's ring dtype (nothing converts). A single form is the form of a Streamed slot: the single form of a Static slot is anira_handler_set_static_input / anira_handler_get_static_output, a State tensor is carried by no Hard entry, and an in_slot or out_slot that names a Static or a State tensor is refused (a generator with Static input 0 calls anira_handler_set_static_input(0) and anira_handler_pop_data(0)). Every tensor is validated before anything is pushed, so a refusal pushes nothing. Each tensor carries one host block of the contract's host_block_max at most, ceil(b) samples of the block b on its slot's stream (the header doc): a larger shape[1] is refused, never cut to its tail. A block whose inference has not completed is an on_miss event: the contract's policy fills out (ANIRA_MISS_ZEROS zeros, ANIRA_MISS_HOLD_LAST the last delivered block, ANIRA_MISS_BYPASS min(shape[1] of in, shape[1] of out) samples per channel of the input block when in_slot is the anchored input's slot and zeros past it; any other slot zeros, ANIRA_MISS_CALLBACK what the contract's anira_miss_fn writes) and the call returns ANIRA_MISSED, a success: the memory is valid and the stream stays time-aligned. A refusal is a failure status (ANIRA_FAILED), recorded in anira_handler_rt_error; a miss is not recorded. One tensor handed over as in and out is in place, and ANIRA_MISS_BYPASS leaves it where it is; input and output memory that overlap under two different descriptions (an interleaved input over planar views of the same bytes) are undefined on an ANIRA_MISS_BYPASS miss. release, manager_ctx and acquire of the tensors are not read: the memory is borrowed until the call returns. A model with several Streamed inputs is driven by one call per host block over all of them (anira_handler_process_multi); separate single-slot calls per stream keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other call by the block the last anchored call moved. The submit: a call that submits inferences to the inference threads (worker execution, a hybrid call's offered chunks) wakes the threads asleep on the context's job queue once, for all of them, under the pool's ANIRA_WAIT_BLOCKING (the context's default natively, anira_context_config_set_threads): a system call on the driver thread while an inference thread sleeps there (on Apple platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0 (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under worker execution) the call never waits and reads no clock. Above 0, a call that requests a Streamed output (shape[1] of out above 0) waits for its block from the call's start, at most the ratio's share of the call's block's period (shape[1] of the anchored tensor at the contract's host_rate; a call that does not carry the anchored slot takes the block the last call that carried it moved, at most host_block_max), and only until the block is deliverable, as a _wait twin with a finite timeout waits (anira_handler_process_wait); the latency (anira_handler_get_latency) is sized for that wait, so a block the inference completes within it is delivered and not missed. The wait follows the chunks' completion words by the contract's driver_wait (anira_contract_hard_set_driver_wait), runs outside RealtimeSanitizer's scope (the wait alone, and the submit's wake below; the non-real-time mode's wait is not exempt), and is bounded by its deadline whether or not an inference thread is inside its loop: a host thread that lends itself through anira_inference_thread_execute may complete the block meanwhile (on a context that starts no inference threads of its own anira_handler_prepare logs a Warning for a ratio above 0). Each handler's ratio is its own: several handlers on one driver thread may each spend their share of every block. The entry stays ANIRA_NONBLOCKING: a host that sets a ratio above 0 accepts a wait of that share of each block on its thread. An inline handler (ANIRA_EXECUTION_INLINE) never waits: the call runs the inferences it completes on the handler's own executor, after every pre_process of the call and before it collects, so the block it pops is its own inferences' and nothing it does reads a clock on success; it takes their time on the host's thread instead (the plan's verdict, anira_rt_verdict). A hybrid handler (ANIRA_EXECUTION_HYBRID) runs its share the same way and hands a call's other chunks to the inference threads; at a driver_ratio above 0 a call whose block is not deliverable then waits for the chunks it needs, from its start, at most the ratio's share of its block's period, by the block rule and the contract's driver_wait, outside RealtimeSanitizer's scope, and only where a wait can come (a chunk of an earlier call in flight, or chunks this call shared): a call that runs everything itself reads no clock.",
           "return_doc": "ANIRA_OK; ANIRA_MISSED for a missed block (out holds what the miss policy says); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or tensor, an in_slot or out_slot out of range of its list or naming a Static or a State tensor, or a malformed tensor: a rank other than 2 (a zeroed tensor included), a domain other than ANIRA_DOMAIN_HOST and ANIRA_DOMAIN_HOST_PINNED, ANIRA_TENSOR_READ_ONLY on out, shape[0] other than the slot's channel count, a negative shape[1], and with shape[1] above 0: NULL memory, a plane count other than shape[0], a NULL plane, a negative stride, a stride of 0 on an axis longer than 1 unless every stride is 0, a channel that does not start on a multiple of the element size; and a shape[1] above one host block of host_block_max on the slot's stream (ceil of the block); ANIRA_ERROR_NOT_SUPPORTED for a flag bit this library does not know; ANIRA_ERROR_CONFIG for a dtype other than the slot's; ANIRA_ERROR_NOT_PREPARED before a successful prepare. A tensor is checked in the order rank, domain, flags, shape, dtype, memory and strides, then its count against the block, in before out. Every failure but the NULL handler is recorded in anira_handler_rt_error. ANIRA_ERROR_CONCURRENT_CALL, behind every check and before anything moved, when another driver-thread entry of the handler is inside its call (the Hard entries, their _wait twins and anira_handler_get_available_samples read the plan table through one reader slot, each for the length of its call): two threads drive one handler, which the thread contract forbids, recorded like every other failure. One driver thread never meets it."
         },
         {

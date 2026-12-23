@@ -46,7 +46,7 @@
  * sample only once a whole one has accumulated, floor(k * b) samples by its k-th call, so one
  * call carries floor(b) or ceil(b) of them (0 or 1 under 0.25, the 1 on every fourth call);
  * under a block range the floor of the blocks so far, floor(b_1 + ... + b_k), the same rule for
- * a varying block (anira_contract_hard_set_host_block_step). ceil(b) of host_block_max is an
+ * a varying block (anira_contract_hard_set_host_block_quantum). ceil(b) of host_block_max is an
  * enforced upper bound: a Streamed tensor whose shape[1] is above it, on the push side or the
  * pop side of any Hard entry, is refused with ANIRA_ERROR_INVALID_ARGUMENT before anything
  * moves (no ring is touched, nothing is submitted), recorded in anira_handler_rt_error, never
@@ -220,26 +220,29 @@ typedef struct anira_plan_slot {
      */
     uint32_t moved_by;
     /**
-     * 1 where the slot's window was derived, its Streamed spec declaring none
+     * 1 where the slot's window was derived, its Streamed or Buffer spec declaring none
      * (anira_tensor_spec_set_window never called or given (0, 0), a model file without
      * "window"): from a fixed Time extent the window of that extent, from a dynamic one a
-     * flexible window pinned to the anchor hop; 0 for a declared window and for a slot without
-     * a window. The same in every plan of the report. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * flexible window, a Streamed one pinned to the anchor hop; 0 for a declared window and for
+     * a slot without a window. The same in every plan of the report. A tail field: a caller
+     * whose header ends before it gets its rows without it.
      */
     uint32_t window_derived;
     /**
      * The window the slot runs at, in elements along its Time axis per inference: a fixed
      * window as it is, a flexible one pinned to the anchor hop from the contract's host blocks,
-     * declared or derived alike (window_derived); 0 for a slot without a window (Static,
-     * State). The same in every plan of the report. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * declared or derived alike (window_derived); for a Buffer slot (Async) its effective
+     * maximum, the smaller of its window_max and the contract's
+     * (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a
+     * Buffer without a Time axis or with a data-dependent one). The same in every plan of the
+     * report. A tail field: a caller whose header ends before it gets its rows without it.
      */
     int64_t window;
     /**
      * The elements along the Time axis the slot advances per inference: its window less the
-     * overlap; 0 for a slot without a window. The same in every plan of the report. A tail
-     * field: a caller whose header ends before it gets its rows without it.
+     * overlap; 0 for a slot that never advances (Static, State, Buffer). The same in every plan
+     * of the report. A tail field: a caller whose header ends before it gets its rows without
+     * it.
      */
     int64_t hop;
 } anira_plan_slot;
@@ -1516,7 +1519,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the anchored
  * slot fills zeros on a miss) and measure the driver ratio's wait of the other call by
  * the block the last anchored call moved. The submit: a call that submits inferences to
- * the inference threads (worker execution, a hybrid call's shared chunks) wakes the
+ * the inference threads (worker execution, a hybrid call's offered chunks) wakes the
  * threads asleep on the context's job queue once, for all of them, under the pool's
  * ANIRA_WAIT_BLOCKING (the context's default natively,
  * anira_context_config_set_threads): a system call on the driver thread while an

@@ -41,6 +41,7 @@
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
@@ -810,7 +811,8 @@ TEST(AbiHandlerBlockRule, AFiniteTwinWaitsForItsBlockAndNoFurther) {
     EXPECT_EQ(first.m_out, ramp(1)) << "chunk 0, done before the call";
     EXPECT_EQ(first.m_level, 1.0F) << "chunk 0's Static output came with it";
     EXPECT_EQ(semaphore_waits(session), waits) << "the call slept on no chunk";
-    EXPECT_EQ(session.m_time_stamps.size(), 1U) << "its own chunk, held, is left in flight";
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 1U)
+        << "its own chunk, held, is left in flight";
 
     const ParamRig::Call missed = rig.call(ramp(3), 3.0F, 30.0);
     EXPECT_EQ(missed.m_status, ANIRA_MISSED) << "its block is the held chunk";
@@ -826,7 +828,8 @@ TEST(AbiHandlerBlockRule, AFiniteTwinWaitsForItsBlockAndNoFurther) {
     EXPECT_EQ(caught_up.m_status, ANIRA_OK);
     EXPECT_EQ(caught_up.m_out, ramp(3)) << "the late block discarded, this one exact";
     EXPECT_EQ(caught_up.m_level, 3.0F) << "the Static output of chunk 2, which it collected";
-    EXPECT_EQ(session.m_time_stamps.size(), 1U) << "its own chunk, held, is left in flight";
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 1U)
+        << "its own chunk, held, is left in flight";
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
@@ -849,7 +852,7 @@ TEST(AbiHandlerBlockRule, ALaterChunkDoneByTheBlocksReadinessIsCollectedByTheSam
     const ParamRig::Call first = rig.call(ramp(2), 2.0F, k_long_ms);
     ASSERT_EQ(first.m_status, ANIRA_OK);
     EXPECT_EQ(first.m_level, 1.0F);
-    ASSERT_EQ(session.m_time_stamps.size(), 1U) << "chunk 1, held";
+    ASSERT_EQ(session.hard_stream().m_time_stamps.size(), 1U) << "chunk 1, held";
 
     const int calls = rig.m_gate.m_calls.load();
     std::atomic<bool> in_order{false};
@@ -868,7 +871,7 @@ TEST(AbiHandlerBlockRule, ALaterChunkDoneByTheBlocksReadinessIsCollectedByTheSam
     EXPECT_EQ(second.m_status, ANIRA_OK);
     EXPECT_EQ(second.m_out, ramp(2)) << "the block: chunk 1";
     EXPECT_EQ(second.m_level, 3.0F) << "chunk 2's Static output, collected by this call";
-    EXPECT_TRUE(session.m_time_stamps.empty()) << "chunk 2 collected too";
+    EXPECT_TRUE(session.hard_stream().m_time_stamps.empty()) << "chunk 2 collected too";
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
@@ -904,7 +907,7 @@ TEST(AbiHandlerBlockRule, ACallWhoseStreamsAreAllInAnotherDtypeWaitsForItsOwnChu
     EXPECT_EQ(counts[0], 0U) << "an output in another dtype delivers nothing";
     EXPECT_TRUE(std::ranges::all_of(out, [](double sample) { return sample == 0.0; }))
         << "and is zero-filled";
-    EXPECT_TRUE(session.m_time_stamps.empty()) << "its chunk collected";
+    EXPECT_TRUE(session.hard_stream().m_time_stamps.empty()) << "its chunk collected";
 }
 
 namespace {
@@ -1024,7 +1027,8 @@ TEST(AbiHandlerBlockRule, TheManagersDeadlinePopFollowsTheBlock) {
     EXPECT_EQ(pop_until(Clock::now() + std::chrono::seconds(anira_test::k_wait_s)), k_block);
     EXPECT_EQ(out, ramp(1)) << "chunk 0, done before the pop";
     EXPECT_EQ(semaphore_waits(session), waits) << "the pop slept on no chunk";
-    EXPECT_EQ(session.m_time_stamps.size(), 1U) << "the pushed chunk, held, is left in flight";
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 1U)
+        << "the pushed chunk, held, is left in flight";
 
     EXPECT_EQ(pop_until(Clock::now() + std::chrono::milliseconds(30)), 0U) << "a miss";
     EXPECT_TRUE(manager.last_block_missed());
@@ -1035,7 +1039,8 @@ TEST(AbiHandlerBlockRule, TheManagersDeadlinePopFollowsTheBlock) {
     EXPECT_EQ(pop_until(Clock::time_point::max()), k_block);
     EXPECT_TRUE(opener.saw_waiter());
     EXPECT_EQ(out, ramp(3)) << "the late block discarded, this one exact";
-    EXPECT_TRUE(session.m_time_stamps.empty()) << "time_point::max(): every chunk collected";
+    EXPECT_TRUE(session.hard_stream().m_time_stamps.empty())
+        << "time_point::max(): every chunk collected";
 }
 
 // ANIRA_WAIT_FOREVER is the every-chunk rule: it returns with every submitted inference
@@ -1049,7 +1054,8 @@ TEST(AbiHandlerBlockRule, ForeverCollectsEveryChunk) {
     EXPECT_TRUE(opener.saw_waiter());
     EXPECT_EQ(result.m_status, ANIRA_OK);
     anira_test::expect_all(result.m_out, 0.0F, "the priming block");
-    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "its own chunk was collected too";
+    EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty())
+        << "its own chunk was collected too";
 }
 
 // A sink (no Streamed output): the ordinary entry never waits; a later call collects its chunk
@@ -1087,7 +1093,7 @@ TEST(AbiHandlerBlockRule, ACallWithoutAStreamedOutputWaitsOnlyInATwin) {
     rig.m_gate.m_open.store(false);
     EXPECT_EQ(call(1, k_ordinary), ANIRA_OK);
     anira_test::expect_all(level, 0.0F, "nothing collected yet");
-    EXPECT_EQ(session.m_time_stamps.size(), 1U);
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 1U);
     rig.m_gate.m_open.store(true);
     ASSERT_TRUE(settle(session));
     rig.m_gate.m_open.store(false);
@@ -1101,14 +1107,14 @@ TEST(AbiHandlerBlockRule, ACallWithoutAStreamedOutputWaitsOnlyInATwin) {
         EXPECT_TRUE(opener.saw_waiter());
     }
     EXPECT_EQ(level, ramp(3)) << "the twin waited for its own chunk";
-    EXPECT_TRUE(session.m_time_stamps.empty());
+    EXPECT_TRUE(session.hard_stream().m_time_stamps.empty());
 
     rig.m_gate.m_open.store(false);
     const uint32_t waits = semaphore_waits(session);
     EXPECT_EQ(call(4, twin(30.0)), ANIRA_OK) << "no block, no miss";
     EXPECT_GT(semaphore_waits(session), waits) << "it waited, then gave up";
     EXPECT_EQ(level, ramp(3)) << "chunk 4 is still in flight";
-    EXPECT_EQ(session.m_time_stamps.size(), 1U);
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 1U);
 
     {
         OpenOnWaiter opener(rig.m_gate, session);
@@ -1116,7 +1122,7 @@ TEST(AbiHandlerBlockRule, ACallWithoutAStreamedOutputWaitsOnlyInATwin) {
         EXPECT_TRUE(opener.saw_waiter());
     }
     EXPECT_EQ(level, ramp(5));
-    EXPECT_TRUE(session.m_time_stamps.empty());
+    EXPECT_TRUE(session.hard_stream().m_time_stamps.empty());
     EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK);
 }
 
@@ -1147,7 +1153,7 @@ TEST(AbiHandlerBlockRule, APushNeverWaitsAndThePopBehindItWaitsForItsBlock) {
                   ANIRA_OK);
         EXPECT_TRUE(opener.saw_waiter()) << "it waited for the chunk it formed";
         EXPECT_EQ(delivered[0], 0U);
-        EXPECT_TRUE(session.m_time_stamps.empty());
+        EXPECT_TRUE(session.hard_stream().m_time_stamps.empty());
     }
 
     rig.m_gate.m_open.store(false);
@@ -1157,7 +1163,7 @@ TEST(AbiHandlerBlockRule, APushNeverWaitsAndThePopBehindItWaitsForItsBlock) {
     const anira_tensor push_tensor = anira_test::planar_f32(planes.data(), 1, k_block);
     EXPECT_EQ(anira_handler_push_data(rig.h(), &push_tensor, 0), ANIRA_OK);
     EXPECT_EQ(semaphore_waits(session), waits) << "a push never waits";
-    EXPECT_EQ(session.m_time_stamps.size(), 1U);
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 1U);
 
     std::vector<float> out(k_block, -1.0F);
     const std::array<float*, 1> out_planes{out.data()};
@@ -1240,7 +1246,7 @@ TEST(AbiHandlerBlockRule, ALongerCallWaitsForTheChunkAnEarlierShortCallFormed) {
     EXPECT_EQ(short_call.m_status, ANIRA_OK);
     EXPECT_TRUE(is_delayed_input(short_call.m_out, 0, latency));
     EXPECT_EQ(semaphore_waits(session), waits) << "its block needed no chunk in flight";
-    EXPECT_EQ(session.m_time_stamps.size(), 1U) << "chunk 0, held";
+    EXPECT_EQ(session.hard_stream().m_time_stamps.size(), 1U) << "chunk 0, held";
 
     OpenOnWaiter opener(rig.m_gate, session);
     const Block long_call = process(rig.h(), input_block(k_block, 2 * k_block), twin(k_long_ms));

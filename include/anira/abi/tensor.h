@@ -159,14 +159,11 @@ typedef struct anira_tensor anira_tensor;
 /**
  * @brief The release callback of a tensor. A function type, not a pointer type: the slot is
  * ANIRA_PTR(anira_tensor_release_proc, release). It unmaps, unregisters, recycles or
- * frees what the producer attached through manager_ctx. anira calls a non-NULL release
- * exactly once per submitted copy: on an inference thread when the job reaches a
- * terminal state, on the caller of the poll and wait entries under polled delivery, or
- * on the caller of anira_handler_prepare or anira_handler_destroy for a job still
- * outstanding then; never on the driver thread, and never for a tensor it did not
- * receive through a submit or a bind. Not real-time: it may block and free. In this
- * pre-release no entry point takes ownership of a tensor, so anira never calls it and
- * the holder of a descriptor with a non-NULL release calls it once itself.
+ * frees what the producer attached through manager_ctx. No entry point takes ownership
+ * of a tensor, so anira never calls it: the holder of a descriptor with a non-NULL
+ * release calls it once itself, under an Async contract once the job's ticket has ended
+ * (anira no longer touches the memory then), or, for a ticket a wrapper closed while its
+ * job was pending, once the wrapper reaps it. Not real-time: it may block and free.
  * @param tensor The descriptor being released; the callback reads its manager_ctx.
  * @par Thread contract
  * [thread-safe, !audio-thread]
@@ -210,9 +207,9 @@ struct anira_tensor {
      */
     ANIRA_PTR(void, manager_ctx);
     /**
-     * NULL = borrowed: the memory is the caller's and stays valid until the ticket is terminal
-     * (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees; see
-     * anira_tensor_release_proc.
+     * NULL = borrowed: the memory is the caller's and stays valid until the job's ticket has
+     * ended (Async) or the call returns (Hard). Else unmaps, unregisters, recycles or frees;
+     * see anira_tensor_release_proc.
      */
     ANIRA_PTR(anira_tensor_release_proc, release);
     /**

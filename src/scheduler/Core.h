@@ -14,6 +14,7 @@
 
 #include "../utils/Backoff.h"
 #include "../utils/RealtimeSanitizer.h"
+#include "HardStream.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
 #include "Warmup.h"
@@ -138,6 +139,10 @@ public:
      * else, whether the session is stateful or not, with this session's prepared handle over
      * it), and registers it. When this is the first session, the inference thread pool is
      * built from the configuration in effect (its threads are started by prepare_session()).
+     * With a Hard half the session gets its Hard stream, sized for the pool's worst pickup
+     * when its inferences run on the inference threads; without one it is the
+     * contract-neutral part alone, whose chunks the inference threads run
+     * (SessionElement::execution_under).
      *
      * Registration is the last step: if anything before it throws (typically an engine
      * that cannot load its model), the registry, the thread pool and the configuration are
@@ -145,13 +150,14 @@ public:
      * again. Nothing leaks.
      *
      * @param processor The handler's processor runner: the phases of every chunk, and the port
-     * vectors that hold the session's rings
+     * vectors that hold the Hard stream's rings
      * @param bounds What sizes the session over the handler's variants: the largest internal
      * latency per output and the instances they declare (VariantBounds), copied
      * @param derived The form of the stream: what the validator derived for the handler's
      * variants under the contract, read by the session
-     * @param hard The Hard half of the contract of the prepare, read by the session (the two
-     * outlive the session: the C handler holds them)
+     * @param hard The Hard half of the contract of the prepare, read by the session's Hard
+     * stream; nullptr builds a session without a Hard stream (the form and the Hard half outlive
+     * the session: the C handler holds them)
      * @param requests One plan per entry, in dense-index order: what the session's plan
      * table holds (the C handler asks for exactly its plans); never empty
      * @param context_config Configuration of the core as requested by this session: the
@@ -173,7 +179,7 @@ public:
         capi::ProcessorRunner& processor,
         const VariantBounds& bounds,
         const capi::Derived& derived,
-        const capi::HardContract& hard,
+        const capi::HardContract* hard,
         std::vector<engine::PlanRequest> requests,
         const anira_context_config& context_config,
         RtLatch* rt_latch = nullptr,
@@ -552,7 +558,7 @@ public:
      * (run_batch): no inference thread is needed, and the figure stands in for the driver
      * thread's. Every other session's pass runs as follows.
      *
-     * The contract's warm-up (the session's HardContract: UNTIL_STABLE or FIXED n) decides how
+     * The contract's warm-up (the Hard stream's HardContract: UNTIL_STABLE or FIXED n) decides how
      * many, WarmupEstimator when to stop. Each inference is one job: a free struct of the
      * session's pool stamped with @p plan and the session's generation, its inputs the pool's
      * zero-filled storage (no pre_process), submitted as pre_process() submits a chunk (a shared
@@ -736,7 +742,7 @@ public:
      * processing the submitted data: an input-driven session (any streamable input)
      * submits one inference per full hop of every streamable input; a generator
      * session (no streamable input) submits one inference per hop of demanded
-     * reference-output samples (SessionElement::m_pending_pull_samples). A session on the driver
+     * reference-output samples (HardStream::m_pending_pull_samples). A session on the driver
      * thread (inline or hybrid execution) runs the inferences of the chunks it formed behind
      * the formation loop, on this thread, before the call collects (run_batch).
      *
@@ -807,7 +813,7 @@ public:
      * waiter), in slices of at most k_wait_slice; ANIRA_WAIT_SPIN_BACKOFF polls the word with
      * the backoff, every sleep no longer than the time the deadline leaves
      * (detail::Backoff::pause(limit), which sleeps through detail::sleep_for; on Windows on the
-     * session's high-resolution timer, SessionElement::m_driver_timer). On WebAssembly
+     * session's high-resolution timer, HardStream::m_driver_timer). On WebAssembly
      * the resolved strategy is always SPIN_BACKOFF, and the wait polls the word in a busy loop
      * (detail::cpu_pause() is empty there) and never sleeps or blocks (the audio worklet and the
      * main thread may not). Between two
@@ -815,7 +821,8 @@ public:
      * wait waits on to its deadline. The context's strategy, the inference threads' wait for
      * work, plays no part.
      *
-     * @param session The session the chunk belongs to
+     * @param session The session the chunk belongs to; it has a Hard stream (the driver_wait and,
+     * on Windows, the timer are its)
      * @param chunk The chunk, formed and in flight
      * @param deadline Until when: k_no_wait reads the word once, k_forever waits without limit,
      * any other point waits until it passes (one in the past reads the word once more)
@@ -853,7 +860,7 @@ public:
      * @brief One collection step: the fills owed, then the oldest chunk in flight, waited for
      * until the deadline, then its post_process
      *
-     * Places the fills of dropped hops owed ahead of the next chunk (SessionElement::
+     * Places the fills of dropped hops owed ahead of the next chunk (HardStream::
      * place_pending_fills), finds the struct of the oldest time stamp of the current
      * generation, checks that every receive ring has room for it, waits for it
      * (wait_for_chunk(), without limit in the non-real-time mode whatever the deadline), and
@@ -908,7 +915,7 @@ public:
      * Post-processes finished inferences in submission order and frees their
      * structs, exactly like new_data_request(), with one extra
      * guard: a result is only placed while every streamable receive ring can take
-     * it (SessionElement::receive_rings_have_room()). Otherwise the result stays in
+     * it (HardStream::receive_rings_have_room()). Otherwise the result stays in
      * its struct and false is returned -- the host is producing streamed output it
      * never pops. Called from InferenceManager::push_data() so that push-only hosts
      * (an analyser reading its non-streamable outputs) never exhaust the struct
@@ -996,7 +1003,7 @@ public:
      * session, the pending-dispatch chain is reconciled without waiting: pending
      * entries are returned to the free pool by the gate-holder (this call when
      * the gate is free, otherwise the worker at its next task boundary — see
-     * SessionElement::try_acquire_next_dispatch). Nothing is ever enqueued from
+     * HardStream::try_acquire_next_dispatch). Nothing is ever enqueued from
      * this call, so it performs no queue, semaphore, or logging syscalls.
      *
      * Must be called from the session's single driver thread (the thread that
@@ -1273,7 +1280,7 @@ private:
      * What new_data_submitted() runs behind its formation loop for a session on the driver
      * thread (SessionElement::on_driver_thread, inline or hybrid execution), so that every
      * pre_process of a call runs before its inferences, as under worker execution. The chunks the
-     * call formed are the first `formed` entries of SessionElement::m_batch, in the order they
+     * call formed are the first `formed` entries of HardStream::m_batch, in the order they
      * were formed.
      *
      * 1. A call that shares its chunks (`share`: hybrid execution with an inference thread
@@ -1324,7 +1331,7 @@ private:
      * ANIRA_WAIT_BLOCKING, as a worker call's submit does, outside RealtimeSanitizer's scope.
      *
      * @param session The hybrid session, on the driver thread
-     * @param count The chunks the call formed (SessionElement::m_batch's first entries)
+     * @param count The chunks the call formed (HardStream::m_batch's first entries)
      */
     static void enqueue_tickets(const std::shared_ptr<SessionElement>& session,
                                 size_t count) noexcept;
@@ -1443,9 +1450,10 @@ private:
      * @brief Performs postprocessing for a session
      *
      * Executes the postprocessing pipeline for the specified session, transforming
-     * inference results into the final output format.
+     * inference results into the final output format, and moves the chunk's owed fills to the
+     * Hard stream (HardStream::m_pending_fills): the Hard stream's collection step.
      *
-     * @param session Shared pointer to the session to postprocess
+     * @param session Shared pointer to the session to postprocess; it has a Hard stream
      * @param next_buffer Shared pointer to thread-safe data structures for the session
      */
     static void post_process(const std::shared_ptr<SessionElement>& session,

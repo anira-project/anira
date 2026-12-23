@@ -48,6 +48,7 @@
 #include "handler_support.h"
 #include "memory_support.h"
 #include "platform/memory_probe.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/SessionElement.h"
 #include "utils/RingBuffer.h"
 
@@ -454,57 +455,70 @@ TEST(AbiCxx, ContractHandleMintsAHardAggregate) {
     EXPECT_EQ(from_file.hard().variant_state, ANIRA_VARIANT_STATE_KEEP);
 }
 
-// The step between two blocks of the range: 0 (none) on the aggregate and read back so; the
-// aggregate's field, the four-argument hard_host_blocks and hard_host_block_step set it, and hard()
-// reads it back as stored; a step wider than the range throws INVALID_ARGUMENT and leaves the
-// stored one.
-TEST(AbiCxx, TheHostBlockStepRoundTrips) {
+// The quantum of the range: 0 (none) on the aggregate and read back so; the aggregate's field, the
+// four-argument hard_host_blocks and hard_host_block_quantum set it, and hard() reads it back as
+// stored, a quantum wider than the range included; one that is not finite or below 0 throws
+// INVALID_ARGUMENT and leaves the stored one.
+TEST(AbiCxx, TheHostBlockQuantumRoundTrips) {
     const double sample = 1.0 / 2048.0;
-    EXPECT_EQ(anira::Hard{}.host_block_step, 0.0);
-    EXPECT_EQ(ContractHandle(anira::Hard{}).hard().host_block_step, 0.0) << "none declared";
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(anira::Hard{}.host_block_quantum, 0.0);
+    EXPECT_EQ(ContractHandle(anira::Hard{}).hard().host_block_quantum, 0.0) << "none declared";
     const anira::Hard control{.host_block_min = sample,
                               .host_block_max = 512 * sample,
-                              .host_block_step = sample,
+                              .host_block_quantum = sample,
                               .host_rate = 48000.0 / 2048.0};
     ContractHandle handle(control);
-    EXPECT_EQ(handle.hard().host_block_step, sample);
+    EXPECT_EQ(handle.hard().host_block_quantum, sample);
     EXPECT_EQ(&handle.hard_host_blocks(64 * sample, 256 * sample, 48000.0 / 2048.0, 2 * sample),
               &handle)
         << "the four-argument form chains";
     const anira::Hard patched = handle.hard();
     EXPECT_EQ(patched.host_block_min, 64 * sample);
     EXPECT_EQ(patched.host_block_max, 256 * sample);
-    EXPECT_EQ(patched.host_block_step, 2 * sample);
-    const Thrown wide = thrown_by([&] { handle.hard_host_block_step(0.5); });
-    EXPECT_TRUE(wide.m_thrown);
-    EXPECT_EQ(wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(handle.hard().host_block_step, 2 * sample) << "the refused step left the stored one";
-    // The four-argument form is atomic: a step wider than the new range is refused and leaves
-    // the blocks and the step as they were, as a refused patch of the blocks does.
-    const Thrown wide_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, 4); });
-    EXPECT_TRUE(wide_patch.m_thrown);
-    EXPECT_EQ(wide_patch.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(patched.host_block_quantum, 2 * sample);
+    const Thrown negative = thrown_by([&] { handle.hard_host_block_quantum(-0.5); });
+    EXPECT_TRUE(negative.m_thrown);
+    EXPECT_EQ(negative.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(handle.hard().host_block_quantum, 2 * sample)
+        << "the refused quantum left the stored one";
+    EXPECT_EQ(handle.hard_host_block_quantum(0.5).hard().host_block_quantum, 0.5)
+        << "above the largest block: its two ends";
+    // The four-argument form is atomic: a refused quantum leaves the blocks and the quantum as
+    // they were, as a refused patch of the blocks does.
+    const Thrown nan_patch = thrown_by([&] { handle.hard_host_blocks(1, 2, 44100.0, nan); });
+    EXPECT_TRUE(nan_patch.m_thrown);
+    EXPECT_EQ(nan_patch.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
     const anira::Hard kept = handle.hard();
     EXPECT_EQ(kept.host_block_min, 64 * sample);
     EXPECT_EQ(kept.host_block_max, 256 * sample);
     EXPECT_EQ(kept.host_rate, 48000.0 / 2048.0);
-    EXPECT_EQ(kept.host_block_step, 2 * sample);
-    const Thrown bad_blocks = thrown_by([&] { handle.hard_host_blocks(2, 1, 44100.0, 0.5); });
+    EXPECT_EQ(kept.host_block_quantum, 0.5);
+    const Thrown bad_blocks = thrown_by([&] { handle.hard_host_blocks(2, 1, 44100.0, 0.25); });
     EXPECT_EQ(bad_blocks.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(handle.hard().host_block_min, 64 * sample) << "refused blocks change nothing";
-    EXPECT_EQ(handle.hard().host_block_step, 2 * sample);
-    EXPECT_EQ(handle.hard_host_block_step(0.0).hard().host_block_step, 0.0) << "none again";
-    const Thrown minted_wide = thrown_by([&] {
+    EXPECT_EQ(handle.hard().host_block_quantum, 0.5);
+    EXPECT_EQ(handle.hard_host_block_quantum(0.0).hard().host_block_quantum, 0.0) << "none again";
+    const Thrown minted_negative = thrown_by([&] {
         const ContractHandle refused(anira::Hard{.host_block_min = 1,
                                                  .host_block_max = 2,
-                                                 .host_block_step = 4,
+                                                 .host_block_quantum = -4,
                                                  .host_rate = 48000});
     });
-    EXPECT_TRUE(minted_wide.m_thrown);
-    EXPECT_EQ(minted_wide.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(
-        ContractHandle::from_json(R"({"hard": {"host_block_step": 0.25}})").hard().host_block_step,
-        0.25);
+    EXPECT_TRUE(minted_negative.m_thrown);
+    EXPECT_EQ(minted_negative.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(ContractHandle(anira::Hard{.host_block_min = 1,
+                                         .host_block_max = 2,
+                                         .host_block_quantum = 4,
+                                         .host_rate = 48000})
+                  .hard()
+                  .host_block_quantum,
+              4.0)
+        << "a quantum wider than the minted range";
+    EXPECT_EQ(ContractHandle::from_json(R"({"hard": {"host_block_quantum": 0.25}})")
+                  .hard()
+                  .host_block_quantum,
+              0.25);
 }
 
 // The edge cost of anira.hpp is an optional: std::nullopt, the aggregates' default, is no limit
@@ -543,10 +557,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     const anira::Async with_deadline{
         .deadline = std::chrono::milliseconds{5},
         .on_late = ANIRA_LATE_DROP,
-        .priority = ANIRA_PRIORITY_INTERACTIVE,
-        .lanes = 2,
-        .max_in_flight = 4,
-        .delivery = ANIRA_DELIVERY_IMMEDIATE,
+        .parallel = 2,
+        .max_tickets = 4,
         .edge_cost = ANIRA_EDGE_ZERO_COPY,
     };
     const ContractHandle handle(with_deadline);
@@ -555,10 +567,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     ASSERT_NE(fields, nullptr);
     EXPECT_DOUBLE_EQ(fields->m_deadline_ms, 5.0);
     EXPECT_EQ(fields->m_on_late, ANIRA_LATE_DROP);
-    EXPECT_EQ(fields->m_priority, ANIRA_PRIORITY_INTERACTIVE);
-    EXPECT_EQ(fields->m_lanes, 2u);
-    EXPECT_EQ(fields->m_max_in_flight, 4u);
-    EXPECT_EQ(fields->m_delivery, ANIRA_DELIVERY_IMMEDIATE);
+    EXPECT_EQ(fields->m_parallel, 2u);
+    EXPECT_EQ(fields->m_max_tickets, 4u);
     EXPECT_EQ(handle.native()->m_edge_cost, ANIRA_EDGE_ZERO_COPY);
 
     const ContractHandle offline{anira::Async{}};
@@ -567,8 +577,8 @@ TEST(AbiCxx, ContractHandleMintsAnAsyncAggregate) {
     ASSERT_NE(none, nullptr);
     EXPECT_DOUBLE_EQ(none->m_deadline_ms, -1.0) << "no deadline: the offline posture";
     EXPECT_EQ(none->m_on_late, ANIRA_LATE_FINISH);
-    EXPECT_EQ(none->m_priority, ANIRA_PRIORITY_AUTO);
-    EXPECT_EQ(none->m_delivery, ANIRA_DELIVERY_POLLED);
+    EXPECT_EQ(none->m_parallel, 0u) << "auto";
+    EXPECT_EQ(none->m_max_tickets, 0u) << "auto";
 
     const ContractHandle variant{
         anira::Contract{anira::Async{.deadline = std::chrono::microseconds{33300}}}};
@@ -662,14 +672,14 @@ TEST(AbiCxx, JobOptionsHandleLandsTheAggregate) {
     const JobOptionsHandle defaults;
     EXPECT_TRUE(defaults.native()->m_head_trim.empty());
     EXPECT_TRUE(defaults.native()->m_tail_flush);
-    EXPECT_EQ(defaults.native()->m_below_min, ANIRA_PAD_REJECT);
+    EXPECT_EQ(defaults.native()->m_pad, ANIRA_PAD_REJECT);
 
     const JobOptionsHandle options(
-        anira::JobOptions{.head_trim = {1, 2}, .tail_flush = false, .below_min = ANIRA_PAD_ZEROS});
+        anira::JobOptions{.head_trim = {1, 2}, .tail_flush = false, .pad = ANIRA_PAD_ZEROS});
     const anira_job_options& fields = *options.native();
     EXPECT_EQ(fields.m_head_trim, (std::vector<int64_t>{1, 2}));
     EXPECT_FALSE(fields.m_tail_flush);
-    EXPECT_EQ(fields.m_below_min, ANIRA_PAD_ZEROS);
+    EXPECT_EQ(fields.m_pad, ANIRA_PAD_ZEROS);
     EXPECT_TRUE(fields.m_borrowed_ext.empty());
 
     const Thrown below = thrown_by([] { JobOptionsHandle(anira::JobOptions{.head_trim = {-2}}); });
@@ -903,21 +913,35 @@ TEST(AbiCxx, ContractSettersPatchALoadedContract) {
     EXPECT_EQ(fields->m_budget, ANIRA_BUDGET_MEASURED);
 
     ContractHandle async(anira::Async{});
-    async.async_deadline(std::chrono::milliseconds(3))
-        .async_policy(ANIRA_LATE_DROP, ANIRA_PRIORITY_BATCH, 2, 4, ANIRA_DELIVERY_IMMEDIATE);
+    async.async_deadline(std::chrono::milliseconds(3)).async_policy(ANIRA_LATE_DROP, 2, 4);
     const anira::capi::AsyncContract* async_fields = async.native()->asynchronous();
     ASSERT_NE(async_fields, nullptr);
     EXPECT_DOUBLE_EQ(async_fields->m_deadline_ms, 3.0);
     EXPECT_EQ(async_fields->m_on_late, ANIRA_LATE_DROP);
-    EXPECT_EQ(async_fields->m_priority, ANIRA_PRIORITY_BATCH);
-    EXPECT_EQ(async_fields->m_lanes, 2u);
-    EXPECT_EQ(async_fields->m_max_in_flight, 4u);
-    EXPECT_EQ(async_fields->m_delivery, ANIRA_DELIVERY_IMMEDIATE);
+    EXPECT_EQ(async_fields->m_parallel, 2u);
+    EXPECT_EQ(async_fields->m_max_tickets, 4u);
     async.async_deadline(std::nullopt);
     EXPECT_DOUBLE_EQ(async_fields->m_deadline_ms, -1.0);
+    // An on_late the enum does not name is INVALID_ARGUMENT and leaves the policy.
+    const Thrown unnamed = thrown_by([&] {
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): the value past the last
+        async.async_policy(static_cast<anira_late_policy>(2), 1, 1);
+    });
+    EXPECT_TRUE(unnamed.m_thrown);
+    EXPECT_EQ(unnamed.m_status, ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_fields->m_parallel, 2u) << "the refusal left the policy";
     const Thrown wrong = thrown_by([&] { async.hard_warmup(ANIRA_WARMUP_NONE); });
     EXPECT_TRUE(wrong.m_thrown);
     EXPECT_EQ(wrong.m_status, ANIRA_ERROR_WRONG_CONTRACT);
+    // The Async setters on a Hard handle are the reverse.
+    const Thrown wrong_policy = thrown_by([&] { hard.async_policy(ANIRA_LATE_FINISH, 0, 0); });
+    EXPECT_TRUE(wrong_policy.m_thrown);
+    EXPECT_EQ(wrong_policy.m_status, ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_NE(wrong_policy.m_what.find("anira_contract_async_set_policy"), std::string::npos)
+        << wrong_policy.m_what;
+    const Thrown wrong_deadline =
+        thrown_by([&] { hard.async_deadline(std::chrono::milliseconds(3)); });
+    EXPECT_EQ(wrong_deadline.m_status, ANIRA_ERROR_WRONG_CONTRACT);
 }
 
 TEST(AbiCxx, HardRingDtypeLandsInTheHandle) {
@@ -1345,7 +1369,7 @@ enum class PrepareMode : uint8_t {
     ThrowRuntimeError,
     ThrowInt,
     ThrowBadAlloc,
-    ThrowBudget,
+    ThrowDeadline,
     ReturnNull
 };
 
@@ -1506,7 +1530,8 @@ public:
             case PrepareMode::ThrowInt:
                 throw 7;  // no std::exception: what the trampoline must survive too
             case PrepareMode::ThrowBadAlloc: throw std::bad_alloc();
-            case PrepareMode::ThrowBudget: throw anira::Error(ANIRA_ERROR_BUDGET, "over budget");
+            case PrepareMode::ThrowDeadline:
+                throw anira::Error(ANIRA_ERROR_DEADLINE, "past the deadline");
             case PrepareMode::ReturnNull: return nullptr;
             case PrepareMode::Ok: break;
         }
@@ -1854,8 +1879,8 @@ TEST(AbiCxx, AThrowingProcessorPrepareFailsTheHandlersPrepare) {
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
     processor->m_mode = PrepareMode::ThrowInt;
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
-    processor->m_mode = PrepareMode::ThrowBudget;
-    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_BUDGET);
+    processor->m_mode = PrepareMode::ThrowDeadline;
+    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_DEADLINE);
     processor->m_mode = PrepareMode::ReturnNull;
     EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
     EXPECT_NE(std::string_view(handler.m_err.message).find("the processor refused prepare"),
@@ -2475,7 +2500,8 @@ public:
             case PrepareMode::ThrowInt:
                 throw 7;  // no std::exception: what the trampoline must survive too
             case PrepareMode::ThrowBadAlloc: throw std::bad_alloc();
-            case PrepareMode::ThrowBudget: throw anira::Error(ANIRA_ERROR_BUDGET, "over budget");
+            case PrepareMode::ThrowDeadline:
+                throw anira::Error(ANIRA_ERROR_DEADLINE, "past the deadline");
             case PrepareMode::ReturnNull: return true;
             case PrepareMode::Ok: break;
         }
@@ -2774,8 +2800,8 @@ TEST(AbiCxx, AThrowingEngineLoadOrPrepareFailsTheHandlersPrepare) {
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
         engine->m_mode = PrepareMode::ThrowBadAlloc;
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_OUT_OF_MEMORY);
-        engine->m_mode = PrepareMode::ThrowBudget;
-        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_BUDGET);
+        engine->m_mode = PrepareMode::ThrowDeadline;
+        EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_DEADLINE);
         engine->m_mode = PrepareMode::ReturnNull;
         EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_INTERNAL);
         EXPECT_NE(std::string_view(handler.m_err.message).find(refused), std::string_view::npos)
@@ -3707,7 +3733,7 @@ TEST(AbiCxx, AHardWithItsHostBlocksAlonePreparesWithTheDefaults) {
     }
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler.native());
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->m_budget_ms, slowest);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, slowest);
 }
 
 // The Hard entries over one slot and over every slot, the push/pop pair and the _wait twins
