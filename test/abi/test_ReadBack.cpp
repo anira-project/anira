@@ -1474,6 +1474,13 @@ TEST(AbiReadBackCxx, AsyncRoundTripsFieldByField) {
               ANIRA_ERROR_INVALID_ARGUMENT);
     patched.async_window_max(512);
     EXPECT_EQ(status_of([&] { patched.async_window_max(-3); }), ANIRA_ERROR_INVALID_ARGUMENT);
+    // No limit has one spelling, std::nullopt: ANIRA_UNBOUNDED as a value is refused like 0.
+    EXPECT_EQ(status_of([&] { patched.async_window_max(ANIRA_UNBOUNDED); }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(status_of([] {
+                  const anira::ContractHandle refused(anira::Async{.window_max = ANIRA_UNBOUNDED});
+              }),
+              ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(patched.async().window_max, std::optional<int64_t>(512));
     anira::ContractHandle hard(anira::Hard{.budget = anira::Budget::measured()});
     EXPECT_EQ(status_of([&] { hard.async_window_max(512); }), ANIRA_ERROR_WRONG_CONTRACT);

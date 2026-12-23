@@ -1086,7 +1086,8 @@ struct Async {
     /// The host's limit on one inference of a job, in Time-axis elements of the model's anchor
     /// tensor (anira_contract_async_set_window_max, the contract file's "window_max"), above 0: a
     /// Streamed job is cut into windows of at most min(the spec's window_max, this), a Buffer job
-    /// above it refused. std::nullopt, the default, is no limit (the C value ANIRA_UNBOUNDED).
+    /// above it refused. std::nullopt, the default, is no limit (the C value ANIRA_UNBOUNDED,
+    /// which as a value is refused like 0: Error{ANIRA_ERROR_INVALID_ARGUMENT}).
     std::optional<int64_t> window_max{};
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
@@ -1126,6 +1127,14 @@ inline std::chrono::nanoseconds nanoseconds_of(double milliseconds) {
 inline std::optional<anira_edge_class> edge_cost_of(const anira_contract* contract) noexcept {
     const anira_edge_class limit = anira_contract_edge_cost(contract);
     return limit == ANIRA_EDGE_UNKNOWN ? std::nullopt : std::optional<anira_edge_class>(limit);
+}
+
+/// An Async window_max as anira_contract_async_set_window_max takes it: ANIRA_UNBOUNDED for
+/// std::nullopt, the limit otherwise, and 0, which the setter refuses, for a limit not above 0:
+/// no limit has one spelling, std::nullopt, so ANIRA_UNBOUNDED (-1) as a value is refused too.
+inline int64_t window_max_of(std::optional<int64_t> window_max) noexcept {
+    if (!window_max.has_value()) { return ANIRA_UNBOUNDED; }
+    return *window_max > 0 ? *window_max : 0;
 }
 
 /// A Hard aggregate as a handle; the handle is destroyed before a throw.
@@ -1194,8 +1203,7 @@ inline anira_contract* mint(const Async& async) {
                                               async.parallel,
                                               async.max_tickets),
               "anira_contract_async_set_policy");
-        check(anira_contract_async_set_window_max(contract,
-                                                  async.window_max.value_or(ANIRA_UNBOUNDED)),
+        check(anira_contract_async_set_window_max(contract, window_max_of(async.window_max)),
               "anira_contract_async_set_window_max");
         check(anira_contract_set_edge_cost(contract, async.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
@@ -1429,7 +1437,7 @@ public:
     /// Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
     ContractHandle& async_window_max(std::optional<int64_t> window_max) {
         detail::check(
-            anira_contract_async_set_window_max(m_contract, window_max.value_or(ANIRA_UNBOUNDED)),
+            anira_contract_async_set_window_max(m_contract, detail::window_max_of(window_max)),
             "anira_contract_async_set_window_max");
         return *this;
     }

@@ -172,8 +172,8 @@ export type AsyncContractOptions = {
    * tensor (`anira::Async::window_max`, `anira_contract_async_set_window_max`, the contract
    * file's `"window_max"`), an integer above 0: a Streamed job is cut into windows of at most the
    * smaller of the spec's window maximum and this, a Buffer job above it is refused. Left out
-   * (the default): no limit (`ANIRA_UNBOUNDED` to the C entry); 0, a negative or a fractional
-   * value throws an `AniraError` with `ANIRA_ERROR_INVALID_ARGUMENT`. A number, where the C
+   * (the default): no limit (`ANIRA_UNBOUNDED` to the C entry); 0, a negative value (-1
+   * included) or a fractional one throws an `AniraError` with `ANIRA_ERROR_INVALID_ARGUMENT`. A number, where the C
    * entry takes a 64-bit integer: exact up to `Number.MAX_SAFE_INTEGER`.
    */
   windowMax?: number
@@ -437,7 +437,8 @@ export class ContractHandle {
   /**
    * The host's limit on one inference of a job under this Async contract, in anchor elements
    * (`anira_contract_async_set_window_max`, `anira::ContractHandle::async_window_max`);
-   * `undefined` restores no limit (`ANIRA_UNBOUNDED`). See `AsyncContractOptions.windowMax`.
+   * `undefined` restores no limit (`ANIRA_UNBOUNDED`), which no number spells: -1 is refused
+   * like 0. See `AsyncContractOptions.windowMax`.
    */
   asyncWindowMax(windowMax: number | undefined): this {
     // A fractional or non-finite value is refused as the C entry refuses 0: INVALID_ARGUMENT.
@@ -447,20 +448,23 @@ export class ContractHandle {
         `anira_contract_async_set_window_max: a window_max is a positive integer, got ${windowMax}`
       )
     }
+    // A limit not above 0 reaches the C entry as 0, which it refuses: ANIRA_UNBOUNDED (-1) is
+    // spelled undefined here, as std::nullopt in anira::Async.
     this.abi.anira_contract_async_set_window_max(
       this.contract,
-      windowMax === undefined ? ANIRA_UNBOUNDED : BigInt(windowMax)
+      windowMax === undefined ? ANIRA_UNBOUNDED : BigInt(windowMax > 0 ? windowMax : 0)
     )
     return this
   }
 
   /**
    * The Async contract this handle holds, read back into its options
-   * (`anira_contract_async_deadline`, `anira_contract_async_policy`, `anira_contract_edge_cost`;
-   * `anira::ContractHandle::async()`), a loaded one alike: every field present, an auto
-   * `parallel` or `maxTickets` as 0, and `deadlineMs` and `edgeCost` `undefined` for none and no
-   * limit. Passing it to `ContractHandle.async` gives an equal contract. Throws an `AniraError`
-   * with `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract.
+   * (`anira_contract_async_deadline`, `anira_contract_async_policy`,
+   * `anira_contract_async_window_max`, `anira_contract_edge_cost`; `anira::ContractHandle::async()`),
+   * a loaded one alike: every field present, an auto `parallel` or `maxTickets` as 0, and
+   * `deadlineMs`, `windowMax` and `edgeCost` `undefined` for none, no limit (`ANIRA_UNBOUNDED`)
+   * and no limit. Passing it to `ContractHandle.async` gives an equal contract. Throws an
+   * `AniraError` with `ANIRA_ERROR_WRONG_CONTRACT` on a Hard contract.
    */
   async(): AsyncContractOptions {
     const deadlineMs = this.abi.anira_contract_async_deadline(this.contract)

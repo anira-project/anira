@@ -508,6 +508,10 @@ test('an Async window_max of 0, below 0 or fractional throws INVALID_ARGUMENT an
   assert.deepEqual(destroyed, [ASYNC], 'the refused contract is destroyed')
   const contract = ContractHandle.async({ abi }, { windowMax: 512 })
   invalid(() => contract.asyncWindowMax(-3))
+  // No limit is spelled undefined: -1 (ANIRA_UNBOUNDED as a number) is refused like 0, and
+  // reaches the C entry as 0.
+  invalid(() => contract.asyncWindowMax(-1))
+  assert.equal(calls[calls.length - 1], `window_max ${ASYNC} 0`)
   const before = calls.length
   invalid(() => contract.asyncWindowMax(1.5))
   invalid(() => contract.asyncWindowMax(Number.NaN))
