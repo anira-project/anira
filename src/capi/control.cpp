@@ -978,12 +978,13 @@ void check_per_call_lengths(const anira_pipeline& pipeline,
             kept.push_back(std::move(key));
             continue;
         }
+        const std::string plan = plan_text(key).append(" ").append(missing);
         if (!pipeline.m_default_set) {
-            throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
-                              "handler: " + variant_prefix(pipeline, variant) + tensor + ", and " +
-                                  plan_text(key) + " " + missing);
+            std::string message = "handler: " + variant_prefix(pipeline, variant);
+            message.append(tensor).append(", and ").append(plan);
+            throw StatusError(ANIRA_ERROR_NOT_SUPPORTED, message);
         }
-        dropped += (dropped.empty() ? "" : "; ") + plan_text(key) + " " + missing;
+        dropped.append(dropped.empty() ? "" : "; ").append(plan);
     }
     if (kept.size() == derived.m_plans.size()) { return; }
     derived.m_plans = std::move(kept);
