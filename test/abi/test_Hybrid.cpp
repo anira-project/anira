@@ -2273,11 +2273,10 @@ anira_status ANIRA_CALL helper_reentering_hook(const anira_processor_ctx* /*ctx*
 // #307 under hybrid execution: a control entry called from a processor's hook on an inference
 // thread that took an offered chunk is refused as on a worker's inference thread (prepare, add and
 // remove ANIRA_ERROR_INVALID_STATE, the message saying why; destroy does nothing and logs one
-// Error),
-// instead of waiting for that chunk. The driver thread's own first chunk waits until a helper's
-// shared call has entered, so a helper runs a chunk of the first call, and its hook calls the four
-// control entries once (the driver thread's chunks run inside its Hard entry, refused there:
-// VariantSet.AControlEntryFromInsideAnInlineCallIsRefused). The stream is exact throughout.
+// Error), instead of waiting for that chunk. The driver thread's own first chunk waits until a
+// helper's shared call has entered, so a helper runs a chunk of the first call, and its hook calls
+// the four control entries once (the driver thread's chunks run inside its Hard entry, refused
+// there: VariantSet.AControlEntryFromInsideAnInlineCallIsRefused). The stream is exact throughout.
 TEST(AbiHybrid, AControlEntryFromAHelpersChunkIsRefused) {
     const Context context(k_pool);
     HybridEngine engine;
