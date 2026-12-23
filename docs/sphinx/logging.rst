@@ -92,8 +92,9 @@ The reason comes first and the place second, so the reason survives truncation:
 cut at the end; the record is 520 bytes on every target, so it lives on the stack, in a struct or in a
 WebAssembly allocation of ``anira_sizeof(ANIRA_STRUCT_ERROR)``.
 
-``ANIRA_ERROR_INTERNAL`` is a bug in anira, an exception the firewall could not classify: the one
+``ANIRA_ERROR_INTERNAL`` is a bug in anira, an exception the firewall could not classify: a
 returned failure anira also logs, once, at Error, with the entry's name. Report it with the log line.
+The other is a JavaScript callback's Promise on the web (:ref:`below <logging-js-promise>`).
 
 **The trace flag.** ``ANIRA_LOG_FLAG_TRACE_FAILURES`` (``context.log_flags(...)``,
 ``anira_context_config_set_log_flags``, the ``flags`` of ``anira_log_desc``) makes every failed status
@@ -164,17 +165,19 @@ than ``ANIRA_OK`` latches *that* status and its chunk delivers zeros; the hop ru
 or channel out of range), each with one record naming the entry and the slot or channel
 (:ref:`processor-accessors`).
 
+.. _logging-js-promise:
+
 **A JavaScript callback that returns a Promise** (on the web: an engine's ``process``, a processor's
 ``preProcess``, ``postProcess``, ``beforeInference``, ``afterInference``, ``prepare`` or ``init``)
 fails its call as one that throws does, and the scope's registry logs one Error record
 (``anira.web``) naming the engine or the processor and the method, through the real-time queue
 from every scope: the status the call fails with cannot say why. A Promise from ``prepare`` or
 ``init`` fails ``anira_handler_prepare``, whose message says only that the processor refused, so
-it is logged too, the one exception to rule 1. The registry's latch is per method and scope (the
-main thread, each inference Worker, the worklet) for the scope's life, with no counter and no
-re-arm: a pool of several Workers may log an engine's record once per Worker, and a later handler
-in a scope that logged already gets the C side's record of the failed phase alone
-(:ref:`web-registry`).
+it is logged too: an exception to rule 1, beside ``ANIRA_ERROR_INTERNAL``. The registry's latch
+is per method and scope (the main thread, each inference Worker, the worklet) for the scope's life,
+with no counter and no re-arm: a pool of several Workers may log an engine's record once per
+Worker, and a later handler in a scope that logged already gets the C side's record of the failed
+phase alone (:ref:`web-registry`).
 
 Levels
 ------

@@ -79,8 +79,9 @@ answers the status a throw gets, ``ANIRA_ERROR_ENGINE`` for the engine's ``proce
 one Error record (``anira.web``) naming the engine or the processor and the method, once for the
 scope's life, through the real-time queue, which the page's ``drainLog`` delivers from every scope.
 A hook that returns nothing (``reset``, ``unprepare``, ``release``) has no status to fail, and its
-Promise is not read. Asynchronous JavaScript callbacks come in M4 (:ref:`web-realms`); an engine's
-``init``, which the Worker awaits before its loop, may be asynchronous already.
+Promise is not read. Asynchronous JavaScript callbacks come in M4 of the 3.0 roadmap
+(:ref:`web-realms`); an engine's ``init``, which the Worker awaits before its loop, may be
+asynchronous already.
 
 Where Each Phase Runs
 ---------------------
@@ -169,8 +170,8 @@ instantiate) and then enters the C loop, which blocks: it parks on ``memory.atom
 the queue is empty and calls ``process`` synchronously when work arrives. From then until the stop
 the Worker's event loop never runs again: no promise continuation, no ``onmessage``, no
 ``setTimeout`` and no ``fetch`` completion. ``process`` is therefore synchronous; ``init`` may be
-``async``. A ``process``, or a processor's phase, that returns a Promise fails its call
-(:ref:`the scope registry <web-registry>`).
+``async``. A ``process``, or a processor's phase that answers with a status, that returns a
+Promise fails its call (:ref:`the scope registry <web-registry>`).
 
 Once the Workers run, what reaches a processor or an engine is what the shared memory carries:
 
