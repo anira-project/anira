@@ -442,6 +442,7 @@ export const ANIRA_DTYPE_I64 = 0x00014000
 export const ANIRA_DTYPE_BOOL8 = 0x00010806
 export const ANIRA_MAX_RANK = 8
 export const ANIRA_DYNAMIC: bigint = -1n
+export const ANIRA_DATA_DEPENDENT: bigint = -2n
 export const ANIRA_UNBOUNDED: bigint = -1n
 export const ANIRA_FOURCC = (a: number, b: number, c: number, d: number): number => (a | (b << 8) | (c << 16) | (d << 24)) >>> 0
 export const ANIRA_DRIVER_RATIO_AUTO = -1

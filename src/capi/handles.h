@@ -234,6 +234,12 @@ inline constexpr double k_max_async_deadline_ms = 9223372036854.0;
 /// infinities are refused, since no read-back could mint them again.
 bool valid_async_deadline(double deadline_ms) noexcept;
 
+/// The window_max rule of anira_contract_async_set_window_max, shared by the C setter and the
+/// JSON loader: a positive count of anchor elements, or ANIRA_UNBOUNDED for no limit.
+constexpr bool valid_async_window_max(int64_t window_max) noexcept {
+    return window_max > 0 || window_max == ANIRA_UNBOUNDED;
+}
+
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the
 /// value its snapshot holds: an explicit share as it is; ANIRA_DRIVER_RATIO_AUTO 0 under worker
 /// execution, where the ordinary entries then wait for nothing, and 0.5 under inline and hybrid
@@ -308,6 +314,9 @@ struct AsyncContract {
     anira_late_policy m_on_late = ANIRA_LATE_FINISH;
     uint32_t m_parallel = 0;     ///< 0 = auto, resolved at prepare
     uint32_t m_max_tickets = 0;  ///< 0 = auto, resolved at prepare
+    /// The host's limit on one inference, in anchor elements (anira_contract_async_set_window_max,
+    /// the JSON key "window_max"): > 0, or ANIRA_UNBOUNDED for none.
+    int64_t m_window_max = ANIRA_UNBOUNDED;
 };
 
 }  // namespace anira::capi
@@ -326,6 +335,9 @@ struct anira_tensor_spec {
     int64_t m_window_min = 0;
     int64_t m_window_max = 0;
     int64_t m_overlap = 0;
+    /// The legal windows are the multiples of it inside the window
+    /// (anira_tensor_spec_set_window_quantum, the JSON key "window_quantum"); 0 declares none.
+    int64_t m_window_quantum = 0;
     int64_t m_ratio_num = 0;
     int64_t m_ratio_den = 0;
     int64_t m_latency = 0;

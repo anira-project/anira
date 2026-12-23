@@ -197,6 +197,9 @@ TEST(AbiReadBack, SpecWindowRatioLatencyAndStateSource) {
     EXPECT_EQ(num, 1);
     EXPECT_EQ(den, 2);
     EXPECT_EQ(anira_tensor_spec_latency(spec.m_spec), 512);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(spec.m_spec), 0) << "none until set";
+    ASSERT_EQ(anira_tensor_spec_set_window_quantum(spec.m_spec, 128), ANIRA_OK);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(spec.m_spec), 128);
 
     const Spec state("state_in", ANIRA_DTYPE_F32, ANIRA_ROLE_STATE);
     EXPECT_EQ(anira_tensor_spec_state_source(state.m_spec), nullptr) << "unset";
@@ -217,6 +220,7 @@ TEST(AbiReadBack, SpecWindowRatioLatencyAndStateSource) {
     EXPECT_EQ(anira_tensor_spec_role(nullptr), ANIRA_ROLE_FORCE32);
     EXPECT_EQ(anira_tensor_spec_ndim(nullptr), 0u);
     EXPECT_EQ(anira_tensor_spec_latency(nullptr), 0);
+    EXPECT_EQ(anira_tensor_spec_window_quantum(nullptr), 0);
     EXPECT_EQ(anira_tensor_spec_state_source(nullptr), nullptr);
 }
 
@@ -908,10 +912,16 @@ TEST(AbiReadBack, AsyncContractAnswersEverySetter) {
     EXPECT_EQ(on_late, ANIRA_LATE_FINISH);
     EXPECT_EQ(parallel, 0u) << "auto, stored as 0";
     EXPECT_EQ(max_tickets, 0u) << "auto, stored as 0";
+    int64_t window_max = 7;
+    EXPECT_EQ(anira_contract_async_window_max(async_contract.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, ANIRA_UNBOUNDED) << "no limit";
 
     ASSERT_EQ(anira_contract_async_set_deadline(async_contract.m_contract, 16.6), ANIRA_OK);
     ASSERT_EQ(anira_contract_async_set_policy(async_contract.m_contract, ANIRA_LATE_DROP, 4, 9),
               ANIRA_OK);
+    ASSERT_EQ(anira_contract_async_set_window_max(async_contract.m_contract, 48000), ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_window_max(async_contract.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, 48000);
     EXPECT_EQ(anira_contract_async_deadline(async_contract.m_contract, &deadline_ms), ANIRA_OK);
     EXPECT_EQ(deadline_ms, 16.6);
     EXPECT_EQ(
@@ -935,6 +945,10 @@ TEST(AbiReadBack, AsyncContractAnswersEverySetter) {
         ANIRA_OK);
     EXPECT_EQ(parallel, 4u);
     EXPECT_EQ(max_tickets, 9u);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract.m_contract, 0),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_window_max(async_contract.m_contract, &window_max), ANIRA_OK);
+    EXPECT_EQ(window_max, 48000);
 
     // A negative deadline is none, read back as stored.
     ASSERT_EQ(anira_contract_async_set_deadline(async_contract.m_contract, -5.0), ANIRA_OK);
@@ -951,10 +965,16 @@ TEST(AbiReadBack, TheAsyncFamilyIsWrongContractOnHard) {
     anira_late_policy on_late = ANIRA_LATE_DROP;
     uint32_t parallel = 7;
     uint32_t max_tickets = 7;
+    int64_t window_max = 7;
     const anira_contract* c = hard.m_contract;
     EXPECT_EQ(anira_contract_async_deadline(c, &deadline_ms), ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_async_policy(c, &on_late, &parallel, &max_tickets),
               ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_window_max(c, &window_max), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_set_window_max(hard.m_contract, 1), ANIRA_ERROR_WRONG_CONTRACT);
+    EXPECT_EQ(anira_contract_async_window_max(nullptr, &window_max), ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_window_max(c, nullptr), ANIRA_ERROR_INVALID_ARGUMENT)
+        << "the NULL out-parameter before the kind";
     EXPECT_EQ(anira_contract_async_set_deadline(hard.m_contract, 1.0), ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_contract_async_set_policy(hard.m_contract, ANIRA_LATE_DROP, 1, 1),
               ANIRA_ERROR_WRONG_CONTRACT);
@@ -973,6 +993,7 @@ TEST(AbiReadBack, TheAsyncFamilyIsWrongContractOnHard) {
     EXPECT_EQ(on_late, ANIRA_LATE_DROP);
     EXPECT_EQ(parallel, 7u);
     EXPECT_EQ(max_tickets, 7u);
+    EXPECT_EQ(window_max, 7);
 }
 
 // The state of a variant switch (anira_contract_hard_set_variant_state): FRESH unless set, by the
