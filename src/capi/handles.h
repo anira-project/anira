@@ -234,10 +234,17 @@ inline constexpr double k_max_async_deadline_ms = 9223372036854.0;
 /// infinities are refused, since no read-back could mint them again.
 bool valid_async_deadline(double deadline_ms) noexcept;
 
+/// The largest Async window_max in anchor elements, 2^53 - 1: the largest integer a JavaScript
+/// number holds exactly, so the TypeScript read-back (ContractHandle.async()) mints every stored
+/// limit again, as the C++ one does (about 5900 years of a 48 kHz anchor).
+inline constexpr int64_t k_max_async_window_max = (int64_t{1} << 53) - 1;
+
 /// The window_max rule of anira_contract_async_set_window_max, shared by the C setter and the
-/// JSON loader: a positive count of anchor elements, or ANIRA_UNBOUNDED for no limit.
+/// JSON loader: a positive count of anchor elements up to k_max_async_window_max, or
+/// ANIRA_UNBOUNDED for no limit.
 constexpr bool valid_async_window_max(int64_t window_max) noexcept {
-    return window_max > 0 || window_max == ANIRA_UNBOUNDED;
+    return (window_max > 0 && window_max <= k_max_async_window_max) ||
+           window_max == ANIRA_UNBOUNDED;
 }
 
 /// What a prepare resolves a contract's driver_ratio to under the execution it resolved, the

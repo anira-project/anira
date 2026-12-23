@@ -888,7 +888,7 @@ void load_async_v3(const Json& node,
         } else if (key == "window_max") {
             // The setter's rule (valid_async_window_max), "unbounded" spelled as a spec window's.
             constexpr const char* k_window_max_rule =
-                R"(a window_max is a positive integer or "unbounded")";
+                R"(a window_max is a positive integer of at most 9007199254740991 (2^53 - 1), or "unbounded")";
             if (value.is_string()) {
                 if (value.get<std::string>() != "unbounded") {
                     fail_json(key_path, k_window_max_rule);
@@ -896,7 +896,10 @@ void load_async_v3(const Json& node,
                 async_part.m_window_max = ANIRA_UNBOUNDED;
             } else {
                 const int64_t window_max = require_i64(value, key_path);
-                if (window_max <= 0) { fail_json(key_path, k_window_max_rule); }
+                if (!anira::capi::valid_async_window_max(window_max) ||
+                    window_max == ANIRA_UNBOUNDED) {
+                    fail_json(key_path, k_window_max_rule);
+                }
                 async_part.m_window_max = window_max;
             }
         } else {

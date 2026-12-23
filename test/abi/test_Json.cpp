@@ -901,12 +901,13 @@ TEST(AbiJsonContract, Rejections) {
         {R"({"async": {"deadline_ms": 1e13}})", "a deadline of at most 9223372036854 ms"},
         // A number that overflows a double is the text's fault, never an infinite deadline.
         {R"({"async": {"deadline_ms": 1e999}})", "number overflow"},
-        // The setter's rule: a positive count of anchor elements, or "unbounded".
-        {R"({"async": {"window_max": 0}})", R"(a window_max is a positive integer or "unbounded")"},
-        {R"({"async": {"window_max": -1}})",
-         R"(a window_max is a positive integer or "unbounded")"},
-        {R"({"async": {"window_max": "none"}})",
-         R"(a window_max is a positive integer or "unbounded")"},
+        // The setter's rule: a positive count of anchor elements up to 2^53 - 1, or "unbounded"
+        // (-1, the C value, is no word of the file).
+        {R"({"async": {"window_max": 0}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": -1}})", "a window_max is a positive integer of at most"},
+        {R"({"async": {"window_max": 9007199254740992}})",
+         "a window_max is a positive integer of at most 9007199254740991 (2^53 - 1)"},
+        {R"({"async": {"window_max": "none"}})", "a window_max is a positive integer of at most"},
         {R"({"async": {"window_max": 1.5}})", "async.window_max"},
         // The names before the decided ones are unknown keys.
         {R"({"async": {"lanes": 2}})", "async.lanes"},

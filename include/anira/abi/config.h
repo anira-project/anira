@@ -369,14 +369,14 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window(anira_tensor_spec
  * divisibility (a U-Net's multiples of 128), so the grid starts at 0, not at window_min.
  * Checked when the model is validated (anira_handler_create, anira_handler_prepare),
  * ANIRA_ERROR_CONFIG naming the tensor: a window with no multiple of the quantum inside
- * it, and a quantum on a spec without a window (Static, State, a Buffer without a Time
- * axis, a data-dependent Time axis). Under an Async contract a job whose extent is off
- * the grid is refused or padded by the job's pad option (anira_job_options_set_pad). A
- * Hard contract pins one window per flexible Streamed tensor at prepare in this
- * pre-release, and refuses a pinned window that is not a multiple of the quantum
- * (ANIRA_ERROR_CONFIG naming the tensor, the window and the quantum): declare host
- * blocks whose anchor hop lands on the grid, or a fixed window on it. A second call
- * replaces the quantum.
+ * it, and a quantum above 1 on a spec without a window (Static, State, a Buffer without
+ * a Time axis, a data-dependent Time axis). Under an Async contract a job whose extent
+ * is off the grid is refused or padded by the job's pad option
+ * (anira_job_options_set_pad). A Hard contract pins one window per flexible Streamed
+ * tensor at prepare in this pre-release, and refuses a pinned window that is not a
+ * multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and the
+ * quantum): declare host blocks whose anchor hop lands on the grid, or a fixed window on
+ * it. A second call replaces the quantum.
  * @param spec The spec.
  * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default) declares
  *        none, and 1 means the same.
@@ -1026,10 +1026,12 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was.
  * @param contract An Async contract.
  * @param window_max The largest window one inference of a job takes, in Time-axis elements of
- *        the model's anchor tensor (anira_model_config_set_anchor), > 0;
- *        ANIRA_UNBOUNDED (the default) sets no limit.
+ *        the model's anchor tensor (anira_model_config_set_anchor), from 1 to
+ *        9007199254740991 (2^53 - 1, which every read-back holds exactly,
+ *        TypeScript's number included); ANIRA_UNBOUNDED (the default) sets no limit.
  * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract; ANIRA_ERROR_INVALID_ARGUMENT
- *         for a NULL contract, or a window_max of 0 or negative other than ANIRA_UNBOUNDED.
+ *         for a NULL contract, or a window_max of 0, negative other than ANIRA_UNBOUNDED, or
+ *         above 9007199254740991.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.5
@@ -1852,8 +1854,9 @@ ANIRA_API anira_status ANIRA_CALL anira_model_config_set_max_instances(anira_mod
  * the model is validated (anira_handler_create, anira_handler_prepare): a name that is
  * no tensor of this config, a Static or State tensor, a Buffer tensor without a Time
  * axis or with a data-dependent one (ANIRA_DATA_DEPENDENT) fails with
- * ANIRA_ERROR_CONFIG; under a Hard contract so do a Buffer anchor and a model without a
- * Streamed tensor.
+ * ANIRA_ERROR_CONFIG. Under a Hard contract a Buffer anchor, like every Buffer spec, is
+ * refused first with ANIRA_ERROR_NOT_SUPPORTED (ANIRA_ROLE_BUFFER), and a model without
+ * a Streamed tensor is ANIRA_ERROR_CONFIG.
  * @param config The config.
  * @param canonical Your canonical name of a Streamed tensor, or of a Buffer tensor with a Time
  *        axis, copied; NULL or empty restores the default.
@@ -2137,7 +2140,7 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_to_json(const anira_conte
  * setter's rule (anira_contract_hard_set_host_block_quantum; absent: none), driver_wait
  * is "blocking" or "spin_backoff" (anira_contract_hard_set_driver_wait; absent: the
  * platform's default, blocking natively and spin_backoff on WebAssembly), the async
- * object's window_max is an integer > 0 or "unbounded"
+ * object's window_max is an integer from 1 to 9007199254740991 or "unbounded"
  * (anira_contract_async_set_window_max; absent: unbounded); a file with both roots or
  * neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract
  * directly (ANIRA_SUCCESS_UPGRADED).

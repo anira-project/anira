@@ -964,7 +964,14 @@ TEST(AbiContract, HardAndAsyncGateTheirSetters) {
     EXPECT_EQ(anira_contract_async_set_window_max(async_contract, INT64_MIN),
               ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(async_contract->asynchronous()->m_window_max, 48000) << "a refusal leaves it";
-    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, INT64_MAX), ANIRA_OK);
+    // At most 2^53 - 1, which a JavaScript number holds exactly: every TS read-back mints again.
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, (int64_t{1} << 53) - 1),
+              ANIRA_OK);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, int64_t{1} << 53),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_contract_async_set_window_max(async_contract, INT64_MAX),
+              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(async_contract->asynchronous()->m_window_max, (int64_t{1} << 53) - 1);
     EXPECT_EQ(anira_contract_async_set_window_max(async_contract, ANIRA_UNBOUNDED), ANIRA_OK);
     EXPECT_EQ(async_contract->asynchronous()->m_window_max, ANIRA_UNBOUNDED);
     EXPECT_EQ(anira_contract_async_set_window_max(hard, 48000), ANIRA_ERROR_WRONG_CONTRACT);
