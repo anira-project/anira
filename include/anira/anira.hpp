@@ -1083,6 +1083,11 @@ struct Async {
     /// (anira_contract_async_set_policy, the contract file's "max_tickets"): 0, the default, is
     /// auto, parallel + 1 under a deadline and 64 without.
     uint32_t max_tickets = 0;
+    /// The host's limit on one inference of a job, in Time-axis elements of the model's anchor
+    /// tensor (anira_contract_async_set_window_max, the contract file's "window_max"), above 0: a
+    /// Streamed job is cut into windows of at most min(the spec's window_max, this), a Buffer job
+    /// above it refused. std::nullopt, the default, is no limit (the C value ANIRA_UNBOUNDED).
+    std::optional<int64_t> window_max{};
     /// The worst edge class a plan may take for any slot, as Hard::edge_cost (std::nullopt: no
     /// limit).
     std::optional<anira_edge_class> edge_cost{};
@@ -1189,6 +1194,9 @@ inline anira_contract* mint(const Async& async) {
                                               async.parallel,
                                               async.max_tickets),
               "anira_contract_async_set_policy");
+        check(anira_contract_async_set_window_max(contract,
+                                                  async.window_max.value_or(ANIRA_UNBOUNDED)),
+              "anira_contract_async_set_window_max");
         check(anira_contract_set_edge_cost(contract, async.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
     } catch (...) {
@@ -1415,6 +1423,16 @@ public:
                       "anira_contract_async_set_policy");
         return *this;
     }
+    /// The host's limit on one inference of a job (anira_contract_async_set_window_max; see
+    /// Async::window_max), in anchor elements; std::nullopt = no limit.
+    /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for a limit not above 0,
+    /// Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle.
+    ContractHandle& async_window_max(std::optional<int64_t> window_max) {
+        detail::check(
+            anira_contract_async_set_window_max(m_contract, window_max.value_or(ANIRA_UNBOUNDED)),
+            "anira_contract_async_set_window_max");
+        return *this;
+    }
     /// The worst edge class a plan may take for any slot, on either contract kind
     /// (anira_contract_set_edge_cost, Hard::edge_cost): prepare drops a plan above it, and any
     /// limit drops a plan with an ANIRA_EDGE_UNKNOWN edge; std::nullopt restores no limit.
@@ -1520,10 +1538,11 @@ public:
 
     /// The Async aggregate this handle holds, minted or loaded from a contract file alike: every
     /// field the read-back of anira/abi/config.h answers (anira_contract_async_deadline,
-    /// anira_contract_async_policy, anira_contract_edge_cost), a negative stored deadline as
-    /// std::nullopt and a deadline rounded to the nanosecond (the handle stores double
-    /// milliseconds; rounded as hard() rounds the budget). An auto parallel or max_tickets reads
-    /// 0, as stored. Minting the result gives an equal contract.
+    /// anira_contract_async_policy, anira_contract_async_window_max, anira_contract_edge_cost), a
+    /// negative stored deadline and an ANIRA_UNBOUNDED window_max as std::nullopt, and a deadline
+    /// rounded to the nanosecond (the handle stores double milliseconds; rounded as hard() rounds
+    /// the budget). An auto parallel or max_tickets reads 0, as stored. Minting the result gives
+    /// an equal contract.
     /// @throws Error{ANIRA_ERROR_WRONG_CONTRACT} on a Hard handle,
     /// Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty one.
     Async async() const {
@@ -1536,6 +1555,10 @@ public:
         detail::check(
             anira_contract_async_policy(m_contract, &out.on_late, &out.parallel, &out.max_tickets),
             "anira_contract_async_policy");
+        int64_t window_max = ANIRA_UNBOUNDED;
+        detail::check(anira_contract_async_window_max(m_contract, &window_max),
+                      "anira_contract_async_window_max");
+        if (window_max != ANIRA_UNBOUNDED) { out.window_max = window_max; }
         out.edge_cost = detail::edge_cost_of(m_contract);
         return out;
     }
