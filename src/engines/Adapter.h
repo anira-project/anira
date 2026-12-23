@@ -118,7 +118,8 @@ struct TensorInfo {
 /// template without an element count (template_elements: an extent that is not positive, or a
 /// product past a size_t). A slot with a data-dependent axis (TensorInfo::data_dependent_axis)
 /// reads the call's own shape instead, which is in the engine's order and rank (the produced
-/// extent is written back into it, CallSlot::deliver): any positive extent on that axis, the
+/// extent is written back into it, CallSlot::deliver_data_dependent): any positive extent on
+/// that axis, the
 /// destination's capacity; on a Time axis that varies, an extent within its range; on every
 /// other axis the template's. A call of another rank fits none.
 size_t call_extents(const TensorInfo& slot,
@@ -155,8 +156,8 @@ public:
     /// axis that varies, the range of its extent); that failure path allocates, taking a call does
     /// not. (The slot's binding to the engine's tensor is load's; this is the call's memory.) A
     /// data-dependent output's descriptor carries the engine's rank and order, the record's (it
-    /// takes the produced extent back, deliver), and is refused the same way, naming the rank,
-    /// where it does not.
+    /// takes the produced extent back, deliver_data_dependent), and is refused the same way,
+    /// naming the rank, where it does not.
     Memory memory_of(const anira_tensor& call);
 
     /// Delivers what the runtime produced on a data-dependent output (D4): `produced`, the
@@ -169,10 +170,9 @@ public:
     /// memory, packed in the produced shape, the rest of it untouched, and the produced extent
     /// into `descriptor`'s shape on that axis, where the caller reads it (explicit row-major
     /// strides are rewritten for the produced shape, so the descriptor describes the front
-    /// block): the descriptor is in/out (Executor::process). Per slot: an adapter delivers its
-    /// data-dependent outputs one after the other, so a refusal of a later one leaves an earlier
-    /// one delivered, in a call that fails all the same. Returns the bytes copied. A slot without
-    /// a data-dependent axis is anira::StatusError(ANIRA_ERROR_INTERNAL).
+    /// block): the descriptor is in/out (Executor::process). A refusal fails the call: what the
+    /// call's other outputs hold then is not the caller's to read. Returns the bytes copied. A
+    /// slot without a data-dependent axis is anira::StatusError(ANIRA_ERROR_INTERNAL).
     size_t deliver_data_dependent(const Memory& memory,
                                   std::span<const int64_t> produced,
                                   const void* data,
@@ -306,6 +306,10 @@ struct Model {
     /// Whether a call may carry another Time extent than the template's on any tensor of
     /// either side (TensorInfo::time_varies): a load whose calls vary in length.
     bool time_varies() const noexcept;
+
+    /// Whether output slot `slot` has an axis whose extent the model decides
+    /// (TensorInfo::data_dependent_axis); false for a slot the record does not have.
+    bool output_is_data_dependent(size_t slot) const noexcept;
 };
 
 /// The warm-up of a built-in adapter's executor over scratch of its own (warm_up_scratch: zeros
@@ -629,6 +633,9 @@ public:
     /// provider's class where it is worse, the provider's movers with ANIRA_MOVER_ANIRA, and
     /// `reason` (static or owned by the loaded model).
     static SlotEdge copied_by_adapter(SlotEdge provider, const char* reason) noexcept;
+    /// The reason of such a slot, which the loaded model keeps: `own`, and the provider's beside
+    /// it where the provider moves the slot too (its upload or readback off the host path).
+    static std::string copy_reason(std::string own, const SlotEdge& provider);
     /// The edge of a slot bound in place on the record's provider in one direction (`is_input`:
     /// an input, else an output), the provider rule (provider_rule) for that direction over the
     /// record's device memory, both directions' kept from the load (no allocation per call):

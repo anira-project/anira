@@ -1267,7 +1267,12 @@ TEST(Adapter, ACallSlotDeliversADataDependentOutputWithinItsCapacity) {
         static_cast<void>(slot.memory_of(descriptor));
         ADD_FAILURE() << "a descriptor of another rank was taken";
     } catch (const anira::StatusError& error) {
-        EXPECT_EQ(error.status(), ANIRA_ERROR_INVALID_ARGUMENT) << error.what();
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_INVALID_ARGUMENT) << message;
+        EXPECT_NE(message.find("test: output slot 0 has a data-dependent axis, so its descriptor "
+                               "carries the engine's rank (2), not 1"),
+                  std::string::npos)
+            << message;
     }
     const std::array<int64_t, 2> capacity{1, 4};
     anira_tensor_init_host(&descriptor, memory.data(), ANIRA_DTYPE_I64, 2, capacity.data());
@@ -1343,9 +1348,9 @@ TEST(Adapter, ADataDependentSlotNamesTheShapeItRefuses) {
         const std::string message = error.what();
         EXPECT_EQ(error.status(), ANIRA_ERROR_INVALID_ARGUMENT) << message;
         EXPECT_NE(message.find("test: output slot 2 carries [2, 4], which its extents [16, -2] do "
-                               "not give: the data-dependent axis 1 takes any capacity above 0, "
-                               "every other axis the template's extent (the Time axis 0 from 4 "
-                               "to 16)"),
+                               "not give for any Time extent (axis 0) from 4 to 16: the "
+                               "data-dependent axis 1 takes any capacity above 0, every other "
+                               "axis the template's extent"),
                   std::string::npos)
             << message;
     }
@@ -1368,6 +1373,13 @@ TEST(Adapter, ASlotTheAdapterCopiesKeepsTheProvidersMove) {
     EXPECT_EQ(device.m_moved_by,
               static_cast<uint32_t>(ANIRA_MOVER_ENGINE) | static_cast<uint32_t>(ANIRA_MOVER_ANIRA));
     EXPECT_STREQ(device.m_reason, "copied; readback");
+    // The reason a loaded model keeps for it: its own, the provider's beside it where it has one.
+    EXPECT_EQ(anira::engine::Loaded::copy_reason("copied", SlotEdge{}), "copied");
+    EXPECT_EQ(anira::engine::Loaded::copy_reason("copied",
+                                                 SlotEdge{.m_class = ANIRA_EDGE_DEDICATED_TRANSFER,
+                                                          .m_moved_by = ANIRA_MOVER_ENGINE,
+                                                          .m_reason = "readback"}),
+              "copied; readback");
 }
 
 // The produced tensor lands packed at the front of the memory when the data-dependent axis is not

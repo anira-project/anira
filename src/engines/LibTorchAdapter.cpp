@@ -226,8 +226,10 @@ private:
     /// throws StatusError(ANIRA_ERROR_ENGINE) when the result has no such tensor.
     at::Tensor result_of(const c10::IValue& result, size_t slot) const;
     /// Copies every result tensor into its output descriptor's memory, after checking its
-    /// dtype against the record and its element count against the descriptor's at the extents
-    /// it carries; throws StatusError.
+    /// dtype against the record: an output whose extent the model decides into the front of the
+    /// destination, up to its capacity (CallSlot::deliver_data_dependent; dropped in the
+    /// warm-up), every other one after checking its element count against the descriptor's at
+    /// the extents it carries; throws StatusError.
     void deliver(const c10::IValue& result, const anira_engine_ctx& ctx);
     /// The warm-up's runs: what an output whose extent the model decides makes is dropped (its
     /// scratch has no capacity).
@@ -567,8 +569,7 @@ public:
     /// the front of the destination.
     SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
         if (is_input) { return SlotEdge{}; }
-        const bool data_dependent = slot < model().m_outputs.size() &&
-                                    model().m_outputs[slot].data_dependent_axis().has_value();
+        const bool data_dependent = model().output_is_data_dependent(slot);
         return SlotEdge{.m_class = ANIRA_EDGE_COPY,
                         .m_moved_by = ANIRA_MOVER_ANIRA,
                         .m_reason = data_dependent

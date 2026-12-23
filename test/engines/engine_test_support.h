@@ -692,7 +692,9 @@ inline void expect_a_data_dependent_output_fills_the_front_of_its_capacity(
     EXPECT_EQ(call.extent, ZeroPositionsCall::k_capacity) << "the descriptor's extent kept";
     EXPECT_EQ(session.own()->copies_out(), copies) << "nothing copied";
     call.expect_front({});
+#ifdef ENABLE_LOGGING
     EXPECT_TRUE(collector.wait_for("past the destination's capacity of 8 (it needs 9)"));
+#endif
 }
 
 /// A record of the double variant on `engine` whose output is data-dependent on its Time axis

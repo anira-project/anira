@@ -347,15 +347,15 @@ public:
     /// (call_extents: a Time extent up to the template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME):
     /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
     /// ANIRA_ERROR_ENGINE for a failing run, ANIRA_ERROR_CAPACITY for an output whose extent the
-    /// model decides past its destination's capacity (CallSlot::deliver).
+    /// model decides past its destination's capacity (CallSlot::deliver_data_dependent).
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
 private:
     /// Binds every descriptor of the context and runs; throws StatusError for a descriptor
     /// it cannot bind and Ort::Exception for a failing run. An output whose extent the model
     /// decides (D4) is not bound: the runtime allocates it, and its produced elements are
-    /// delivered into the descriptor's memory after the run (CallSlot::deliver), or, in the
-    /// warm-up, discarded.
+    /// delivered into the descriptor's memory after the run
+    /// (CallSlot::deliver_data_dependent), or, in the warm-up, discarded.
     void run(const anira_engine_ctx& ctx);
 
     Ort::MemoryInfo m_memory_info;
@@ -374,9 +374,10 @@ private:
     std::vector<Ort::Value> m_inputs;   ///< per input slot, created over the descriptor per call
     std::vector<Ort::Value> m_outputs;  ///< per output slot, likewise
     /// Per output slot: the call's memory of an output whose extent the model decides (the
-    /// runtime allocates it), delivered into after the run, and the extents the runtime made.
+    /// runtime allocates it), delivered into after the run, and the extents the runtime made:
+    /// one more than a record's rank can be, so a result of a higher rank reads as one.
     std::vector<CallSlot::Memory> m_output_memory;
-    std::array<int64_t, ANIRA_MAX_RANK> m_produced{};
+    std::array<int64_t, ANIRA_MAX_RANK + 1> m_produced{};
     bool m_discarding = false;  ///< the warm-up's runs: what a data-dependent output makes is
                                 ///< dropped
 };
@@ -495,9 +496,10 @@ void Instance::run(const anira_engine_ctx& ctx) {
     // What the runtime produced on each such output, into the front of its descriptor's memory.
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
         if (!m_output_slots[slot].record().data_dependent_axis().has_value()) { continue; }
-        // The element type is the graph's, checked against the record at load. The rank too (at
-        // most ANIRA_MAX_RANK, the record's): the array holds it, and the C API reads the
-        // extents without a vector (the C++ GetDimensions is deprecated).
+        // The element type is the graph's, checked against the record at load. The rank is
+        // what the run made: the C API reads its extents without a vector (the C++
+        // GetDimensions is deprecated), at most one past a record's rank, so a result of
+        // another rank, a higher one too, is refused by the delivery (ANIRA_ERROR_ENGINE).
         const Ort::TensorTypeAndShapeInfo info = m_outputs[slot].GetTensorTypeAndShapeInfo();
         const size_t rank = (std::min)(info.GetDimensionsCount(), m_produced.size());
         Ort::ThrowOnError(Ort::GetApi().GetDimensions(info, m_produced.data(), rank));
@@ -592,10 +594,7 @@ public:
     /// the worse class off the host path.
     SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
         const SlotEdge edge = provider_edge(is_input);
-        if (is_input || slot >= model().m_outputs.size() ||
-            !model().m_outputs[slot].data_dependent_axis().has_value()) {
-            return edge;
-        }
+        if (is_input || !model().output_is_data_dependent(slot)) { return edge; }
         return copied_by_adapter(edge, m_data_dependent_reason.c_str());
     }
 
@@ -637,14 +636,10 @@ protected:
                                       "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
         // The copy's reason, and off the host path the provider's beside it (its readback).
-        m_data_dependent_reason =
+        m_data_dependent_reason = copy_reason(
             "onnxruntime: the model decides the output's extent, so the runtime allocates it and "
-            "the adapter copies the produced elements into the front of the destination";
-        const SlotEdge device = provider_edge(false);
-        if (device.m_reason != nullptr) {
-            m_data_dependent_reason += "; ";
-            m_data_dependent_reason += device.m_reason;
-        }
+            "the adapter copies the produced elements into the front of the destination",
+            provider_edge(false));
         set_bindings(bindings_of(m_input_bindings, m_output_bindings));
         adopt(std::move(probe));
     }
