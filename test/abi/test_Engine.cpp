@@ -4322,6 +4322,31 @@ TEST(AbiEngine, AnAddedFlexibleVariantNeedsAnEngineWithPerCallLengths) {
     EXPECT_EQ(rig.add_variant(pass_through_model({k_per_call_id})), ANIRA_OK) << rig.m_message;
 }
 
+// An add under the default set drops the plan without per-call lengths, as a prepare does, and
+// keeps the rest; beside an inline stream (the execution the prepare resolved) a named candidate
+// without the real-time promise is refused (D33).
+TEST(AbiEngine, AnAddDropsOrRefusesThePlansAFlexibleVariantCannotRunOn) {
+    PassThroughRig defaults(pass_through_model({k_per_call_id}), {});
+    ASSERT_NE(defaults.m_handler, nullptr);
+    ASSERT_EQ(defaults.prepare(explicit_contract(64)), ANIRA_OK) << defaults.m_message;
+    EXPECT_EQ(defaults.add_variant(pass_through_model({k_fixed_length_id, k_per_call_id})),
+              ANIRA_OK)
+        << defaults.m_message;
+    EXPECT_EQ(defaults.plans(), (std::vector<std::string>{k_per_call_id, k_per_call_id}));
+
+    PassThroughRig inline_stream(pass_through_model({k_realtime_id}),
+                                 custom_candidates({k_realtime_id, k_per_call_id}));
+    ASSERT_NE(inline_stream.m_handler, nullptr);
+    ASSERT_EQ(inline_stream.prepare(contract_64(ANIRA_EXECUTION_INLINE, 0.001)), ANIRA_OK)
+        << inline_stream.m_message;
+    EXPECT_EQ(inline_stream.add_variant(pass_through_model({k_per_call_id})),
+              ANIRA_ERROR_NOT_SUPPORTED);
+    expect_contains(inline_stream.m_message,
+                    "models[0] on test.per_call runs on an engine that does not promise to run a "
+                    "new length without allocating (ANIRA_ENGINE_FLAG_REALTIME_SAFE), which "
+                    "execution inline needs");
+}
+
 // Inline and hybrid execution run a flexible window's lengths on the driver thread, so their
 // plans need the real-time promise beside the per-call lengths (D33): a forced inline or hybrid
 // refuses an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, naming it; worker execution needs
@@ -4395,7 +4420,7 @@ TEST(AbiEngine, UnderInlineEveryCallOfAFlexibleWindowFitsItsPeriod) {
 
 // The rule holds for a variant added beside an inline stream: the add measures its plans, and a
 // slower variant whose calls cannot fit their period is refused, naming the block, while the
-// handler keeps the variant it had.
+// handler keeps the variant it had, beside a forced inline and beside the inline auto chose.
 TEST(AbiEngine, AnAddedFlexibleVariantUnderInlineFitsItsPeriodToo) {
     ASSERT_TRUE(anira_test::fresh_core());
     PassThroughRig rig(pass_through_model({k_realtime_id}),
@@ -4416,6 +4441,17 @@ TEST(AbiEngine, AnAddedFlexibleVariantUnderInlineFitsItsPeriodToo) {
                     "(test.slow_realtime_per_call): a call of the host block of 64 samples of the "
                     "anchor completes up to");
     EXPECT_EQ(rig.plans(), (std::vector<std::string>{k_realtime_id})) << "the add left nothing";
+
+    // The same beside the inline auto chose: an add keeps the execution, so it cannot run the slow
+    // variant as worker, and refuses it as well.
+    PassThroughRig chosen(pass_through_model({k_realtime_id}),
+                          custom_candidates({k_realtime_id, k_slow_id}));
+    ASSERT_NE(chosen.m_handler, nullptr);
+    measured.hard_execution(ANIRA_EXECUTION_AUTO);
+    ASSERT_EQ(chosen.prepare(measured), ANIRA_OK) << chosen.m_message;
+    ASSERT_EQ(anira_handler_get_execution(chosen.m_handler), ANIRA_EXECUTION_INLINE);
+    EXPECT_EQ(chosen.add_variant(pass_through_model({k_slow_id})), ANIRA_ERROR_NOT_SUPPORTED);
+    expect_contains(chosen.m_message, "anira_handler_add_variant: execution inline: plan 1");
 }
 
 // A status other than ANIRA_OK from process fails the chunk as an engine failure: the block

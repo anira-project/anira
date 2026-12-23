@@ -1960,23 +1960,25 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
 #endif
 }
 
-// Under an inline execution the host asked for (ANIRA_EXECUTION_INLINE, or a hybrid one that
-// resolved to inline), a model with a flexible window runs every call's inferences inside that
-// call's period (D22): a plan whose inferences a call of some block of the contract's grid
-// completes take that period or more (an inline load of 1 or above: the block
-// LatencyCalculator::worst_inline_block names) is refused, ANIRA_ERROR_NOT_SUPPORTED naming the
-// plan, the block, its inferences and their time; worker execution counts what the calls wait in
-// its latency. Auto never comes here (it builds inline only below the driver ratio), and a model of
-// fixed windows keeps its verdict (not real-time) as before. `subject` begins the message (the
-// entry), `rows` are the plan rows with the figures the verdicts read, the first of them the
-// table's plan `first`, `form` and `hard` the stream's form and the resolved Hard half. A prepare
-// checks its rows after its pass, an add the rows it adds after its own.
+// Under an inline execution (`hard` resolved: ANIRA_EXECUTION_INLINE, forced, a hybrid one that
+// resolved to inline, or the one auto chose at the prepare an add keeps), a model with a flexible
+// window runs every call's inferences inside that call's period (D22): a plan whose inferences a
+// call of some block of the contract's grid completes take that period or more (an inline load of
+// 1 or above: the block LatencyCalculator::worst_inline_block names) is refused,
+// ANIRA_ERROR_NOT_SUPPORTED naming the plan, the block, its inferences and their time; worker
+// execution counts what the calls wait in its latency. Nothing under another execution, and a
+// model of fixed windows keeps its verdict (not real-time) as before. `subject` begins the message
+// (the entry), `rows` are the plan rows with the figures the verdicts read, the first of them the
+// table's plan `first`, `form` the stream's form. A prepare checks its rows after its pass, except
+// in auto's own inline build, which stands only below the driver ratio and is built again as
+// worker otherwise; an add checks the rows it adds after its own pass.
 void refuse_unfit_inline_calls(const char* subject,
                                const anira_handler& handler,
                                const std::vector<anira::capi::Plan>& rows,
                                size_t first,
                                const anira::capi::Derived& form,
                                const anira::capi::HardContract& hard) {
+    if (hard.m_execution != ANIRA_EXECUTION_INLINE) { return; }
     const anira_model_config& model =
         handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()];
     const std::optional<anira::capi::FlexibleWindow> flexible =
@@ -3748,9 +3750,9 @@ BuildOutcome build_handler(anira_handler& handler,
         zero_state_ports(handler);
     }
 
-    // A forced inline over a flexible window: every call fits its period, or the prepare fails.
-    if (prepared_hard.m_execution == ANIRA_EXECUTION_INLINE &&
-        prepared_hard.m_requested_execution != ANIRA_EXECUTION_AUTO) {
+    // Inline over a flexible window: every call fits its period, or the prepare fails (auto's
+    // own inline build checks its plans against the driver ratio below instead).
+    if (!auto_inline) {
         refuse_unfit_inline_calls("contract", handler, handler.m_plans, 0, prepared, prepared_hard);
     }
 
@@ -4458,17 +4460,14 @@ size_t add_variant_live(anira_handler& handler, const anira_model_config& added)
         }
     }
 
-    // A forced inline over a flexible window: every call of an added plan fits its period too, as
-    // the prepare's plans do.
-    if (hard.m_execution == ANIRA_EXECUTION_INLINE &&
-        hard.m_requested_execution != ANIRA_EXECUTION_AUTO) {
-        refuse_unfit_inline_calls("anira_handler_add_variant",
-                                  handler,
-                                  plans,
-                                  first_index,
-                                  handler.m_derived,
-                                  hard);
-    }
+    // Inline over a flexible window, forced or auto's: every call of an added plan fits its
+    // period too (an add never resolves the execution again, so it cannot fall back to worker).
+    refuse_unfit_inline_calls("anira_handler_add_variant",
+                              handler,
+                              plans,
+                              first_index,
+                              handler.m_derived,
+                              hard);
 
     warn_added_latency(handler, live, variant);
     log_added_plans(handler, live, plans, figures.m_measurements, first_index);
