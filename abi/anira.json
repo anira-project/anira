@@ -1547,6 +1547,53 @@
         },
         {
           "kind": "enum",
+          "name": "anira_thread_priority",
+          "terminator": "ANIRA_THREAD_PRIORITY_FORCE32",
+          "doc": "A thread group's portable OS level (anira_thread_policy.priority), tanh-lib's ladder: what each level sets on Linux and Android, on Apple platforms and on Windows is the troubleshooting page's table. The levels are ordered from BACKGROUND up to REALTIME; the realtime group's level stays strictly above the normal group's.",
+          "values": [
+            {
+              "name": "ANIRA_THREAD_PRIORITY_AUTO",
+              "value": 0,
+              "doc": "The group's default: REALTIME for the realtime threads, NORMAL for the normal threads."
+            },
+            {
+              "name": "ANIRA_THREAD_PRIORITY_BACKGROUND",
+              "value": 1,
+              "doc": "SCHED_IDLE (where refused: SCHED_OTHER at nice 19), the background QoS class, Windows' background mode."
+            },
+            {
+              "name": "ANIRA_THREAD_PRIORITY_LOW",
+              "value": 2,
+              "doc": "SCHED_OTHER at nice 10, the utility QoS class, BELOW_NORMAL."
+            },
+            {
+              "name": "ANIRA_THREAD_PRIORITY_NORMAL",
+              "value": 3,
+              "doc": "SCHED_OTHER at nice 0, set explicitly (a thread created from a SCHED_FIFO thread would inherit it otherwise), the default QoS class, NORMAL. The normal threads' AUTO."
+            },
+            {
+              "name": "ANIRA_THREAD_PRIORITY_HIGH",
+              "value": 4,
+              "doc": "SCHED_OTHER at nice -5, the user-initiated QoS class, ABOVE_NORMAL."
+            },
+            {
+              "name": "ANIRA_THREAD_PRIORITY_VERY_HIGH",
+              "value": 5,
+              "doc": "SCHED_OTHER at nice -10, the user-interactive QoS class, HIGHEST: also where a refused REALTIME runs."
+            },
+            {
+              "name": "ANIRA_THREAD_PRIORITY_REALTIME",
+              "value": 6,
+              "doc": "SCHED_FIFO at linux_fifo_priority (4 by default: below JACK2's clients at 5, above every thread that is not real-time), Apple's time-constraint policy, TIME_CRITICAL. The realtime threads' AUTO. A system that refuses it (Linux without rtprio rights) runs the thread at VERY_HIGH, with a Warning."
+            },
+            {
+              "name": "ANIRA_THREAD_PRIORITY_FORCE32",
+              "value": "0x7fffffff"
+            }
+          ]
+        },
+        {
+          "kind": "enum",
           "name": "anira_log_level",
           "terminator": "ANIRA_LOG_LEVEL_FORCE32",
           "doc": "Log severity; the four v2 levels, numerically as the engines count them.",
@@ -1728,6 +1775,12 @@
           "name": "ANIRA_THREADS_SHARED",
           "value": "0xfffffffeu",
           "doc": "A thread group's count: the group has no threads of its own, and its work runs on the other group's threads at that group's OS class, REALTIME work first. At most one group is SHARED, and a SHARED group takes no idle wait (anira_context_create and the context file refuse both with ANIRA_ERROR_CONFIG). A realtime SHARED suits a host that may not hold real-time threads (a container without the right to them, an offline tool): every Hard handler's work then runs on the normal threads, which the kernel schedules as any other thread, so a Hard prepare logs a Warning (the latency is sized with the pickup margin of the normal threads' idle wait, which counts an idle thread that wakes at once). A normal SHARED saves threads (the normal group's default on WebAssembly) and runs NORMAL work on the realtime threads, at the real-time OS class."
+        },
+        {
+          "kind": "define",
+          "name": "ANIRA_NICE_AUTO",
+          "value": "0x7fffffff",
+          "doc": "anira_thread_policy.linux_nice left to the level: outside -20 to 19, since nice 0 is a value of its own. ANIRA_THREAD_POLICY_INIT holds it."
         },
         {
           "kind": "define",
@@ -4704,6 +4757,65 @@
           "doc": "Destroys a contract; NULL-safe."
         },
         {
+          "kind": "struct",
+          "name": "anira_thread_policy",
+          "tier": 2,
+          "padding_free": true,
+          "doc": "A thread group's OS policy (anira_context_config_set_realtime_thread_policy, anira_context_config_set_normal_thread_policy; the context file's \"realtime_thread_policy\" and \"normal_thread_policy\"): a portable level and the Linux and Apple fields that refine it, every field AUTO by default. AUTO gives the realtime threads REALTIME (SCHED_FIFO 4 on Linux, VERY_HIGH at nice -10 where refused; on Apple platforms 7.5 ms of computation within 15 ms, until anira derives them from the prepared sessions) and the normal threads NORMAL. anira_context_create and the context file refuse with ANIRA_ERROR_CONFIG, naming the field, the same on every platform: a value out of its range, a field the level does not read (the REALTIME fields on another level, apple_relative_priority on REALTIME), a realtime level not strictly above the normal level (when both groups have threads of their own), and a policy that is not all AUTO on a group set to ANIRA_THREADS_SHARED. Applied by each thread of the group, anira's and a host thread anira_inference_thread_start starts; a loop on the host's own thread keeps the host's scheduling. A level the system refuses is tanh-lib's Warning, and the prepare's Info record names what the threads got. Without effect on WebAssembly (a Wasm Worker has no OS priority). Tier 2, struct_size first, read within it.",
+          "fields": [
+            {
+              "name": "struct_size",
+              "type": "uint32_t",
+              "doc": "sizeof(anira_thread_policy) of the caller's header."
+            },
+            {
+              "name": "priority",
+              "type": "uint32_t",
+              "doc": "anira_thread_priority; ANIRA_THREAD_PRIORITY_AUTO for the group's default."
+            },
+            {
+              "name": "linux_fifo_priority",
+              "type": "int32_t",
+              "doc": "Linux and Android, REALTIME only: the SCHED_FIFO priority, 1 to 99; 0 for the default, 4. Another level refuses a value other than 0."
+            },
+            {
+              "name": "linux_nice",
+              "type": "int32_t",
+              "doc": "Linux and Android: the nice of the level, -20 to 19, read by every level (REALTIME's and BACKGROUND's as their fallback's); ANIRA_NICE_AUTO for the level's own (VERY_HIGH -10, HIGH -5, NORMAL 0, LOW 10, BACKGROUND 19)."
+            },
+            {
+              "name": "apple_computation_ms",
+              "type": "double",
+              "doc": "Apple platforms, REALTIME only: the time-constraint policy's computation, 0.05 to 50 ms; 0 for anira's, 7.5 ms (until #255 derives it from the prepared sessions). An expert setting: it holds for every session the group runs, so a computation shorter than one job brings back the waits it exists to avoid."
+            },
+            {
+              "name": "apple_constraint_ms",
+              "type": "double",
+              "doc": "Apple platforms, REALTIME only: the constraint, at least the computation; 0 for anira's, 15 ms."
+            },
+            {
+              "name": "apple_period_ms",
+              "type": "double",
+              "doc": "Apple platforms, REALTIME only: the period, 0 or more; 0, the default, is aperiodic (the threads serve every session, whatever its hop)."
+            },
+            {
+              "name": "apple_relative_priority",
+              "type": "int32_t",
+              "doc": "Apple platforms, the levels below REALTIME: the QoS relative priority, -15 to 0; REALTIME refuses a value other than 0."
+            },
+            {
+              "name": "reserved",
+              "type": "uint32_t",
+              "doc": "Zero. Keeps the record free of tail padding: a setter copies within struct_size."
+            }
+          ],
+          "init": {
+            "name": "ANIRA_THREAD_POLICY_INIT",
+            "value": "sizeof(anira_thread_policy), ANIRA_THREAD_PRIORITY_AUTO, 0, ANIRA_NICE_AUTO, 0.0, 0.0, 0.0, 0, 0u",
+            "doc": "Every field AUTO: the group's default."
+          }
+        },
+        {
           "kind": "function",
           "name": "anira_context_config_create",
           "returns": "anira_status",
@@ -4812,6 +4924,50 @@
           "since": "0.5",
           "doc": "How an idle normal thread waits for work, anira's and a host thread's that serves NORMAL work alone (anira_inference_thread_create), and under a realtime ANIRA_THREADS_SHARED every host thread's, since the normal threads then run the REALTIME work. Its own setting beside the realtime threads', since a submit may run on an audio thread: a host that keeps that thread out of the kernel chooses SPIN_BACKOFF for both groups. On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning. anira_context_create refuses it on a normal group set to ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits. Under the normal threads' ANIRA_THREADS_AUTO on WebAssembly, SHARED there, it is accepted and without effect, so one context file serves both targets.",
           "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown wait strategy."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_set_realtime_thread_policy",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "const anira_thread_policy*",
+              "name": "policy",
+              "doc": "The policy, read within its struct_size and copied; NULL for every field AUTO."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The realtime threads' OS policy (anira_thread_policy), by default REALTIME: SCHED_FIFO 4 on Linux and Android (below JACK2's clients at 5, above every thread that is not real-time; where the user has no rtprio rights, VERY_HIGH at nice -10 with a Warning), Apple's time-constraint policy at 7.5 ms within 15 ms, Windows' TIME_CRITICAL. No SCHED_FIFO priority serves a host whose audio thread is SCHED_OTHER (a JUCE standalone on ALSA): a level below REALTIME, or the realtime threads ANIRA_THREADS_SHARED, suits it (the troubleshooting page's ordering rule). The setter checks nothing but the record's size: anira_context_create refuses what anira_thread_policy says.",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below the record's fields."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_set_normal_thread_policy",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "const anira_thread_policy*",
+              "name": "policy",
+              "doc": "The policy, read within its struct_size and copied; NULL for every field AUTO."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The normal threads' OS policy (anira_thread_policy), by default NORMAL: SCHED_OTHER at nice 0, the default QoS class, Windows' NORMAL. Its level stays below the realtime threads' (anira_context_create refuses it otherwise). Accepted and without effect where the normal threads are SHARED by their ANIRA_THREADS_AUTO (WebAssembly); refused for a normal group set to ANIRA_THREADS_SHARED, as its idle wait is.",
+          "return_doc": "ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below the record's fields."
         },
         {
           "kind": "function",
@@ -7292,6 +7448,50 @@
           "since": "0.5",
           "doc": "How the normal threads wait for work, as anira_context_config_set_normal_idle_wait (or a context file's \"normal_idle_wait\") stored it.",
           "return_doc": "The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_realtime_thread_policy",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "anira_thread_policy*",
+              "name": "out",
+              "doc": "Receives the policy as stored, every field AUTO when never set, written within its struct_size (set it before the call), which it keeps."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The realtime threads' policy as anira_context_config_set_realtime_thread_policy (or a context file's \"realtime_thread_policy\") stored it, unresolved: an AUTO field reads back as AUTO.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size below the record's fields."
+        },
+        {
+          "kind": "function",
+          "name": "anira_context_config_normal_thread_policy",
+          "returns": "anira_status",
+          "params": [
+            {
+              "type": "const anira_context_config*",
+              "name": "config",
+              "doc": "The config."
+            },
+            {
+              "type": "anira_thread_policy*",
+              "name": "out",
+              "doc": "Receives the policy as stored, every field AUTO when never set, written within its struct_size (set it before the call), which it keeps."
+            }
+          ],
+          "thread": "main-thread",
+          "status": "promised",
+          "since": "0.5",
+          "doc": "The normal threads' policy as anira_context_config_set_normal_thread_policy (or a context file's \"normal_thread_policy\") stored it, unresolved.",
+          "return_doc": "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size below the record's fields."
         },
         {
           "kind": "function",
@@ -11098,7 +11298,7 @@
           "thread": "any-thread, blocking",
           "status": "promised",
           "since": "0.2",
-          "doc": "anira_handler_process that waits for the block's inference, by the host's timeout instead of the driver_ratio; an inline handler's (ANIRA_EXECUTION_INLINE) runs the call's inferences itself and waits for nothing, with or without an inference thread, as its ANIRA_NONBLOCKING entry does. A hybrid handler's (ANIRA_EXECUTION_HYBRID) runs its share itself and waits by the timeout, by the rules below, for the chunks the inference threads took; it is not refused for want of an inference thread (its call is inline's work then), only when a chunk an inference thread holds finds none inside its loop. A finite timeout counts from the start of the call and waits only until the call's block is deliverable, at most to the timeout: every requested Streamed output's ring holds the block, and the late samples of a missed block before it, which the call discards first. Later inferences in flight are not waited for: one done by the time the block is ready is collected by this call, one not done yet by a later call, and a Static output it captures arrives with the call that collects it. A call that requests no Streamed output (a _multi form that pops nothing, a model without a Streamed output) waits until the inferences it submitted itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this call's included. Each inference is waited for on its completion word by the contract's driver_wait (anira_contract_hard_set_driver_wait): the backoff schedule's immediate and paused looks and then asleep on its semaphore under ANIRA_WAIT_BLOCKING, the native default, or polling the word with a backoff whose every sleep ends at the deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an inference thread inside its loop (anira_inference_thread_run_loop, or the core's pool) the call does what the ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread leaving during a wait is noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from the driver thread only if the host accepts a wait there; on WebAssembly every wait spins. Whatever thread calls it is the handler's driver thread for the length of the call, the wait included: a _wait twin never overlaps another driver-thread entry or _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).",
+          "doc": "anira_handler_process that waits for the block's inference, by the host's timeout instead of the driver_ratio; an inline handler's (ANIRA_EXECUTION_INLINE) runs the call's inferences itself and waits for nothing, with or without an inference thread, as its ANIRA_NONBLOCKING entry does. A hybrid handler's (ANIRA_EXECUTION_HYBRID) runs its share itself and waits by the timeout, by the rules below, for the chunks the inference threads took; it is not refused for want of an inference thread (its call is inline's work then), only when a chunk an inference thread holds finds none inside its loop. A finite timeout counts from the start of the call and waits only until the call's block is deliverable, at most to the timeout: every requested Streamed output's ring holds the block, and the late samples of a missed block before it, which the call discards first. Later inferences in flight are not waited for: one done by the time the block is ready is collected by this call, one not done yet by a later call, and a Static output it captures arrives with the call that collects it. A call that requests no Streamed output (a _multi form that pops nothing, a model without a Streamed output) waits until the inferences it submitted itself are collected. ANIRA_WAIT_FOREVER waits for every inference in flight, this call's included. Each inference is waited for on its completion word by the contract's driver_wait (anira_contract_hard_set_driver_wait): the backoff schedule's immediate and paused looks and then asleep on its semaphore under ANIRA_WAIT_BLOCKING, the native default, or polling the word with a backoff whose every sleep ends at the deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an inference thread inside its loop (anira_inference_thread_run_loop, or the context's thread groups) the call does what the ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread leaving during a wait is noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from the driver thread only if the host accepts a wait there; on WebAssembly every wait spins. On an audio thread the wait is a priority inversion by construction: the audio thread waits for an inference only an inference thread, at a lower priority, can complete, and a semaphore or a futex has no owner to inherit the priority, so only the timeout bounds it (the troubleshooting page's ordering rule). Whatever thread calls it is the handler's driver thread for the length of the call, the wait included: a _wait twin never overlaps another driver-thread entry or _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).",
           "return_doc": "As anira_handler_process (ANIRA_MISSED for a block not completed at the timeout), ANIRA_ERROR_INVALID_ARGUMENT for a timeout_ms that is neither 0 or more nor ANIRA_WAIT_FOREVER, or ANIRA_ERROR_INVALID_STATE without an active inference thread."
         },
         {

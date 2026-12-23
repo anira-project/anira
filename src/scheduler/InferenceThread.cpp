@@ -1,5 +1,6 @@
 #include "InferenceThread.h"
 
+#include <anira/abi/config.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/status.h>
 #include <tanh/core/threading/Thread.h>
@@ -9,10 +10,12 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <ratio>
 #include <thread>
 #include <utility>
 
+#include "../capi/thread_policy.h"
 #include "../engines/Adapter.h"
 #include "../utils/Backoff.h"
 #include "../utils/Logger.h"
@@ -114,26 +117,6 @@ static_assert(sizeof(std::atomic<uint32_t>) == sizeof(int32_t) &&
 // blocking loop's exit-check interval).
 constexpr int64_t k_park_timeout_ns = 5'000'000;
 #endif
-#ifndef __EMSCRIPTEN__
-// The Mach time-constraint policy of a pool thread on Apple platforms
-// (thl::core::RealtimeConstraint; Windows and Linux ignore it). One pool serves every session,
-// whatever its hop and budget, so a thread cannot ask for the cadence of any one of them:
-// - no period: a pool thread has no single cadence;
-// - constraint 15 ms: the budget of a 10 ms hop with half a hop to spare, and later than the
-//   deadline of a host's I/O thread at buffers up to 720 samples at 48 kHz, so a job never
-//   claims more urgency than the audio thread it feeds;
-// - computation 7.5 ms: half the constraint, the least the kernel grants for it (it raises a
-//   smaller request to that), and about one whole job of the two-model chain it was measured
-//   with (2 to 3 ms and 5 to 7 ms per model), so most jobs end inside one real-time quantum.
-// A real-time thread must block regularly or the kernel demotes it (about 1 s without blocking):
-// both wait strategies block between jobs after a few microseconds of spinning (the backoff
-// schedule's 16 immediate and 128 paused looks; utils/Backoff.h), BLOCKING asleep on the job
-// queue's semaphore (detail::spin_then_block, scheduler/JobQueue.h), SPIN_BACKOFF in the sleeps of
-// its last phase (10, 20, 40 and 80 µs, then 100 µs each). A pool whose queue never runs dry,
-// under sustained overload, blocks in neither.
-constexpr double k_realtime_constraint_ms = 15.0;
-constexpr double k_realtime_computation_ms = 7.5;
-#endif
 #ifdef __EMSCRIPTEN__
 // How long stop() waits for a worker inside an engine call to leave the loop before it
 // terminates the worker regardless.
@@ -151,10 +134,12 @@ InferenceThread::InferenceThread(InferenceQueue& next_inference,
                                  anira_wait_strategy wait_strategy,
                                  ThreadGroup group,
                                  uint32_t work_classes,
+                                 const std::optional<anira_thread_policy>& policy,
                                  const detail::BackoffSchedule& backoff)
     : m_next_inference(next_inference)
     , m_wait_strategy(wait_strategy)
     , m_group(group)
+    , m_policy(policy.value_or(capi::resolved_policy(ANIRA_THREAD_POLICY_INIT, group)))
     , m_work_classes(work_classes)
     , m_backoff(backoff) {
     if (takes_queue_work()) { s_num_queue_takers.fetch_add(1, std::memory_order::relaxed); }
@@ -170,26 +155,16 @@ unsigned int InferenceThread::num_queue_takers() noexcept {
 }
 
 #ifndef __EMSCRIPTEN__
-thl::core::RealtimeConstraint InferenceThread::realtime_constraint() noexcept {
-    return {.m_enabled = true,
-            .m_period_ms = 0.0,
-            .m_computation_ms = k_realtime_computation_ms,
-            .m_constraint_ms = k_realtime_constraint_ms};
-}
-
 bool InferenceThread::start() {
-    // The group's name and OS class: a realtime thread at RealTime (on Apple platforms under the
-    // time-constraint policy), a normal thread at Normal.
-    thl::core::ThreadOptions options;
-    options.m_name = thread_name(m_group);
-    if (m_group == ThreadGroup::Realtime) {
-        options.m_priority = thl::core::ThreadPriority::RealTime;
-        options.m_realtime = realtime_constraint();
-    } else {
-        options.m_priority = thl::core::ThreadPriority::Normal;
-    }
+    // The group's name and the policy (a refused level is tanh-lib's Warning, group thl.thread,
+    // from the thread itself); the thread reads back what it got before its loop.
+    const thl::core::ThreadOptions options{.m_policy = capi::to_thread_policy(m_policy),
+                                           .m_name = thread_name(m_group)};
     // False when already running or when the OS refused the thread; the caller decides.
-    if (!m_thread.start(options, [this](const thl::core::Thread&) { run_loop(); })) {
+    if (!m_thread.start(options, [this](const thl::core::Thread&) {
+            m_granted = thl::core::Thread::current_state();
+            run_loop();
+        })) {
         return false;
     }
     // is_running() is set by the start itself, before the thread's body runs. Wait until the

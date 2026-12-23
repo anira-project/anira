@@ -1157,6 +1157,74 @@ ANIRA_API anira_contract_kind ANIRA_CALL anira_contract_get_kind(const anira_con
 ANIRA_API void ANIRA_CALL anira_contract_destroy(anira_contract* contract) ANIRA_NOEXCEPT;
 
 /**
+ * @brief A thread group's OS policy (anira_context_config_set_realtime_thread_policy,
+ * anira_context_config_set_normal_thread_policy; the context file's
+ * "realtime_thread_policy" and "normal_thread_policy"): a portable level and the Linux
+ * and Apple fields that refine it, every field AUTO by default. AUTO gives the realtime
+ * threads REALTIME (SCHED_FIFO 4 on Linux, VERY_HIGH at nice -10 where refused; on Apple
+ * platforms 7.5 ms of computation within 15 ms, until anira derives them from the
+ * prepared sessions) and the normal threads NORMAL. anira_context_create and the context
+ * file refuse with ANIRA_ERROR_CONFIG, naming the field, the same on every platform: a
+ * value out of its range, a field the level does not read (the REALTIME fields on
+ * another level, apple_relative_priority on REALTIME), a realtime level not strictly
+ * above the normal level (when both groups have threads of their own), and a policy that
+ * is not all AUTO on a group set to ANIRA_THREADS_SHARED. Applied by each thread of the
+ * group, anira's and a host thread anira_inference_thread_start starts; a loop on the
+ * host's own thread keeps the host's scheduling. A level the system refuses is
+ * tanh-lib's Warning, and the prepare's Info record names what the threads got. Without
+ * effect on WebAssembly (a Wasm Worker has no OS priority). Tier 2, struct_size first,
+ * read within it.
+ */
+typedef struct anira_thread_policy {
+    uint32_t struct_size;  /**< sizeof(anira_thread_policy) of the caller's header. */
+    /**
+     * anira_thread_priority; ANIRA_THREAD_PRIORITY_AUTO for the group's default.
+     */
+    uint32_t priority;
+    /**
+     * Linux and Android, REALTIME only: the SCHED_FIFO priority, 1 to 99; 0 for the default, 4.
+     * Another level refuses a value other than 0.
+     */
+    int32_t linux_fifo_priority;
+    /**
+     * Linux and Android: the nice of the level, -20 to 19, read by every level (REALTIME's and
+     * BACKGROUND's as their fallback's); ANIRA_NICE_AUTO for the level's own (VERY_HIGH -10,
+     * HIGH -5, NORMAL 0, LOW 10, BACKGROUND 19).
+     */
+    int32_t linux_nice;
+    /**
+     * Apple platforms, REALTIME only: the time-constraint policy's computation, 0.05 to 50 ms;
+     * 0 for anira's, 7.5 ms (until #255 derives it from the prepared sessions). An expert
+     * setting: it holds for every session the group runs, so a computation shorter than one job
+     * brings back the waits it exists to avoid.
+     */
+    double apple_computation_ms;
+    /**
+     * Apple platforms, REALTIME only: the constraint, at least the computation; 0 for anira's,
+     * 15 ms.
+     */
+    double apple_constraint_ms;
+    /**
+     * Apple platforms, REALTIME only: the period, 0 or more; 0, the default, is aperiodic (the
+     * threads serve every session, whatever its hop).
+     */
+    double apple_period_ms;
+    /**
+     * Apple platforms, the levels below REALTIME: the QoS relative priority, -15 to 0; REALTIME
+     * refuses a value other than 0.
+     */
+    int32_t apple_relative_priority;
+    /**
+     * Zero. Keeps the record free of tail padding: a setter copies within struct_size.
+     */
+    uint32_t reserved;
+} anira_thread_policy;
+/**
+ * @brief Every field AUTO: the group's default.
+ */
+#define ANIRA_THREAD_POLICY_INIT ANIRA_INIT(anira_thread_policy, sizeof(anira_thread_policy), ANIRA_THREAD_PRIORITY_AUTO, 0, ANIRA_NICE_AUTO, 0.0, 0.0, 0.0, 0, 0u)
+
+/**
  * @brief Creates a context config with the defaults: ANIRA_THREADS_AUTO realtime and normal
  * threads, each group waiting for work by the platform's default (BLOCKING natively,
  * SPIN_BACKOFF on WebAssembly), log level WARNING, the drain thread every 10 ms, a
@@ -1260,6 +1328,43 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_threads(anira_
  */
 ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anira_context_config* config,
                                                                             anira_wait_strategy wait) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The realtime threads' OS policy (anira_thread_policy), by default REALTIME: SCHED_FIFO
+ * 4 on Linux and Android (below JACK2's clients at 5, above every thread that is not
+ * real-time; where the user has no rtprio rights, VERY_HIGH at nice -10 with a Warning),
+ * Apple's time-constraint policy at 7.5 ms within 15 ms, Windows' TIME_CRITICAL. No
+ * SCHED_FIFO priority serves a host whose audio thread is SCHED_OTHER (a JUCE standalone
+ * on ALSA): a level below REALTIME, or the realtime threads ANIRA_THREADS_SHARED, suits
+ * it (the troubleshooting page's ordering rule). The setter checks nothing but the
+ * record's size: anira_context_create refuses what anira_thread_policy says.
+ * @param config The config.
+ * @param policy The policy, read within its struct_size and copied; NULL for every field AUTO.
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below
+ *         the record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_thread_policy(anira_context_config* config,
+                                                                                  const anira_thread_policy* policy) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads' OS policy (anira_thread_policy), by default NORMAL: SCHED_OTHER at
+ * nice 0, the default QoS class, Windows' NORMAL. Its level stays below the realtime
+ * threads' (anira_context_create refuses it otherwise). Accepted and without effect
+ * where the normal threads are SHARED by their ANIRA_THREADS_AUTO (WebAssembly); refused
+ * for a normal group set to ANIRA_THREADS_SHARED, as its idle wait is.
+ * @param config The config.
+ * @param policy The policy, read within its struct_size and copied; NULL for every field AUTO.
+ * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below
+ *         the record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_thread_policy(anira_context_config* config,
+                                                                                const anira_thread_policy* policy) ANIRA_NOEXCEPT;
 
 /**
  * @brief The runtime log level.
@@ -2869,6 +2974,37 @@ ANIRA_API uint32_t ANIRA_CALL anira_context_config_normal_threads(const anira_co
  */
 ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_normal_idle_wait(const anira_context_config* config)
                                                                                ANIRA_NOEXCEPT;
+
+/**
+ * @brief The realtime threads' policy as anira_context_config_set_realtime_thread_policy (or a
+ * context file's "realtime_thread_policy") stored it, unresolved: an AUTO field reads
+ * back as AUTO.
+ * @param config The config.
+ * @param out Receives the policy as stored, every field AUTO when never set, written within its
+ *        struct_size (set it before the call), which it keeps.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size below the
+ *         record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_realtime_thread_policy(const anira_context_config* config,
+                                                                              anira_thread_policy* out) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The normal threads' policy as anira_context_config_set_normal_thread_policy (or a
+ * context file's "normal_thread_policy") stored it, unresolved.
+ * @param config The config.
+ * @param out Receives the policy as stored, every field AUTO when never set, written within its
+ *        struct_size (set it before the call), which it keeps.
+ * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size below the
+ *         record's fields.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.5
+ */
+ANIRA_API anira_status ANIRA_CALL anira_context_config_normal_thread_policy(const anira_context_config* config,
+                                                                            anira_thread_policy* out) ANIRA_NOEXCEPT;
 
 /**
  * @brief Every log field the config stores, in the record anira_context_config_set_log takes:

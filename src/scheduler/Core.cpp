@@ -1,5 +1,6 @@
 #include "Core.h"
 
+#include <anira/abi/config.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/lifecycle.h>
@@ -49,13 +50,14 @@
 #include <unistd.h>
 #endif
 
-#if defined(__APPLE__)
-#include <tanh/core/threading/Thread.h>  // the pool's time-constraint policy, logged at its start
+#ifndef __EMSCRIPTEN__
+#include <tanh/core/threading/Thread.h>  // what a group's threads got, logged at their start
 #endif
 
 #include "../capi/handles.h"  // IWYU pragma: keep - the body of anira_context_config
 #include "../capi/handles.h"
 #include "../capi/processor.h"
+#include "../capi/thread_policy.h"
 #include "../capi/validate.h"
 #include "../capi/words.h"
 #include "../engines/Adapter.h"
@@ -624,6 +626,60 @@ anira_wait_strategy idle_wait_of(const anira_context_config& config,
     return wait.value_or(capi::k_default_wait);
 }
 
+/// The OS policy a thread that runs `group`'s work applies, resolved: the policy of the group that
+/// serves it (its own, or the other group's when its own is SHARED, as its idle wait).
+anira_thread_policy thread_policy_of(const anira_context_config& shape,
+                                     scheduler::ThreadGroup group) noexcept {
+    const scheduler::ThreadGroup serving = serving_group(shape, group);
+    return capi::resolved_policy(serving == scheduler::ThreadGroup::Realtime
+                                     ? shape.m_realtime_thread_policy
+                                     : shape.m_normal_thread_policy,
+                                 serving);
+}
+
+#ifndef __EMSCRIPTEN__
+/// The Info record of what a group's threads got once they applied their policy (one per group
+/// and start, the prepare's), and the level they asked for when the system refused it.
+void log_threads_granted(scheduler::ThreadGroup group,
+                         const std::vector<const scheduler::InferenceThread*>& started) {
+    if (started.empty()) { return; }
+    // What each thread read back once it applied its policy, the distinct states with their
+    // counts (the threads of a group apply one policy, so normally one state).
+    std::vector<std::pair<std::string, size_t>> states;
+    bool refused = false;
+    const thl::core::ThreadPolicy asked = capi::to_thread_policy(started.front()->policy());
+    for (const scheduler::InferenceThread* thread : started) {
+        // granted() is published by the loop's entry (start() waits for it).
+        if (!thread->is_in_loop() && !thread->has_exited()) { continue; }
+        const thl::core::ThreadState& state = thread->granted();
+        refused = refused || state.m_priority != asked.m_priority;
+        const std::string text = thl::core::to_string(state);
+        const auto known = std::ranges::find_if(
+            states,
+            [&text](const std::pair<std::string, size_t>& entry) { return entry.first == text; });
+        if (known == states.end()) {
+            states.emplace_back(text, 1);
+        } else {
+            ++known->second;
+        }
+    }
+    std::string got;
+    for (const auto& [text, count] : states) {
+        got += got.empty() ? "" : ", ";
+        got += states.size() == 1 ? text : std::to_string(count) + " at " + text;
+    }
+    ANIRA_LOG_INFO(log_group::k_scheduler,
+                   "%s threads: %zu started at %s, under the policy %s%s",
+                   group_word(group),
+                   started.size(),
+                   got.empty() ? "(not read back)" : got.c_str(),
+                   thl::core::to_string(asked).c_str(),
+                   refused ? "; the system refused the level asked for (on Linux and Android the "
+                             "user's rtprio and nice rights: the troubleshooting page)"
+                           : "");
+}
+#endif
+
 /// The threads a config's two counts start, resolved (State::m_context_counts).
 scheduler::GroupSizes counts_of(const anira_context_config& config) noexcept {
     return {.m_realtime = Core::threads_started(config, scheduler::ThreadGroup::Realtime),
@@ -1015,9 +1071,9 @@ void Core::apply_or_compare_config_locked(State& state,
                               context_config.m_em_worker_module.c_str());
         }
 #endif
-        // The groups' shape (which one is SHARED) and their idle waits are process-global: the
-        // first user's stay, as the drain's do. The counts are not compared: a prepare grows a
-        // group to the largest among the live contexts (group_target_locked).
+        // The groups' shape (which one is SHARED), their idle waits and their thread policies are
+        // process-global: the first user's stay, as the drain's do. The counts are not compared: a
+        // prepare grows a group to the largest among the live contexts (group_target_locked).
         for (const scheduler::ThreadGroup group :
              {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
             const bool core_shared = is_shared(state.m_core_config, group);
@@ -1031,8 +1087,10 @@ void Core::apply_or_compare_config_locked(State& state,
                                   group_word(group),
                                   core_shared ? "ANIRA_THREADS_SHARED" : "a group of their own",
                                   core_shared ? "threads of their own" : "ANIRA_THREADS_SHARED");
-            } else if (!core_shared && idle_wait_of(state.m_core_config, group) !=
-                                           idle_wait_of(context_config, group)) {
+                continue;
+            }
+            if (core_shared) { continue; }
+            if (idle_wait_of(state.m_core_config, group) != idle_wait_of(context_config, group)) {
                 ANIRA_LOG_WARNING(log_group::k_core,
                                   "idle wait mismatch: the core's %s threads wait for work by "
                                   "'%s' but a new context or session requested '%s'. The %s "
@@ -1042,6 +1100,21 @@ void Core::apply_or_compare_config_locked(State& state,
                                   group_word(group),
                                   wait_word(idle_wait_of(state.m_core_config, group)),
                                   wait_word(idle_wait_of(context_config, group)),
+                                  group_word(group));
+            }
+            // The policies compare resolved: an AUTO field and the value it stands for are one.
+            if (const std::string fields =
+                    capi::differing_fields(thread_policy_of(state.m_core_config, group),
+                                           thread_policy_of(context_config, group));
+                !fields.empty()) {
+                ANIRA_LOG_WARNING(log_group::k_core,
+                                  "thread policy mismatch: the core's %s threads run under their "
+                                  "first context's policy, but a new context or session asks for "
+                                  "another (%s). The %s threads are process-global, so the first "
+                                  "context's policy stays in effect. Align the thread policies of "
+                                  "every context to silence this warning.",
+                                  group_word(group),
+                                  fields.c_str(),
                                   group_word(group));
             }
         }
@@ -1113,7 +1186,8 @@ void Core::grow_group_locked(State& state, scheduler::ThreadGroup group, size_t 
             state.m_next_inference,
             idle_wait_of(state.m_core_config, group),
             group,
-            work_classes(state.m_core_config, class_of(group))));
+            work_classes(state.m_core_config, class_of(group)),
+            thread_policy_of(state.m_core_config, group)));
 #ifdef __EMSCRIPTEN__
         threads.back()->set_worker_module(state.m_core_config.m_em_worker_module);
 #endif
@@ -2687,25 +2761,15 @@ void Core::start_groups_locked(State& state) {
     // Before a thread can run an inference, so the unload hook can tell an exit (see there).
     if (any_group_threads(state.m_groups)) { watch_process_exit(); }
 #endif
-#if defined(__APPLE__)
-    // What the realtime threads this call starts ask for (a refusal is tanh-lib's Warning, group
-    // thl.thread, from the thread itself); the normal threads take the default QoS class.
-    const auto starting =
-        std::ranges::count_if(state.m_groups.at(index_of(scheduler::ThreadGroup::Realtime)),
-                              [](const std::unique_ptr<scheduler::InferenceThread>& thread) {
-                                  return !thread->is_running();
-                              });
-    if (starting > 0) {
-        const thl::core::RealtimeConstraint realtime =
-            scheduler::InferenceThread::realtime_constraint();
-        ANIRA_LOG_INFO(log_group::k_scheduler,
-                       "starting %lld realtime thread(s) under the Mach time-constraint policy: "
-                       "%.3g ms of computation within %.3g ms, no period",
-                       static_cast<long long>(starting),
-                       realtime.m_computation_ms,
-                       realtime.m_constraint_ms);
+    // The threads this call starts, per group, for the Info record of what they got.
+    std::array<std::vector<const scheduler::InferenceThread*>, 2> starting;
+    for (const scheduler::ThreadGroup group :
+         {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
+        for (const std::unique_ptr<scheduler::InferenceThread>& thread :
+             state.m_groups.at(index_of(group))) {
+            if (!thread->is_running()) { starting.at(index_of(group)).push_back(thread.get()); }
+        }
     }
-#endif
     for (const GroupThreads& group : state.m_groups) {
         for (const std::unique_ptr<scheduler::InferenceThread>& thread : group) {
             // A start without the memory for its thread throws (WebAssembly: the Worker's
@@ -2726,6 +2790,14 @@ void Core::start_groups_locked(State& state) {
             }
         }
     }
+#ifndef __EMSCRIPTEN__
+    for (const scheduler::ThreadGroup group :
+         {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
+        log_threads_granted(group, starting.at(index_of(group)));
+    }
+#else
+    static_cast<void>(starting);  // a Wasm Worker has no OS priority: nothing to report
+#endif
 }
 
 void Core::drain_inference_queue(const std::shared_ptr<SessionElement>& session) {
@@ -2963,19 +3035,25 @@ std::unique_ptr<scheduler::InferenceThread> Core::make_inference_thread(uint32_t
                                              : scheduler::ThreadGroup::Normal;
     anira_wait_strategy wait = capi::k_default_wait;
     uint32_t work = classes;
+    anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
 #ifdef __EMSCRIPTEN__
     std::string worker_module;
 #endif
     {
+        // The idle wait and the OS policy of the group that runs its group's work.
         const std::scoped_lock<detail::LifecycleMutex> lifecycle_lock(state.m_lifecycle_mutex);
         wait = idle_wait_of(state.m_core_config, serving_group(state.m_core_config, group));
         work = work_classes(state.m_core_config, classes);
+        policy = thread_policy_of(state.m_core_config, group);
 #ifdef __EMSCRIPTEN__
         worker_module = state.m_core_config.m_em_worker_module;
 #endif
     }
-    auto thread =
-        std::make_unique<scheduler::InferenceThread>(state.m_next_inference, wait, group, work);
+    auto thread = std::make_unique<scheduler::InferenceThread>(state.m_next_inference,
+                                                               wait,
+                                                               group,
+                                                               work,
+                                                               policy);
 #ifdef __EMSCRIPTEN__
     thread->set_worker_module(std::move(worker_module));
 #endif

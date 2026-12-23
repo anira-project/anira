@@ -902,6 +902,54 @@ typedef enum anira_wait_strategy {
 } anira_wait_strategy;
 
 /**
+ * @brief A thread group's portable OS level (anira_thread_policy.priority), tanh-lib's ladder:
+ * what each level sets on Linux and Android, on Apple platforms and on Windows is the
+ * troubleshooting page's table. The levels are ordered from BACKGROUND up to REALTIME;
+ * the realtime group's level stays strictly above the normal group's.
+ */
+#ifdef __cplusplus
+typedef enum anira_thread_priority : int32_t {
+#else
+typedef enum anira_thread_priority {
+#endif
+    /**
+     * The group's default: REALTIME for the realtime threads, NORMAL for the normal threads.
+     */
+    ANIRA_THREAD_PRIORITY_AUTO = 0,
+    /**
+     * SCHED_IDLE (where refused: SCHED_OTHER at nice 19), the background QoS class, Windows'
+     * background mode.
+     */
+    ANIRA_THREAD_PRIORITY_BACKGROUND = 1,
+    /**
+     * SCHED_OTHER at nice 10, the utility QoS class, BELOW_NORMAL.
+     */
+    ANIRA_THREAD_PRIORITY_LOW = 2,
+    /**
+     * SCHED_OTHER at nice 0, set explicitly (a thread created from a SCHED_FIFO thread would
+     * inherit it otherwise), the default QoS class, NORMAL. The normal threads' AUTO.
+     */
+    ANIRA_THREAD_PRIORITY_NORMAL = 3,
+    /**
+     * SCHED_OTHER at nice -5, the user-initiated QoS class, ABOVE_NORMAL.
+     */
+    ANIRA_THREAD_PRIORITY_HIGH = 4,
+    /**
+     * SCHED_OTHER at nice -10, the user-interactive QoS class, HIGHEST: also where a refused
+     * REALTIME runs.
+     */
+    ANIRA_THREAD_PRIORITY_VERY_HIGH = 5,
+    /**
+     * SCHED_FIFO at linux_fifo_priority (4 by default: below JACK2's clients at 5, above every
+     * thread that is not real-time), Apple's time-constraint policy, TIME_CRITICAL. The
+     * realtime threads' AUTO. A system that refuses it (Linux without rtprio rights) runs the
+     * thread at VERY_HIGH, with a Warning.
+     */
+    ANIRA_THREAD_PRIORITY_REALTIME = 6,
+    ANIRA_THREAD_PRIORITY_FORCE32 = 0x7fffffff
+} anira_thread_priority;
+
+/**
  * @brief Log severity; the four v2 levels, numerically as the engines count them.
  */
 #ifdef __cplusplus
@@ -1080,6 +1128,12 @@ typedef enum anira_memory_kind {
  * runs NORMAL work on the realtime threads, at the real-time OS class.
  */
 #define ANIRA_THREADS_SHARED 0xfffffffeu
+
+/**
+ * @brief anira_thread_policy.linux_nice left to the level: outside -20 to 19, since nice 0 is a
+ * value of its own. ANIRA_THREAD_POLICY_INIT holds it.
+ */
+#define ANIRA_NICE_AUTO 0x7fffffff
 
 /**
  * @brief max_instances sentinel and default: as many shared instances of a stateless model as

@@ -26,6 +26,7 @@
 #include "ext_registry.h"
 #include "handles.h"
 #include "layout.h"
+#include "thread_policy.h"
 #include "words.h"
 
 using anira::capi::report_void_failure;
@@ -234,6 +235,46 @@ std::string thread_groups_refusal(const anira_context_config& config) {
     if (config.m_normal_threads == ANIRA_THREADS_SHARED && config.m_normal_idle_wait.has_value()) {
         return "normal_idle_wait is set for normal_threads ANIRA_THREADS_SHARED: the group has no "
                "thread of its own to wait (the realtime threads' realtime_idle_wait applies)";
+    }
+    // A thread policy as an idle wait: refused for a group the config sets SHARED, accepted and
+    // without effect for the normal threads SHARED by their AUTO (WebAssembly).
+    if (config.m_realtime_threads == ANIRA_THREADS_SHARED &&
+        !is_auto(config.m_realtime_thread_policy)) {
+        return "realtime_thread_policy is set for realtime_threads ANIRA_THREADS_SHARED: the group "
+               "has no thread of its own to take it (the normal threads' normal_thread_policy "
+               "applies)";
+    }
+    if (config.m_normal_threads == ANIRA_THREADS_SHARED &&
+        !is_auto(config.m_normal_thread_policy)) {
+        return "normal_thread_policy is set for normal_threads ANIRA_THREADS_SHARED: the group has "
+               "no thread of its own to take it (the realtime threads' realtime_thread_policy "
+               "applies)";
+    }
+    // Each policy's own ranges, on every platform alike (a context file fails the same
+    // everywhere, whether or not its group has threads there).
+    for (const auto& [group, policy] :
+         {std::pair{anira::scheduler::ThreadGroup::Realtime, &config.m_realtime_thread_policy},
+          std::pair{anira::scheduler::ThreadGroup::Normal, &config.m_normal_thread_policy}}) {
+        if (std::string refusal = thread_policy_refusal(*policy, group); !refusal.empty()) {
+            return refusal;
+        }
+    }
+    // The kernel interrupts background work for realtime work only while the realtime level
+    // stays above the normal level. Checked unless the config sets a group SHARED (then one
+    // group's threads run both), so a context file fails the same on every platform.
+    if (config.m_realtime_threads != ANIRA_THREADS_SHARED &&
+        config.m_normal_threads != ANIRA_THREADS_SHARED) {
+        const anira_thread_priority realtime =
+            resolved_priority(config.m_realtime_thread_policy,
+                              anira::scheduler::ThreadGroup::Realtime);
+        const anira_thread_priority normal =
+            resolved_priority(config.m_normal_thread_policy, anira::scheduler::ThreadGroup::Normal);
+        if (realtime <= normal) {
+            return std::string("realtime_thread_policy.priority ") + priority_word(realtime) +
+                   " is not above normal_thread_policy.priority " + priority_word(normal) +
+                   ": the realtime threads' level must stay strictly above the normal threads' "
+                   "(auto is realtime and normal)";
+        }
     }
     return {};
 }
@@ -725,6 +766,41 @@ anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anira_context_
     }
     config->m_normal_idle_wait = wait;
     return ANIRA_OK;
+}
+
+namespace {
+
+// A thread group's policy, read within the caller's struct_size: NULL is every field AUTO; the
+// ranges are anira_context_create's to refuse (thread_groups_refusal), as the context file's.
+anira_status set_thread_policy(anira_thread_policy& slot, const anira_thread_policy* policy) {
+    anira_thread_policy value = ANIRA_THREAD_POLICY_INIT;
+    if (policy != nullptr) {
+        if (policy->struct_size < anira::capi::k_thread_policy_head) {
+            return ANIRA_ERROR_INVALID_ARGUMENT;
+        }
+        std::memcpy(&value,
+                    policy,
+                    std::min<size_t>(policy->struct_size, sizeof(anira_thread_policy)));
+        value.struct_size = sizeof(anira_thread_policy);
+    }
+    slot = value;
+    return ANIRA_OK;
+}
+
+}  // namespace
+
+anira_status ANIRA_CALL anira_context_config_set_realtime_thread_policy(
+    anira_context_config* config,
+    const anira_thread_policy* policy) ANIRA_NOEXCEPT {
+    if (config == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    return set_thread_policy(config->m_realtime_thread_policy, policy);
+}
+
+anira_status ANIRA_CALL anira_context_config_set_normal_thread_policy(
+    anira_context_config* config,
+    const anira_thread_policy* policy) ANIRA_NOEXCEPT {
+    if (config == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    return set_thread_policy(config->m_normal_thread_policy, policy);
 }
 
 anira_status ANIRA_CALL anira_context_config_set_log_level(anira_context_config* config,
@@ -1762,6 +1838,35 @@ anira_wait_strategy ANIRA_CALL
     anira_context_config_normal_idle_wait(const anira_context_config* config) ANIRA_NOEXCEPT {
     return config == nullptr ? ANIRA_WAIT_STRATEGY_FORCE32
                              : config->m_normal_idle_wait.value_or(anira::capi::k_default_wait);
+}
+
+namespace {
+
+// A thread group's policy as stored, written within the caller's struct_size, which stays.
+anira_status get_thread_policy(const anira_thread_policy& slot, anira_thread_policy* out) {
+    if (out == nullptr || out->struct_size < anira::capi::k_thread_policy_head) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    anira_thread_policy value = slot;
+    value.struct_size = out->struct_size;
+    std::memcpy(out, &value, std::min<size_t>(out->struct_size, sizeof(anira_thread_policy)));
+    return ANIRA_OK;
+}
+
+}  // namespace
+
+anira_status ANIRA_CALL
+    anira_context_config_realtime_thread_policy(const anira_context_config* config,
+                                                anira_thread_policy* out) ANIRA_NOEXCEPT {
+    if (config == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    return get_thread_policy(config->m_realtime_thread_policy, out);
+}
+
+anira_status ANIRA_CALL
+    anira_context_config_normal_thread_policy(const anira_context_config* config,
+                                              anira_thread_policy* out) ANIRA_NOEXCEPT {
+    if (config == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    return get_thread_policy(config->m_normal_thread_policy, out);
 }
 
 // The record anira_context_config_set_log takes, written within the caller's struct_size (the

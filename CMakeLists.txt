@@ -486,6 +486,7 @@ target_sources(anira_objects PRIVATE
     src/capi/processor.cpp
     src/capi/engine.cpp
     src/capi/tensor.cpp
+    src/capi/thread_policy.cpp
 )
 # anira/anira_em.h, the Emscripten companion (registry `platform: emscripten`): the trampolines
 # into the JavaScript hook object, the JS log sink, the inference Workers and the Wasm Audio

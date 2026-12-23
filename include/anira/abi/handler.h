@@ -2021,15 +2021,19 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  * or polling the word with a backoff whose every sleep ends at the deadline at the
  * latest under ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the timeout is an
  * on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an inference
- * thread inside its loop (anira_inference_thread_run_loop, or the core's pool) the call
- * does what the ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
- * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
- * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not
- * counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from
- * the driver thread only if the host accepts a wait there; on WebAssembly every wait
- * spins. Whatever thread calls it is the handler's driver thread for the length of the
- * call, the wait included: a _wait twin never overlaps another driver-thread entry or
- * _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
+ * thread inside its loop (anira_inference_thread_run_loop, or the context's thread
+ * groups) the call does what the ANIRA_NONBLOCKING entry does, records
+ * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
+ * leaving during a wait is noticed within 10 ms. A host that pumps
+ * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
+ * entries. Accepts a planar tensor. Legal from the driver thread only if the host
+ * accepts a wait there; on WebAssembly every wait spins. On an audio thread the wait is
+ * a priority inversion by construction: the audio thread waits for an inference only an
+ * inference thread, at a lower priority, can complete, and a semaphore or a futex has no
+ * owner to inherit the priority, so only the timeout bounds it (the troubleshooting
+ * page's ordering rule). Whatever thread calls it is the handler's driver thread for the
+ * length of the call, the wait included: a _wait twin never overlaps another
+ * driver-thread entry or _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
  * @param handler The handler.
  * @param in The input block of in_slot, as in anira_handler_process.
  * @param in_slot The slot of in: the tensor's position in the model config's input list; a

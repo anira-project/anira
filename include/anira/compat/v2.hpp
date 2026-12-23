@@ -676,8 +676,8 @@ public:
         static constexpr bool k_session_exclusive_processor = false;
         static constexpr float k_blocking_ratio = 0.F;
         /// Half the hardware threads, at least 1: the count 2.x wrote, and what the shim reads
-        /// back for a model that leaves the count to the pool (the constructors' default,
-        /// ANIRA_INSTANCES_AUTO; the library's default pool has as many threads). A function
+        /// back for a model that leaves the count to the realtime threads (the constructors'
+        /// default, ANIRA_INSTANCES_AUTO; the library's default realtime threads are as many). A function
         /// where 2.x had a static member: a header has no out-of-line definition, and an
         /// inline variable would be bound STB_GNU_UNIQUE by GCC, which pins a plugin in memory.
         static unsigned num_parallel_processors() noexcept {
@@ -689,6 +689,11 @@ public:
     /// An empty configuration: every getter answers empty, model_config() throws
     /// ANIRA_ERROR_INVALID_STATE.
     InferenceConfig() = default;
+    /// A blocking_ratio above 0 makes process() wait on the audio thread for a block that only
+    /// an inference thread, at a lower priority than the audio thread, can complete: a priority
+    /// inversion by construction (a semaphore or a futex has no owner to inherit the priority),
+    /// bounded by the ratio's share of the block alone. The troubleshooting page's ordering
+    /// rule says where the inference threads run.
     /// @throws Error with the status of the normalisation or of ModelConfig::from_json.
     InferenceConfig(std::vector<ModelData> model_data,
                     std::vector<TensorShape> tensor_shape,

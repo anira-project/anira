@@ -312,8 +312,10 @@ bool valid_wait_strategy(anira_wait_strategy wait) noexcept;
 
 /// Why a context config's two thread groups cannot run, or empty: both groups
 /// ANIRA_THREADS_SHARED (no thread at all; 0 and 0 is how a host brings every thread), an idle
-/// wait set for a SHARED group (no thread of its own waits), and on WebAssembly a realtime SHARED
-/// beside the normal group's ANIRA_THREADS_AUTO, which is SHARED there. What anira_context_create
+/// wait or a thread policy set for a group set to SHARED (no thread of its own waits or takes
+/// it), on WebAssembly a realtime SHARED beside the normal group's ANIRA_THREADS_AUTO, which is
+/// SHARED there, a thread policy out of its ranges (thread_policy_refusal), and a realtime
+/// level not strictly above the normal level. What anira_context_create
 /// and the context file's parser refuse with ANIRA_ERROR_CONFIG; the text names the settings.
 std::string thread_groups_refusal(const anira_context_config& config);
 
@@ -436,6 +438,12 @@ struct anira_context_config {
     /// (thread_groups_refusal).
     std::optional<anira_wait_strategy> m_realtime_idle_wait;
     std::optional<anira_wait_strategy> m_normal_idle_wait;
+    /// The two groups' OS policies as set (anira_context_config_set_realtime_thread_policy,
+    /// anira_context_config_set_normal_thread_policy), AUTO fields unresolved: every field AUTO
+    /// when never set, which is also what a group set to ANIRA_THREADS_SHARED may hold
+    /// (thread_groups_refusal). The core resolves them (capi::resolved_policy).
+    anira_thread_policy m_realtime_thread_policy = ANIRA_THREAD_POLICY_INIT;
+    anira_thread_policy m_normal_thread_policy = ANIRA_THREAD_POLICY_INIT;
     anira_log_level m_log_level = ANIRA_LOG_WARNING;
     anira_log_drain m_log_drain = ANIRA_LOG_DRAIN_THREAD;
     uint32_t m_drain_interval_ms = 10;

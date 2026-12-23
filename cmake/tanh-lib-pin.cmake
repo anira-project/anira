@@ -12,14 +12,21 @@
 include_guard(GLOBAL)
 
 set(ANIRA_TANH_LIB_REPOSITORY https://github.com/tanh-lab/tanh-lib.git)
-# v0.8.0 (017e6fc). Needed since v0.8.0 (tanh-lab/tanh-lib#185): a ThreadPriority::RealTime
+# v0.9.0 (f2bc33b). Needed since v0.9.0 (tanh-lab/tanh-lib#187): thl::core::ThreadPolicy, a
+# portable level (Background, Low, Normal, High, VeryHigh, RealTime) with a Linux block (the
+# SCHED_FIFO priority, default 4, and the nice) and an Apple block (the time constraint and the QoS
+# relative priority), ThreadOptions::m_policy, Thread::set_current_policy() and
+# Thread::current_state(), through which each thread group of the context applies its
+# anira_thread_policy and reads back what it got (InferenceThread::start); a refused RealTime runs
+# at VeryHigh, and every value out of range is refused, never clamped. Needed since v0.8.0
+# (tanh-lab/tanh-lib#185): a ThreadPriority::RealTime
 # thread on Linux and Android gets a timer slack of 1 ns (PR_SET_TIMERSLACK) before its
 # SCHED_FIFO request, so an inference thread left at nice -10 (no rtprio rights) no longer ends
 # each backoff sleep and timed wait up to 50 us late. Needed since v0.7.0:
 # thl::core::RealtimeConstraint and
-# ThreadOptions::m_realtime (tanh-lab/tanh-lib#158), the Mach time-constraint policy a
-# ThreadPriority::RealTime thread asks for on Apple platforms, to which the pool's inference
-# threads pass their values (InferenceThread::start). With v0.7.0 the absorbed core also compiles
+# ThreadOptions::m_realtime (tanh-lab/tanh-lib#158; AppleThreadPolicy::m_time_constraint since
+# v0.9.0), the Mach time-constraint policy a ThreadPriority::RealTime thread asks for on Apple
+# platforms, to which the realtime threads pass their values (InferenceThread::start). With v0.7.0 the absorbed core also compiles
 # src/core/History.cpp (thl::History, tanh-lab/tanh-lib#162) and src/core/ControlLoop.cpp
 # (thl::core::ControlLoop), which tanh_add_core_library lists and anira does not call, and
 # defines TANH_VERSION for src/core.cpp alone instead of on the target. Needed since v0.6.0
@@ -40,4 +47,4 @@ set(ANIRA_TANH_LIB_REPOSITORY https://github.com/tanh-lab/tanh-lib.git)
 # since v0.3.0: the logger carriers (tanh-lab/tanh-lib#37: platform identity, per-record flags,
 # the drop count on the record) and the compiled log ceiling (#38). tanh-tooling v0.3.0, the
 # same tooling tag this tree pins.
-set(ANIRA_TANH_LIB_COMMIT 017e6fc5043daa760b49ec31ad6de51d4e547e14)
+set(ANIRA_TANH_LIB_COMMIT f2bc33bd2e69b8db8c0bf363fe258dec820b8e02)
