@@ -208,6 +208,10 @@ struct HardContract {
 /// legal.
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate);
 
+/// A host block, quantum or rate in a refusal's words: %g names NaN, inf and every fraction a host
+/// can have meant (0.25, 0.333333, 1e+300).
+std::string figure_text(double value);
+
 /// The host_block_quantum rule of anira_contract_hard_set_host_block_quantum, shared by the C
 /// setter and the JSON loader: 0 (no quantum declared), or finite and > 0, whatever the host
 /// blocks (the ends need not be multiples, and a quantum at or above host_block_max leaves the two

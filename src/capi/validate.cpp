@@ -5,10 +5,8 @@
 #include <anira/abi/status.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -273,10 +271,7 @@ void check_contract(const anira_contract& contract,
     // Before anything rationalises the blocks (pin_anchor_hop, LatencyCalculator::block_grid):
     // every block in hops stays inside the integers the latency forms.
     if (hard->m_host_block_max > anira::LatencyCalculator::k_max_host_block) {
-        std::array<char, 32> figure{};
-        static_cast<void>(
-            std::snprintf(figure.data(), figure.size(), "%g", hard->m_host_block_max));
-        config_error("contract: host_block_max " + std::string(figure.data()) +
+        config_error("contract: host_block_max " + figure_text(hard->m_host_block_max) +
                      " exceeds 2^48 anchor elements, the most the latency calculation counts");
     }
     if (hard->m_budget == ANIRA_BUDGET_EXPLICIT && !(hard->m_budget_ms > 0.0)) {

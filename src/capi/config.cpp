@@ -134,17 +134,15 @@ std::shared_ptr<anira::capi::BytesCarrier> make_carrier(const void* bytes,
     return std::make_shared<anira::capi::BytesCarrier>(bytes, size, ownership, release, ctx);
 }
 
-// A host block, step or rate in a refusal's words: %g names NaN, inf and every fraction a host can
-// have meant (0.25, 0.333333).
+}  // namespace
+
+namespace anira::capi {
+
 std::string figure_text(double value) {
     std::array<char, 32> text{};
     static_cast<void>(std::snprintf(text.data(), text.size(), "%g", value));
     return {text.data()};
 }
-
-}  // namespace
-
-namespace anira::capi {
 
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate) {
     const bool unset = host_block_min == 0.0 && host_block_max == 0.0;

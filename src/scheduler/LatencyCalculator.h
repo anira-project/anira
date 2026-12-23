@@ -323,7 +323,7 @@ public:
     /// hops then lies far inside the integers rationalize() forms (its cast is defined only below
     /// 2^63). The validator refuses a larger one before anything rationalises it
     /// (ANIRA_ERROR_CONFIG at prepare); 2^48 samples at 48 kHz are about 186 years.
-    static constexpr double k_max_host_block = 281474976710656.0;
+    static constexpr double k_max_host_block = 0x1p48;
 
     /**
      * @brief Whether a range's default quantum is its smallest block: no host_block_quantum

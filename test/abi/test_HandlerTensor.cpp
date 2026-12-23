@@ -2141,9 +2141,9 @@ TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheQuantumNeverMissesInline) {
 
 // A quantum whose blocks the latency cannot count on is refused at prepare with ANIRA_ERROR_CONFIG,
 // naming why: a common denominator above 2^31 units per hop (1/1048573 to 1 frame by 1/1048571),
-// a block or quantum rationalize() reads as 0 (1e-7 of a frame), the default quantum's grid alike.
-// Ends a relative 1e-6 apart are one block, the fixed contract's, whatever the quantum: they
-// prepare at the fixed block's latency.
+// a block or quantum rationalize() reads as 0 (1e-7 of a frame), the default quantum's grid alike,
+// and a largest block of more than 2^48 units of its grid. Ends a relative 1e-6 apart are one
+// block, the fixed contract's, whatever the quantum: they prepare at the fixed block's latency.
 TEST(AbiHandlerTensor, AQuantumsGridItCannotCountOnIsConfigAtPrepare) {
     const anira_test::Context context(2);
     const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
@@ -2195,18 +2195,11 @@ TEST(AbiHandlerTensor, AQuantumsGridItCannotCountOnIsConfigAtPrepare) {
         << tiny_default.m_message;
     const Prepared fine_default = prepare(1, 1.0 / 2048.0, 1.0, 0.0);
     EXPECT_EQ(fine_default.m_status, ANIRA_OK) << fine_default.m_message;
-    // A largest block of more than 2^48 units of its grid (2^44 frames on a grid of 2^-20), and a
-    // host_block_max above 2^48 anchor elements (1e300, which the setter takes), before anything
-    // rationalises it.
+    // A largest block of more than 2^48 units of its grid: 2^44 frames on a grid of 2^-20.
     const Prepared wide = prepare(1, 1.0 / 1048576.0, 17592186044416.0, 0.0);
     EXPECT_EQ(wide.m_status, ANIRA_ERROR_CONFIG);
     EXPECT_NE(wide.m_message.find("too large to count its blocks"), std::string::npos)
         << wide.m_message;
-    const Prepared huge = prepare(1, 1.0, 1e300, 0.0);
-    EXPECT_EQ(huge.m_status, ANIRA_ERROR_CONFIG);
-    EXPECT_NE(huge.m_message.find("host_block_max 1e+300 exceeds 2^48 anchor elements"),
-              std::string::npos)
-        << huge.m_message;
 
     const Prepared fixed = prepare(4, 0.25, 0.25, 0.0);
     ASSERT_EQ(fixed.m_status, ANIRA_OK) << fixed.m_message;
@@ -2225,6 +2218,35 @@ TEST(AbiHandlerTensor, AVaryingFractionalBlockOnTheQuantumStreamsWhole) {
         ASSERT_EQ(anira_handler_get_execution(rig.get()), ANIRA_EXECUTION_WORKER);
         expect_varying_stream(rig, true);
     }
+}
+
+// A host_block_max above 2^48 anchor elements, which the setter takes (any finite block), is
+// ANIRA_ERROR_CONFIG at prepare, naming the block, before anything rationalises it (1e300 hops
+// reached an undefined cast to int64); 2^48 itself prepares as a fixed block.
+TEST(AbiHandlerTensor, AHostBlockMaxAboveTwoToTheFortyEightIsConfigAtPrepare) {
+    const anira_test::Context context(2);
+    const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
+                                                    .engine = ANIRA_ENGINE_CUSTOM,
+                                                    .provider = ANIRA_PROVIDER_CPU,
+                                                    .engine_id = anira_test::k_custom}};
+    const auto prepare = [&](double block_min, double block_max, std::string* message) {
+        anira_test::Handler handler(context, VaryingFractionalRig::model(1), candidates);
+        anira::Hard hard{.host_block_min = block_min,
+                         .host_block_max = block_max,
+                         .host_rate = 48000.0 / 2048.0,
+                         .budget = std::chrono::milliseconds(1)};
+        hard.warmup = ANIRA_WARMUP_NONE;
+        hard.execution = ANIRA_EXECUTION_WORKER;
+        const anira_status status = handler.prepare(anira::ContractHandle(hard));
+        *message = handler.m_err.message;
+        return status;
+    };
+    std::string message;
+    EXPECT_EQ(prepare(1.0, 1e300, &message), ANIRA_ERROR_CONFIG);
+    EXPECT_NE(message.find("host_block_max 1e+300 exceeds 2^48 anchor elements"), std::string::npos)
+        << message;
+    EXPECT_EQ(prepare(1e300, 1e300, &message), ANIRA_ERROR_CONFIG) << "a fixed block alike";
+    EXPECT_EQ(prepare(1.0, 0x1p48 * 2.0, &message), ANIRA_ERROR_CONFIG) << "2^49";
 }
 
 // ---- the block bound ---------------------------------------------------------------------------
