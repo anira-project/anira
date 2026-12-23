@@ -81,10 +81,12 @@ Audio Glitches or Dropouts
 A model too slow for the stream
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Not an error: the prepare succeeds, the plan's ``rt_verdict`` reads ``ANIRA_RT_NOT_REALTIME``, a
-Warning says so, the session is sized for one host block's burst and the stream misses blocks under
-the miss policy. Hold the plan and ask the user ("Try nonetheless", :ref:`usage-plan-report`), or
-pick another engine or provider, a smaller model, a larger block. An offline render is never held.
+Not an error (one exception: an inline execution of a flexible window whose calls cannot fit
+their period is ``ANIRA_ERROR_NOT_SUPPORTED``, :ref:`usage-flexible-windows`): the prepare
+succeeds, the plan's ``rt_verdict`` reads ``ANIRA_RT_NOT_REALTIME``, a Warning says so, the
+session is sized for one host block's burst and the stream misses blocks under the miss policy.
+Hold the plan and ask the user ("Try nonetheless", :ref:`usage-plan-report`), or pick another
+engine or provider, a smaller model, a larger block. An offline render is never held.
 
 Prepare fails with ``ANIRA_ERROR_INVALID_STATE`` about the warm-up
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

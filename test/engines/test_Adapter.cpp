@@ -2188,7 +2188,7 @@ void expect_off_boundary_calls_copied_at_their_extent(anira_engine engine) {
 
 // The gain through the signature runner: audio_in and gain bind by position to args_0 and
 // args_0_1 (the runner lists the keys in key order), the gain at the export's rank 3 through
-// the row's layout, args_0 resized to the pinned window; the outputs bind by position to
+// the row's layout, args_0 resized to the template's window; the outputs bind by position to
 // output_0 (the stream) and output_1 (the peak), the file's own order [peak, stream]
 // notwithstanding. Without the layout the rank-1 gain is refused against the export's rank 3.
 TEST(AdapterTFLite, TheGainBindsByPositionThroughTheSignatureRunner) {

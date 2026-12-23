@@ -140,8 +140,9 @@ typedef enum anira_dtype_code {
 
 /**
  * @brief A spec extent set by the job: the Time extent of each call or job, within the tensor's
- * window (anira_tensor_spec_set_window), which a Hard contract pins at prepare and an
- * Async job carries. Legal on the Time axis of a Streamed or Buffer spec only;
+ * window (anira_tensor_spec_set_window), which the anchor hops of a Hard session give
+ * each call (a flexible window needs an engine with ANIRA_ENGINE_FLAG_DYNAMIC_TIME) and
+ * an Async job carries. Legal on the Time axis of a Streamed or Buffer spec only;
  * ANIRA_DATA_DEPENDENT is an output's extent the model decides.
  */
 #define ANIRA_DYNAMIC ((int64_t)-1)
@@ -570,20 +571,27 @@ typedef enum anira_hook_source {
  * hop's inference takes, and so under hybrid execution with rt_parallel k, the driver
  * thread beside the shared slots, where the verdict is the worse of that and the driver
  * thread's share (the largest share of a host block's period its ceil(c / k) inferences
- * of a call of c hops at the figure and an idle inference thread's worst pickup, once
- * per call, take, over the blocks the inline load counts) against the resolved
- * driver_ratio, as the inline load is; under inline execution the inline load, the
- * largest share of a host block's period the inferences that block completes take on the
- * driver thread, over every block of the contract's range (rt_factor * max over the
- * blocks b of P * ceil(b / P) / b, P the anchor's hop, b in samples of the anchor: a
- * range's two ends as they are and every multiple of its quantum between them, the
- * blocks the worker latency counts, the quantum host_block_quantum or, without one, one
- * anchor element, or host_block_min where that is smaller; rt_factor * ceil(rho) / rho
- * for a fixed block of rho hops, and for a range from 1 sample the inference time over
- * one sample's period), against the resolved driver_ratio. An estimate at prepare,
- * measured under that moment's load: below the limit a likelihood, above it a certainty.
- * anira owns the thresholds, so every host applies the same rule; an offline render,
- * which does not run against the clock, is never gated by it.
+ * of a call of c hops, or where the calls vary in length of c windows, each at most the
+ * largest the estimate gives a length from the smallest window to the largest the call
+ * can hold, and an idle inference thread's worst pickup, once per call, take, over the
+ * blocks the inline load counts) against the resolved driver_ratio, as the inline load
+ * is; under inline execution the inline load, the largest share of a host block's period
+ * the inferences that block completes take on the driver thread, over every block of the
+ * contract's range (rt_factor * max over the blocks b of P * ceil(b / P) / b, P the
+ * anchor's hop, b in samples of the anchor: a range's two ends as they are and every
+ * multiple of its quantum between them, the blocks the worker latency counts, the
+ * quantum host_block_quantum or, without one, one anchor element, or host_block_min
+ * where that is smaller; rt_factor * ceil(rho) / rho for a fixed block of rho hops, and
+ * for a range from 1 sample the inference time over one sample's period; where the calls
+ * vary in length, a flexible window, a block's inferences are its call's windows, each
+ * at its own length's estimate (the line or the curve through the row's measured points,
+ * anira_plan_info.measured_low_window and the five beside it): the largest sum of the
+ * estimates over the windows a call forms from at most R - 1 + ceil(b) anchor elements,
+ * R the smallest anchor hop, over the block's period, which a call of short windows
+ * keeps below the largest window's time), against the resolved driver_ratio. An estimate
+ * at prepare, measured under that moment's load: below the limit a likelihood, above it
+ * a certainty. anira owns the thresholds, so every host applies the same rule; an
+ * offline render, which does not run against the clock, is never gated by it.
  */
 #ifdef __cplusplus
 typedef enum anira_rt_verdict : int32_t {
@@ -758,17 +766,21 @@ typedef enum anira_execution {
      * call takes its inferences' time on the host's thread, which the plan's verdict measures
      * against the driver_ratio (anira_rt_verdict). Forced on an engine that does not promise
      * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
-     * anira_handler_add_variant that adds such plans.
+     * anira_handler_add_variant that adds such plans (a flexible window's plans excepted: an
+     * inline or hybrid execution needs ANIRA_ENGINE_FLAG_DYNAMIC_TIME and
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE for them, and refuses or drops a plan that lacks either,
+     * ANIRA_ERROR_NOT_SUPPORTED).
      */
     ANIRA_EXECUTION_INLINE = 2,
     /**
-     * As inline, a call's inferences shared with the inference threads: a call that completes
-     * several hops offers every chunk but its first to the inference threads, and the driver
-     * thread claims and runs the chunks no inference thread has taken, on the handler's own
-     * executor (ANIRA_PREPARE_OWN_EXECUTOR at its prepare, beside the shared slots of the
-     * model's ordinary pooled load, which the inference threads claim as a worker's jobs do; an
+     * As inline, a call's inferences shared with the inference threads: a call that runs
+     * several inferences (several hops, or where the calls vary in length several windows)
+     * offers every chunk but its first to the inference threads, and the driver thread claims
+     * and runs the chunks no inference thread has taken, on the handler's own executor
+     * (ANIRA_PREPARE_OWN_EXECUTOR at its prepare, beside the shared slots of the model's
+     * ordinary pooled load, which the inference threads claim as a worker's jobs do; an
      * inference thread that finds no free slot, or jobs waiting for one, leaves the chunk to
-     * the driver thread). A call that completes one hop, or finds every inference thread busy,
+     * the driver thread). A call that runs one inference, or finds every inference thread busy,
      * runs exactly inline's work, without a look at the clock: with every inference thread busy
      * a model that fits the host's callback only with their help overruns it, as a forced
      * inline handler of that model would. The latency is sized as a worker's from the plan's
@@ -784,7 +796,7 @@ typedef enum anira_execution {
      * is a miss (on_miss, ANIRA_MISSED), which only contention makes. The verdict is the worse
      * of a worker's of k parallel inferences and the driver thread's share of a block against
      * the driver_ratio (anira_rt_verdict). A stateful handler, a host block range in which no
-     * call completes two hops, and a context without a pool resolve to ANIRA_EXECUTION_INLINE
+     * call runs two inferences, and a context without a pool resolve to ANIRA_EXECUTION_INLINE
      * with an Info record; a WebAssembly build refuses it at prepare
      * (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own (ANIRA_EXECUTION_AUTO never
      * resolves to it).
@@ -1363,7 +1375,10 @@ typedef enum anira_phase {
  * anira_plan_info.engine_flags. An inline handler (ANIRA_EXECUTION_INLINE) runs its
  * engine's calls on the driver thread: one without the flag runs there all the same when
  * the contract forces it, with a Warning at prepare and at an anira_handler_add_variant
- * that adds such plans, and its calls outside RealtimeSanitizer's scope.
+ * that adds such plans, and its calls outside RealtimeSanitizer's scope (a flexible
+ * window's plans excepted: an inline or hybrid execution needs
+ * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE for them, and
+ * refuses or drops a plan that lacks either, ANIRA_ERROR_NOT_SUPPORTED).
  * ANIRA_EXECUTION_AUTO chooses inline only for a handler whose every plan's engine sets
  * it. No built-in engine sets it.
  */
@@ -1372,15 +1387,31 @@ typedef enum anira_phase {
 /**
  * @brief anira_engine_desc.flags bit: the engine's process accepts a Time extent that varies
  * per call, at or below the template's of its load record; a Time extent below the
- * template is legal only under this bit. Reported in anira_plan_info.engine_flags. Every
- * built-in engine sets it on the CPU path of a native build (not on another provider,
- * nor under WebAssembly, where no probe ran them): each call runs at the extents its
- * tensors carry, bound in place where the engine binds the slot in place. TensorFlow
- * Lite and LiteRT plan the call's shape again at every change of length (it allocates),
- * and ExecuTorch runs at or below the bound its export planned. A built-in engine
- * refuses a template without a bound at load (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow
- * Lite a record whose calls vary in length over a model with variable tensors, which it
- * zeroes whenever it plans.
+ * template is legal only under this bit. Reported in anira_plan_info.engine_flags. A
+ * flexible window (window_min below window_max on the dynamic Time axis of a Streamed
+ * spec, declared or derived) promises that the model runs any legal length per call:
+ * under a Hard contract every plan of such a model runs on an engine with this bit, else
+ * the plan is dropped under the default candidate set and refused as a named candidate,
+ * and with no plan left anira_handler_prepare fails with ANIRA_ERROR_NOT_SUPPORTED
+ * naming the engine and the tensor (declare a fixed window, window_min = window_max, for
+ * an engine without it). With ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it the engine
+ * promises no allocation for any legal length after the warm-up at prepare, which runs
+ * the largest window a call runs first, priming the engine for it, then the smallest
+ * legal window and the legal window nearest their middle
+ * (anira_plan_info.measured_low_window and the five fields beside it; a plan whose
+ * model's figure the core already holds, or a contract without a warm-up, runs no pass,
+ * and a built-in engine's executor runs its own inferences at the template and the
+ * smallest extents when it is made, whatever the warm-up): an inline or hybrid execution
+ * (ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID: forced at prepare, or any at
+ * anira_handler_add_variant), which runs lengths on the driver thread, needs both bits
+ * for a flexible window, and worker execution this bit alone. Every built-in engine sets
+ * it on the CPU path of a native build (not on another provider, nor under WebAssembly,
+ * where no probe ran them): each call runs at the extents its tensors carry, bound in
+ * place where the engine binds the slot in place. TensorFlow Lite and LiteRT plan the
+ * call's shape again at every change of length (it allocates), and ExecuTorch runs at or
+ * below the bound its export planned. A built-in engine refuses a template without a
+ * bound at load (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow Lite a record whose calls
+ * vary in length over a model with variable tensors, which it zeroes whenever it plans.
  */
 #define ANIRA_ENGINE_FLAG_DYNAMIC_TIME 4u
 

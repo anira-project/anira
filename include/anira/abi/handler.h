@@ -223,26 +223,28 @@ typedef struct anira_plan_slot {
      * 1 where the slot's window was derived, its Streamed or Buffer spec declaring none
      * (anira_tensor_spec_set_window never called or given (0, 0), a model file without
      * "window"): from a fixed Time extent the window of that extent, from a dynamic one a
-     * flexible window, a Streamed one pinned to the anchor hop; 0 for a declared window and for
-     * a slot without a window. The same in every plan of the report. A tail field: a caller
-     * whose header ends before it gets its rows without it.
+     * flexible window, a Streamed one reported at the smallest anchor hop; 0 for a declared
+     * window and for a slot without a window. The same in every plan of the report. A tail
+     * field: a caller whose header ends before it gets its rows without it.
      */
     uint32_t window_derived;
     /**
      * The window the slot runs at, in elements along its Time axis per inference: a fixed
-     * window as it is, a flexible one pinned to the anchor hop from the contract's host blocks,
-     * declared or derived alike (window_derived); for a Buffer slot (Async) its effective
-     * maximum, the smaller of its window_max and the contract's
-     * (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a
-     * Buffer without a Time axis or with a data-dependent one). The same in every plan of the
-     * report. A tail field: a caller whose header ends before it gets its rows without it.
+     * window as it is, for a flexible one the smallest a call runs, the window at the smallest
+     * anchor hop the model allows (each call runs the largest legal windows its elements allow,
+     * up to the largest a call can hold), declared or derived alike (window_derived); for a
+     * Buffer slot (Async) its effective maximum, the smaller of its window_max and the
+     * contract's (anira_contract_async_set_window_max); 0 for a slot without a window (Static,
+     * State, a Buffer without a Time axis or with a data-dependent one). The same in every plan
+     * of the report. A tail field: a caller whose header ends before it gets its rows without
+     * it.
      */
     int64_t window;
     /**
      * The elements along the Time axis the slot advances per inference: its window less the
-     * overlap; 0 for a slot that never advances (Static, State, Buffer). The same in every plan
-     * of the report. A tail field: a caller whose header ends before it gets its rows without
-     * it.
+     * overlap (for a flexible window the smallest a call runs); 0 for a slot that never
+     * advances (Static, State, Buffer). The same in every plan of the report. A tail field: a
+     * caller whose header ends before it gets its rows without it.
      */
     int64_t hop;
 } anira_plan_slot;
@@ -290,7 +292,17 @@ typedef struct anira_plan_ext {
  * inference hooks took of it, and the real-time fields (rt_factor, rt_parallel,
  * rt_verdict) whether the plan keeps up on this machine, an estimate at prepare;
  * pickup_margin_ms is the pickup margin the latency is sized with beside the budget. The
- * rows are read at any time after the prepare.
+ * measured points (measured_low_window, measured_mid_window, measured_high_window and
+ * their times) are the window lengths the warm-up measured, from which every window's
+ * inference time is estimated: for a flexible window, whose calls vary in length, an
+ * inference of the anchor's window L takes T_est(L) = max(line(L), parabola(L)), the
+ * line through the low and the high point, the parabola through all three, which counts
+ * only where the middle point lies above the line by more than the warm-up's stability
+ * tolerance (20 % of measured_mid_ms, at least one clock step), evaluated only inside
+ * [measured_low_window, measured_high_window], never extrapolated; a fixed window's one
+ * window is one point. The estimate's coefficients are not in the row: they follow from
+ * the points, and the prepare's Info record per plan says which estimate it is and why.
+ * The rows are read at any time after the prepare.
  */
 typedef struct anira_plan_info {
     uint32_t struct_size;  /**< sizeof(anira_plan_info) of the caller's header. */
@@ -318,7 +330,10 @@ typedef struct anira_plan_info {
     /**
      * The per-inference budget of this plan in milliseconds: its warm-up figure under a
      * MEASURED budget (measured_ms: the maximum of its last four inferences), the contract's
-     * figure under an EXPLICIT one.
+     * figure under an EXPLICIT one. For a flexible window, whose calls vary in length, under a
+     * MEASURED budget the estimate at the largest window a call runs, measured_high_ms (the
+     * line's value there); the session is sized for the largest the estimate gives any window a
+     * call runs, which is that unless the curve peaks between the ends.
      */
     double budget_ms;
     /**
@@ -346,8 +361,10 @@ typedef struct anira_plan_info {
     uint32_t memory_kind;
     /**
      * The inferences the warm-up pass ran for this plan at this prepare (those of the stored
-     * measurement under ANIRA_WARMUP_OUTCOME_REUSED); 0 without a pass. A tail field: a caller
-     * whose header ends before it gets its rows without it.
+     * measurement under ANIRA_WARMUP_OUTCOME_REUSED), for a flexible window every pass's
+     * together (one per measured window length, each under the contract's warm-up rule); 0
+     * without a pass. A tail field: a caller whose header ends before it gets its rows without
+     * it.
      */
     uint32_t warmup_iterations;
     /**
@@ -355,12 +372,14 @@ typedef struct anira_plan_info {
      * inference times (of all of them below four), each timed on the inference thread that ran
      * it (the declared state's feed and capture, the processor's before_inference and
      * after_inference, the engine call), never below one clock step; under an explicit budget
-     * the observation beside the declared figure; 0 without a pass. What the processor's two
-     * hooks took of it is in before_inference_ms and after_inference_ms. For a plan
-     * anira_handler_add_variant brought, whose pass does not call the processor, it is the
-     * engine's pass plus the two hook times the row reports as an estimate (hook_source
-     * ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header ends before it gets its
-     * rows without it.
+     * the observation beside the declared figure; 0 without a pass. For a flexible window the
+     * figure of the pass at the largest window a call runs (measured_high_ms), as median_ms,
+     * the hook fields and, of a pass that did not settle, the times its Warning names are that
+     * pass's. What the processor's two hooks took of it is in before_inference_ms and
+     * after_inference_ms. For a plan anira_handler_add_variant brought, whose pass does not
+     * call the processor, it is the engine's pass plus the two hook times the row reports as an
+     * estimate (hook_source ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header
+     * ends before it gets its rows without it.
      */
     double measured_ms;
     /**
@@ -390,9 +409,13 @@ typedef struct anira_plan_info {
     /**
      * The real-time factor: the plan's inference time over the anchor's hop period (T *
      * host_rate / (1000 * hop), the latency model's kappa), T being measured_ms, or budget_ms
-     * without a measurement (ANIRA_RT_UNMEASURED). 1.0 is an inference as long as the audio it
-     * produces; the plan keeps up while rt_factor / rt_parallel stays below 1. A tail field: a
-     * caller whose header ends before it gets its rows without it.
+     * without a measurement (ANIRA_RT_UNMEASURED). For a flexible window, whose calls vary in
+     * length, the worst over the windows they run: the largest T_est(L) * host_rate / (1000 *
+     * h) over the legal anchor hops h, L the anchor's window at h and T_est the estimate
+     * through the measured points (budget_ms for every window without a measurement), usually
+     * at the smallest window, where an inference's overhead weighs most. 1.0 is an inference as
+     * long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays
+     * below 1. A tail field: a caller whose header ends before it gets its rows without it.
      */
     double rt_factor;
     /**
@@ -467,11 +490,58 @@ typedef struct anira_plan_info {
      * said. A tail field: a caller whose header ends before it gets its rows without it.
      */
     double pickup_margin_ms;
+    /**
+     * The smallest window the warm-up measured, the anchor's window in anchor elements: for a
+     * flexible window, whose calls vary in length, the smallest legal window; for a fixed
+     * window its one window, which measured_high_window repeats; 0 without a measurement (no
+     * pass and no stored figure: ANIRA_RT_UNMEASURED). A reused figure
+     * (ANIRA_WARMUP_OUTCOME_REUSED) brings the points it was measured with. A tail field: a
+     * caller whose header ends before it gets its rows without it.
+     */
+    int64_t measured_low_window;
+    /**
+     * The middle window the warm-up measured, the anchor's window in anchor elements: for a
+     * flexible window the legal window nearest the middle of measured_low_window and
+     * measured_high_window (the lower of two equally near), the point that decides between the
+     * line and the curve; 0 for a fixed window, for a flexible one with no legal window between
+     * its two ends, and without a measurement. A tail field: a caller whose header ends before
+     * it gets its rows without it.
+     */
+    int64_t measured_mid_window;
+    /**
+     * The largest window the warm-up measured, the anchor's window in anchor elements: for a
+     * flexible window the largest window a call runs (fewer anchor elements than the smallest
+     * legal window may wait beside a block of host_block_max), measured first, which primes the
+     * engine's memory for the largest; for a fixed window its one window; 0 without a
+     * measurement. A tail field: a caller whose header ends before it gets its rows without it.
+     */
+    int64_t measured_high_window;
+    /**
+     * What the warm-up measured at measured_low_window, in milliseconds: the figure of that
+     * window's pass, the maximum of its last four inference times, as measured_ms is of the
+     * largest window's (for a plan anira_handler_add_variant brought, with the hooks' estimate
+     * added, hook_source ANIRA_HOOK_SOURCE_ESTIMATED); 0 without a measurement. A tail field: a
+     * caller whose header ends before it gets its rows without it.
+     */
+    double measured_low_ms;
+    /**
+     * What the warm-up measured at measured_mid_window, in milliseconds, as measured_low_ms; 0
+     * without that point. The estimate is the curve where it lies above the line through the
+     * two ends by more than 20 % of itself (at least one clock step). A tail field: a caller
+     * whose header ends before it gets its rows without it.
+     */
+    double measured_mid_ms;
+    /**
+     * What the warm-up measured at measured_high_window, in milliseconds, as measured_low_ms:
+     * measured_ms, and under a MEASURED budget budget_ms; 0 without a measurement. A tail
+     * field: a caller whose header ends before it gets its rows without it.
+     */
+    double measured_high_ms;
 } anira_plan_info;
 /**
  * @brief No plan.
  */
-#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0)
+#define ANIRA_PLAN_INFO_INIT ANIRA_INIT(anira_plan_info, sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0, 0, 0, 0, 0.0, 0.0, 0.0)
 
 /**
  * @brief The variant of an anira_plan_query that matches every variant (0 is a variant: the
@@ -531,14 +601,14 @@ ANIRA_API anira_status ANIRA_CALL anira_pipeline_create(anira_pipeline** out,
  * property and both values, and for a tensor's property the side, the slot and the
  * tensor's canonical name): every variant has the first one's number of tensors per side
  * and, at every position, its role, canonical name, dtype, resolved extents, channel
- * count, window in effect (minimum, maximum, overlap and the value a flexible one is
- * pinned to), hop and Time axis; its anchor; its State pairs; whether its handler is
- * exclusive (a stateful model or a declared State pair); and, unless the handler is
- * exclusive, its max_instances. The comparison is on the resolved quantities, so two
- * files that spell one window differently are variants; max_instances alone is compared
- * as declared, before the pool resolves it (ANIRA_INSTANCES_AUTO matches
- * ANIRA_INSTANCES_AUTO alone): the latency is computed for one instance count, and a
- * variant with fewer instances would run below it. An exclusive handler runs one
+ * count, window in effect (minimum, maximum, overlap and the window it runs at), hop and
+ * Time axis; its anchor and the range of anchor hops a call may run; its State pairs;
+ * whether its handler is exclusive (a stateful model or a declared State pair); and,
+ * unless the handler is exclusive, its max_instances. The comparison is on the resolved
+ * quantities, so two files that spell one window differently are variants; max_instances
+ * alone is compared as declared, before the pool resolves it (ANIRA_INSTANCES_AUTO
+ * matches ANIRA_INSTANCES_AUTO alone): the latency is computed for one instance count,
+ * and a variant with fewer instances would run below it. An exclusive handler runs one
  * inference at a time whatever its variants declare, so the value is not compared there.
  * Free per variant: its model entries (engines, providers, files or bytes), their
  * layouts and tensor binding names, its extensions, default_engine and default_provider
@@ -829,12 +899,12 @@ ANIRA_API void ANIRA_CALL anira_pipeline_destroy(anira_pipeline* pipeline) ANIRA
  * @brief Creates a handler over a context from a pipeline, copying everything: the three
  * handles may be destroyed when the call returns. Validates the structure of every
  * variant and that each has the form of the first (the form rule of
- * anira_pipeline_add_inference, on the configurations alone: a flexible window is
- * compared as the smallest anchor hop pins it; anira_handler_prepare compares again
- * under the contract), walks the extensions on each model and its specs, checks the
- * named candidates against this build (a named candidate whose engine is not in the
- * build is ANIRA_ERROR_NOT_SUPPORTED, and so is an entry whose custom id no engine of
- * the pipeline serves; under the default candidate set an entry for an absent engine is
+ * anira_pipeline_add_inference, on the configurations alone, the range of anchor hops
+ * included, which depends on the model alone; anira_handler_prepare compares again under
+ * the contract), walks the extensions on each model and its specs, checks the named
+ * candidates against this build (a named candidate whose engine is not in the build is
+ * ANIRA_ERROR_NOT_SUPPORTED, and so is an entry whose custom id no engine of the
+ * pipeline serves; under the default candidate set an entry for an absent engine is
  * skipped, and a variant left with no entry is ANIRA_ERROR_CONFIG) and checks every
  * plan's provider against what its engine serves: a built-in engine's against this
  * context's capabilities (anira_capabilities_backends, what its runtime reports), a
@@ -923,12 +993,16 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * than ANIRA_OK fails this call with it, and unprepare is not called for a refused
  * prepare). Then the contract's warm-up pass, unless the warm-up is ANIRA_WARMUP_NONE or
  * FIXED 0: ordinary inferences of every plan of every variant through the session on the
- * inference threads, each timed on its thread (anira_warmup_mode); under a MEASURED
- * budget each plan's row takes its figure and the session the slowest, so a switch to
- * any variant runs within the latency the handler reports. The core keeps what every
- * pass measured as the model's figure (the pooled model, a model given as bytes by a
- * content hash of its bytes whoever owns them, a registered engine's id,
- * anira.v2.custom's engine object, and the processor's inference hooks:
+ * inference threads, each timed on its thread (anira_warmup_mode), for a flexible window
+ * one pass at each of three lengths per plan (the largest window a call runs, the
+ * smallest legal window, the legal window nearest their middle), from which every
+ * window's time is estimated (anira_plan_info.measured_low_window and the five fields
+ * beside it); under a MEASURED budget each plan's row takes its figure and the session
+ * the slowest (of a flexible window the largest its estimate gives any window a call
+ * runs), so a switch to any variant runs within the latency the handler reports. The
+ * core keeps what every pass measured as the model's figure (the pooled model, a model
+ * given as bytes by a content hash of its bytes whoever owns them, a registered engine's
+ * id, anira.v2.custom's engine object, and the processor's inference hooks:
  * anira_processor_desc.id), under either budget kind, for as long as its state lives: a
  * plan whose model has a figure at least as thorough as the contract's warm-up
  * (UNTIL_STABLE answers every warm-up, FIXED n a FIXED m <= n) runs no pass and reports
@@ -964,21 +1038,23 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * select the initial plan). A failed prepare leaves the handler unprepared, the previous
  * prepare's unprepare called all the same. A model too slow for the stream is not
  * refused: the session is sized as for an infeasible explicit budget (for one host
- * block's burst), and the plan rows carry what was measured. A prepare that warms up
- * needs an inference thread inside its loop (a context without a pool needs a host
- * thread in anira_inference_thread_run_loop; on WebAssembly the pool's Workers must have
- * started) and fails with ANIRA_ERROR_INVALID_STATE without one or when an inference of
- * the pass has not completed within 10 s; an inference of the pass that fails fails it
- * with ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release: an Async
- * contract (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no
- * inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
- * ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's channel
- * count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK without a
- * function (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed
- * tensor, or one that differs from its spec's dtype while the processor does not fill
- * the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor
- * with a filled pre_process, post_process or reset whose bit is missing from its
- * realtime_phases, since under a Hard contract those three phases run on the driver
+ * block's burst), and the plan rows carry what was measured; the one exception is a
+ * forced inline execution (or a forced hybrid one that resolves to inline) of a flexible
+ * window whose calls cannot fit their period (ANIRA_ERROR_NOT_SUPPORTED naming the
+ * block). A prepare that warms up needs an inference thread inside its loop (a context
+ * without a pool needs a host thread in anira_inference_thread_run_loop; on WebAssembly
+ * the pool's Workers must have started) and fails with ANIRA_ERROR_INVALID_STATE without
+ * one or when an inference of the pass has not completed within 10 s; an inference of
+ * the pass that fails fails it with ANIRA_ERROR_ENGINE naming the plan. Refused in this
+ * pre-release: an Async contract (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose
+ * warm-up runs no inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the
+ * warm-up), ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's
+ * channel count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK
+ * without a function (anira_contract_hard_set_miss_fn), a ring dtype that names no
+ * Streamed tensor, or one that differs from its spec's dtype while the processor does
+ * not fill the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a
+ * processor with a filled pre_process, post_process or reset whose bit is missing from
+ * its realtime_phases, since under a Hard contract those three phases run on the driver
  * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
  * @param handler The handler.
  * @param contract A Hard contract, copied; the handle may be destroyed when the call returns.
@@ -989,7 +1065,12 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  *         a Buffer spec under a Hard contract included (Buffer tensors arrive with the Async
  *         contract; the message names the tensor), and on WebAssembly a forced
  *         ANIRA_EXECUTION_HYBRID and a forced ANIRA_EXECUTION_INLINE over a plan on a
- *         JavaScript engine (the message names the plan and the engine);
+ *         JavaScript engine (the message names the plan and the engine); a model of a flexible
+ *         window (window_min below window_max on a dynamic Time axis) whose plans' engines lack
+ *         per-call lengths (ANIRA_ERROR_NOT_SUPPORTED naming the engine and the tensor:
+ *         ANIRA_ENGINE_FLAG_DYNAMIC_TIME, and under a forced inline or hybrid execution
+ *         ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it), and under an inline execution a flexible
+ *         window whose calls cannot fit their period (naming the block);
  *         ANIRA_ERROR_EXTENSION_UNKNOWN or ANIRA_ERROR_EXTENSION_UNCONSUMED for an extension on
  *         the contract, the model or a spec that this build does not know or nothing consumes;
  *         ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model
@@ -1319,11 +1400,12 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * stream (a registered engine's prepare receives an anira_prepare_info with
  * ANIRA_PREPARE_LIVE), a plan above the contract's edge cost is dropped as at prepare,
  * and the contract's warm-up pass runs for every new plan whose model has no stored
- * figure (anira_handler_prepare), in a session of its own with its own chunks and its
- * own State buffers, which is dropped afterwards. Nothing of the playing stream is
- * touched: not its chunks, not its rings, not its declared state. The processor is not
- * called: it is not prepared again (every variant has the same shapes) and no phase of
- * it runs for the build, whose inferences would call its hooks beside the playing
+ * figure (anira_handler_prepare; for a flexible window one pass at each of three
+ * lengths, each beside the playing stream), in a session of its own with its own chunks
+ * and its own State buffers, which is dropped afterwards. Nothing of the playing stream
+ * is touched: not its chunks, not its rings, not its declared state. The processor is
+ * not called: it is not prepared again (every variant has the same shapes) and no phase
+ * of it runs for the build, whose inferences would call its hooks beside the playing
  * stream's own, on the handler's one prepared pointer. The pass of an added plan
  * therefore measures the engine alone, and the plan's figure is that time plus the
  * hooks' times of the last prepare: per hook the largest time the handler's ready plans
@@ -1371,26 +1453,29 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  * ratio. A variant with a plan on a JavaScript engine (WebAssembly), which never runs on
  * the driver thread, is no such plan: beside an inline stream, forced or chosen by auto,
  * the add is refused with ANIRA_ERROR_NOT_SUPPORTED before anything is built. Those
- * plans run inline all the same until the next prepare, which resolves the execution
- * again over every variant; under a forced inline nothing would resolve otherwise, and
- * that last record is not written. A first inference of an added plan in the stream may
- * make its engine bind memory: the pass reached one chunk of the build's own, and a
- * built-in engine binds a chunk's buffers at its first inference on each (LiteRT keeps a
- * buffer per chunk memory); no built-in engine promises real-time safety, so that runs
- * outside RealtimeSanitizer's scope. A plan whose engine binds a chunk's buffers on a
- * coarser boundary than the chunks of the playing stream start on is refused
- * (ANIRA_ERROR_CONFIG naming both figures): only a prepare builds the chunks. On a
- * failure nothing is published and everything the call built is released: the report,
- * the plan count, the latency, the entry count and anira_handler_rt_error are as before
- * the call. So it is when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY):
- * everything it allocates, the tables it publishes included, exists before the first new
- * plan is visible, and nothing behind that can fail. The callbacks of the call (an
- * engine's init, load, prepare, unprepare and unload) run on the calling thread beside
- * the playing stream: from inside one, every control entry of the handler is refused
- * with ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work.
- * Beside a worker stream the load and the warm-up share the inference threads and the
- * core with the playing stream, so misses during the call are possible. A model of
- * another form is another handler.
+ * plans run inline all the same (a flexible window's excepted: a plan that lacks
+ * ANIRA_ENGINE_FLAG_DYNAMIC_TIME or ANIRA_ENGINE_FLAG_REALTIME_SAFE is dropped or
+ * refused, and one whose calls cannot fit their period refused,
+ * ANIRA_ERROR_NOT_SUPPORTED) until the next prepare, which resolves the execution again
+ * over every variant; under a forced inline nothing would resolve otherwise, and that
+ * last record is not written. A first inference of an added plan in the stream may make
+ * its engine bind memory: the pass reached one chunk of the build's own, and a built-in
+ * engine binds a chunk's buffers at its first inference on each (LiteRT keeps a buffer
+ * per chunk memory); no built-in engine promises real-time safety, so that runs outside
+ * RealtimeSanitizer's scope. A plan whose engine binds a chunk's buffers on a coarser
+ * boundary than the chunks of the playing stream start on is refused (ANIRA_ERROR_CONFIG
+ * naming both figures): only a prepare builds the chunks. On a failure nothing is
+ * published and everything the call built is released: the report, the plan count, the
+ * latency, the entry count and anira_handler_rt_error are as before the call. So it is
+ * when the call runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything it allocates,
+ * the tables it publishes included, exists before the first new plan is visible, and
+ * nothing behind that can fail. The callbacks of the call (an engine's init, load,
+ * prepare, unprepare and unload) run on the calling thread beside the playing stream:
+ * from inside one, every control entry of the handler is refused with
+ * ANIRA_ERROR_INVALID_STATE; the getters answer and the two Static entries work. Beside
+ * a worker stream the load and the warm-up share the inference threads and the core with
+ * the playing stream, so misses during the call are possible. A model of another form is
+ * another handler.
  * @param handler The handler; prepared or not.
  * @param model The variant: a model of the form the handler's variants have
  *        (anira_pipeline_add_inference). Copied; the handle may be destroyed when the
@@ -1411,7 +1496,10 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  *         property), a variant without a plan, or a plan whose buffer alignment the chunks of
  *         the playing stream do not have; ANIRA_ERROR_NOT_SUPPORTED,
  *         ANIRA_ERROR_EXTENSION_UNKNOWN and ANIRA_ERROR_EXTENSION_UNCONSUMED as
- *         anira_handler_create. On a prepared handler also ANIRA_ERROR_NOT_SUPPORTED on
+ *         anira_handler_create. On a prepared handler also ANIRA_ERROR_NOT_SUPPORTED for a
+ *         flexible variant whose plans' engines lack per-call lengths (and the real-time
+ *         promise beside an inline or hybrid stream) or whose calls beside an inline stream
+ *         cannot fit their period, naming the engine and the tensor or the block, and on
  *         WebAssembly for a variant with a plan on a JavaScript engine beside an inline stream,
  *         which would run it on the driver thread (the message names the plan, the engine and
  *         the remedy: under the inline ANIRA_EXECUTION_AUTO chose, a variant without that plan

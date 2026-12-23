@@ -277,7 +277,7 @@ bool carries(anira_dtype dtype) noexcept {
 
 // A ranked tensor type of the record's engine dims and dtype: what a buffer over a slot's
 // memory, or a managed one, is created with (the signature's dynamic extents resolved to the
-// pinned window's).
+// template's).
 LiteRtRankedTensorType ranked_type_of(std::span<const int64_t> dims, anira_dtype dtype) {
     LiteRtRankedTensorType type{};
     type.element_type = litert_type_of(dtype);

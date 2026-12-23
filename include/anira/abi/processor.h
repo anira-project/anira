@@ -51,14 +51,15 @@
  * pre-release every host end and every model tensor is host memory (ANIRA_DOMAIN_HOST, the host
  * domain a contract declares per tensor with anira_contract_set_host_domain), each model tensor
  * in its spec's dtype. One pre_process call forms exactly one chunk; a host block that holds
- * several hops forms several chunks, one call each. Every phase callback receives an
- * anira_processor_ctx that anira fills on its own stack for the duration of the call: the
- * phase, the engine and provider of the plan the chunk was submitted under, the tensor counts
- * of the model's input and output lists, the entry the chunk occupies, and an opaque frame. The
- * tensors and the rings are not in the record: a processor asks per slot, the tensor's position
- * in the model configuration's input or output list (the order the engine binds, and the one
- * number every entry of anira_handler uses). Every accessor returns a status and fills an
- * out-parameter, reset on any status but ANIRA_OK: anira_processor_input_role and
+ * several hops forms several chunks, one call each (where the calls vary in length, one per
+ * window the call runs, each the largest legal one its elements allow). Every phase callback
+ * receives an anira_processor_ctx that anira fills on its own stack for the duration of the
+ * call: the phase, the engine and provider of the plan the chunk was submitted under, the
+ * tensor counts of the model's input and output lists, the entry the chunk occupies, and an
+ * opaque frame. The tensors and the rings are not in the record: a processor asks per slot, the
+ * tensor's position in the model configuration's input or output list (the order the engine
+ * binds, and the one number every entry of anira_handler uses). Every accessor returns a status
+ * and fills an out-parameter, reset on any status but ANIRA_OK: anira_processor_input_role and
  * anira_processor_output_role answer what the tensor is (the spec's anira_role);
  * anira_processor_input_ring and anira_processor_output_ring hand out the ring of a Streamed
  * tensor in the phase that moves it (pre_process for an input, post_process for an output);
@@ -81,11 +82,14 @@
  * tensor, anira_processor_default_post_process pushes one hop per Streamed output; a Static
  * slot is materialised ahead of pre_process and captured behind post_process by anira itself).
  * A filled slot means the processor owns the phase for every slot with a host end and calls the
- * default itself for what it does not handle. anira counts: after pre_process every Streamed
- * input ring must have given up exactly the slot's hop per channel, after post_process every
- * Streamed output ring must have gained exactly its hop. A shortfall is repaired, so the stream
- * stays aligned (the missing elements are discarded from an input ring, an output ring is
- * topped up with zeros); an excess cannot be undone. Either way anira_handler_rt_error reads
+ * default itself for what it does not handle. The hop is the chunk's: where the model declares
+ * a flexible window each call runs the largest legal windows its elements allow, so a slot's
+ * hop varies from chunk to chunk, and it is the slot's model tensor's Time extent in this chunk
+ * less the slot's overlap. anira counts: after pre_process every Streamed input ring must have
+ * given up exactly the chunk's hop of the slot per channel, after post_process every Streamed
+ * output ring must have gained exactly its hop. A shortfall is repaired, so the stream stays
+ * aligned (the missing elements are discarded from an input ring, an output ring is topped up
+ * with zeros); an excess cannot be undone. Either way anira_handler_rt_error reads
  * ANIRA_ERROR_CONFIG and one latched record names the phase, the tensor, the expected and the
  * moved count. A phase callback that returns anything but ANIRA_OK fails its chunk: the status
  * goes into anira_handler_rt_error with one latched record naming the phase, and the chunk
@@ -226,7 +230,7 @@ ANIRA_API size_t ANIRA_CALL anira_ring_peek_past_block(const anira_ring* ring,
 
 /**
  * @brief Pushes count elements into one channel. A full ring overwrites its oldest elements;
- * anira sizes an output ring so that one hop per submitted chunk always fits.
+ * anira sizes an output ring so that the hop of every submitted chunk always fits.
  * @param ring An output ring of the processor context, or NULL.
  * @param channel The channel, below anira_ring_num_channels.
  * @param in count elements of dtype, packed.
@@ -841,13 +845,13 @@ typedef struct anira_processor_desc {
  * @brief The default pre_process, for a processor that wants it ("call super"): for every
  * Streamed input it pops one hop per channel from the ring into the model tensor, which
  * it reads as packed row-major memory: channel c of a tensor of n elements per channel
- * starts at element c * n. Where n is the hop, that is the plain pop. Where n is above
- * the hop, the receptive field of a sliding-window model, the n minus hop elements at
- * the head of the channel are the ring's history (anira_ring_peek_past_block) and the
- * hop is popped behind them. It never touches a tensor of another role. Real-time by
- * construction: no allocation, no lock, no system call. anira runs it itself, once per
- * chunk, when the processor's pre_process slot is NULL (or the pipeline has no
- * processor).
+ * starts at element c * n. Where n is the hop (the chunk's: a flexible window's varies
+ * per chunk), that is the plain pop. Where n is above the hop, the receptive field of a
+ * sliding-window model, the n minus hop elements at the head of the channel are the
+ * ring's history (anira_ring_peek_past_block) and the hop is popped behind them. It
+ * never touches a tensor of another role. Real-time by construction: no allocation, no
+ * lock, no system call. anira runs it itself, once per chunk, when the processor's
+ * pre_process slot is NULL (or the pipeline has no processor).
  * @param ctx The context the processor's pre_process received.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx or a ctx of another phase than
  *         ANIRA_PHASE_PRE_PROCESS; ANIRA_ERROR_CONFIG when the ring dtype of a Streamed input

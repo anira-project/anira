@@ -244,6 +244,16 @@ public:
     /// State), which has no ring.
     size_t input_hop(size_t slot) const noexcept;
     size_t output_hop(size_t slot) const noexcept;
+    /// A slot's hop under the anchor hop `anchor_hop` (D22, ThreadSafeStruct::m_anchor_hop): a
+    /// Streamed slot that follows the anchor hop (capi::DerivedSpec::m_follow_den above 0) advances
+    /// anchor_hop * m_follow_num / m_follow_den, every other slot its own hop (input_hop(),
+    /// output_hop()). Where the calls of the session run one anchor hop this is that hop's.
+    size_t input_hop_at(size_t slot, int64_t anchor_hop) const noexcept;
+    size_t output_hop_at(size_t slot, int64_t anchor_hop) const noexcept;
+    /// The anchor elements `elements` of input `slot` cover, for a Streamed slot that follows the
+    /// anchor hop: elements * m_follow_den / m_follow_num, rounded down, at most INT64_MAX;
+    /// nothing for any other slot (std::nullopt), whose own hop is its unit.
+    std::optional<int64_t> input_anchor_elements(size_t slot, size_t elements) const noexcept;
     /// A slot's channel count: the Channel axis extent of a Streamed slot, 1 without one and
     /// for every other slot.
     size_t input_channels(size_t slot) const noexcept;
@@ -265,7 +275,7 @@ public:
     /// whatever the model. What a switch over the execution reads:
     /// under worker execution the inference threads run every chunk; under inline execution the
     /// call runs and collects every chunk it forms, so it never waits for one; under hybrid
-    /// execution its calls that complete two hops or more hand every chunk but the first to the
+    /// execution its calls that run two inferences or more hand every chunk but the first to the
     /// inference threads as tickets (Core::run_batch), which an inference thread serves on a
     /// shared slot of the plan's pooled model when one is free at once, and its instance count is
     /// k, the driver thread's executor plus the shared slots the pool can run
@@ -343,7 +353,8 @@ public:
          * runner's to bind over the pair's port ahead of every inference.
          *
          * @param inputs What the validator derived per input tensor: the spec's extents and
-         * dtype (capi::DerivedSpec::m_dims, m_dtype)
+         * dtype (capi::DerivedSpec::m_dims, m_dtype), a Streamed slot's Time extent at the largest
+         * window a call runs (SessionElement::prepare; shape_chunk narrows a chunk to its own)
          * @param outputs The same per output tensor
          * @param input_state Per input tensor: whether it is a State slot
          * @param output_state Per output tensor: whether it is a State slot
@@ -499,6 +510,17 @@ public:
         // The struct's position in SessionElement::m_struct_pool: the chunk's entry
         // (anira_engine_ctx::entry, anira_processor_ctx::entry), set by prepare with the pool.
         uint32_t m_entry{0};
+        // The anchor hop the chunk runs (D22): the anchor elements its inference advances the
+        // stream by, a legal anchor hop (capi::CallAnchorHops); every Streamed slot's hop and
+        // window in the chunk follow from it (SessionElement::input_hop_at, shape_chunk). Set where
+        // the chunk is formed (Core::pre_process, on the driver thread) or timed (Core::
+        // warm_up_inference, at the window length its pass measures) by
+        // SessionElement::shape_chunk. Plain field of the thread that holds the chunk where it
+        // forms or times it (the driver thread, a prepare's control thread), read there and in the
+        // collection and post_process of the driver thread: no inference thread reads it. What it
+        // shapes, the descriptors' Time extents, reaches an inference thread with the chunk by the
+        // queue handoffs, like the stamps above.
+        int64_t m_anchor_hop{0};
         // One descriptor per slot of either side over the chunk's storage (built by the
         // constructor; a State slot's bound by the processor runner per inference): the engine
         // call's anira_engine_ctx names these arrays, a processor context copies one for a
@@ -521,6 +543,22 @@ public:
         std::vector<std::span<std::byte>> m_input_bytes;
         std::vector<std::span<std::byte>> m_output_bytes;
     };
+
+    /**
+     * @brief Shapes a chunk for the anchor hop it runs (D22)
+     *
+     * Sets the chunk's anchor hop (ThreadSafeStruct::m_anchor_hop) and, where the calls of the
+     * session vary in length (the Hard stream's capi::CallAnchorHops::varies), the Time extent of
+     * every Streamed slot's descriptor to that slot's window there (capi::window_at_anchor_hop):
+     * the chunk's buffers, built at the largest window a call runs, carry a packed prefix of
+     * that window, channel c's at c times it, which the processor's phases and the engine call
+     * read through the descriptor. Where they do not vary the descriptors keep the extents they
+     * were built with. The caller holds the chunk. No allocation, no lock: the driver thread's.
+     *
+     * @param chunk The chunk, the caller's
+     * @param anchor_hop A legal anchor hop at or below the largest a call runs
+     */
+    void shape_chunk(ThreadSafeStruct& chunk, int64_t anchor_hop) const noexcept ANIRA_NONBLOCKING;
 
     /// The session's chunks, built by prepare: m_num_structs of them (the Hard stream's count,
     /// twice its steady-state bound; else one per instance, see prepare), each a chunk's storage

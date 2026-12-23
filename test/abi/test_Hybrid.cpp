@@ -1,5 +1,5 @@
 // Hybrid execution (#260): ANIRA_EXECUTION_HYBRID runs a handler's inferences on the driver thread
-// as inline does, and shares a call that completes several hops with the inference threads: every
+// as inline does, and shares a call that runs several inferences with the inference threads: every
 // chunk but the first is offered to them, and an inference thread serves the offer on a shared slot
 // of the plan's pooled model when one is free at once, and the driver thread runs, on the
 // handler's own executor, every chunk no inference thread took. The latency is sized as a
@@ -9,7 +9,7 @@
 // of its block's period, and a chunk not done by then is a miss.
 //
 // What is checked: the surface and the resolution (a stateful model, a range in which no call
-// completes two hops, a context without a pool: inline, with an Info record); the pooled model
+// runs two inferences, a context without a pool: inline, with an Info record); the pooled model
 // and the own executor; the stream (worker's and inline's samples), the latency against the
 // calculator's worker term at n = k (one batch and several, the pickup margin once per call);
 // parallel calls by order (the driver thread's on its own executor, the helpers' on shared
@@ -626,7 +626,7 @@ TEST(AbiHybrid, TheContractCarriesHybrid) {
 }
 
 // A forced hybrid that can gain nothing over inline resolves to inline, with one Info record that
-// says why: a stateful model, a host block range in which no call completes two hops, a context
+// says why: a stateful model, a host block range in which no call runs two inferences, a context
 // without a pool. Where it gains something it stays hybrid and writes no such record.
 TEST(AbiHybrid, AHybridThatCanGainNothingResolvesToInline) {
     struct Case {
@@ -649,7 +649,7 @@ TEST(AbiHybrid, AHybridThatCanGainNothingResolvesToInline) {
          .m_stateful = false,
          .m_block = k_block,
          .m_resolved = ANIRA_EXECUTION_INLINE,
-         .m_why = "two hops"},
+         .m_why = "two inferences"},
         {.m_name = "no pool",
          .m_threads = 0,
          .m_stateful = false,
@@ -2056,10 +2056,11 @@ TEST(AbiHybrid, AHybridTwinWithoutAnInferenceThreadRunsInlinesWork) {
     EXPECT_EQ(engine.m_shared_calls.load(), 0);
 }
 
-// A generator shares a call by its demand (InferenceManager::hops_formable's generator branch): a
-// pop of four hops forms four chunks from the demand and shares them (its first chunk held until
-// a helper's has started), and the call takes the ratio's wait, which a call that cannot share
-// does not; a pop of one hop forms one chunk and takes none. Every pop delivers its block.
+// A generator shares a call by its demand (InferenceManager::forms_several_chunks's generator
+// branch): a pop of four hops forms four chunks from the demand and shares them (its first chunk
+// held until a helper's has started), and the call takes the ratio's wait, which a call that
+// cannot share does not; a pop of one hop forms one chunk and takes none. Every pop delivers its
+// block.
 TEST(AbiHybrid, AGeneratorSharesACallByItsDemand) {
     const Context context(k_pool);
     HybridEngine engine;

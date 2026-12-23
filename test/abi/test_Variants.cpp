@@ -854,8 +854,11 @@ std::vector<FormCase> form_cases() {
     cases.push_back({"the window minimum",
                      base,
                      [] {
+                         // A flexible window on a dynamic Time axis, at 512 beside the
+                         // output's fixed window, which its time ratio makes the anchor hop.
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 256, 512, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 256, 512, 0);
+                         parts.m_out.time_ratio(1, 1);
                          return parts.model();
                      },
                      "variants[1]: input slot 0 'in': the window minimum is 256, but 512 in "
@@ -864,7 +867,8 @@ std::vector<FormCase> form_cases() {
                      base,
                      [] {
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 512, 1024, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 512, 1024, 0);
+                         parts.m_out.time_ratio(1, 1);
                          return parts.model();
                      },
                      "variants[1]: input slot 0 'in': the window maximum is 1024, but 512 in "
@@ -877,22 +881,26 @@ std::vector<FormCase> form_cases() {
                          return parts.model();
                      },
                      "variants[1]: input slot 0 'in': the overlap is 128, but 0 in variants[0]"});
-    // One flexible window, [256, 512], pinned differently: the second variant's output declares
-    // a time ratio of 1/1, which fixes the anchor hop at its own window, 512; without it the
-    // window takes the smallest hop, 256.
-    cases.push_back({"the hop",
+    // One flexible window, [256, 1024], beside an output of the fixed window 256: the second
+    // variant's output declares a time ratio of 1/1, which fixes the anchor hop at 256; without it
+    // the output keeps its own hop and the calls may run 256 to 1024. Every tensor runs the same
+    // window (256), but the anchor hops differ.
+    cases.push_back({"the range of anchor hops",
                      [] {
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 256, 512, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 256, 1024, 0);
+                         parts.m_out = anira_test::stream_tensor("out", 1, 256, 256);
                          return parts.model();
                      },
                      [] {
                          FormParts parts;
-                         parts.m_in = windowed("in", 512, 256, 512, 0);
+                         parts.m_in = windowed("in", ANIRA_DYNAMIC, 256, 1024, 0);
+                         parts.m_out = anira_test::stream_tensor("out", 1, 256, 256);
                          parts.m_out.time_ratio(1, 1);
                          return parts.model();
                      },
-                     "variants[1]: input slot 0 'in': the hop is 512, but 256 in variants[0]"});
+                     "variants[1]: the range of anchor hops is only 256, but 256 to 1024 in "
+                     "variants[0]"});
     // The same extents, [4, 4], with the Time tag on the other axis.
     cases.push_back({"the Time axis",
                      [] {
@@ -996,12 +1004,13 @@ TEST(Variants, TheRefusalNamesTheVariantThatDiffers) {
                     "variants[2]: the number of input tensors is 2, but 1 in variants[0]");
 }
 
-// The form is compared again under the contract at prepare, where a flexible window is pinned
-// to the host block. Both variants take 256 to 1024 samples per inference and produce 256; the
-// second declares its output's time ratio as 1/1, which fixes its anchor hop at 256. Without a
-// contract both take the smallest hop, 256, and are of one form; under host blocks of 512 the
-// first takes 512 per inference and the second 256.
-TEST(Variants, TheFormIsComparedAgainUnderTheContract) {
+// The form includes the anchor hops a call may run (D31), which the windows and the time ratios
+// give together, whatever the contract. Both variants take 256 to 1024 samples per inference and
+// produce 256; the second declares its output's time ratio as 1/1, which fixes its anchor hop at
+// 256, while the first's may vary per call: they are of other forms at create already. Under a
+// Hard contract the first alone is refused too: its fixed output has no ratio to follow hops
+// that vary.
+TEST(Variants, TheFormComparesTheRangeOfAnchorHops) {
     const auto flexible = [](bool declared_ratio) {
         anira::ModelConfig config;
         config.add_model_path(k_engine, "2");
@@ -1016,18 +1025,19 @@ TEST(Variants, TheFormIsComparedAgainUnderTheContract) {
     };
     const anira::ModelConfig first = flexible(false);
     const anira::ModelConfig second = flexible(true);
-    Rig rig({&first, &second});
-    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
-    EXPECT_EQ(rig.prepare(plain_contract()), ANIRA_ERROR_CONFIG);
+    const Rig rig({&first, &second});
+    EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(rig.m_message,
-                    "variants[1]: input slot 0 'in': the shape is [1, 256], but [1, 512] in "
+                    "variants[1]: the range of anchor hops is only 256, but 256 to 1024 in "
                     "variants[0]");
-    EXPECT_EQ(anira_handler_plan_report(rig.h()), nullptr) << "a refused prepare prepares nothing";
 
-    // Each of them alone prepares under that contract.
-    Rig alone({&second});
+    Rig alone({&first});
     ASSERT_EQ(alone.m_status, ANIRA_OK) << alone.m_message;
-    EXPECT_EQ(alone.prepare(plain_contract()), ANIRA_OK) << alone.m_message;
+    EXPECT_EQ(alone.prepare(plain_contract()), ANIRA_ERROR_CONFIG);
+    expect_contains(alone.m_message,
+                    "tensor 'out': window 256 without a time ratio keeps a hop of its own");
+    EXPECT_EQ(anira_handler_plan_report(alone.h()), nullptr)
+        << "a refused prepare prepares nothing";
 }
 
 // The variants of a shared stage declare one max_instances, because the latency is computed for

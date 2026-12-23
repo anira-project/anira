@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -315,6 +316,7 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
                                                m_budget_ms,
                                                m_pickup_margin_ms);
     m_block_hops = latency_calculator.get_block_hops();
+    m_call_hops = capi::call_anchor_hops(session.m_derived, m_contract);
     m_input_driven = has_streamable_input();
     m_latency = latency_calculator.get_synced_output_latencies();
     // Twice the steady-state bound: a wait-free reset() leaves every in-flight
@@ -359,12 +361,13 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
     }
 
     // Send rings: one host block plus the adaptation leftover (LatencyCalculator).
-    // Receive rings: every inference slot's result plus the latency priming.
+    // Receive rings: every inference slot's result plus the latency priming, a result at the
+    // largest window a call runs.
     m_send_buffer_size = latency_calculator.get_send_buffer_sizes();
     m_receive_buffer_size.clear();
     m_receive_buffer_size.reserve(session.num_outputs());
     for (size_t i = 0; i < session.num_outputs(); ++i) {
-        size_t const postprocess_output_size = session.output_hop(i);
+        size_t const postprocess_output_size = session.output_hop_at(i, m_call_hops.m_largest);
         m_receive_buffer_size.push_back(
             postprocess_output_size > 0 ? num_chunks * postprocess_output_size + m_latency[i] : 0);
     }
@@ -455,13 +458,61 @@ void HardStream::drop_hop() {
     }
 }
 
+bool HardStream::inputs_ready() const {
+    const SessionElement& session = m_session;
+    for (size_t slot = 0; slot < session.num_inputs(); ++slot) {
+        const size_t hop = session.input_hop(slot);
+        if (hop == 0) { continue; }
+        for (size_t channel = 0; channel < session.input_channels(slot); ++channel) {
+            if (send_ring(slot).available(channel) < hop) { return false; }
+        }
+    }
+    return true;
+}
+
+int64_t HardStream::ready_anchor_elements() const {
+    const SessionElement& session = m_session;
+    int64_t ready = INT64_MAX;
+    for (size_t slot = 0; slot < session.num_inputs(); ++slot) {
+        const size_t hop = session.input_hop(slot);
+        if (hop == 0) { continue; }
+        size_t fewest = SIZE_MAX;
+        for (size_t channel = 0; channel < session.input_channels(slot); ++channel) {
+            fewest = std::min(fewest, send_ring(slot).available(channel));
+        }
+        const std::optional<int64_t> covered = session.input_anchor_elements(slot, fewest);
+        if (!covered.has_value()) {
+            // A hop of its own: one hop or nothing.
+            if (fewest < hop) { return 0; }
+            continue;
+        }
+        ready = std::min(ready, *covered);
+    }
+    return ready;
+}
+
+int64_t HardStream::next_anchor_hop() const {
+    if (m_input_driven) {
+        // One legal anchor hop: a chunk per full hop of every streamable input.
+        if (!m_call_hops.varies()) { return inputs_ready() ? m_call_hops.m_smallest : 0; }
+        return m_call_hops.next_hop(ready_anchor_elements());
+    }
+    // A generator: the demanded reference-output samples (the anchor's) no chunk covers yet.
+    return m_call_hops.next_hop(static_cast<int64_t>(
+        std::min<size_t>(m_pending_pull_samples, static_cast<size_t>(INT64_MAX))));
+}
+
 void HardStream::owe_fills(size_t hops) {
     // The youngest chunk not yet collected is the newest timestamp (pre_process inserts at the
-    // front); every struct that holds one is of the current generation (a reset clears the
-    // list).
+    // front), held by a struct of the current generation: a reset clears the list and the new
+    // stream numbers its chunks afresh, while a struct of the stream before it, still in flight
+    // and not yet reclaimed, keeps its own stamp, which may be the same (reclaim_stale_structs
+    // would drop fills credited to it).
     if (!m_time_stamps.empty()) {
+        const uint64_t generation = m_session.m_generation.load(std::memory_order::relaxed);
         for (const auto& chunk : m_session.m_struct_pool) {
             if (!chunk->m_free.load(std::memory_order::relaxed) &&
+                chunk->m_dispatch_generation == generation &&
                 chunk->m_time_stamp == m_time_stamps.front()) {
                 chunk->m_fills_after += hops;
                 return;
@@ -475,7 +526,8 @@ void HardStream::owe_fills(size_t hops) {
 bool HardStream::place_pending_fills() {
     const SessionElement& session = m_session;
     while (m_pending_fills > 0) {
-        if (!receive_rings_have_room()) { return false; }
+        // A fill is one hop of the smallest anchor hop (drop_hop).
+        if (!receive_rings_have_room(m_call_hops.m_smallest)) { return false; }
         if (m_dropped_hops != nullptr) {
             m_dropped_hops->place();
         } else {
@@ -492,11 +544,11 @@ bool HardStream::place_pending_fills() {
     return true;
 }
 
-bool HardStream::receive_rings_have_room() {
+bool HardStream::receive_rings_have_room(int64_t anchor_hop) {
     const SessionElement& session = m_session;
     for (size_t i = 0; i < session.num_outputs(); ++i) {
-        size_t const hop = session.output_hop(i);
-        if (hop == 0) { continue; }  // Non-streamable outputs have no ring
+        if (session.output_hop(i) == 0) { continue; }  // Non-streamable outputs have no ring
+        size_t const hop = session.output_hop_at(i, anchor_hop);
         const RingBuffer& ring = receive_ring(i);
         if (ring.capacity() - ring.available(0) < hop) { return false; }
     }

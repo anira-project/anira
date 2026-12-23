@@ -117,7 +117,8 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
   (``anira_handler_get_execution``) answers too, and ``pickup_margin_ms``, the pickup margin the
   latency is sized with beside the budget (:ref:`usage-pickup-margin`: an idle inference
   thread's worst pickup under the pool's wait strategy for a worker or hybrid plan, 0 for an
-  inline one; the same in every row, a row of a variant added at run time included).
+  inline one; the same in every row, a row of a variant added at run time included), and the
+  window lengths the warm-up measured (below).
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
   ``dtype`` and ``ring_dtype`` (0 without a ring), ``window``, ``hop`` and ``window_derived`` (0 on a
@@ -141,10 +142,20 @@ applies it.
 result: ``warmup_iterations``, ``warmup_outcome`` (``anira_warmup_outcome``: ``NONE`` without a
 pass, ``FIXED``, ``STABLE``, ``CAPPED`` for a pass that did not settle in 32 inferences,
 ``REUSED`` for the model's figure from an earlier prepare), ``measured_ms`` (the maximum of the last
-four inference times) and ``median_ms``. Beside it the **real-time factor** ``rt_factor``: the
-inference time (``measured_ms``, or ``budget_ms`` without a measurement) over the anchor's hop
-period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0 is an inference as long as the
-audio it produces. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
+four inference times) and ``median_ms``, and the window lengths it measured with its figure at
+each: ``measured_low_window`` / ``measured_low_ms``, ``measured_mid_window`` / ``measured_mid_ms``
+and ``measured_high_window`` / ``measured_high_ms``, the anchor's window in anchor elements. A
+fixed window reports its one window as both ends and no middle (0). A flexible window
+(:ref:`usage-flexible-windows`) runs a pass at the largest window a call runs, the smallest legal one
+and the legal one nearest their middle, and every window's time is estimated from the three points:
+the line through the two ends, or the parabola through all three where the middle lies above the
+line beyond the warm-up's tolerance. Its ``warmup_iterations`` count every pass, ``measured_ms``,
+``median_ms`` and, under a measured budget, ``budget_ms`` are the largest window's. Beside it the
+**real-time factor** ``rt_factor``: the inference time (``measured_ms``, or ``budget_ms`` without a
+measurement) over the anchor's hop period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0
+is an inference as long as the audio it produces. For a flexible window it is the worst window's,
+the largest estimated time of a legal window over the anchor elements it advances, usually the
+smallest window's, where an inference's overhead weighs most. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
 and for an inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared
 slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the pool resolves it, one value
 for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
@@ -169,7 +180,8 @@ of that and the driver thread's share of a block against the driver ratio (:ref:
    * - ``ANIRA_RT_NOT_REALTIME``
      - 1 or more
      - The pool cannot finish what the stream submits: misses are certain, and the miss policy
-       fills them. The session is sized for one host block's burst, and the prepare succeeds.
+       fills them. The session is sized for one host block's burst, and the prepare succeeds
+       (an inline execution of a flexible window excepted, :ref:`usage-flexible-windows`).
    * - ``ANIRA_RT_UNMEASURED``
      -
      - No pass (an explicit budget with ``ANIRA_WARMUP_NONE`` or ``FIXED`` 0): the factor is the
@@ -188,7 +200,15 @@ smaller (:ref:`usage-fractional-blocks`). A fixed block of whole hops
 gives :math:`\lambda` = ``rt_factor``; a block range from 256 to 512 over a hop of 512 twice that;
 a range from 1 sample
 :math:`\lambda = T \cdot f_s`, the inference time over one sample's period (20.8 µs at 48 kHz),
-so such a range keeps an inline plan comfortable only below 10.4 µs at the default ratio. The
+so such a range keeps an inline plan comfortable only below 10.4 µs at the default ratio. Where
+the calls vary in length (a flexible window, :ref:`usage-flexible-windows`) a call runs its windows
+rather than one inference per hop, and the load counts them, each window at its own length's
+estimated time: :math:`\lambda = \max_b S(b) f_s / b`, :math:`S(b)` the largest sum of the
+estimates over the windows a call forms from the at most :math:`R - 1 + b` elements it holds
+(:math:`R` the smallest anchor hop); a call that runs a few long windows weighs less than its hops,
+and a short call of a short window weighs that window's time, not the largest window's: under a
+window [32, unbounded] with blocks of 32 to 512 a call of 32 runs one window of at most 63
+elements. The
 verdict is ``COMFORTABLE`` below the resolved ``driver_ratio`` (0.5 unless set), ``MARGINAL``
 below 1 (the host's callback may overrun under load; at a ratio of 0 a plan is at best
 marginal), and ``NOT_REALTIME`` from 1: a block's inferences take longer than its period, and the
@@ -254,7 +274,8 @@ plan line name the pickup margin the row carries.
     ...
 
 A slot line names how a window was chosen where the spec did not fix it: ``derived from the Time
-extent``, ``derived, flexible, pinned to the anchor hop`` or ``flexible, pinned to the anchor hop``.
+extent``, ``derived, flexible: the smallest a call runs`` or ``flexible: the smallest a call runs``
+(each call runs the largest legal windows its elements allow, :ref:`usage-flexible-windows`).
 
 .. _usage-select-plan:
 
@@ -373,7 +394,8 @@ model files that spell one window differently are variants.
    * - **Identical**
      - The number of tensors per side, and at every position the role, the canonical name, the
        dtype, the resolved extents, the channel count, the window in effect (minimum, maximum,
-       overlap, the value a flexible one is pinned to), the hop and the Time axis; the anchor; the
+       overlap, the window it runs at), the hop and the Time axis; the anchor and the range of
+       anchor hops (:ref:`usage-flexible-windows`); the
        State pairs (which input is fed from which output); whether the handler is exclusive (a
        stateful model or a declared State pair); and, unless the handler is exclusive,
        ``max_instances``.
@@ -391,8 +413,8 @@ count. The latency is computed for one instance count (:doc:`../latency`, :math:
 with fewer instances would run below it. An exclusive handler runs one inference at a time whatever
 its variants declare, so the value is not compared there.
 
-The rule is checked three times: at ``anira_handler_create`` on the configurations alone (a
-flexible window is compared as the smallest anchor hop pins it), at ``anira_handler_prepare`` under
+The rule is checked three times: at ``anira_handler_create`` on the configurations alone (the
+anchor hops depend on the model alone), at ``anira_handler_prepare`` under
 the contract, and at ``anira_handler_add_variant``. A difference is ``ANIRA_ERROR_CONFIG``, and the
 message names the variant, the property and both values, and for a tensor's property its slot:
 
@@ -617,7 +639,9 @@ the call, in order:
     the driver ratio, still runs inline, with one Warning per add naming each such plan and what
     it lacks (:ref:`usage-variant-cost`); the next prepare resolves the execution again over every
     variant the handler has then. Under a forced inline nothing would resolve otherwise, and there
-    is no such Warning.
+    is no such Warning. A model with a flexible window is the exception, under either inline: its
+    added plans need per-call lengths and the real-time promise, and a call of theirs that cannot
+    fit its period is refused (``ANIRA_ERROR_NOT_SUPPORTED``, :ref:`usage-flexible-windows`).
   - On WebAssembly a variant with a plan on a JavaScript engine is refused beside an inline
     stream, forced or chosen by ``auto`` (``ANIRA_ERROR_NOT_SUPPORTED``, naming the plan, the
     engine and the remedy, the handler as it was): such an engine runs on the inference Workers
@@ -701,8 +725,9 @@ control entry is refused there, whatever it names: the refusal follows the threa
 Warnings and cost
 ~~~~~~~~~~~~~~~~~
 
-What differs between variants without breaking the form rule is reported, never refused: one
-Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
+What differs between variants without breaking the form rule is reported, not refused (a flexible
+window's added plans excepted, :ref:`usage-flexible-windows`): one Warning record each, in the
+group ``anira.capi`` (:doc:`../logging`).
 
 - **Internal latencies at prepare.** The handler reports the largest internal latency per output
   over its variants. A variant with less plays that many samples early against the reported
@@ -723,7 +748,10 @@ Warning record each, in the group ``anira.capi`` (:doc:`../logging`).
   until the next prepare. Beside a forced inline stream there is no such record (a prepare would
   run them inline too). For a plan without the promise the add also writes, in either case, the
   prepare's Warning, which says that its engine's ``reset`` and ``process`` run on the driver
-  thread outside RealtimeSanitizer's scope (:ref:`logging-prepare`).
+  thread outside RealtimeSanitizer's scope (:ref:`logging-prepare`). A flexible window's plans are
+  the exception beside either inline: they need the per-call lengths and the real-time promise,
+  and their calls fit their period, or the add drops or refuses them
+  (:ref:`usage-flexible-windows`).
 
 .. code-block:: text
 

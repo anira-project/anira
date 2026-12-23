@@ -85,7 +85,8 @@ A chunk is one inference's worth of data, one hop of every Streamed tensor. In o
 1. materialise the Static inputs into their model tensors;
 2. ``pre_process``, on the thread that produces the host end (the one that drives the Hard entries;
    under Async an inference thread): every input slot's host end to its model tensor. One call forms
-   exactly one chunk; a host block of several hops forms several;
+   exactly one chunk; a host block of several hops forms several (where the calls vary in length,
+   one per window the call runs);
 3. on an inference thread, or under inline execution (:ref:`usage-execution`) on the driver
    thread once every chunk of the call is formed: bind the State pairs, ``before_inference``, the
    edge into the engine's domain, the engine, the edge back, ``after_inference``, flip the State
@@ -167,7 +168,10 @@ moves nothing, returns 0 and records ``ANIRA_ERROR_CONFIG`` (a channel out of ra
 when the processor fills the phase that moves that ring; its channel count and domain never do.
 
 **The hop rule.** After ``pre_process`` every Streamed input ring must have given up exactly its hop
-per channel, after ``post_process`` every Streamed output ring gained exactly its hop. A shortfall
+per channel, after ``post_process`` every Streamed output ring gained exactly its hop. The hop is the
+chunk's: under a flexible window each call runs the largest legal windows its elements allow
+(:ref:`usage-flexible-windows`), so a slot's hop varies from chunk to chunk, and it is the slot's
+model tensor's Time extent in that chunk less its overlap; a processor reads it there. A shortfall
 is repaired (missing elements discarded from an input ring, an output topped up with zeros), an
 excess cannot be undone; either way ``rt_error()`` reads ``ANIRA_ERROR_CONFIG`` and one record names
 the phase, the tensor and both counts.
@@ -234,7 +238,7 @@ more (:doc:`custom_engines`).
      - Once per prepare of each handler, on its caller, after the plan report is built, with an
        ``anira_prepare_info`` (:cpp:class:`anira::PrepareInfo`: ``handler()``, ``report()``,
        ``num_entries()``, a template of every slot's model end (the spec's dtype and shape at the
-       pinned window, the host domain, all-zero strides, no memory), the canonical names,
+       window in use, the host domain, all-zero strides, no memory), the canonical names,
        ``flags()`` / ``exclusive()``: ``ANIRA_PREPARE_EXCLUSIVE`` when the inferences run one at a
        time and in order, and ``own_executor()``: ``ANIRA_PREPARE_OWN_EXECUTOR`` when an engine
        builds an executor of its own for the handler, both informational for a processor). Size the per-entry scratch here and hand

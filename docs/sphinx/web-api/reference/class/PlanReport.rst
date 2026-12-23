@@ -12,7 +12,7 @@ its variant, engine and provider (a ``PlanQuery``, ``anira::PlanQuery``), null w
 empty optional. A slot row (``PlanSlot``) says where its edge takes the bytes (``edgeClass``, an
 ``anira_edge_class``) and who moves them (``movedBy``, an ``anira_mover_flags``: nobody, anira's own
 code, or the engine's runtime), with ``reason`` saying why, and the window a Streamed slot runs at
-(``window`` and ``hop``, a flexible window as the anchor hop pinned it; ``windowDerived`` where its
+(``window`` and ``hop``, a flexible window's the smallest a call runs; ``windowDerived`` where its
 spec declared none and the window was derived from the Time axis); a plan row (``PlanInfo``) names the
 memory its provider computes in (``memoryKind``, an ``anira_memory_kind``: unified on the CPU path,
 unknown for a device provider, since a browser exposes no device's memory kind, so its slots read
@@ -26,7 +26,11 @@ model's reused figure, an estimate for a variant added at run time, or none;
 ``anira_execution``: worker or inline, the handler's, as
 :js:meth:`InferenceHandler.getExecution` answers it; :ref:`web-inline`), and the pickup margin its
 latency is sized with (``pickupMarginMs``: an idle Worker's worst pickup for a worker plan, 0 for an
-inline one; :ref:`usage-pickup-margin`).
+inline one; :ref:`usage-pickup-margin`), and the window lengths the warm-up measured with its figure
+at each (``measuredLowWindow``, ``measuredMidWindow``, ``measuredHighWindow`` and
+``measuredLowMs``, ``measuredMidMs``, ``measuredHighMs``: a fixed window's one window as both ends,
+a flexible window's smallest, middle and largest, from which every window's time is estimated;
+:ref:`usage-flexible-windows`).
 
 .. js:autoclass:: PlanReport.PlanReport
    :short-name:

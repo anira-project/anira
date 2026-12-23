@@ -137,7 +137,9 @@ typedef struct anira_engine_load_info {
     /**
      * num_inputs templates in slot order, State tensors included: the ENGINE side of every
      * input, the spec's dtype and the extents in the engine's order (the entry's layout
-     * applied) at the pinned window, all-zero strides, ANIRA_DOMAIN_HOST, no memory (never
+     * applied) at the largest window a call runs (a flexible window's Time extent varies per
+     * call between the windows at the smallest anchor hop and the largest a call holds, under
+     * ANIRA_ENGINE_FLAG_DYNAMIC_TIME), all-zero strides, ANIRA_DOMAIN_HOST, no memory (never
      * dereferenced). What process will be handed, minus the data.
      */
     const anira_tensor* inputs;

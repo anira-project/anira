@@ -42,7 +42,7 @@ namespace anira::engine {
 /// engine's init slot once per engine object (the carrier remembers; a refused init throws and
 /// leaves the object uninitialised, so the next load's init tries again). do_load fills an
 /// anira_engine_load_info (the row, the variant, the engine-side template of every slot of the
-/// record at the pinned window, the name each slot binds to, the shared slots) and calls the
+/// record at the largest window, the name each slot binds to, the shared slots) and calls the
 /// descriptor's load with it, keeping what it handed back as this loaded model's loaded
 /// pointer (NULL, and nothing called, for a descriptor without a load); a status other than
 /// ANIRA_OK is anira::StatusError with it, naming the engine. The engine bound the slots

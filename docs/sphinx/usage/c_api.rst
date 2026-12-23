@@ -161,7 +161,9 @@ three such ``anira_model_config`` handles:
 - ``anira_handler_plan_report`` returns the newest report after either call. A report pointer
   taken earlier stays valid, with the rows it had, until the next prepare or destroy.
 - ``anira_plan_info.state`` is a tail field, and so are the fields behind it: the hook fields
-  (``before_inference_ms``, ``after_inference_ms``, ``hook_source``), ``execution`` and
-  ``pickup_margin_ms``, which ends the row (136 bytes on a 64-bit target and on wasm32): a caller
+  (``before_inference_ms``, ``after_inference_ms``, ``hook_source``), ``execution``,
+  ``pickup_margin_ms`` and the measured points (``measured_low_window``,
+  ``measured_mid_window``, ``measured_high_window``, ``measured_low_ms``, ``measured_mid_ms``,
+  ``measured_high_ms``), which end the row (184 bytes on a 64-bit target and on wasm32): a caller
   compiled against a header that ends before one of them gets its rows without it, by the stride
   rule above.

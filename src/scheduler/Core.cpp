@@ -1518,20 +1518,6 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
     session->m_initialized.store(true, std::memory_order::release);
 }
 
-bool Core::inputs_ready(const std::shared_ptr<SessionElement>& session) {
-    for (size_t tensor_index = 0; tensor_index < session->num_inputs(); tensor_index++) {
-        if (session->input_hop(tensor_index) > 0) {
-            for (size_t channel = 0; channel < session->input_channels(tensor_index); channel++) {
-                if (session->hard_stream().send_ring(tensor_index).available(channel) <
-                    session->input_hop(tensor_index)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
 void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                               const SessionElement::PlanTable& plans,
                               bool share) {
@@ -1547,42 +1533,51 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     // call where an inference thread sleeps on the queue, for the whole call
     // (detail::JobQueue::try_enqueue_unwoken).
     size_t unwoken = 0;
+    // The smallest legal anchor hop: what a call leaves waiting is less, and a dropped hop is
+    // one (drop_hop).
+    const auto smallest = static_cast<size_t>(stream.m_call_hops.m_smallest);
     while (true) {
-        if (stream.m_input_driven) {
-            // Push-driven: one inference per full hop of every streamable input.
-            if (!inputs_ready(session)) { break; }
-        } else {
-            // Generator (no streamable input): one inference per hop of demanded reference
-            // output samples. The demand is consumed before the attempt, mirroring the
-            // input-driven failure path below, which consumes one hop of input and produces
-            // one hop of zeros -- so the demand stays bounded even when the pool is exhausted.
-            size_t const hop = session->output_hop(session->reference_slot());
-            if (stream.m_pending_pull_samples < hop) { break; }
-            stream.m_pending_pull_samples -= hop;
+        // The call's next window (D22): the largest legal one its anchor elements allow, an
+        // input-driven session's in its send rings, a generator's in its demand; none once fewer
+        // than the smallest legal anchor hop are left.
+        const int64_t anchor_hop = stream.next_anchor_hop();
+        if (anchor_hop == 0) { break; }
+        // A generator's chunk covers that much of the demand, taken before the attempt: the
+        // chunk's pre_process may reset the stream (a processor that calls anira_handler_reset),
+        // which empties the demand, and a decrement behind it would wrap. A chunk whose
+        // pre_process failed covers it too: it completes as zeros at its stream position.
+        if (!stream.m_input_driven) {
+            stream.m_pending_pull_samples -= static_cast<size_t>(anchor_hop);
         }
-        SessionElement::ThreadSafeStruct* const chunk = pre_process(session, plans, unwoken);
+        SessionElement::ThreadSafeStruct* const chunk =
+            pre_process(session, plans, anchor_hop, unwoken);
 
         if (chunk == nullptr) {
-            // No slot is free: every slot holds a chunk not yet collected. This hop and every
-            // other one the call made ready get no inference. Each is dropped (drop_hop: one hop
-            // of every Streamed input, its fill kept under the miss policy) and owes one hop of
-            // that fill on every Streamed output at its own stream position, behind the chunks
-            // claimed before it (owe_fills): the stream stays on its hop grid, the send ring
-            // never holds more than one call's leftover (a full ring would overwrite its oldest
-            // samples), and every hop of input yields exactly one hop of output, in order, so the
-            // output is back at its latency once the late chunks are collected. A generator drops
-            // every hop of the demand. A non-streamable slot has no ring. The handler's rt_error
-            // records ANIRA_ERROR_CAPACITY.
+            // No chunk was formed, and no pre_process ran: a generator's window goes back to the
+            // demand, whose hops are dropped below.
+            if (!stream.m_input_driven) {
+                stream.m_pending_pull_samples += static_cast<size_t>(anchor_hop);
+            }
+            // No slot is free: every slot holds a chunk not yet collected. This window and
+            // everything else the call made ready get no inference. Every hop of the smallest
+            // legal anchor hop it holds is dropped (drop_hop: one such hop of every Streamed
+            // input, its fill kept under the miss policy) and owes one hop of that fill on every
+            // Streamed output at its own stream position, behind the chunks claimed before it
+            // (owe_fills): the stream stays aligned, the send ring never holds more than one
+            // call's leftover (a full ring would overwrite its oldest samples), and every hop of
+            // input yields exactly one hop of output, in order, so the output is back at its
+            // latency once the late chunks are collected. A generator drops every such hop of
+            // the demand. A non-streamable slot has no ring. The handler's rt_error records
+            // ANIRA_ERROR_CAPACITY.
             size_t dropped = 0;
             while (true) {
+                if (!stream.m_input_driven) { stream.m_pending_pull_samples -= smallest; }
                 stream.drop_hop();
                 ++dropped;
                 if (stream.m_input_driven) {
-                    if (!inputs_ready(session)) { break; }
-                } else {
-                    size_t const hop = session->output_hop(session->reference_slot());
-                    if (stream.m_pending_pull_samples < hop) { break; }
-                    stream.m_pending_pull_samples -= hop;
+                    if (!stream.inputs_ready()) { break; }
+                } else if (stream.m_pending_pull_samples < smallest) {
+                    break;
                 }
             }
             stream.owe_fills(dropped);
@@ -1767,9 +1762,9 @@ Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
             chunk->m_dispatch_generation != generation) {
             continue;
         }
-        // A result is only placed while the receive rings can take it; unread output is never
-        // overwritten.
-        if (!stream.receive_rings_have_room()) { return Collect::NoRoom; }
+        // A result is only placed while the receive rings can take it, at its own window; unread
+        // output is never overwritten.
+        if (!stream.receive_rings_have_room(chunk->m_anchor_hop)) { return Collect::NoRoom; }
         // The non-real-time mode waits for every chunk without limit, as set_non_realtime()
         // promises, whatever the caller's deadline: an Explicit wait, which ends when no
         // inference thread is left and which RealtimeSanitizer checks (the host chose the mode).
@@ -1899,10 +1894,14 @@ size_t Core::get_num_loaded_models() {
 
 SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<SessionElement>& session,
                                                     const SessionElement::PlanTable& plans,
+                                                    int64_t anchor_hop,
                                                     size_t& unwoken) {
     HardStream& stream = session->hard_stream();
     for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
         if (session->m_struct_pool[i]->m_free.exchange(false)) {
+            // The window the chunk runs (D22): its anchor hop, and every Streamed slot's extent
+            // there, which its pre_process fills and its engine call reads.
+            session->shape_chunk(*session->m_struct_pool[i], anchor_hop);
             // The one load of the session's selection for this chunk, out of the table the
             // running entry holds its read lease on: the plan index is stamped on the struct
             // with the plan's slot and what it reports, and the hooks, the engine call and
@@ -1931,14 +1930,23 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
                 session->stamp_state_epoch(session->m_struct_pool[i]->m_variant);
             const anira_status formed =
                 session->m_processor.pre_process(*session->m_struct_pool[i]);
-            stream.m_time_stamps.insert(stream.m_time_stamps.begin(), stream.m_current_queue);
-            session->m_struct_pool[i]->m_time_stamp = stream.m_current_queue;
-            if (formed != ANIRA_OK) {
-                // A processor's pre_process failed (the chain recorded it and kept the input
-                // rings aligned): no model input exists for this chunk. It keeps its struct
-                // and timestamp and completes as zeros at its stream position without being
-                // enqueued, the path a full queue takes, so exactly one chunk was consumed and
-                // exactly one (silent) chunk will be produced.
+            // A reset inside the pre_process (a processor that calls anira_handler_reset, on this
+            // thread) started the stream over and cleared its time stamps: the chunk is the
+            // stream's before it, stale, and takes no position in the new one.
+            const bool reset_inside = session->m_struct_pool[i]->m_dispatch_generation !=
+                                      session->m_generation.load(std::memory_order::relaxed);
+            if (!reset_inside) {
+                stream.m_time_stamps.insert(stream.m_time_stamps.begin(), stream.m_current_queue);
+                session->m_struct_pool[i]->m_time_stamp = stream.m_current_queue;
+            }
+            if (reset_inside || formed != ANIRA_OK) {
+                // A stale chunk completes as zeros at once, unrun, and the next call's reclaim
+                // frees its struct (reclaim_stale_structs), as a chunk a reset makes stale inside
+                // its batch does. A processor's pre_process that failed (the chain recorded it and
+                // kept the input rings aligned) left no model input for this chunk: it keeps its
+                // struct and timestamp and completes as zeros at its stream position without
+                // being enqueued, the path a full queue takes, so exactly one chunk was consumed
+                // and exactly one (silent) chunk will be produced.
                 session->complete_with_zeros(session->m_struct_pool[i]);
             } else if (session->on_driver_thread()) {
                 // A session on the driver thread (inline or hybrid execution): the chunk stays
@@ -2254,14 +2262,51 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
                           "set the warmup to ANIRA_WARMUP_NONE with an explicit budget)");
 #endif
     }
+    // The window lengths (D34): the largest a call runs first, which primes an engine's memory for
+    // the largest (D33); where the calls vary in length the smallest legal one and the legal one
+    // nearest their middle behind it. Each is the anchor's window at its anchor hop, the unit the
+    // estimate and the plan row count in.
+    const capi::CallAnchorHops& calls = session->hard_stream().m_call_hops;
+    const capi::Derived& derived = session->m_derived;
+    const auto point_at = [&derived](int64_t anchor_hop, const WarmupFigure& pass) {
+        return MeasuredPoint{.m_window = capi::anchor_window_at(derived, anchor_hop),
+                             .m_ms = pass.m_measured_ms};
+    };
+    WarmupFigure figure = warm_up_pass(session, plan, calls.m_largest);
+    figure.m_points.m_high = point_at(calls.m_largest, figure);
+    figure.m_points.m_low = figure.m_points.m_high;
+    if (!calls.varies()) { return figure; }
+    // Every further pass adds its inferences to the figure's, and a pass that did not settle makes
+    // the figure's outcome CAPPED; the times stay the largest window's.
+    const auto add_pass = [&figure](const WarmupFigure& pass) {
+        figure.m_iterations += pass.m_iterations;
+        if (pass.m_outcome == ANIRA_WARMUP_OUTCOME_CAPPED) {
+            figure.m_outcome = ANIRA_WARMUP_OUTCOME_CAPPED;
+        }
+    };
+    const WarmupFigure smallest = warm_up_pass(session, plan, calls.m_smallest);
+    add_pass(smallest);
+    figure.m_points.m_low = point_at(calls.m_smallest, smallest);
+    if (const int64_t middle = calls.middle_hop(); middle != 0) {
+        const WarmupFigure between = warm_up_pass(session, plan, middle);
+        add_pass(between);
+        figure.m_points.m_mid = point_at(middle, between);
+    }
+    return figure;
+}
+
+WarmupFigure Core::warm_up_pass(const std::shared_ptr<SessionElement>& session,
+                                uint32_t plan,
+                                int64_t anchor_hop) {
     const capi::HardContract& hard = session->hard_stream().m_contract;
     WarmupEstimator estimator(hard.m_warmup, hard.m_warmup_iterations, clock_step_ns());
-    while (!estimator.done()) { estimator.add(warm_up_inference(session, plan)); }
+    while (!estimator.done()) { estimator.add(warm_up_inference(session, plan, anchor_hop)); }
     return estimator.figure();
 }
 
 InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& session,
-                                       uint32_t plan) {
+                                       uint32_t plan,
+                                       int64_t anchor_hop) {
     std::shared_ptr<SessionElement::ThreadSafeStruct> chunk;
     for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& candidate :
          session->m_struct_pool) {
@@ -2277,7 +2322,8 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
                               " found no free struct in the session's pool");
     }
     // The stamps pre_process() gives a chunk, without its pre_process and its time stamp: the
-    // chunk is no position of the stream.
+    // chunk is no position of the stream. Its window is the pass's length (warm_up_plan).
+    session->shape_chunk(*chunk, anchor_hop);
     session->stamp_plan(*chunk, plan);
     chunk->m_completed_as_zeros = false;
     chunk->m_fills_after = 0;
@@ -2372,10 +2418,10 @@ bool dead_key(const FigureKey& key) noexcept {
 }
 
 /// Whether a figure answers a warm-up: UNTIL_STABLE asks for one UNTIL_STABLE measured, FIXED n
-/// for one of UNTIL_STABLE or of FIXED m >= n.
+/// for one of UNTIL_STABLE or of FIXED m >= n (each pass of the figure ran m, whatever their sum).
 bool answers(const ModelFigure& figure, anira_warmup_mode mode, uint32_t iterations) {
     if (figure.m_mode == ANIRA_WARMUP_UNTIL_STABLE) { return true; }
-    return mode == ANIRA_WARMUP_FIXED && figure.m_figure.m_iterations >= iterations;
+    return mode == ANIRA_WARMUP_FIXED && figure.m_fixed_iterations >= iterations;
 }
 
 }  // namespace

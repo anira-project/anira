@@ -23,7 +23,11 @@ namespace anira {
  * none for a processor that fills neither before_inference nor after_inference (or no processor),
  * the processor's id where it has one, else its registration. Ids rather than objects, so that
  * identical plugins, which register their own engine and processor objects under the same ids,
- * share the figure and report the same latency: an id names one implementation. The 2.x catch-all
+ * share the figure and report the same latency: an id names one implementation. Where the model
+ * declares a flexible window the record's Time extents are the smallest window and the largest a
+ * call runs (which the largest host block decides), so a figure's measured points (D34,
+ * WarmupFigure::m_points) are always the windows of the record it is stored under, and a contract
+ * whose calls run other windows asks another key. The 2.x catch-all
  * id anira.v2.custom, under which compat/v2.hpp registers every 2.x custom backend, names none, so
  * such an engine is keyed by its registration (its carrier). What decides the inference time is in
  * the key; the host rate, the block range and the driver ratio, which decide the latency and the
