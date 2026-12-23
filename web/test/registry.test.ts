@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AbiModule } from '../src/abi/bindings'
 import { anira_log_level, anira_phase, anira_status } from '../src/abi/enums'
+import { anira_log_record } from '../src/abi/layout'
 import { consoleLogSink } from '../src/log'
 import { Registry, keyOf, type Engine, type EngineLoadInfo } from '../src/registry'
 
@@ -517,9 +518,10 @@ test("a scope's registry writes the records it is handed to the console unless i
     UTF8ToString: (ptr: number) => strings[ptr] ?? '',
   } as unknown as AbiModule
   const RECORD = 64
-  module.HEAPU32[RECORD >>> 2] = anira_log_level.ANIRA_LOG_WARNING
-  module.HEAPU32[(RECORD + 40) >>> 2] = 1024
-  module.HEAPU32[(RECORD + 48) >>> 2] = 2048
+  const f = anira_log_record.fields
+  module.HEAPU32[(RECORD + f.level.offset) >>> 2] = anira_log_level.ANIRA_LOG_WARNING
+  module.HEAPU32[(RECORD + f.group.offset) >>> 2] = 1024
+  module.HEAPU32[(RECORD + f.message.offset) >>> 2] = 2048
   const warn = t.mock.method(console, 'warn', () => {})
 
   const registry = new Registry()
