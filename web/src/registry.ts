@@ -187,14 +187,18 @@ type EngineEntry = Entry<EngineFactory, Engine> & {
 }
 
 /**
- * The Error of an engine whose init failed, naming its id, with what the init threw as its
- * `cause`; `where` places the call that meets it (" in this inference Worker" for a load).
+ * The Error of an engine whose init failed (its `initFailure` is set), naming its id, with what the
+ * init threw as its `cause`: `at` the scope's boot, or `at` a load on the inference Worker whose
+ * boot it failed.
  */
-const initFailed = (entry: EngineEntry, cause: unknown, where = ''): Error =>
-  new Error(
+const initFailed = (entry: EngineEntry, at: 'boot' | 'load'): Error => {
+  const cause = entry.initFailure?.cause
+  const where = at === 'load' ? ' in this inference Worker' : ''
+  return new Error(
     `the JavaScript engine '${entry.name}' failed its init${where}: ${errorText(cause)}`,
     { cause }
   )
+}
 
 const status = (result: number | void): number => (result ?? anira_status.ANIRA_OK) | 0
 
@@ -278,7 +282,7 @@ export class Registry {
       })
     )
     const failed = engines.find((entry) => entry.initFailure !== null)
-    if (failed?.initFailure) throw initFailed(failed, failed.initFailure.cause)
+    if (failed) throw initFailed(failed, 'boot')
   }
 
   private processorOf(module: AbiModule, key: number): Processor {
@@ -404,9 +408,7 @@ export class Registry {
     // fails with the init's error, which names what went wrong, where the engine would at best
     // say it was not initialised.
     const entry = this.engines.get(key)
-    if (entry?.initFailure) {
-      throw initFailed(entry, entry.initFailure.cause, ' in this inference Worker')
-    }
+    if (entry?.initFailure) throw initFailed(entry, 'load')
     const engine = this.engineOf(module, key, idPtr)
     if (record === 0) {
       throw new Error(
