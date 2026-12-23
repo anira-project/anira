@@ -1268,20 +1268,21 @@ export class AniraBindings {
    * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), auto execution (ANIRA_EXECUTION_AUTO), no
    * edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
    * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal
-   * here) or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
-   * host_block_max allows the blocks between them on the range's quantum
-   * (anira_contract_hard_set_host_block_quantum: its multiples; without one, every whole
-   * anchor element, or every multiple of host_block_min where that is below one anchor
-   * element, so a host that may pass blocks below its announced minimum announces a
-   * smaller one). A block need not be whole: a fractional block (for a model with no
-   * stream at the host rate, e.g. a control-rate decoder at samplesPerBlock / 2048.0) is
-   * taken as the rational the latency calculation recovers from it (1e-6 relative,
-   * denominator at most 2^20), and the host moves an element of a stream only once a
-   * whole one has accumulated: after its k-th call it has pushed and popped floor(k * b)
-   * elements of a stream whose block is b, so one call carries floor(b) or ceil(b) of
-   * them (0 or 1 for 0.25, the 1 on every fourth call); under a range of fractional
-   * blocks, floor(b_1 + ... + b_k) of the blocks so far, the same rule for a varying
-   * block, and such a range declares its quantum
+   * here) or both finite and > 0 with host_block_min <= host_block_max
+   * (anira_handler_prepare refuses a host_block_max above 2^48 anchor elements,
+   * ANIRA_ERROR_CONFIG); host_block_min < host_block_max allows the blocks between them
+   * on the range's quantum (anira_contract_hard_set_host_block_quantum: its multiples;
+   * without one, every whole anchor element, or every multiple of host_block_min where
+   * that is below one anchor element, so a host that may pass blocks below its announced
+   * minimum announces a smaller one). A block need not be whole: a fractional block (for
+   * a model with no stream at the host rate, e.g. a control-rate decoder at
+   * samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers
+   * from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a
+   * stream only once a whole one has accumulated: after its k-th call it has pushed and
+   * popped floor(k * b) elements of a stream whose block is b, so one call carries
+   * floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call); under a
+   * range of fractional blocks, floor(b_1 + ... + b_k) of the blocks so far, the same
+   * rule for a varying block, and such a range declares its quantum
    * (anira_contract_hard_set_host_block_quantum: audio blocks of 1 to 512 samples over
    * 2048 are the range 1/2048 to 512/2048 with the quantum 1/2048).
    *

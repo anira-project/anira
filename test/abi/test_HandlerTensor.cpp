@@ -2195,6 +2195,18 @@ TEST(AbiHandlerTensor, AQuantumsGridItCannotCountOnIsConfigAtPrepare) {
         << tiny_default.m_message;
     const Prepared fine_default = prepare(1, 1.0 / 2048.0, 1.0, 0.0);
     EXPECT_EQ(fine_default.m_status, ANIRA_OK) << fine_default.m_message;
+    // A largest block of more than 2^48 units of its grid (2^44 frames on a grid of 2^-20), and a
+    // host_block_max above 2^48 anchor elements (1e300, which the setter takes), before anything
+    // rationalises it.
+    const Prepared wide = prepare(1, 1.0 / 1048576.0, 17592186044416.0, 0.0);
+    EXPECT_EQ(wide.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(wide.m_message.find("too large to count its blocks"), std::string::npos)
+        << wide.m_message;
+    const Prepared huge = prepare(1, 1.0, 1e300, 0.0);
+    EXPECT_EQ(huge.m_status, ANIRA_ERROR_CONFIG);
+    EXPECT_NE(huge.m_message.find("host_block_max 1e+300 exceeds 2^48 anchor elements"),
+              std::string::npos)
+        << huge.m_message;
 
     const Prepared fixed = prepare(4, 0.25, 0.25, 0.0);
     ASSERT_EQ(fixed.m_status, ANIRA_OK) << fixed.m_message;

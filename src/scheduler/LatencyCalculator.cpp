@@ -51,9 +51,9 @@ int64_t ceil_with_epsilon(double value) {
 constexpr int64_t k_max_grid_hop = int64_t{1} << 31;
 
 // The largest block a grid may hold in its units (LatencyCalculator::block_grid), 2^48: a block,
-// the multiples' walk past it (first_multiple() up to twice it) and the figures the worst case
-// forms from it (a block times its batch delay) stay inside int64. Far above any host: 512 frames
-// on a grid of 2^31 steps per hop is 2^40.
+// the multiples' walk past it (first_multiple() up to twice it) and a block's own term in the
+// worst case's figures stay inside int64. Far above any host: 512 frames on a grid of 2^31 steps
+// per hop is 2^40.
 constexpr int64_t k_max_grid_units = int64_t{1} << 48;
 
 /// `grid` on the least common denominator of the blocks it holds: where one multiple of the quantum

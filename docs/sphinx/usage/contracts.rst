@@ -59,8 +59,9 @@ device (``hard_host_blocks``).
   those blocks.
 - The blocks are doubles, both 0 (unset) or both finite and above 0 with ``min <= max``; anything
   else is ``ANIRA_ERROR_INVALID_ARGUMENT``. Unset blocks are legal on the contract and refused at
-  prepare (``ANIRA_ERROR_CONFIG``, "Hard host blocks missing"). ``host_block_max`` is also the most
-  one call may carry: a Hard entry refuses a larger block.
+  prepare (``ANIRA_ERROR_CONFIG``, "Hard host blocks missing"), as is a ``host_block_max`` above 2^48
+  anchor elements, the most the latency calculation counts. ``host_block_max`` is also the most one
+  call may carry: a Hard entry refuses a larger block.
 
 .. _usage-flexible-windows:
 

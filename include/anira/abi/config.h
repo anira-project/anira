@@ -474,8 +474,9 @@ ANIRA_API void ANIRA_CALL anira_tensor_spec_destroy(anira_tensor_spec* spec) ANI
  * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), auto execution (ANIRA_EXECUTION_AUTO), no
  * edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
  * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal here)
- * or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
- * host_block_max allows the blocks between them on the range's quantum
+ * or both finite and > 0 with host_block_min <= host_block_max (anira_handler_prepare
+ * refuses a host_block_max above 2^48 anchor elements, ANIRA_ERROR_CONFIG);
+ * host_block_min < host_block_max allows the blocks between them on the range's quantum
  * (anira_contract_hard_set_host_block_quantum: its multiples; without one, every whole
  * anchor element, or every multiple of host_block_min where that is below one anchor
  * element, so a host that may pass blocks below its announced minimum announces a
