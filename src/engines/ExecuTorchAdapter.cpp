@@ -722,7 +722,7 @@ void Instance::run(const anira_engine_ctx& ctx) {
         m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
         if (m_output_planned[slot]) { continue; }
         const CallSlot::Memory& memory = m_output_memory[slot];
-        executorch::aten::Tensor method_output(m_method_outputs[slot]);
+        const executorch::aten::Tensor method_output(m_method_outputs[slot]);
         if (std::cmp_not_equal(method_output.numel(), memory.m_elements)) {
             executorch_check(executorch::runtime::resize_tensor(
                                  method_output,
