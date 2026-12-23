@@ -416,9 +416,11 @@ target_sources(anira_objects
         # Scheduler
         src/scheduler/InferenceManager.cpp
         src/scheduler/InferenceThread.cpp
+        src/scheduler/ChunkMark.cpp
         src/scheduler/CompletionWord.cpp
         src/scheduler/Core.cpp
         src/scheduler/SessionElement.cpp
+        src/scheduler/HardStream.cpp
         src/scheduler/LatencyCalculator.cpp
         src/scheduler/Warmup.cpp
 
@@ -477,7 +479,10 @@ target_sources(anira_objects PRIVATE
     src/capi/providers.cpp
     src/capi/memory.cpp
     src/capi/version.cpp
-    src/capi/handler.cpp
+    src/capi/control.cpp
+    src/capi/hard.cpp
+    src/capi/selection.cpp
+    src/capi/ticket.cpp
     src/capi/processor.cpp
     src/capi/engine.cpp
     src/capi/tensor.cpp

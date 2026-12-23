@@ -61,12 +61,6 @@ bool valid_variant_state(anira_variant_state state) {
 bool valid_late_policy(anira_late_policy policy) {
     return policy == ANIRA_LATE_FINISH || policy == ANIRA_LATE_DROP;
 }
-bool valid_priority(anira_priority priority) {
-    return priority >= ANIRA_PRIORITY_AUTO && priority <= ANIRA_PRIORITY_BATCH;
-}
-bool valid_delivery(anira_delivery delivery) {
-    return delivery == ANIRA_DELIVERY_POLLED || delivery == ANIRA_DELIVERY_IMMEDIATE;
-}
 bool valid_domain(anira_domain domain) {
     return domain >= ANIRA_DOMAIN_HOST && domain <= ANIRA_DOMAIN_FRAME;
 }
@@ -140,17 +134,15 @@ std::shared_ptr<anira::capi::BytesCarrier> make_carrier(const void* bytes,
     return std::make_shared<anira::capi::BytesCarrier>(bytes, size, ownership, release, ctx);
 }
 
-// A host block, step or rate in a refusal's words: %g names NaN, inf and every fraction a host can
-// have meant (0.25, 0.333333).
+}  // namespace
+
+namespace anira::capi {
+
 std::string figure_text(double value) {
     std::array<char, 32> text{};
     static_cast<void>(std::snprintf(text.data(), text.size(), "%g", value));
     return {text.data()};
 }
-
-}  // namespace
-
-namespace anira::capi {
 
 std::string host_blocks_refusal(double host_block_min, double host_block_max, double host_rate) {
     const bool unset = host_block_min == 0.0 && host_block_max == 0.0;
@@ -176,26 +168,22 @@ std::string host_blocks_refusal(double host_block_min, double host_block_max, do
     return {};
 }
 
-std::string host_block_step_refusal(double host_block_min,
-                                    double host_block_max,
-                                    double host_block_step) {
-    if (host_block_step == 0.0) { return {}; }  // no step declared
-    if (!(std::isfinite(host_block_step) && host_block_step > 0.0)) {
-        return "host_block_step " + figure_text(host_block_step) +
-               " must be finite and > 0 (0 declares no step)";
-    }
-    // A range's width bounds its step; a fixed contract's one block takes any.
-    const bool range = host_block_min > 0.0 && host_block_min < host_block_max;
-    if (range && host_block_step > host_block_max - host_block_min) {
-        return "host_block_step " + figure_text(host_block_step) +
-               " exceeds the width of the range " + figure_text(host_block_min) + " to " +
-               figure_text(host_block_max);
+std::string host_block_quantum_refusal(double host_block_quantum) {
+    if (host_block_quantum == 0.0) { return {}; }  // no quantum declared
+    if (!(std::isfinite(host_block_quantum) && host_block_quantum > 0.0)) {
+        return "host_block_quantum " + figure_text(host_block_quantum) +
+               " must be finite and > 0 (0 declares no quantum)";
     }
     return {};
 }
 
 bool valid_driver_ratio(double ratio) noexcept {
     return ratio == ANIRA_DRIVER_RATIO_AUTO || (ratio >= 0.0 && ratio <= 1.0);
+}
+
+bool valid_async_deadline(double deadline_ms) noexcept {
+    // Any finite negative deadline is none, whatever its size; -infinity is refused with NaN.
+    return std::isfinite(deadline_ms) && deadline_ms <= k_max_async_deadline_ms;
 }
 
 double resolved_driver_ratio(double ratio, anira_execution execution) noexcept {
@@ -276,7 +264,11 @@ anira_status ANIRA_CALL anira_tensor_spec_set_axis(anira_tensor_spec* spec,
                                                    int64_t extent) ANIRA_NOEXCEPT try {
     if (spec == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (i >= ANIRA_MAX_RANK || !valid_axis_tag(tag)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    if (extent <= 0 && extent != ANIRA_DYNAMIC) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    // Which axis and role a marker may stand on is validate's question (check_spec): the spec
+    // does not know its side here.
+    if (extent <= 0 && extent != ANIRA_DYNAMIC && extent != ANIRA_DATA_DEPENDENT) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     spec->m_axes[i] = anira::capi::Axis{.m_tag = tag, .m_extent = extent, .m_written = true};
     spec->m_ndim = std::max(spec->m_ndim, i + 1);
     return ANIRA_OK;
@@ -292,6 +284,15 @@ anira_status ANIRA_CALL anira_tensor_spec_set_window(anira_tensor_spec* spec,
     spec->m_window_min = window_min;
     spec->m_window_max = window_max;
     spec->m_overlap = overlap;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+// Whether the role has a window and whether the window holds a multiple is validate's question
+// (check_spec): the spec's window may be set after its quantum.
+anira_status ANIRA_CALL anira_tensor_spec_set_window_quantum(anira_tensor_spec* spec,
+                                                             int64_t quantum) ANIRA_NOEXCEPT try {
+    if (spec == nullptr || quantum < 0) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    spec->m_window_quantum = quantum;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -407,24 +408,22 @@ anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_contract* cont
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-// Checked against the blocks stored now; a later set_host_blocks that narrows the range below the
-// step is the prepare's refusal (validate's check_contract).
-anira_status ANIRA_CALL anira_contract_hard_set_host_block_step(anira_contract* contract,
-                                                                double host_block_step)
+// The quantum alone decides: its multiples between whatever ends the contract has, now or after a
+// later set_host_blocks, are the range's blocks.
+anira_status ANIRA_CALL anira_contract_hard_set_host_block_quantum(anira_contract* contract,
+                                                                   double host_block_quantum)
     ANIRA_NOEXCEPT try {
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
     // No anira_error to fill: the message reaches the boundary trace only.
-    const std::string refusal = anira::capi::host_block_step_refusal(hard->m_host_block_min,
-                                                                     hard->m_host_block_max,
-                                                                     host_block_step);
+    const std::string refusal = anira::capi::host_block_quantum_refusal(host_block_quantum);
     ANIRA_CAPI_REQUIRE(refusal.empty(),
                        nullptr,
                        ANIRA_ERROR_INVALID_ARGUMENT,
                        "contract: %s",
                        refusal.c_str());
-    hard->m_host_block_step = host_block_step;
+    hard->m_host_block_quantum = host_block_quantum;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -554,28 +553,32 @@ anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contract* contra
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::AsyncContract* async_part = contract->asynchronous();
     if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_async_deadline(deadline_ms)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     async_part->m_deadline_ms = deadline_ms;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
 anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract* contract,
                                                         anira_late_policy on_late,
-                                                        anira_priority priority,
-                                                        uint32_t lanes,
-                                                        uint32_t max_in_flight,
-                                                        anira_delivery delivery) ANIRA_NOEXCEPT
-    try {
+                                                        uint32_t parallel,
+                                                        uint32_t max_tickets) ANIRA_NOEXCEPT try {
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     anira::capi::AsyncContract* async_part = contract->asynchronous();
     if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    if (!valid_late_policy(on_late) || !valid_priority(priority) || !valid_delivery(delivery)) {
-        return ANIRA_ERROR_INVALID_ARGUMENT;
-    }
+    if (!valid_late_policy(on_late)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     async_part->m_on_late = on_late;
-    async_part->m_priority = priority;
-    async_part->m_lanes = lanes;
-    async_part->m_max_in_flight = max_in_flight;
-    async_part->m_delivery = delivery;
+    async_part->m_parallel = parallel;
+    async_part->m_max_tickets = max_tickets;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_async_set_window_max(anira_contract* contract,
+                                                            int64_t window_max) ANIRA_NOEXCEPT try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    if (!anira::capi::valid_async_window_max(window_max)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    async_part->m_window_max = window_max;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1241,11 +1244,10 @@ anira_status ANIRA_CALL anira_job_options_set_tail_flush(anira_job_options* opti
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_job_options_set_below_min(anira_job_options* options,
-                                                        anira_pad_policy policy) ANIRA_NOEXCEPT
-    try {
+anira_status ANIRA_CALL anira_job_options_set_pad(anira_job_options* options,
+                                                  anira_pad_policy policy) ANIRA_NOEXCEPT try {
     if (options == nullptr || !valid_pad_policy(policy)) { return ANIRA_ERROR_INVALID_ARGUMENT; }
-    options->m_below_min = policy;
+    options->m_pad = policy;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1341,6 +1343,10 @@ anira_status ANIRA_CALL anira_tensor_spec_window(const anira_tensor_spec* spec,
     *overlap = spec->m_overlap;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
+
+int64_t ANIRA_CALL anira_tensor_spec_window_quantum(const anira_tensor_spec* spec) ANIRA_NOEXCEPT {
+    return spec == nullptr ? 0 : spec->m_window_quantum;
+}
 
 anira_status ANIRA_CALL anira_tensor_spec_time_ratio(const anira_tensor_spec* spec,
                                                      int64_t* num,
@@ -1486,13 +1492,15 @@ anira_status ANIRA_CALL anira_contract_hard_host_blocks(const anira_contract* co
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
-anira_status ANIRA_CALL anira_contract_hard_host_block_step(const anira_contract* contract,
-                                                            double* host_block_step) ANIRA_NOEXCEPT
-    try {
-    if (contract == nullptr || host_block_step == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+anira_status ANIRA_CALL anira_contract_hard_host_block_quantum(const anira_contract* contract,
+                                                               double* host_block_quantum)
+    ANIRA_NOEXCEPT try {
+    if (contract == nullptr || host_block_quantum == nullptr) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
     const anira::capi::HardContract* hard = contract->hard();
     if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
-    *host_block_step = hard->m_host_block_step;
+    *host_block_quantum = hard->m_host_block_quantum;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1626,6 +1634,41 @@ anira_status ANIRA_CALL anira_contract_hard_latency(const anira_contract* contra
     const auto entry = std::next(hard->m_latencies.begin(), index);
     *canonical = entry->first.c_str();
     *samples = entry->second;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+// The Async read-back: what the setters or the contract file's async object stored.
+anira_status ANIRA_CALL anira_contract_async_deadline(const anira_contract* contract,
+                                                      double* deadline_ms) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || deadline_ms == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *deadline_ms = async_part->m_deadline_ms;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_async_policy(const anira_contract* contract,
+                                                    anira_late_policy* on_late,
+                                                    uint32_t* parallel,
+                                                    uint32_t* max_tickets) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || on_late == nullptr || parallel == nullptr ||
+        max_tickets == nullptr) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *on_late = async_part->m_on_late;
+    *parallel = async_part->m_parallel;
+    *max_tickets = async_part->m_max_tickets;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_async_window_max(const anira_contract* contract,
+                                                        int64_t* window_max) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || window_max == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::AsyncContract* async_part = contract->asynchronous();
+    if (async_part == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *window_max = async_part->m_window_max;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

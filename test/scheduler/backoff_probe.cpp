@@ -488,10 +488,11 @@ public:
     explicit StandInSession(InferenceQueue& queue)
         : m_queue(queue)
         , m_session(std::make_shared<SessionElement>(0,
+                                                     nullptr,
                                                      m_runner,
                                                      std::vector<size_t>{},
                                                      m_derived,
-                                                     m_hard,
+                                                     &m_hard,
                                                      1,
                                                      queue.make_producer_token())) {}
 

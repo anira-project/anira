@@ -198,7 +198,7 @@ TEST(DriverClock, AnOrdinaryCallWithoutAStreamedOutputReadsNoClock) {
 }
 
 // A hybrid call reads the clock only where a wait can come (#260): over a range up to two hops,
-// calls of exactly one hop share nothing (no ticket) and leave nothing in flight, and read no
+// calls of exactly one hop share nothing (no offer) and leave nothing in flight, and read no
 // clock, as inline's; calls of two hops share their second chunk with the inference threads and
 // read the clock at their start (and in a wait, if one comes).
 TEST(DriverClock, AHybridCallReadsTheClockOnlyWhereAWaitCanCome) {

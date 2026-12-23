@@ -106,7 +106,9 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
 
 - **One** ``anira_plan_info`` **per plan:** ``variant``, ``engine`` / ``engine_id``, ``provider`` /
   ``provider_id``, the engine's ``engine_flags`` (its promises as its loaded model answers them:
-  a registered engine's descriptor's, a built-in engine's own, 0 for each in this pre-release),
+  a registered engine's descriptor's, a built-in engine's own: ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``
+  on the CPU path of a native build, 0 on another provider and on the web in this
+  pre-release),
   ``budget_ms``, the device's ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured and
   what the processor's inference hooks took of it (below), ``state`` (``ANIRA_PLAN_READY``, or
   ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant), ``execution`` (``anira_execution``:
@@ -180,9 +182,9 @@ of a block's period the inferences that block completes take, over every block t
 allows: the **inline load** :math:`\lambda = \kappa \cdot \max_b P \lceil b/P \rceil / b`
 (:math:`\kappa` the real-time factor, :math:`P` the anchor's hop, :math:`b` in samples of the
 anchor). The blocks :math:`b` of a range are its two ends, as they are, and the blocks between
-them the worker's latency counts: every ``host_block_min + k * host_block_step`` under a declared
-step (:ref:`usage-fractional-blocks`), else every whole sample of the finest stream (the stream of
-the largest hop :math:`H`, a step of :math:`P/H` anchor samples). A fixed block of whole hops
+them the worker's latency counts: every multiple of the range's quantum, the declared
+``host_block_quantum`` or, without one, one anchor sample, or ``host_block_min`` where that is
+smaller (:ref:`usage-fractional-blocks`). A fixed block of whole hops
 gives :math:`\lambda` = ``rt_factor``; a block range from 256 to 512 over a hop of 512 twice that;
 a range from 1 sample
 :math:`\lambda = T \cdot f_s`, the inference time over one sample's period (20.8 µs at 48 kHz),
@@ -683,6 +685,16 @@ refused the same way: ``prepare``, ``add_variant`` and ``remove_variant`` return
 ``ANIRA_ERROR_INVALID_STATE``, and ``destroy`` does nothing and logs one Error record. A removal
 would wait for the entry it is called from, and the others would tear down what that entry runs
 on. Control entries belong on a control thread, beside the stream.
+
+**On an inference thread inside a chunk** of the same handler's session (a processor's
+``before_inference`` or ``after_inference`` under worker execution, or for a chunk of a hybrid
+call that an inference thread took, and an engine's ``process`` there; the inferences of a warm-up
+pass on the inference threads too) every control entry is refused the same way: ``prepare``,
+``add_variant`` and ``remove_variant`` return ``ANIRA_ERROR_INVALID_STATE``, and ``destroy``
+does nothing and logs one Error record. A removal of the chunk's own variant would wait
+for that chunk, a prepare or a destroy for the session's inferences in flight, the chunk among
+them, and any of them for a control entry of another thread that waits for the chunk. So every
+control entry is refused there, whatever it names: the refusal follows the thread, not the hook.
 
 .. _usage-variant-cost:
 

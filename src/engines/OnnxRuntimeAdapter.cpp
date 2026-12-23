@@ -8,9 +8,11 @@
  * graph's inputs and outputs by name where the entry's tensors record or the canonical name
  * matches one and by graph position otherwise, checked against the graph's shapes at load,
  * and every tensor of a call bound over anira's memory: Ort::Value tensors created per call
- * over the descriptors of the context, the outputs pre-created over the output descriptors'
- * memory and handed to Session::Run, so no result is copied. File-local over
- * anira::engine::Model: nothing of ONNX Runtime enters a public header.
+ * over the descriptors of the context at the extents each carries (a Time extent up to the
+ * template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME: call_extents), the outputs pre-created over the
+ * output descriptors' memory and handed to Session::Run, so no result is copied. A load whose
+ * calls vary in length runs without memory patterns. File-local over anira::engine::Model:
+ * nothing of ONNX Runtime enters a public header.
  */
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
@@ -20,14 +22,17 @@
 #include <onnxruntime_c_api.h>
 #include <onnxruntime_cxx_api.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -300,6 +305,12 @@ SharedEnvironment::SharedEnvironment(std::shared_ptr<const OnnxRuntimeEngine> en
                                      const Model& model)
     : m_engine(std::move(engine)) {
     m_options.SetIntraOpNumThreads(1);
+    // A load whose calls vary in length runs without memory patterns: with them, the first run
+    // at each new shape plans and caches that shape's pattern, so a stream allocates at every
+    // length it has not run before and keeps one entry per length; without them, a length
+    // allocates no more than a steady call once the warm-up ran both ends (#322's probe,
+    // test_ExtentsOnnxRuntime.cpp). A fixed load keeps the runtime's default.
+    if (model.time_varies()) { m_options.DisableMemPattern(); }
     append_provider(m_options, model);
 }
 
@@ -319,25 +330,33 @@ public:
     std::vector<EngineTensor> inputs() { return side_of(*m_session, true, m_allocator); }
     std::vector<EngineTensor> outputs() { return side_of(*m_session, false, m_allocator); }
 
-    /// Keeps, per slot, the name of the graph tensor it binds to and the engine dims of the
-    /// record: Session::Run matches every value to the name beside it, so the call keeps the
-    /// slot order on both sides.
+    /// Keeps, per slot, the name of the graph tensor it binds to and a CallSlot over the record's
+    /// tensor (what takes each call's memory and extents): Session::Run matches every value to the
+    /// name beside it, so the call keeps the slot order on both sides. `model` is the loaded
+    /// model's record, which outlives this instance.
     void bind(const Model& model,
               const std::vector<SlotBinding>& inputs,
               const std::vector<SlotBinding>& outputs);
 
     /// The FIXED warm-up of the record, over this instance's own scratch memory and through
-    /// the process path; a failing inference is StatusError(ANIRA_ERROR_ENGINE) with ONNX
-    /// Runtime's text.
+    /// the process path, `iterations` calls at the template and, for a record whose calls vary
+    /// in length (Model::time_varies), as many at the smallest extents; a failing inference is
+    /// StatusError(ANIRA_ERROR_ENGINE) with ONNX Runtime's text.
     void warm_up(uint32_t iterations) override;
 
-    /// One inference over the context's descriptors: ANIRA_ERROR_INVALID_ARGUMENT for a
-    /// descriptor this adapter cannot hand the engine, ANIRA_ERROR_ENGINE for a failing run.
+    /// One inference over the context's descriptors, each at the extents it carries
+    /// (call_extents: a Time extent up to the template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME):
+    /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
+    /// ANIRA_ERROR_ENGINE for a failing run, ANIRA_ERROR_CAPACITY for an output whose extent the
+    /// model decides past its destination's capacity (CallSlot::deliver_data_dependent).
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
 private:
     /// Binds every descriptor of the context and runs; throws StatusError for a descriptor
-    /// it cannot bind and Ort::Exception for a failing run.
+    /// it cannot bind and Ort::Exception for a failing run. An output whose extent the model
+    /// decides (D4) is not bound: the runtime allocates it, and its produced elements are
+    /// delivered into the descriptor's memory after the run
+    /// (CallSlot::deliver_data_dependent), or, in the warm-up, discarded.
     void run(const anira_engine_ctx& ctx);
 
     Ort::MemoryInfo m_memory_info;
@@ -348,14 +367,22 @@ private:
     std::vector<Ort::AllocatedStringPtr> m_name_store;  ///< every graph name, owned
     std::vector<const char*> m_input_names;             ///< per input slot: its graph name
     std::vector<const char*> m_output_names;            ///< per output slot
-    std::vector<std::vector<int64_t>> m_input_dims;     ///< per input slot: the engine dims
-    std::vector<std::vector<int64_t>> m_output_dims;
-    std::vector<size_t> m_input_elements;
-    std::vector<size_t> m_output_elements;
-    std::vector<anira_dtype> m_input_dtypes;  ///< per input slot: the record's dtype
-    std::vector<anira_dtype> m_output_dtypes;
+    std::vector<CallSlot> m_input_slots;                ///< per input slot: the call's memory
+    std::vector<CallSlot> m_output_slots;               ///< per output slot, likewise
+    /// The record bind was given (the loaded model's, which outlives this executor): what the
+    /// warm-up runs over.
+    const Model* m_record = nullptr;
     std::vector<Ort::Value> m_inputs;   ///< per input slot, created over the descriptor per call
     std::vector<Ort::Value> m_outputs;  ///< per output slot, likewise
+    /// Per output slot: the call's memory of an output whose extent the model decides (the
+    /// runtime allocates it), delivered into after the run, and the extents the runtime made:
+    /// one more than a record's rank can be, so a result of a higher rank reads as one.
+    std::vector<CallSlot::Memory> m_output_memory;
+    std::array<int64_t, ANIRA_MAX_RANK + 1> m_produced{};
+    static_assert(std::tuple_size_v<decltype(m_produced)> > ANIRA_MAX_RANK,
+                  "a produced rank past a record's must read as one (no clamp to a record's)");
+    bool m_discarding = false;  ///< the warm-up's runs: what a data-dependent output makes is
+                                ///< dropped
 };
 
 Instance::Instance(std::shared_ptr<const SharedEnvironment> shared, const Model& model)
@@ -402,31 +429,25 @@ void Instance::bind(const Model& model,
     m_name_store.clear();
     m_input_names.clear();
     m_output_names.clear();
-    m_input_dims.clear();
-    m_output_dims.clear();
-    m_input_elements.clear();
-    m_output_elements.clear();
-    m_input_dtypes.clear();
-    m_output_dtypes.clear();
+    m_input_slots.clear();
+    m_output_slots.clear();
+    m_record = &model;
     m_inputs.clear();
     m_outputs.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_name_store.push_back(m_session->GetInputNameAllocated(inputs[slot].m_index, m_allocator));
         m_input_names.push_back(m_name_store.back().get());
-        m_input_dims.push_back(model.m_inputs[slot].m_dims);
-        m_input_elements.push_back(model.m_inputs[slot].m_num_elements);
-        m_input_dtypes.push_back(model.m_inputs[slot].m_dtype);
+        m_input_slots.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
         m_inputs.emplace_back(nullptr);
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
         m_name_store.push_back(
             m_session->GetOutputNameAllocated(outputs[slot].m_index, m_allocator));
         m_output_names.push_back(m_name_store.back().get());
-        m_output_dims.push_back(model.m_outputs[slot].m_dims);
-        m_output_elements.push_back(model.m_outputs[slot].m_num_elements);
-        m_output_dtypes.push_back(model.m_outputs[slot].m_dtype);
+        m_output_slots.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
         m_outputs.emplace_back(nullptr);
     }
+    m_output_memory.assign(outputs.size(), CallSlot::Memory{});
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {
@@ -438,45 +459,34 @@ void Instance::run(const anira_engine_ctx& ctx) {
                 " inputs and " + std::to_string(ctx.num_outputs) + " outputs for a model of " +
                 std::to_string(m_inputs.size()) + " and " + std::to_string(m_outputs.size()));
     }
-    // Every tensor over the memory of its descriptor, read on this call: the inputs as the
-    // engine reads them, the outputs as the values the engine writes into.
+    // Every tensor over the memory of its descriptor at the extents it carries, read on this
+    // call: the inputs as the engine reads them, the outputs as the values the engine writes
+    // into (each at the extent its time ratio gives, which the descriptor carries).
     // Typed by the record (the spec's dtype): the value names its element type and its bytes.
-    const auto value_over = [this](const anira_tensor& tensor,
-                                   anira_dtype dtype,
-                                   size_t elements,
-                                   const std::vector<int64_t>& dims,
-                                   const char* side,
-                                   size_t slot) {
-        void* data = host_packed(tensor, dtype, elements);
-        if (data == nullptr) {
-            throw StatusError(ANIRA_ERROR_INVALID_ARGUMENT,
-                              std::string(k_engine) + ": " + side + " slot " +
-                                  std::to_string(slot) + " is not a packed " +
-                                  capi::dtype_word(dtype) + " host block of " +
-                                  std::to_string(elements) + " elements");
-        }
+    const auto value_over = [this](const anira_tensor& tensor, CallSlot& slot) {
+        const CallSlot::Memory memory = slot.memory_of(tensor);
+        const anira_dtype dtype = slot.record().m_dtype;
         return Ort::Value::CreateTensor(m_memory_info,
-                                        data,
-                                        elements * tensor_run::dtype_size(dtype),
-                                        dims.data(),
-                                        dims.size(),
+                                        memory.m_data,
+                                        memory.m_elements * tensor_run::dtype_size(dtype),
+                                        memory.m_dims.data(),
+                                        memory.m_dims.size(),
                                         onnx_type_of(dtype));
     };
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
-        m_inputs[slot] = value_over(ctx.inputs[slot],
-                                    m_input_dtypes[slot],
-                                    m_input_elements[slot],
-                                    m_input_dims[slot],
-                                    "input",
-                                    slot);
+        m_inputs[slot] = value_over(ctx.inputs[slot], m_input_slots[slot]);
     }
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        m_outputs[slot] = value_over(ctx.outputs[slot],
-                                     m_output_dtypes[slot],
-                                     m_output_elements[slot],
-                                     m_output_dims[slot],
-                                     "output",
-                                     slot);
+        if (!m_record->output_is_data_dependent(slot)) {
+            m_outputs[slot] = value_over(ctx.outputs[slot], m_output_slots[slot]);
+            continue;
+        }
+        // The runtime allocates an output whose extent the model decides (it refuses a caller
+        // buffer of another shape than the produced one): an empty value it fills.
+        m_outputs[slot] = Ort::Value{nullptr};
+        if (!m_discarding) {
+            m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
+        }
     }
     m_session->Run(Ort::RunOptions{nullptr},
                    m_input_names.data(),
@@ -485,51 +495,49 @@ void Instance::run(const anira_engine_ctx& ctx) {
                    m_output_names.data(),
                    m_outputs.data(),
                    m_outputs.size());
+    if (m_discarding) { return; }
+    // What the runtime produced on each such output, into the front of its descriptor's memory.
+    for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
+        if (!m_record->output_is_data_dependent(slot)) { continue; }
+        // The element type is the graph's, checked against the record at load. The rank is
+        // what the run made: the C API reads its extents without a vector (the C++
+        // GetDimensions is deprecated), at most one past a record's rank, so a result of
+        // another rank, a higher one too, is refused by the delivery (ANIRA_ERROR_ENGINE).
+        const Ort::TensorTypeAndShapeInfo info = m_outputs[slot].GetTensorTypeAndShapeInfo();
+        const size_t rank = (std::min)(info.GetDimensionsCount(), m_produced.size());
+        Ort::ThrowOnError(Ort::GetApi().GetDimensions(info, m_produced.data(), rank));
+        m_output_slots[slot].deliver_data_dependent(
+            m_output_memory[slot],
+            std::span<const int64_t>(m_produced.data(), rank),
+            m_outputs[slot].GetTensorRawData(),
+            ctx.outputs[slot]);
+        count_copy_out();
+    }
 }
 
 void Instance::warm_up(uint32_t iterations) {
-    if (iterations == 0) { return; }
-    // Scratch of the record's element counts and dtypes, described as the engine dims: zeros
-    // in, the results discarded.
-    std::vector<std::vector<std::byte>> input_scratch(m_inputs.size());
-    std::vector<std::vector<std::byte>> output_scratch(m_outputs.size());
-    std::vector<anira_tensor> inputs(m_inputs.size());
-    std::vector<anira_tensor> outputs(m_outputs.size());
-    for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
-        input_scratch[slot].assign(
-            m_input_elements[slot] * tensor_run::dtype_size(m_input_dtypes[slot]),
-            std::byte{0});
-        anira_tensor_init_host(&inputs[slot],
-                               input_scratch[slot].data(),
-                               m_input_dtypes[slot],
-                               static_cast<uint32_t>(m_input_dims[slot].size()),
-                               m_input_dims[slot].data());
-    }
-    for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        output_scratch[slot].assign(
-            m_output_elements[slot] * tensor_run::dtype_size(m_output_dtypes[slot]),
-            std::byte{0});
-        anira_tensor_init_host(&outputs[slot],
-                               output_scratch[slot].data(),
-                               m_output_dtypes[slot],
-                               static_cast<uint32_t>(m_output_dims[slot].size()),
-                               m_output_dims[slot].data());
-    }
-    anira_engine_ctx ctx{};
-    ctx.num_inputs = static_cast<uint32_t>(inputs.size());
-    ctx.num_outputs = static_cast<uint32_t>(outputs.size());
-    ctx.ticket = ANIRA_TICKET_INVALID;
-    ctx.inputs = inputs.data();
-    ctx.outputs = outputs.data();
-    for (uint32_t i = 0; i < iterations; ++i) {
-        try {
-            run(ctx);
-        } catch (const Ort::Exception& e) {
-            // A warm-up that fails fails prepare: the model cannot run.
-            throw StatusError(ort_status(e, ANIRA_ERROR_ENGINE),
-                              model_file::message(k_engine, "warm-up", e.what()));
-        }
-    }
+    if (iterations == 0 || m_record == nullptr) { return; }
+    // What a data-dependent output makes in the warm-up is dropped: its scratch has no capacity.
+    m_discarding = true;
+    struct Restore {
+        bool& m_flag;
+        ~Restore() { m_flag = false; }
+    } const restore{m_discarding};
+    // At the template (the largest Time extent, where the arena grows for the last time), then,
+    // for a record whose calls vary in length, at the smallest (memory patterns off: #322).
+    warm_up_over_scratch(*m_record,
+                         iterations,
+                         iterations,
+                         [this](const anira_engine_ctx& ctx, bool /*first*/) {
+                             try {
+                                 run(ctx);
+                             } catch (const Ort::Exception& e) {
+                                 // A warm-up that fails fails prepare: the model cannot run.
+                                 throw StatusError(
+                                     ort_status(e, ANIRA_ERROR_ENGINE),
+                                     model_file::message(k_engine, "warm-up", e.what()));
+                             }
+                         });
 }
 
 anira_status Instance::process(const anira_engine_ctx& ctx) noexcept {
@@ -582,6 +590,17 @@ public:
         return false;
     }
 
+    /// Every slot is bound in place (a value over the slot's memory): the provider rule of the
+    /// slot's direction (provider_edge). An output whose extent the model decides is the
+    /// exception: the runtime allocates it and the adapter copies the produced elements into the
+    /// front of the destination, COPY with the adapter's bit, beside the provider's move under
+    /// the worse class off the host path.
+    SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
+        const SlotEdge edge = provider_edge(is_input);
+        if (is_input || !model().output_is_data_dependent(slot)) { return edge; }
+        return copied_by_adapter(edge, m_data_dependent_reason.c_str());
+    }
+
     std::string provider_reason() const override {
         std::string reason =
             "the ONNX Runtime of this build reports these execution providers "
@@ -605,6 +624,7 @@ public:
 protected:
     void do_load(const Model& model) override {
         require_dtypes(model, k_engine, carries);
+        require_bounded(model, k_engine);
         m_shared = std::make_shared<const SharedEnvironment>(m_engine, model);
         auto probe = std::make_unique<Instance>(m_shared, model);
         const std::vector<EngineTensor> inputs = probe->inputs();
@@ -618,6 +638,11 @@ protected:
                                       k_engine,
                                       "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
+        // The copy's reason, and off the host path the provider's beside it (its readback).
+        m_data_dependent_reason = copy_reason(
+            "onnxruntime: the model decides the output's extent, so the runtime allocates it and "
+            "the adapter copies the produced elements into the front of the destination",
+            provider_edge(false));
         set_bindings(bindings_of(m_input_bindings, m_output_bindings));
         adopt(std::move(probe));
     }
@@ -633,6 +658,8 @@ private:
     std::shared_ptr<const SharedEnvironment> m_shared;  ///< freed with the last executor over it
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
+    std::string m_data_dependent_reason;  ///< the plan row's reason of an output whose extent
+                                          ///< the model decides
 };
 
 }  // namespace

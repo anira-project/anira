@@ -69,10 +69,6 @@ _Static_assert(sizeof(anira_execution) == 4, "anira_execution is a 32-bit enum")
 _Static_assert(ANIRA_EXECUTION_FORCE32 == 0x7fffffff, "anira_execution terminator");
 _Static_assert(sizeof(anira_late_policy) == 4, "anira_late_policy is a 32-bit enum");
 _Static_assert(ANIRA_LATE_POLICY_FORCE32 == 0x7fffffff, "anira_late_policy terminator");
-_Static_assert(sizeof(anira_priority) == 4, "anira_priority is a 32-bit enum");
-_Static_assert(ANIRA_PRIORITY_FORCE32 == 0x7fffffff, "anira_priority terminator");
-_Static_assert(sizeof(anira_delivery) == 4, "anira_delivery is a 32-bit enum");
-_Static_assert(ANIRA_DELIVERY_FORCE32 == 0x7fffffff, "anira_delivery terminator");
 _Static_assert(sizeof(anira_ownership) == 4, "anira_ownership is a 32-bit enum");
 _Static_assert(ANIRA_OWNERSHIP_FORCE32 == 0x7fffffff, "anira_ownership terminator");
 _Static_assert(sizeof(anira_exec_policy) == 4, "anira_exec_policy is a 32-bit enum");

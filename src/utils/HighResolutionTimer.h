@@ -13,7 +13,7 @@
  * A timer is a kernel object, so every owner makes its own where no wait runs: an inference
  * thread's object at its construction (scheduler::InferenceThread, whose run_loop() and execute()
  * make it the calling thread's timer for the backoff's sleeps, detail::sleep_for in Backoff.h),
- * a session at its construction (SessionElement::m_driver_timer, which Core::wait_for_chunk makes
+ * a session at its construction (HardStream::m_driver_timer, which Core::wait_for_chunk makes
  * the driver thread's for a SPIN_BACKOFF wait), a semaphore at its construction (the kernel wait
  * of NativeSemaphore.h, its timed sleeps). A thread without one sleeps by
  * std::this_thread::sleep_for.

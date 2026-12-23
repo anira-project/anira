@@ -4,7 +4,7 @@
  * The capacity a producer of a moodycamel queue holds, reserved ahead of the real-time path:
  * the one mechanism behind both queues a session feeds, the core's inference queue
  * (Core::reserve_inference_capacity, through SessionElement::m_producer_token) and an exclusive
- * session's pending queue (SessionElement::reserve_pending_dispatch). Each is built with no
+ * session's pending queue (HardStream::reserve_pending_dispatch). Each is built with no
  * blocks of its own, and a session's prepare gives its producer the blocks for every chunk of
  * its struct pool that can be in that queue at once; from then on try_enqueue with the token
  * neither allocates nor runs out of room. Control thread only: the reservation allocates.

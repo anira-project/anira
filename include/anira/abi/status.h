@@ -88,13 +88,22 @@ typedef enum anira_status {
      */
     ANIRA_ERROR_EDGE_UNREACHABLE = -12,
     /**
-     * Reserved for the Async contract's deadlines (a deadline the measured time cannot meet). A
-     * Hard prepare never returns it: a model too slow for the stream prepares, sized as an
-     * infeasible explicit budget is (for one host block's burst), and its plan rows carry what
-     * the warm-up pass measured.
+     * An Async job's deadline cannot be met: the error of a ticket that ANIRA_LATE_DROP
+     * cancelled, at the first chunk boundary past the job's deadline or at admission, when the
+     * plan's measured figure says the job cannot end in time (the message carries the numbers).
+     * anira never answers it from a prepare or a Hard entry: a prepare does not refuse a model
+     * for slowness, under either contract (a model too slow for a Hard stream prepares, sized
+     * as an infeasible explicit budget is, for one host block's burst, and its plan rows carry
+     * what the warm-up pass measured); a processor's or an engine's own prepare that returns it
+     * fails the prepare with it, as with any status.
      */
-    ANIRA_ERROR_BUDGET = -13,
-    ANIRA_ERROR_CAPACITY = -14,  /**< Real-time: no free ticket slot, or a ring is full. */
+    ANIRA_ERROR_DEADLINE = -13,
+    /**
+     * Real-time: no free ticket slot, or a ring is full. Also a data-dependent output
+     * (ANIRA_DATA_DEPENDENT) the model made past its destination's capacity: the message names
+     * the extent it needs, and nothing is copied into that output.
+     */
+    ANIRA_ERROR_CAPACITY = -14,
     ANIRA_ERROR_TICKET_STALE = -15,  /**< The ticket names a recycled slot. */
     ANIRA_ERROR_WRONG_CONTRACT = -16,  /**< A Hard entry under an Async contract or vice versa. */
     ANIRA_ERROR_NOT_PREPARED = -17,  /**< The handler has not been prepared. */

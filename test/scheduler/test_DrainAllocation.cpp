@@ -7,7 +7,7 @@
 // got a done signal, and its next drain never returned. Now the job in hand is dropped as a
 // requeue without memory is (silence at its stream position, a dropped hop in that handler's
 // rt_error, the gate freed and the chain continued, the count given back after the job's
-// references), and the pass goes on with the next one. A hybrid session's ticket in hand is let
+// references), and the pass goes on with the next one. A hybrid session's offer in hand is let
 // go: its counts back, nothing recorded, since its chunk is its driver thread's.
 //
 // On the thread that drains, the first request of a pass to operator new is the stack's growth
@@ -234,13 +234,13 @@ TEST(DrainAllocation, ADroppedJobLeavesTheDrainHoldingNothingOfItsSession) {
     EXPECT_EQ(least, held);
 }
 
-// A hybrid session's ticket that the drain has no memory to set aside is let go
+// A hybrid session's offer that the drain has no memory to set aside is let go
 // (Core::drop_taken_job): its counts come back at once and nothing is recorded or logged, since its
-// chunk is the driver thread's, which ran it in its call; the pass goes on with the next ticket,
-// set aside and requeued. The hybrid handler's tickets wait in the queue of a context whose three
+// chunk is the driver thread's, which ran it in its call; the pass goes on with the next offer,
+// set aside and requeued. The hybrid handler's offers wait in the queue of a context whose three
 // inference threads a gate holds, behind a worker handler of its own; the drained session is a
 // third handler's.
-TEST(DrainAllocation, AHybridTicketItHasNoMemoryToSetAsideIsLetGo) {
+TEST(DrainAllocation, AHybridOfferItHasNoMemoryToSetAsideIsLetGo) {
     // The gate the pool's threads wait in, counting them in.
     class EnteringGate : public anira_test::GateEngine {
     public:
@@ -280,9 +280,9 @@ TEST(DrainAllocation, AHybridTicketItHasNoMemoryToSetAsideIsLetGo) {
     ASSERT_EQ(anira_handler_get_execution(hybrid.m_handler), ANIRA_EXECUTION_HYBRID);
     ASSERT_EQ(drained.prepare(anira_test::explicit_contract(k_hop)), ANIRA_OK)
         << drained.m_err.message;
-    const std::shared_ptr<SessionElement> tickets = anira_test::session_of(hybrid.m_handler);
+    const std::shared_ptr<SessionElement> hybrid_session = anira_test::session_of(hybrid.m_handler);
     const std::shared_ptr<SessionElement> session = anira_test::session_of(drained.m_handler);
-    ASSERT_NE(tickets, nullptr);
+    ASSERT_NE(hybrid_session, nullptr);
     ASSERT_NE(session, nullptr);
 
     busy_gate.m_open.store(false);
@@ -294,7 +294,8 @@ TEST(DrainAllocation, AHybridTicketItHasNoMemoryToSetAsideIsLetGo) {
     }
     ASSERT_EQ(busy_gate.m_entered.load(), static_cast<int>(k_pool)) << "the pool is held";
     process_block(hybrid.m_handler, 4 * k_hop);
-    ASSERT_EQ(tickets->m_active_inferences->load(), 3) << "one ticket per chunk but the first";
+    ASSERT_EQ(hybrid_session->m_active_inferences->load(), 3)
+        << "one offer per chunk but the first";
 
     session->m_initialized.store(false, std::memory_order::seq_cst);
     anira_test::RecordCollector collector;
@@ -308,15 +309,17 @@ TEST(DrainAllocation, AHybridTicketItHasNoMemoryToSetAsideIsLetGo) {
     });
     drainer.join();
     EXPECT_FALSE(threw) << "the stack's growth threw out of the drain";
-    EXPECT_EQ(tickets->m_active_inferences->load(), 2) << "the dropped ticket's count is back";
-    EXPECT_EQ(anira_handler_rt_error(hybrid.m_handler), ANIRA_OK) << "a ticket drops no hop";
+    EXPECT_EQ(hybrid_session->m_active_inferences->load(), 2)
+        << "the dropped offer's count is back";
+    EXPECT_EQ(anira_handler_rt_error(hybrid.m_handler), ANIRA_OK) << "an offer drops no hop";
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(anira_test::count_records(collector, "Could not set aside or requeue", "native"), 0U);
 #endif
     busy_gate.m_open.store(true);
     const auto back = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (tickets->m_active_inferences->load() != 0 && std::chrono::steady_clock::now() < back) {
+    while (hybrid_session->m_active_inferences->load() != 0 &&
+           std::chrono::steady_clock::now() < back) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
-    EXPECT_EQ(tickets->m_active_inferences->load(), 0) << "the requeued tickets were let go";
+    EXPECT_EQ(hybrid_session->m_active_inferences->load(), 0) << "the requeued offers were let go";
 }

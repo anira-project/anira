@@ -952,10 +952,11 @@ void Core::unregister_session_locked(State& state, const std::shared_ptr<Session
 #endif
 }
 
-std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& processor,
+std::shared_ptr<SessionElement> Core::create_session(const anira_handler* handler,
+                                                     capi::ProcessorRunner& processor,
                                                      const VariantBounds& bounds,
                                                      const capi::Derived& derived,
-                                                     const capi::HardContract& hard,
+                                                     const capi::HardContract* hard,
                                                      std::vector<engine::PlanRequest> requests,
                                                      const anira_context_config& context_config,
                                                      RtLatch* rt_latch,
@@ -991,8 +992,9 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // the instances its variants declare, one value for all of them (the form rule,
     // capi::check_same_form); each request brings its own variant's count, the same value, and is
     // resolved and clamped as the session is. A hybrid session is a shared one plus the driver
-    // thread's executor (below).
-    const bool on_inference_threads = capi::uses_inference_threads(hard.m_execution);
+    // thread's executor (below). A session without a Hard half runs on the inference threads.
+    const anira_execution execution = SessionElement::execution_under(hard);
+    const bool on_inference_threads = capi::uses_inference_threads(execution);
     const bool one_at_a_time = derived.m_stateful || !on_inference_threads;
     uint32_t num_instances = one_at_a_time ? 1U : bounds.m_max_instances;
     if (num_instances == ANIRA_INSTANCES_AUTO) { num_instances = resolved_auto; }
@@ -1020,12 +1022,13 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // A context without a pool resolved forced hybrid to inline at prepare. And every session
     // whose inferences the inference threads run (worker, a stateful one included, and hybrid)
     // is sized for an idle thread's worst pickup, once per call, as a delay of a job's start
-    // (SessionElement::m_pickup_margin_ms), by the wait strategy the pool's threads run: the
+    // (HardStream::m_pickup_margin_ms), by the wait strategy the pool's threads run: the
     // core's, or this context's for the core's first user. Threads the host lends the pool
     // (num_threads 0, anira_inference_thread_execute) get the same margin; the host's loop
     // decides their real pickup. A worker session has no executor added; an inline session
-    // neither, and no margin: its call runs its inferences itself.
-    switch (hard.m_execution) {
+    // neither, and no margin: its call runs its inferences itself. The margin is the Hard
+    // stream's: a session without one has no latency to size.
+    switch (execution) {
         case ANIRA_EXECUTION_HYBRID:
             if (!derived.m_stateful) { num_instances += 1; }
             break;
@@ -1045,6 +1048,7 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
     // before register_session_locked() publishes the session under this lock.
     std::shared_ptr<SessionElement> const session =
         std::make_shared<SessionElement>(session_id,
+                                         handler,
                                          processor,
                                          bounds.m_internal_latency,
                                          derived,
@@ -1053,8 +1057,11 @@ std::shared_ptr<SessionElement> Core::create_session(capi::ProcessorRunner& proc
                                          state.m_next_inference.make_producer_token(),
                                          rt_latch,
                                          selection);
-    session->m_pickup_wait = pickup_wait;
-    session->m_pickup_margin_ms = pickup_margin_ms;
+    if (session->has_hard_stream()) {
+        HardStream& stream = session->hard_stream();
+        stream.m_pickup_wait = pickup_wait;
+        stream.m_pickup_margin_ms = pickup_margin_ms;
+    }
 
     // Everything that can fail — an engine that cannot load its model, a custom
     // backend's prepare(), the pool build — happens before the session is registered.
@@ -1162,7 +1169,7 @@ void Core::wait_until_unused(const std::shared_ptr<SessionElement>& session,
         // A chunk of a gated session that waits in the pending queue is dispatched by
         // whoever frees the dispatch gate, without a call of the driver thread: its enqueue and
         // a release of the gate cannot pass each other, and no release leaves without a look at
-        // the queue (SessionElement::try_acquire_next_dispatch). The kick is the guard against
+        // the queue (HardStream::try_acquire_next_dispatch). The kick is the guard against
         // a release that did, as in the warm-up: the caller does not wait for a call of the
         // driver thread that may never come (a stopped transport). Nothing while the gate is
         // held; nothing for a shared session.
@@ -1277,10 +1284,13 @@ void Core::release_session(const std::shared_ptr<SessionElement>& session) {
 
     // A gated session's chunks that still wait for their turn are never dispatched now
     // (nothing of the session is queued or running, and no driver thread submits): they stop
-    // counting on their plan slots, so every slot's count is zero from here.
-    std::shared_ptr<SessionElement::ThreadSafeStruct> pending;
-    while (session->m_dispatch_pending.try_dequeue(pending)) {
-        if (pending != nullptr) { pending->leave_slot(); }
+    // counting on their plan slots, so every slot's count is zero from here. The pending queue
+    // is the Hard stream's: a session without one parks nothing.
+    if (session->has_hard_stream()) {
+        std::shared_ptr<SessionElement::ThreadSafeStruct> pending;
+        while (session->hard_stream().m_dispatch_pending.try_dequeue(pending)) {
+            if (pending != nullptr) { pending->leave_slot(); }
+        }
     }
 
     // The session's prepared handles go back now, on this thread, after its in-flight
@@ -1482,7 +1492,7 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
     // this prepare has completed and re-initialized the session) instead of
     // running the model on an orphaned pre-prepare struct. Its stale-epoch gate
     // token cannot disturb the rebuilt dispatch chain either (see
-    // SessionElement::release_dispatch).
+    // HardStream::release_dispatch).
     session->m_generation.fetch_add(1, std::memory_order::seq_cst);
 
     drain_inference_queue(session);
@@ -1512,7 +1522,7 @@ bool Core::inputs_ready(const std::shared_ptr<SessionElement>& session) {
     for (size_t tensor_index = 0; tensor_index < session->num_inputs(); tensor_index++) {
         if (session->input_hop(tensor_index) > 0) {
             for (size_t channel = 0; channel < session->input_channels(tensor_index); channel++) {
-                if (session->send_ring(tensor_index).available(channel) <
+                if (session->hard_stream().send_ring(tensor_index).available(channel) <
                     session->input_hop(tensor_index)) {
                     return false;
                 }
@@ -1525,6 +1535,7 @@ bool Core::inputs_ready(const std::shared_ptr<SessionElement>& session) {
 void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                               const SessionElement::PlanTable& plans,
                               bool share) {
+    HardStream& stream = session->hard_stream();
     // Return any structs orphaned by a prior wait-free reset to the free pool before
     // trying to claim one below. Cheap (O(num_structs)) and a no-op when no reset is
     // pending; keeps the free pool from draining across repeated onset re-anchors.
@@ -1537,7 +1548,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     // (detail::JobQueue::try_enqueue_unwoken).
     size_t unwoken = 0;
     while (true) {
-        if (session->m_input_driven) {
+        if (stream.m_input_driven) {
             // Push-driven: one inference per full hop of every streamable input.
             if (!inputs_ready(session)) { break; }
         } else {
@@ -1546,8 +1557,8 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             // input-driven failure path below, which consumes one hop of input and produces
             // one hop of zeros -- so the demand stays bounded even when the pool is exhausted.
             size_t const hop = session->output_hop(session->reference_slot());
-            if (session->m_pending_pull_samples < hop) { break; }
-            session->m_pending_pull_samples -= hop;
+            if (stream.m_pending_pull_samples < hop) { break; }
+            stream.m_pending_pull_samples -= hop;
         }
         SessionElement::ThreadSafeStruct* const chunk = pre_process(session, plans, unwoken);
 
@@ -1564,17 +1575,17 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             // records ANIRA_ERROR_CAPACITY.
             size_t dropped = 0;
             while (true) {
-                session->drop_hop();
+                stream.drop_hop();
                 ++dropped;
-                if (session->m_input_driven) {
+                if (stream.m_input_driven) {
                     if (!inputs_ready(session)) { break; }
                 } else {
                     size_t const hop = session->output_hop(session->reference_slot());
-                    if (session->m_pending_pull_samples < hop) { break; }
-                    session->m_pending_pull_samples -= hop;
+                    if (stream.m_pending_pull_samples < hop) { break; }
+                    stream.m_pending_pull_samples -= hop;
                 }
             }
-            session->owe_fills(dropped);
+            stream.owe_fills(dropped);
             static_cast<void>(session->m_rt->record_drop());
             ANIRA_LOG_RT_WARNING_ONCE(RtSite::NoFreeInferenceQueue,
                                       log_group::k_core,
@@ -1588,8 +1599,8 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
             // The call's list for the batch runner. A call forms one chunk per free struct at
             // most, so the list (one entry per struct) has the room; a chunk that found none would
             // be anira's own bug, and it completes as zeros rather than staying unrun.
-            if (formed < session->m_batch.size()) {
-                session->m_batch[formed] = chunk;
+            if (formed < stream.m_batch.size()) {
+                stream.m_batch[formed] = chunk;
             } else {
                 session->complete_with_zeros(session->m_struct_pool[chunk->m_entry]);
             }
@@ -1605,16 +1616,17 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
 void Core::run_batch(const std::shared_ptr<SessionElement>& session,
                      size_t formed,
                      bool share) noexcept {
+    HardStream& stream = session->hard_stream();
     // The call's chunks, in the order they were formed: a stateful model carries its state from
     // one to the next.
-    const size_t count = std::min(formed, session->m_batch.size());
+    const size_t count = std::min(formed, stream.m_batch.size());
     // Hybrid execution: a call of two chunks or more shares them with the inference threads, one
     // ticket per chunk but the first, which this thread runs at once. Only where the call's entry
     // decided to share (an inference thread inside its loop: a ticket nobody takes would only
     // count on the session), the one decision its wait read too (InferenceManager::shares_call).
     if (share && count >= 2) { enqueue_tickets(session, count); }
     for (size_t i = 0; i < count; ++i) {
-        SessionElement::ThreadSafeStruct* const chunk = session->m_batch[i];
+        SessionElement::ThreadSafeStruct* const chunk = stream.m_batch[i];
         // A chunk whose pre_process failed completed as zeros at its formation: nothing to run.
         // Under hybrid execution an inference thread may have claimed it through its ticket: it
         // completes it there, and the call collects it, or a later one does.
@@ -1633,11 +1645,12 @@ void Core::run_batch(const std::shared_ptr<SessionElement>& session,
 }
 
 void Core::enqueue_tickets(const std::shared_ptr<SessionElement>& session, size_t count) noexcept {
+    HardStream& stream = session->hard_stream();
     InferenceQueue& queue = existing_state().m_next_inference;
     // Each ticket counted in the queue at once, and one wake for all of them behind the loop.
     size_t enqueued = 0;
     for (size_t i = 1; i < count; ++i) {
-        SessionElement::ThreadSafeStruct& chunk = *session->m_batch[i];
+        SessionElement::ThreadSafeStruct& chunk = *stream.m_batch[i];
         // A chunk completed as zeros at its formation has nothing to share. This thread formed
         // the chunk and nobody else knows it yet: its plan slot and its sequence are read here,
         // before the ticket that lets an inference thread claim it is in the queue.
@@ -1709,7 +1722,7 @@ void Core::new_data_request(const std::shared_ptr<SessionElement>& session) {
 bool Core::collect_completed(const std::shared_ptr<SessionElement>& session) {
     // The guard of the stateful dispatch chain. No release of the gate leaves a task
     // parked behind it: a dispatch and a worker's task boundary cannot both bail (the
-    // fences of SessionElement::try_acquire_next_dispatch), and a dispatch the global
+    // fences of HardStream::try_acquire_next_dispatch), and a dispatch the global
     // queue refused looks at the pending queue again. Should a release leave one all the
     // same, no further submission may be coming while the caller only polls for output,
     // so the chain is kicked here — the same rationale as the kick in
@@ -1741,25 +1754,26 @@ Core::WaitOutcome Core::outcome_of(Collect last_step) noexcept {
 Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
                                  Deadline deadline,
                                  Waiter waiter) {
+    HardStream& stream = session->hard_stream();
     // The silence of dropped hops owed ahead of the next chunk goes first.
-    if (!session->place_pending_fills()) { return Collect::NoRoom; }
-    if (session->m_time_stamps.empty()) { return Collect::Empty; }
+    if (!stream.place_pending_fills()) { return Collect::NoRoom; }
+    if (stream.m_time_stamps.empty()) { return Collect::Empty; }
     // The driver thread is the one that bumps the generation (reset_session): a struct of an
     // earlier generation is stale, its result discarded and its struct reclaimed
     // (reclaim_stale_structs).
     const uint64_t generation = session->m_generation.load(std::memory_order::relaxed);
     for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& chunk : session->m_struct_pool) {
-        if (chunk->m_time_stamp != session->m_time_stamps.back() ||
+        if (chunk->m_time_stamp != stream.m_time_stamps.back() ||
             chunk->m_dispatch_generation != generation) {
             continue;
         }
         // A result is only placed while the receive rings can take it; unread output is never
         // overwritten.
-        if (!session->receive_rings_have_room()) { return Collect::NoRoom; }
+        if (!stream.receive_rings_have_room()) { return Collect::NoRoom; }
         // The non-real-time mode waits for every chunk without limit, as set_non_realtime()
         // promises, whatever the caller's deadline: an Explicit wait, which ends when no
         // inference thread is left and which RealtimeSanitizer checks (the host chose the mode).
-        const bool non_real_time = session->m_is_non_real_time.load(std::memory_order::acquire);
+        const bool non_real_time = stream.m_is_non_real_time.load(std::memory_order::acquire);
         switch (wait_for_chunk(session,
                                *chunk,
                                non_real_time ? k_forever : deadline,
@@ -1768,7 +1782,7 @@ Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
             case WaitOutcome::Deadline: return Collect::Deadline;
             case WaitOutcome::NoThread: return Collect::NoThread;
         }
-        session->m_time_stamps.pop_back();
+        stream.m_time_stamps.pop_back();
         post_process(session, chunk);
         return Collect::Collected;
     }
@@ -1823,7 +1837,7 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
 #else
     // The one place the driver thread's primitive is chosen: the handler's driver_wait, resolved
     // into the session's contract by the prepare.
-    if (session->m_hard.m_driver_wait == ANIRA_WAIT_BLOCKING) {
+    if (session->hard_stream().m_contract.m_driver_wait == ANIRA_WAIT_BLOCKING) {
         // The one blocking wait (detail::spin_then_block, the inference threads' for work too):
         // the schedule's spin on the word (done(), not poll(): the polls seam counts SPIN_BACKOFF's
         // looks alone), then asleep on the chunk's semaphore, in slices of k_wait_slice, so that a
@@ -1847,7 +1861,8 @@ Core::WaitOutcome Core::wait_for_chunk(const std::shared_ptr<SessionElement>& se
     // Windows: the sleeps (detail::sleep_for) end on the session's high-resolution timer, made
     // with the session, instead of on the system's 15.6 ms tick: it is this thread's for the
     // wait (two thread-local writes; the one before it comes back at the end).
-    const detail::HighResolutionTimer::ThreadScope timer_scope(session->m_driver_timer);
+    const detail::HighResolutionTimer::ThreadScope timer_scope(
+        session->hard_stream().m_driver_timer);
 #endif
     detail::Backoff backoff(schedule);
     while (!word.poll()) {
@@ -1885,6 +1900,7 @@ size_t Core::get_num_loaded_models() {
 SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<SessionElement>& session,
                                                     const SessionElement::PlanTable& plans,
                                                     size_t& unwoken) {
+    HardStream& stream = session->hard_stream();
     for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
         if (session->m_struct_pool[i]->m_free.exchange(false)) {
             // The one load of the session's selection for this chunk, out of the table the
@@ -1915,8 +1931,8 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
                 session->stamp_state_epoch(session->m_struct_pool[i]->m_variant);
             const anira_status formed =
                 session->m_processor.pre_process(*session->m_struct_pool[i]);
-            session->m_time_stamps.insert(session->m_time_stamps.begin(), session->m_current_queue);
-            session->m_struct_pool[i]->m_time_stamp = session->m_current_queue;
+            stream.m_time_stamps.insert(stream.m_time_stamps.begin(), stream.m_current_queue);
+            session->m_struct_pool[i]->m_time_stamp = stream.m_current_queue;
             if (formed != ANIRA_OK) {
                 // A processor's pre_process failed (the chain recorded it and kept the input
                 // rings aligned): no model input exists for this chunk. It keeps its struct
@@ -1932,14 +1948,14 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
                 // dispatch gate, and its chunks must not reach the inference queue either, a
                 // stateful model's least of all, whose inferences run one at a time, in order,
                 // on the session's own executor.
-                session->m_struct_pool[i]->m_completion.form_unclaimed(session->m_claim_sequence++);
+                session->m_struct_pool[i]->m_completion.form_unclaimed(stream.m_claim_sequence++);
             } else if (session->has_dispatch_gate()) {
                 // A stateful session carries its state across calls, so
                 // its tasks must execute strictly in order and never concurrently.
                 // Defer dispatch so at most one of this session's tasks is ever in
                 // the global queue; the rest wait in submission order and are
                 // released one at a time as each completes.
-                session->enqueue_pending_dispatch(session->m_struct_pool[i]);
+                stream.enqueue_pending_dispatch(session->m_struct_pool[i]);
                 // If the global queue is full, the claimed task (possibly an
                 // older chunk) is dropped and completes as zeros at its stream
                 // position, and so does every task parked behind it while the queue
@@ -1949,10 +1965,10 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
             } else {
                 enqueue_inference_or_drop(session, session->m_struct_pool[i], &unwoken);
             }
-            if (session->m_current_queue >= UINT16_MAX) {
-                session->m_current_queue = 0;
+            if (stream.m_current_queue >= UINT16_MAX) {
+                stream.m_current_queue = 0;
             } else {
-                session->m_current_queue++;
+                stream.m_current_queue++;
             }
             return session->m_struct_pool[i].get();
         }
@@ -1961,11 +1977,13 @@ SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<Sessio
 }
 
 void Core::try_dispatch_stateful(const std::shared_ptr<SessionElement>& session) {
+    // The gate is the Hard stream's: a session without one has none (has_dispatch_gate).
     if (!session->has_dispatch_gate()) { return; }
+    HardStream& stream = session->hard_stream();
     // Until a chunk is in the inference queue or nothing is parked, as an inference thread
     // dispatches (InferenceThread::dispatch_next_pending): a chunk the queue refuses is dropped,
     // the gate freed, and the pending queue looked at again, the look every release of the gate
-    // owes while the session runs (SessionElement::try_acquire_next_dispatch). One turn per
+    // owes while the session runs (HardStream::try_acquire_next_dispatch). One turn per
     // parked chunk: on the driver thread at most the chunks parked at the call, since that
     // thread is the pending queue's one producer. On a control thread that kicks a running
     // session (wait_until_unused, another session's drain) the driver thread can park more
@@ -1973,11 +1991,11 @@ void Core::try_dispatch_stateful(const std::shared_ptr<SessionElement>& session)
     // free struct, and gets a dropped chunk's struct back only by collecting it. Nothing in a
     // turn blocks or allocates, and a drop logs at its rate-limited site alone
     // (enqueue_inference_or_drop).
-    while (auto next = session->try_acquire_next_dispatch()) {
+    while (auto next = stream.try_acquire_next_dispatch()) {
         // The gate's token, ahead of the chunk's done signal on the drop path.
         const uint64_t gate_token = next->m_dispatch_epoch;
         if (enqueue_inference_or_drop(session, next)) { return; }
-        session->release_dispatch(gate_token);
+        stream.release_dispatch(gate_token);
     }
 }
 
@@ -2028,9 +2046,9 @@ void Core::post_process(
     const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct) {
     // Every chunk reaches its post_process, whatever it returns: the processor runner records a
     // failure and keeps the output rings aligned. The silence of the hops dropped behind it is
-    // owed next, ahead of every later chunk (SessionElement::owe_fills).
+    // owed next, ahead of every later chunk (HardStream::owe_fills).
     static_cast<void>(session->m_processor.post_process(*thread_safe_struct));
-    session->m_pending_fills += thread_safe_struct->m_fills_after;
+    session->hard_stream().m_pending_fills += thread_safe_struct->m_fills_after;
     thread_safe_struct->m_fills_after = 0;
     // The DONE is taken with the chunk: a free struct's word reads neither bit, the next chunk
     // formed in it starts from there, and a collection never mistakes a free struct for a done
@@ -2236,7 +2254,7 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
                           "set the warmup to ANIRA_WARMUP_NONE with an explicit budget)");
 #endif
     }
-    const capi::HardContract& hard = session->m_hard;
+    const capi::HardContract& hard = session->hard_stream().m_contract;
     WarmupEstimator estimator(hard.m_warmup, hard.m_warmup_iterations, clock_step_ns());
     while (!estimator.done()) { estimator.add(warm_up_inference(session, plan)); }
     return estimator.figure();
@@ -2282,7 +2300,7 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
         // inference thread takes part, and the chunk is done when the wait below looks at it.
         run_on_own_executor(session, *chunk);
     } else if (session->has_dispatch_gate()) {
-        session->enqueue_pending_dispatch(chunk);
+        session->hard_stream().enqueue_pending_dispatch(chunk);
         try_dispatch_stateful(session);
     } else {
         enqueue_inference_or_drop(session, chunk);
@@ -2293,7 +2311,7 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
     // session's job that found the dispatch gate still held (an inference thread signals a job
     // done before it frees the gate) is dispatched by that thread's look at the pending queue
     // behind its release: this thread's enqueue and that release cannot pass each other
-    // (SessionElement::try_acquire_next_dispatch). The kick every wait_for_chunk() makes before
+    // (HardStream::try_acquire_next_dispatch). The kick every wait_for_chunk() makes before
     // it waits is the guard against a release that left without the look: the pass has no next
     // submission that would restart the chain (nothing while the gate is held).
     const auto deadline = std::chrono::steady_clock::now() + k_warm_up_timeout;
@@ -2520,7 +2538,9 @@ void Core::drain_inference_queue(const std::shared_ptr<SessionElement>& session)
                     const uint64_t gate_token =
                         inference_data.m_thread_safe_struct->m_dispatch_epoch;
                     session->complete_with_zeros(inference_data.m_thread_safe_struct);
-                    if (session->has_dispatch_gate()) { session->release_dispatch(gate_token); }
+                    if (session->has_dispatch_gate()) {
+                        session->hard_stream().release_dispatch(gate_token);
+                    }
                 }
                 session->m_active_inferences->fetch_sub(1, std::memory_order::release);
             } else {
@@ -2577,7 +2597,7 @@ void Core::drop_taken_job(InferenceData& job) noexcept {
         const uint64_t gate_token = job.m_thread_safe_struct->m_dispatch_epoch;
         job.m_session->complete_with_zeros(job.m_thread_safe_struct);
         if (job.m_session->has_dispatch_gate()) {
-            job.m_session->release_dispatch(gate_token);
+            job.m_session->hard_stream().release_dispatch(gate_token);
             // The other session runs: the chunks parked behind the dropped one are dispatched
             // from here, or they would wait for its driver thread's next call. Whoever takes
             // the gate may use the session's producer token, whose blocks were reserved, and
@@ -2631,7 +2651,7 @@ void Core::reset_session(const std::shared_ptr<SessionElement>& session) {
         // the free pool right here, without dispatching or enqueueing anything.
         // Gate busy: the in-flight task's worker filters the stale prefix at its
         // next task boundary (try_acquire_next_dispatch generation filter).
-        session->discard_pending_dispatches();
+        session->hard_stream().discard_pending_dispatches();
     }
 }
 

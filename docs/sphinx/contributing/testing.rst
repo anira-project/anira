@@ -25,13 +25,17 @@ directory decides the binary (``test/CMakeLists.txt``).
 
 - ``scheduler/``, ``utils/`` and ``engines/`` (the adapters) map one to one; ``test/abi/`` covers
   the C ABI (``include/anira/abi/``, implemented under ``src/capi/``) and holds the header gates.
+  The exception is ``test/engines/test_Extents<Engine>.cpp``: they probe the runtime behind an
+  adapter, and the adapter over it where it runs each call at its own extents
+  (``test_engine_extents`` below).
 - The ``anira.hpp`` handler (``test_InferenceHandler``), the 2.x face (``test_InferenceHandlerApi``)
   and the cross-unit suites (``test_OneSidedStreaming``) are root-level ``test_*.cpp`` files. A
   file's binary follows the API it targets: the white-box cases of a black-box suite go to a
   white-box binary (``scheduler/test_OneSidedStreamingInternals.cpp`` in ``test_scheduler``).
 - ``test/contracts/`` checks the build, link and packaging contracts: engine linkage, the
   library-unload harness, the installed-package consumers. ``test/support/`` is shared
-  infrastructure.
+  infrastructure, and holds the one test of a piece of it, ``test_MallocProbe.cpp`` (the counting
+  ``malloc`` of ``test_engine_extents``, below), since the piece covers no unit of ``src/``.
 - ``test/emscripten/`` holds the C++ test sources that the Emscripten toolchain alone compiles
   (``em_backoff.cpp`` of the node gate ``anira_em_backoff``; ``test/abi/CMakeLists.txt`` defines
   the target). The native compile database has no command for such a file, so the directory
@@ -40,9 +44,9 @@ directory decides the binary (``test/CMakeLists.txt``).
   checked against that database.
 - A binary is white-box or black-box (``anira_add_test_binary(<target> [WHITE_BOX] ...)``). The
   white-box ones (``test_utils``, ``test_scheduler``, ``test_platform``, ``test_engines``,
-  ``test_abi``, ``test_allocation``, ``test_clock``) link the library's objects with ``src/`` on
-  the include path and ``ANIRA_STATIC``; every other binary links ``anira::anira`` and sees only
-  what a consumer sees.
+  ``test_abi``, ``test_allocation``, ``test_clock``, ``test_engine_extents``) link the library's
+  objects with ``src/`` on the include path and ``ANIRA_STATIC``; every other binary links
+  ``anira::anira`` and sees only what a consumer sees.
 - ``test_allocation`` (``test/abi/test_VariantSetAllocation.cpp``,
   ``test/abi/test_HardEntryAllocation.cpp``, ``test/scheduler/test_DrainAllocation.cpp``) is a
   binary of its own because it replaces the global ``operator new`` and ``operator delete``
@@ -66,6 +70,27 @@ directory decides the binary (``test/CMakeLists.txt``).
   runtimes define ``clock_gettime`` themselves, nor under LeakSanitizer; elsewhere the inline
   path's proof is that a stream chunk is never timed
   (``AbiExecution.AnInlineStreamReadsNoClockAndWaitsForNothing``).
+- ``test_engine_extents`` (``test/engines/test_Extents<Engine>.cpp`` and ``extent_probe.h``)
+  asks each built-in engine's runtime itself, through its own API, what it does with a Time
+  extent that changes from call to call and with an output whose extent the model decides: the
+  model's Time axis as the runtime reports it, every extent in place or copied, a bounded and an
+  unbounded template, an extent above an export's bound, and whether a change of extent allocates
+  more than a call at a steady length once a warm-up ran both ends of the range. It is a binary of
+  its own because it defines the C library's allocation entries (``test/support/malloc_probe.h``:
+  ``malloc`` and its siblings, which count every request of the process while a probe counts and
+  forward to glibc's allocator; ``test/support/test_MallocProbe.cpp`` tests the counter itself).
+  For the engines' headers it links each engine's ``anira::<engine>`` target, as a consumer whose
+  own code calls an engine does. A case pins a relation between kinds of call and prints its
+  counts (``[extents]`` lines); where it compares a call with a steady one, it also checks that
+  the counter saw the runtime allocate (every engine's steady call does today but TensorFlow
+  Lite's with the bundled model, whose every change of extent does instead). It is built on Linux
+  alone (ELF interposition and glibc's ``__libc_malloc``), and not under AddressSanitizer,
+  ThreadSanitizer, LeakSanitizer or RealtimeSanitizer, whose runtimes define these entries
+  themselves (an UndefinedBehaviorSanitizer tree builds it); the shared, static and tflite legs run
+  its five engines between them. Each engine's file also asks the same of anira's adapter over it
+  (``AdapterRunner``; every built-in adapter sets ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``): a load
+  record whose Time axis varies, every call through the engine room's own-executor path, counted
+  from the first call after the executor's own warm-up.
 - The core's C++ headers are private and never installed. What anira installs is the list of
   ``cmake/public-headers.cmake``; a header under ``include/anira`` that is not listed fails the
   configure.

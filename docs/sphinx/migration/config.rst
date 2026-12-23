@@ -79,7 +79,7 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
        n inferences per instance when the model loaded; 3.x runs n per plan at prepare, through
        the session on the inference threads, and times them (the warm-up pass,
        :ref:`usage-budget-warmup`; the default is ``ANIRA_WARMUP_UNTIL_STABLE``). Every executor
-       still runs one inference when it is made.
+       still warms up when it is made (one inference; LibTorch's two).
    * - ``anira::InferenceConfig::blocking_ratio``
      - ``hard.driver_ratio`` (``anira_contract_hard_set_driver_ratio``), one-to-one from 0 to 1; a
        ratio above 1 is clamped to 1 with a Warning. The ordinary ``process`` and ``pop_data``
@@ -101,8 +101,13 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
    * - ``anira::HostConfig{buffer_size, sample_rate}``
      - ``hard.host_block_min``, ``host_block_max``, ``host_rate`` (``anira_contract_create_hard``) or
        ``contract.hard_host_blocks(host_block_min, host_block_max, host_rate)``
-       (``anira_contract_hard_set_host_blocks``); ``allow_smaller_buffers`` is ``host_block_min = 1``
-       against ``host_block_min == host_block_max``. The blocks are doubles, so a fractional
+       (``anira_contract_hard_set_host_blocks``); ``allow_smaller_buffers`` is a range from the
+       smallest block the host passes (``host_block_min = 1`` for a host at the anchor's rate)
+       against ``host_block_min == host_block_max``. 2.x counted every whole sample of its finest
+       stream from one; 3.x counts the range's quantum from ``host_block_min``, so a model whose
+       finest stream is faster than the anchor declares one of its samples as both
+       (``host_block_min = host_block_quantum = 1 / 2048.0`` for audio beside a control-rate
+       anchor, what ``compat/v2.hpp`` translates the flag to). The blocks are doubles, so a fractional
        ``buffer_size`` (the ``samplesPerBlock / 2048.f`` idiom of a control-rate model) is a
        fractional block: ``contract.hard_host_blocks(samples_per_block / 2048.0, ...)``.
    * - ``anira::HostConfig{tensor_index, tensor_is_input}`` (the reference stream)

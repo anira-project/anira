@@ -48,7 +48,11 @@ export type PlanInfo = {
    * under a measured budget, the contract's figure under an explicit one.
    */
   budgetMs: number
-  /** A custom engine's `ANIRA_ENGINE_FLAG_*` promises; 0 for a built-in engine. */
+  /**
+   * The `ANIRA_ENGINE_FLAG_*` promises of the plan's engine: a custom engine's descriptor's; 0 for
+   * a built-in engine on the web (natively, every built-in engine sets
+   * `ANIRA_ENGINE_FLAG_DYNAMIC_TIME` on the CPU path; no probe ran them under WebAssembly).
+   */
   engineFlags: number
   /** The name of the plan's custom provider, null for one the enum names. */
   providerId: string | null
@@ -177,18 +181,22 @@ export type PlanSlot = {
    */
   movedBy: number
   /**
-   * True where the slot's window was derived, its Streamed spec declaring none (no `"window"`
-   * in the model file): from a fixed Time extent the window of that extent, from a dynamic one
-   * a flexible window pinned to the anchor hop. False for a declared window and for a slot
-   * without one.
+   * True where the slot's window was derived, its Streamed or Buffer spec declaring none (no
+   * `"window"` in the model file): from a fixed Time extent the window of that extent, from a
+   * dynamic one a flexible window, a Streamed one pinned to the anchor hop. False for a declared
+   * window and for a slot without one.
    */
   windowDerived: boolean
   /**
    * The window the slot runs at, in elements along its Time axis per inference (a flexible one
-   * pinned to the anchor hop); 0 for a slot without a window (Static, State).
+   * pinned to the anchor hop; for a Buffer slot under Async its effective maximum); 0 for a slot
+   * without a window (Static, State, a Buffer without a Time axis or with a data-dependent one).
    */
   window: number
-  /** The elements the slot advances per inference, its window less the overlap; 0 without one. */
+  /**
+   * The elements the slot advances per inference, its window less the overlap; 0 for a slot that
+   * never advances (Static, State, Buffer).
+   */
   hop: number
 }
 

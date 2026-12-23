@@ -46,7 +46,7 @@
  * sample only once a whole one has accumulated, floor(k * b) samples by its k-th call, so one
  * call carries floor(b) or ceil(b) of them (0 or 1 under 0.25, the 1 on every fourth call);
  * under a block range the floor of the blocks so far, floor(b_1 + ... + b_k), the same rule for
- * a varying block (anira_contract_hard_set_host_block_step). ceil(b) of host_block_max is an
+ * a varying block (anira_contract_hard_set_host_block_quantum). ceil(b) of host_block_max is an
  * enforced upper bound: a Streamed tensor whose shape[1] is above it, on the push side or the
  * pop side of any Hard entry, is refused with ANIRA_ERROR_INVALID_ARGUMENT before anything
  * moves (no ring is touched, nothing is submitted), recorded in anira_handler_rt_error, never
@@ -220,26 +220,29 @@ typedef struct anira_plan_slot {
      */
     uint32_t moved_by;
     /**
-     * 1 where the slot's window was derived, its Streamed spec declaring none
+     * 1 where the slot's window was derived, its Streamed or Buffer spec declaring none
      * (anira_tensor_spec_set_window never called or given (0, 0), a model file without
      * "window"): from a fixed Time extent the window of that extent, from a dynamic one a
-     * flexible window pinned to the anchor hop; 0 for a declared window and for a slot without
-     * a window. The same in every plan of the report. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * flexible window, a Streamed one pinned to the anchor hop; 0 for a declared window and for
+     * a slot without a window. The same in every plan of the report. A tail field: a caller
+     * whose header ends before it gets its rows without it.
      */
     uint32_t window_derived;
     /**
      * The window the slot runs at, in elements along its Time axis per inference: a fixed
      * window as it is, a flexible one pinned to the anchor hop from the contract's host blocks,
-     * declared or derived alike (window_derived); 0 for a slot without a window (Static,
-     * State). The same in every plan of the report. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * declared or derived alike (window_derived); for a Buffer slot (Async) its effective
+     * maximum, the smaller of its window_max and the contract's
+     * (anira_contract_async_set_window_max); 0 for a slot without a window (Static, State, a
+     * Buffer without a Time axis or with a data-dependent one). The same in every plan of the
+     * report. A tail field: a caller whose header ends before it gets its rows without it.
      */
     int64_t window;
     /**
      * The elements along the Time axis the slot advances per inference: its window less the
-     * overlap; 0 for a slot without a window. The same in every plan of the report. A tail
-     * field: a caller whose header ends before it gets its rows without it.
+     * overlap; 0 for a slot that never advances (Static, State, Buffer). The same in every plan
+     * of the report. A tail field: a caller whose header ends before it gets its rows without
+     * it.
      */
     int64_t hop;
 } anira_plan_slot;
@@ -321,8 +324,9 @@ typedef struct anira_plan_info {
     /**
      * The promises of the plan's engine (the ANIRA_ENGINE_FLAG_* bits) as its loaded model
      * answers them: a custom engine's descriptor's (anira_engine_desc.flags), a built-in
-     * engine's own (0 for every one in this pre-release). A tail field: a caller whose header
-     * ends before it gets its rows without it.
+     * engine's own (ANIRA_ENGINE_FLAG_DYNAMIC_TIME on the CPU path of a native build; no other
+     * flag of a built-in engine, and none under WebAssembly, in this pre-release). A tail
+     * field: a caller whose header ends before it gets its rows without it.
      */
     uint32_t engine_flags;
     uint32_t reserved;  /**< 0. */
@@ -877,7 +881,9 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_create(anira_context* context,
  * anira_handler_remove_variant) is waited for; called from inside a callback of one, on
  * its thread, the destroy does nothing and logs one Error record (the handler stays
  * alive); so it does from inside a driver-thread entry of the handler (a processor's
- * phase or hook, or the miss callback, which that entry runs on the driver thread). A
+ * phase or hook, or the miss callback, which that entry runs on the driver thread), and
+ * on an inference thread inside a chunk of the handler's session (a processor's
+ * inference hook or an engine's process there), whose drain would wait for that chunk. A
  * plugin must destroy its handlers, then its contexts, before its host unloads it (its
  * instance teardown or module-exit entry point), and never from its own static
  * destructors or DllMain, which run inside the unload under the loader lock.
@@ -997,8 +1003,10 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  *         anira_em_audio_node_prepare), and when called from inside a callback of a control
  *         entry of the same handler, or from inside a driver-thread entry of it (a processor's
  *         phase or hook, or the miss callback, which that entry runs on the driver thread: the
- *         call would wait for the entry it runs in, or tear down what that entry runs on) (the
- *         handler as that entry leaves it).
+ *         call would wait for the entry it runs in, or tear down what that entry runs on), or
+ *         on an inference thread inside a chunk of its session (a processor's inference hook or
+ *         an engine's process, which run there inside the chunk, a warm-up pass's included: the
+ *         call could wait for that chunk) (the handler as that entry leaves it).
  * @par Thread contract
  * [main-thread & !processing]
  * @since ABI 0.2
@@ -1395,22 +1403,25 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_set_backend(anira_handler* handl
  *         ANIRA_ERROR_INVALID_STATE when called from inside a callback of a control entry of
  *         the same handler, or from inside a driver-thread entry of it (a processor's phase or
  *         hook, or the miss callback, which that entry runs on the driver thread: the call
- *         would wait for the entry it runs in, or tear down what that entry runs on);
- *         ANIRA_ERROR_CONFIG for a rule the model breaks, a form other than the handler's (the
- *         message names the variant, the slot and the property), a variant without a plan, or a
- *         plan whose buffer alignment the chunks of the playing stream do not have;
- *         ANIRA_ERROR_NOT_SUPPORTED, ANIRA_ERROR_EXTENSION_UNKNOWN and
- *         ANIRA_ERROR_EXTENSION_UNCONSUMED as anira_handler_create. On a prepared handler also
- *         ANIRA_ERROR_NOT_SUPPORTED on WebAssembly for a variant with a plan on a JavaScript
- *         engine beside an inline stream, which would run it on the driver thread (the message
- *         names the plan, the engine and the remedy: under the inline ANIRA_EXECUTION_AUTO
- *         chose, a variant without that plan or a prepare under worker), the handler left as it
- *         was; ANIRA_ERROR_NO_SUCH_FILE, ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a
- *         model does not load, the status a registered engine's prepare returned,
- *         ANIRA_ERROR_EDGE_UNREACHABLE when no plan of the variant is within the contract's
- *         edge cost, ANIRA_ERROR_ENGINE when an inference of the warm-up fails, and
- *         ANIRA_ERROR_INVALID_STATE when the warm-up finds no inference thread inside its loop
- *         (beside a worker stream) or an inference of it does not complete within 10 s.
+ *         would wait for the entry it runs in, or tear down what that entry runs on), or on an
+ *         inference thread inside a chunk of its session (a processor's inference hook or an
+ *         engine's process, which run there inside the chunk, a warm-up pass's included: the
+ *         call could wait for that chunk); ANIRA_ERROR_CONFIG for a rule the model breaks, a
+ *         form other than the handler's (the message names the variant, the slot and the
+ *         property), a variant without a plan, or a plan whose buffer alignment the chunks of
+ *         the playing stream do not have; ANIRA_ERROR_NOT_SUPPORTED,
+ *         ANIRA_ERROR_EXTENSION_UNKNOWN and ANIRA_ERROR_EXTENSION_UNCONSUMED as
+ *         anira_handler_create. On a prepared handler also ANIRA_ERROR_NOT_SUPPORTED on
+ *         WebAssembly for a variant with a plan on a JavaScript engine beside an inline stream,
+ *         which would run it on the driver thread (the message names the plan, the engine and
+ *         the remedy: under the inline ANIRA_EXECUTION_AUTO chose, a variant without that plan
+ *         or a prepare under worker), the handler left as it was; ANIRA_ERROR_NO_SUCH_FILE,
+ *         ANIRA_ERROR_MODEL_LOAD or ANIRA_ERROR_ENGINE when a model does not load, the status a
+ *         registered engine's prepare returned, ANIRA_ERROR_EDGE_UNREACHABLE when no plan of
+ *         the variant is within the contract's edge cost, ANIRA_ERROR_ENGINE when an inference
+ *         of the warm-up fails, and ANIRA_ERROR_INVALID_STATE when the warm-up finds no
+ *         inference thread inside its loop (beside a worker stream) or an inference of it does
+ *         not complete within 10 s.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.4
@@ -1469,10 +1480,12 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handl
  *         the selected plan, and when called from inside a callback of a control entry of the
  *         same handler, or from inside a driver-thread entry of it (a processor's phase or
  *         hook, or the miss callback, which that entry runs on the driver thread: the call
- *         would wait for the entry it runs in, or tear down what that entry runs on). A refused
- *         call changes nothing, and neither does one that runs out of memory
- *         (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates exists before the first
- *         row is marked, so the variant is still there and still runs.
+ *         would wait for the entry it runs in, or tear down what that entry runs on), or on an
+ *         inference thread inside a chunk of its session (a processor's inference hook or an
+ *         engine's process, which run there inside the chunk, a warm-up pass's included: the
+ *         call could wait for that chunk). A refused call changes nothing, and neither does one
+ *         that runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates
+ *         exists before the first row is marked, so the variant is still there and still runs.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.4
@@ -1515,7 +1528,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the anchored
  * slot fills zeros on a miss) and measure the driver ratio's wait of the other call by
  * the block the last anchored call moved. The submit: a call that submits inferences to
- * the inference threads (worker execution, a hybrid call's shared chunks) wakes the
+ * the inference threads (worker execution, a hybrid call's offered chunks) wakes the
  * threads asleep on the context's job queue once, for all of them, under the pool's
  * ANIRA_WAIT_BLOCKING (the context's default natively,
  * anira_context_config_set_threads): a system call on the driver thread while an

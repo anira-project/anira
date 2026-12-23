@@ -8,7 +8,7 @@
 // ratio, the twins, the non-real-time mode, the warm-up passes of a prepare and of an add) and
 // the inference threads' waits for work; and under hybrid execution (#260): the driver thread's
 // waits for the chunks the inference threads took from its calls and their pickup of the
-// tickets. Each counted (the semaphores' calls,
+// offers. Each counted (the semaphores' calls,
 // CompletionWord::polls, InferenceThread::num_blocking_waits / num_spin_waits). The ratio's wait
 // runs outside RealtimeSanitizer's scope, so these cases run under RTSan as well.
 #include <anira/abi/config.h>
@@ -39,6 +39,7 @@
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/CompletionWord.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
@@ -526,7 +527,7 @@ TEST_P(DriverWaitCombination, ForeverCollectsEveryInference) {
     EXPECT_TRUE(opener.in_time());
     EXPECT_EQ(block.m_status, ANIRA_OK);
     EXPECT_EQ(block.m_out, pushed);
-    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing left in flight";
     EXPECT_EQ(rig.m_gate.m_calls.load(), 2);
     if (combination.m_driver == ANIRA_WAIT_SPIN_BACKOFF) {
         EXPECT_EQ(rig.waits() + rig.releases(), 0U);
@@ -677,7 +678,7 @@ TEST_P(DriverWaitCombination, TheNonRealTimeModeCollectsEveryInference) {
     }();
     EXPECT_TRUE(opener.in_time()) << "the driver thread was in its wait when the gate opened";
     EXPECT_EQ(block.m_status, ANIRA_OK);
-    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing left in flight";
     EXPECT_EQ(rig.m_gate.m_calls.load(), 1);
     if (combination.m_driver == ANIRA_WAIT_BLOCKING) {
         EXPECT_GT(rig.waits(), 0U);
@@ -702,7 +703,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 // ---- the four combinations under hybrid --------------------------------------------------------
 // The same four combinations under hybrid execution (#260): a call of four hops on a pool of
-// three, its chunks shared with the inference threads as tickets, which those threads pick up by
+// three, every chunk but the first offered to the inference threads, which those threads pick up by
 // the context's strategy; the driver thread waits for the helpers' chunks its block needs by the
 // contract's driver_wait, the ordinary entry by the ratio (0.5 of a 40.96 s block at 50 Hz), a twin
 // by its timeout. A gate holds one helper's chunk (the driver thread's first chunk waits until a
@@ -902,7 +903,7 @@ TEST_P(HybridDriverWaitCombination, ForeverCollectsEveryChunk) {
     EXPECT_TRUE(opener.in_time());
     EXPECT_EQ(block.m_status, ANIRA_OK);
     EXPECT_EQ(block.m_out, hybrid_block(1));
-    EXPECT_TRUE(rig.m_session->m_time_stamps.empty()) << "nothing left in flight";
+    EXPECT_TRUE(rig.m_session->hard_stream().m_time_stamps.empty()) << "nothing left in flight";
     EXPECT_EQ(rig.m_gate.m_calls.load(), 4);
     if (combination.m_driver == ANIRA_WAIT_SPIN_BACKOFF) {
         EXPECT_EQ(rig.waits() + rig.releases(), 0U);
@@ -935,10 +936,10 @@ TEST_P(HybridDriverWaitCombination, TheNonWaitingPathCallsNoSemaphore) {
     EXPECT_EQ(rig.releases(), 0U);
 }
 
-// The inference threads pick a hybrid call's tickets up by the context's strategy: under the
+// The inference threads pick a hybrid call's offers up by the context's strategy: under the
 // context's BLOCKING every wait of an idle inference thread is on the job queue's semaphore,
-// under SPIN_BACKOFF a backoff, and tickets are served either way.
-TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeTicketsByTheContextsStrategy) {
+// under SPIN_BACKOFF a backoff, and offers are served either way.
+TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeOffersByTheContextsStrategy) {
     const Combination combination = GetParam();
     HybridRig rig(combination);
     ASSERT_TRUE(rig.m_fresh);
@@ -946,7 +947,7 @@ TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeTicketsByTheContextsS
     using anira::scheduler::InferenceThread;
     const uint64_t blocking = InferenceThread::num_blocking_waits();
     const uint64_t spinning = InferenceThread::num_spin_waits();
-    const uint64_t served = InferenceThread::num_tickets_served();
+    const uint64_t served = InferenceThread::num_offers_served();
     for (size_t index = 1; index <= 16; ++index) {
         if (index == 1) {
             rig.m_gate.arm();
@@ -957,7 +958,7 @@ TEST_P(HybridDriverWaitCombination, TheInferenceThreadsTakeTicketsByTheContextsS
         ASSERT_EQ(result.m_out, hybrid_block(index)) << index;
     }
     EXPECT_EQ(rig.m_gate.m_calls.load(), 64) << "every chunk ran once";
-    EXPECT_GT(InferenceThread::num_tickets_served(), served) << "a helper took a chunk";
+    EXPECT_GT(InferenceThread::num_offers_served(), served) << "a helper took a chunk";
     if (combination.m_context == ANIRA_WAIT_BLOCKING) {
         EXPECT_GT(InferenceThread::num_blocking_waits(), blocking);
         EXPECT_EQ(InferenceThread::num_spin_waits(), spinning) << "no backoff in a BLOCKING pool";

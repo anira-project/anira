@@ -68,15 +68,19 @@ The model file
    * - ``inputs[]``, ``outputs[]``
      - The specs: ``name``, ``dtype`` (the words of :ref:`usage-dtypes`, default ``float32``),
        ``role`` (``streamed``, the default; ``static``, ``state``, ``buffer``), ``axes`` (``[tag, extent]``, an
-       extent or ``"dynamic"``), ``window`` (``min``, ``max`` or ``"unbounded"``; optional on a
-       Streamed tensor and written back only where declared), ``overlap`` (needs a ``window``),
-       ``latency`` (outputs), ``time_ratio``, ``state_source`` (the input half of a State pair)
+       extent, ``"dynamic"`` (``ANIRA_DYNAMIC``) or ``"data_dependent"``
+       (``ANIRA_DATA_DEPENDENT``)), ``window`` (``min``, ``max`` or ``"unbounded"``; optional on a
+       Streamed tensor or a Buffer tensor with a Time axis, and written back only where declared),
+       ``window_quantum`` (an integer, 0 or no key: none; :ref:`usage-windows`), ``overlap``
+       (needs a ``window``; 0 on a Buffer), ``latency`` (outputs), ``time_ratio``,
+       ``state_source`` (the input half of a State pair)
    * - ``default_engine``, ``default_provider``
      - The plan the handler starts on, spelled as an entry's ``engine`` and ``provider``; absent:
        plan 0
    * - ``state``, ``max_instances``, ``anchor``
      - ``"stateless"`` / ``"stateful"``; the instance ceiling (absent: ``ANIRA_INSTANCES_AUTO``); the
-       anchor's canonical name (absent: the first Streamed input, else output)
+       anchor's canonical name (absent: the first Streamed input, else output, else the first
+       Buffer input with a Time axis)
 
 A model file describes one model. The variants of an inference stage are one model file each,
 loaded into one ``ModelConfig`` each and handed to ``add_inference`` as a list
@@ -110,9 +114,9 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``host_block_min``, ``host_block_max``, ``host_rate``
      - Optional, any number (a fractional block included): the blocks in anchor elements, the rate
        in anchor elements per second; a host patches them in with ``hard_host_blocks``
-   * - ``host_block_step``
-     - Optional, a number above 0 and at most the range's width, or 0 (none, also without the
-       key): the step between two blocks of the range, in anchor elements
+   * - ``host_block_quantum``
+     - Optional, a number above 0, or 0 (none, also without the key): the quantum of the range,
+       whose multiples between the two ends are its blocks, in anchor elements
        (:ref:`usage-fractional-blocks`)
    * - ``budget``
      - ``"measured"`` or ``{ "ms": 1.8 }``
@@ -139,15 +143,19 @@ decoder files add ``"on_miss": "zeros"``):
    * - ``ring_dtypes``, ``latencies``
      - ``{ "audio_in": "int16" }``, ``{ "audio_out": 4096 }``, by canonical name
    * - ``async``
-     - ``deadline_ms``, ``on_late``, ``priority``, ``lanes``, ``max_in_flight``, ``delivery``
+     - The root of an Async contract (:ref:`usage-async`): ``deadline_ms`` (a number, milliseconds
+       from a job's submit, at most 9223372036854; a negative one or no key: none), ``on_late``
+       (``"finish"`` or ``"drop"``), ``parallel`` and ``max_tickets`` (counts; 0 or no key: auto),
+       ``window_max`` (an integer from 1 to 9007199254740991 in anchor elements, or
+       ``"unbounded"``, also without the key). ``ContractHandle::async()`` reads it back.
    * - ``edge_cost``
      - ``"zero_copy"``, ``"copy"``, ``"unified_transfer"`` or ``"dedicated_transfer"``; no key: no
        limit
    * - ``host_domains``
      - ``{ "audio_in": "host" }``, the lower-case words of ``anira_domain``
 
-The contract has no writer: write a ``{"hard": ...}`` file by hand from what
-``ContractHandle::hard()`` reads back.
+The contract has no writer: write a ``{"hard": ...}`` or ``{"async": ...}`` file by hand from what
+``ContractHandle::hard()`` or ``ContractHandle::async()`` reads back.
 
 The context file
 ----------------

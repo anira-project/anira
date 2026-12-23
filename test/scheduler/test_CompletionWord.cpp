@@ -1,7 +1,7 @@
 // A chunk's completion word (src/scheduler/CompletionWord.h), white-box: the two orders of
 // DONE and WAITER and their race, a waiter that gives up at its deadline, a leftover count, the
 // paths that do not wait, and a driver-thread chunk's claim states and claim sequence (the
-// driver thread's claim against a hybrid ticket's, #260). Counts and orders, never a time: a wait
+// driver thread's claim against a hybrid offer's, #260). Counts and orders, never a time: a wait
 // that must end early is given a
 // deadline of k_long that a passing run never reaches, and the semaphore's call counts
 // (anira::Semaphore::releases, waits) say which path touched it.
@@ -141,10 +141,10 @@ TEST(CompletionWord, ALeftoverCountCostsOneSpuriousWake) {
 }
 
 // A driver-thread chunk's claim states (#260): formed UNCLAIMED with its claim sequence, claimed
-// once, by the driver thread (DRIVER) or by an inference thread through its ticket (POOL), never
-// both; the sequence survives the claim and the completion, and a ticket of another formation
+// once, by the driver thread (DRIVER) or by an inference thread through its offer (POOL), never
+// both; the sequence survives the claim and the completion, and an offer of another formation
 // claims nothing. Nobody waits for an UNCLAIMED or a DRIVER chunk; a POOL chunk is waited for.
-TEST(CompletionWord, AChunkIsClaimedOnceByTheDriverOrByItsTicket) {
+TEST(CompletionWord, AChunkIsClaimedOnceByTheDriverOrByItsOffer) {
     CompletionWord word;
     word.form_unclaimed(41);
     EXPECT_TRUE(word.unclaimed());
@@ -152,7 +152,7 @@ TEST(CompletionWord, AChunkIsClaimedOnceByTheDriverOrByItsTicket) {
     EXPECT_FALSE(word.unclaimed(40)) << "another formation";
     EXPECT_EQ(word.sequence(), 41U);
     EXPECT_TRUE(word.awaits_driver());
-    EXPECT_FALSE(word.claim_for_pool(40)) << "a ticket that outlived its chunk claims nothing";
+    EXPECT_FALSE(word.claim_for_pool(40)) << "an offer that outlived its chunk claims nothing";
     EXPECT_TRUE(word.claim_for_pool(41));
     EXPECT_FALSE(word.unclaimed());
     EXPECT_FALSE(word.awaits_driver()) << "a POOL chunk is an inference thread's to complete";
@@ -167,7 +167,7 @@ TEST(CompletionWord, AChunkIsClaimedOnceByTheDriverOrByItsTicket) {
     word.form_unclaimed(42);
     EXPECT_TRUE(word.claim_for_driver());
     EXPECT_TRUE(word.awaits_driver()) << "a DRIVER chunk is the driver thread's to complete";
-    EXPECT_FALSE(word.claim_for_pool(42)) << "the ticket comes too late";
+    EXPECT_FALSE(word.claim_for_pool(42)) << "the offer comes too late";
     word.complete();
     EXPECT_TRUE(word.done());
     EXPECT_FALSE(word.awaits_driver());
@@ -180,9 +180,9 @@ TEST(CompletionWord, AChunkIsClaimedOnceByTheDriverOrByItsTicket) {
     EXPECT_EQ(word.semaphore().releases(), 0U);
 }
 
-// The sequence wraps at its mask: a formation and the one 2^24 later share a word, which a
-// ticket can never outlive (the struct pool of a session is formed far fewer times in a
-// ticket's life).
+// The sequence wraps at its mask: a formation and the one 2^24 later share a word, which an
+// offer can never outlive (the struct pool of a session is formed far fewer times in an
+// offer's life).
 TEST(CompletionWord, TheClaimSequenceWraps) {
     CompletionWord word;
     word.form_unclaimed(CompletionWord::k_sequence_mask + 5U);
@@ -195,7 +195,7 @@ TEST(CompletionWord, TheClaimSequenceWraps) {
 // claim_for_driver and an inference thread's claim_for_pool from the same formation, either
 // first. Exactly one wins every round, the winner completes, and a POOL winner's completion
 // wakes a driver thread that waits for it (no lost wake).
-TEST(CompletionWord, TheDriverAndATicketRaceForAChunkAndOneWins) {
+TEST(CompletionWord, TheDriverAndAnOfferRaceForAChunkAndOneWins) {
     constexpr int k_rounds = 20000;
     CompletionWord word;
     std::atomic<int> go{-1};
