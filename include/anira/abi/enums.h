@@ -1354,8 +1354,10 @@ typedef enum anira_phase {
  * nor under WebAssembly, where no probe ran them): each call runs at the extents its
  * tensors carry, bound in place where the engine binds the slot in place. TensorFlow
  * Lite and LiteRT plan the call's shape again at every change of length (it allocates),
- * and ExecuTorch runs at or below the bound its export planned (a template without one
- * is ANIRA_ERROR_NOT_SUPPORTED at load).
+ * and ExecuTorch runs at or below the bound its export planned. A built-in engine
+ * refuses a template without a bound at load (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow
+ * Lite a record whose calls vary in length over a model with variable tensors, which it
+ * zeroes whenever it plans.
  */
 #define ANIRA_ENGINE_FLAG_DYNAMIC_TIME 4u
 
