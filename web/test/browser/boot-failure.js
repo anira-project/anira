@@ -27,6 +27,9 @@
 //    log: with a sink of the page's own (the Worker's registry writes it, consoleLogSink; the
 //    page's sink never gets it), with none (setLogSink(null): the platform sink writes it), and
 //    with the console sink (setLogSink()). One context per state, each a URL of its own.
+// 8. boot-unregistered-log-worker.js, with a sink of the page's own: a record the Worker logs
+//    while its scope has no registry reaches the Worker's console once, as the platform sink
+//    writes it, and never the page's sink.
 //
 // The verdict is window.anira_test_result.
 import {
@@ -83,6 +86,24 @@ const counterOn = (anira) => {
 }
 
 // Poll `condition` every 10 ms for at most `ms`: whether it held.
+// The console messages of the page and its Workers (run.mjs) once `count` Workers wrote `marker`:
+// a Worker's messages reach the test in the order it wrote them, so whatever it wrote before its
+// marker is among them. Throws after 30 s without the markers.
+const consoleAfter = async (marker, count = 1) => {
+  const deadline = performance.now() + 30000
+  for (;;) {
+    const messages = await anira_test_console()
+    const markers = messages.filter(({ worker, text }) => worker && text === marker)
+    if (markers.length >= count) return messages
+    if (performance.now() > deadline) {
+      throw new Error(
+        `${markers.length} of ${count} Workers wrote '${marker}' within 30 s`
+      )
+    }
+    await sleep(10)
+  }
+}
+
 const within = async (ms, condition) => {
   const deadline = performance.now() + ms
   while (!condition()) {
@@ -436,6 +457,36 @@ const downloadCutShort = async (anira, check, workerModule, state) => {
   }
 }
 
+// 8. A record of a Worker whose scope has no registry, with a sink of the page's own.
+const unregisteredLog = async (anira, check, workerModule) => {
+  const pageRecords = []
+  anira.setLogSink((record) => pageRecords.push(record))
+  const context = Context.create(anira, { threads: 1, workerModule })
+  try {
+    const ready = await readyOf(context)
+    check(ready.resolved, `ready() resolves (${ready.error?.message ?? 'resolved'})`)
+    const message = 'a record of a scope without a registry (test)'
+    const written = (await consoleAfter('anira-test: logged without a registry')).filter(
+      ({ text }) => text.includes(message)
+    )
+    check(
+      written.length === 1 &&
+        written[0].worker &&
+        written[0].type === 'warning' &&
+        written[0].text === `[warn][native][anira.test] ${message}`,
+      `a record of a Worker whose scope has no registry reaches the Worker's console once, as ` +
+        `the platform sink writes it (${JSON.stringify(written)})`
+    )
+    check(
+      !pageRecords.some((record) => record.message === message),
+      `and the page's sink never gets it (${pageRecords.length} records)`
+    )
+  } finally {
+    context.destroy()
+    anira.setLogSink(() => {})
+  }
+}
+
 const run = async () => {
   const checks = []
   const check = (ok, what) => checks.push({ ok: Boolean(ok), what })
@@ -453,6 +504,7 @@ const run = async () => {
     [downloadCutShort, './boot-truncated-worker.js', 'a sink of its own'],
     [downloadCutShort, './boot-truncated-worker.js', 'no sink'],
     [downloadCutShort, './boot-truncated-worker.js', 'the console sink'],
+    [unregisteredLog, './boot-unregistered-log-worker.js'],
   ]) {
     try {
       await scenario(anira, check, new URL(file, import.meta.url).href, ...rest)
