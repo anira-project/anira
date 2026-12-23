@@ -487,7 +487,7 @@ test("an engine's process that returns a Promise fails its inference; an async i
   const registry = new Registry()
   let initialised = false
   // The boot awaits an engine's init, so it may be asynchronous; its process may not.
-  const sync = registry.defineEngine('org.example.async-init', () => ({
+  const asyncInit = registry.defineEngine('org.example.async-init', () => ({
     async init() {
       await new Promise((resolve) => setTimeout(resolve, 5))
       initialised = true
@@ -497,7 +497,7 @@ test("an engine's process that returns a Promise fails its inference; an async i
         initialised ? anira_status.ANIRA_OK : anira_status.ANIRA_ERROR_INVALID_STATE,
     }),
   }))
-  const async = registry.defineEngine('org.example.async-process', () => ({
+  const asyncProcess = registry.defineEngine('org.example.async-process', () => ({
     load: () => ({
       async process() {
         return anira_status.ANIRA_OK
@@ -508,11 +508,11 @@ test("an engine's process that returns a Promise fails its inference; an async i
   }))
   await registry.boot(module)
   // A loaded model of each engine.
-  assert.equal(infer(registry, sync, record(16, {}, 1)), anira_status.ANIRA_OK)
-  const promised = record(64, {}, 2)
-  assert.equal(reset(registry, async, promised), anira_status.ANIRA_OK)
-  assert.equal(infer(registry, async, promised), anira_status.ANIRA_ERROR_ENGINE)
-  assert.equal(infer(registry, async, promised), anira_status.ANIRA_ERROR_ENGINE)
+  assert.equal(infer(registry, asyncInit, record(16, {}, 1)), anira_status.ANIRA_OK)
+  const asyncModel = record(64, {}, 2)
+  assert.equal(reset(registry, asyncProcess, asyncModel), anira_status.ANIRA_OK)
+  assert.equal(infer(registry, asyncProcess, asyncModel), anira_status.ANIRA_ERROR_ENGINE)
+  assert.equal(infer(registry, asyncProcess, asyncModel), anira_status.ANIRA_ERROR_ENGINE)
   assert.equal(records.length, 1, 'one record for the engine, the first time')
   assert.equal(records[0].level, anira_log_level.ANIRA_LOG_ERROR)
   assert.match(
