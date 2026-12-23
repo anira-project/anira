@@ -55,6 +55,8 @@
 #include <utility>
 #include <vector>
 
+#include "../utils/StatusError.h"
+
 namespace anira::engine {
 
 /// One tensor of a loaded model as its engine is handed it: the canonical name, the export's
@@ -278,8 +280,10 @@ struct Model {
 /// in, the results discarded), one context over every slot of `model`: `at_template` calls at
 /// the template's extents, then, for a record whose calls vary in length (Model::time_varies),
 /// `at_smallest` calls at the smallest extents, so that from the executor's first call on no
-/// length a call carries asks the runtime for more than a steady one (#322). `call(ctx, first)`
-/// runs one inference over the context; `first` is true for the first call at the template.
+/// length a call carries asks the runtime for more than a steady one (#322), and so that a
+/// model that cannot run the smallest extents fails here, at load: a StatusError of that pass
+/// is thrown again with that said. `call(ctx, first)` runs one inference over the context;
+/// `first` is true for the first call at the template.
 template <typename Call>
 void warm_up_over_scratch(const Model& model,
                           uint32_t at_template,
@@ -307,7 +311,17 @@ void warm_up_over_scratch(const Model& model,
     for (uint32_t i = 0; i < at_template; ++i) { call(std::as_const(ctx), i == 0); }
     if (!model.time_varies()) { return; }
     describe(true);
-    for (uint32_t i = 0; i < at_smallest; ++i) { call(std::as_const(ctx), false); }
+    for (uint32_t i = 0; i < at_smallest; ++i) {
+        try {
+            call(std::as_const(ctx), false);
+        } catch (const StatusError& error) {
+            throw StatusError(error.status(),
+                              std::string(error.what()) +
+                                  " (the warm-up at the smallest extents a call of this record "
+                                  "carries: a record whose calls vary in length needs a model "
+                                  "that runs them)");
+        }
+    }
 }
 
 /// How load bound every slot of a loaded model to the engine's tensors

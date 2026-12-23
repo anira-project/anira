@@ -467,9 +467,11 @@ inline void expect_an_unbounded_template_is_refused_at_load(anira_engine engine,
 /// extent is fixed (audio [1, 1, 1024] in, the latent [1, 2, 8] out, the stream's state
 /// [1, 7136] on both sides), under a record whose audio and latent Time axes vary per call (down
 /// to 512 and 4): the executor's warm-up at the smallest extents is a call the export cannot
-/// run, so the load fails (ANIRA_ERROR_ENGINE) rather than the first short call.
+/// run, so the load fails (ANIRA_ERROR_ENGINE) rather than the first short call, the message
+/// naming `refusal` (the engine's own refusal of the shorter call) and the warm-up's pass.
 inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine engine,
-                                                                    const char* extension) {
+                                                                    const char* extension,
+                                                                    const char* refusal) {
     anira::engine::Model model =
         model_record(engine,
                      std::string(ANIRA_EXTRAS_MODELS_DIR) +
@@ -484,7 +486,11 @@ inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine
         const OwnExecutorSession session(model);
         ADD_FAILURE() << "a varying record over a static export loaded";
     } catch (const anira::StatusError& error) {
-        EXPECT_EQ(error.status(), ANIRA_ERROR_ENGINE) << error.what();
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_ENGINE) << message;
+        EXPECT_NE(message.find(refusal), std::string::npos) << message;
+        EXPECT_NE(message.find("the warm-up at the smallest extents"), std::string::npos)
+            << message;
     }
 }
 

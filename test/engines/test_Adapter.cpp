@@ -2010,8 +2010,10 @@ TEST(AdapterTFLite, AnUnboundedTemplateIsRefusedAtLoad) {
 // A record whose Time axis varies over an export whose Time axis is fixed fails at load: the
 // warm-up at the smallest extents is a call the export cannot run.
 TEST(AdapterTFLite, AStaticExportRefusesAVaryingRecordAtLoad) {
-    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(ANIRA_ENGINE_TFLITE,
-                                                                        "tflite");
+    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(
+        ANIRA_ENGINE_TFLITE,
+        "tflite",
+        "tflite: input slot 0: the interpreter refused the call's extents");
 }
 
 // A stateful export (state in resource variables) keeps its state across a change of length:
@@ -2200,8 +2202,10 @@ TEST(AdapterLiteRt, AnUnboundedTemplateIsRefusedAtLoad) {
 // A record whose Time axis varies over an export whose Time axis is fixed fails at load: the
 // warm-up at the smallest extents is a call the export cannot run.
 TEST(AdapterLiteRt, AStaticExportRefusesAVaryingRecordAtLoad) {
-    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(ANIRA_ENGINE_LITERT,
-                                                                        "tflite");
+    anira_test::expect_a_static_export_refuses_a_varying_record_at_load(
+        ANIRA_ENGINE_LITERT,
+        "tflite",
+        "litert: LiteRtCompiledModelResizeInputTensor");
 }
 
 // A stateful export (state in resource variables) keeps its state across a change of length:

@@ -320,8 +320,8 @@ private:
     /// The dims a resize hands the interpreter, sized to the largest rank at bind (a resize
     /// allocates nothing of the adapter's).
     std::vector<int> m_resize_dims;
-    std::vector<size_t> m_input_bytes;  ///< per input slot: the template's bytes (its block's)
-    std::vector<size_t> m_output_bytes;
+    std::vector<size_t> m_input_block_bytes;  ///< per input slot: its block's (the template's)
+    std::vector<size_t> m_output_block_bytes;
     std::vector<int> m_input_index;  ///< per input slot: its tensor's index; -1 copies through it
     std::vector<int> m_output_index;
     std::vector<ChunkBlock> m_input_blocks;  ///< per input slot: the executor's aligned block
@@ -463,7 +463,10 @@ void Instance::bind(const Model& model,
                     const std::vector<SlotBinding>& outputs) {
     // A record whose calls vary in length plans the interpreter again at every change of
     // length, and AllocateTensors zeroes the model's variable tensors whenever it plans (the
-    // state reset() zeroes at a stream's start): the stream would lose its state mid-way.
+    // state reset() zeroes at a stream's start): the stream would lose its state mid-way. The
+    // count is the primary subgraph's (what TfLiteInterpreterGetVariableTensorCount reads): a
+    // first signature over another subgraph of a multi-signature file is not counted. State in
+    // resource variables (VAR_HANDLE) survives a plan.
     const int32_t variables = TfLiteInterpreterGetVariableTensorCount(m_interpreter);
     if (model.time_varies() && variables > 0) {
         throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
@@ -509,8 +512,8 @@ void Instance::bind(const Model& model,
     m_input_positions.clear();
     m_input_slots.clear();
     m_output_slots.clear();
-    m_input_bytes.clear();
-    m_output_bytes.clear();
+    m_input_block_bytes.clear();
+    m_output_block_bytes.clear();
     size_t rank = 0;
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         const std::string& name = in_names[inputs[slot].m_index];
@@ -524,8 +527,8 @@ void Instance::bind(const Model& model,
         m_input_names.push_back(name);
         m_input_positions.push_back(inputs[slot].m_index);
         m_input_slots.emplace_back(model.m_inputs[slot], k_engine, "input", slot);
-        m_input_bytes.push_back(model.m_inputs[slot].template_elements() *
-                                tensor_run::dtype_size(model.m_inputs[slot].m_dtype));
+        m_input_block_bytes.push_back(model.m_inputs[slot].template_elements() *
+                                      tensor_run::dtype_size(model.m_inputs[slot].m_dtype));
         rank = std::max(rank, model.m_inputs[slot].m_dims.size());
     }
     for (size_t slot = 0; slot < outputs.size(); ++slot) {
@@ -538,8 +541,8 @@ void Instance::bind(const Model& model,
                             "output");
         m_outputs.push_back(tensor);
         m_output_slots.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
-        m_output_bytes.push_back(model.m_outputs[slot].template_elements() *
-                                 tensor_run::dtype_size(model.m_outputs[slot].m_dtype));
+        m_output_block_bytes.push_back(model.m_outputs[slot].template_elements() *
+                                       tensor_run::dtype_size(model.m_outputs[slot].m_dtype));
     }
     m_input_memory.assign(m_inputs.size(), CallSlot::Memory{});
     m_output_memory.assign(m_outputs.size(), CallSlot::Memory{});
@@ -551,7 +554,7 @@ void Instance::bind(const Model& model,
         const size_t count = is_input ? m_inputs.size() : m_outputs.size();
         std::vector<int>& indices = is_input ? m_input_index : m_output_index;
         std::vector<ChunkBlock>& blocks = is_input ? m_input_blocks : m_output_blocks;
-        const std::vector<size_t>& bytes = is_input ? m_input_bytes : m_output_bytes;
+        const std::vector<size_t>& bytes = is_input ? m_input_block_bytes : m_output_block_bytes;
         indices.assign(count, -1);
         blocks.clear();
         blocks.reserve(count);
@@ -584,7 +587,7 @@ bool Instance::resize_to(size_t slot, std::span<const int64_t> dims) {
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0) { return; }
     for (size_t slot = 0; slot < m_inputs.size(); ++slot) {
-        const std::vector<std::byte> zeros(m_input_bytes[slot], std::byte{0});
+        const std::vector<std::byte> zeros(m_input_block_bytes[slot], std::byte{0});
         tflite_check(TfLiteTensorCopyFromBuffer(m_inputs[slot], zeros.data(), zeros.size()),
                      "TfLiteTensorCopyFromBuffer (warm-up)");
     }
@@ -594,7 +597,7 @@ void Instance::warm_up(uint32_t iterations) {
     }
     // A record whose calls vary in length: the smallest extents too, through the process path,
     // so that a model that cannot run them fails at load and not at its first short call.
-    if (m_record == nullptr) { return; }
+    if (m_record == nullptr || !m_record->time_varies()) { return; }
     warm_up_over_scratch(*m_record,
                          0,
                          iterations,

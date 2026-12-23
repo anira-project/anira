@@ -707,7 +707,7 @@ void Instance::warm_up(uint32_t iterations) {
     }
     // A record whose calls vary in length: the smallest extents too, through the process path,
     // so that a method that cannot run them fails at load and not at its first short call.
-    if (m_record == nullptr) { return; }
+    if (m_record == nullptr || !m_record->time_varies()) { return; }
     warm_up_over_scratch(*m_record,
                          0,
                          iterations,
