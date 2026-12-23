@@ -460,6 +460,17 @@ past the output. ExecuTorch runs at or below the bound its export planned (a tem
 ``ANIRA_ERROR_CONFIG``); TensorFlow Lite refuses a record whose calls vary in length over a model
 with variable tensors (``ANIRA_ERROR_NOT_SUPPORTED``), whose state it zeroes whenever it plans a
 new length; state a model keeps in resource variables carries across a change of length.
+
+An output axis the model decides (``ANIRA_DATA_DEPENDENT``, :ref:`usage-tensor-specs`) is returned
+by ONNX Runtime and LibTorch: the runtime allocates the output, and the adapter copies the produced
+elements into the front of the destination, whose extent on that axis is the capacity (every other
+axis exact), packed in the produced shape and the rest untouched, and writes the produced extent
+into the destination's descriptor. The plan row's slot reads ``ANIRA_EDGE_COPY`` with
+``ANIRA_MOVER_ANIRA`` and a reason that says so (ONNX Runtime's beside its provider's readback off
+the host path). A result past the capacity is ``ANIRA_ERROR_CAPACITY``, the needed extent in the
+message, and nothing is copied. TensorFlow Lite, LiteRT, ExecuTorch and a registered engine refuse
+the marker at load (``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine): ``process`` has no way yet to
+state the extent it produced.
 ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the

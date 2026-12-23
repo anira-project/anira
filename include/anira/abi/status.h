@@ -98,7 +98,12 @@ typedef enum anira_status {
      * fails the prepare with it, as with any status.
      */
     ANIRA_ERROR_DEADLINE = -13,
-    ANIRA_ERROR_CAPACITY = -14,  /**< Real-time: no free ticket slot, or a ring is full. */
+    /**
+     * Real-time: no free ticket slot, or a ring is full. Also a data-dependent output
+     * (ANIRA_DATA_DEPENDENT) the model made past its destination's capacity: the message names
+     * the extent it needs, and nothing is copied.
+     */
+    ANIRA_ERROR_CAPACITY = -14,
     ANIRA_ERROR_TICKET_STALE = -15,  /**< The ticket names a recycled slot. */
     ANIRA_ERROR_WRONG_CONTRACT = -16,  /**< A Hard entry under an Async contract or vice versa. */
     ANIRA_ERROR_NOT_PREPARED = -17,  /**< The handler has not been prepared. */

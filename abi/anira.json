@@ -166,7 +166,7 @@
               "name": "ANIRA_ERROR_CAPACITY",
               "value": -14,
               "text": "no free slot or ring full",
-              "doc": "Real-time: no free ticket slot, or a ring is full."
+              "doc": "Real-time: no free ticket slot, or a ring is full. Also a data-dependent output (ANIRA_DATA_DEPENDENT) the model made past its destination's capacity: the message names the extent it needs, and nothing is copied."
             },
             {
               "name": "ANIRA_ERROR_TICKET_STALE",
@@ -645,7 +645,7 @@
           "name": "ANIRA_DATA_DEPENDENT",
           "value": "((int64_t)-2)",
           "ts": "-2n",
-          "doc": "A spec extent the model decides while it runs (a detector's box count, a sequence generated inside one call): legal on one axis of a Buffer output, of any tag, through anira_tensor_spec_set_axis, and the model file's \"data_dependent\". Such an output has no time ratio (its extent follows no anchor), and a data-dependent Time axis has no window and no window quantum (the job sets none of it). Validation refuses, ANIRA_ERROR_CONFIG naming the tensor, the marker on an input, on another role and on a second axis of one output, a time ratio on such an output, and a window or a window quantum above 1 on a data-dependent Time axis. Under an Async contract the destination's extent on that axis is the job's capacity, every other axis checked at submit, and anira copies the produced elements into its front (in this pre-release an Async contract is refused at prepare, and a Hard contract refuses every Buffer spec)."
+          "doc": "A spec extent the model decides while it runs (a detector's box count, a sequence generated inside one call): legal on one axis of a Buffer output, of any tag, through anira_tensor_spec_set_axis, and the model file's \"data_dependent\". Such an output has no time ratio (its extent follows no anchor), and a data-dependent Time axis has no window and no window quantum (the job sets none of it). Validation refuses, ANIRA_ERROR_CONFIG naming the tensor, the marker on an input, on another role and on a second axis of one output, a time ratio on such an output, and a window or a window quantum above 1 on a data-dependent Time axis. Under an Async contract the destination's extent on that axis is the job's capacity, every other axis checked at submit: the runtime allocates the output, anira copies the produced elements into the destination's front (packed in the produced shape, the rest untouched) and records the produced extent, and a result past the capacity fails the job with ANIRA_ERROR_CAPACITY, the needed extent in the message, nothing truncated. ONNX Runtime and LibTorch return such an output (the plan row's slot: ANIRA_EDGE_COPY, ANIRA_MOVER_ANIRA); TensorFlow Lite, LiteRT, ExecuTorch and a registered engine refuse the marker at prepare, ANIRA_ERROR_NOT_SUPPORTED naming the engine. In this pre-release an Async contract is refused at prepare, and a Hard contract refuses every Buffer spec."
         },
         {
           "kind": "define",

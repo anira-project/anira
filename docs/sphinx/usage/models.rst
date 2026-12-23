@@ -89,7 +89,11 @@ known when the model is declared:
 - ``ANIRA_DATA_DEPENDENT``: decided by the model while it runs (a detector's box count, a sequence
   generated inside one call), on one axis of a Buffer output, of any tag. Such an output has no
   time ratio, and a data-dependent Time axis has no window. Under an Async contract the
-  destination's extent on that axis is the job's capacity. Anywhere else it is
+  destination's extent on that axis is the job's capacity: the runtime allocates the output, anira
+  copies the produced elements into the front of the destination and records the produced extent,
+  and a result past the capacity is ``ANIRA_ERROR_CAPACITY``, the needed extent in the message,
+  nothing truncated. ONNX Runtime and LibTorch return such an output; the other engines refuse the
+  marker at prepare, naming the engine (:ref:`engines-flags`). Anywhere else it is
   ``ANIRA_ERROR_CONFIG``, naming the tensor.
 
 On a Static or Buffer spec a Channel axis (at most one) is just an axis of the shape, and the
