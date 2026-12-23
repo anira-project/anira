@@ -1,6 +1,7 @@
 import { type AniraBindings, heap } from './abi/bindings'
 import { anira_bytes_ownership, anira_engine } from './abi/enums'
-import { download, logWarning } from './download'
+import { download } from './download'
+import { logWarning } from './log'
 import type { InputSpec } from './staticInput'
 
 /** Anything that carries the typed C ABI of the main instance (an `Anira`). */

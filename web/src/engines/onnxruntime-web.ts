@@ -28,7 +28,8 @@ import {
   anira_status,
 } from '../abi/enums'
 import { dtypeBytes } from '../dtype'
-import { download, downloadSync, logWarning } from '../download'
+import { download, downloadSync } from '../download'
+import { logWarning } from '../log'
 import {
   engineTensors,
   type Engine,

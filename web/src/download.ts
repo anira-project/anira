@@ -3,25 +3,11 @@
 // the ONNX Runtime Web engine's model (fetched in its init, or synchronously at a Worker's load).
 // The retry policy is `download`'s; its numbers live here, in the user guides and in the
 // CHANGELOG, and the callers' TSDoc points to the guide.
-import type { AniraBindings } from './abi/bindings'
-import { anira_log_level } from './abi/enums'
 import { errorText } from './errorText'
 import type { Fetcher } from './ModelConfig'
 
-/** What a retry's warning is written with: one line, one record. */
+/** What a retry's warning is written with: one line, one record (`logWarning(abi)`, log.ts). */
 export type DownloadWarn = (message: string) => void
-
-/** The log group of the retries' records. */
-export const DOWNLOAD_LOG_GROUP = 'anira.web'
-
-/**
- * A `DownloadWarn` that writes a Warning record through anira's log (`anira_log`, group
- * `anira.web`), so it reaches the sinks the host set as every record of anira's does.
- */
-export const logWarning =
-  (abi: Pick<AniraBindings, 'anira_log'>): DownloadWarn =>
-  (message) =>
-    abi.anira_log(anira_log_level.ANIRA_LOG_WARNING, DOWNLOAD_LOG_GROUP, message)
 
 /** The waits before the second, third and fourth attempt of a download, in milliseconds. */
 export const DOWNLOAD_RETRY_DELAYS_MS: readonly number[] = [500, 1000, 2000]

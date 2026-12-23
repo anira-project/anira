@@ -1,6 +1,7 @@
 import type { AniraBindings } from './abi/bindings'
 import { anira_budget_kind, anira_edge_class, anira_warmup_mode } from './abi/enums'
-import { download, logWarning } from './download'
+import { download } from './download'
+import { logWarning } from './log'
 import type { Fetcher, WithAbi } from './ModelConfig'
 
 /**

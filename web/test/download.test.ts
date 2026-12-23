@@ -8,12 +8,8 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { anira_log_level } from '../src/abi/enums'
-import {
-  DOWNLOAD_RETRY_DELAYS_MS,
-  download,
-  downloadSync,
-  logWarning,
-} from '../src/download'
+import { DOWNLOAD_RETRY_DELAYS_MS, download, downloadSync } from '../src/download'
+import { logWarning } from '../src/log'
 
 const URL_ = 'https://example.org/models/rave.onnx'
 const NO_WAIT = [0, 0, 0]
