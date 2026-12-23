@@ -166,7 +166,7 @@
               "name": "ANIRA_ERROR_CAPACITY",
               "value": -14,
               "text": "no free slot or ring full",
-              "doc": "Real-time: no free ticket slot, or a ring is full. Also a data-dependent output (ANIRA_DATA_DEPENDENT) the model made past its destination's capacity: the message names the extent it needs, and nothing is copied."
+              "doc": "Real-time: no free ticket slot, or a ring is full. Also a data-dependent output (ANIRA_DATA_DEPENDENT) the model made past its destination's capacity: the message names the extent it needs, and nothing is copied into that output."
             },
             {
               "name": "ANIRA_ERROR_TICKET_STALE",

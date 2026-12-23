@@ -101,7 +101,7 @@ typedef enum anira_status {
     /**
      * Real-time: no free ticket slot, or a ring is full. Also a data-dependent output
      * (ANIRA_DATA_DEPENDENT) the model made past its destination's capacity: the message names
-     * the extent it needs, and nothing is copied.
+     * the extent it needs, and nothing is copied into that output.
      */
     ANIRA_ERROR_CAPACITY = -14,
     ANIRA_ERROR_TICKET_STALE = -15,  /**< The ticket names a recycled slot. */
