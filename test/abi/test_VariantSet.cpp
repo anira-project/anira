@@ -3409,8 +3409,11 @@ TEST(VariantSet, AControlEntryFromAnEnginesProcessOnAnInferenceThreadIsRefused) 
 // add's warm-up pass runs the new plan's engine on the inference threads, inside chunks of that
 // session, while the add holds the handler's control lock and waits for them. A control entry the
 // engine's process calls there is refused as from the playing session's chunk (it would wait for
-// the lock, and the add for the engine), and the add completes with its plan measured.
+// the lock, and the add for the engine), and the add completes with its plan measured. A fresh
+// core: a figure an earlier case measured for the model in this process would spare the add its
+// pass.
 TEST(VariantSet, AControlEntryFromAnEngineInsideAnAddsWarmUpIsRefused) {
+    ASSERT_TRUE(anira_test::fresh_core());
     const anira::ModelConfig one = gain_model("1");
     const anira::ModelConfig two = gain_model("2");
     const anira::ModelConfig four = gain_model("4");
