@@ -16,6 +16,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include <anira/anira.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "../support/log_record_collector.h"
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
 #include "gtest/gtest.h"
@@ -587,6 +589,135 @@ inline void expect_a_run_sized_output_is_checked_after_a_change_of_length(anira_
     EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE);
     for (size_t n = 8; n < output.size(); ++n) {
         ASSERT_EQ(output[n], k_guard) << "written at " << n;
+    }
+}
+
+/// The zero-position model's record on `engine` from `bytes` (data_dependent_models.h): input
+/// "data" float32 [16], output "indices" int64 [1, ANIRA_DATA_DEPENDENT], the positions of the
+/// input's zero elements (D4).
+inline anira::engine::Model zero_positions_record(anira_engine engine,
+                                                  const unsigned char* bytes,
+                                                  size_t size) {
+    anira::engine::Model model = model_record(engine, "", {{16}}, {{1, 1}});
+    model.m_inputs[0].m_name = "data";
+    model.m_outputs[0].m_name = "indices";
+    model.m_outputs[0].m_dtype = ANIRA_DTYPE_I64;
+    model.m_outputs[0].m_dims = {1, ANIRA_DATA_DEPENDENT};
+    model.m_outputs[0].m_num_elements = 0;
+    // The bytes are static (data_dependent_models.h): the record points at them.
+    model.m_path.clear();
+    model.m_bytes = bytes;
+    model.m_num_bytes = size;
+    return model;
+}
+
+/// One call of the zero-position model on `session`: the input 0.5 but 0 at `zeros` (and
+/// `first` at element 0 where it is not a zero position), the output's destination
+/// `output` int64 [1, k_capacity] filled with `k_guard` first, a guard past it. Returns the
+/// call's status; `extent` takes the descriptor's extent on the data-dependent axis afterwards.
+struct ZeroPositionsCall {
+    static constexpr int64_t k_capacity = 8;
+    static constexpr int64_t k_guard = -7;
+    std::array<int64_t, k_capacity + 4> output{};
+    int64_t extent = 0;
+
+    anira_status operator()(const OwnExecutorSession& session,
+                            const std::vector<int64_t>& zeros,
+                            float first = 0.5F) {
+        std::array<float, 16> input{};
+        input.fill(0.5F);
+        input[0] = first;
+        for (const int64_t position : zeros) { input[static_cast<size_t>(position)] = 0.0F; }
+        output.fill(k_guard);
+        const std::array<int64_t, 1> input_dims{16};
+        const std::array<int64_t, 2> output_dims{1, k_capacity};
+        std::vector<anira_tensor> inputs(1);
+        std::vector<anira_tensor> outputs(1);
+        anira_tensor_init_host(&inputs[0], input.data(), ANIRA_DTYPE_F32, 1, input_dims.data());
+        anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_I64, 2, output_dims.data());
+        const anira_status status = session.run(inputs, outputs);
+        extent = outputs[0].shape[1];
+        return status;
+    }
+
+    /// Whether the destination holds `front` at its front and the guard everywhere else.
+    void expect_front(const std::vector<int64_t>& front) const {
+        for (size_t n = 0; n < output.size(); ++n) {
+            EXPECT_EQ(output[n], n < front.size() ? front[n] : k_guard) << "element " << n;
+        }
+    }
+};
+
+/// The zero-position model through `engine` (from `bytes`). Its load warms up on a zero input,
+/// whose 16 positions the warm-up drops (its scratch has a capacity of 1). Its output's
+/// destination has a capacity of 8 (int64 [1, 8], a guard past it): an input with 4 zeros fills
+/// the front 4 with their positions, leaves the rest untouched, writes 4 into the descriptor's
+/// extent and counts one copy out; one without a zero writes 0 there and nothing else; 8 fill
+/// the capacity; 9 fail with ANIRA_ERROR_CAPACITY, nothing copied, the descriptor's extent kept,
+/// and the record the failing call logs names the extent it needs. The plan row says the adapter
+/// copies (COPY, ANIRA_MOVER_ANIRA, the reason naming the model's decision).
+inline void expect_a_data_dependent_output_fills_the_front_of_its_capacity(
+    anira_engine engine,
+    const unsigned char* bytes,
+    size_t size) {
+    // A context: the core's real-time log queue, which the failing call's record goes through.
+    const anira::Context context{anira::ContextConfig{}};
+    RecordCollector collector;
+    const OwnExecutorSession session(zero_positions_record(engine, bytes, size));
+    ASSERT_NE(session.own(), nullptr);
+    const anira::engine::Loaded::SlotEdge edge = session.loaded()->slot_edge(false, 0);
+    EXPECT_EQ(edge.m_class, ANIRA_EDGE_COPY);
+    EXPECT_NE(edge.m_moved_by & static_cast<uint32_t>(ANIRA_MOVER_ANIRA), 0U);
+    ASSERT_NE(edge.m_reason, nullptr);
+    EXPECT_NE(std::string(edge.m_reason).find("the model decides"), std::string::npos)
+        << edge.m_reason;
+
+    ZeroPositionsCall call;
+    uint64_t copies = session.own()->copies_out();
+    EXPECT_EQ(call(session, {1, 4, 9, 15}), ANIRA_OK);
+    EXPECT_EQ(call.extent, 4);
+    EXPECT_EQ(session.own()->copies_out() - copies, 1U);
+    call.expect_front({1, 4, 9, 15});
+
+    EXPECT_EQ(call(session, {}), ANIRA_OK) << "no zero: an empty result";
+    EXPECT_EQ(call.extent, 0);
+    call.expect_front({});
+
+    EXPECT_EQ(call(session, {0, 1, 2, 3, 4, 5, 6, 7}), ANIRA_OK);
+    EXPECT_EQ(call.extent, ZeroPositionsCall::k_capacity);
+    call.expect_front({0, 1, 2, 3, 4, 5, 6, 7});
+
+    copies = session.own()->copies_out();
+    EXPECT_EQ(call(session, {0, 1, 2, 3, 4, 5, 6, 7, 8}), ANIRA_ERROR_CAPACITY);
+    EXPECT_EQ(call.extent, ZeroPositionsCall::k_capacity) << "the descriptor's extent kept";
+    EXPECT_EQ(session.own()->copies_out(), copies) << "nothing copied";
+    call.expect_front({});
+#ifdef ENABLE_LOGGING
+    EXPECT_TRUE(collector.wait_for("past the destination's capacity of 8 (it needs 9)"));
+#endif
+}
+
+/// A record of the double variant on `engine` whose output is data-dependent on its Time axis
+/// (ANIRA_DATA_DEPENDENT, D4) is refused at load: ANIRA_ERROR_NOT_SUPPORTED naming `word` (the
+/// engine's), the output's slot and the marker.
+inline void expect_a_data_dependent_output_is_refused_at_load(anira_engine engine,
+                                                              const char* extension,
+                                                              const char* word) {
+    anira::engine::Model model =
+        variant_gain_double_record(engine, extension, k_call_max, k_call_max);
+    model.m_outputs[0].m_dims[2] = ANIRA_DATA_DEPENDENT;
+    model.m_outputs[0].m_num_elements = 0;
+    model.m_outputs[0].m_time.reset();
+    try {
+        const OwnExecutorSession session(model);
+        ADD_FAILURE() << word << ": a data-dependent output loaded";
+    } catch (const anira::StatusError& error) {
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_NOT_SUPPORTED) << message;
+        EXPECT_NE(message.find(std::string(word) + ": output slot 0"), std::string::npos)
+            << message;
+        EXPECT_NE(message.find("data-dependent (ANIRA_DATA_DEPENDENT)"), std::string::npos)
+            << message;
     }
 }
 

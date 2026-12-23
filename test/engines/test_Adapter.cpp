@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -42,6 +44,7 @@
 #endif
 
 #include "capi/validate.h"
+#include "data_dependent_models.h"
 #include "engine_test_support.h"
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
@@ -1206,6 +1209,265 @@ TEST(Adapter, CallExtentsReadTheCallsTimeExtent) {
     EXPECT_NE(message.find("from 1 to 4096"), std::string::npos) << message;
 }
 
+// An output whose extent the model decides (ANIRA_DATA_DEPENDENT on one axis, D4): the record
+// names the axis, has no template count, and reads a call's own shape at the engine's rank: any
+// positive extent on that axis (the capacity), a Time extent within its range, every other extent
+// the template's.
+TEST(Adapter, ADataDependentSlotTakesACallsCapacity) {
+    anira::engine::TensorInfo slot;
+    slot.m_dims = {2, ANIRA_DATA_DEPENDENT};
+    slot.m_dtype = ANIRA_DTYPE_I64;
+    EXPECT_EQ(slot.data_dependent_axis(), std::optional<size_t>(1));
+    EXPECT_EQ(slot.template_elements(), 0U);
+    std::array<int64_t, 2> dims{};
+    std::array<int64_t, 8> memory{};
+    const auto fit = [&](std::span<const int64_t> shape) {
+        anira_tensor call;
+        anira_tensor_init_host(&call,
+                               memory.data(),
+                               ANIRA_DTYPE_I64,
+                               static_cast<uint32_t>(shape.size()),
+                               shape.data());
+        return anira::engine::call_extents(slot, call, dims);
+    };
+    EXPECT_EQ(fit(std::array<int64_t, 2>{2, 4}), 8U);
+    EXPECT_EQ(dims, (std::array<int64_t, 2>{2, 4}));
+    EXPECT_EQ(fit(std::array<int64_t, 2>{1, 8}), 0U) << "axis 0 is the template's 2";
+    EXPECT_EQ(fit(std::array<int64_t, 1>{8}), 0U) << "another rank";
+    EXPECT_EQ(fit(std::array<int64_t, 2>{2, 0}), 0U) << "no capacity";
+    anira::engine::TensorInfo other;
+    other.m_dims = {2, 4};
+    EXPECT_FALSE(other.data_dependent_axis().has_value());
+
+    // [T, N]: the job sets T (from 4 to 16), the model decides N.
+    slot.m_dims = {16, ANIRA_DATA_DEPENDENT};
+    slot.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 0, .m_min = 4};
+    EXPECT_EQ(fit(std::array<int64_t, 2>{8, 1}), 8U);
+    EXPECT_EQ(dims, (std::array<int64_t, 2>{8, 1}));
+    EXPECT_EQ(fit(std::array<int64_t, 2>{2, 4}), 0U) << "a Time extent below 4";
+    EXPECT_EQ(fit(std::array<int64_t, 2>{17, 1}), 0U) << "a Time extent above 16";
+}
+
+// CallSlot takes a data-dependent output's descriptor at the engine's rank alone, and delivers
+// what a runtime produced: into the front of the memory with the produced extent written back
+// into the descriptor, ANIRA_ERROR_ENGINE for another extent on another axis, and
+// ANIRA_ERROR_CAPACITY past the capacity, the needed extent in the message and nothing copied.
+TEST(Adapter, ACallSlotDeliversADataDependentOutputWithinItsCapacity) {
+    anira::engine::TensorInfo record;
+    record.m_dims = {1, ANIRA_DATA_DEPENDENT};
+    record.m_dtype = ANIRA_DTYPE_I64;
+    anira::engine::CallSlot slot(record, "test", "output", 0);
+    constexpr int64_t k_guard = -7;
+    std::array<int64_t, 4> memory{};
+    memory.fill(k_guard);
+    const std::array<int64_t, 1> flat{4};
+    anira_tensor descriptor;
+    anira_tensor_init_host(&descriptor, memory.data(), ANIRA_DTYPE_I64, 1, flat.data());
+    try {
+        static_cast<void>(slot.memory_of(descriptor));
+        ADD_FAILURE() << "a descriptor of another rank was taken";
+    } catch (const anira::StatusError& error) {
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_INVALID_ARGUMENT) << message;
+        EXPECT_NE(message.find("test: output slot 0 has a data-dependent axis, so its descriptor "
+                               "carries the engine's rank (2), not 1"),
+                  std::string::npos)
+            << message;
+    }
+    const std::array<int64_t, 2> capacity{1, 4};
+    anira_tensor_init_host(&descriptor, memory.data(), ANIRA_DTYPE_I64, 2, capacity.data());
+    const anira::engine::CallSlot::Memory taken = slot.memory_of(descriptor);
+    const std::array<int64_t, 5> produced_data{10, 11, 12, 13, 14};
+    const std::array<int64_t, 2> five{1, 5};
+    try {
+        static_cast<void>(
+            slot.deliver_data_dependent(taken, five, produced_data.data(), descriptor));
+        ADD_FAILURE() << "5 delivered into a capacity of 4";
+    } catch (const anira::StatusError& error) {
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_CAPACITY) << message;
+        EXPECT_NE(message.find("capacity of 4 (it needs 5)"), std::string::npos) << message;
+    }
+    EXPECT_EQ(memory, (std::array<int64_t, 4>{k_guard, k_guard, k_guard, k_guard}));
+    EXPECT_EQ(descriptor.shape[1], 4);
+    // What the runtime made, against the call: another extent off the marked axis, another
+    // rank, a negative extent are the engine's failure, and change nothing.
+    const std::array<int64_t, 2> other_axis{2, 1};
+    const std::array<int64_t, 1> other_rank{3};
+    const std::array<int64_t, 2> negative{1, -1};
+    for (const std::span<const int64_t> produced : {std::span<const int64_t>(other_axis),
+                                                    std::span<const int64_t>(other_rank),
+                                                    std::span<const int64_t>(negative)}) {
+        try {
+            static_cast<void>(
+                slot.deliver_data_dependent(taken, produced, produced_data.data(), descriptor));
+            ADD_FAILURE() << "delivered a result of another shape";
+        } catch (const anira::StatusError& error) {
+            EXPECT_EQ(error.status(), ANIRA_ERROR_ENGINE) << error.what();
+        }
+        EXPECT_EQ(memory, (std::array<int64_t, 4>{k_guard, k_guard, k_guard, k_guard}));
+        EXPECT_EQ(descriptor.shape[1], 4);
+    }
+    const std::array<int64_t, 2> three{1, 3};
+    EXPECT_EQ(slot.deliver_data_dependent(taken, three, produced_data.data(), descriptor),
+              3 * sizeof(int64_t));
+    EXPECT_EQ(memory, (std::array<int64_t, 4>{10, 11, 12, k_guard}));
+    EXPECT_EQ(descriptor.shape[1], 3);
+
+    // A slot without a marked axis has nothing to deliver: an internal error, nothing written.
+    anira::engine::TensorInfo plain;
+    plain.m_dims = {1, 4};
+    plain.m_dtype = ANIRA_DTYPE_I64;
+    const anira::engine::CallSlot plain_slot(plain, "test", "output", 1);
+    try {
+        static_cast<void>(
+            plain_slot.deliver_data_dependent(taken, three, produced_data.data(), descriptor));
+        ADD_FAILURE() << "delivered into a slot without a data-dependent axis";
+    } catch (const anira::StatusError& error) {
+        EXPECT_EQ(error.status(), ANIRA_ERROR_INTERNAL) << error.what();
+    }
+    EXPECT_EQ(memory, (std::array<int64_t, 4>{10, 11, 12, k_guard}));
+}
+
+// A data-dependent output's call of the engine's rank but another shape is refused by its
+// shape: the call's and the template's, the marked axis and the Time axis's range named.
+TEST(Adapter, ADataDependentSlotNamesTheShapeItRefuses) {
+    anira::engine::TensorInfo record;
+    record.m_dims = {16, ANIRA_DATA_DEPENDENT};
+    record.m_dtype = ANIRA_DTYPE_F32;
+    record.m_time = anira::engine::TensorInfo::TimeAxis{.m_index = 0, .m_min = 4};
+    anira::engine::CallSlot slot(record, "test", "output", 2);
+    std::array<float, 8> memory{};
+    const std::array<int64_t, 2> short_time{2, 4};
+    anira_tensor descriptor;
+    anira_tensor_init_host(&descriptor, memory.data(), ANIRA_DTYPE_F32, 2, short_time.data());
+    try {
+        static_cast<void>(slot.memory_of(descriptor));
+        ADD_FAILURE() << "a Time extent below the range was taken";
+    } catch (const anira::StatusError& error) {
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_INVALID_ARGUMENT) << message;
+        EXPECT_NE(message.find("test: output slot 2 carries [2, 4], which its extents [16, -2] do "
+                               "not give for any Time extent (axis 0) from 4 to 16: the "
+                               "data-dependent axis 1 takes any capacity above 0, every other "
+                               "axis the template's extent"),
+                  std::string::npos)
+            << message;
+    }
+}
+
+// The edge of a slot the adapter copies beside the provider's own move: the copy's class on a
+// provider over host memory, the provider's worse class off it, both movers, the copy's reason.
+TEST(Adapter, ASlotTheAdapterCopiesKeepsTheProvidersMove) {
+    using SlotEdge = anira::engine::Loaded::SlotEdge;
+    const SlotEdge host = anira::engine::Loaded::copied_by_adapter(SlotEdge{}, "copied");
+    EXPECT_EQ(host.m_class, ANIRA_EDGE_COPY);
+    EXPECT_EQ(host.m_moved_by, static_cast<uint32_t>(ANIRA_MOVER_ANIRA));
+    EXPECT_STREQ(host.m_reason, "copied");
+    const SlotEdge device =
+        anira::engine::Loaded::copied_by_adapter(SlotEdge{.m_class = ANIRA_EDGE_DEDICATED_TRANSFER,
+                                                          .m_moved_by = ANIRA_MOVER_ENGINE,
+                                                          .m_reason = "readback"},
+                                                 "copied; readback");
+    EXPECT_EQ(device.m_class, ANIRA_EDGE_DEDICATED_TRANSFER);
+    EXPECT_EQ(device.m_moved_by,
+              static_cast<uint32_t>(ANIRA_MOVER_ENGINE) | static_cast<uint32_t>(ANIRA_MOVER_ANIRA));
+    EXPECT_STREQ(device.m_reason, "copied; readback");
+    // The reason a loaded model keeps for it: its own, the provider's beside it where it has one.
+    EXPECT_EQ(anira::engine::Loaded::copy_reason("copied", SlotEdge{}), "copied");
+    EXPECT_EQ(anira::engine::Loaded::copy_reason("copied",
+                                                 SlotEdge{.m_class = ANIRA_EDGE_DEDICATED_TRANSFER,
+                                                          .m_moved_by = ANIRA_MOVER_ENGINE,
+                                                          .m_reason = "readback"}),
+              "copied; readback");
+}
+
+// The produced tensor lands packed at the front of the memory when the data-dependent axis is not
+// the outermost one that varies ([2, N]: both rows, one after the other), and a descriptor with
+// explicit row-major strides gets the produced shape's, so it describes that block.
+TEST(Adapter, ACallSlotDeliversAPackedBlockAndItsStrides) {
+    anira::engine::TensorInfo record;
+    record.m_dims = {2, ANIRA_DATA_DEPENDENT};
+    record.m_dtype = ANIRA_DTYPE_F32;
+    anira::engine::CallSlot slot(record, "test", "output", 0);
+    std::array<float, 8> memory{};
+    memory.fill(-1.0F);
+    const std::array<int64_t, 2> capacity{2, 4};
+    anira_tensor descriptor;
+    anira_tensor_init_host(&descriptor, memory.data(), ANIRA_DTYPE_F32, 2, capacity.data());
+    descriptor.strides[0] = 4;
+    descriptor.strides[1] = 1;
+    const anira::engine::CallSlot::Memory taken = slot.memory_of(descriptor);
+    const std::array<float, 6> produced_data{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+    const std::array<int64_t, 2> produced{2, 3};
+    EXPECT_EQ(slot.deliver_data_dependent(taken, produced, produced_data.data(), descriptor),
+              6 * sizeof(float));
+    EXPECT_EQ(memory, (std::array<float, 8>{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, -1.0F, -1.0F}));
+    EXPECT_EQ(descriptor.shape[0], 2);
+    EXPECT_EQ(descriptor.shape[1], 3);
+    EXPECT_EQ(descriptor.strides[0], 3);
+    EXPECT_EQ(descriptor.strides[1], 1);
+}
+
+// The binding check takes any engine extent on an axis the record declares data-dependent: an
+// export that states a fixed extent there (a graph's shape inference) or a dynamic one binds, and
+// every other axis still must match.
+TEST(Adapter, TheBindingCheckTakesAnyExtentOnADataDependentAxis) {
+    anira::engine::TensorInfo slot;
+    slot.m_name = "indices";
+    slot.m_dims = {1, ANIRA_DATA_DEPENDENT};
+    slot.m_dtype = ANIRA_DTYPE_I64;
+    anira::engine::EngineTensor engine_tensor;
+    engine_tensor.m_name = "indices";
+    engine_tensor.m_dtype = ANIRA_DTYPE_I64;
+    for (const int64_t extent : {int64_t{5}, int64_t{-1}}) {
+        engine_tensor.m_dims = {1, extent};
+        EXPECT_NO_THROW(anira::engine::check_engine_tensor(slot,
+                                                           engine_tensor,
+                                                           anira::engine::ExtentRule::Exact,
+                                                           "test",
+                                                           "output"))
+            << extent;
+    }
+    engine_tensor.m_dims = {2, 5};
+    EXPECT_THROW(anira::engine::check_engine_tensor(slot,
+                                                    engine_tensor,
+                                                    anira::engine::ExtentRule::Exact,
+                                                    "test",
+                                                    "output"),
+                 anira::StatusError);
+}
+
+// The bound rule takes an output's data-dependent axis (a capacity per call, no template
+// extent); an engine that returns no such output refuses it by name.
+TEST(Adapter, TheLoadRulesOfADataDependentOutput) {
+    anira::engine::Model model;
+    model.m_inputs.resize(1);
+    model.m_inputs[0].m_name = "in";
+    model.m_inputs[0].m_dims = {16};
+    model.m_outputs.resize(1);
+    model.m_outputs[0].m_name = "boxes";
+    model.m_outputs[0].m_dims = {ANIRA_DATA_DEPENDENT, 6};
+    EXPECT_NO_THROW(anira::engine::require_bounded(model, "test"));
+    try {
+        anira::engine::require_no_data_dependent(model, "test");
+        ADD_FAILURE() << "a data-dependent output passed";
+    } catch (const anira::StatusError& error) {
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_NOT_SUPPORTED) << message;
+        EXPECT_NE(message.find("test: output slot 0 'boxes': axis 0 is data-dependent"),
+                  std::string::npos)
+            << message;
+    }
+    model.m_outputs[0].m_dims = {ANIRA_DATA_DEPENDENT, ANIRA_DATA_DEPENDENT};
+    EXPECT_THROW(anira::engine::require_bounded(model, "test"), anira::StatusError)
+        << "a second marker on one output is no capacity";
+    model.m_outputs[0].m_dims = {ANIRA_DATA_DEPENDENT, 6};
+    model.m_inputs[0].m_dims = {ANIRA_DATA_DEPENDENT};
+    EXPECT_THROW(anira::engine::require_bounded(model, "test"), anira::StatusError)
+        << "an input's marker is no capacity";
+}
+
 // The flags as built (#323, #324): every built-in engine promises per-call extents on the CPU
 // path, and no provider beyond it earns them before a probe runs it.
 TEST(Adapter, EveryBuiltinEngineRunsEachCallAtItsExtentsOnTheCpu) {
@@ -1636,6 +1898,49 @@ TEST(AdapterOnnxRuntime, AStaticExportRefusesAVaryingRecordAtLoad) {
         "onnxruntime: warm-up: Got invalid dimensions for input");
 }
 
+// An output whose extent the model decides (D4, #325): a NonZero model fills the front of its
+// destination's capacity and reports the produced extent; past the capacity it fails with
+// ANIRA_ERROR_CAPACITY and copies nothing. The plan row says the adapter copies.
+TEST(AdapterOnnxRuntime, ADataDependentOutputFillsTheFrontOfItsCapacity) {
+    anira_test::expect_a_data_dependent_output_fills_the_front_of_its_capacity(
+        ANIRA_ENGINE_ONNXRUNTIME,
+        anira_test::k_zero_positions_onnx.data(),
+        anira_test::k_zero_positions_onnx.size());
+}
+
+// A malformed model whose output's declared rank (8, ANIRA_MAX_RANK) is below the rank it makes
+// (9; ONNX Runtime only warns): the call fails with ANIRA_ERROR_ENGINE and writes nothing. The
+// adapter reads the produced shape one extent past a record's rank, so a higher rank never
+// passes for the record's by its leading extents.
+TEST(AdapterOnnxRuntime, AProducedRankPastTheRecordsFailsTheCall) {
+    anira::engine::Model model =
+        anira_test::model_record(ANIRA_ENGINE_ONNXRUNTIME, "", {{9}}, {{1, 1, 1, 1, 1, 1, 1, 1}});
+    model.m_inputs[0].m_name = "shape";
+    model.m_inputs[0].m_dtype = ANIRA_DTYPE_I64;
+    model.m_outputs[0].m_name = "out";
+    model.m_outputs[0].m_dims = {1, 1, 1, 1, 1, 1, 1, ANIRA_DATA_DEPENDENT};
+    model.m_outputs[0].m_num_elements = 0;
+    // The bytes are static (data_dependent_models.h): the record points at them.
+    model.m_path.clear();
+    model.m_bytes = anira_test::k_rank_past_record_onnx.data();
+    model.m_num_bytes = anira_test::k_rank_past_record_onnx.size();
+    const anira_test::OwnExecutorSession session(model);
+
+    // ConstantOfShape(shape + 1): [1, 1, 1, 1, 1, 1, 1, 1, 2], rank 9.
+    std::array<int64_t, 9> shape{0, 0, 0, 0, 0, 0, 0, 0, 1};
+    std::array<float, 6> output{};
+    output.fill(-7.0F);
+    const std::array<int64_t, 1> input_dims{9};
+    const std::array<int64_t, 8> output_dims{1, 1, 1, 1, 1, 1, 1, 4};
+    std::vector<anira_tensor> inputs(1);
+    std::vector<anira_tensor> outputs(1);
+    anira_tensor_init_host(&inputs[0], shape.data(), ANIRA_DTYPE_I64, 1, input_dims.data());
+    anira_tensor_init_host(&outputs[0], output.data(), ANIRA_DTYPE_F32, 8, output_dims.data());
+    EXPECT_EQ(session.run(inputs, outputs), ANIRA_ERROR_ENGINE);
+    EXPECT_EQ(outputs[0].shape[7], 4) << "the descriptor's extent kept";
+    for (const float value : output) { EXPECT_EQ(value, -7.0F) << "nothing written"; }
+}
+
 // A record whose Time axis does not vary (every record a Hard prepare makes today) refuses a call
 // below the template.
 TEST(AdapterOnnxRuntime, AFixedRecordRefusesAShorterCall) {
@@ -2025,6 +2330,13 @@ TEST(AdapterTFLite, AStaticExportRefusesAVaryingRecordAtLoad) {
         "tflite: input slot 0: the interpreter refused the call's extents");
 }
 
+// An output whose extent the model decides (D4) is refused at load, naming the engine.
+TEST(AdapterTFLite, ADataDependentOutputIsRefusedAtLoad) {
+    anira_test::expect_a_data_dependent_output_is_refused_at_load(ANIRA_ENGINE_TFLITE,
+                                                                  "tflite",
+                                                                  "tflite");
+}
+
 // A stateful export (state in resource variables) keeps its state across a change of length:
 // the plan made again for the new length leaves it alone.
 TEST(AdapterTFLite, AStatefulExportKeepsItsStateAcrossAChangeOfLength) {
@@ -2229,6 +2541,13 @@ TEST(AdapterLiteRt, AStaticExportRefusesAVaryingRecordAtLoad) {
         ANIRA_ENGINE_LITERT,
         "tflite",
         "litert: LiteRtCompiledModelResizeInputTensor");
+}
+
+// An output whose extent the model decides (D4) is refused at load, naming the engine.
+TEST(AdapterLiteRt, ADataDependentOutputIsRefusedAtLoad) {
+    anira_test::expect_a_data_dependent_output_is_refused_at_load(ANIRA_ENGINE_LITERT,
+                                                                  "tflite",
+                                                                  "litert");
 }
 
 // A stateful export (state in resource variables) keeps its state across a change of length:

@@ -107,6 +107,9 @@ void DescriptorLoaded::require_initialised() const {
 }
 
 void DescriptorLoaded::do_load(const Model& model) {
+    // A registered engine returns no output whose extent the model decides: the engine ABI
+    // states no produced extent yet (D4 names ONNX Runtime and LibTorch).
+    require_no_data_dependent(model, id().c_str());
     // A second load starts over: what the first one loaded goes back to the engine first.
     unload();
     m_loaded_pointer = nullptr;

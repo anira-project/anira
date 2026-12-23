@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include "engines/Adapter.h"
 #include "engines/DescriptorAdapter.h"
 #include "gtest/gtest.h"
+#include "utils/StatusError.h"
 
 namespace {
 
@@ -109,5 +111,40 @@ TEST(DescriptorAdapter, ARegisteredEngineSeesEachCallsTimeExtentInTheEnginesShap
         EXPECT_EQ(seen.m_inputs.back(), expected) << "extent " << extent;
         EXPECT_EQ(seen.m_outputs.back(), expected) << "extent " << extent;
         EXPECT_EQ(output, input) << "extent " << extent;
+    }
+}
+
+// A registered engine returns no output whose extent the model decides (the engine ABI states no
+// produced extent yet; D4 names ONNX Runtime and LibTorch): its load refuses the marker, naming the
+// engine's id.
+TEST(DescriptorAdapter, ARegisteredEngineRefusesADataDependentOutputAtLoad) {
+    anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
+    desc.process = seen_extents_process;
+    const auto carrier =
+        std::make_shared<const anira::capi::EngineCarrier>("org.example.boxes", desc);
+    const auto loaded = std::make_shared<anira::engine::DescriptorLoaded>(carrier, 0U, nullptr);
+    const anira_init_info info = ANIRA_INIT_INFO_INIT;
+    loaded->init(info);
+    anira::engine::Model record;
+    record.m_engine = ANIRA_ENGINE_CUSTOM;
+    anira::engine::TensorInfo input;
+    input.m_name = "image";
+    input.m_dims = {1, 3, 8, 8};
+    input.m_num_elements = 192;
+    record.m_inputs.push_back(input);
+    anira::engine::TensorInfo boxes;
+    boxes.m_name = "boxes";
+    boxes.m_dims = {1, ANIRA_DATA_DEPENDENT, 6};
+    record.m_outputs.push_back(boxes);
+    try {
+        loaded->load(record);
+        ADD_FAILURE() << "a data-dependent output loaded";
+    } catch (const anira::StatusError& error) {
+        const std::string message = error.what();
+        EXPECT_EQ(error.status(), ANIRA_ERROR_NOT_SUPPORTED) << message;
+        EXPECT_NE(
+            message.find("org.example.boxes: output slot 0 'boxes': axis 1 is data-dependent"),
+            std::string::npos)
+            << message;
     }
 }

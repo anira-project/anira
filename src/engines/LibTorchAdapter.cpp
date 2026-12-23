@@ -24,6 +24,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -207,7 +208,8 @@ public:
     /// (call_extents: a Time extent up to the template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME):
     /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
     /// ANIRA_ERROR_ENGINE for a failing run or a result of another dtype or size than the
-    /// call's output descriptor.
+    /// call's output descriptor, ANIRA_ERROR_CAPACITY for an output whose extent the model
+    /// decides past its destination's capacity (CallSlot::deliver_data_dependent).
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
     /// The calls at the template a warm-up makes at least: TorchScript's graph executor profiles
@@ -225,9 +227,14 @@ private:
     /// throws StatusError(ANIRA_ERROR_ENGINE) when the result has no such tensor.
     at::Tensor result_of(const c10::IValue& result, size_t slot) const;
     /// Copies every result tensor into its output descriptor's memory, after checking its
-    /// dtype against the record and its element count against the descriptor's at the extents
-    /// it carries; throws StatusError.
+    /// dtype against the record: an output whose extent the model decides into the front of the
+    /// destination, up to its capacity (CallSlot::deliver_data_dependent; dropped in the
+    /// warm-up), every other one after checking its element count against the descriptor's at
+    /// the extents it carries; throws StatusError.
     void deliver(const c10::IValue& result, const anira_engine_ctx& ctx);
+    /// The warm-up's runs: what an output whose extent the model decides makes is dropped (its
+    /// scratch has no capacity).
+    bool m_discarding = false;
 
     torch::jit::Module m_module;
     std::optional<torch::jit::Method> m_method;
@@ -378,10 +385,32 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         // The output at the extent its descriptor carries (its time ratio's, for a call whose
         // Time extent is not the template's).
         CallSlot& output = m_output_slots[slot];
-        const auto [data, elements, dims] = output.memory_of(ctx.outputs[slot]);
         const anira_dtype dtype = output.record().m_dtype;
-        if (tensor.scalar_type() != torch_type_of(dtype) ||
-            std::cmp_not_equal(tensor.numel(), elements)) {
+        // A method may return another dtype from call to call (TorchScript is dynamic): each
+        // result is the record's dtype, or the call fails.
+        if (tensor.scalar_type() != torch_type_of(dtype)) {
+            throw StatusError(ANIRA_ERROR_ENGINE,
+                              std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                                  ": the method returned a " +
+                                  std::string(c10::toString(tensor.scalar_type())) +
+                                  " tensor, not " + capi::dtype_word(dtype));
+        }
+        if (m_record->output_is_data_dependent(slot)) {
+            // The model decides this output's extent: its produced elements go into the front of
+            // the destination, whose extent there is the capacity (deliver_data_dependent).
+            if (m_discarding) { continue; }
+            const CallSlot::Memory memory = output.memory_of(ctx.outputs[slot]);
+            const at::Tensor packed = tensor.contiguous();
+            output.deliver_data_dependent(
+                memory,
+                std::span<const int64_t>(packed.sizes().data(), packed.sizes().size()),
+                packed.const_data_ptr(),
+                ctx.outputs[slot]);
+            count_copy_out();
+            continue;
+        }
+        const auto [data, elements, dims] = output.memory_of(ctx.outputs[slot]);
+        if (std::cmp_not_equal(tensor.numel(), elements)) {
             throw StatusError(ANIRA_ERROR_ENGINE,
                               std::string(k_engine) + ": output slot " + std::to_string(slot) +
                                   ": the method returned a " +
@@ -411,6 +440,11 @@ static_assert(ExecutorLoaded::k_creation_warm_up > 0,
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0 || m_record == nullptr) { return; }
     const Model& model = *m_record;
+    m_discarding = true;
+    struct Restore {
+        bool& m_flag;
+        ~Restore() { m_flag = false; }
+    } const restore{m_discarding};
     // At the template (the largest Time extent), at least the graph executor's two calls, then,
     // for a record whose calls vary in length, at the smallest (#322).
     warm_up_over_scratch(
@@ -532,12 +566,19 @@ public:
         : ExecutorLoaded(std::move(engine)) {}
 
     /// The inputs are bound in place (from_blob); a method returns tensors of its own, so the
-    /// adapter copies every output into the chunk.
-    SlotEdge slot_edge(bool is_input, uint32_t /*slot*/) const noexcept override {
+    /// adapter copies every output into the chunk, an output whose extent the model decides into
+    /// the front of the destination.
+    SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
         if (is_input) { return SlotEdge{}; }
+        const bool data_dependent = model().output_is_data_dependent(slot);
         return SlotEdge{.m_class = ANIRA_EDGE_COPY,
                         .m_moved_by = ANIRA_MOVER_ANIRA,
-                        .m_reason = "libtorch: the method returns tensors of its own"};
+                        .m_reason = data_dependent
+                                        ? "libtorch: the method returns tensors of its own, and "
+                                          "the model decides this output's extent: the adapter "
+                                          "copies the produced elements into the front of the "
+                                          "destination"
+                                        : "libtorch: the method returns tensors of its own"};
     }
 
     std::string provider_reason() const override {
