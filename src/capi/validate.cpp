@@ -1262,10 +1262,22 @@ int64_t hop_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexce
     return steps * derived.m_follow_num;
 }
 
+const DerivedSpec* anchor_spec(const Derived& derived) noexcept {
+    if (!derived.m_has_anchor) { return nullptr; }
+    const std::vector<DerivedSpec>& side =
+        derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
+    return derived.m_anchor_index < side.size() ? &side[derived.m_anchor_index] : nullptr;
+}
+
 int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept {
     if (derived.m_follow_den <= 0) { return derived.m_window_used; }
     const int64_t hop = hop_at_anchor_hop(derived, anchor_hop);
     return hop > k_open - derived.m_overlap ? k_open : hop + derived.m_overlap;
+}
+
+int64_t anchor_window_at(const Derived& derived, int64_t anchor_hop) noexcept {
+    const DerivedSpec* anchor = anchor_spec(derived);
+    return anchor != nullptr ? window_at_anchor_hop(*anchor, anchor_hop) : anchor_hop;
 }
 
 namespace {
@@ -1281,11 +1293,9 @@ int64_t held_by_call(int64_t smallest, int64_t brought) noexcept {
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept {
     const AnchorHops& hops = derived.m_anchor_hops;
     int64_t smallest = hops.m_first;
-    if (smallest == 0 && derived.m_has_anchor) {
+    if (const DerivedSpec* anchor = anchor_spec(derived); smallest == 0 && anchor != nullptr) {
         // No anchor hops: the anchor's own hop, 0 without a stream.
-        const std::vector<DerivedSpec>& side =
-            derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
-        if (derived.m_anchor_index < side.size()) { smallest = side[derived.m_anchor_index].m_hop; }
+        smallest = anchor->m_hop;
     }
     CallAnchorHops calls{.m_smallest = smallest, .m_largest = smallest};
     if (!hops.varies() || !(hard.m_host_block_max > 0.0)) { return calls; }
@@ -1320,22 +1330,34 @@ int64_t CallAnchorHops::windows_over(int64_t available, int64_t at_most) const n
     return windows;
 }
 
+int64_t CallAnchorHops::held(int64_t brought) const noexcept {
+    return held_by_call(m_smallest, brought);
+}
+
 int64_t CallAnchorHops::most_windows(int64_t brought) const noexcept {
     if (m_smallest <= 0 || brought <= 0) { return 0; }
-    const int64_t held = held_by_call(m_smallest, brought);
-    const int64_t of_the_smallest = held / m_smallest;
+    const int64_t elements = held(brought);
+    const int64_t of_the_smallest = elements / m_smallest;
     if (!varies()) { return of_the_smallest; }
-    // Over `held` elements the windows are the largest as often as it fits (K), then, over the
+    // Over `elements` the windows are the largest as often as it fits (K), then, over the
     // rest R when R reaches the smallest, the largest legal hop at or below R and, from what that
     // leaves below the step, the smallest as often as it fits: at most (step - 1) / smallest of
     // those (the tail; none while the step is at most the smallest). So every count over at most
-    // `held` elements is at most K + 1 + tail where `held`'s own rest reaches the smallest, and K +
+    // `elements` is at most K + 1 + tail where its own rest reaches the smallest, and K +
     // tail otherwise (fewer elements fill one largest fewer, and their rest's windows no more).
-    const int64_t largest = held / m_largest;
+    const int64_t largest = elements / m_largest;
     const int64_t tail = m_step > m_smallest ? (m_step - 1) / m_smallest : 0;
     const int64_t rest_windows =
-        held % m_largest >= m_smallest ? 1 + tail : (largest >= 1 ? tail : 0);
+        elements % m_largest >= m_smallest ? 1 + tail : (largest >= 1 ? tail : 0);
     return std::min(of_the_smallest, largest + rest_windows);
+}
+
+int64_t CallAnchorHops::middle_hop() const noexcept {
+    if (!varies() || m_step <= 0) { return 0; }
+    // m_largest is legal, so the range is a whole number of steps; the middle step of at least two.
+    const int64_t steps = (m_largest - m_smallest) / m_step;
+    if (steps < 2) { return 0; }
+    return m_smallest + (steps / 2 * m_step);
 }
 
 std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& model,

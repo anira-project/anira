@@ -422,6 +422,7 @@ target_sources(anira_objects
         src/scheduler/SessionElement.cpp
         src/scheduler/HardStream.cpp
         src/scheduler/LatencyCalculator.cpp
+        src/scheduler/TimeEstimate.cpp
         src/scheduler/Warmup.cpp
 
         # Utils

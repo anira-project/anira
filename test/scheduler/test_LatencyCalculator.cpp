@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -18,6 +19,8 @@
 #include "capi/validate.h"
 #include "gtest/gtest.h"
 #include "scheduler/LatencyCalculator.h"
+#include "scheduler/TimeEstimate.h"
+#include "scheduler/Warmup.h"
 
 using namespace anira;
 
@@ -955,8 +958,8 @@ TEST(LatencyCalculatorInline, TheWorstInlineBlockIsTheOneTheFactorIsReachedAt) {
     capi::HardContract range = hard_contract(1024.0, 48000.0, 5.0, 0.5);
     range.m_host_block_min = 400.0;
     LatencyCalculator::InlineBlock worst = LatencyCalculator::worst_inline_block(reference, range);
-    EXPECT_DOUBLE_EQ(worst.m_factor, LatencyCalculator::inline_load_factor(reference, range));
-    EXPECT_DOUBLE_EQ(worst.m_factor, 1024.0 / 513.0);
+    EXPECT_DOUBLE_EQ(worst.m_load, LatencyCalculator::inline_load_factor(reference, range));
+    EXPECT_DOUBLE_EQ(worst.m_load, 1024.0 / 513.0);
     EXPECT_DOUBLE_EQ(worst.m_block, 513.0);
     EXPECT_EQ(worst.m_inferences, 2);
 
@@ -965,21 +968,21 @@ TEST(LatencyCalculatorInline, TheWorstInlineBlockIsTheOneTheFactorIsReachedAt) {
     fractional.m_host_block_min = 0.75;
     fractional.m_host_block_quantum = 1.0 / 2048.0;
     worst = LatencyCalculator::worst_inline_block(latent, fractional);
-    EXPECT_DOUBLE_EQ(worst.m_factor, 4096.0 / 2049.0);
+    EXPECT_DOUBLE_EQ(worst.m_load, 4096.0 / 2049.0);
     EXPECT_DOUBLE_EQ(worst.m_block, 2049.0 / 2048.0);
     EXPECT_EQ(worst.m_inferences, 2);
 
     capi::HardContract fixed = hard_contract(128.0, 48000.0, 5.0, 0.5);
     fixed.m_host_block_min = 128.0;
     worst = LatencyCalculator::worst_inline_block(reference, fixed);
-    EXPECT_DOUBLE_EQ(worst.m_factor, 4.0) << "a quarter of a hop completes a whole one";
+    EXPECT_DOUBLE_EQ(worst.m_load, 4.0) << "a quarter of a hop completes a whole one";
     EXPECT_DOUBLE_EQ(worst.m_block, 128.0);
     EXPECT_EQ(worst.m_inferences, 1);
 
     capi::HardContract none = hard_contract(128.0, 48000.0, 5.0, 0.5);
     none.m_host_block_max = 0.0;
     worst = LatencyCalculator::worst_inline_block(reference, none);
-    EXPECT_DOUBLE_EQ(worst.m_factor, 1.0);
+    EXPECT_DOUBLE_EQ(worst.m_load, 1.0);
     EXPECT_DOUBLE_EQ(worst.m_block, 0.0);
     EXPECT_EQ(worst.m_inferences, 0);
 }
@@ -2672,12 +2675,12 @@ TEST(LatencyCalculatorVarying, TheInlineLoadCountsEachBlocksWindows) {
             }
             const LatencyCalculator::InlineBlock worst =
                 LatencyCalculator::worst_inline_block(derived, hard);
-            EXPECT_GE(worst.m_factor, brute * (1.0 - 1e-12));
-            if (hops.m_step == 1) { EXPECT_NEAR(worst.m_factor, brute, brute * 1e-12); }
-            EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, hard), worst.m_factor);
-            EXPECT_NEAR(worst.m_factor,
+            EXPECT_GE(worst.m_load, brute * (1.0 - 1e-12));
+            if (hops.m_step == 1) { EXPECT_NEAR(worst.m_load, brute, brute * 1e-12); }
+            EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, hard), worst.m_load);
+            EXPECT_NEAR(worst.m_load,
                         static_cast<double>(worst.m_inferences * hops.m_first) / worst.m_block,
-                        worst.m_factor * 1e-12);
+                        worst.m_load * 1e-12);
             const int64_t most = LatencyCalculator::most_inferences_per_call(derived, hard);
             EXPECT_GE(most, most_windows_walked(hops, block_max));
             if (hops.m_step == 1) { EXPECT_EQ(most, most_windows_walked(hops, block_max)); }
@@ -2764,5 +2767,214 @@ TEST(LatencyCalculatorVarying, TheBandsOfTheLoadsCoverEachOfTheirBlocks) {
         EXPECT_GE(LatencyCalculator::inline_load_factor(derived, hard), load * (1.0 - 1e-12));
         EXPECT_GE(LatencyCalculator::hybrid_driver_share(derived, hard, 2, 2.0, 0.25),
                   share * (1.0 - 1e-12));
+    }
+}
+
+namespace {
+
+/// D34's estimate of a load case over the windows a call of `hard` runs (the anchor's window is
+/// its hop here: no overlap): the line 0.25 ms + 0.002 ms per element through the smallest and the
+/// largest, its middle on it; or with `curve` the middle at twice the line, the curve.
+TimeEstimate load_estimate(const capi::Derived& derived,
+                           const capi::HardContract& hard,
+                           bool curve) {
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    const auto line = [](int64_t window) { return 0.25 + (0.002 * static_cast<double>(window)); };
+    MeasuredPoints points{.m_low = {.m_window = calls.m_smallest, .m_ms = line(calls.m_smallest)},
+                          .m_high = {.m_window = calls.m_largest, .m_ms = line(calls.m_largest)}};
+    if (const int64_t middle = calls.middle_hop(); middle != 0) {
+        points.m_mid = {.m_window = middle, .m_ms = line(middle) * (curve ? 2.0 : 1.0)};
+    }
+    return TimeEstimate::through(points);
+}
+
+/// The most the windows of a call of `block` elements take by the rule, each at its window's
+/// estimate, over every leftover an earlier call may leave (fewer than the smallest anchor hop),
+/// walked independently.
+double most_call_time_walked(const LegalHops& hops, int64_t block, const TimeEstimate& times) {
+    double most = 0.0;
+    for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
+        int64_t waiting = leftover + block;
+        double time = 0.0;
+        for (int64_t hop = hops.largest_at_or_below(waiting); hop > 0;
+             hop = hops.largest_at_or_below(waiting)) {
+            waiting -= hop;
+            time += times.at(hop);
+        }
+        most = std::max(most, time);
+    }
+    return most;
+}
+
+}  // namespace
+
+// The inline load where the calls vary in length sums each window's estimate (D34): over every
+// block of a range the load covers the most a call of it takes, its windows at their own lengths'
+// times over any leftover, as a share of its period; with a step of 1 and an estimate that rises
+// (the line) it is that share exactly. It never passes the load of the largest window's time for
+// every window, and the block it names reaches it.
+TEST(LatencyCalculatorVarying, TheInlineLoadSumsEachWindowsEstimate) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 1.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            for (const bool curve : {false, true}) {
+                SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                             std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last) +
+                             ", blocks " + std::to_string(block_min) + " to " +
+                             std::to_string(block_max) + (curve ? ", the curve" : ", the line"));
+                const TimeEstimate times = load_estimate(derived, hard, curve);
+                double brute = 0.0;
+                for (int64_t block = block_min; block <= block_max; ++block) {
+                    // A block of b samples at 8000 Hz lasts b / 8 ms.
+                    brute = std::max(brute,
+                                     most_call_time_walked(hops, block, times) * 8.0 /
+                                         static_cast<double>(block));
+                }
+                const LatencyCalculator::InlineBlock worst =
+                    LatencyCalculator::worst_inline_block(derived, hard, times);
+                EXPECT_GE(worst.m_load, brute * (1.0 - 1e-12));
+                if (hops.m_step == 1 && !curve) { EXPECT_NEAR(worst.m_load, brute, brute * 1e-12); }
+                EXPECT_LE(worst.m_load,
+                          LatencyCalculator::worst_inline_block(derived,
+                                                                hard,
+                                                                TimeEstimate::flat(times.peak()))
+                                  .m_load *
+                              (1.0 + 1e-12))
+                    << "no more than the slowest window's time for every window";
+                EXPECT_GE(worst.m_block, static_cast<double>(block_min));
+                EXPECT_LE(worst.m_block, static_cast<double>(block_max));
+                EXPECT_GE(worst.m_inferences, 1);
+            }
+        }
+    }
+}
+
+// The plugin case D34 is for: host blocks of 32 to 512 samples at 48 kHz on a window [32,
+// unbounded], an inference of 0.05 ms and 0.002 ms per element. A call of a block of 32 runs one
+// window of at most 63 elements (0.176 ms of its 0.667 ms); the largest window a call runs, 543
+// elements (1.136 ms), counted for every window would not fit that block's period.
+TEST(LatencyCalculatorVarying, ShortCallsFitWhereTheLargestWindowsTimeWouldNot) {
+    const capi::Derived derived = varying_streams({.m_first = 32, .m_step = 1, .m_last = 0});
+    capi::HardContract hard = hard_contract(512.0, 48000.0, 1.0, 0.5);
+    hard.m_host_block_min = 32.0;
+    const auto time = [](int64_t window) { return 0.05 + (0.002 * static_cast<double>(window)); };
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    ASSERT_EQ(calls.m_largest, 543);
+    const TimeEstimate times = TimeEstimate::through(
+        {.m_low = {.m_window = 32, .m_ms = time(32)},
+         .m_mid = {.m_window = calls.middle_hop(), .m_ms = time(calls.middle_hop())},
+         .m_high = {.m_window = 543, .m_ms = time(543)}});
+    const LatencyCalculator::InlineBlock worst =
+        LatencyCalculator::worst_inline_block(derived, hard, times);
+    EXPECT_NEAR(worst.m_load, time(63) / (32.0 / 48.0), 1e-12) << "a block of 32, one window of 63";
+    EXPECT_DOUBLE_EQ(worst.m_block, 32.0);
+    EXPECT_EQ(worst.m_inferences, 1);
+    EXPECT_GT(
+        LatencyCalculator::worst_inline_block(derived, hard, TimeEstimate::flat(time(543))).m_load,
+        1.0);
+}
+
+// The real-time factor where the calls vary in length is the worst window's: the largest time
+// per anchor element over the legal anchor hops a call runs, in hop periods (an overhead weighs
+// most in the smallest window); where the calls run one window, that window's hop periods.
+TEST(LatencyCalculatorVarying, TheRealTimeFactorIsTheWorstWindows) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        capi::HardContract hard = hard_contract(300.0, 8000.0, 1.0, 0.5);
+        hard.m_host_block_min = 1.0;
+        const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+        for (const bool curve : {false, true}) {
+            const TimeEstimate times = load_estimate(derived, hard, curve);
+            double brute = 0.0;
+            for (int64_t hop = calls.m_smallest; hop <= calls.m_largest; hop += calls.m_step) {
+                brute =
+                    std::max(brute, times.at(hop) * 8000.0 / (1000.0 * static_cast<double>(hop)));
+            }
+            EXPECT_NEAR(LatencyCalculator::real_time_factor(derived, hard, times),
+                        brute,
+                        brute * 1e-12)
+                << "hops " << hops.m_first << " + i " << hops.m_step << (curve ? ", curve" : "");
+        }
+    }
+    const capi::Derived fixed = streams({512}, {512});
+    const capi::HardContract hard = hard_contract(512.0, 48000.0, 1.0, 0.5);
+    EXPECT_EQ(LatencyCalculator::real_time_factor(fixed, hard, TimeEstimate::flat(5.0)),
+              LatencyCalculator::hop_periods(fixed, hard, 5.0));
+}
+
+// Hybrid's driver share reads each window's estimate (D34): the driver thread runs one window of
+// each of a call's ceil(r / k) batches, which one unknown, so the share covers the ceil(r / k)
+// slowest of the call's windows at their estimates over any leftover (walked independently, over
+// every block of a range); at k = 1, the driver thread running every window, it is the inline
+// load.
+TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 2.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            for (const bool curve : {false, true}) {
+                const TimeEstimate times = load_estimate(derived, hard, curve);
+                for (const int64_t k : {1, 2, 3}) {
+                    SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                                 std::to_string(hops.m_step) + ", blocks " +
+                                 std::to_string(block_min) + " to " + std::to_string(block_max) +
+                                 (curve ? ", the curve" : ", the line") + ", k " +
+                                 std::to_string(k));
+                    double brute = 0.0;
+                    // From above: ceil(r / k) windows of the slowest a call of the block runs, r
+                    // the most windows of any leftover.
+                    double bound = 0.0;
+                    for (int64_t block = block_min; block <= block_max; ++block) {
+                        size_t most_windows = 0;
+                        double slowest = 0.0;
+                        for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
+                            int64_t waiting = leftover + block;
+                            std::vector<double> windows;
+                            for (int64_t hop = hops.largest_at_or_below(waiting); hop > 0;
+                                 hop = hops.largest_at_or_below(waiting)) {
+                                waiting -= hop;
+                                windows.push_back(times.at(hop));
+                            }
+                            std::ranges::sort(windows, std::greater<>());
+                            most_windows = std::max(most_windows, windows.size());
+                            if (!windows.empty()) { slowest = std::max(slowest, windows.front()); }
+                            const auto batches = static_cast<size_t>(
+                                (static_cast<int64_t>(windows.size()) + k - 1) / k);
+                            double driver = 0.0;
+                            for (size_t window = 0; window < batches; ++window) {
+                                driver += windows[window];
+                            }
+                            // A block of b samples at 8000 Hz lasts b / 8 ms.
+                            brute = std::max(brute, driver * 8.0 / static_cast<double>(block));
+                        }
+                        // The batches, ceil(r / k), counted in integers.
+                        const int64_t batches = (static_cast<int64_t>(most_windows) + k - 1) / k;
+                        bound = std::max(bound,
+                                         static_cast<double>(batches) * slowest * 8.0 /
+                                             static_cast<double>(block));
+                    }
+                    const double share =
+                        LatencyCalculator::hybrid_driver_share(derived,
+                                                               hard,
+                                                               static_cast<uint32_t>(k),
+                                                               times,
+                                                               0.0);
+                    EXPECT_GE(share, brute * (1.0 - 1e-12));
+                    // With a step of 1 and an estimate that rises, the most windows and the slowest
+                    // one each come with the largest leftover: the share is that bound exactly.
+                    if (k > 1 && hops.m_step == 1 && !curve) {
+                        EXPECT_NEAR(share, bound, bound * 1e-12);
+                    }
+                }
+                EXPECT_DOUBLE_EQ(
+                    LatencyCalculator::hybrid_driver_share(derived, hard, 1, times, 0.0),
+                    LatencyCalculator::worst_inline_block(derived, hard, times).m_load);
+            }
+        }
     }
 }

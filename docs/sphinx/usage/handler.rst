@@ -117,7 +117,8 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
   (``anira_handler_get_execution``) answers too, and ``pickup_margin_ms``, the pickup margin the
   latency is sized with beside the budget (:ref:`usage-pickup-margin`: an idle inference
   thread's worst pickup under the pool's wait strategy for a worker or hybrid plan, 0 for an
-  inline one; the same in every row, a row of a variant added at run time included).
+  inline one; the same in every row, a row of a variant added at run time included), and the
+  window lengths the warm-up measured (below).
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
   ``dtype`` and ``ring_dtype`` (0 without a ring), ``window``, ``hop`` and ``window_derived`` (0 on a
@@ -141,10 +142,20 @@ applies it.
 result: ``warmup_iterations``, ``warmup_outcome`` (``anira_warmup_outcome``: ``NONE`` without a
 pass, ``FIXED``, ``STABLE``, ``CAPPED`` for a pass that did not settle in 32 inferences,
 ``REUSED`` for the model's figure from an earlier prepare), ``measured_ms`` (the maximum of the last
-four inference times) and ``median_ms``. Beside it the **real-time factor** ``rt_factor``: the
-inference time (``measured_ms``, or ``budget_ms`` without a measurement) over the anchor's hop
-period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0 is an inference as long as the
-audio it produces. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
+four inference times) and ``median_ms``, and the window lengths it measured with its figure at
+each: ``measured_low_window`` / ``measured_low_ms``, ``measured_mid_window`` / ``measured_mid_ms``
+and ``measured_high_window`` / ``measured_high_ms``, the anchor's window in anchor elements. A
+fixed window reports its one window as both ends and no middle (0). A flexible window
+(:ref:`usage-flexible-windows`) runs a pass at the largest window a call runs, the smallest legal one
+and the legal one nearest their middle, and every window's time is estimated from the three points:
+the line through the two ends, or the parabola through all three where the middle lies above the
+line beyond the warm-up's tolerance. Its ``warmup_iterations`` count every pass, ``measured_ms``,
+``median_ms`` and, under a measured budget, ``budget_ms`` are the largest window's. Beside it the
+**real-time factor** ``rt_factor``: the inference time (``measured_ms``, or ``budget_ms`` without a
+measurement) over the anchor's hop period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0
+is an inference as long as the audio it produces. For a flexible window it is the worst window's,
+the largest estimated time of a legal window over the anchor elements it advances, usually the
+smallest window's, where an inference's overhead weighs most. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
 and for an inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared
 slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the pool resolves it, one value
 for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
@@ -191,11 +202,13 @@ a range from 1 sample
 :math:`\lambda = T \cdot f_s`, the inference time over one sample's period (20.8 µs at 48 kHz),
 so such a range keeps an inline plan comfortable only below 10.4 µs at the default ratio. Where
 the calls vary in length (a flexible window, :ref:`usage-flexible-windows`) a call runs its windows
-rather than one inference per hop, and the load counts them: :math:`\lambda = \kappa \cdot \max_b
-r R / b`, :math:`r` the most windows a call of :math:`b` forms and :math:`R` the smallest anchor
-hop, each window at the plan's figure; a call that runs a few long windows weighs less than its
-hops, so :math:`\lambda` may fall below the real-time factor: under a window [64, 256] a fixed
-block of 512 runs two windows rather than eight hops of 64, :math:`\lambda = \kappa / 4`. The
+rather than one inference per hop, and the load counts them, each window at its own length's
+estimated time: :math:`\lambda = \max_b S(b) f_s / b`, :math:`S(b)` the largest sum of the
+estimates over the windows a call forms from the at most :math:`R - 1 + b` elements it holds
+(:math:`R` the smallest anchor hop); a call that runs a few long windows weighs less than its hops,
+and a short call of a short window weighs that window's time, not the largest window's: under a
+window [32, unbounded] with blocks of 32 to 512 a call of 32 runs one window of at most 63
+elements. The
 verdict is ``COMFORTABLE`` below the resolved ``driver_ratio`` (0.5 unless set), ``MARGINAL``
 below 1 (the host's callback may overrun under load; at a ratio of 0 a plan is at best
 marginal), and ``NOT_REALTIME`` from 1: a block's inferences take longer than its period, and the

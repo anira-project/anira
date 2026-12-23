@@ -12,6 +12,7 @@
 
 #include "../capi/handles.h"
 #include "../capi/validate.h"
+#include "TimeEstimate.h"
 #include "Warmup.h"
 
 namespace anira {
@@ -21,11 +22,8 @@ namespace {
 /// The reference stream's hop: the anchor's samples per inference, as the validator resolved
 /// it; 0 for an anchor without a stream.
 double anchor_hop(const capi::Derived& derived) noexcept {
-    const std::vector<capi::DerivedSpec>& anchor_side =
-        derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
-    return derived.m_anchor_index < anchor_side.size()
-               ? static_cast<double>(anchor_side[derived.m_anchor_index].m_hop)
-               : 0.0;
+    const capi::DerivedSpec* anchor = capi::anchor_spec(derived);
+    return anchor != nullptr ? static_cast<double>(anchor->m_hop) : 0.0;
 }
 
 // Absolute tolerance for the ceilings of times measured in host blocks or hops. The
@@ -248,15 +246,78 @@ void for_each_band(const LatencyCalculator::BlockGrid& grid, Visit&& visit) {
     }
 }
 
+/// What the windows of one call take on one executor, at most, and how many they are.
+struct CallWindows {
+    double m_time = 0.0;
+    int64_t m_windows = 0;
+};
+
+/// The largest sum of `times` (D34's estimate, at the anchor's window of `derived`,
+/// capi::anchor_window_at) over the windows the calls form one after the other from at most `held`
+/// anchor elements (capi::CallAnchorHops::next_hop), and that call's windows. Over a elements the
+/// windows are floor(a / X) of the largest X, then over the rest r < X the largest legal hop h at
+/// or below r, then floor((r - h) / S) of the smallest S (the rest below the step after h: none
+/// while the step is at most the smallest). Over every a up to `held`: the rests of floor(held / X)
+/// largest windows run to held's own rest, those of one largest window fewer to X - 1 (the windows
+/// of fewer largest ones take no more, every time at least 0); over the rests up to r, the legal
+/// hop h_I at or below r with what r leaves for the smallest, or any legal hop below it (each
+/// bounded by the estimate's peak between the smallest and h_I minus one step) with the most
+/// smallest windows a rest below the step holds. Exact where the step is at most the smallest (the
+/// peak of the hops below h_I never passes what an estimate that rises gives h_I). Arithmetic
+/// alone.
+CallWindows most_call_time(const capi::CallAnchorHops& calls,
+                           int64_t held,
+                           const TimeEstimate& times,
+                           const capi::Derived& derived) {
+    const int64_t smallest = calls.m_smallest;
+    const int64_t largest = calls.m_largest;
+    const int64_t step = std::max<int64_t>(calls.m_step, 1);
+    const auto time_at = [&times, &derived](int64_t hop) {
+        return times.at(capi::anchor_window_at(derived, hop));
+    };
+    const double smallest_time = time_at(smallest);
+    const auto over_rest = [&](int64_t rest) {
+        if (rest < smallest) { return CallWindows{}; }
+        const int64_t steps = (rest - smallest) / step;
+        const int64_t last = smallest + (steps * step);
+        const int64_t last_tail = (rest - last) / smallest;
+        CallWindows found{
+            .m_time = time_at(last) + (static_cast<double>(last_tail) * smallest_time),
+            .m_windows = 1 + last_tail};
+        if (steps >= 1) {
+            const int64_t tail = (step - 1) / smallest;
+            const double before = times.peak(capi::anchor_window_at(derived, smallest),
+                                             capi::anchor_window_at(derived, last - step)) +
+                                  (static_cast<double>(tail) * smallest_time);
+            if (before > found.m_time) { found = {.m_time = before, .m_windows = 1 + tail}; }
+        }
+        return found;
+    };
+    const int64_t full = held / largest;
+    const double largest_time = time_at(largest);
+    CallWindows found = over_rest(held % largest);
+    found.m_time += static_cast<double>(full) * largest_time;
+    found.m_windows += full;
+    if (full >= 1) {
+        CallWindows fewer = over_rest(largest - 1);
+        fewer.m_time += static_cast<double>(full - 1) * largest_time;
+        fewer.m_windows += full - 1;
+        if (fewer.m_time > found.m_time) { found = fewer; }
+    }
+    return found;
+}
+
 /// The largest share of its period the windows of a call take where the calls vary in length,
-/// over every block of the grid: a call of a block of b forms at most r windows
-/// (capi::CallAnchorHops::most_windows), which `parallel` executors run in ceil(r / k) batches of
-/// `kappa` each, the last ending `pickup` later, over the block's period in hops of the smallest
-/// anchor hop R, (ceil(r / k) kappa + pickup) R / b, in hop periods. The inline load is its
-/// k = 1, kappa = 1, no pickup (r R / b, in inferences of the plan's figure); hybrid's driver share
-/// its k parallel inferences, the inference time and an idle thread's pickup. A band of blocks
-/// (for_each_band) is bounded by its largest block's windows over its smallest block. The block
-/// that has it, in units of the grid, and its windows.
+/// over every block of the grid, `periods` the estimate in hop periods of the smallest anchor hop
+/// R. At one executor (the inline load) a call of a block of b runs its windows at their own
+/// lengths' estimates, most_call_time() over the elements it holds, (time) R / b; at `parallel`
+/// k of them (hybrid's driver share) the driver thread runs one window of each of ceil(r / k)
+/// batches, r the call's windows (capi::CallAnchorHops::most_windows), each at most the estimate's
+/// peak from the smallest window to the largest the call can hold (an upper bound of every legal
+/// window it runs), the last ending `pickup` later, (ceil(r / k) peak +
+/// pickup) R / b, in hop periods. A band of blocks (for_each_band) is bounded by its largest
+/// block's elements over its smallest block. The block that has it, in units of the grid, and its
+/// windows.
 struct LargestWindowsShare {
     double m_share = 0.0;
     int64_t m_block = 0;
@@ -265,20 +326,56 @@ struct LargestWindowsShare {
 LargestWindowsShare largest_windows_share(const capi::CallAnchorHops& calls,
                                           const LatencyCalculator::BlockGrid& grid,
                                           int64_t parallel,
-                                          double kappa,
+                                          const TimeEstimate& periods,
+                                          const capi::Derived& derived,
                                           double pickup) {
     LargestWindowsShare found;
     for_each_band(grid, [&](int64_t low, int64_t high) {
-        const int64_t windows =
-            calls.most_windows(elements_brought(high, grid.m_hop, calls.m_smallest));
-        const auto batches = static_cast<double>(ceil_div(windows, parallel));
-        const double share = ((batches * kappa) + pickup) * static_cast<double>(grid.m_hop) /
-                             static_cast<double>(low);
+        const int64_t brought = elements_brought(high, grid.m_hop, calls.m_smallest);
+        const int64_t held = calls.held(brought);
+        CallWindows call;
+        if (parallel <= 1) {
+            call = most_call_time(calls, held, periods, derived);
+        } else {
+            const int64_t windows = calls.most_windows(brought);
+            const double peak =
+                periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
+                             capi::anchor_window_at(derived, std::min(held, calls.m_largest)));
+            call = {.m_time = static_cast<double>(ceil_div(windows, parallel)) * peak,
+                    .m_windows = windows};
+        }
+        const double share =
+            (call.m_time + pickup) * static_cast<double>(grid.m_hop) / static_cast<double>(low);
         if (share > found.m_share) {
-            found = {.m_share = share, .m_block = low, .m_windows = windows};
+            found = {.m_share = share, .m_block = low, .m_windows = call.m_windows};
         }
     });
     return found;
+}
+
+/// worst_inline_block() with the estimate in hop periods of the reference stream (`periods`):
+/// the one walk behind a plan's inline load (its estimate in ms, scaled as hop_periods() scales a
+/// time) and inline_load_factor() (one hop period per inference).
+LatencyCalculator::InlineBlock inline_block_in_periods(const capi::Derived& derived,
+                                                       const capi::HardContract& hard,
+                                                       const TimeEstimate& periods) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return {.m_load = periods.peak()}; }
+    const LatencyCalculator::BlockGrid grid = LatencyCalculator::block_grid(derived, hard);
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    // Calls that vary in length (D22): a call's windows, each at its own length's estimate (D34).
+    if (calls.varies()) {
+        const LargestWindowsShare found =
+            largest_windows_share(calls, grid, /*parallel=*/1, periods, derived, /*pickup=*/0.0);
+        return {
+            .m_load = found.m_share,
+            .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
+            .m_inferences = found.m_windows};
+    }
+    const LargestShare found = largest_inline_share(grid);
+    return {.m_load = periods.at(capi::anchor_window_at(derived, calls.m_smallest)) * found.m_share,
+            .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
+            .m_inferences = ceil_div(found.m_block, grid.m_hop)};
 }
 
 }  // namespace
@@ -313,8 +410,9 @@ LatencyCalculator::WindowsWorstCase LatencyCalculator::windows_worst_case(
     };
     // A window's chunk is done at most delay blocks after its call: the window m n before it, on
     // its lane, started a pickup after its own call, and the m + 1 windows of the lane since then
-    // took tau each (every window's time the session's budget: the estimate of D34 stands in
-    // for it from #329 on). An infeasible band is capped at one call's burst, as burst_batches().
+    // took tau each (every window's time the session's budget, under a MEASURED budget the largest
+    // the estimate gives any window, D34). An infeasible band is capped at one call's burst, as
+    // burst_batches().
     const int64_t cap = result.m_feasible ? 0 : std::max<int64_t>(ceil_div(windows, n), 1);
     double delay = std::numeric_limits<double>::lowest();
     for (int64_t m = 0; m < k_max_batches; ++m) {
@@ -969,34 +1067,45 @@ bool LatencyCalculator::default_quantum_is_host_block_min(const capi::HardContra
 
 double LatencyCalculator::inline_load_factor(const capi::Derived& derived,
                                              const capi::HardContract& hard) {
-    return worst_inline_block(derived, hard).m_factor;
+    return worst_inline_block(derived, hard).m_load;
 }
 
 double LatencyCalculator::inline_load_factor(const BlockGrid& grid) {
     return largest_inline_share(grid).m_share;
 }
 
+LatencyCalculator::InlineBlock LatencyCalculator::worst_inline_block(const capi::Derived& derived,
+                                                                     const capi::HardContract& hard,
+                                                                     const TimeEstimate& times) {
+    const double hop = anchor_hop(derived);
+    if (!(hop >= 1.0)) { return {.m_load = 0.0}; }
+    // The estimate in hop periods, every figure scaled as hop_periods() scales a time.
+    return inline_block_in_periods(derived, hard, times.scaled(hard.m_host_rate, 1000.0 * hop));
+}
+
 LatencyCalculator::InlineBlock LatencyCalculator::worst_inline_block(
     const capi::Derived& derived,
     const capi::HardContract& hard) {
+    return inline_block_in_periods(derived, hard, TimeEstimate::flat(1.0));
+}
+
+double LatencyCalculator::real_time_factor(const capi::Derived& derived,
+                                           const capi::HardContract& hard,
+                                           const TimeEstimate& times) {
     const double hop = anchor_hop(derived);
-    if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return {}; }
-    const BlockGrid grid = block_grid(derived, hard);
-    // Calls that vary in length (D22): a call's windows, at most most_windows of its block, each
-    // counted as one inference of the plan's figure.
-    if (const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard); calls.varies()) {
-        const LargestWindowsShare found =
-            largest_windows_share(calls, grid, /*parallel=*/1, /*kappa=*/1.0, /*pickup=*/0.0);
-        return InlineBlock{
-            .m_factor = found.m_share,
-            .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
-            .m_inferences = found.m_windows};
+    if (!(hop >= 1.0)) { return 0.0; }
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    if (!calls.varies()) {
+        return hop_periods(derived,
+                           hard,
+                           times.at(capi::anchor_window_at(derived, calls.m_smallest)));
     }
-    const LargestShare found = largest_inline_share(grid);
-    return InlineBlock{
-        .m_factor = found.m_share,
-        .m_block = static_cast<double>(found.m_block) * hop / static_cast<double>(grid.m_hop),
-        .m_inferences = ceil_div(found.m_block, grid.m_hop)};
+    // The largest time per anchor element over the legal anchor hops a call runs, in hop periods:
+    // the anchor's window at a hop is the hop and its overlap (capi::anchor_window_at, the anchor
+    // following its own hop), which the closed form of largest_per_hop needs as one constant.
+    const capi::DerivedSpec* const anchor = capi::anchor_spec(derived);
+    return times.largest_per_hop(calls, anchor != nullptr ? anchor->m_overlap : 0) *
+           hard.m_host_rate / 1000.0;
 }
 
 int64_t LatencyCalculator::most_inferences_per_call(const capi::Derived& derived,
@@ -1014,21 +1123,45 @@ int64_t LatencyCalculator::most_inferences_per_call(const capi::Derived& derived
 double LatencyCalculator::hybrid_driver_share(const capi::Derived& derived,
                                               const capi::HardContract& hard,
                                               uint32_t parallel,
-                                              double time_ms,
+                                              const TimeEstimate& times,
                                               double pickup_ms) {
     const double hop = anchor_hop(derived);
     if (!(hop >= 1.0) || !(hard.m_host_block_max > 0.0)) { return 0.0; }
     // A call of c hops over a block of b hops: its last batch ends ceil(c / k) inference times and
     // one pickup after the call, a share of its own block's period; where the calls vary in length
-    // (D22) c is the call's windows.
+    // (D22) c is the call's windows, each at most the estimate's largest over them (D34). The
+    // estimate in hop periods, every figure scaled as hop_periods() scales a time.
     const BlockGrid grid = block_grid(derived, hard);
     const auto k = static_cast<int64_t>(std::max<uint32_t>(parallel, 1));
-    const double kappa = hop_periods(derived, hard, time_ms);
+    const TimeEstimate periods = times.scaled(hard.m_host_rate, 1000.0 * hop);
     const double pickup = hop_periods(derived, hard, pickup_ms);
-    if (const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard); calls.varies()) {
-        return largest_windows_share(calls, grid, k, kappa, pickup).m_share;
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    if (calls.varies()) {
+        return largest_windows_share(calls, grid, k, periods, derived, pickup).m_share;
     }
-    return largest_hybrid_share(grid, k, kappa, pickup);
+    return largest_hybrid_share(grid,
+                                k,
+                                periods.at(capi::anchor_window_at(derived, calls.m_smallest)),
+                                pickup);
+}
+
+double LatencyCalculator::hybrid_driver_share(const capi::Derived& derived,
+                                              const capi::HardContract& hard,
+                                              uint32_t parallel,
+                                              double time_ms,
+                                              double pickup_ms) {
+    return hybrid_driver_share(derived, hard, parallel, TimeEstimate::flat(time_ms), pickup_ms);
+}
+
+int64_t LatencyCalculator::hybrid_delay(const capi::Derived& derived,
+                                        const capi::HardContract& hard,
+                                        uint32_t parallel,
+                                        const TimeEstimate& times,
+                                        double pickup_ms) {
+    // The calls after its own that a call's last batch is collected, the worst block's: the batch
+    // delay is non-decreasing in the share.
+    return batch_delay(hybrid_driver_share(derived, hard, parallel, times, pickup_ms),
+                       std::max(hard.m_driver_ratio, 0.0));
 }
 
 int64_t LatencyCalculator::hybrid_delay(const capi::Derived& derived,
@@ -1036,10 +1169,7 @@ int64_t LatencyCalculator::hybrid_delay(const capi::Derived& derived,
                                         uint32_t parallel,
                                         double time_ms,
                                         double pickup_ms) {
-    // The calls after its own that a call's last batch is collected, the worst block's: the batch
-    // delay is non-decreasing in the share.
-    return batch_delay(hybrid_driver_share(derived, hard, parallel, time_ms, pickup_ms),
-                       std::max(hard.m_driver_ratio, 0.0));
+    return hybrid_delay(derived, hard, parallel, TimeEstimate::flat(time_ms), pickup_ms);
 }
 
 uint64_t LatencyCalculator::walk_visits() noexcept {

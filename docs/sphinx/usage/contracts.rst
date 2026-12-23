@@ -97,16 +97,35 @@ quantum's multiples, the overlap read from the stream's history whatever the win
 holds under worker, inline and hybrid execution, and a generator's windows follow the samples its
 pops ask for. The largest window a call can hold is the largest legal one at or below the smallest
 anchor hop less one, the most that waits, plus one block of ``host_block_max``. The engine's load
-record spans the windows from the smallest to that one, every chunk's buffers are built for it, and
-a warm-up pass measures the plan's figure there. The plan report's ``window`` of a flexible slot is
-the smallest a call runs.
+record spans the windows from the smallest to that one, and every chunk's buffers are built for it.
+The plan report's ``window`` of a flexible slot is the smallest a call runs.
+
+**Each window's inference time.** The warm-up measures a plan at three lengths, each a pass of the
+contract's warm-up rule: the largest window a call runs first, which primes the engine's memory for
+it, then the smallest legal window and the legal window nearest the middle of the two (none where no
+legal window lies between them). An inference of the anchor's window :math:`L` is estimated on the
+straight line through the two ends, exact where its time is an overhead plus a cost per element.
+Where the middle point lies above that line by more than the warm-up's stability tolerance (20 % of
+its own figure, at least one clock step), the estimate is the parabola through the three points: it
+is concave then, and lies on or above the line over the whole range, closer to a time that grows
+sublinearly. One formula covers both, :math:`T_{est}(L) = \max(\text{line}(L),
+\text{parabola}(L))`, evaluated only between the smallest and the largest window, never
+extrapolated. A time that bends more sharply than a parabola between the points (a cliff, such as a
+cache size crossed) is underestimated, which shows as misses under the overload contract; a prepare
+never refuses a model for being slow. The plan row reports the three points, not the curve
+(``measured_low_window``, ``measured_mid_window``, ``measured_high_window`` and their
+``measured_low_ms``, ``measured_mid_ms``, ``measured_high_ms``; :ref:`usage-plan-report`),
+``budget_ms`` the largest window's figure under a measured budget and ``rt_factor`` the worst
+window's time per hop period, and the prepare's log names each plan's estimate and why
+(:doc:`../logging`). A fixed window measures its one window, as before.
 
 **The latency.** Hard reports one latency per session. Where the declared blocks hold sizes below
 the smallest legal window, what waits for the next call counts in every call's latency: fewer than
 the smallest anchor hop. A model whose smallest window is 1 waits for nothing, so an inline session
 whose every block is a legal window adds no latency, the classic plugin mode. Under worker and
 hybrid execution the latency adds the calls a window's inference may take, every window's time
-taken as the plan's figure, over every block of the contract's grid as a constant block.
+taken as the largest the plan's estimate gives a window a call runs (an explicit budget's figure
+without a measured one), over every block of the contract's grid as a constant block.
 
 **What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
 that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
@@ -116,8 +135,8 @@ table left empty, fails the prepare with ``ANIRA_ERROR_NOT_SUPPORTED``, naming t
 tensor. A forced inline or hybrid execution runs the lengths on the driver thread and also needs the
 engine's real-time promise (``ANIRA_ENGINE_FLAG_REALTIME_SAFE``: no allocation for any legal length
 after the warm-up); auto runs such a plan on the inference threads. Under a forced inline execution
-(a forced hybrid that resolves to inline included) every call's inferences must fit that call's
-period at every block of the contract's grid, or the prepare fails with
+(a forced hybrid that resolves to inline included) every call's inferences, each at its window's
+estimate, must fit that call's period at every block of the contract's grid, or the prepare fails with
 ``ANIRA_ERROR_NOT_SUPPORTED`` naming the block: worker execution counts what the calls wait in its
 latency. ``anira_handler_add_variant`` asks the same of the plans it adds, under the execution
 the prepare resolved: a slow one beside an inline stream, forced or chosen by auto, is refused,

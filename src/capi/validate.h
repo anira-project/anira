@@ -240,10 +240,20 @@ std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
 /// Its own hop (m_hop) for a tensor that keeps its own hop, and 0 for one without a stream.
 int64_t hop_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
 
+/// The anchor's derivation (Derived::m_anchor_is_input, m_anchor_index): the tensor whose Time
+/// axis is the model's clock; none for a model without an anchor (Derived::m_has_anchor) or an
+/// index its side does not hold. The one lookup of every reader of the anchor's facts.
+const DerivedSpec* anchor_spec(const Derived& derived) noexcept;
+
 /// The window a tensor that follows the anchor hop (DerivedSpec::m_follow_den above 0) runs at
 /// under the anchor hop `anchor_hop`: its hop there (hop_at_anchor_hop) plus its overlap, saturated
 /// at INT64_MAX. Its own window_used for a tensor that keeps its own hop.
 int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
+
+/// The anchor's window at the anchor hop `anchor_hop` (window_at_anchor_hop of anchor_spec), the
+/// length D34's estimate and the plan row's measured points count in; the hop itself for a model
+/// without an anchor.
+int64_t anchor_window_at(const Derived& derived, int64_t anchor_hop) noexcept;
 
 /// The anchor hops the calls of a Hard session can run (D22): the smallest legal one
 /// (Derived::m_anchor_hops), the step between two legal ones and the largest one a call can hold.
@@ -282,6 +292,16 @@ struct CallAnchorHops {
     /// and, where the step passes the smallest, the smallest ones a remainder below the step
     /// still holds.
     int64_t most_windows(int64_t brought) const noexcept;
+
+    /// The most anchor elements one call holds when it brings at most `brought`: fewer than
+    /// m_smallest waiting beside them, m_smallest - 1 + `brought`, saturated at INT64_MAX. What
+    /// most_windows() and the time of a call's windows (D34) count over.
+    int64_t held(int64_t brought) const noexcept;
+
+    /// The legal anchor hop nearest the middle of m_smallest and m_largest (the lower of two
+    /// equally near), the middle length D34's warm-up measures; 0 where no legal anchor hop lies
+    /// strictly between the two (the calls run one or two lengths).
+    int64_t middle_hop() const noexcept;
 
     /// The Time axis (in the spec's order) of `derived` where its extent varies with the calls:
     /// they vary (varies()) and it is a Streamed tensor that follows the anchor hop, which is then

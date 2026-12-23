@@ -170,6 +170,7 @@ anira_add_test_binary(test_scheduler WHITE_BOX
 	scheduler/test_SessionElement.cpp
 	scheduler/test_StatefulOrdering.cpp
 	scheduler/test_TensorStems.cpp
+	scheduler/test_TimeEstimate.cpp
 	scheduler/test_Wait.cpp
 	scheduler/test_Warmup.cpp
 )
@@ -256,6 +257,7 @@ anira_add_test_binary(test_abi WHITE_BOX
 	abi/test_Processor.cpp
 	abi/test_Engine.cpp
 	abi/test_CallWindows.cpp
+	abi/test_Estimate.cpp
 	abi/test_EngineRealtime.cpp
 	abi/test_MemoryKind.cpp
 	abi/test_State.cpp

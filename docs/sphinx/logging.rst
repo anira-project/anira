@@ -249,6 +249,7 @@ cannot keep up), then the report at Info:
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms); real-time factor 0.45 of 4 parallel inferences (load 0.11; pickup margin 0.100 ms, counted once per call): comfortable (89 % headroom)
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 9.100 ms (median 8.870 ms) on the inference threads; real-time factor 0.85 of 1 parallel inference (load 0.85; pickup margin 0.100 ms, counted once per call): marginal (15 % headroom); the stream may miss blocks under load
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 32 inferences (the last four 1.701-2.380 ms); the budget is their maximum, 2.380 ms
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 40 inferences (over the measured window lengths; the largest window's: the last four 1.812-1.890 ms); the budget is their maximum, 1.890 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; pickup margin 0.100 ms, counted once per call) from the explicit budget 5.000 ms: unmeasured
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13; pickup margin 0.100 ms, counted once per call): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
@@ -261,6 +262,19 @@ These lines come from different prepares; one prepare writes one measurement rec
 its Warnings, the session record and the report. The plan line names the handler's execution
 (:ref:`usage-execution`) and the pickup margin the row carries (``pickup_margin_ms``,
 :ref:`usage-pickup-margin`; 0.000 ms for an inline plan).
+
+**A flexible window's estimate.** Where the calls vary in length (a flexible window,
+:ref:`usage-flexible-windows`) each plan's measurement record is followed by one Info record naming
+the estimate of a window's time its figures read and why: the line through the two measured ends,
+with where the middle point lay; the curve through the three points, with how far the middle lay
+above the line; or, without a measurement, the explicit budget for every window. Its measurement
+record counts every pass's inferences and names the largest window's figure:
+
+.. code-block:: text
+
+    anira_handler_prepare: plan 0 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.226 and 1.858 ms), the middle point (window 2080, 1.037 ms) 0.001 ms above it, within the warm-up's tolerance of 0.207 ms
+    anira_handler_prepare: plan 1 (my.engine, cpu): estimate: curve, the middle point lay 0.471 ms above the line, beyond the warm-up's tolerance of 0.304 ms: the parabola through the windows 64, 2080 and 4128 (0.111, 1.522 and 2.005 ms), only between the two ends
+    anira_handler_prepare: plan 2 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.109 and 1.881 ms), the middle point (window 2080, 0.655 ms) on or below it
 
 **A range counted in steps of its smallest block.** A Hard block range without
 ``host_block_quantum`` whose ``host_block_min`` is below one anchor element (a control-rate model's

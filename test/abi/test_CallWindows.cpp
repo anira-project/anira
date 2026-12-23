@@ -606,10 +606,11 @@ TEST(AbiCallWindows, AGeneratorRunsTheWindowsOfItsDemand) {
     anira_custom_engine_destroy(engine);
 }
 
-// The warm-up pass times the largest window a call runs, the stand-in for every window's time
-// (D34's estimate comes with its own measurements), and the processor's prepare record carries
-// that window too: 63 elements waiting beside a block of 512 under a window [64, 4096], 575.
-TEST(AbiCallWindows, TheWarmUpAndThePrepareRecordTakeTheLargestWindowACallRuns) {
+// The warm-up measures D34's three lengths, each with a pass of its own: the largest window a call
+// runs first (63 elements waiting beside a block of 512 under a window [64, 4096], 575), which
+// primes the engine for the largest (D33), then the smallest legal one, 64, then the legal one
+// nearest their middle, 319; the processor's prepare record carries the largest.
+TEST(AbiCallWindows, TheWarmUpMeasuresThreeLengthsAndThePrepareRecordTakesTheLargest) {
     ASSERT_TRUE(anira_test::fresh_core());
     anira_custom_engine* engine = make_engine(Body::PassThrough);
     {
@@ -621,7 +622,7 @@ TEST(AbiCallWindows, TheWarmUpAndThePrepareRecordTakeTheLargestWindowACallRuns) 
         contract.hard_warmup(ANIRA_WARMUP_FIXED, 3);
         contract.hard_execution(ANIRA_EXECUTION_WORKER);
         ASSERT_NO_FATAL_FAILURE(rig.prepare(contract));
-        EXPECT_EQ(rig.m_warm_up, std::vector<int64_t>(3, 575));
+        EXPECT_EQ(rig.m_warm_up, (std::vector<int64_t>{575, 575, 575, 64, 64, 64, 319, 319, 319}));
         EXPECT_EQ(rig.m_log.m_template, 575);
     }
     anira_custom_engine_destroy(engine);
