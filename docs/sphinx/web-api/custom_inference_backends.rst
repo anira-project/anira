@@ -22,7 +22,7 @@ and name the module in the context, bundled into one file (with Vite,
 
 .. code-block:: ts
 
-   const context = Context.create(anira, { threads: 2, workerModule })
+   const context = Context.create(anira, { realtimeThreads: 2, workerModule })
 
 The engine (``Engine``) has the members of ``anira::Engine`` that a Worker can run:
 

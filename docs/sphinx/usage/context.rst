@@ -4,13 +4,14 @@ The context
 ===========
 
 A **context** is a handle over this copy of anira's *core*, the process-wide object every handler
-shares: the inference thread pool, the log queue, the loaded models. Its configuration says how
-many inference threads there are, how idle ones wait, and how anira logs.
+shares: the inference threads, the log queue, the loaded models. Its configuration says how many
+inference threads there are in each of the two thread groups, how idle ones wait, and how anira
+logs.
 
 .. code-block:: cpp
 
     anira::ContextConfig config;
-    config.threads(4)                              // four inference threads; idle ones sleep
+    config.realtime_threads(4)                     // four realtime threads; idle ones sleep
         .log_level(ANIRA_LOG_WARNING)
         .log_drain(ANIRA_LOG_DRAIN_THREAD, 10);   // the drain thread, every 10 ms
     anira::Context context(config);                // anira_context_create
@@ -27,18 +28,20 @@ same configuration (:ref:`usage-json`).
 The configuration
 -----------------
 
-- **Threads:** ``threads(n, wait)``. ``ANIRA_THREADS_AUTO`` (the default) is half the hardware
-  threads, at least one; ``0`` means the host brings its own threads (below). The wait strategy is
-  what an idle inference thread does, and nothing else: ``ANIRA_WAIT_BLOCKING``, the default
-  natively, spins through the backoff schedule's immediate and paused looks and then sleeps on the
-  job queue's semaphore, so that a call that hands sleeping threads jobs wakes them once, a system
-  call on the driver thread (on Apple platforms one ``semaphore_signal`` per thread woken);
-  ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly, backs off
-  (:ref:`usage-backoff`) and the driver thread signals nothing. A host that keeps its audio
-  callback free of system calls sets ``ANIRA_WAIT_SPIN_BACKOFF``. ``threads(n)`` sets the
-  platform's default; :doc:`../architecture` compares the two. How the driver thread waits for a result
-  is the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`). The threads run at real-time
-  priority where the system grants it (:ref:`usage-thread-scheduling`).
+- **Threads:** two thread groups, the realtime threads and the normal threads, a setter per fact:
+  ``realtime_threads(count)``, ``realtime_idle_wait(wait)``, ``normal_threads(count)``,
+  ``normal_idle_wait(wait)`` (:ref:`usage-thread-groups`). ``ANIRA_THREADS_AUTO`` (the default) is
+  half the hardware threads, at least one; ``0`` means the host brings its own threads (below). The
+  idle wait is what an idle inference thread of the group does, and nothing else:
+  ``ANIRA_WAIT_BLOCKING``, the default natively, spins through the backoff schedule's immediate and
+  paused looks and then sleeps on the job queue's semaphore, so that a call that hands sleeping
+  threads jobs wakes them once, a system call on the driver thread (on Apple platforms one
+  ``semaphore_signal`` per thread woken); ``ANIRA_WAIT_SPIN_BACKOFF``, the default on WebAssembly,
+  backs off (:ref:`usage-backoff`) and the driver thread signals nothing. A host that keeps its
+  audio callback free of system calls sets ``ANIRA_WAIT_SPIN_BACKOFF``; :doc:`../architecture`
+  compares the two. How the driver thread waits for a result is the Hard contract's
+  ``driver_wait`` (:ref:`usage-driver-wait`). The realtime threads run at real-time priority where
+  the system grants it (:ref:`usage-thread-scheduling`).
 - **Logging:** ``log_level``, ``log_drain``, ``log_queue_capacity``, ``log_flags``,
   ``log_sink(callback, user_data)``, or all at once with ``log(desc)``; :doc:`../logging` says what
   each does.
@@ -46,19 +49,77 @@ The configuration
   ``ANIRA_*_DESC_INIT`` descriptor naming a device anira creates and owns, or a handle the host lends.
   Every context is Host-only in this pre-release: a device block is refused with
   ``ANIRA_ERROR_NOT_SUPPORTED`` (:ref:`usage-pre-release`).
-- **WebAssembly:** the pool's threads are Wasm Workers, each importing the context's worker module
-  first (``anira_em_context_config_set_worker_module``), and they start when the context is created
-  (:doc:`../web-api/architecture`). There is no drain thread, so the page drains the log;
+- **WebAssembly:** the inference threads are Wasm Workers, each importing the context's worker
+  module first (``anira_em_context_config_set_worker_module``), and the group that runs the Hard
+  handlers' work starts when the context is created (:doc:`../web-api/architecture`). There is no drain thread, so the page drains the log;
   ``webgpu`` is ``ANIRA_ERROR_NOT_SUPPORTED`` there (the browser's WebGPU is a JavaScript API).
+
+.. _usage-thread-groups:
+
+The two thread groups
+---------------------
+
+anira runs two groups of inference threads. **The realtime threads** (named ``anira-realtime``) run
+REALTIME work, every Hard handler's, at the real-time OS class (below). **The normal threads**
+(named ``anira-normal``) run NORMAL work, the Async contract's background jobs, at the normal OS
+class, so the kernel sets them aside whenever a realtime thread needs the core. No thread ever
+changes its OS class.
+
+.. code-block:: cpp
+
+    anira::ContextConfig config;
+    config.realtime_threads(4)                         // the Hard handlers' threads
+        .realtime_idle_wait(ANIRA_WAIT_SPIN_BACKOFF)   // keep the audio thread out of the kernel
+        .normal_threads(2);                            // the background jobs' threads
+
+In C: ``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``,
+``_set_normal_threads`` and ``_set_normal_idle_wait``, a getter each
+(``anira_context_config_realtime_threads``, ...); in a context file the keys
+``"realtime_threads"``, ``"realtime_idle_wait"``, ``"normal_threads"`` and ``"normal_idle_wait"``
+(:ref:`usage-json`).
+
+- **A group's count** is a number of threads; ``ANIRA_THREADS_AUTO``, the default (the realtime
+  threads half the hardware threads, at least one; the normal threads the same count natively and
+  ``ANIRA_THREADS_SHARED`` on WebAssembly); ``0``, no thread of anira's (the host's threads that
+  serve the class are the ones there are, :ref:`usage-own-threads`); or ``ANIRA_THREADS_SHARED``,
+  no thread of its own: the group's work runs on the other group's threads, at that group's OS
+  class, REALTIME work first.
+- **A group's idle wait** is how its idle threads wait for work, anira's and a host thread's of its
+  class: ``ANIRA_WAIT_BLOCKING`` or ``ANIRA_WAIT_SPIN_BACKOFF`` (above). The pickup margin a Hard
+  latency counts follows the realtime threads' (:ref:`usage-pickup-margin`). The normal threads have
+  their own, since a submit may run on an audio thread: a host that keeps that thread out of the
+  kernel sets ``ANIRA_WAIT_SPIN_BACKOFF`` for both groups.
+- **Refused** at ``anira_context_create`` and in a context file, with ``ANIRA_ERROR_CONFIG`` naming
+  the settings: both groups ``ANIRA_THREADS_SHARED`` (no thread at all; ``0`` and ``0`` is how a
+  host brings every thread), and an idle wait set for a ``SHARED`` group (no thread of its own
+  waits). On WebAssembly, where the normal group's ``ANIRA_THREADS_AUTO`` is ``SHARED``, a realtime
+  ``SHARED`` needs a normal count.
+- **A realtime** ``SHARED`` suits a host that may not hold real-time threads (a container without
+  the right to them, an offline tool): every Hard handler's work runs on the normal threads, which
+  the kernel schedules as any other thread, while its latency is sized with the realtime threads'
+  pickup margin, so its prepare logs a Warning. **A normal** ``SHARED`` saves threads (the default
+  on WebAssembly, where a Worker has no OS class to tell the groups apart) and runs NORMAL work on
+  the realtime threads, at the real-time OS class.
+- **A group starts** at the first ``prepare`` of a handler whose work it runs, and stops with the
+  last session: a host of Hard handlers never has normal threads (unless the realtime group is
+  ``SHARED``, when the normal threads run their work). ``anira::num_realtime_threads()`` and
+  ``anira::num_normal_threads()`` (``anira_num_realtime_threads``, ``anira_num_normal_threads``)
+  count anira's threads of each group now; a host's threads are not counted.
+- **A group grows and never shrinks while it runs:** its size is the largest count among the live
+  contexts, and a ``prepare`` grows it to its context's count. A context with fewer threads stops
+  none, so no thread that holds an instance of a loaded model gives up the jobs of other sessions
+  waiting for it (#211). A model loaded before a growth keeps the instance count it was prepared
+  with (``ANIRA_INSTANCES_AUTO`` resolves against the group that runs the handler's work, the
+  realtime threads for a Hard handler): fewer instances than threads, never more.
 
 .. _usage-thread-scheduling:
 
 How the inference threads are scheduled
 ---------------------------------------
 
-Every inference thread anira starts natively, the pool's and one a host starts with
-``anira_inference_thread_start``, asks the system for real-time scheduling (tanh-lib's
-``ThreadPriority::RealTime``):
+Every realtime thread anira starts natively, the group's own and a host's that serves REALTIME work
+(``anira_inference_thread_start``), asks the system for real-time scheduling (tanh-lib's
+``ThreadPriority::RealTime``); a normal thread runs at tanh-lib's ``ThreadPriority::Normal``:
 
 - **Linux and Android:** ``SCHED_FIFO`` at priority 50 where the user may (``rtprio``,
   :doc:`../troubleshooting`), else nice -10, and on either a timer slack of 1 ns, set before the
@@ -605,15 +666,16 @@ core. The first configuration is the one in effect, and every later context is r
 it:
 
 - the log level: the most verbose request wins;
-- the wait strategy, the drain mode, the queue capacity and the drain interval: the first wins, with
-  a warning on a mismatch;
-- the thread count: the pool only shrinks, never grows, and never to zero.
+- which thread group is ``ANIRA_THREADS_SHARED``, the groups' idle waits, the drain mode, the queue
+  capacity and the drain interval: the first wins, with a warning on a mismatch;
+- a group's count: a ``prepare`` grows the group that runs its work to the largest count among the
+  live contexts, and no running group shrinks (:ref:`usage-thread-groups`).
 
-Natively the pool exists exactly while handlers exist: the first handler builds it (its threads start
-with the first ``prepare``), and destroying the last one stops and joins every inference thread
-before its destructor returns. ``anira::num_inference_threads()`` is 0 before the first handler. Once
-every context and handler is gone, the next configuration takes effect whole, and a plugin host may
-unload the library (:ref:`plugin-library-unload`).
+Natively a thread group exists exactly while sessions that run on it exist: the first ``prepare``
+starts its threads, and destroying the last handler stops and joins every inference thread before
+its destructor returns. ``anira::num_realtime_threads()`` is 0 before the first handler is
+prepared. Once every context and handler is gone, the next configuration takes effect whole, and a
+plugin host may unload the library (:ref:`plugin-library-unload`).
 
 .. _usage-capabilities:
 
@@ -681,10 +743,11 @@ In C: ``anira_context_config_set_ext`` with an ``anira_ext_provider_options``.
 Process-wide functions
 ----------------------
 
-These take no context, since the queue and the pool are the core's:
+These take no context, since the queue and the thread groups are the core's:
 
 - ``anira::now_ms()`` / ``anira_now_ns``: the steady clock deadlines are spelled in;
-- ``anira::drain_log()`` (``anira_drain_log``) and ``anira::num_inference_threads()``;
+- ``anira::drain_log()`` (``anira_drain_log``), ``anira::num_realtime_threads()`` and
+  ``anira::num_normal_threads()``;
 - ``anira::shutdown()`` (``anira_shutdown``, a plugin's module-exit entry point): stops the core's
   threads once no context and no handler exist, ``ANIRA_ERROR_INVALID_STATE`` while one does;
 - ``anira::has_core()`` and ``anira::release_core_if_idle()``: an unload hook's questions
@@ -695,25 +758,37 @@ These take no context, since the queue and the pool are the core's:
 Your own inference threads
 --------------------------
 
-Ask for ``0`` threads and run the loop on threads you create:
+Ask for ``0`` threads of a group and run the loop on threads you create, each declaring the
+classes of work it serves:
 
 .. code-block:: cpp
 
-    anira::Context context(anira::ContextConfig{}.threads(0));   // the auto-pool stays empty
+    anira::Context context(anira::ContextConfig{}.realtime_threads(0));   // anira starts none
     anira::InferenceHandler inference_handler(context, pipeline);
 
-    anira::InferenceThread thread(context);
+    anira::InferenceThread thread(context, ANIRA_THREAD_REALTIME);
     thread.start();         // an OS thread anira spawns; or run_loop() on a thread of your own
     // ... process audio ...
     thread.stop();          // or, natively, let it go out of scope: the destructor stops and joins
                             // (WebAssembly: stop(), then wait for has_exited())
 
-In C: ``anira_inference_thread_create``, ``_start`` (natively it returns once its thread is inside
-its loop, so a prepare may follow at once; ``ANIRA_ERROR_INVALID_STATE`` for a thread already
-running, ``ANIRA_ERROR_OUT_OF_MEMORY`` when the system refused it) or ``_run_loop``,
-``_stop`` (natively it joins), ``_has_exited`` (true once the loop returned: what a WebAssembly
-Worker's owner polls), ``_execute`` (one pass, for a host that pumps itself) and ``_destroy``.
-``anira_num_inference_threads`` is 0 then. A thread pumped with ``execute()`` does not count as an
+In C: ``anira_inference_thread_create(context, classes, &thread, &err)``, ``_start`` (natively it
+returns once its thread is inside its loop, so a prepare may follow at once;
+``ANIRA_ERROR_INVALID_STATE`` for a thread already running, ``ANIRA_ERROR_OUT_OF_MEMORY`` when the
+system refused it) or ``_run_loop``, ``_stop`` (natively it joins), ``_has_exited`` (true once the
+loop returned: what a WebAssembly Worker's owner polls), ``_execute`` (one pass, for a host that
+pumps itself) and ``_destroy``. ``anira_num_realtime_threads`` is 0 then.
+
+- **The classes** are ``ANIRA_THREAD_REALTIME``, ``ANIRA_THREAD_NORMAL``, or both ORed (REALTIME
+  work first); ``0`` is ``ANIRA_ERROR_INVALID_ARGUMENT``. A thread is of the group of its classes:
+  it waits by that group's idle wait, and ``_start`` gives it the group's name and OS class (one of
+  both classes the realtime group's); a loop on the host's own thread keeps the host's.
+- **The work it takes:** every Hard handler's work is REALTIME, and NORMAL work comes with the Async
+  contract, so a thread of ``ANIRA_THREAD_NORMAL`` alone takes none of it unless the realtime group
+  is ``ANIRA_THREADS_SHARED`` (then the normal threads run REALTIME work, a host's among them): its
+  ``execute()`` returns false and its loop waits for its stop.
+- A ``prepare`` whose work no thread serves yet (the group's count is ``0`` and no host thread of
+  the class exists) logs a Warning; the host may start one later. A thread pumped with ``execute()`` does not count as an
 inference thread in its loop for a ``_wait`` entry or the warm-up pass: a prepare that warms up (the
 default) on a context of ``0`` threads needs a thread in its loop, else
 ``ANIRA_ERROR_INVALID_STATE``. A session on your threads is sized for the pool's pickup margin as

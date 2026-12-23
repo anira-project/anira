@@ -90,21 +90,25 @@ Threads
   submits inferences also wakes the inference threads asleep on the job queue, once, with a system
   call (on Apple platforms one ``semaphore_signal`` per thread woken); under
   ``ANIRA_WAIT_SPIN_BACKOFF`` it makes none.
-- **The inference threads** are the core's pool: one per process for every handler of this copy of
-  anira, sized by the first context (``ANIRA_THREADS_AUTO``: half the hardware threads, at least
-  one; a later context can shrink it, never grow it), built with the first handler (its threads
-  start at the first prepare) and joined when the last handler is destroyed. A host may bring
-  its own (``anira_inference_thread_create``) instead. Natively they run at real-time priority
-  where the system grants it, on macOS and iOS under the Mach time-constraint policy
-  (:ref:`usage-thread-scheduling`). On the web the pool's threads are Wasm Workers
+- **The inference threads** are the core's two thread groups, one per process for every handler of
+  this copy of anira (:ref:`usage-thread-groups`): the realtime threads (``anira-realtime``) run
+  every Hard handler's work, the normal threads (``anira-normal``) the Async contract's background
+  jobs. A group is sized by the live contexts (``ANIRA_THREADS_AUTO``: half the hardware threads, at
+  least one; a later context's prepare grows it, nothing shrinks it while it runs), started with the
+  first handler whose work it runs (its threads start at the first prepare) and joined when the
+  last handler is destroyed. A host may bring its own (``anira_inference_thread_create``, declaring
+  the classes each serves) instead. Natively the realtime threads run at real-time priority where
+  the system grants it, on macOS and iOS under the Mach time-constraint policy
+  (:ref:`usage-thread-scheduling`). On the web the inference threads are Wasm Workers
   (:doc:`web-api/architecture`).
 - **The log drain thread** (``anira-log``, low priority) delivers the real-time log records,
   natively by default; under ``ANIRA_LOG_DRAIN_MANUAL`` and on the web the host pumps
   ``anira_drain_log`` instead (:doc:`logging`).
 
-How an idle inference thread waits is the context's wait strategy (``context.threads(n, wait)``,
-``anira_context_config_set_threads``), and only that: how the driver thread waits for a result is
-the Hard contract's ``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
+How an idle inference thread waits is its thread group's idle wait
+(``context.realtime_idle_wait(wait)``, ``anira_context_config_set_realtime_idle_wait``; the normal
+threads' beside it), and only that: how the driver thread waits for a result is the Hard contract's
+``driver_wait`` (:ref:`usage-driver-wait`), and the two combine freely.
 
 - ``ANIRA_WAIT_BLOCKING`` (the default natively) spins through the backoff schedule's immediate
   and paused looks (:ref:`usage-backoff`; a few microseconds, no sleep), then sleeps on the job

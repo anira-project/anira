@@ -127,7 +127,7 @@ into anira stays valid even from late static destructors.
   process exits normally. Neither waits for the core's lifecycle lock when the exiting thread holds
   it, so an engine that ends the process from inside a prepare exits with its own status. On
   Windows nothing at ``DLL_PROCESS_DETACH`` may join a thread.
-- **Your own inference threads** (``context.threads(0)`` and :cpp:class:`anira::InferenceThread`)
+- **Your own inference threads** (``context.realtime_threads(0)`` and :cpp:class:`anira::InferenceThread`)
   are yours to stop before the library can unload.
 - **A library that never unloads under GCC/Linux:** glibc keeps any object with an
   ``STB_GNU_UNIQUE`` symbol. Compile your plugin with ``-fno-gnu-unique`` and hidden visibility, as

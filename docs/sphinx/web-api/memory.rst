@@ -29,8 +29,8 @@ What it holds
      - 42 MiB
    * - every further Worker (its stack)
      - +4 MiB
-   * - the model-file example with the 16 Workers ``ANIRA_THREADS_AUTO`` makes on a machine of 32
-       hardware threads
+   * - the model-file example with the 16 Workers the realtime threads' ``ANIRA_THREADS_AUTO``
+       makes on a machine of 32 hardware threads
      - 103 MiB
 
 64 MiB, the least, holds the core with a first Worker and handler; 128 MiB, the default, holds the

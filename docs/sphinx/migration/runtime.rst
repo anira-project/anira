@@ -94,11 +94,12 @@ is an :cpp:class:`anira::Tensor`, the ``anira_tensor`` of :doc:`../usage/tensors
        (``anira_handler_set_plan`` / ``anira_handler_get_plan``): pick the index of a plan on
        that engine from ``report.plans()``.
    * - ``drain_log()``, ``get_num_inference_threads()``
-     - ``anira::drain_log()``, ``anira::num_inference_threads()`` (``anira_drain_log``,
-       ``anira_num_inference_threads``): process-wide, no handler member.
+     - ``anira::drain_log()``, ``anira::num_realtime_threads()`` (``anira_drain_log``,
+       ``anira_num_realtime_threads``: 2.x's pool is the realtime threads): process-wide, no
+       handler member.
    * - ``anira::Context::make_inference_thread()`` on a ``ContextConfig`` of 0 threads
-     - ``anira::InferenceThread thread(context)`` on a ``context.threads(0)`` context
-       (``anira_inference_thread_create``).
+     - ``anira::InferenceThread thread(context, ANIRA_THREAD_REALTIME)`` on a
+       ``context.realtime_threads(0)`` context (``anira_inference_thread_create``).
 
 .. _migration-processor:
 

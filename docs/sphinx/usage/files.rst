@@ -136,7 +136,7 @@ decoder files add ``"on_miss": "zeros"``):
        host block the driver thread may spend on inference (:ref:`usage-contract-options`); the
        alpha's ``"wait_ratio"`` is refused, naming this key
    * - ``driver_wait``
-     - ``"blocking"`` or ``"spin_backoff"`` (the words of the context's ``wait_strategy``): how the
+     - ``"blocking"`` or ``"spin_backoff"`` (the words of the context's idle waits): how the
        driver thread waits for a result (:ref:`usage-driver-wait`, which lists the limits of a
        timed ``"blocking"`` wait); without the key the platform's default,
        ``"blocking"`` natively and ``"spin_backoff"`` on WebAssembly
@@ -163,17 +163,22 @@ The context file
 .. code-block:: json
 
     {
-      "num_threads": 4,
-      "wait_strategy": "blocking",
+      "realtime_threads": 4,
+      "realtime_idle_wait": "blocking",
+      "normal_threads": "shared",
       "log": { "level": "warning", "drain": "thread", "queue_capacity": 512, "drain_interval_ms": 10 },
       "provider_options": { "sets": [
         { "engine": "onnxruntime", "provider": "cuda", "options": { "device_id": "0" } }
       ] }
     }
 
-``num_threads`` (absent: ``ANIRA_THREADS_AUTO``; ``0``: the host brings its own threads),
-``wait_strategy`` (absent: the platform's default, ``"blocking"`` natively and ``"spin_backoff"``
-on WebAssembly; :ref:`usage-context`), the ``log`` block, the device blocks ``cuda``, ``gl``,
+The two thread groups (:ref:`usage-thread-groups`): ``realtime_threads`` and ``normal_threads``
+(a number, or ``"shared"`` for ``ANIRA_THREADS_SHARED``; absent: ``ANIRA_THREADS_AUTO``; ``0``:
+the host brings its own threads) and ``realtime_idle_wait`` and ``normal_idle_wait``
+(``"blocking"`` or ``"spin_backoff"``; absent: the platform's default, ``"blocking"`` natively and
+``"spin_backoff"`` on WebAssembly). Both groups ``"shared"``, and an idle wait beside a
+``"shared"`` group, are ``ANIRA_ERROR_CONFIG``; the 3.0 alpha keys ``num_threads`` and
+``wait_strategy`` are ``ANIRA_ERROR_JSON`` naming the new ones. Then the ``log`` block, the device blocks ``cuda``, ``gl``,
 ``vulkan``, ``metal``, ``d3d12`` and ``webgpu`` (which imply a device anira owns; a borrowed handle
 is set in code, with the device setter after loading), and the ``provider_options`` extension
 (:ref:`usage-context`). The 2.x top-level ``log_level`` is refused: write ``log.level``.

@@ -29,7 +29,9 @@ The context's inference Workers
    awaits the boot of the Worker's registry (the JavaScript engines' ``init``), then it enters
    ``run_loop``. While the queue is empty the loop parks on the wake word
    (``memory.atomic.wait32``, at most 5 ms at a time); every enqueue and every stop notifies it.
-   ``num_threads`` and ``ANIRA_THREADS_AUTO`` size the pool as natively, and
+   The realtime threads' count and ``ANIRA_THREADS_AUTO`` size the pool as natively (the normal
+   threads' ``ANIRA_THREADS_AUTO`` is ``ANIRA_THREADS_SHARED`` on the web: a Worker has no OS
+   class to tell the groups apart, so the realtime threads run both groups' work), and
    ``anira_inference_thread_start`` starts a Worker for a user-driven thread. A Worker starts
    only once the main thread yields to its event loop: :js:meth:`Context.ready` waits for every
    Worker to be inside its loop (``anira_em_inference_threads_in_loop``). When the last context
@@ -123,7 +125,7 @@ one refusal and without hybrid:
    its inferences inside its ``anira_handler_process_multi``, on an executor of the handler's own,
    and delivers its own block, so the latency drops the queue term (hop 512 under a quantum of 128:
    384 samples) and the node never waits, live or offline. No Worker takes part: a context
-   without a pool (``threads: 0``) streams it, and its prepare runs the warm-up pass on the main
+   without a pool (``realtimeThreads: 0``) streams it, and its prepare runs the warm-up pass on the main
    thread inside ``prepare``, without :js:meth:`Context.ready` (the pass's figure stands in for
    the audio thread's). Only an engine that is code of the module runs there: the built-in ONNX
    Runtime engine, the module's only built-in engine, and a C engine compiled into the module. A

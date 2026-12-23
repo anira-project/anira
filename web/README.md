@@ -86,7 +86,7 @@ defineEngine('org.example.double', (env) => ({
 // main.ts
 import workerModule from './double-engine.ts?worker&url'
 
-const context = Context.create(anira, { threads: 2, workerModule })
+const context = Context.create(anira, { realtimeThreads: 2, workerModule })
 const pipeline = Pipeline.create(anira)
   .addInference(model)
   .addEngine('org.example.double', { flags: ANIRA_ENGINE_FLAG_NEEDS_NO_MODEL })
