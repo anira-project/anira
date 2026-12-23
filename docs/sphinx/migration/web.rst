@@ -52,4 +52,5 @@ Audio Worklet node whose render callback is C.
   synchronous C API (``_OrtRun``) as the 2.x backend did (:ref:`web-realms`).
 - ``spinUpInferenceWorker()`` goes: the context's ``threads`` (and ``workerModule``) start the Workers
   at ``Context.create``, and ``await context.ready()`` waits until they run, which a prepare that
-  warms up (the default) needs first.
+  warms up (the default) needs first; it has no time limit unless given one, and rejects when a
+  Worker fails its boot.

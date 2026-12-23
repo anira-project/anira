@@ -2,11 +2,19 @@
 // isolation (SharedArrayBuffer, the shared WebAssembly.Memory) needs, opens each page in a headless
 // browser (Playwright) and prints its checks: test/browser/index.html, ort.html, dtypes.html, config.html,
 // inline.html, warmup.html, plan-find.html, engine-loaded.html, variants.html, variant-set.html, streams.html,
-// boot-stop.html, concurrent.html, quanta.html, growth.html, memory.html and oom.html
+// boot-stop.html, boot-failure.html, download-retry.html, not-isolated.html (served without the
+// two headers), concurrent.html, quanta.html, growth.html, memory.html and oom.html
 // (the package as built) and the check pages of the two examples, processor-and-engine and model-file (as their
 // own Vite builds bundled them). The repository's extras/models is served at /extras/models/, so a
 // page fetches the bundled model configs and their model files (cmake -P extras/fetch-models.cmake
-// fetches those) the way a site serves its own. Then the processor-and-engine check page once more
+// fetches those) the way a site serves its own. A path under /__truncate-once/ serves the file at
+// the rest of the path, but its first request is cut short: the Content-Length of the whole file,
+// half of the bytes, then the connection closed (boot-failure.html, download-retry.html: a
+// download tried again); a query string names another such file (the server counts and cuts
+// short by path and query, and serves the path). A page reads the console messages of its own
+// and of its Workers so far with `await anira_test_console()`: { type, text, worker }, `worker`
+// true for a Worker's (boot-failure.html: where a Worker's own record goes).
+// Then the processor-and-engine check page once more
 // under Vite's dev server (vite's createServer over the example's config), whose transform of the
 // module's glue the worklet scope must survive (decision D2; cmake/wasm-glue-rewrite.cmake). Exit
 // code 0 when every check passed and the browser refused no load.
@@ -39,12 +47,19 @@ const resolveFile = (file) => {
   return null
 }
 
-// The requests served, by path: a page reads them from /__requests (ort.html: the model is
-// fetched once, by the main thread, not once per Worker).
+// The requests served, by path and query: a page reads them from /__requests (ort.html: the
+// model is fetched once, by the main thread, not once per Worker).
 const requestCounts = {}
+// The paths (and queries) under /__truncate-once/ whose first request was cut short already, and
+// the pages served without COOP/COEP, which are therefore not cross-origin isolated.
+const TRUNCATE_PREFIX = '/__truncate-once/'
+const truncated = new Set()
+const notIsolated = new Set(['/test/browser/not-isolated.html'])
 
 const server = http.createServer((request, response) => {
-  const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname)
+  const url = new URL(request.url, 'http://localhost')
+  const pathname = decodeURIComponent(url.pathname)
+  const key = pathname + url.search
   if (pathname === '/__requests') {
     response.writeHead(200, {
       'Content-Type': 'application/json',
@@ -53,22 +68,36 @@ const server = http.createServer((request, response) => {
     response.end(JSON.stringify(requestCounts))
     return
   }
-  requestCounts[pathname] = (requestCounts[pathname] ?? 0) + 1
-  const inModels = pathname.startsWith(MODELS_PREFIX)
+  requestCounts[key] = (requestCounts[key] ?? 0) + 1
+  const truncate = pathname.startsWith(TRUNCATE_PREFIX)
+  const served = truncate ? `/${pathname.slice(TRUNCATE_PREFIX.length)}` : pathname
+  const inModels = served.startsWith(MODELS_PREFIX)
   const base = inModels ? models : root
   const file = resolveFile(
-    path.join(base, inModels ? pathname.slice(MODELS_PREFIX.length) : pathname)
+    path.join(base, inModels ? served.slice(MODELS_PREFIX.length) : served)
   )
   if (!file || !file.startsWith(base)) {
     response.writeHead(404)
     response.end()
     return
   }
-  response.writeHead(200, {
+  const headers = {
     'Content-Type': types[path.extname(file)] ?? 'application/octet-stream',
-    'Cross-Origin-Opener-Policy': 'same-origin',
-    'Cross-Origin-Embedder-Policy': 'require-corp',
-  })
+    ...(notIsolated.has(pathname)
+      ? {}
+      : {
+          'Cross-Origin-Opener-Policy': 'same-origin',
+          'Cross-Origin-Embedder-Policy': 'require-corp',
+        }),
+  }
+  if (truncate && !truncated.has(key)) {
+    truncated.add(key)
+    const bytes = fs.readFileSync(file)
+    response.writeHead(200, { ...headers, 'Content-Length': bytes.length })
+    response.write(bytes.subarray(0, bytes.length >> 1), () => response.socket?.destroy())
+    return
+  }
+  response.writeHead(200, headers)
   fs.createReadStream(file).pipe(response)
 })
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -87,6 +116,9 @@ const allPages = [
   'test/browser/variant-set.html',
   'test/browser/streams.html',
   'test/browser/boot-stop.html',
+  'test/browser/boot-failure.html',
+  'test/browser/download-retry.html',
+  'test/browser/not-isolated.html',
   'test/browser/concurrent.html',
   'test/browser/quanta.html',
   'test/browser/growth.html',
@@ -138,8 +170,15 @@ try {
     )
     const dev = pathname === 'dev' ? await devServer() : null
     const page = await browser.newPage()
+    const consoleMessages = []
+    await page.exposeFunction('anira_test_console', () => consoleMessages)
     page.on('console', (message) => {
       console.log(`page: ${message.text()}`)
+      consoleMessages.push({
+        type: message.type(),
+        text: message.text(),
+        worker: message.worker() !== null,
+      })
       // A load the browser refused, such as Firefox's "Security Error: Content at ... may not
       // load or link to file:///...", fails the page even when its checks pass.
       if (/Security Error|may not load or link to/.test(message.text())) {

@@ -50,6 +50,10 @@ What the page needs
 - **Cross-origin isolation:** the module runs on a shared ``WebAssembly.Memory``, which a page may
   create only when ``crossOriginIsolated`` holds. Serve it with
   ``Cross-Origin-Opener-Policy: same-origin`` and ``Cross-Origin-Embedder-Policy: require-corp``.
+  :js:meth:`Anira.create` refuses a page that is not isolated with an :js:class:`AniraError`
+  (``ANIRA_ERROR_NOT_SUPPORTED``) that says so, before anything is made; a browser would refuse
+  later, Safari with ``DataCloneError: The object can not be cloned`` at the first message to a
+  Worker. See :ref:`web-coi-serviceworker` for a host that cannot set headers.
 - **Self-contained worker and worklet modules:** the context's worker module and a worklet module
   are loaded by URL into scopes of their own, and a worklet scope cannot load a chunk at run time.
   With Vite, ``import url from './my-worker.ts?worker&url'`` bundles a module and its imports into
@@ -70,6 +74,40 @@ What the page needs
 
 The module's memory starts at 128 MiB by default and grows as malloc needs, up to 2 GiB;
 :doc:`memory` says how to size it.
+
+.. _web-coi-serviceworker:
+
+Isolation without headers
+-------------------------
+
+A host that cannot set response headers (GitHub Pages) isolates the page with
+`coi-serviceworker <https://github.com/gzuidhof/coi-serviceworker>`_: a service worker that
+answers every request of the page and adds the two headers to the response, loaded by the page
+before anything else. Two of its 0.1.7 defaults break an anira page:
+
+- **Firefox ends a service worker after about 30 s**, and with it a response the worker still
+  streams: a large model download (the ONNX Runtime Web engine's ``model``, a
+  :js:meth:`ModelConfig.fromUrl` model file) is cut off part way. Let same-origin downloads
+  bypass it. The headers matter on documents and Worker scripts, and a same-origin response needs
+  no ``Cross-Origin-Resource-Policy`` under ``require-corp``, so the worker's ``fetch`` handler may
+  return without ``event.respondWith`` for a same-origin request whose ``destination`` is empty
+  (a ``fetch()`` or an ``XMLHttpRequest``, as every download of anira's is); coi-serviceworker
+  0.1.7 has no option for it, so this is a change to its script. anira tries a download that
+  fails on its way again (4 attempts in all, 0.5, 1 and 2 s apart), which covers a passing
+  network fault, not a download that every attempt loses the same way.
+- **Safari does not support** ``Cross-Origin-Embedder-Policy: credentialless``, which
+  coi-serviceworker 0.1.7 sends to every browser but Chrome and Firefox: Safari's page is then not
+  isolated. Configure it for ``require-corp`` before its script loads:
+
+  .. code-block:: html
+
+     <script>
+       window.coi = { coepCredentialless: () => false }
+     </script>
+     <script src="coi-serviceworker.js"></script>
+
+  Under ``require-corp`` every cross-origin subresource needs CORS or a
+  ``Cross-Origin-Resource-Policy`` header.
 
 .. _building:
 

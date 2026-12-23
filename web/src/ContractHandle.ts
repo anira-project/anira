@@ -1,5 +1,7 @@
 import type { AniraBindings } from './abi/bindings'
 import { anira_budget_kind, anira_edge_class, anira_warmup_mode } from './abi/enums'
+import { download } from './download'
+import { logWarning } from './log'
 import type { Fetcher, WithAbi } from './ModelConfig'
 
 /**
@@ -140,7 +142,11 @@ export class ContractHandle {
     this.contract = contract
   }
 
-  /** Fetch and parse a `*.contract.json` (`anira_contract_from_json`). */
+  /**
+   * Fetch and parse a `*.contract.json` (`anira_contract_from_json`). A download that fails is
+   * tried again (the web guide "Custom Inference Engines", section "ONNX Runtime Web", states
+   * when and how often).
+   */
   static async fromUrl(
     anira: WithAbi,
     url: string | URL,
@@ -150,11 +156,14 @@ export class ContractHandle {
       url,
       (globalThis as { location?: { href: string } }).location?.href
     )
-    const response = await fetcher(contractUrl)
-    if (!response.ok) {
-      throw new Error(`anira: fetching ${contractUrl.href} failed: ${response.status}`)
-    }
-    return ContractHandle.fromJson(anira, await response.text())
+    const json = new TextDecoder().decode(
+      await download(
+        contractUrl,
+        { label: 'anira', warn: logWarning(anira.abi) },
+        fetcher
+      )
+    )
+    return ContractHandle.fromJson(anira, json)
   }
 
   /** Parse a contract's JSON text (`anira_contract_from_json`). */

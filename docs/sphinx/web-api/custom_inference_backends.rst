@@ -27,7 +27,10 @@ and name the module in the context, bundled into one file (with Vite,
 The engine (``Engine``) has the members of ``anira::Engine`` that a Worker can run:
 
 - ``init()`` (optional, may be async) builds what the engine keeps for its Worker's life, before
-  the Worker's loop: a runtime instantiated.
+  the Worker's loop: a runtime instantiated. Every engine's ``init`` runs to its end; one that
+  throws or rejects fails the Worker's boot, naming the engine: :js:meth:`Context.ready` rejects
+  with the failure, a prepare on the context is refused with it, and a ``load`` of that engine
+  on the Worker throws it instead of reaching the engine.
 - ``load(info)`` (synchronous) loads one model and returns the object its inferences run on, as
   ``anira::Engine::load`` returns the model's ``Loaded``. ``info`` (``EngineLoadInfo``) is the model
   entry, what a C engine's load reads of its row: ``info.row``; ``info.modelBytes`` (a
@@ -196,6 +199,20 @@ each inference Worker's engine creates its session from them. ``onnxRuntimeWeb({
 (a URL or bytes) still takes a model of its own, which each Worker then fetches in its ``init``:
 the engine holds that one session for its Worker's life and runs every loaded model on it, whatever
 the entries name.
+
+Every download the package makes (this engine's ``model`` in its ``init``, its synchronous fetch
+of an entry's path, and :js:meth:`ModelConfig.fromUrl`'s and :js:meth:`ContractHandle.fromUrl`'s
+fetches) is tried again when the request or the reading of its body fails (a network error, a body
+shorter than its ``Content-Length``) or the status is 408, 429 or 5xx: 4 attempts in all, 0.5, 1
+and 2 s apart, each retry a Warning record through anira's log (group ``anira.web``, written with
+``anira_log``, :doc:`../logging`) naming the URL, the attempt and the cause. A download made on
+the main thread (:js:meth:`ModelConfig.fromUrl`, :js:meth:`ContractHandle.fromUrl`) reports
+through the page's sink (:js:meth:`Anira.setLogSink`, else the console); one made inside an
+inference Worker (this engine's) reaches that Worker's console, or the sink the worker module
+sets with ``scopeRegistry().logSink``. Any other status (a 404) fails at once. The last failure throws an error
+naming the URL, the number of attempts and the last cause; in an ``init`` it fails the Worker's
+boot, and :js:meth:`Context.ready` rejects with it.
+
 The page registers ``ONNXRUNTIME_WEB_ENGINE_ID``, with the id from the root entry (``import {
 ONNXRUNTIME_WEB_ENGINE_ID } from '@anira-project/anira'``; ``pipeline.addEngine(ONNXRUNTIME_WEB_ENGINE_ID)``).
 Under that id ``addEngine`` states the engine's edges by default, a copy of every slot within host

@@ -266,6 +266,7 @@ export interface AbiModule {
   _anira_em_set_log_hook(_0: number): void
   _anira_em_context_config_set_worker_module(_0: number, _1: number, _2: number): number
   _anira_em_inference_threads_in_loop(): number
+  _anira_em_inference_thread_boot_failure(): number
   _anira_em_audio_node_create(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number, _6: number, _7: number, _8: number, _9: number, _10: number, _11: number, _12: number, _13: number, _14: number): number
   _anira_em_audio_node_set_static_input(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_em_audio_node_prepare(_0: number, _1: number, _2: number): number
@@ -7786,10 +7787,12 @@ export class AniraBindings {
    * engines and processors of its scope on the registry
    * globalThis[Symbol.for('anira.registry')] (the package's defineEngine and
    * defineProcessor), and awaits the registry's boot (the engines' async init) before the
-   * loop. A module that fails to load is reported on the console and the Worker runs
-   * without it. Like the wait strategy, the first context's module is the one in effect
-   * for the process's pool; a later context naming another is warned about. Not part of
-   * the context config's JSON.
+   * loop. A module that fails to load, or a boot that fails (an engine's init), is
+   * recorded (anira_em_inference_thread_boot_failure, which Context.ready() rejects with
+   * and a prepare of a session on the inference threads is refused with), not logged, and
+   * the Worker runs its loop without it. Like the wait strategy, the first context's
+   * module is the one in effect for the process's pool; a later context naming another is
+   * warned about. Not part of the context config's JSON.
    *
    * @param config The config.
    * @param url The absolute URL of an ES module, copied; NULL or empty for none.
@@ -7821,7 +7824,9 @@ export class AniraBindings {
    * module is imported and booted: a host that waits for the inferences of a prepared
    * handler on the main thread (an offline render, anira_handler_process_wait) first
    * waits, yielding, until this reaches anira_num_inference_threads; natively the pool is
-   * inside its loops by the time anira_handler_prepare returns.
+   * inside its loops by the time anira_handler_prepare returns. A Worker whose boot
+   * failed enters its loop too and is counted: read
+   * anira_em_inference_thread_boot_failure beside the count.
    *
    * @returns The count.
    * Thread: [thread-safe] ANIRA_NONBLOCKING
@@ -7829,6 +7834,33 @@ export class AniraBindings {
   anira_em_inference_threads_in_loop(): number {
     const m = this.module
     return m._anira_em_inference_threads_in_loop() >>> 0
+  }
+
+  /**
+   * Why an inference thread's boot failed: the first Wasm Worker anira started (the
+   * pool's or a user-driven one) whose worker module failed to import, or whose scope
+   * registry's boot rejected (a JavaScript engine's init threw), since the module started
+   * or the pool last stopped. The Worker still enters its loop, without what the module
+   * defines; it records the failure before it does, so a host that sees the count of
+   * anira_em_inference_threads_in_loop reach anira_num_inference_threads sees the failure
+   * of every Worker counted there. Kept until the pool stops (the last context destroyed,
+   * its sessions gone), when it is forgotten and the next pool's Workers boot afresh; a
+   * Worker whose boot a stop cancelled records nothing. While one is recorded,
+   * anira_handler_prepare refuses a handler whose session runs on the inference threads
+   * (worker execution, the only one of a JavaScript engine) with
+   * ANIRA_ERROR_INVALID_STATE and this text, before its warm-up and before any inference;
+   * Context.ready() of the web package rejects with it.
+   *
+   * @returns NULL while no boot failed; else the message, UTF-8 in static storage, at
+   *   most 1023 bytes (a longer one cut at a character): "the inference Worker module <url>
+   *   failed to load: <error>" or "the inference Worker module <url> failed its boot: the
+   *   JavaScript engine '<id>' failed its init: <error>" (<url> "(none)" for a context
+   *   without a worker module). Valid until the pool stops: copy it.
+   * Thread: [thread-safe] ANIRA_NONBLOCKING
+   */
+  anira_em_inference_thread_boot_failure(): string | null {
+    const m = this.module
+    return readCString(m, m._anira_em_inference_thread_boot_failure())
   }
 
   /**

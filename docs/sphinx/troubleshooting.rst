@@ -94,6 +94,10 @@ its loop. Natively that is a context of ``threads(0)`` with no thread started: s
 :cpp:class:`anira::InferenceThread` (``anira_inference_thread_start`` returns once it is in its loop)
 or run ``run_loop`` on a thread of your own before the prepare. On the web it is a prepare before
 ``await context.ready()``. The same status names a pass inference that did not complete within 10 s.
+On the web it also refuses a prepare after an inference Worker failed its boot: the message names
+the worker module, the JavaScript engine whose ``init`` failed and the error, and
+:js:meth:`Context.ready` rejected with it already. Fix the cause (often a model download the
+engine's ``init`` makes), destroy the context and create a new one.
 An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread (:ref:`usage-budget-warmup`).
 
 Missed blocks right after a JUCE standalone starts

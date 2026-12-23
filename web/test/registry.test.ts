@@ -6,7 +6,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AbiModule } from '../src/abi/bindings'
-import { anira_phase, anira_status } from '../src/abi/enums'
+import { anira_log_level, anira_phase, anira_status } from '../src/abi/enums'
+import { anira_log_record } from '../src/abi/layout'
+import { consoleLogSink } from '../src/log'
 import { Registry, keyOf, type Engine, type EngineLoadInfo } from '../src/registry'
 
 const fakeModule = () =>
@@ -173,6 +175,115 @@ test('an engine is built and initialised at the boot, before its first call', as
   }))
   await registry.boot(module)
   assert.equal(infer(registry, key, record(16, {}, 1)), anira_status.ANIRA_OK)
+})
+
+// A failed init fails the Worker's boot (em_worker.cpp records the boot's error, which
+// Context.ready() and a prepare report), naming the engine; the other engines' inits still run to
+// their end, and the failed engine's load, which the Worker's loop would reach for every call,
+// throws the init's error instead of running the engine's own load on an engine never
+// initialised.
+test('an engine whose init fails makes the boot reject naming it, and its load throws the cause', async () => {
+  const registry = new Registry()
+  const { module, record, infer } = sharedMemory()
+  const cause = new TypeError(
+    'Content-Length header of network response exceeds response Body'
+  )
+  let loads = 0
+  const failing = registry.defineEngine('org.example.failing', () => ({
+    async init() {
+      throw cause
+    },
+    load: () => {
+      loads++
+      return { process: () => anira_status.ANIRA_OK }
+    },
+  }))
+  let slowInitialised = false
+  const slow = registry.defineEngine('org.example.slow', () => ({
+    async init() {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      slowInitialised = true
+    },
+    load: () => ({ process: () => anira_status.ANIRA_OK }),
+  }))
+  await assert.rejects(registry.boot(module), (error: Error) => {
+    assert.equal(
+      error.message,
+      "the JavaScript engine 'org.example.failing' failed its init: TypeError: " +
+        'Content-Length header of network response exceeds response Body'
+    )
+    assert.equal(error.cause, cause)
+    return true
+  })
+  assert.equal(slowInitialised, true, "the other engine's init ran to its end first")
+  assert.throws(
+    () => infer(registry, failing, record(16, {}, 1)),
+    (error: Error) => {
+      assert.equal(
+        error.message,
+        "the JavaScript engine 'org.example.failing' failed its init in this inference " +
+          'Worker: TypeError: Content-Length header of network response exceeds response Body'
+      )
+      assert.equal(error.cause, cause)
+      return true
+    }
+  )
+  assert.equal(loads, 0, "the engine's own load is never reached")
+  assert.equal(infer(registry, slow, record(64, {}, 2)), anira_status.ANIRA_OK)
+})
+
+test('a factory that throws fails the boot the same way', async () => {
+  const registry = new Registry()
+  const { module } = sharedMemory()
+  registry.defineEngine('org.example.unbuildable', () => {
+    throw new Error('no GPU')
+  })
+  await assert.rejects(
+    registry.boot(module),
+    /^Error: the JavaScript engine 'org.example.unbuildable' failed its init: no GPU$/
+  )
+})
+
+// Two engines fail: the boot names the one defined first, though the other failed earlier, and
+// each failed engine's load throws its own init's error.
+test('of two failed inits the boot names the engine defined first, not the one that failed first', async () => {
+  const registry = new Registry()
+  const { module, record, infer } = sharedMemory()
+  const late = new Error('the first engine failed late')
+  const early = new Error('the second engine failed early')
+  const first = registry.defineEngine('org.example.first', () => ({
+    async init() {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      throw late
+    },
+    load: () => ({ process: () => anira_status.ANIRA_OK }),
+  }))
+  const second = registry.defineEngine('org.example.second', () => ({
+    async init() {
+      throw early
+    },
+    load: () => ({ process: () => anira_status.ANIRA_OK }),
+  }))
+  await assert.rejects(registry.boot(module), (error: Error) => {
+    assert.equal(
+      error.message,
+      "the JavaScript engine 'org.example.first' failed its init: the first engine failed late"
+    )
+    assert.equal(error.cause, late)
+    return true
+  })
+  assert.throws(
+    () => infer(registry, first, record(16, {}, 1)),
+    (error: Error) => error.cause === late
+  )
+  assert.throws(
+    () => infer(registry, second, record(64, {}, 2)),
+    (error: Error) =>
+      error.cause === early &&
+      error.message ===
+        "the JavaScript engine 'org.example.second' failed its init in this inference Worker: " +
+          'the second engine failed early'
+  )
 })
 
 test("an engine's load receives its model entry at the first call for the model, once", () => {
@@ -391,4 +502,37 @@ test('a key nobody defined, and two names of one key, are refused', () => {
   registry.defineProcessor('org.example.same', () => ({}))
   // Defining the same name again replaces the factory.
   registry.defineProcessor('org.example.same', () => ({}))
+})
+
+// The log hook hands a record to the registry of the scope that logs it. Anira.setLogSink() turns
+// the hook on and the platform sink off on every thread and sets the main thread's sink alone: an
+// inference Worker's or the worklet's registry keeps its own, consoleLogSink by default, so what
+// such a thread logs itself reaches its console once; a scope that sets null drops it.
+test("a scope's registry writes the records it is handed to the console unless its sink is set", (t) => {
+  const buffer = new ArrayBuffer(1 << 12)
+  const strings: Record<number, string> = { 1024: 'anira.web', 2048: 'a warning' }
+  const module = {
+    HEAPU8: new Uint8Array(buffer),
+    HEAPU32: new Uint32Array(buffer),
+    HEAPU64: new BigUint64Array(buffer),
+    UTF8ToString: (ptr: number) => strings[ptr] ?? '',
+  } as unknown as AbiModule
+  const RECORD = 64
+  const f = anira_log_record.fields
+  module.HEAPU32[(RECORD + f.level.offset) >>> 2] = anira_log_level.ANIRA_LOG_WARNING
+  module.HEAPU32[(RECORD + f.group.offset) >>> 2] = 1024
+  module.HEAPU32[(RECORD + f.message.offset) >>> 2] = 2048
+  const warn = t.mock.method(console, 'warn', () => {})
+
+  const registry = new Registry()
+  assert.equal(registry.logSink, consoleLogSink)
+  registry.log(module, RECORD)
+  assert.deepEqual(
+    warn.mock.calls.map((call) => call.arguments),
+    [['[anira.web] a warning']]
+  )
+
+  registry.logSink = null
+  registry.log(module, RECORD)
+  assert.equal(warn.mock.callCount(), 1, 'a null sink drops the record')
 })

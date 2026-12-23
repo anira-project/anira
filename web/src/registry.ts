@@ -1,6 +1,8 @@
 import { AniraBindings, type AbiModule, heap } from './abi/bindings'
 import { anira_phase, anira_status } from './abi/enums'
 import { anira_engine_ctx, anira_log_record, anira_tensor } from './abi/layout'
+import { errorText } from './errorText'
+import { consoleLogSink } from './log'
 import { type TypedArray, typedView } from './dtype'
 
 /**
@@ -77,13 +79,20 @@ export type EngineLoadInfo = {
  *   throws fails that call (`ANIRA_ERROR_ENGINE`: zeros, the real-time error latched) and is
  *   tried again at the Worker's next call for the model; natively it fails the prepare.
  * - **`init` has no record and runs at the Worker's boot**, before its loop (it may be
- *   async), instead of at the first prepare that reaches the engine.
+ *   async), instead of at the first prepare that reaches the engine. A failed init fails the
+ *   boot, which `Context.ready()` and every later prepare on the context report, naming the
+ *   engine (natively a refused init fails the prepare that reached it).
  * - **No `release`, `flags`, `consumed_kinds`, `providers` and no id:** the engine lives as
  *   long as its Worker; the id is `defineEngine`'s, the flags and the edge statements are
  *   `Pipeline.addEngine`'s, on the main thread, which adds the engine before a Worker exists.
  */
 export interface Engine {
-  /** Before the Worker's loop; may be async. What the engine keeps for its Worker's life. */
+  /**
+   * Before the Worker's loop; may be async. What the engine keeps for its Worker's life. One
+   * that throws (or rejects) fails the Worker's boot: the Worker still enters its loop, but
+   * `Context.ready()` rejects and a prepare on the context is refused, both with the error
+   * naming this engine's id, and every `load` of the engine in that Worker throws it.
+   */
   init?(): void | Promise<void>
   /**
    * Loads the entry's model and returns the object its inferences run on, which anira owns
@@ -163,7 +172,39 @@ export const keyOf = (name: string): number => {
   return hash >>> 0
 }
 
-type Entry<F, T> = { name: string; factory: F; instance: T | null }
+/**
+ * A processor or an engine a scope defined, and its instance once built.
+ */
+type Entry<F, T> = {
+  name: string
+  factory: F
+  instance: T | null
+}
+
+/** An engine's entry, which also keeps what its init threw in this scope's boot (null: none). */
+type EngineEntry = Entry<EngineFactory, Engine> & {
+  initFailure: { cause: unknown } | null
+}
+
+/** The entry of an engine whose init failed in this scope's boot. */
+type FailedEngineEntry = EngineEntry & { initFailure: { cause: unknown } }
+
+/** Whether `entry` is that of an engine whose init failed in this scope's boot. */
+const hasFailedInit = (entry: EngineEntry | undefined): entry is FailedEngineEntry =>
+  entry?.initFailure != null
+
+/**
+ * The Error of an engine whose init failed, naming its id, with what the init threw as its
+ * `cause`: `at` the scope's boot, or `at` a load on the inference Worker whose boot it failed.
+ */
+const initFailed = (entry: FailedEngineEntry, at: 'boot' | 'load'): Error => {
+  const { cause } = entry.initFailure
+  const where = at === 'load' ? ' in this inference Worker' : ''
+  return new Error(
+    `the JavaScript engine '${entry.name}' failed its init${where}: ${errorText(cause)}`,
+    { cause }
+  )
+}
 
 const status = (result: number | void): number => (result ?? anira_status.ANIRA_OK) | 0
 
@@ -178,29 +219,42 @@ export class Registry {
   /** @hidden */
   private readonly processors = new Map<number, Entry<ProcessorFactory, Processor>>()
   /** @hidden */
-  private readonly engines = new Map<number, Entry<EngineFactory, Engine>>()
+  private readonly engines = new Map<number, EngineEntry>()
   private env: ScopeEnv | null = null
-  /** The scope's log sink (`anira_em_set_log_hook`); none: the records are not shown here. */
-  logSink: ((record: LogRecord) => void) | null = null
+  /**
+   * The scope's log sink while the log hook is on (`anira_em_set_log_hook`, which
+   * `Anira.setLogSink` turns on with the module's platform sink off on every thread): the
+   * records this scope logs. `consoleLogSink` by default, so a Worker's or the worklet's own
+   * records reach its console when the page sets a sink of its own; null drops them.
+   */
+  logSink: ((record: LogRecord) => void) | null = consoleLogSink
 
   defineProcessor(name: string, factory: ProcessorFactory): number {
-    return this.define(this.processors, name, factory)
+    return this.define(this.processors, { name, factory, instance: null })
   }
 
   defineEngine(id: string, factory: EngineFactory): number {
-    return this.define(this.engines, id, factory)
+    return this.define(this.engines, {
+      name: id,
+      factory,
+      instance: null,
+      initFailure: null,
+    })
   }
 
   /** @hidden */
-  private define<F, T>(map: Map<number, Entry<F, T>>, name: string, factory: F): number {
-    const key = keyOf(name)
+  private define<E extends Entry<unknown, unknown>>(
+    map: Map<number, E>,
+    entry: E
+  ): number {
+    const key = keyOf(entry.name)
     const existing = map.get(key)
-    if (existing && existing.name !== name) {
+    if (existing && existing.name !== entry.name) {
       throw new Error(
-        `anira: '${name}' and '${existing.name}' share the key ${key}; rename one`
+        `anira: '${entry.name}' and '${existing.name}' share the key ${key}; rename one`
       )
     }
-    map.set(key, { name, factory, instance: null })
+    map.set(key, entry)
     return key
   }
 
@@ -214,16 +268,27 @@ export class Registry {
 
   /**
    * Bind the scope to its module instance and build and initialise every engine defined so
-   * far: what an inference Worker awaits before it enters its loop.
+   * far: what an inference Worker awaits before it enters its loop. Every engine's init runs to
+   * its end, also beside one that fails; then the boot rejects with the first failure in
+   * definition order, an Error naming that engine's id whose `cause` is what its factory or init
+   * threw. The entry keeps the failure: the engine's `load` in this scope throws it from then on.
    */
   async boot(module: AbiModule): Promise<void> {
     const env = this.envOf(module)
+    const engines = [...this.engines.values()]
     await Promise.all(
-      [...this.engines.values()].map(async (entry) => {
-        entry.instance ??= entry.factory(env)
-        await entry.instance.init?.()
+      engines.map(async (entry) => {
+        entry.initFailure = null
+        try {
+          entry.instance ??= entry.factory(env)
+          await entry.instance.init?.()
+        } catch (cause) {
+          entry.initFailure = { cause }
+        }
       })
     )
+    const failed = engines.find(hasFailedInit)
+    if (failed) throw initFailed(failed, 'boot')
   }
 
   private processorOf(module: AbiModule, key: number): Processor {
@@ -345,6 +410,11 @@ export class Registry {
     const serial = record === 0 ? 0 : module.HEAPU32[(record + ENGINE_MODEL_SERIAL) >>> 2]
     const known = this.loaded.get(serial)
     if (known !== undefined) return known
+    // An engine whose init failed in this scope's boot never reaches its own load: the call
+    // fails with the init's error, which names what went wrong, where the engine would at best
+    // say it was not initialised.
+    const entry = this.engines.get(key)
+    if (hasFailedInit(entry)) throw initFailed(entry, 'load')
     const engine = this.engineOf(module, key, idPtr)
     if (record === 0) {
       throw new Error(
