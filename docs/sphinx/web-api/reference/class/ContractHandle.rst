@@ -34,8 +34,11 @@ declared and the range counts the multiples of one anchor element, or of ``hostB
 that is smaller (:ref:`usage-fractional-blocks`).
 
 ``ContractHandle.async(anira, options)`` builds an Async contract from an ``AsyncContractOptions``
-(``deadlineMs``, ``onLate``, ``parallel``, ``maxTickets``, ``edgeCost``; the twin of
-``anira::Async``, :ref:`usage-async`), ``asyncDeadline`` and ``asyncPolicy`` set it on a handle, and
+(``deadlineMs``, ``onLate``, ``parallel``, ``maxTickets``, ``windowMax``, ``edgeCost``; the twin of
+``anira::Async``, :ref:`usage-async`), ``asyncDeadline``, ``asyncPolicy`` and ``asyncWindowMax`` set
+it on a handle (``windowMax``, the host's limit on one inference of a job in anchor elements, is a
+number where the C entry takes a 64-bit integer; ``undefined`` is no limit, and a value that is no
+positive integer throws ``ANIRA_ERROR_INVALID_ARGUMENT``), and
 a handle's ``async()`` reads an Async contract back into those options, a loaded file's alike:
 ``ContractHandle.async(anira, contract.async())`` gives an equal contract. An Async contract is
 refused at prepare in this pre-release; the Async calls on a Hard contract, and the Hard ones on an
@@ -43,4 +46,4 @@ Async contract, throw ``ANIRA_ERROR_WRONG_CONTRACT``.
 
 .. js:autoclass:: ContractHandle.ContractHandle
    :short-name:
-   :members: fromUrl, fromJson, hard, async, hardHostBlocks, hardHostBlockQuantum, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, asyncDeadline, asyncPolicy, edgeCost, native, destroy
+   :members: fromUrl, fromJson, hard, async, hardHostBlocks, hardHostBlockQuantum, hardBudget, hardWarmup, hardExecution, hardDriverRatio, hardDriverWait, hardRingDtype, hardVariantState, asyncDeadline, asyncPolicy, asyncWindowMax, edgeCost, native, destroy
