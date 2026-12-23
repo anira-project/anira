@@ -1266,8 +1266,16 @@ int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noe
 
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept {
     const AnchorHops& hops = derived.m_anchor_hops;
-    CallAnchorHops calls{.m_smallest = hops.m_first, .m_largest = hops.m_first};
+    int64_t smallest = hops.m_first;
+    if (smallest == 0 && derived.m_has_anchor) {
+        // No anchor hops: the anchor's own hop, 0 without a stream.
+        const std::vector<DerivedSpec>& side =
+            derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
+        if (derived.m_anchor_index < side.size()) { smallest = side[derived.m_anchor_index].m_hop; }
+    }
+    CallAnchorHops calls{.m_smallest = smallest, .m_largest = smallest};
     if (!hops.varies() || !(hard.m_host_block_max > 0.0)) { return calls; }
+    calls.m_step = hops.m_step;
     // The most anchor elements one call brings: the host moves whole elements, at most the ceiling
     // of its largest block (check_contract bounded the block to 2^48 elements).
     const anira::LatencyCalculator::Rational block =
@@ -1277,7 +1285,46 @@ CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard
     const int64_t held = brought > k_open - hops.m_first ? k_open : hops.m_first - 1 + brought;
     const int64_t bound = std::min(hops.m_last, held);
     calls.m_largest = hops.m_first + ((bound - hops.m_first) / hops.m_step * hops.m_step);
+    calls.m_step = calls.varies() ? hops.m_step : 0;
     return calls;
+}
+
+int64_t CallAnchorHops::next_hop(int64_t available) const noexcept {
+    if (m_smallest <= 0 || available < m_smallest) { return 0; }
+    if (!varies()) { return m_smallest; }
+    // The legal anchor hops are m_smallest + i * m_step: the largest of them at or below both.
+    const int64_t bound = std::min(available, m_largest);
+    return m_smallest + ((bound - m_smallest) / m_step * m_step);
+}
+
+int64_t CallAnchorHops::windows_over(int64_t available, int64_t at_most) const noexcept {
+    int64_t windows = 0;
+    while (windows < at_most) {
+        const int64_t hop = next_hop(available);
+        if (hop == 0) { break; }
+        available -= hop;
+        ++windows;
+    }
+    return windows;
+}
+
+int64_t CallAnchorHops::most_windows(int64_t brought) const noexcept {
+    if (m_smallest <= 0 || brought <= 0) { return 0; }
+    // What a call may hold: fewer than the smallest waiting, and what it brings.
+    const int64_t held = brought > k_open - m_smallest ? k_open : m_smallest - 1 + brought;
+    const int64_t of_the_smallest = held / m_smallest;
+    if (!varies()) { return of_the_smallest; }
+    // Over `held` elements the windows are the largest as often as it fits (K), then, over the
+    // rest R when R reaches the smallest, the largest legal hop at or below R and, from what that
+    // leaves below the step, the smallest as often as it fits: at most (step - 1) / smallest of
+    // those (the tail; none while the step is at most the smallest). So every count over at most
+    // `held` elements is at most K + 1 + tail where `held`'s own rest reaches the smallest, and K +
+    // tail otherwise (fewer elements fill one largest fewer, and their rest's windows no more).
+    const int64_t largest = held / m_largest;
+    const int64_t tail = m_step > m_smallest ? (m_step - 1) / m_smallest : 0;
+    const int64_t rest_windows =
+        held % m_largest >= m_smallest ? 1 + tail : (largest >= 1 ? tail : 0);
+    return std::min(of_the_smallest, largest + rest_windows);
 }
 
 std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& model,

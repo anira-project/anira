@@ -2860,19 +2860,33 @@ std::vector<anira_tensor> empty_tensors(const anira::capi::Ports& ports,
     return tensors;
 }
 
+// The anchor hops the calls of a session run (HardStream::m_call_hops; none without a Hard stream).
+anira::capi::CallAnchorHops call_hops_of(const anira::SessionElement& session) noexcept {
+    return session.has_hard_stream() ? session.hard_stream().m_call_hops
+                                     : anira::capi::CallAnchorHops{};
+}
+
 // The template of the model end of every slot of one side, for the processor's prepare record: the
 // spec's dtype and the extents the validator derived (what anira_processor_input_tensor fills at
-// run time, over the struct's memory), all-zero strides, the slot's declared host domain, no
-// memory. State slots included: one template per tensor of the list.
+// run time, over the struct's memory), a Streamed slot's Time extent at the largest window a call
+// runs where the calls vary (D22, `calls`: the session's chunks are built for it), all-zero
+// strides, the slot's declared host domain, no memory. State slots included: one template per
+// tensor of the list.
 std::vector<anira_tensor> model_end_templates(const std::vector<anira::capi::DerivedSpec>& derived,
                                               const std::vector<anira_tensor_spec>& specs,
-                                              const std::vector<anira_domain>& domains) {
+                                              const std::vector<anira_domain>& domains,
+                                              const anira::capi::CallAnchorHops& calls) {
     std::vector<anira_tensor> templates(specs.size());
     for (size_t slot = 0; slot < specs.size(); ++slot) {
         const bool has_shape = slot < derived.size();
         const uint32_t ndim = has_shape ? static_cast<uint32_t>(derived[slot].m_dims.size()) : 0U;
         const int64_t* extents = has_shape ? derived[slot].m_dims.data() : nullptr;
         anira_tensor_init_host(&templates[slot], nullptr, specs[slot].m_dtype, ndim, extents);
+        if (has_shape && calls.varies() && derived[slot].m_follow_den > 0 &&
+            derived[slot].m_time_axis.has_value()) {
+            templates[slot].shape[*derived[slot].m_time_axis] =
+                anira::capi::window_at_anchor_hop(derived[slot], calls.m_largest);
+        }
         if (slot < domains.size()) {
             templates[slot].domain = static_cast<uint32_t>(domains[slot]);
         }
@@ -2905,10 +2919,14 @@ struct PrepareRecord {
                   const anira::capi::HostDomains& host_domains,
                   const anira_plan_report& report,
                   uint32_t flags)
-        : m_input_templates(
-              model_end_templates(form.m_inputs, model.m_inputs, host_domains.m_inputs))
-        , m_output_templates(
-              model_end_templates(form.m_outputs, model.m_outputs, host_domains.m_outputs))
+        : m_input_templates(model_end_templates(form.m_inputs,
+                                                model.m_inputs,
+                                                host_domains.m_inputs,
+                                                call_hops_of(session)))
+        , m_output_templates(model_end_templates(form.m_outputs,
+                                                 model.m_outputs,
+                                                 host_domains.m_outputs,
+                                                 call_hops_of(session)))
         , m_input_names(canonical_names(model.m_inputs))
         , m_output_names(canonical_names(model.m_outputs)) {
         m_info.num_entries = handler.m_num_entries.load(std::memory_order_relaxed);

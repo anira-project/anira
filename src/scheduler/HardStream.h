@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 
+#include "../capi/validate.h"
 #include "../utils/RealtimeSanitizer.h"
 #include "../utils/RingBuffer.h"
 #include "LatencyCalculator.h"
@@ -145,14 +146,17 @@ public:
     /**
      * @brief Whether every streamable receive ring can take one more inference result
      *
-     * True if each streamable output's ring buffer has at least postprocess_output_size
-     * free samples (trivially true when no output is streamable). Used by the push-side
-     * collection in Core::collect_completed() so that a completed result is only
-     * post-processed when it fits, and unread output is never overwritten.
+     * True if each streamable output's ring has room for that output's hop under the anchor hop
+     * `anchor_hop` (SessionElement::output_hop_at; trivially true when no output is streamable):
+     * a chunk's (its ThreadSafeStruct::m_anchor_hop), or the smallest a call runs for the fill of
+     * a dropped hop. Used by the collection (Core::collect_next) and the placement of the fills
+     * (place_pending_fills) so that a result is only post-processed when it fits, and unread
+     * output is never overwritten.
      *
-     * @return True if a completed inference can be post-processed without overflowing a ring
+     * @param anchor_hop The anchor hop of the result
+     * @return True if the result can be placed without overflowing a ring
      */
-    bool receive_rings_have_room();
+    bool receive_rings_have_room(int64_t anchor_hop);
 
     /// Drops one hop: consumes it from every Streamed send ring and keeps its fill
     /// (m_dropped_hops; without one, the fill is silence). Driver thread only.
@@ -199,6 +203,14 @@ public:
     /// The Hard half of the contract of the prepare: the host blocks, the budget, the driver
     /// ratio, the execution, the driver wait and the variant state the stream reads.
     const capi::HardContract& m_contract;
+
+    /// The anchor hops the calls of the stream run (D22, capi::call_anchor_hops of the session's
+    /// form under m_contract): each call forms the largest legal windows its anchor elements allow
+    /// (capi::CallAnchorHops::next_hop, Core::new_data_submitted), the smallest a hop that is
+    /// dropped and filled (drop_hop, place_pending_fills), the largest the one the chunks are
+    /// built for and a warm-up pass times (SessionElement::prepare, Core::warm_up_inference). Set
+    /// by prepare(); read on the driver thread.
+    capi::CallAnchorHops m_call_hops;
 
     /// The inference time the next prepare() sizes the stream for, in ms (LatencyCalculator's
     /// T): the contract's explicit budget from the construction on; a 3.x handler sets it before

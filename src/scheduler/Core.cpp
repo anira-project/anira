@@ -1532,6 +1532,41 @@ bool Core::inputs_ready(const std::shared_ptr<SessionElement>& session) {
     return true;
 }
 
+int64_t Core::ready_anchor_elements(const std::shared_ptr<SessionElement>& session) {
+    int64_t ready = INT64_MAX;
+    const HardStream& stream = session->hard_stream();
+    for (size_t slot = 0; slot < session->num_inputs(); ++slot) {
+        const size_t hop = session->input_hop(slot);
+        if (hop == 0) { continue; }
+        size_t fewest = SIZE_MAX;
+        for (size_t channel = 0; channel < session->input_channels(slot); ++channel) {
+            fewest = std::min(fewest, stream.send_ring(slot).available(channel));
+        }
+        const std::optional<int64_t> covered = session->input_anchor_elements(slot, fewest);
+        if (!covered.has_value()) {
+            // A hop of its own: one hop or nothing.
+            if (fewest < hop) { return 0; }
+            continue;
+        }
+        ready = std::min(ready, *covered);
+    }
+    return ready;
+}
+
+int64_t Core::next_chunk_hop(const std::shared_ptr<SessionElement>& session) {
+    const HardStream& stream = session->hard_stream();
+    const capi::CallAnchorHops& calls = stream.m_call_hops;
+    if (stream.m_input_driven) {
+        // One legal anchor hop: a chunk per full hop of every streamable input.
+        if (!calls.varies()) { return inputs_ready(session) ? calls.m_smallest : 0; }
+        return calls.next_hop(ready_anchor_elements(session));
+    }
+    // A generator: the demanded reference-output samples (the anchor's) no chunk covers yet.
+    const size_t demand = stream.m_pending_pull_samples;
+    return calls.next_hop(
+        static_cast<int64_t>(std::min<size_t>(demand, static_cast<size_t>(INT64_MAX))));
+}
+
 void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                               const SessionElement::PlanTable& plans,
                               bool share) {
@@ -1547,42 +1582,39 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     // call where an inference thread sleeps on the queue, for the whole call
     // (detail::JobQueue::try_enqueue_unwoken).
     size_t unwoken = 0;
+    // The smallest legal anchor hop: what a call leaves waiting is less, and a dropped hop is
+    // one (drop_hop).
+    const auto smallest = static_cast<size_t>(stream.m_call_hops.m_smallest);
     while (true) {
-        if (stream.m_input_driven) {
-            // Push-driven: one inference per full hop of every streamable input.
-            if (!inputs_ready(session)) { break; }
-        } else {
-            // Generator (no streamable input): one inference per hop of demanded reference
-            // output samples. The demand is consumed before the attempt, mirroring the
-            // input-driven failure path below, which consumes one hop of input and produces
-            // one hop of zeros -- so the demand stays bounded even when the pool is exhausted.
-            size_t const hop = session->output_hop(session->reference_slot());
-            if (stream.m_pending_pull_samples < hop) { break; }
-            stream.m_pending_pull_samples -= hop;
-        }
-        SessionElement::ThreadSafeStruct* const chunk = pre_process(session, plans, unwoken);
+        // The call's next window (D22): the largest legal one its anchor elements allow, an
+        // input-driven session's in its send rings, a generator's in its demand; none once fewer
+        // than the smallest legal anchor hop are left.
+        const int64_t anchor_hop = next_chunk_hop(session);
+        if (anchor_hop == 0) { break; }
+        SessionElement::ThreadSafeStruct* const chunk =
+            pre_process(session, plans, anchor_hop, unwoken);
 
         if (chunk == nullptr) {
-            // No slot is free: every slot holds a chunk not yet collected. This hop and every
-            // other one the call made ready get no inference. Each is dropped (drop_hop: one hop
-            // of every Streamed input, its fill kept under the miss policy) and owes one hop of
-            // that fill on every Streamed output at its own stream position, behind the chunks
-            // claimed before it (owe_fills): the stream stays on its hop grid, the send ring
-            // never holds more than one call's leftover (a full ring would overwrite its oldest
-            // samples), and every hop of input yields exactly one hop of output, in order, so the
-            // output is back at its latency once the late chunks are collected. A generator drops
-            // every hop of the demand. A non-streamable slot has no ring. The handler's rt_error
-            // records ANIRA_ERROR_CAPACITY.
+            // No slot is free: every slot holds a chunk not yet collected. This window and
+            // everything else the call made ready get no inference. Every hop of the smallest
+            // legal anchor hop it holds is dropped (drop_hop: one such hop of every Streamed
+            // input, its fill kept under the miss policy) and owes one hop of that fill on every
+            // Streamed output at its own stream position, behind the chunks claimed before it
+            // (owe_fills): the stream stays aligned, the send ring never holds more than one
+            // call's leftover (a full ring would overwrite its oldest samples), and every hop of
+            // input yields exactly one hop of output, in order, so the output is back at its
+            // latency once the late chunks are collected. A generator drops every such hop of
+            // the demand. A non-streamable slot has no ring. The handler's rt_error records
+            // ANIRA_ERROR_CAPACITY.
             size_t dropped = 0;
             while (true) {
+                if (!stream.m_input_driven) { stream.m_pending_pull_samples -= smallest; }
                 stream.drop_hop();
                 ++dropped;
                 if (stream.m_input_driven) {
                     if (!inputs_ready(session)) { break; }
-                } else {
-                    size_t const hop = session->output_hop(session->reference_slot());
-                    if (stream.m_pending_pull_samples < hop) { break; }
-                    stream.m_pending_pull_samples -= hop;
+                } else if (stream.m_pending_pull_samples < smallest) {
+                    break;
                 }
             }
             stream.owe_fills(dropped);
@@ -1594,6 +1626,11 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                       session->m_session_id,
                                       dropped);
             break;
+        }
+        // A generator's chunk covers that much of the demand (a chunk whose pre_process failed
+        // too: it completes as zeros at its stream position).
+        if (!stream.m_input_driven) {
+            stream.m_pending_pull_samples -= static_cast<size_t>(anchor_hop);
         }
         if (session->on_driver_thread()) {
             // The call's list for the batch runner. A call forms one chunk per free struct at
@@ -1767,9 +1804,9 @@ Core::Collect Core::collect_next(const std::shared_ptr<SessionElement>& session,
             chunk->m_dispatch_generation != generation) {
             continue;
         }
-        // A result is only placed while the receive rings can take it; unread output is never
-        // overwritten.
-        if (!stream.receive_rings_have_room()) { return Collect::NoRoom; }
+        // A result is only placed while the receive rings can take it, at its own window; unread
+        // output is never overwritten.
+        if (!stream.receive_rings_have_room(chunk->m_anchor_hop)) { return Collect::NoRoom; }
         // The non-real-time mode waits for every chunk without limit, as set_non_realtime()
         // promises, whatever the caller's deadline: an Explicit wait, which ends when no
         // inference thread is left and which RealtimeSanitizer checks (the host chose the mode).
@@ -1899,10 +1936,14 @@ size_t Core::get_num_loaded_models() {
 
 SessionElement::ThreadSafeStruct* Core::pre_process(const std::shared_ptr<SessionElement>& session,
                                                     const SessionElement::PlanTable& plans,
+                                                    int64_t anchor_hop,
                                                     size_t& unwoken) {
     HardStream& stream = session->hard_stream();
     for (size_t i = 0; i < session->m_struct_pool.size(); ++i) {
         if (session->m_struct_pool[i]->m_free.exchange(false)) {
+            // The window the chunk runs (D22): its anchor hop, and every Streamed slot's extent
+            // there, which its pre_process fills and its engine call reads.
+            session->shape_chunk(*session->m_struct_pool[i], anchor_hop);
             // The one load of the session's selection for this chunk, out of the table the
             // running entry holds its read lease on: the plan index is stamped on the struct
             // with the plan's slot and what it reports, and the hooks, the engine call and
@@ -2277,7 +2318,10 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
                               " found no free struct in the session's pool");
     }
     // The stamps pre_process() gives a chunk, without its pre_process and its time stamp: the
-    // chunk is no position of the stream.
+    // chunk is no position of the stream. Its window is the largest a call runs (D22): the
+    // plan's figure then bounds the time of every window the calls run (their estimate until the
+    // pass measures more than one length).
+    session->shape_chunk(*chunk, session->hard_stream().m_call_hops.m_largest);
     session->stamp_plan(*chunk, plan);
     chunk->m_completed_as_zeros = false;
     chunk->m_fills_after = 0;

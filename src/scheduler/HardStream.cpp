@@ -315,6 +315,7 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
                                                m_budget_ms,
                                                m_pickup_margin_ms);
     m_block_hops = latency_calculator.get_block_hops();
+    m_call_hops = capi::call_anchor_hops(session.m_derived, m_contract);
     m_input_driven = has_streamable_input();
     m_latency = latency_calculator.get_synced_output_latencies();
     // Twice the steady-state bound: a wait-free reset() leaves every in-flight
@@ -359,12 +360,13 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
     }
 
     // Send rings: one host block plus the adaptation leftover (LatencyCalculator).
-    // Receive rings: every inference slot's result plus the latency priming.
+    // Receive rings: every inference slot's result plus the latency priming, a result at the
+    // largest window a call runs.
     m_send_buffer_size = latency_calculator.get_send_buffer_sizes();
     m_receive_buffer_size.clear();
     m_receive_buffer_size.reserve(session.num_outputs());
     for (size_t i = 0; i < session.num_outputs(); ++i) {
-        size_t const postprocess_output_size = session.output_hop(i);
+        size_t const postprocess_output_size = session.output_hop_at(i, m_call_hops.m_largest);
         m_receive_buffer_size.push_back(
             postprocess_output_size > 0 ? num_chunks * postprocess_output_size + m_latency[i] : 0);
     }
@@ -475,7 +477,8 @@ void HardStream::owe_fills(size_t hops) {
 bool HardStream::place_pending_fills() {
     const SessionElement& session = m_session;
     while (m_pending_fills > 0) {
-        if (!receive_rings_have_room()) { return false; }
+        // A fill is one hop of the smallest anchor hop (drop_hop).
+        if (!receive_rings_have_room(m_call_hops.m_smallest)) { return false; }
         if (m_dropped_hops != nullptr) {
             m_dropped_hops->place();
         } else {
@@ -492,11 +495,11 @@ bool HardStream::place_pending_fills() {
     return true;
 }
 
-bool HardStream::receive_rings_have_room() {
+bool HardStream::receive_rings_have_room(int64_t anchor_hop) {
     const SessionElement& session = m_session;
     for (size_t i = 0; i < session.num_outputs(); ++i) {
-        size_t const hop = session.output_hop(i);
-        if (hop == 0) { continue; }  // Non-streamable outputs have no ring
+        if (session.output_hop(i) == 0) { continue; }  // Non-streamable outputs have no ring
+        size_t const hop = session.output_hop_at(i, anchor_hop);
         const RingBuffer& ring = receive_ring(i);
         if (ring.capacity() - ring.available(0) < hop) { return false; }
     }

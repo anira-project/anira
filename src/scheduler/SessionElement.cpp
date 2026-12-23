@@ -326,6 +326,57 @@ size_t SessionElement::output_hop(size_t slot) const noexcept {
     return static_cast<size_t>(m_derived.m_outputs[slot].m_hop);
 }
 
+namespace {
+
+/// The hop of a slot of `spec` under the anchor hop `anchor_hop` (SessionElement::input_hop_at).
+size_t hop_at(const capi::DerivedSpec& spec, int64_t anchor_hop) noexcept {
+    if (spec.m_follow_den <= 0) { return static_cast<size_t>(spec.m_hop); }
+    return static_cast<size_t>(anchor_hop / spec.m_follow_den * spec.m_follow_num);
+}
+
+}  // namespace
+
+size_t SessionElement::input_hop_at(size_t slot, int64_t anchor_hop) const noexcept {
+    return hop_at(m_derived.m_inputs[slot], anchor_hop);
+}
+
+size_t SessionElement::output_hop_at(size_t slot, int64_t anchor_hop) const noexcept {
+    return hop_at(m_derived.m_outputs[slot], anchor_hop);
+}
+
+std::optional<int64_t> SessionElement::input_anchor_elements(size_t slot,
+                                                             size_t elements) const noexcept {
+    const capi::DerivedSpec& spec = m_derived.m_inputs[slot];
+    if (spec.m_follow_den <= 0 || spec.m_follow_num <= 0) { return std::nullopt; }
+    // In two parts, the whole multiples of num and the rest, so that no product passes int64
+    // before the bound caps it.
+    const auto num = static_cast<uint64_t>(spec.m_follow_num);
+    const auto den = static_cast<uint64_t>(spec.m_follow_den);
+    const uint64_t whole = elements / num;
+    constexpr auto k_most = static_cast<uint64_t>(INT64_MAX);
+    if (whole >= k_most / den) { return INT64_MAX; }
+    const uint64_t covered = (whole * den) + ((elements % num) * den / num);
+    return static_cast<int64_t>(std::min(covered, k_most));
+}
+
+void SessionElement::shape_chunk(ThreadSafeStruct& chunk,
+                                 int64_t anchor_hop) const noexcept ANIRA_NONBLOCKING {
+    chunk.m_anchor_hop = anchor_hop;
+    if (m_hard_stream == nullptr || !m_hard_stream->m_call_hops.varies()) { return; }
+    // Where the calls vary every Streamed slot follows the anchor hop (capi::check_own_hops) on a
+    // dynamic Time axis (a flexible window), whose extent is the chunk's window.
+    const auto side = [anchor_hop](const std::vector<capi::DerivedSpec>& specs,
+                                   std::vector<anira_tensor>& tensors) noexcept {
+        for (size_t slot = 0; slot < specs.size() && slot < tensors.size(); ++slot) {
+            const capi::DerivedSpec& spec = specs[slot];
+            if (spec.m_follow_den <= 0 || !spec.m_time_axis.has_value()) { continue; }
+            tensors[slot].shape[*spec.m_time_axis] = capi::window_at_anchor_hop(spec, anchor_hop);
+        }
+    };
+    side(m_derived.m_inputs, chunk.m_input_tensors);
+    side(m_derived.m_outputs, chunk.m_output_tensors);
+}
+
 size_t SessionElement::input_channels(size_t slot) const noexcept {
     return static_cast<size_t>(m_derived.m_inputs[slot].m_channels);
 }
@@ -474,14 +525,31 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
         }
     }
     m_chunk_alignment = alignment;
+    // Every chunk holds the largest window a call runs (D22): where the calls vary in length, a
+    // Streamed slot's Time extent at the largest anchor hop a call can hold, which is also the
+    // template of the engines' load (model_of_row); else the extents as derived. A chunk is shaped
+    // for its own anchor hop where it is formed (shape_chunk).
+    const capi::CallAnchorHops calls =
+        m_hard_stream != nullptr ? m_hard_stream->m_call_hops : capi::CallAnchorHops{};
+    std::vector<capi::DerivedSpec> inputs = m_derived.m_inputs;
+    std::vector<capi::DerivedSpec> outputs = m_derived.m_outputs;
+    if (calls.varies()) {
+        for (std::vector<capi::DerivedSpec>* side : {&inputs, &outputs}) {
+            for (capi::DerivedSpec& spec : *side) {
+                if (spec.m_follow_den <= 0 || !spec.m_time_axis.has_value()) { continue; }
+                spec.m_dims[*spec.m_time_axis] = capi::window_at_anchor_hop(spec, calls.m_largest);
+            }
+        }
+    }
     for (size_t i = 0; i < m_num_structs; ++i) {
-        m_struct_pool.emplace_back(std::make_shared<ThreadSafeStruct>(m_derived.m_inputs,
-                                                                      m_derived.m_outputs,
+        m_struct_pool.emplace_back(std::make_shared<ThreadSafeStruct>(inputs,
+                                                                      outputs,
                                                                       input_state,
                                                                       output_state,
                                                                       host_chunk_storage(),
                                                                       alignment));
         m_struct_pool.back()->m_entry = static_cast<uint32_t>(i);
+        m_struct_pool.back()->m_anchor_hop = calls.m_largest;
     }
 
     // The first inference of the new session is the first of a new stream: the engine of each

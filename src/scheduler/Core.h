@@ -743,12 +743,16 @@ public:
      *
      * Signals to the inference system that new audio data is available for processing
      * by the specified session. This triggers the inference pipeline to begin
-     * processing the submitted data: an input-driven session (any streamable input)
-     * submits one inference per full hop of every streamable input; a generator
-     * session (no streamable input) submits one inference per hop of demanded
-     * reference-output samples (HardStream::m_pending_pull_samples). A session on the driver
-     * thread (inline or hybrid execution) runs the inferences of the chunks it formed behind
-     * the formation loop, on this thread, before the call collects (run_batch).
+     * processing the submitted data: the call forms the largest legal windows its anchor elements
+     * allow (D22, next_chunk_hop()), one chunk each, until fewer than the smallest legal anchor hop
+     * are left, which wait for the next call; the elements of an input-driven session (any
+     * streamable input) are what every streamable input ring holds, those of a generator session
+     * (no streamable input) the reference-output samples demanded
+     * (HardStream::m_pending_pull_samples). Where only one anchor hop is legal that is one chunk
+     * per full hop. Where no struct is free every hop of the smallest anchor hop the call made
+     * ready is dropped and filled under the miss policy. A session on the driver thread (inline
+     * or hybrid execution) runs the inferences of the chunks it formed behind the formation loop,
+     * on this thread, before the call collects (run_batch).
      *
      * @param session Shared pointer to the session that has new data available
      * @param plans The published plan table every chunk of this call is stamped from: the
@@ -1266,6 +1270,8 @@ private:
      *
      * @param session Shared pointer to the session to preprocess
      * @param plans The published plan table the chunk is stamped from (new_data_submitted's)
+     * @param anchor_hop The anchor hop the chunk runs (next_chunk_hop()), which shapes it
+     * (SessionElement::shape_chunk) ahead of its stamps and its pre_process
      * @param unwoken The jobs the call enqueued without a wake so far, which the chunk's job adds
      * to when it goes into the inference queue (enqueue_inference_or_drop): the call wakes the
      * threads asleep there once, for all of them, after its formation loop
@@ -1275,6 +1281,7 @@ private:
     static SessionElement::ThreadSafeStruct* pre_process(
         const std::shared_ptr<SessionElement>& session,
         const SessionElement::PlanTable& plans,
+        int64_t anchor_hop,
         size_t& unwoken);
 
     /**
@@ -1389,6 +1396,34 @@ private:
      * @return True if an inference can be pre-processed from the input rings
      */
     static bool inputs_ready(const std::shared_ptr<SessionElement>& session);
+
+    /**
+     * @brief The anchor elements every streamable input ring holds for the next chunks
+     *
+     * Of each streamable input slot, the elements of its fullest-behind channel in anchor
+     * elements (a slot that follows the anchor hop holds `n * den / num` of them for `n` of its
+     * own, rounded down); the fewest over the slots. A slot that keeps its own hop (which only a
+     * session whose calls run one anchor hop has) holds as many as it may (INT64_MAX) once it holds
+     * its hop, else none.
+     *
+     * @param session The input-driven session, on the driver thread
+     * @return The anchor elements, at most INT64_MAX
+     */
+    static int64_t ready_anchor_elements(const std::shared_ptr<SessionElement>& session);
+
+    /**
+     * @brief The anchor hop of the call's next chunk (D22), 0 when the call forms none
+     *
+     * The largest legal window the session's ready anchor elements allow
+     * (capi::CallAnchorHops::next_hop of the Hard stream's m_call_hops): an input-driven
+     * session's over what its input rings hold (ready_anchor_elements(); inputs_ready() where only
+     * one anchor hop is legal, the per-hop rule exactly), a generator's over the demand not yet
+     * covered (HardStream::m_pending_pull_samples). No allocation, no lock: the driver thread's.
+     *
+     * @param session The session, on the driver thread
+     * @return The anchor hop, or 0
+     */
+    static int64_t next_chunk_hop(const std::shared_ptr<SessionElement>& session);
 
     /**
      * @brief Returns structs left over from a wait-free reset to the free pool.

@@ -241,17 +241,42 @@ std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
 int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
 
 /// The anchor hops the calls of a Hard session can run (D22): the smallest legal one
-/// (Derived::m_anchor_hops) and the largest one a call can hold. Before a call fewer anchor
-/// elements than the smallest wait (each call runs every window its elements allow), and one call
-/// brings at most ceil(host_block_max) of them, so the largest is the largest legal anchor hop at
-/// or below the smallest - 1 + ceil(host_block_max). Both 0 for a model without anchor hops; the
-/// smallest twice without host blocks or where only one hop is legal.
+/// (Derived::m_anchor_hops), the step between two legal ones and the largest one a call can hold.
+/// Before a call fewer anchor elements than the smallest wait (each call runs every window its
+/// elements allow), and one call brings at most ceil(host_block_max) of them, so the largest is the
+/// largest legal anchor hop at or below the smallest - 1 + ceil(host_block_max). A derivation
+/// without anchor hops (a model without a Streamed anchor, or one a test built without the
+/// validator) runs the anchor's own hop, 0 for an anchor without a stream; the smallest twice, and
+/// no step, without host blocks or where only one hop is legal.
+///
+/// Each call runs the largest legal windows its elements allow (D22, the design document's window
+/// semantics): the anchor elements accumulate until the smallest legal anchor hop, and every window
+/// is then the largest legal one at or below what has accumulated, at most the largest a call
+/// holds (next_hop), one after the other over what remains, until fewer than the smallest are
+/// left. The three members are plain arithmetic over integers: no allocation, no lock, the driver
+/// thread's.
 struct CallAnchorHops {
     int64_t m_smallest = 0;
+    int64_t m_step = 0;  ///< between two legal anchor hops; 0 where the calls run one
     int64_t m_largest = 0;
 
     /// Whether the calls of the session may run windows of more than one length.
     bool varies() const noexcept { return m_largest > m_smallest; }
+
+    /// The anchor hop of the next window over `available` anchor elements: the largest legal one
+    /// at or below them, at most m_largest; 0 (no window) below m_smallest.
+    int64_t next_hop(int64_t available) const noexcept;
+
+    /// The windows the calls form one after the other over `available` anchor elements (next_hop
+    /// over what each leaves), counted up to `at_most`.
+    int64_t windows_over(int64_t available, int64_t at_most) const noexcept;
+
+    /// The most windows one call forms when it brings at most `brought` anchor elements beside the
+    /// fewer than m_smallest that may wait, whatever waits: a bound over every count windows_over
+    /// gives for at most m_smallest - 1 + `brought` elements. Several of the largest, one between,
+    /// and, where the step passes the smallest, the smallest ones a remainder below the step
+    /// still holds.
+    int64_t most_windows(int64_t brought) const noexcept;
 };
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept;
 
