@@ -2386,6 +2386,7 @@ PlanMeasurement measure_plan(anira::InferenceManager& manager,
                                 .m_hook_source = hook_source_of(key, /*reused=*/false),
                                 .m_figure = {.m_figure = manager.warm_up_plan(plan),
                                              .m_mode = hard.m_warmup,
+                                             .m_fixed_iterations = hard.m_warmup_iterations,
                                              .m_when = std::chrono::steady_clock::now()}};
     claim.publish(measurement.m_figure);
     return measurement;

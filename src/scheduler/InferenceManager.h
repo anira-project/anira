@@ -136,13 +136,14 @@ public:
     void set_budget(double budget_ms) noexcept;
 
     /**
-     * @brief One plan's warm-up pass through the prepared session (Core::warm_up_plan())
+     * @brief One plan's warm-up through the prepared session (Core::warm_up_plan()): one pass,
+     * or one per window length D34 measures where the calls vary in length
      *
      * Control thread, after prepare() and before any chunk of the session exists; a
-     * prepare() again clears what the pass left.
+     * prepare() again clears what the passes left.
      *
      * @param plan The plan's dense index
-     * @return What the pass measured
+     * @return What the passes measured, the points among it
      * @throws StatusError as Core::warm_up_plan()
      */
     WarmupFigure warm_up_plan(uint32_t plan);

@@ -577,12 +577,22 @@ public:
      * (the structs' outputs, the declared state, a stateful engine's state) is the caller's to
      * clear: prepare_session() again, which drains, bumps the generation and rebuilds the pool.
      *
+     * The window lengths (D34): every inference of a pass runs one window length, the chunk
+     * shaped for its anchor hop (SessionElement::shape_chunk). The pass runs the largest window a
+     * call runs (HardStream::m_call_hops) first, which primes an engine's memory for the largest
+     * (D33). Where the calls vary in length a pass at the smallest legal window follows, then one
+     * at the legal window nearest their middle (capi::CallAnchorHops::middle_hop; none where no
+     * legal window lies between), each under the contract's warm-up rule of its own. The figure is
+     * the largest window's pass's times, the inferences of every pass together and CAPPED where one
+     * pass did not settle; its points (WarmupFigure::m_points) are each pass's figure at the
+     * anchor's window, a session whose calls run one window that window as both ends.
+     *
      * Control thread, after prepare_session() and before any chunk of the session exists; the
      * session's plans have their prepared handles.
      *
      * @param session The session, prepared
      * @param plan The plan's index into the session's table
-     * @return What the pass measured
+     * @return What the passes measured
      * @throws StatusError ANIRA_ERROR_INVALID_STATE when no inference thread is inside its loop
      * (a context without a pool whose host threads do not run; on WebAssembly a pool whose Workers
      * have not started yet; never for a session on the driver thread), at once when every
@@ -1364,18 +1374,31 @@ private:
                                     SessionElement::ThreadSafeStruct& chunk) noexcept;
 
     /**
-     * @brief One inference of warm_up_plan(): a free struct stamped with the plan, submitted as
-     * pre_process() submits one, waited for and given back to the free pool; for a session on
-     * the driver thread run on the calling thread instead
+     * @brief One pass of warm_up_plan() at one window length: inferences of the plan at the
+     * anchor hop @p anchor_hop until the contract's warm-up stops (WarmupEstimator)
+     *
+     * @return What the pass measured; its points are the caller's to set
+     * @throws StatusError as warm_up_plan()
+     */
+    static WarmupFigure warm_up_window(const std::shared_ptr<SessionElement>& session,
+                                       uint32_t plan,
+                                       int64_t anchor_hop);
+
+    /**
+     * @brief One inference of warm_up_plan(): a free struct stamped with the plan and shaped for
+     * the anchor hop @p anchor_hop, submitted as pre_process() submits one, waited for and given
+     * back to the free pool; for a session on the driver thread run on the calling thread instead
      *
      * @param session The session, prepared, with no chunk in flight
      * @param plan The plan's index into the session's table
+     * @param anchor_hop The legal anchor hop the chunk runs (SessionElement::shape_chunk)
      * @return The job's times on its inference thread, in ns: the whole job, and the
      * processor's own call of each inference hook inside it
      * @throws StatusError as warm_up_plan() (no free struct: ANIRA_ERROR_INTERNAL)
      */
     static InferenceTimes warm_up_inference(const std::shared_ptr<SessionElement>& session,
-                                            uint32_t plan);
+                                            uint32_t plan,
+                                            int64_t anchor_hop);
 
     /**
      * @brief The engine call of run_inference(): the chunk's plan's prepared handle run on the

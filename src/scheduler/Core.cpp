@@ -2262,14 +2262,58 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
                           "set the warmup to ANIRA_WARMUP_NONE with an explicit budget)");
 #endif
     }
+    // The window lengths (D34): the largest a call runs first, which primes an engine's memory for
+    // the largest (D33); where the calls vary in length the smallest legal one and the legal one
+    // nearest their middle behind it. Each is the anchor's window at its anchor hop, the unit the
+    // estimate and the plan row count in.
+    const capi::CallAnchorHops& calls = session->hard_stream().m_call_hops;
+    const capi::Derived& derived = session->m_derived;
+    const std::vector<capi::DerivedSpec>& anchor_side =
+        derived.m_anchor_is_input ? derived.m_inputs : derived.m_outputs;
+    const capi::DerivedSpec* const anchor = derived.m_anchor_index < anchor_side.size()
+                                                ? &anchor_side[derived.m_anchor_index]
+                                                : nullptr;
+    const auto point_at = [anchor](int64_t anchor_hop, const WarmupFigure& pass) {
+        return MeasuredPoint{.m_window = anchor != nullptr
+                                             ? capi::window_at_anchor_hop(*anchor, anchor_hop)
+                                             : anchor_hop,
+                             .m_ms = pass.m_measured_ms};
+    };
+    WarmupFigure figure = warm_up_window(session, plan, calls.m_largest);
+    figure.m_points.m_high = point_at(calls.m_largest, figure);
+    figure.m_points.m_low = figure.m_points.m_high;
+    if (!calls.varies()) { return figure; }
+    // Every further pass adds its inferences to the figure's, and a pass that did not settle makes
+    // the figure's outcome CAPPED; the times stay the largest window's.
+    const auto add_pass = [&figure](const WarmupFigure& pass) {
+        figure.m_iterations += pass.m_iterations;
+        if (pass.m_outcome == ANIRA_WARMUP_OUTCOME_CAPPED) {
+            figure.m_outcome = ANIRA_WARMUP_OUTCOME_CAPPED;
+        }
+    };
+    const WarmupFigure smallest = warm_up_window(session, plan, calls.m_smallest);
+    add_pass(smallest);
+    figure.m_points.m_low = point_at(calls.m_smallest, smallest);
+    if (const int64_t middle = calls.middle_hop(); middle != 0) {
+        const WarmupFigure between = warm_up_window(session, plan, middle);
+        add_pass(between);
+        figure.m_points.m_mid = point_at(middle, between);
+    }
+    return figure;
+}
+
+WarmupFigure Core::warm_up_window(const std::shared_ptr<SessionElement>& session,
+                                  uint32_t plan,
+                                  int64_t anchor_hop) {
     const capi::HardContract& hard = session->hard_stream().m_contract;
     WarmupEstimator estimator(hard.m_warmup, hard.m_warmup_iterations, clock_step_ns());
-    while (!estimator.done()) { estimator.add(warm_up_inference(session, plan)); }
+    while (!estimator.done()) { estimator.add(warm_up_inference(session, plan, anchor_hop)); }
     return estimator.figure();
 }
 
 InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& session,
-                                       uint32_t plan) {
+                                       uint32_t plan,
+                                       int64_t anchor_hop) {
     std::shared_ptr<SessionElement::ThreadSafeStruct> chunk;
     for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& candidate :
          session->m_struct_pool) {
@@ -2285,10 +2329,8 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
                               " found no free struct in the session's pool");
     }
     // The stamps pre_process() gives a chunk, without its pre_process and its time stamp: the
-    // chunk is no position of the stream. Its window is the largest a call runs (D22): the
-    // plan's figure then bounds the time of every window the calls run (their estimate until the
-    // pass measures more than one length).
-    session->shape_chunk(*chunk, session->hard_stream().m_call_hops.m_largest);
+    // chunk is no position of the stream. Its window is the pass's length (warm_up_plan).
+    session->shape_chunk(*chunk, anchor_hop);
     session->stamp_plan(*chunk, plan);
     chunk->m_completed_as_zeros = false;
     chunk->m_fills_after = 0;
@@ -2383,10 +2425,10 @@ bool dead_key(const FigureKey& key) noexcept {
 }
 
 /// Whether a figure answers a warm-up: UNTIL_STABLE asks for one UNTIL_STABLE measured, FIXED n
-/// for one of UNTIL_STABLE or of FIXED m >= n.
+/// for one of UNTIL_STABLE or of FIXED m >= n (each pass of the figure ran m, whatever their sum).
 bool answers(const ModelFigure& figure, anira_warmup_mode mode, uint32_t iterations) {
     if (figure.m_mode == ANIRA_WARMUP_UNTIL_STABLE) { return true; }
-    return mode == ANIRA_WARMUP_FIXED && figure.m_figure.m_iterations >= iterations;
+    return mode == ANIRA_WARMUP_FIXED && figure.m_fixed_iterations >= iterations;
 }
 
 }  // namespace

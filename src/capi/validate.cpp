@@ -1338,6 +1338,14 @@ int64_t CallAnchorHops::most_windows(int64_t brought) const noexcept {
     return std::min(of_the_smallest, largest + rest_windows);
 }
 
+int64_t CallAnchorHops::middle_hop() const noexcept {
+    if (!varies() || m_step <= 0) { return 0; }
+    // m_largest is legal, so the range is a whole number of steps; the middle step of at least two.
+    const int64_t steps = (m_largest - m_smallest) / m_step;
+    if (steps < 2) { return 0; }
+    return m_smallest + (steps / 2 * m_step);
+}
+
 std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& model,
                                                     const Derived& derived) {
     for (const bool is_input : {true, false}) {

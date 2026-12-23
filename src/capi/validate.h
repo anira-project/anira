@@ -283,6 +283,11 @@ struct CallAnchorHops {
     /// still holds.
     int64_t most_windows(int64_t brought) const noexcept;
 
+    /// The legal anchor hop nearest the middle of m_smallest and m_largest (the lower of two
+    /// equally near), the middle length D34's warm-up measures; 0 where no legal anchor hop lies
+    /// strictly between the two (the calls run one or two lengths).
+    int64_t middle_hop() const noexcept;
+
     /// The Time axis (in the spec's order) of `derived` where its extent varies with the calls:
     /// they vary (varies()) and it is a Streamed tensor that follows the anchor hop, which is then
     /// a flexible window on a dynamic Time axis (every Streamed tensor follows where the calls

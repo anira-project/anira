@@ -237,15 +237,16 @@ public:
     /// form under m_contract): each call forms the largest legal windows its anchor elements allow
     /// (capi::CallAnchorHops::next_hop, Core::new_data_submitted), the smallest a hop that is
     /// dropped and filled (drop_hop, place_pending_fills), the largest the one the chunks are
-    /// built for and a warm-up pass times (SessionElement::prepare, Core::warm_up_inference). Set
-    /// by prepare(); read on the driver thread.
+    /// built for (SessionElement::prepare); the warm-up times the largest, and where they vary the
+    /// smallest and the middle too (D34, Core::warm_up_plan). Set by prepare(); read on the driver
+    /// thread.
     capi::CallAnchorHops m_call_hops;
 
     /// The inference time the next prepare() sizes the stream for, in ms (LatencyCalculator's
     /// T): the contract's explicit budget from the construction on; a 3.x handler sets it before
     /// each prepare (one clock step for its warm-up pass under a MEASURED budget, then the
-    /// slowest plan's figure). The contract keeps what the user set. Control thread only, while
-    /// no chunk of the session exists.
+    /// slowest plan's figure: the largest of its estimate over the windows the calls run, D34). The
+    /// contract keeps what the user set. Control thread only, while no chunk of the session exists.
     double m_budget_ms;
     /// The wait strategy of the pool when the session was created, the one m_pickup_margin_ms was
     /// taken for (Core::create_session, scheduler::InferenceThread::worst_pickup): the core's, or
