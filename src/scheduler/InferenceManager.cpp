@@ -67,8 +67,8 @@ bool InferenceManager::set_plan_if(uint32_t& expected, uint32_t plan) noexcept A
     return m_session->select_plan_if(expected, plan);
 }
 
-void InferenceManager::set_budget(double budget_ms) noexcept {
-    m_stream.m_budget_ms = budget_ms;
+void InferenceManager::set_budget(const TimeEstimate& budget) noexcept {
+    m_stream.m_budget = budget;
 }
 
 WarmupFigure InferenceManager::warm_up_plan(uint32_t plan) {

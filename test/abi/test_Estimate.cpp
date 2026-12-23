@@ -314,13 +314,16 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
             << "the worst window's time per hop period";
         expect_never_below(row, time);
     }
-    // The session is sized for the slowest plan's slowest window: the largest its estimate gives
-    // any window a call runs.
+    // The session is sized for every plan at each window (#330): its estimate covers each row's,
+    // and its peak is at least the slowest plan's slowest window.
+    const anira::TimeEstimate& session_budget =
+        anira_test::session_of(rig.m_handler)->hard_stream().m_budget;
     double slowest_ms = 0.0;
     for (const anira_plan_info& row : rows) {
         slowest_ms = std::max(slowest_ms, estimate_of(row).peak());
+        EXPECT_TRUE(session_budget.covers(estimate_of(row))) << "plan " << row.variant;
     }
-    EXPECT_EQ(anira_test::session_of(rig.m_handler)->hard_stream().m_budget_ms, slowest_ms);
+    EXPECT_GE(session_budget.peak(), slowest_ms);
     EXPECT_FALSE(estimate_of(rows[0]).is_curve()) << "linear: the line";
     EXPECT_TRUE(estimate_of(rows[1]).is_curve()) << "sublinear: the curve";
     EXPECT_FALSE(estimate_of(rows[2]).is_curve()) << "convex: the line";
@@ -629,7 +632,7 @@ TEST(AbiEstimate, TheCurvesPeakBetweenTheEndsSizesTheSessionAndTheWarnings) {
     const double peak_ms = estimate.peak();
     ASSERT_GT(peak_ms, measured.measured_high_ms * 1.05) << "the curve peaks between the ends";
     EXPECT_EQ(measured.budget_ms, measured.measured_high_ms);
-    EXPECT_EQ(anira_test::session_of(rig.m_handler)->hard_stream().m_budget_ms, peak_ms);
+    EXPECT_EQ(anira_test::session_of(rig.m_handler)->hard_stream().m_budget.peak(), peak_ms);
 
     // An explicit budget between the largest window's figure and the peak (the figure is
     // reused): the plan's slowest window is above it.
@@ -654,9 +657,11 @@ TEST(AbiEstimate, TheCurvesPeakBetweenTheEndsSizesTheSessionAndTheWarnings) {
                                             .c_str(),
                                         "native"),
               1U);
+    // The stream is sized at each window (#330): the add compares the estimates window by window.
     EXPECT_EQ(anira_test::count_records(collector,
-                                        ("needs " + std::string(peak.data()) +
-                                         " ms per inference, the stream is sized for")
+                                        ("needs more per inference than the stream is sized for "
+                                         "at some window (up to " +
+                                         std::string(peak.data()) + " ms")
                                             .c_str(),
                                         "native"),
               1U);

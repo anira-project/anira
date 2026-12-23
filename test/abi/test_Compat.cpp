@@ -2340,7 +2340,7 @@ TEST(AbiCompat, SmallerBuffersAreTheFinestStreamsSamples) {
         const anira::LatencyCalculator whole_latent_samples(session->m_derived,
                                                             from_one,
                                                             session->m_num_instances,
-                                                            stream.m_budget_ms,
+                                                            stream.m_budget,
                                                             stream.m_pickup_margin_ms);
         EXPECT_GT(shim.m_handler.get_latency(0),
                   whole_latent_samples.get_synced_output_latencies()[0])

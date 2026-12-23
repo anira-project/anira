@@ -448,6 +448,8 @@ void LatencyCalculator::windows_over_band(const capi::CallAnchorHops& calls,
                                           const BlockGrid& grid,
                                           int64_t low,
                                           int64_t high,
+                                          const TimeEstimate& periods,
+                                          const capi::Derived& derived,
                                           double pickup,
                                           WindowsWorstCase& worst) const {
     // The bands still to bound: a band whose bound does not keep up while its blocks might is
@@ -456,8 +458,14 @@ void LatencyCalculator::windows_over_band(const capi::CallAnchorHops& calls,
     while (!bands.empty()) {
         const auto [first, last] = bands.back();
         bands.pop_back();
+        // Every window a call of the band runs lies between the smallest and the largest its
+        // largest block's call can hold: the estimate's peak there bounds each one's time (D34).
+        const int64_t held = calls.held(elements_brought(last, grid.m_hop, calls.m_smallest));
+        const double kappa =
+            periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
+                         capi::anchor_window_at(derived, std::min(held, calls.m_largest)));
         const WindowsWorstCase band =
-            windows_worst_case(calls, first, last, grid.m_hop, m_kappa, pickup, m_beta, m_n);
+            windows_worst_case(calls, first, last, grid.m_hop, kappa, pickup, m_beta, m_n);
         if (!band.m_feasible && first < last) {
             const int64_t middle = ((first / grid.m_quantum) + (last / grid.m_quantum)) / 2;
             bands.emplace_back(first, middle * grid.m_quantum);
@@ -709,6 +717,13 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
                                      const capi::HardContract& hard,
                                      uint32_t num_instances,
                                      double budget_ms,
+                                     double pickup_ms)
+    : LatencyCalculator(derived, hard, num_instances, TimeEstimate::flat(budget_ms), pickup_ms) {}
+
+LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
+                                     const capi::HardContract& hard,
+                                     uint32_t num_instances,
+                                     const TimeEstimate& times,
                                      double pickup_ms) {
     // The hop of every tensor: its samples per inference, 0 for a tensor without a stream.
     m_input_sizes.reserve(derived.m_inputs.size());
@@ -749,7 +764,15 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     if (m_rho.m_numerator <= 0) {
         throw std::invalid_argument("contract: host_block_max is too small to represent.");
     }
-    m_kappa = hop_periods(derived, hard, budget_ms);
+    // The estimate in hop periods, every figure scaled as hop_periods() scales a time, and the
+    // anchor hops the calls run (D22): kappa is the one window's time where the calls run one, else
+    // the largest the estimate gives any window a call runs (D34).
+    const TimeEstimate periods = times.scaled(hard.m_host_rate, 1000.0 * reference_size);
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    m_calls_vary = calls.varies();
+    m_kappa = m_calls_vary ? periods.peak(capi::anchor_window_at(derived, calls.m_smallest),
+                                          capi::anchor_window_at(derived, calls.m_largest))
+                           : periods.at(capi::anchor_window_at(derived, calls.m_smallest));
     // The pickup delays a job's start, not its inference: it enters every batch's delay once and
     // leaves kappa, and with it the feasibility below, as the budget alone makes them.
     const double pickup = hop_periods(derived, hard, pickup_ms);
@@ -766,10 +789,8 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     // Calls that vary in length (D22): each runs the largest legal windows its elements allow,
     // sized by the bound of size_for_varying_windows() instead of the closed forms below, which
     // count one inference per hop.
-    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
-    m_calls_vary = calls.varies();
     if (m_calls_vary) {
-        size_for_varying_windows(calls, grid, pickup);
+        size_for_varying_windows(calls, grid, periods, derived, pickup);
     } else {
         size_for_one_hop(grid, pickup);
     }
@@ -796,6 +817,8 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
 
 void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& calls,
                                                  const BlockGrid& grid,
+                                                 const TimeEstimate& periods,
+                                                 const capi::Derived& derived,
                                                  double pickup) {
     // A block of j units brings ceil(j R / G) anchor elements (R the smallest anchor hop, the
     // reference stream's hop), so the leftover a call keeps (fewer than R) is counted on the units
@@ -815,7 +838,7 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
     // band.
     WindowsWorstCase worst;
     for_each_band(grid, [&](int64_t low, int64_t high) {
-        windows_over_band(calls, grid, low, high, pickup, worst);
+        windows_over_band(calls, grid, low, high, periods, derived, pickup, worst);
     });
     if (worst.m_delay > (k_max_grid_units - m_varying_units) / factor) {
         throw std::invalid_argument(

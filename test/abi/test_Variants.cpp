@@ -1428,7 +1428,7 @@ TEST(Variants, EveryPlanOfEveryVariantIsWarmedUp) {
     }
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.h());
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, slowest);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), slowest);
 }
 
 // ============================================================================================

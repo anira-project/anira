@@ -16,6 +16,7 @@
 #include "HardStream.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
+#include "TimeEstimate.h"
 #include "Warmup.h"
 
 /// The context config the 3.x constructor takes (its body is src/capi/handles.h).
@@ -125,15 +126,16 @@ public:
     void prepare(const CustomLatencies& custom_latencies = {}, const RingDtypes& ring_dtypes = {});
 
     /**
-     * @brief The inference time the next prepare() sizes the session for
+     * @brief The inference time at each window the next prepare() sizes the session for
      *
-     * The contract's explicit budget until it is set (HardStream::m_budget_ms): a handler
-     * sets it before each prepare, the provisional figure of its warm-up pass and then the
-     * pass's result. Control thread, while no chunk of the session exists.
+     * The contract's explicit budget for every window until it is set (HardStream::m_budget): a
+     * handler sets it before each prepare, the provisional figure of its warm-up pass and then
+     * the pass's result, the estimate covering every plan's (D34). Control thread, while no chunk
+     * of the session exists.
      *
-     * @param budget_ms The inference time in ms (LatencyCalculator's T)
+     * @param budget The inference time at each window in ms (LatencyCalculator's T)
      */
-    void set_budget(double budget_ms) noexcept;
+    void set_budget(const TimeEstimate& budget) noexcept;
 
     /**
      * @brief One plan's warm-up through the prepared session (Core::warm_up_plan()): one pass,

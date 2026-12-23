@@ -248,3 +248,50 @@ TEST(TimeEstimate, ScaledKeepsTheShape) {
     }
     EXPECT_EQ(TimeEstimate::flat(2.5).scaled(48000.0, 64000.0).at(1), 2.5 * 48000.0 / 64000.0);
 }
+
+// What a session of several plans is sized for (#330): one estimate at or above each plan's at
+// every legal window, whichever plan is slower where. The linear, the sublinear (a curve) and the
+// convex engines cross: each is the slowest somewhere, and the covering estimate lies at or above
+// all three everywhere, and covers each. A flat figure raises the ends; two flat figures are the
+// larger; an estimate over other windows (never one session's plans) is the larger peak.
+TEST(TimeEstimate, TheCoveringEstimateLiesAboveEveryPlansAtEveryWindow) {
+    const std::vector<TimeEstimate> plans{TimeEstimate::through(measured(linear)),
+                                          TimeEstimate::through(measured(sublinear)),
+                                          TimeEstimate::through(measured(convex))};
+    TimeEstimate covering;
+    for (const TimeEstimate& plan : plans) { covering = TimeEstimate::covering(covering, plan); }
+    EXPECT_TRUE(covering.is_curve()) << "the sublinear plan's bow";
+    for (const int64_t window : legal_windows()) {
+        for (const TimeEstimate& plan : plans) {
+            EXPECT_GE(covering.at(window), plan.at(window)) << "window " << window;
+        }
+    }
+    for (const TimeEstimate& plan : plans) {
+        EXPECT_TRUE(covering.covers(plan));
+        EXPECT_GE(covering.peak(), plan.peak());
+    }
+    EXPECT_FALSE(plans[2].covers(plans[0])) << "the linear plan is slower at the small windows";
+    EXPECT_TRUE(covering.covers(covering));
+    // One plan alone is its own estimate.
+    const TimeEstimate alone = TimeEstimate::covering(TimeEstimate{}, plans[1]);
+    for (const int64_t window : legal_windows()) {
+        EXPECT_EQ(alone.at(window), plans[1].at(window)) << "window " << window;
+    }
+    // A flat figure raises the ends: at or above the figure and the plan everywhere.
+    const TimeEstimate raised = TimeEstimate::covering(TimeEstimate::flat(1.0), plans[0]);
+    for (const int64_t window : legal_windows()) {
+        EXPECT_GE(raised.at(window), 1.0);
+        EXPECT_GE(raised.at(window), plans[0].at(window));
+    }
+    EXPECT_TRUE(raised.covers(TimeEstimate::flat(1.0)));
+    EXPECT_EQ(TimeEstimate::covering(TimeEstimate::flat(2.0), TimeEstimate::flat(3.0)).at(7), 3.0);
+    EXPECT_TRUE(TimeEstimate::flat(3.0).covers(TimeEstimate::flat(2.0)));
+    EXPECT_FALSE(TimeEstimate::flat(2.0).covers(TimeEstimate::flat(3.0)));
+    EXPECT_FALSE(TimeEstimate::flat(2.0).covers(plans[0])) << "its large windows take longer";
+    // Other windows: the larger peak, for every window.
+    const TimeEstimate other = TimeEstimate::through(
+        {.m_low = {.m_window = 32, .m_ms = 0.5}, .m_high = {.m_window = 128, .m_ms = 0.75}});
+    const TimeEstimate apart = TimeEstimate::covering(other, plans[0]);
+    EXPECT_EQ(apart.at(1), plans[0].peak());
+    EXPECT_FALSE(apart.spans_windows());
+}

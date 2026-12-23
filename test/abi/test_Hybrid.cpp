@@ -1579,7 +1579,7 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     const anira::LatencyCalculator calculator(session->m_derived,
                                               session->hard_stream().m_contract,
                                               k_parallel,
-                                              session->hard_stream().m_budget_ms,
+                                              session->hard_stream().m_budget,
                                               session->hard_stream().m_pickup_margin_ms);
     EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
               calculator.get_synced_output_latencies()[0]);
@@ -1588,14 +1588,14 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->hard_stream().m_contract,
                                                      k_parallel,
-                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_budget,
                                                      session->hard_stream().m_pickup_margin_ms),
               1)
         << "the second batch";
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->hard_stream().m_contract,
                                                      8,
-                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_budget,
                                                      session->hard_stream().m_pickup_margin_ms),
               0)
         << "one batch would fit the ratio's half";

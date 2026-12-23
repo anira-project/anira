@@ -2978,3 +2978,34 @@ TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
         }
     }
 }
+
+// The worker's latency where the calls vary in length reads each window's estimate (D34, #330):
+// a band of blocks is sized for the peak over the windows its calls hold, not the largest window's
+// time for every one. Windows of 64 to 4096 at 48 kHz on the line from 0.4 ms (64) to 40 ms
+// (4096), blocks of 64 to 4096: every window keeps up, and so does the session sized per window;
+// at the largest window's 40 ms for every window a call of 64 samples (one window of at most 127)
+// would not.
+TEST(LatencyCalculatorVarying, EachBandReadsTheWindowsItsCallsHold) {
+    const capi::Derived derived = varying_streams({.m_first = 64, .m_step = 1, .m_last = 4096});
+    capi::HardContract hard = hard_contract(4096.0, 48000.0, 1.0, 0.0);
+    hard.m_host_block_min = 64.0;
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    ASSERT_EQ(calls.m_largest, 4096);
+    const auto line = [](int64_t window) {
+        return 0.4 + (39.6 * static_cast<double>(window - 64) / 4032.0);
+    };
+    const TimeEstimate times = TimeEstimate::through(
+        {.m_low = {.m_window = calls.m_smallest, .m_ms = line(calls.m_smallest)},
+         .m_high = {.m_window = calls.m_largest, .m_ms = line(calls.m_largest)}});
+    const LatencyCalculator per_window(derived, hard, 1, times, 0.0);
+    const LatencyCalculator at_peak(derived, hard, 1, times.peak(), 0.0);
+    EXPECT_TRUE(per_window.is_feasible());
+    EXPECT_FALSE(at_peak.is_feasible()) << "a window of 64 at the largest window's 40 ms";
+    EXPECT_LE(per_window.get_synced_output_latencies()[0],
+              at_peak.get_synced_output_latencies()[0]);
+    // A flat estimate is its one figure for every window, as the figure itself.
+    const LatencyCalculator flat(derived, hard, 1, TimeEstimate::flat(1.0), 0.0);
+    const LatencyCalculator figure(derived, hard, 1, 1.0, 0.0);
+    EXPECT_EQ(flat.get_synced_output_latencies(), figure.get_synced_output_latencies());
+    EXPECT_EQ(flat.get_num_structs(), figure.get_num_structs());
+}

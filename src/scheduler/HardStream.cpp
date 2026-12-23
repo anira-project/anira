@@ -35,7 +35,7 @@ namespace anira {
 
 HardStream::HardStream(SessionElement& session, const capi::HardContract& contract)
     : m_contract(contract)
-    , m_budget_ms(contract.m_budget_ms)
+    , m_budget(TimeEstimate::flat(contract.m_budget_ms))
     // No blocks: a gated session's prepare reserves them for its struct pool through the
     // token (reserve_pending_dispatch), so enqueue_pending_dispatch() never allocates.
     , m_dispatch_pending(0)
@@ -308,12 +308,13 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
     const std::vector<long>& custom_latency = custom_latencies.m_outputs;
     // Latency and inference-slot count in closed form (see LatencyCalculator): the
     // buffer-adaptation delay of Rath & Geier, the inference-queue term and, over a block
-    // range, the worst case over every block of its grid (LatencyCalculator::block_grid). Host
-    // blocks that cannot size the session throw here, before any session state is touched.
+    // range, the worst case over every block of its grid (LatencyCalculator::block_grid) and every
+    // sequence of them. Host blocks that cannot size the session throw here, before any session
+    // state is touched.
     LatencyCalculator const latency_calculator(session.m_derived,
                                                m_contract,
                                                session.m_num_instances,
-                                               m_budget_ms,
+                                               m_budget,
                                                m_pickup_margin_ms);
     m_block_hops = latency_calculator.get_block_hops();
     m_call_hops = capi::call_anchor_hops(session.m_derived, m_contract);

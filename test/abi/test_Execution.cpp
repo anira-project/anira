@@ -937,17 +937,17 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             ASSERT_NE(session, nullptr);
             EXPECT_EQ(session->m_num_instances, stateful ? 1U : 2U);
             // The budget apart from the margin, in anira::Budget's whole nanoseconds.
-            EXPECT_NEAR(session->hard_stream().m_budget_ms, budget_ms, 1e-6);
+            EXPECT_NEAR(session->hard_stream().m_budget.peak(), budget_ms, 1e-6);
             EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, margin_ms);
             const anira::LatencyCalculator alone(session->m_derived,
                                                  session->hard_stream().m_contract,
                                                  session->m_num_instances,
-                                                 session->hard_stream().m_budget_ms,
+                                                 session->hard_stream().m_budget,
                                                  0.0);
             const anira::LatencyCalculator with_margin(session->m_derived,
                                                        session->hard_stream().m_contract,
                                                        session->m_num_instances,
-                                                       session->hard_stream().m_budget_ms,
+                                                       session->hard_stream().m_budget,
                                                        margin_ms);
             EXPECT_TRUE(with_margin.is_feasible());
             EXPECT_EQ(alone.get_synced_output_latencies()[0], k_block)

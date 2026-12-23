@@ -127,6 +127,49 @@ double TimeEstimate::largest_per_hop(const capi::CallAnchorHops& calls,
     return largest;
 }
 
+TimeEstimate TimeEstimate::covering(const TimeEstimate& first,
+                                    const TimeEstimate& second) noexcept {
+    const bool first_spans = first.spans_windows();
+    const bool second_spans = second.spans_windows();
+    if (!first_spans && !second_spans) {
+        return flat(std::max(first.m_points.m_high.m_ms, second.m_points.m_high.m_ms));
+    }
+    if (first_spans && second_spans &&
+        (first.m_points.m_low.m_window != second.m_points.m_low.m_window ||
+         first.m_points.m_high.m_window != second.m_points.m_high.m_window)) {
+        return flat(std::max(first.peak(), second.peak()));
+    }
+    // The windows of the one that spans them (both, where both do): the larger figure at each end,
+    // the line through them, and the larger bow. A flat estimate's figure is its value at both
+    // ends and its bow 0.
+    const TimeEstimate& spanning = first_spans ? first : second;
+    TimeEstimate covered = spanning;
+    MeasuredPoints& points = covered.m_points;
+    points.m_low.m_ms = std::max(first.at(points.m_low.m_window), second.at(points.m_low.m_window));
+    points.m_high.m_ms =
+        std::max(first.at(points.m_high.m_window), second.at(points.m_high.m_window));
+    points.m_mid.m_ms = std::max(first.at(points.m_mid.m_window), second.at(points.m_mid.m_window));
+    covered.m_slope = (points.m_high.m_ms - points.m_low.m_ms) /
+                      static_cast<double>(points.m_high.m_window - points.m_low.m_window);
+    covered.m_bow = std::max(first.m_bow, second.m_bow);
+    covered.m_middle_above_line = 0.0;
+    return covered;
+}
+
+bool TimeEstimate::covers(const TimeEstimate& other) const noexcept {
+    if (!other.spans_windows()) {
+        return other.m_points.m_high.m_ms <=
+               std::min(at(m_points.m_low.m_window), at(m_points.m_high.m_window));
+    }
+    if (!spans_windows()) { return other.peak() <= m_points.m_high.m_ms; }
+    if (other.m_points.m_low.m_window != m_points.m_low.m_window ||
+        other.m_points.m_high.m_window != m_points.m_high.m_window) {
+        return false;
+    }
+    return other.m_points.m_low.m_ms <= m_points.m_low.m_ms &&
+           other.m_points.m_high.m_ms <= m_points.m_high.m_ms && other.m_bow <= m_bow;
+}
+
 TimeEstimate TimeEstimate::scaled(double multiplier, double divisor) const noexcept {
     const auto scale = [multiplier, divisor](double figure) {
         return figure * multiplier / divisor;

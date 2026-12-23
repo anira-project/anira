@@ -186,6 +186,26 @@ public:
                       double pickup_ms);
 
     /**
+     * @brief The same at each window's own inference time: what a session whose calls vary in
+     * length (D22) is sized for
+     *
+     * @p times is the session's estimate of an inference at each window in ms (D34: under a
+     * MEASURED budget the covering estimate of its plans, TimeEstimate::covering; one figure for
+     * every window otherwise, which the other constructor takes). Where the calls run one window
+     * its value there is @f$T@f$; where they vary every figure reads each window's estimate: a band
+     * of blocks the peak over the windows its calls hold, a block sequence the windows' own times.
+     *
+     * @param times The inference time at each window in ms
+     * @see LatencyCalculator(const capi::Derived&, const capi::HardContract&, uint32_t, double,
+     * double) for the other parameters and the exceptions
+     */
+    LatencyCalculator(const capi::Derived& derived,
+                      const capi::HardContract& hard,
+                      uint32_t num_instances,
+                      const TimeEstimate& times,
+                      double pickup_ms);
+
+    /**
      * @brief The worst-case latency in hops, @f$\Lambda@f$ (fixed host block)
      *
      * @return Latency in hops, as a floating-point number
@@ -814,11 +834,11 @@ private:
      * (capi::CallAnchorHops::most_windows of the elements the band's largest block brings),
      * @f$w@f$ calls at most @f$\min(w r, \lceil w j / G \rceil)@f$ (each at least @f$R@f$), so the
      * @f$x@f$ windows from one to another span at least @f$g(x) = \max(\lceil x / r \rceil,
-     * \lfloor (x - 1) G / j \rfloor + 1) - 1@f$ calls. With every window's time the session's
-     * budget @f$\tau@f$ (in blocks of the band's smallest; under a MEASURED budget the largest the
-     * slowest plan's estimate gives any window a call runs, D34, so a safe bound for each window's
-     * own; each window's estimate in the bound is #228's) and the scheduler's model (n lanes, a
-     * pickup per lane start), a window is done at
+     * \lfloor (x - 1) G / j \rfloor + 1) - 1@f$ calls. With every window's time @f$\tau@f$ the
+     * largest the session's estimate gives a window a call of the band holds (in blocks of the
+     * band's smallest; D34: a safe bound for each window's own, the time of a queue of equal
+     * windows bounding one of shorter ones) and the scheduler's model (n lanes, a pickup per lane
+     * start), a window is done at
      * most @f$\delta = \max_m [(m + 1)\tau + \tau_\mu - g(mn + 1)]@f$ blocks after its call and
      * collected @f$D = \max(0, \lceil \delta - \beta \rceil)@f$ calls later (batch_delay()). By
      * then the host has popped @f$D@f$ blocks more than the call brought, and the call left fewer
@@ -841,12 +861,15 @@ private:
 
     /**
      * @brief windows_worst_case() over a band of the grid's blocks into `worst`, a band that does
-     * not keep up split in two until every block that keeps up is its own band's
+     * not keep up split in two until every block that keeps up is its own band's; each band's
+     * window time the peak of `periods` over the windows its largest block's call holds
      */
     void windows_over_band(const capi::CallAnchorHops& calls,
                            const BlockGrid& grid,
                            int64_t low,
                            int64_t high,
+                           const TimeEstimate& periods,
+                           const capi::Derived& derived,
                            double pickup,
                            WindowsWorstCase& worst) const;
 
@@ -858,12 +881,16 @@ private:
      *
      * @param calls The anchor hops the calls run
      * @param grid The contract's blocks (block_grid())
+     * @param periods The session's estimate in hop periods (D34)
+     * @param derived What the validator derived (the anchor's window at each hop)
      * @param pickup The pickup in hop periods, @f$\kappa_\mu@f$
      * @throws std::invalid_argument when the units @f$U = \mathrm{lcm}(G, R)@f$ or the latency
      * would pass @f$2^{48}@f$ per hop
      */
     void size_for_varying_windows(const capi::CallAnchorHops& calls,
                                   const BlockGrid& grid,
+                                  const TimeEstimate& periods,
+                                  const capi::Derived& derived,
                                   double pickup);
 
     /**
