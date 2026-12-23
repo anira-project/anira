@@ -26,8 +26,8 @@ set(ANIRA_TANH_LIB_REPOSITORY https://github.com/tanh-lab/tanh-lib.git)
 # thl::core::RealtimeConstraint and
 # ThreadOptions::m_realtime (tanh-lab/tanh-lib#158; AppleThreadPolicy::m_time_constraint since
 # v0.9.0), the Mach time-constraint policy a ThreadPriority::RealTime thread asks for on Apple
-# platforms, to which the realtime threads pass their values (InferenceThread::start). With v0.7.0 the absorbed core also compiles
-# src/core/History.cpp (thl::History, tanh-lab/tanh-lib#162) and src/core/ControlLoop.cpp
+# platforms, to which the realtime threads pass their values (InferenceThread::start). With
+# v0.7.0 the absorbed core also compiles src/core/History.cpp (thl::History, tanh-lab/tanh-lib#162) and src/core/ControlLoop.cpp
 # (thl::core::ControlLoop), which tanh_add_core_library lists and anira does not call, and
 # defines TANH_VERSION for src/core.cpp alone instead of on the target. Needed since v0.6.0
 # (tanh-lab/tanh-lib#101): thl::RCU's publication in two steps

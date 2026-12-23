@@ -439,11 +439,12 @@ struct anira_context_config {
     std::optional<anira_wait_strategy> m_realtime_idle_wait;
     std::optional<anira_wait_strategy> m_normal_idle_wait;
     /// The two groups' OS policies as set (anira_context_config_set_realtime_thread_policy,
-    /// anira_context_config_set_normal_thread_policy), AUTO fields unresolved: every field AUTO
-    /// when never set, which is also what a group set to ANIRA_THREADS_SHARED may hold
+    /// anira_context_config_set_normal_thread_policy), AUTO fields unresolved; empty = never set,
+    /// every field AUTO (ANIRA_THREAD_POLICY_INIT, which the getters answer). Kept apart from a
+    /// set one, as the idle waits are: a group set to ANIRA_THREADS_SHARED refuses a set policy
     /// (thread_groups_refusal). The core resolves them (capi::resolved_policy).
-    anira_thread_policy m_realtime_thread_policy = ANIRA_THREAD_POLICY_INIT;
-    anira_thread_policy m_normal_thread_policy = ANIRA_THREAD_POLICY_INIT;
+    std::optional<anira_thread_policy> m_realtime_thread_policy;
+    std::optional<anira_thread_policy> m_normal_thread_policy;
     anira_log_level m_log_level = ANIRA_LOG_WARNING;
     anira_log_drain m_log_drain = ANIRA_LOG_DRAIN_THREAD;
     uint32_t m_drain_interval_ms = 10;

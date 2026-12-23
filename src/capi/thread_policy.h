@@ -26,14 +26,19 @@ namespace anira::capi {
 /// startRealtimeThread and threaded IRQs, and above every thread that is not real-time (#250:
 /// it was 50, above most hosts' audio threads).
 inline constexpr int32_t k_default_fifo_priority = 4;
+#ifndef __EMSCRIPTEN__
+static_assert(k_default_fifo_priority == thl::core::LinuxThreadPolicy::k_default_fifo_priority,
+              "anira's realtime threads ask for tanh-lib's default SCHED_FIFO priority");
+#endif
+
+/// The longest Apple constraint and period anira takes, in milliseconds: what the kernel's
+/// 32-bit fields hold at the finest timebase (1 ns on Intel Macs); a longer one would be refused
+/// when a thread applies it (tanh-lib falls back to VeryHigh).
+inline constexpr double k_max_apple_time_ms = 4294.0;
 
 /// The fields every caller of anira_thread_policy fills, through apple_relative_priority: the
 /// least struct_size the setters and getters take (the Tier 2 rule).
 inline constexpr size_t k_thread_policy_head = offsetof(anira_thread_policy, reserved);
-
-/// Whether every field of a policy is AUTO: the policy a config holds when none was set, and
-/// the one a group set to ANIRA_THREADS_SHARED takes.
-bool is_auto(const anira_thread_policy& policy) noexcept;
 
 /// A group's level: the policy's, or the group's default for ANIRA_THREAD_PRIORITY_AUTO
 /// (REALTIME for the realtime threads, NORMAL for the normal threads). A value that names no
@@ -42,10 +47,11 @@ anira_thread_priority resolved_priority(const anira_thread_policy& policy,
                                         scheduler::ThreadGroup group) noexcept;
 
 /// The policy with its AUTO fields resolved for the group, what the group's threads apply:
-/// the level; on REALTIME the SCHED_FIFO priority (k_default_fifo_priority) and Apple's time
-/// constraint (anira's computation and constraint until #255 derives them from the prepared
-/// sessions); the nice stays ANIRA_NICE_AUTO, the level's own. Two configs whose resolved
-/// policies are equal run their threads alike (the mismatch check compares these).
+/// the level; the nice, the level's own (REALTIME's is its fallback's, VERY_HIGH's: -10); on
+/// REALTIME the SCHED_FIFO priority (k_default_fifo_priority) and Apple's time constraint
+/// (anira's computation and constraint until #255 derives them from the prepared sessions). Two
+/// configs whose resolved policies are equal run their threads alike (the mismatch check
+/// compares these).
 anira_thread_policy resolved_policy(const anira_thread_policy& policy,
                                     scheduler::ThreadGroup group) noexcept;
 
@@ -57,6 +63,13 @@ std::string differing_fields(const anira_thread_policy& first, const anira_threa
 /// level does not read. The text names the field with the group's setter prefix
 /// ("realtime_thread_policy.linux_fifo_priority").
 std::string thread_policy_refusal(const anira_thread_policy& policy, scheduler::ThreadGroup group);
+
+/// Why the two groups' policies cannot run together, or empty: the realtime threads' level not
+/// strictly above the normal threads', or on Linux their nice (REALTIME's fallback's) not strictly
+/// below the normal threads' (where SCHED_FIFO is refused, a nice at or above theirs would put the
+/// realtime threads level with or below them). Only for two groups with threads of their own.
+std::string thread_policies_order_refusal(const anira_thread_policy& realtime,
+                                          const anira_thread_policy& normal);
 
 /// The word of a level (the context file's "priority" and every message): "background", "low",
 /// "normal", "high", "very_high", "realtime"; "auto" for ANIRA_THREAD_PRIORITY_AUTO.

@@ -1167,13 +1167,16 @@ ANIRA_API void ANIRA_CALL anira_contract_destroy(anira_contract* contract) ANIRA
  * file refuse with ANIRA_ERROR_CONFIG, naming the field, the same on every platform: a
  * value out of its range, a field the level does not read (the REALTIME fields on
  * another level, apple_relative_priority on REALTIME), a realtime level not strictly
- * above the normal level (when both groups have threads of their own), and a policy that
- * is not all AUTO on a group set to ANIRA_THREADS_SHARED. Applied by each thread of the
- * group, anira's and a host thread anira_inference_thread_start starts; a loop on the
- * host's own thread keeps the host's scheduling. A level the system refuses is
- * tanh-lib's Warning, and the prepare's Info record names what the threads got. Without
- * effect on WebAssembly (a Wasm Worker has no OS priority). Tier 2, struct_size first,
- * read within it.
+ * above the normal level or a realtime nice not strictly below the normal nice (each
+ * level's own nice when AUTO; REALTIME's is its fallback's: where SCHED_FIFO is refused
+ * the realtime threads would otherwise run level with or below the normal threads),
+ * unless the config sets a group ANIRA_THREADS_SHARED, and a policy set on a group set
+ * to ANIRA_THREADS_SHARED, every field AUTO included, as an idle wait set there. Applied
+ * by each thread of the group, anira's and a host thread anira_inference_thread_start
+ * starts; a loop on the host's own thread keeps the host's scheduling. A level the
+ * system refuses is tanh-lib's Warning, and the prepare's Info record names what the
+ * threads got. Without effect on WebAssembly (a Wasm Worker has no OS priority). Tier 2,
+ * struct_size first, read within it.
  */
 typedef struct anira_thread_policy {
     uint32_t struct_size;  /**< sizeof(anira_thread_policy) of the caller's header. */
@@ -1200,13 +1203,13 @@ typedef struct anira_thread_policy {
      */
     double apple_computation_ms;
     /**
-     * Apple platforms, REALTIME only: the constraint, at least the computation; 0 for anira's,
-     * 15 ms.
+     * Apple platforms, REALTIME only: the constraint, at least the computation and at most 4294
+     * ms (what the kernel's fields hold); 0 for anira's, 15 ms.
      */
     double apple_constraint_ms;
     /**
-     * Apple platforms, REALTIME only: the period, 0 or more; 0, the default, is aperiodic (the
-     * threads serve every session, whatever its hop).
+     * Apple platforms, REALTIME only: the period, 0 to 4294 ms; 0, the default, is aperiodic
+     * (the threads serve every session, whatever its hop).
      */
     double apple_period_ms;
     /**
@@ -1339,7 +1342,8 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_normal_idle_wait(anir
  * it (the troubleshooting page's ordering rule). The setter checks nothing but the
  * record's size: anira_context_create refuses what anira_thread_policy says.
  * @param config The config.
- * @param policy The policy, read within its struct_size and copied; NULL for every field AUTO.
+ * @param policy The policy, read within its struct_size and copied; NULL unsets it (every field
+ *        AUTO, and nothing set for a SHARED group to refuse).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below
  *         the record's fields.
  * @par Thread contract
@@ -1356,7 +1360,8 @@ ANIRA_API anira_status ANIRA_CALL anira_context_config_set_realtime_thread_polic
  * where the normal threads are SHARED by their ANIRA_THREADS_AUTO (WebAssembly); refused
  * for a normal group set to ANIRA_THREADS_SHARED, as its idle wait is.
  * @param config The config.
- * @param policy The policy, read within its struct_size and copied; NULL for every field AUTO.
+ * @param policy The policy, read within its struct_size and copied; NULL unsets it (every field
+ *        AUTO, and nothing set for a SHARED group to refuse).
  * @return ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size below
  *         the record's fields.
  * @par Thread contract

@@ -65,14 +65,23 @@ bool valid_priority(uint32_t priority) noexcept {
     return priority <= ANIRA_THREAD_PRIORITY_REALTIME;
 }
 
-}  // namespace
-
-bool is_auto(const anira_thread_policy& policy) noexcept {
-    return policy.priority == ANIRA_THREAD_PRIORITY_AUTO && policy.linux_fifo_priority == 0 &&
-           policy.linux_nice == ANIRA_NICE_AUTO && policy.apple_computation_ms == 0.0 &&
-           policy.apple_constraint_ms == 0.0 && policy.apple_period_ms == 0.0 &&
-           policy.apple_relative_priority == 0;
+/// A level's own nice on Linux and Android, tanh-lib's ladder: REALTIME's is its fallback's
+/// (VERY_HIGH), BACKGROUND's its fallback's where SCHED_IDLE is refused.
+int32_t level_nice(anira_thread_priority level) noexcept {
+    switch (level) {
+        case ANIRA_THREAD_PRIORITY_REALTIME:
+        case ANIRA_THREAD_PRIORITY_VERY_HIGH: return -10;
+        case ANIRA_THREAD_PRIORITY_HIGH: return -5;
+        case ANIRA_THREAD_PRIORITY_LOW: return 10;
+        case ANIRA_THREAD_PRIORITY_BACKGROUND: return 19;
+        case ANIRA_THREAD_PRIORITY_AUTO:
+        case ANIRA_THREAD_PRIORITY_NORMAL:
+        case ANIRA_THREAD_PRIORITY_FORCE32: break;
+    }
+    return 0;
 }
+
+}  // namespace
 
 anira_thread_priority resolved_priority(const anira_thread_policy& policy,
                                         scheduler::ThreadGroup group) noexcept {
@@ -89,6 +98,9 @@ anira_thread_policy resolved_policy(const anira_thread_policy& policy,
     resolved.struct_size = sizeof(anira_thread_policy);
     resolved.priority = resolved_priority(policy, group);
     resolved.reserved = 0;
+    if (resolved.linux_nice == ANIRA_NICE_AUTO) {
+        resolved.linux_nice = level_nice(static_cast<anira_thread_priority>(resolved.priority));
+    }
     if (resolved.priority == ANIRA_THREAD_PRIORITY_REALTIME) {
         if (resolved.linux_fifo_priority == 0) {
             resolved.linux_fifo_priority = k_default_fifo_priority;
@@ -166,6 +178,13 @@ std::string thread_policy_refusal(const anira_thread_policy& policy, scheduler::
             return refusal;
         }
     }
+    for (const auto& [field, value] : {std::pair{"apple_constraint_ms", policy.apple_constraint_ms},
+                                       std::pair{"apple_period_ms", policy.apple_period_ms}}) {
+        if (value > k_max_apple_time_ms) {
+            return name + "." + field + " " + number(value) + " ms is above " +
+                   number(k_max_apple_time_ms) + " ms, the longest the kernel's fields hold";
+        }
+    }
     if (policy.apple_computation_ms != 0.0 &&
         (policy.apple_computation_ms < k_min_computation_ms ||
          policy.apple_computation_ms > k_max_computation_ms)) {
@@ -192,6 +211,31 @@ std::string thread_policy_refusal(const anira_thread_policy& policy, scheduler::
     if (policy.apple_relative_priority != 0 && realtime) {
         return name + ".apple_relative_priority " + std::to_string(policy.apple_relative_priority) +
                " is read by the levels below realtime only";
+    }
+    return {};
+}
+
+std::string thread_policies_order_refusal(const anira_thread_policy& realtime,
+                                          const anira_thread_policy& normal) {
+    const anira_thread_policy realtime_resolved =
+        resolved_policy(realtime, scheduler::ThreadGroup::Realtime);
+    const anira_thread_policy normal_resolved =
+        resolved_policy(normal, scheduler::ThreadGroup::Normal);
+    const auto realtime_level = static_cast<anira_thread_priority>(realtime_resolved.priority);
+    const auto normal_level = static_cast<anira_thread_priority>(normal_resolved.priority);
+    if (realtime_level <= normal_level) {
+        return std::string("realtime_thread_policy.priority ") + priority_word(realtime_level) +
+               " is not above normal_thread_policy.priority " + priority_word(normal_level) +
+               ": the realtime threads' level must stay strictly above the normal threads' "
+               "(auto is realtime and normal)";
+    }
+    if (realtime_resolved.linux_nice >= normal_resolved.linux_nice) {
+        return "realtime_thread_policy.linux_nice " + std::to_string(realtime_resolved.linux_nice) +
+               " is not below normal_thread_policy.linux_nice " +
+               std::to_string(normal_resolved.linux_nice) +
+               ": on Linux the realtime threads' nice (realtime's is its fallback's, where "
+               "SCHED_FIFO is refused) must stay below the normal threads' (auto is the level's "
+               "own: very_high and realtime -10, high -5, normal 0, low 10, background 19)";
     }
     return {};
 }

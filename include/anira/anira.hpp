@@ -2070,7 +2070,8 @@ private:
  *
  * ContextConfig::realtime_thread_policy and normal_thread_policy take it; the Context refuses
  * (ANIRA_ERROR_CONFIG, naming the field) a value out of its range, a field the level does not
- * read, a realtime level not strictly above the normal level and a policy on a group set to
+ * read, the realtime threads not strictly above the normal threads (their level, and their nice:
+ * each level's own when left empty, REALTIME's its fallback's) and a policy set on a group set to
  * ANIRA_THREADS_SHARED, the same on every platform. AUTO gives the realtime threads REALTIME
  * (SCHED_FIFO 4 on Linux, VERY_HIGH at nice -10 where refused; Apple's time-constraint policy at
  * 7.5 ms within 15 ms) and the normal threads NORMAL. Without effect on WebAssembly.
@@ -2085,8 +2086,9 @@ struct ThreadPolicy {
     /// fallback's); empty for the level's own.
     std::optional<int32_t> linux_nice;
     /// Apple platforms, REALTIME only: the time-constraint policy's computation (0.05 to 50 ms),
-    /// constraint (at least the computation) and period (0, aperiodic); 0 for anira's values,
-    /// 7.5 ms within 15 ms. An expert setting: it holds for every session the group runs.
+    /// constraint (from the computation to 4294 ms) and period (0, aperiodic, to 4294 ms); 0 for
+    /// anira's values, 7.5 ms within 15 ms. An expert setting: it holds for every session the group
+    /// runs.
     double apple_computation_ms = 0;
     double apple_constraint_ms = 0;
     double apple_period_ms = 0;

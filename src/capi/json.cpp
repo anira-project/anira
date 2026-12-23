@@ -1589,10 +1589,13 @@ Json model_to_json(const anira_model_config& cfg) {
     return root;
 }
 
-// A thread group's policy, the fields set alone (every field AUTO writes no key), so the file
-// reads back as the config it came from.
-void write_thread_policy(Json& root, const char* key, const anira_thread_policy& policy) {
-    if (anira::capi::is_auto(policy)) { return; }
+// A thread group's policy, set or not: a policy never set writes no key, a set one its fields
+// set alone (one of every field AUTO, {}), so the file reads back as the config it came from.
+void write_thread_policy(Json& root,
+                         const char* key,
+                         const std::optional<anira_thread_policy>& set) {
+    if (!set.has_value()) { return; }
+    const anira_thread_policy& policy = *set;
     Json node = Json::object();
     if (policy.priority != ANIRA_THREAD_PRIORITY_AUTO) {
         node["priority"] =

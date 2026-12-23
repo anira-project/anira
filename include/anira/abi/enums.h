@@ -904,8 +904,9 @@ typedef enum anira_wait_strategy {
 /**
  * @brief A thread group's portable OS level (anira_thread_policy.priority), tanh-lib's ladder:
  * what each level sets on Linux and Android, on Apple platforms and on Windows is the
- * troubleshooting page's table. The levels are ordered from BACKGROUND up to REALTIME;
- * the realtime group's level stays strictly above the normal group's.
+ * table of the context guide's "How the inference threads are scheduled". The levels are
+ * ordered from BACKGROUND up to REALTIME; the realtime group's level stays strictly
+ * above the normal group's.
  */
 #ifdef __cplusplus
 typedef enum anira_thread_priority : int32_t {

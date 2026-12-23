@@ -221,8 +221,9 @@ public:
      * @brief What the thread of start() got: thl::core::Thread::current_state(), read on the
      * thread once it applied policy(), before it entered run_loop().
      *
-     * Read it only while is_in_loop() or has_exited() answers true: the loop's entry publishes
-     * it (start() returns once the thread is inside its loop). A default state before.
+     * Read it on the thread that called start(), after start() returned true: the write
+     * happens before the loop's entry (m_in_loop, release), which start() waits for, or before the
+     * thread's end, which it also observes. A default state before.
      */
     const thl::core::ThreadState& granted() const noexcept { return m_granted; }
 #endif

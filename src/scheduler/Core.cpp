@@ -50,6 +50,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#include <sched.h>  // the policies a thread's read-back names (granted_as_asked)
+#endif
+
 #ifndef __EMSCRIPTEN__
 #include <tanh/core/threading/Thread.h>  // what a group's threads got, logged at their start
 #endif
@@ -631,28 +635,46 @@ anira_wait_strategy idle_wait_of(const anira_context_config& config,
 anira_thread_policy thread_policy_of(const anira_context_config& shape,
                                      scheduler::ThreadGroup group) noexcept {
     const scheduler::ThreadGroup serving = serving_group(shape, group);
-    return capi::resolved_policy(serving == scheduler::ThreadGroup::Realtime
-                                     ? shape.m_realtime_thread_policy
-                                     : shape.m_normal_thread_policy,
-                                 serving);
+    const std::optional<anira_thread_policy>& set = serving == scheduler::ThreadGroup::Realtime
+                                                        ? shape.m_realtime_thread_policy
+                                                        : shape.m_normal_thread_policy;
+    return capi::resolved_policy(set.value_or(ANIRA_THREAD_POLICY_INIT), serving);
 }
 
 #ifndef __EMSCRIPTEN__
+/// Whether a thread got the policy it asked for: its level, and on Linux and Android its
+/// SCHED_FIFO priority, or its nice where it is no real-time thread (tanh-lib keeps the inherited
+/// nice it may not lower, whose band may be the level's own).
+bool granted_as_asked(const thl::core::ThreadState& state,
+                      const thl::core::ThreadPolicy& asked) noexcept {
+    if (state.m_priority != asked.m_priority) { return false; }
+#if defined(__linux__)
+    const thl::core::LinuxThreadState& linux_state = state.m_linux;
+    if (linux_state.m_policy == SCHED_FIFO || linux_state.m_policy == SCHED_RR) {
+        return linux_state.m_fifo_priority == asked.m_linux.m_fifo_priority;
+    }
+    if (linux_state.m_policy == SCHED_IDLE) { return true; }
+    return !asked.m_linux.m_nice.has_value() || linux_state.m_nice == *asked.m_linux.m_nice;
+#else
+    return true;
+#endif
+}
+
 /// The Info record of what a group's threads got once they applied their policy (one per group
 /// and start, the prepare's), and the level they asked for when the system refused it.
 void log_threads_granted(scheduler::ThreadGroup group,
-                         const std::vector<const scheduler::InferenceThread*>& started) {
+                         const std::vector<const scheduler::InferenceThread*>& started,
+                         const std::optional<anira_thread_policy>& set) {
     if (started.empty()) { return; }
-    // What each thread read back once it applied its policy, the distinct states with their
-    // counts (the threads of a group apply one policy, so normally one state).
+    // What each thread read back once it applied its policy (granted(), read after its start()
+    // returned on this thread), the distinct states with their counts (the threads of a group
+    // apply one policy, so normally one state).
     std::vector<std::pair<std::string, size_t>> states;
     bool refused = false;
     const thl::core::ThreadPolicy asked = capi::to_thread_policy(started.front()->policy());
     for (const scheduler::InferenceThread* thread : started) {
-        // granted() is published by the loop's entry (start() waits for it).
-        if (!thread->is_in_loop() && !thread->has_exited()) { continue; }
         const thl::core::ThreadState& state = thread->granted();
-        refused = refused || state.m_priority != asked.m_priority;
+        refused = refused || !granted_as_asked(state, asked);
         const std::string text = thl::core::to_string(state);
         const auto known = std::ranges::find_if(
             states,
@@ -668,15 +690,21 @@ void log_threads_granted(scheduler::ThreadGroup group,
         got += got.empty() ? "" : ", ";
         got += states.size() == 1 ? text : std::to_string(count) + " at " + text;
     }
-    ANIRA_LOG_INFO(log_group::k_scheduler,
-                   "%s threads: %zu started at %s, under the policy %s%s",
-                   group_word(group),
-                   started.size(),
-                   got.empty() ? "(not read back)" : got.c_str(),
-                   thl::core::to_string(asked).c_str(),
-                   refused ? "; the system refused the level asked for (on Linux and Android the "
-                             "user's rtprio and nice rights: the troubleshooting page)"
-                           : "");
+    // A time constraint the context set rather than anira's default (#255 derives it later).
+    const bool apple_set =
+        set.has_value() && (set->apple_computation_ms != 0.0 || set->apple_constraint_ms != 0.0 ||
+                            set->apple_period_ms != 0.0);
+    ANIRA_LOG_INFO(
+        log_group::k_scheduler,
+        "%s threads: %zu started at %s, under the policy %s%s%s",
+        group_word(group),
+        started.size(),
+        got.c_str(),
+        thl::core::to_string(asked).c_str(),
+        apple_set ? "; Apple's time constraint is the context's, not anira's default" : "",
+        refused ? "; the system did not grant the policy asked for (on Linux and "
+                  "Android the user's rtprio and nice rights: the troubleshooting page)"
+                : "");
 }
 #endif
 
@@ -1102,7 +1130,8 @@ void Core::apply_or_compare_config_locked(State& state,
                                   wait_word(idle_wait_of(context_config, group)),
                                   group_word(group));
             }
-            // The policies compare resolved: an AUTO field and the value it stands for are one.
+            // The policies compare resolved (capi::resolved_policy): an AUTO field and the value
+            // it stands for, the level's nice included, are one.
             if (const std::string fields =
                     capi::differing_fields(thread_policy_of(state.m_core_config, group),
                                            thread_policy_of(context_config, group));
@@ -2793,7 +2822,11 @@ void Core::start_groups_locked(State& state) {
 #ifndef __EMSCRIPTEN__
     for (const scheduler::ThreadGroup group :
          {scheduler::ThreadGroup::Realtime, scheduler::ThreadGroup::Normal}) {
-        log_threads_granted(group, starting.at(index_of(group)));
+        log_threads_granted(group,
+                            starting.at(index_of(group)),
+                            group == scheduler::ThreadGroup::Realtime
+                                ? state.m_core_config.m_realtime_thread_policy
+                                : state.m_core_config.m_normal_thread_policy);
     }
 #else
     static_cast<void>(starting);  // a Wasm Worker has no OS priority: nothing to report

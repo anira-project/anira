@@ -2274,8 +2274,8 @@ export class AniraBindings {
    * anira_thread_policy says.
    *
    * @param config The config.
-   * @param policy The policy, read within its struct_size and copied; NULL for every
-   *   field AUTO.
+   * @param policy The policy, read within its struct_size and copied; NULL unsets it
+   *   (every field AUTO, and nothing set for a SHARED group to refuse).
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size
    *   below the record's fields. A failed status throws an AniraError.
    * Thread: [main-thread]
@@ -2300,8 +2300,8 @@ export class AniraBindings {
    * refused for a normal group set to ANIRA_THREADS_SHARED, as its idle wait is.
    *
    * @param config The config.
-   * @param policy The policy, read within its struct_size and copied; NULL for every
-   *   field AUTO.
+   * @param policy The policy, read within its struct_size and copied; NULL unsets it
+   *   (every field AUTO, and nothing set for a SHARED group to refuse).
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size
    *   below the record's fields. A failed status throws an AniraError.
    * Thread: [main-thread]
