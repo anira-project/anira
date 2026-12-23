@@ -457,7 +457,7 @@ carry what the model makes at its input's extents is ``ANIRA_ERROR_ENGINE`` and 
 past the output. ExecuTorch runs at or below the bound its export planned (a template above it is
 ``ANIRA_ERROR_CONFIG``); TensorFlow Lite refuses a record whose calls vary in length over a model
 with variable tensors (``ANIRA_ERROR_NOT_SUPPORTED``), whose state it zeroes whenever it plans a
-new length.
+new length; state a model keeps in resource variables carries across a change of length.
 ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and
 where a call runs. Wherever the engine appears, the
