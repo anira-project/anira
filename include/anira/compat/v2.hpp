@@ -336,12 +336,9 @@ struct ContextConfig {
     /// reads the platform's, Blocking natively.
     /// @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} on an empty handle.
     explicit ContextConfig(const anira::ContextConfig& loaded) {
-        uint32_t num_threads = 0;
-        anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF;
-        anira::detail::check(anira_context_config_realtime_threads(loaded.native(), &num_threads),
-                             "anira_context_config_realtime_threads");
-        anira::detail::check(anira_context_config_realtime_idle_wait(loaded.native(), &wait),
-                             "anira_context_config_realtime_idle_wait");
+        // A NULL handle answers 0 and FORCE32 here, and the log's read below throws for it.
+        const uint32_t num_threads = anira_context_config_realtime_threads(loaded.native());
+        const anira_wait_strategy wait = anira_context_config_realtime_idle_wait(loaded.native());
         anira_log_desc log = ANIRA_LOG_DESC_INIT;
         anira::detail::check(anira_context_config_log(loaded.native(), &log),
                              "anira_context_config_log");

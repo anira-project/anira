@@ -19,6 +19,7 @@
 #include "capi/handles.h"  // IWYU pragma: keep - the body of anira_context_config
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
+#include "scheduler/ThreadGroup.h"
 #include "utils/Logger.h"
 
 using namespace anira;
@@ -106,7 +107,7 @@ TEST_F(ContextConfigMismatchTest, TheCoreClampsAQueueCapacityOutsideItsRange) {
         config.m_log_level = ANIRA_LOG_DEBUG;
         config.m_log_drain = ANIRA_LOG_DRAIN_MANUAL;
         config.m_queue_capacity = c.m_requested;
-        Core::register_context(config);
+        const scheduler::GroupSizes counts = Core::register_context(config);
         const thl::Logger::rt::Queue* queue =
             anira::detail::rt_log_queue_slot().load(std::memory_order_acquire);
         ASSERT_NE(queue, nullptr);
@@ -117,7 +118,7 @@ TEST_F(ContextConfigMismatchTest, TheCoreClampsAQueueCapacityOutsideItsRange) {
             EXPECT_FALSE(collector.has("is outside [64, 65536]", "native"))
                 << "a capacity inside the range is not reported";
         }
-        Core::unregister_context(config);
+        Core::unregister_context(counts);
     }
     EXPECT_TRUE(Core::release_core_if_idle());
 }

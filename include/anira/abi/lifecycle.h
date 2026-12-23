@@ -61,10 +61,11 @@ typedef struct anira_init_info {
      */
     uint32_t realtime_threads;
     /**
-     * The normal threads likewise (anira_num_normal_threads; in an engine's query, the count
-     * the context asks for): 0 when the group runs no work of this prepare (it starts with the
-     * first handler whose work it runs: NORMAL work, or REALTIME work under a realtime
-     * ANIRA_THREADS_SHARED), is ANIRA_THREADS_SHARED or its threads are the host's.
+     * The normal threads likewise, what anira_num_normal_threads answers once the prepare is
+     * done (in an engine's query, the count the context asks for): 0 until a handler whose work
+     * they run is prepared (NORMAL work, or REALTIME work under a realtime
+     * ANIRA_THREADS_SHARED), and when the group is ANIRA_THREADS_SHARED or its threads are the
+     * host's.
      */
     uint32_t normal_threads;
     /**

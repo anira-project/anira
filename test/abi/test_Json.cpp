@@ -631,14 +631,9 @@ TEST(AbiJsonContext, TheThreadGroupsRoundTrip) {
     anira_error err = ANIRA_ERROR_INIT;
     ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
         << err.message;
-    uint32_t count = 0;
-    anira_wait_strategy wait = ANIRA_WAIT_STRATEGY_FORCE32;
-    EXPECT_EQ(anira_context_config_realtime_threads(config, &count), ANIRA_OK);
-    EXPECT_EQ(count, ANIRA_THREADS_SHARED);
-    EXPECT_EQ(anira_context_config_normal_threads(config, &count), ANIRA_OK);
-    EXPECT_EQ(count, 4U);
-    EXPECT_EQ(anira_context_config_normal_idle_wait(config, &wait), ANIRA_OK);
-    EXPECT_EQ(wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(anira_context_config_realtime_threads(config), ANIRA_THREADS_SHARED);
+    EXPECT_EQ(anira_context_config_normal_threads(config), 4U);
+    EXPECT_EQ(anira_context_config_normal_idle_wait(config), ANIRA_WAIT_SPIN_BACKOFF);
     anira_context_config_destroy(config);
 }
 

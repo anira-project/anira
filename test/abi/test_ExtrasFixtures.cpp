@@ -35,8 +35,8 @@
 #include "capi/words.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
-#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 
 namespace {
 

@@ -363,8 +363,9 @@ ANIRA_API anira_status ANIRA_CALL anira_em_context_config_set_worker_module(anir
                                                                             anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief The inference threads inside their loops now, the pool's and the user-driven ones
- * alike. A Wasm Worker anira starts enters its loop asynchronously, once the browser has
+ * @brief The inference threads inside their loops now, the thread groups' and the user-driven
+ * ones alike (a user-driven thread that takes none of the queue's work is not counted).
+ * A Wasm Worker anira starts enters its loop asynchronously, once the browser has
  * started it (the main thread must yield to its event loop first) and its worker module
  * is imported and booted: a host that waits for the inferences of a prepared handler on
  * the main thread (an offline render, anira_handler_process_wait) first waits, yielding,

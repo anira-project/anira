@@ -16,8 +16,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <system_error>
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+#endif
 #include <thread>
 #include <utility>
 #include <vector>
@@ -213,18 +220,58 @@ anira_inference_thread* host_thread(const anira_test::Context& context, uint32_t
 }
 
 #if defined(__linux__)
-/// The threads of this process named `name` (/proc/self/task/<tid>/comm); a thread that leaves
-/// while the directory is read is not counted.
-size_t threads_named(const std::string& name) {
-    size_t count = 0;
+/// A thread's scheduling as /proc/self/task/<tid>/stat reports it.
+struct TaskClass {
+    int m_policy = -1;  ///< SCHED_OTHER, SCHED_FIFO, ... (field 41)
+    int m_nice = 0;     ///< field 19
+};
+
+/// The scheduling of the task whose directory is `task` (std::nullopt once it left).
+std::optional<TaskClass> class_of_task(const std::filesystem::path& task) {
+    std::ifstream stat(task / "stat");
+    std::string text;
+    if (!std::getline(stat, text)) { return std::nullopt; }
+    // The name in field 2 sits in parentheses and may hold spaces: the fields after the last ')'
+    // start with field 3.
+    std::istringstream rest(text.substr(text.rfind(')') + 2));
+    std::vector<std::string> fields{std::istream_iterator<std::string>(rest), {}};
+    if (fields.size() < 39) { return std::nullopt; }
+    return TaskClass{.m_policy = std::stoi(fields[38]), .m_nice = std::stoi(fields[16])};
+}
+
+/// The scheduling of each thread of this process named `name` (/proc/self/task/<tid>/comm); a
+/// thread that leaves while the directory is read is left out.
+std::vector<TaskClass> threads_named(const std::string& name) {
+    std::vector<TaskClass> found;
     std::error_code error;
     for (const std::filesystem::directory_entry& task :
          std::filesystem::directory_iterator("/proc/self/task", error)) {
         std::ifstream comm(task.path() / "comm");
         std::string line;
-        if (std::getline(comm, line) && line == name) { ++count; }
+        if (!std::getline(comm, line) || line != name) { continue; }
+        if (const std::optional<TaskClass> scheduling = class_of_task(task.path())) {
+            found.push_back(*scheduling);
+        }
+    }
+    return found;
+}
+
+/// How many threads are named `name` once that is `expected`, or after 5 s: a joined thread may
+/// stay listed for a moment after its join returned (the join wakes before the task is reaped).
+size_t count_settled(const std::string& name, size_t expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    size_t count = threads_named(name).size();
+    while (count != expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        count = threads_named(name).size();
     }
     return count;
+}
+
+/// The calling thread's scheduling.
+TaskClass this_thread_class() {
+    return class_of_task(std::filesystem::path("/proc/self/task") / std::to_string(gettid()))
+        .value_or(TaskClass{});
 }
 #endif
 
@@ -286,14 +333,15 @@ TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared
             for (int i = 0; i < 10; ++i) {
                 EXPECT_EQ(anira_inference_thread_execute(normal), 0U) << "no NORMAL work exists";
             }
-            // Its loop waits for its stop and counts as no thread in its loop.
-            std::thread lent([normal] { anira_inference_thread_run_loop(normal); });
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            EXPECT_EQ(scheduler::InferenceThread::get_num_loop_active(), 0U);
+            // Its loop waits for its stop and counts as no thread in its loop: natively the start
+            // returns once the thread is inside its loop.
+            anira_error err = ANIRA_ERROR_INIT;
+            ASSERT_EQ(anira_inference_thread_start(normal, &err), ANIRA_OK) << err.message;
+            EXPECT_NE(anira_inference_thread_is_running(normal), 0U);
             EXPECT_EQ(anira_inference_thread_has_exited(normal), 0U);
+            EXPECT_EQ(scheduler::InferenceThread::get_num_loop_active(), 0U);
             EXPECT_EQ(anira_inference_thread_execute(realtime), 1U) << "a realtime thread runs it";
             anira_inference_thread_stop(normal);
-            lent.join();
             EXPECT_NE(anira_inference_thread_has_exited(normal), 0U);
         }
         anira_inference_thread_destroy(realtime);
@@ -302,10 +350,13 @@ TEST(AbiThreadGroups, ANormalHostThreadTakesRealtimeWorkOnlyUnderARealtimeShared
 }
 
 #if defined(__linux__)
-// The threads of a group carry its name: the realtime threads "anira-realtime", the normal threads
-// "anira-normal" (under a realtime SHARED they run every Hard handler's work), and a host thread
-// started by anira the name of the group of its classes.
-TEST(AbiThreadGroups, AGroupsThreadsCarryItsName) {
+// The threads of a group carry its name and its OS class: the realtime threads "anira-realtime",
+// the normal threads "anira-normal" (under a realtime SHARED they run every Hard handler's work) at
+// the normal class, no real-time policy and the nice of the thread that started them (tanh-lib
+// v0.8.0's ThreadPriority::Normal sets nothing; #334 sets it explicitly), and a host thread started
+// by anira the name of the group of its classes. A thread that is gone leaves the listing a moment
+// after its join (count_settled).
+TEST(AbiThreadGroups, AGroupsThreadsCarryItsNameAndClass) {
     {
         ASSERT_TRUE(anira_test::fresh_core());
         const anira_test::Context context(anira_test::Context::Groups{.m_realtime = 2U});
@@ -314,8 +365,8 @@ TEST(AbiThreadGroups, AGroupsThreadsCarryItsName) {
             << handler.m_err.message;
         EXPECT_EQ(anira_num_realtime_threads(), 2U);
         EXPECT_EQ(anira_num_normal_threads(), 0U) << "a host of Hard handlers has none";
-        EXPECT_EQ(threads_named("anira-realtime"), 2U);
-        EXPECT_EQ(threads_named("anira-normal"), 0U);
+        EXPECT_EQ(count_settled("anira-realtime", 2U), 2U);
+        EXPECT_EQ(count_settled("anira-normal", 0U), 0U);
     }
     {
         ASSERT_TRUE(anira_test::fresh_core());
@@ -326,8 +377,15 @@ TEST(AbiThreadGroups, AGroupsThreadsCarryItsName) {
             << handler.m_err.message;
         EXPECT_EQ(anira_num_realtime_threads(), 0U);
         EXPECT_EQ(anira_num_normal_threads(), 2U) << "they run the Hard handler's work";
-        EXPECT_EQ(threads_named("anira-normal"), 2U);
-        EXPECT_EQ(threads_named("anira-realtime"), 0U);
+        EXPECT_EQ(count_settled("anira-normal", 2U), 2U);
+        EXPECT_EQ(count_settled("anira-realtime", 0U), 0U);
+        const TaskClass creator = this_thread_class();
+        for (const TaskClass& normal : threads_named("anira-normal")) {
+            EXPECT_EQ(normal.m_policy, creator.m_policy) << "no real-time policy";
+            EXPECT_NE(normal.m_policy, SCHED_FIFO);
+            EXPECT_NE(normal.m_policy, SCHED_RR);
+            EXPECT_EQ(normal.m_nice, creator.m_nice) << "the nice of the thread that started it";
+        }
     }
     ASSERT_TRUE(anira_test::fresh_core());
     const UserThreadContext context;
@@ -341,9 +399,9 @@ TEST(AbiThreadGroups, AGroupsThreadsCarryItsName) {
                   ANIRA_OK)
             << err.message;
         ASSERT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
-        EXPECT_EQ(threads_named(name), 1U) << classes;
+        EXPECT_EQ(count_settled(name, 1U), 1U) << classes;
         anira_inference_thread_destroy(thread);
-        EXPECT_EQ(threads_named(name), 0U) << classes;
+        EXPECT_EQ(count_settled(name, 0U), 0U) << classes;
     }
 }
 #endif

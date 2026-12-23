@@ -10,6 +10,7 @@
 
 #include "../scheduler/Core.h"
 #include "../scheduler/InferenceThread.h"
+#include "../scheduler/ThreadGroup.h"
 #include "../utils/Logger.h"  // IWYU pragma: keep - the WebAssembly refusal logs
 #include "capi_internal.h"
 

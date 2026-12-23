@@ -143,8 +143,8 @@ export class Context {
   }
 
   /**
-   * Resolve once every inference thread of the pool is inside its loop, and at least one: the
-   * pool starts with the context, but a Wasm Worker enters its loop only after this thread yields
+   * Resolve once every inference thread of the thread groups is inside its loop, and at least
+   * one: the group that runs REALTIME work starts with the context, but a Wasm Worker enters its loop only after this thread yields
    * and imports its module first. A context without threads of its own (`realtimeThreads: 0`) resolves once one of
    * the page's own threads is. Await it before a prepare whose contract warms up (the default:
    * its pass runs on the Workers, else `ANIRA_ERROR_INVALID_STATE`) and before a render that waits

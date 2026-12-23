@@ -130,6 +130,36 @@ int main(int argc, char** argv) {
     check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
     check(anira_num_realtime_threads() == POOL_THREADS,
           "the context's pool runs two inference threads");
+    /* The normal threads' ANIRA_THREADS_AUTO is SHARED on WebAssembly: no normal Worker starts,
+     * and a context that would leave no group threads of its own is refused (a realtime SHARED
+     * beside it, or an idle wait set for it). */
+    check(anira_num_normal_threads() == 0u, "the normal threads are SHARED on WebAssembly");
+    {
+        anira_context_config* shared = NULL;
+        anira_context* refused = NULL;
+        anira_error refusal = ANIRA_ERROR_INIT;
+        check_status(anira_context_config_create(&shared, &err),
+                     &err,
+                     "anira_context_config_create");
+        check_status(anira_context_config_set_realtime_threads(shared, ANIRA_THREADS_SHARED),
+                     NULL,
+                     "anira_context_config_set_realtime_threads");
+        check(anira_context_create(shared, &refused, &refusal) == ANIRA_ERROR_CONFIG &&
+                  refused == NULL,
+              "a realtime SHARED beside the normal threads' AUTO is both groups SHARED");
+        check(strstr(refusal.message, "on WebAssembly") != NULL, refusal.message);
+        check_status(anira_context_config_set_realtime_threads(shared, ANIRA_THREADS_AUTO),
+                     NULL,
+                     "anira_context_config_set_realtime_threads");
+        check_status(anira_context_config_set_normal_idle_wait(shared, ANIRA_WAIT_SPIN_BACKOFF),
+                     NULL,
+                     "anira_context_config_set_normal_idle_wait");
+        refusal = ANIRA_ERROR_INIT;
+        check(anira_context_create(shared, &refused, &refusal) == ANIRA_ERROR_CONFIG &&
+                  refused == NULL,
+              "an idle wait for the normal threads, SHARED by their AUTO, is refused");
+        anira_context_config_destroy(shared);
+    }
 
     float in[POOL_BLOCK];
     float out[POOL_BLOCK];

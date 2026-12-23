@@ -33,6 +33,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -126,14 +127,26 @@ struct Context {
     struct Groups {
         uint32_t m_realtime = ANIRA_THREADS_AUTO;
         uint32_t m_normal = ANIRA_THREADS_AUTO;
+        /// The idle waits, left to the platform when empty (a SHARED group refuses a set one).
+        std::optional<anira_wait_strategy> m_realtime_idle_wait{};
+        std::optional<anira_wait_strategy> m_normal_idle_wait{};
     };
 
-    /// A context over the two groups' counts, each group's idle wait the platform's (a SHARED
-    /// group refuses a set one).
+    /// A context over the two groups' counts and idle waits.
     explicit Context(Groups groups, anira_log_level level = ANIRA_LOG_ERROR) {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
         EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, groups.m_realtime), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_normal_threads(m_config, groups.m_normal), ANIRA_OK);
+        if (groups.m_realtime_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_idle_wait(m_config, *groups.m_realtime_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_idle_wait(m_config, *groups.m_normal_idle_wait),
+                ANIRA_OK);
+        }
         EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_drain(m_config, ANIRA_LOG_DRAIN_MANUAL, 10),
                   ANIRA_OK);

@@ -171,10 +171,10 @@ export interface AbiModule {
   _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_window_max(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
-  _anira_context_config_realtime_threads(_0: number, _1: number): number
-  _anira_context_config_realtime_idle_wait(_0: number, _1: number): number
-  _anira_context_config_normal_threads(_0: number, _1: number): number
-  _anira_context_config_normal_idle_wait(_0: number, _1: number): number
+  _anira_context_config_realtime_threads(_0: number): number
+  _anira_context_config_realtime_idle_wait(_0: number): number
+  _anira_context_config_normal_threads(_0: number): number
+  _anira_context_config_normal_idle_wait(_0: number): number
   _anira_context_config_log(_0: number, _1: number): number
   _anira_context_create(_0: number, _1: number, _2: number): number
   _anira_context_destroy(_0: number): void
@@ -4700,22 +4700,16 @@ export class AniraBindings {
 
   /**
    * The realtime threads' count as anira_context_config_set_realtime_threads (or a
-   * context file's "realtime_threads") stored it.
+   * context file's "realtime_threads") stored it, unresolved.
    *
    * @param config The config.
-   * @param count Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never
-   *   set.
-   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL
-   *   out-parameter. A failed status throws an AniraError.
+   * @returns The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when
+   *   never set; 0 for NULL.
    * Thread: [main-thread]
    */
-  anira_context_config_realtime_threads(config: number, count: number): number {
+  anira_context_config_realtime_threads(config: number): number {
     const m = this.module
-    return checkStatus(
-      m,
-      m._anira_context_config_realtime_threads(config, count),
-      'anira_context_config_realtime_threads'
-    )
+    return m._anira_context_config_realtime_threads(config) >>> 0
   }
 
   /**
@@ -4724,43 +4718,27 @@ export class AniraBindings {
    * "realtime_idle_wait") stored it.
    *
    * @param config The config.
-   * @returns What the entry writes to wait. A failed status throws an AniraError.
+   * @returns The idle wait as stored, the platform's default (BLOCKING natively,
+   *   SPIN_BACKOFF on WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
    * Thread: [main-thread]
    */
   anira_context_config_realtime_idle_wait(config: number): number {
     const m = this.module
-    const sp = m.stackSave()
-    try {
-      const wait_ = stackSlot(m)
-      checkStatus(
-        m,
-        m._anira_context_config_realtime_idle_wait(config, wait_),
-        'anira_context_config_realtime_idle_wait'
-      )
-      return heap(m).HEAPU32[wait_ >>> 2]
-    } finally {
-      m.stackRestore(sp)
-    }
+    return m._anira_context_config_realtime_idle_wait(config) >>> 0
   }
 
   /**
    * The normal threads' count as anira_context_config_set_normal_threads (or a context
-   * file's "normal_threads") stored it.
+   * file's "normal_threads") stored it, unresolved.
    *
    * @param config The config.
-   * @param count Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never
-   *   set.
-   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL
-   *   out-parameter. A failed status throws an AniraError.
+   * @returns The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when
+   *   never set; 0 for NULL.
    * Thread: [main-thread]
    */
-  anira_context_config_normal_threads(config: number, count: number): number {
+  anira_context_config_normal_threads(config: number): number {
     const m = this.module
-    return checkStatus(
-      m,
-      m._anira_context_config_normal_threads(config, count),
-      'anira_context_config_normal_threads'
-    )
+    return m._anira_context_config_normal_threads(config) >>> 0
   }
 
   /**
@@ -4768,23 +4746,13 @@ export class AniraBindings {
    * (or a context file's "normal_idle_wait") stored it.
    *
    * @param config The config.
-   * @returns What the entry writes to wait. A failed status throws an AniraError.
+   * @returns The idle wait as stored, the platform's default (BLOCKING natively,
+   *   SPIN_BACKOFF on WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
    * Thread: [main-thread]
    */
   anira_context_config_normal_idle_wait(config: number): number {
     const m = this.module
-    const sp = m.stackSave()
-    try {
-      const wait_ = stackSlot(m)
-      checkStatus(
-        m,
-        m._anira_context_config_normal_idle_wait(config, wait_),
-        'anira_context_config_normal_idle_wait'
-      )
-      return heap(m).HEAPU32[wait_ >>> 2]
-    } finally {
-      m.stackRestore(sp)
-    }
+    return m._anira_context_config_normal_idle_wait(config) >>> 0
   }
 
   /**
@@ -8226,12 +8194,13 @@ export class AniraBindings {
   }
 
   /**
-   * The inference threads inside their loops now, the pool's and the user-driven ones
-   * alike. A Wasm Worker anira starts enters its loop asynchronously, once the browser
-   * has started it (the main thread must yield to its event loop first) and its worker
-   * module is imported and booted: a host that waits for the inferences of a prepared
-   * handler on the main thread (an offline render, anira_handler_process_wait) first
-   * waits, yielding, until this reaches anira_num_realtime_threads plus
+   * The inference threads inside their loops now, the thread groups' and the user-driven
+   * ones alike (a user-driven thread that takes none of the queue's work is not counted).
+   * A Wasm Worker anira starts enters its loop asynchronously, once the browser has
+   * started it (the main thread must yield to its event loop first) and its worker module
+   * is imported and booted: a host that waits for the inferences of a prepared handler on
+   * the main thread (an offline render, anira_handler_process_wait) first waits,
+   * yielding, until this reaches anira_num_realtime_threads plus
    * anira_num_normal_threads; natively the pool is inside its loops by the time
    * anira_handler_prepare returns.
    *

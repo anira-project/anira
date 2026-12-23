@@ -2813,57 +2813,55 @@ ANIRA_API anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contr
 
 /**
  * @brief The realtime threads' count as anira_context_config_set_realtime_threads (or a context
- * file's "realtime_threads") stored it.
+ * file's "realtime_threads") stored it, unresolved.
  * @param config The config.
- * @param count Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never set.
- * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter.
+ * @return The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0
+ *         for NULL.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.5
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_realtime_threads(const anira_context_config* config,
-                                                                        uint32_t* count) ANIRA_NOEXCEPT;
+ANIRA_API uint32_t ANIRA_CALL anira_context_config_realtime_threads(const anira_context_config* config)
+                                                                    ANIRA_NOEXCEPT;
 
 /**
  * @brief How the realtime threads wait for work, as anira_context_config_set_realtime_idle_wait
  * (or a context file's "realtime_idle_wait") stored it.
  * @param config The config.
- * @param wait Receives the idle wait as stored: the platform's default (BLOCKING natively,
- *        SPIN_BACKOFF on WebAssembly) when never set.
- * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter.
+ * @return The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on
+ *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.5
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_realtime_idle_wait(const anira_context_config* config,
-                                                                          anira_wait_strategy* wait) ANIRA_NOEXCEPT;
+ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_realtime_idle_wait(const anira_context_config* config)
+                                                                                 ANIRA_NOEXCEPT;
 
 /**
  * @brief The normal threads' count as anira_context_config_set_normal_threads (or a context
- * file's "normal_threads") stored it.
+ * file's "normal_threads") stored it, unresolved.
  * @param config The config.
- * @param count Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never set.
- * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter.
+ * @return The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0
+ *         for NULL.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.5
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_normal_threads(const anira_context_config* config,
-                                                                      uint32_t* count) ANIRA_NOEXCEPT;
+ANIRA_API uint32_t ANIRA_CALL anira_context_config_normal_threads(const anira_context_config* config)
+                                                                  ANIRA_NOEXCEPT;
 
 /**
  * @brief How the normal threads wait for work, as anira_context_config_set_normal_idle_wait (or
  * a context file's "normal_idle_wait") stored it.
  * @param config The config.
- * @param wait Receives the idle wait as stored: the platform's default (BLOCKING natively,
- *        SPIN_BACKOFF on WebAssembly) when never set.
- * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter.
+ * @return The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on
+ *         WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.5
  */
-ANIRA_API anira_status ANIRA_CALL anira_context_config_normal_idle_wait(const anira_context_config* config,
-                                                                        anira_wait_strategy* wait) ANIRA_NOEXCEPT;
+ANIRA_API anira_wait_strategy ANIRA_CALL anira_context_config_normal_idle_wait(const anira_context_config* config)
+                                                                               ANIRA_NOEXCEPT;
 
 /**
  * @brief Every log field the config stores, in the record anira_context_config_set_log takes:

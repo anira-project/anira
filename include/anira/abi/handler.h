@@ -165,8 +165,9 @@ typedef struct anira_plan_slot {
      * anira_wait_strategy: how the driver thread waits for a completion on this edge, the
      * handler's driver_wait as the last prepare resolved it
      * (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference
-     * threads' wait for work is their thread group's idle wait, reported by
-     * anira_context_config_realtime_idle_wait.
+     * threads' wait for work is the idle wait of the thread group that runs the plan's
+     * inferences: the realtime threads' (anira_context_config_realtime_idle_wait), the normal
+     * threads' under a realtime ANIRA_THREADS_SHARED.
      */
     uint32_t wait_strategy;
     /**
@@ -384,8 +385,8 @@ typedef struct anira_plan_info {
      * runs the handler's work and a count clamped to it. The variants of a stage declare one
      * value (anira_pipeline_add_inference), so in the rows of a prepare it is the count the
      * session is sized for and the latency is computed with; a row anira_handler_add_variant
-     * appends is resolved against the pool as it is at that call. A tail field: a caller whose
-     * header ends before it gets its rows without it.
+     * appends is resolved against the thread group that runs the handler's work as it is at
+     * that call. A tail field: a caller whose header ends before it gets its rows without it.
      */
     uint32_t rt_parallel;
     /**
@@ -459,14 +460,15 @@ typedef struct anira_plan_info {
      * The pickup margin the plan's latency is sized with, in milliseconds: under
      * ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the
      * plan's inferences, an idle inference thread's worst pickup under the idle wait of the
-     * thread group that runs the plan's inferences (the core's first context's,
-     * anira_context_config_set_realtime_idle_wait), which the latency counts once per call as a
-     * delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose
-     * call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's
-     * verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's
-     * share. The handler's, the same in every row of a report; a plan anira_handler_add_variant
-     * adds carries it, and a removed plan's row keeps what it said. A tail field: a caller
-     * whose header ends before it gets its rows without it.
+     * thread group that runs the plan's inferences (the core's first context's:
+     * anira_context_config_set_realtime_idle_wait, or anira_context_config_set_normal_idle_wait
+     * under a realtime ANIRA_THREADS_SHARED), which the latency counts once per call as a delay
+     * of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call
+     * runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict
+     * leave it out, and a hybrid plan's verdict counts it once in the driver thread's share.
+     * The handler's, the same in every row of a report; a plan anira_handler_add_variant adds
+     * carries it, and a removed plan's row keeps what it said. A tail field: a caller whose
+     * header ends before it gets its rows without it.
      */
     double pickup_margin_ms;
 } anira_plan_info;

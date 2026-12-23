@@ -585,6 +585,31 @@ TEST(AbiContext, TheThreadGroupsThatCannotRunAreRefused) {
 // The first context's shape holds for the core while it has users: a later context that sets
 // the other group SHARED, or its own threads for a group the core has SHARED, logs a Warning and
 // changes nothing.
+// Each group's idle wait is the first context's, a later one that differs is reported by group: the
+// normal threads' as the realtime threads'
+// (ContextConfigMismatchTest.MismatchedIdleWaitIsReported).
+TEST(AbiContext, ALaterContextWithAnotherNormalIdleWaitIsReported) {
+    if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    RecordCollector collector;
+    const Config first;
+    ASSERT_EQ(anira_context_config_set_normal_idle_wait(first.m_config, ANIRA_WAIT_BLOCKING),
+              ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_log_level(first.m_config, ANIRA_LOG_WARNING), ANIRA_OK);
+    anira_context* a = create(first);
+    const Config later;
+    ASSERT_EQ(anira_context_config_set_normal_idle_wait(later.m_config, ANIRA_WAIT_SPIN_BACKOFF),
+              ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_log_level(later.m_config, ANIRA_LOG_WARNING), ANIRA_OK);
+    anira_context* b = create(later);
+    EXPECT_TRUE(
+        collector.has("idle wait mismatch: the core's normal threads wait for work by "
+                      "'blocking' but a new context or session requested 'spin_backoff'",
+                      "native"));
+    EXPECT_FALSE(collector.has("idle wait mismatch: the core's realtime threads", "native"));
+    anira_context_destroy(b);
+    anira_context_destroy(a);
+}
+
 TEST(AbiContext, ALaterContextWithAnotherSharedGroupIsReported) {
     if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
     RecordCollector collector;

@@ -22,6 +22,7 @@
 #include "HardStream.h"
 #include "InstanceWaitList.h"
 #include "SessionElement.h"
+#include "ThreadGroup.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>

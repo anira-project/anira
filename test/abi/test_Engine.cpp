@@ -18,6 +18,7 @@
 #include <anira/abi/log.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <anira/abi/version.h>
 #include <gtest/gtest.h>
 
@@ -51,6 +52,9 @@
 #include "handler_support.h"
 #include "memory_support.h"
 #include "platform/memory_probe.h"
+#include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -330,6 +334,8 @@ struct GainEngine {
     int m_queried = 0;
     anira_status m_refuse_query = ANIRA_OK;
     uint32_t m_query_struct_size = 0;
+    uint32_t m_query_realtime_threads = ~0U;
+    uint32_t m_query_normal_threads = ~0U;
     const anira_context* m_query_context = nullptr;
     int m_queried_after_init = 0;  ///< a query that ran after init (none is expected)
     /// The thread the query must run on (the handlers' creating thread), when set, and the
@@ -405,6 +411,8 @@ anira_status ANIRA_CALL gain_query(const anira_init_info* info,
     if (engine->m_inited > 0) { ++engine->m_queried_after_init; }
     if (info == nullptr || out_available == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     engine->m_query_struct_size = info->struct_size;
+    engine->m_query_realtime_threads = info->realtime_threads;
+    engine->m_query_normal_threads = info->normal_threads;
     engine->m_query_context = info->context;
     if (engine->m_refuse_query != ANIRA_OK) { return engine->m_refuse_query; }
     *out_available = engine->m_available;
@@ -1155,6 +1163,39 @@ TEST(AbiEngine, RegisteredAfterCreateDoesNotReachTheHandler) {
 // on every leg of the build: the engine's prepare sees the row, its path through the config
 // getters, the canonical names and the templates; every block goes through its process; the
 // stream is the ramp times the gain, one block late.
+// Under a realtime ANIRA_THREADS_SHARED the normal threads run every Hard handler's work (D7, the
+// digest's 4.12): the engine's init receives the groups' sizes once the prepare is done, the
+// handler's ANIRA_INSTANCES_AUTO resolves to the normal threads' count, and its latency's pickup
+// margin follows their idle wait.
+TEST(AbiEngine, UnderARealtimeSharedTheNormalThreadsRunTheHandler) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    const Context context(Context::Groups{.m_realtime = ANIRA_THREADS_SHARED,
+                                          .m_normal = 3U,
+                                          .m_normal_idle_wait = ANIRA_WAIT_SPIN_BACKOFF});
+    GainEngine gain;
+    Pipe pipe;
+    ASSERT_EQ(pipe.add_new_engine(k_gain_id, gain_desc(gain)), ANIRA_OK) << pipe.m_err.message;
+    pipe.add_inference(gain_model());
+    anira_handler* handler = nullptr;
+    ASSERT_EQ(pipe.create_handler(context, &handler), ANIRA_OK) << pipe.m_err.message;
+    anira_error err = ANIRA_ERROR_INIT;
+    const anira::ContractHandle contract = explicit_contract();
+    ASSERT_EQ(anira_handler_prepare(handler, contract.native(), &err), ANIRA_OK) << err.message;
+    ASSERT_EQ(gain.m_inited, 1);
+    EXPECT_EQ(gain.m_init_realtime_threads, 0U);
+    EXPECT_EQ(gain.m_init_normal_threads, 3U) << "they run the handler's work";
+    EXPECT_EQ(anira_num_realtime_threads(), 0U);
+    EXPECT_EQ(anira_num_normal_threads(), 3U);
+    EXPECT_EQ(kept_of(gain).m_instances, 3U) << "ANIRA_INSTANCES_AUTO: the normal threads' count";
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(session->hard_stream().m_pickup_wait, ANIRA_WAIT_SPIN_BACKOFF)
+        << "the normal threads' idle wait (the realtime threads' default is BLOCKING)";
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms,
+                     anira::scheduler::InferenceThread::worst_pickup_ms(ANIRA_WAIT_SPIN_BACKOFF));
+    anira_handler_destroy(handler);
+}
+
 TEST(AbiEngine, PassthroughOnEveryLeg) {
     const Context context;
     GainEngine gain;
@@ -2303,6 +2344,9 @@ TEST(AbiEngine, TheQuerySaysWhichDeclaredProvidersAreUsableHere) {
     EXPECT_EQ(gain.m_queried, 1) << "one query per create";
     EXPECT_EQ(gain.m_inited, 0) << "before init";
     EXPECT_EQ(gain.m_query_struct_size, sizeof(anira_init_info));
+    EXPECT_EQ(gain.m_query_realtime_threads, 2U) << "the realtime threads the context asks for";
+    EXPECT_EQ(gain.m_query_normal_threads, anira::Core::default_num_threads())
+        << "the normal threads' ANIRA_THREADS_AUTO, natively";
     EXPECT_EQ(gain.m_query_context, context.m_context);
     anira_handler_destroy(handler);
     handler = nullptr;

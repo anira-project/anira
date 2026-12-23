@@ -465,9 +465,12 @@ public:
      *
      * @param context_config The context's configuration, the C struct itself (its
      * extensions were already walked by anira_context_create; the core reads the scalars)
+     * @return The context's two counts as the core holds them, what unregister_context() takes
+     * back (a count resolved again later could differ: ANIRA_THREADS_AUTO follows the online CPU
+     * count)
      * @throws std::runtime_error when the drain thread cannot be started
      */
-    static void register_context(const anira_context_config& context_config);
+    static scheduler::GroupSizes register_context(const anira_context_config& context_config);
 
     /**
      * @brief Unregisters a context; when it was the last user of the core the drain
@@ -475,9 +478,9 @@ public:
      * Its thread counts leave the ones a later prepare grows a group to; no running group
      * shrinks.
      *
-     * @param context_config The configuration the context registered with
+     * @param counts What register_context() returned for the context
      */
-    static void unregister_context(const anira_context_config& context_config);
+    static void unregister_context(const scheduler::GroupSizes& counts);
 
     /// Number of registered contexts (0 without a core).
     static unsigned int get_num_contexts();
@@ -511,12 +514,6 @@ public:
      */
     static size_t get_group_size(scheduler::ThreadGroup group);
 
-    /// The sizes of the two thread groups (prospective_group_sizes(), an engine's init).
-    struct GroupSizes {
-        size_t m_realtime = 0;
-        size_t m_normal = 0;
-    };
-
     /**
      * @brief The sizes the two thread groups will have once a session under this context
      * configuration is registered
@@ -531,7 +528,8 @@ public:
      * @param context_config The context's configuration, the C struct itself
      * @return The groups' prospective sizes
      */
-    static GroupSizes prospective_group_sizes(const anira_context_config& context_config);
+    static scheduler::GroupSizes prospective_group_sizes(
+        const anira_context_config& context_config);
 
     /**
      * @brief The threads of the group that will run a session's REALTIME work once a session
@@ -551,6 +549,24 @@ public:
      * count to anira.
      */
     static unsigned int default_num_threads() noexcept;
+
+    /**
+     * @brief A thread group's count as a context config sets it, ANIRA_THREADS_AUTO resolved: the
+     * realtime threads default_num_threads(); the normal threads the same natively and
+     * ANIRA_THREADS_SHARED on WebAssembly, where a Wasm Worker has no OS class to tell the groups
+     * apart. A count, 0 or ANIRA_THREADS_SHARED: what sanitize_config() stores and the refusal of
+     * both groups SHARED (capi::thread_groups_refusal) checks.
+     */
+    static uint32_t resolved_count(const anira_context_config& config,
+                                   scheduler::ThreadGroup group) noexcept;
+
+    /**
+     * @brief The threads a context config's count of `group` starts: resolved_count(), 0 for
+     * ANIRA_THREADS_SHARED (and for 0, the host's threads). What the live contexts' counts hold
+     * and what an engine's query reads for the count the context asks for.
+     */
+    static uint32_t threads_started(const anira_context_config& config,
+                                    scheduler::ThreadGroup group) noexcept;
 
     /**
      * @brief Prepares a session for the Hard contract it reads
@@ -1056,8 +1072,9 @@ public:
      * This is purely additive: the thread groups sized via the configuration's counts
      * (anira_context_config_set_realtime_threads, anira_context_config_set_normal_threads)
      * continue to work unchanged. Users who want full control over threading typically
-     * configure a group's count to 0 so that anira starts none of its threads, then create and
-     * manage threads themselves via this factory.
+     * configure a group's count to 0 so that anira starts none of its threads (unless another
+     * live context asks for some: a group grows to the largest count among them), then create
+     * and manage threads themselves via this factory.
      *
      * The thread is of the group of its classes: the realtime group's (its idle wait, and at
      * start() the name "anira-realtime" and the real-time OS class) for one that serves
@@ -1207,18 +1224,19 @@ private:
      *
      * @param state The core's state
      * @param context_config Sanitized configuration of the session or context
-     * @param builds_pool True for a session (a group exists while sessions on it do), false
+     * @param grows_group True for a session (a group exists while sessions on it do), false
      *        for a context
      */
     static void apply_or_compare_config_locked(State& state,
                                                const anira_context_config& context_config,
-                                               bool builds_pool);
+                                               bool grows_group);
 
     /// The configuration whose groups' shape (which one is SHARED) and idle waits are in
-    /// effect: the core's while it has a user, else `context_config`, the first user's to be (a
-    /// copy: the control path's). Called with the lifecycle lock held.
-    static anira_context_config shape_locked(const State& state,
-                                             const anira_context_config& context_config);
+    /// effect: the core's while it has a user, else `context_config`, the first user's to be.
+    /// Called with the lifecycle lock held; the pointer is valid while the lock is held and
+    /// `context_config` lives.
+    static const anira_context_config* shape_locked(const State& state,
+                                                    const anira_context_config* context_config);
 
     /// Whether something keeps the thread groups' threads: a session (natively), or a session
     /// or a context (WebAssembly, register_context). Called with the lifecycle lock held.
@@ -1231,22 +1249,24 @@ private:
      *
      * @param context_config Sanitized configuration of the session being prepared
      */
-    static size_t group_target_locked(const State& state,
-                                      const anira_context_config& context_config,
-                                      scheduler::ThreadGroup group);
+    static uint32_t group_target_locked(const State& state,
+                                        const anira_context_config& context_config,
+                                        scheduler::ThreadGroup group);
 
     /**
-     * @brief The size a thread group will have once the given configuration has been applied
+     * @brief The sizes the two thread groups will have once the given configuration has been
+     * applied
      *
      * Side-effect free; used by create_session() to clamp a session's instance count before the
-     * group grows (at registration, the last step): the group that runs the session's work
-     * grown to group_target_locked(), the other as it is. Called with the lifecycle lock held.
+     * group grows (at registration, the last step) and to fill an engine's init record: the
+     * group that runs the session's work grown to group_target_locked(), the other as it is.
+     * Called with the lifecycle lock held.
      *
      * @param context_config Sanitized configuration of the session being created
      */
-    static size_t prospective_group_size_locked(const State& state,
-                                                const anira_context_config& context_config,
-                                                scheduler::ThreadGroup group);
+    static scheduler::GroupSizes prospective_group_sizes_locked(
+        const State& state,
+        const anira_context_config& context_config);
 
     /**
      * @brief Grows a thread group to `count` threads, never shrinks it
@@ -1310,7 +1330,7 @@ private:
      *
      * @param state The core's state
      */
-    static void start_thread_pool_locked(State& state);
+    static void start_groups_locked(State& state);
 
     /**
      * @brief Performs preprocessing for a session
@@ -1585,7 +1605,7 @@ private:
      */
     static void acquire_loaded_locked(State& state,
                                       const engine::PlanRequest& request,
-                                      const GroupSizes& group_sizes,
+                                      const scheduler::GroupSizes& group_sizes,
                                       SessionElement::PlanSlot& slot);
 
     /**

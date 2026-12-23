@@ -3125,48 +3125,44 @@ headers:
         return_doc: "The class; ANIRA_EDGE_UNKNOWN, the default (no limit), for NULL."
       - kind: function
         name: anira_context_config_realtime_threads
-        returns: anira_status
+        returns: uint32_t
         params:
           - {type: const anira_context_config*, name: config, doc: "The config."}
-          - {type: uint32_t*, name: count, doc: "Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never set."}
         thread: main-thread
         status: promised
         since: "0.5"
-        doc: "The realtime threads' count as anira_context_config_set_realtime_threads (or a context file's \"realtime_threads\") stored it."
-        return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
+        doc: "The realtime threads' count as anira_context_config_set_realtime_threads (or a context file's \"realtime_threads\") stored it, unresolved."
+        return_doc: "The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0 for NULL."
       - kind: function
         name: anira_context_config_realtime_idle_wait
-        returns: anira_status
+        returns: anira_wait_strategy
         params:
           - {type: const anira_context_config*, name: config, doc: "The config."}
-          - {type: anira_wait_strategy*, name: wait, doc: "Receives the idle wait as stored: the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly) when never set."}
         thread: main-thread
         status: promised
         since: "0.5"
         doc: "How the realtime threads wait for work, as anira_context_config_set_realtime_idle_wait (or a context file's \"realtime_idle_wait\") stored it."
-        return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
+        return_doc: "The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL."
       - kind: function
         name: anira_context_config_normal_threads
-        returns: anira_status
+        returns: uint32_t
         params:
           - {type: const anira_context_config*, name: config, doc: "The config."}
-          - {type: uint32_t*, name: count, doc: "Receives the count as stored, unresolved: ANIRA_THREADS_AUTO when never set."}
         thread: main-thread
         status: promised
         since: "0.5"
-        doc: "The normal threads' count as anira_context_config_set_normal_threads (or a context file's \"normal_threads\") stored it."
-        return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
+        doc: "The normal threads' count as anira_context_config_set_normal_threads (or a context file's \"normal_threads\") stored it, unresolved."
+        return_doc: "The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when never set; 0 for NULL."
       - kind: function
         name: anira_context_config_normal_idle_wait
-        returns: anira_status
+        returns: anira_wait_strategy
         params:
           - {type: const anira_context_config*, name: config, doc: "The config."}
-          - {type: anira_wait_strategy*, name: wait, doc: "Receives the idle wait as stored: the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly) when never set."}
         thread: main-thread
         status: promised
         since: "0.5"
         doc: "How the normal threads wait for work, as anira_context_config_set_normal_idle_wait (or a context file's \"normal_idle_wait\") stored it."
-        return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a NULL out-parameter."
+        return_doc: "The idle wait as stored, the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL."
       - kind: function
         name: anira_context_config_log
         returns: anira_status
@@ -3611,7 +3607,7 @@ headers:
           - {name: struct_size, type: uint32_t, doc: "sizeof(anira_init_info) of the library."}
           - {name: log_level, type: uint32_t, doc: "anira_log_level: the level in effect in this copy of anira (the core reconciles one per process, the most verbose of its contexts')."}
           - {name: realtime_threads, type: uint32_t, doc: "The realtime threads this copy of anira runs once the prepare that reached the carrier is done, what anira_num_realtime_threads then answers (in an engine's query, the count the context asks for); 0 when the realtime group is ANIRA_THREADS_SHARED or its threads are the host's (anira_inference_thread_create), and on a target without threads."}
-          - {name: normal_threads, type: uint32_t, doc: "The normal threads likewise (anira_num_normal_threads; in an engine's query, the count the context asks for): 0 when the group runs no work of this prepare (it starts with the first handler whose work it runs: NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED), is ANIRA_THREADS_SHARED or its threads are the host's."}
+          - {name: normal_threads, type: uint32_t, doc: "The normal threads likewise, what anira_num_normal_threads answers once the prepare is done (in an engine's query, the count the context asks for): 0 until a handler whose work they run is prepared (NORMAL work, or REALTIME work under a realtime ANIRA_THREADS_SHARED), and when the group is ANIRA_THREADS_SHARED or its threads are the host's."}
           - {name: context, type: const anira_context*, doc: "The context of the handler whose prepare reached the carrier first: its capabilities (anira_context_capabilities) are legal to query; valid until the callback returns, never kept."}
         init:
           name: ANIRA_INIT_INFO_INIT
@@ -4565,7 +4561,7 @@ headers:
           - {name: to_domain, type: uint32_t, doc: "anira_domain: where the data leaves the edge, its to end (the backend's side for an input, the host's for an output)."}
           - {name: edge_class, type: uint32_t, doc: "anira_edge_class: where the edge taken moves the slot's bytes."}
           - {name: allocate_class, type: uint32_t, doc: "anira_edge_class: the class a handle from anira's own allocator would get for this slot; equal to edge_class on a slot in host memory, every slot of this pre-release."}
-          - {name: wait_strategy, type: uint32_t, doc: "anira_wait_strategy: how the driver thread waits for a completion on this edge, the handler's driver_wait as the last prepare resolved it (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference threads' wait for work is their thread group's idle wait, reported by anira_context_config_realtime_idle_wait."}
+          - {name: wait_strategy, type: uint32_t, doc: "anira_wait_strategy: how the driver thread waits for a completion on this edge, the handler's driver_wait as the last prepare resolved it (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference threads' wait for work is the idle wait of the thread group that runs the plan's inferences: the realtime threads' (anira_context_config_realtime_idle_wait), the normal threads' under a realtime ANIRA_THREADS_SHARED."}
           - {name: recipe, type: const char*, doc: "The chain of domains the edge crosses, \"host\" for a slot in host memory; static storage of the library, valid while the report is."}
           - {name: reason, type: const char*, doc: "Why the edge is what it is (who moves the bytes is moved_by), or NULL when there is nothing to say; valid while the report is."}
           - {name: role, type: uint32_t, doc: "anira_role of the slot's spec: what the tensor is to the handler and which entries take the slot. ANIRA_ROLE_STREAMED: the block calls (process, push_data, pop_data, their _multi and _wait forms); ANIRA_ROLE_STATIC: anira_handler_set_static_input / anira_handler_get_static_output or an element of a _multi form; ANIRA_ROLE_STATE: no Hard entry (its position in a _multi array is the empty tensor); ANIRA_ROLE_BUFFER never appears under a Hard contract, which refuses the spec at prepare. The same in every plan of the report: the role is the model config's, not the plan's."}
@@ -4617,7 +4613,7 @@ headers:
           - {name: measured_ms, type: double, doc: "What the pass measured for this plan, in milliseconds: the maximum of its last four inference times (of all of them below four), each timed on the inference thread that ran it (the declared state's feed and capture, the processor's before_inference and after_inference, the engine call), never below one clock step; under an explicit budget the observation beside the declared figure; 0 without a pass. What the processor's two hooks took of it is in before_inference_ms and after_inference_ms. For a plan anira_handler_add_variant brought, whose pass does not call the processor, it is the engine's pass plus the two hook times the row reports as an estimate (hook_source ANIRA_HOOK_SOURCE_ESTIMATED). A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: median_ms, type: double, doc: "The median of the same times, the jitter at a glance beside measured_ms; 0 without a pass. Under ANIRA_HOOK_SOURCE_ESTIMATED the median of the engine's pass plus the same two hook times. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: warmup_outcome, type: uint32_t, doc: "anira_warmup_outcome: how this plan's pass ended. A tail field: a caller whose header ends before it gets its rows without it."}
-          - {name: rt_parallel, type: uint32_t, doc: "The inferences of this plan that run at once, n: 1 for an exclusive session (a stateful model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), k for a hybrid one (ANIRA_EXECUTION_HYBRID: 1 + the shared instances below, the driver thread's executor beside them), else the shared instances of the plan's model: the max_instances its variant declares, ANIRA_INSTANCES_AUTO resolved to the thread count of the group that runs the handler's work and a count clamped to it. The variants of a stage declare one value (anira_pipeline_add_inference), so in the rows of a prepare it is the count the session is sized for and the latency is computed with; a row anira_handler_add_variant appends is resolved against the pool as it is at that call. A tail field: a caller whose header ends before it gets its rows without it."}
+          - {name: rt_parallel, type: uint32_t, doc: "The inferences of this plan that run at once, n: 1 for an exclusive session (a stateful model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), k for a hybrid one (ANIRA_EXECUTION_HYBRID: 1 + the shared instances below, the driver thread's executor beside them), else the shared instances of the plan's model: the max_instances its variant declares, ANIRA_INSTANCES_AUTO resolved to the thread count of the group that runs the handler's work and a count clamped to it. The variants of a stage declare one value (anira_pipeline_add_inference), so in the rows of a prepare it is the count the session is sized for and the latency is computed with; a row anira_handler_add_variant appends is resolved against the thread group that runs the handler's work as it is at that call. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: rt_factor, type: double, doc: "The real-time factor: the plan's inference time over the anchor's hop period (T * host_rate / (1000 * hop), the latency model's kappa), T being measured_ms, or budget_ms without a measurement (ANIRA_RT_UNMEASURED). 1.0 is an inference as long as the audio it produces; the plan keeps up while rt_factor / rt_parallel stays below 1. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: rt_verdict, type: uint32_t, doc: "anira_rt_verdict: the thresholds applied to rt_factor / rt_parallel (below 0.75 comfortable, below 1 marginal, else not real-time; hybrid execution's too, of its k parallel inferences, unless the driver thread's share against the resolved driver_ratio is worse: the worse of the two), under inline execution to the inline load (below the resolved driver_ratio comfortable, below 1 marginal, else not real-time: anira_rt_verdict), or ANIRA_RT_UNMEASURED without a measurement. A host that plays live holds a NOT_REALTIME plan until its user agrees, and never gates an offline render. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: reserved2, type: uint32_t, doc: "0."}
@@ -4627,7 +4623,7 @@ headers:
           - {name: after_inference_ms, type: double, doc: "The same for the processor's own after_inference; anira's capture of a declared state behind the hook is not in it. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: hook_source, type: uint32_t, doc: "anira_hook_source: where before_inference_ms and after_inference_ms come from; ANIRA_HOOK_SOURCE_NONE where the row has none. A tail field: a caller whose header ends before it gets its rows without it."}
           - {name: execution, type: uint32_t, doc: "anira_execution: where this plan's inferences run since the last prepare: ANIRA_EXECUTION_WORKER (on an inference thread), ANIRA_EXECUTION_INLINE (on the driver thread, inside the Hard entry that completes the hop) or ANIRA_EXECUTION_HYBRID (as inline, a call's inferences shared with the inference threads, collected the calls later the latency allows), never ANIRA_EXECUTION_AUTO, which the prepare resolved to worker or inline. The handler's, the same in every row of a report and what anira_handler_get_execution answers; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."}
-          - {name: pickup_margin_ms, type: double, doc: "The pickup margin the plan's latency is sized with, in milliseconds: under ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the plan's inferences, an idle inference thread's worst pickup under the idle wait of the thread group that runs the plan's inferences (the core's first context's, anira_context_config_set_realtime_idle_wait), which the latency counts once per call as a delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's share. The handler's, the same in every row of a report; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."}
+          - {name: pickup_margin_ms, type: double, doc: "The pickup margin the plan's latency is sized with, in milliseconds: under ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the plan's inferences, an idle inference thread's worst pickup under the idle wait of the thread group that runs the plan's inferences (the core's first context's: anira_context_config_set_realtime_idle_wait, or anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED), which the latency counts once per call as a delay of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it once in the driver thread's share. The handler's, the same in every row of a report; a plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it said. A tail field: a caller whose header ends before it gets its rows without it."}
         init:
           name: ANIRA_PLAN_INFO_INIT
           value: "sizeof(anira_plan_info), 0u, ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, 0.0, 0u, 0u, NULL, ANIRA_MEMORY_UNKNOWN, 0u, 0.0, 0.0, ANIRA_WARMUP_OUTCOME_NONE, 0u, 0.0, ANIRA_RT_UNMEASURED, 0u, ANIRA_PLAN_READY, 0u, 0.0, 0.0, ANIRA_HOOK_SOURCE_NONE, ANIRA_EXECUTION_AUTO, 0.0"
@@ -5554,7 +5550,7 @@ headers:
         nonblocking: true
         status: promised
         since: "0.2"
-        doc: "The inference threads inside their loops now, the pool's and the user-driven ones alike. A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively the pool is inside its loops by the time anira_handler_prepare returns."
+        doc: "The inference threads inside their loops now, the thread groups' and the user-driven ones alike (a user-driven thread that takes none of the queue's work is not counted). A Wasm Worker anira starts enters its loop asynchronously, once the browser has started it (the main thread must yield to its event loop first) and its worker module is imported and booted: a host that waits for the inferences of a prepared handler on the main thread (an offline render, anira_handler_process_wait) first waits, yielding, until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively the pool is inside its loops by the time anira_handler_prepare returns."
         return_doc: "The count."
       - kind: function
         name: anira_em_audio_node_create

@@ -233,13 +233,13 @@ anira_status ANIRA_CALL anira_context_create(const anira_context_config* config,
     context->m_sink =
         anira::detail::add_log_sink(config->m_sink, config->m_sink_user_data, config->m_log_level);
     try {
-        anira::Core::register_context(*config);
+        context->m_thread_counts = anira::Core::register_context(*config);
         context->m_registered = true;
         apply_log_flags(*context, true);
         probe(context->m_capabilities, context->m_config);
     } catch (...) {
         apply_log_flags(*context, false);
-        if (context->m_registered) { anira::Core::unregister_context(context->m_config); }
+        if (context->m_registered) { anira::Core::unregister_context(context->m_thread_counts); }
         anira::detail::remove_log_sink(context->m_sink);
         throw;
     }
@@ -261,7 +261,7 @@ void ANIRA_CALL anira_context_destroy(anira_context* context) ANIRA_NOEXCEPT try
     // queued before the destroy reach it.
     if (context->m_registered) {
         context->m_registered = false;
-        anira::Core::unregister_context(context->m_config);
+        anira::Core::unregister_context(context->m_thread_counts);
     }
     anira::detail::remove_log_sink(context->m_sink);
     context->m_sink = 0;

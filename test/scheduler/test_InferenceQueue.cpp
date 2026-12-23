@@ -28,6 +28,7 @@
 #include "scheduler/HardStream.h"
 #include "scheduler/QueueCapacity.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -284,9 +285,9 @@ TEST(InferenceQueue, TheCoreTakesLittleResidentMemory) {
     anira_context_config* config = nullptr;
     ASSERT_EQ(anira_context_config_create(&config, nullptr), ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10), ANIRA_OK);
-    Core::register_context(*config);
+    const scheduler::GroupSizes counts = Core::register_context(*config);
     const long long after = resident_bytes();
-    Core::unregister_context(*config);
+    Core::unregister_context(counts);
     anira_context_config_destroy(config);
     const double taken = static_cast<double>(after - before) / k_mib;
     std::printf("the core takes %.2f MiB resident\n", taken);

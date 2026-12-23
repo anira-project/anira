@@ -17,6 +17,7 @@
 
 #include "../utils/Backoff.h"
 #include "SessionElement.h"
+#include "ThreadGroup.h"
 #if defined(_WIN32)
 #include "../utils/HighResolutionTimer.h"
 #endif
@@ -36,15 +37,6 @@ class InstanceWaitList;  // src/scheduler/InstanceWaitList.h: the jobs waiting f
 /// namespace so that no class of namespace anira is defined both in libanira and in the
 /// header-only anira.hpp.
 namespace scheduler {
-
-/**
- * @brief The two thread groups of a context (anira_context_config_set_realtime_threads,
- * anira_context_config_set_normal_threads): the realtime threads run REALTIME work at the
- * real-time OS class, the normal threads NORMAL work at the normal one. A thread's group is its
- * name and OS class (InferenceThread::start) and the idle wait it runs; the work it takes is its
- * work classes (InferenceThread::work_classes), which a group set to ANIRA_THREADS_SHARED widens.
- */
-enum class ThreadGroup : uint8_t { Realtime = 0, Normal = 1 };
 
 /// The OS thread name of a group's threads: "anira-realtime", "anira-normal".
 const char* thread_name(ThreadGroup group) noexcept;
@@ -271,8 +263,9 @@ public:
     /**
      * @brief Number of inference threads currently active in the process.
      *
-     * Native: threads inside run_loop() right now — the auto-managed pool once started
-     * plus any user-created threads; the same number as get_num_loop_active().
+     * Native: threads inside run_loop() right now that take the queue's work — the thread
+     * groups' once started plus any user-created threads; the same number as
+     * get_num_loop_active().
      * WebAssembly: threads between start() and stop(); counted there (start() creates the
      * Wasm Worker synchronously) rather than at run_loop() entry, so the count is already
      * visible when start() returns, before the Worker imports its module and enters its
@@ -282,12 +275,16 @@ public:
     static unsigned int get_num_active_threads();
 
     /**
-     * @brief Number of threads inside run_loop() right now, on every platform.
+     * @brief Number of threads inside run_loop() right now that take the queue's work
+     * (takes_queue_work()), on every platform.
      *
      * Counts run_loop() entries and exits wherever they happen, so on WebAssembly a
      * Worker that is still inside its loop after the main instance called stop() is
      * counted until it leaves (there get_num_active_threads() already says 0).
-     * Core::release_core_if_idle() consults it.
+     * Core::release_core_if_idle() consults it. A thread that takes none of the queue's work
+     * is left out (it waits for its stop in wait_for_stop(), which touches neither the queue
+     * nor the core's state, so the core may be freed while it waits): a wait or a warm-up pass
+     * that asks whether a thread will run its job never counts on it.
      */
     static unsigned int get_num_loop_active();
 
@@ -383,10 +380,12 @@ public:
     static unsigned int get_num_in_flight() noexcept;
 
     /**
-     * @brief True while at least one thread is inside run_loop(), on every platform.
+     * @brief True while at least one thread that takes the queue's work is inside run_loop(),
+     * on every platform.
      *
-     * The relaxed read of the same count get_num_loop_active() reports (the auto-managed
-     * pool plus every user-created thread that runs the loop), for the waits for a chunk
+     * The relaxed read of the same count get_num_loop_active() reports (the thread groups'
+     * threads plus every user-created thread that runs the loop and takes the queue's work),
+     * for the waits for a chunk
      * (Core::wait_for_chunk): a wait whose completion no thread could ever signal ends
      * with Core::WaitOutcome::NoThread instead of running to its deadline. A host that
      * drives execute() itself without run_loop() is not counted. WebAssembly: a thread of

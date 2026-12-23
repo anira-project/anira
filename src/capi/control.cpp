@@ -55,6 +55,7 @@
 #include "../scheduler/InferenceThread.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
+#include "../scheduler/ThreadGroup.h"
 #include "../scheduler/Warmup.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
@@ -3220,12 +3221,12 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // effect: the level, the thread groups as this session's prepare leaves them, this handler's
     // context.
     if (processor != nullptr) {
-        const anira::Core::GroupSizes groups =
+        const anira::scheduler::GroupSizes groups =
             anira::Core::prospective_group_sizes(handler.m_context->m_config);
         anira_init_info init = ANIRA_INIT_INFO_INIT;
         init.log_level = static_cast<uint32_t>(anira::get_log_level());
-        init.realtime_threads = static_cast<uint32_t>(groups.m_realtime);
-        init.normal_threads = static_cast<uint32_t>(groups.m_normal);
+        init.realtime_threads = groups.m_realtime;
+        init.normal_threads = groups.m_normal;
         init.context = handler.m_context;
         const anira_status init_status = processor->ensure_init(init);
         if (init_status != ANIRA_OK) {

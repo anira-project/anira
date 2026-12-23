@@ -2106,9 +2106,10 @@ public:
 
     /// The realtime threads ("anira-realtime"), the thread group that runs REALTIME work, every
     /// Hard handler's, at the real-time OS class: a count, ANIRA_THREADS_AUTO (the default: half
-    /// the hardware threads, at least one), 0 (the host brings them: InferenceThread) or
-    /// ANIRA_THREADS_SHARED (REALTIME work runs on the normal threads). A prepare grows the
-    /// group to the largest count among the live contexts; no running group shrinks.
+    /// the hardware threads, at least one), 0 (this context asks for none: the host brings them,
+    /// InferenceThread, unless another live context asks for some) or ANIRA_THREADS_SHARED
+    /// (REALTIME work runs on the normal threads). A prepare grows the group to the largest count
+    /// among the live contexts; no running group shrinks.
     ContextConfig& realtime_threads(uint32_t count) {
         detail::check(anira_context_config_set_realtime_threads(m_config, count),
                       "anira_context_config_set_realtime_threads");
@@ -2128,7 +2129,7 @@ public:
     }
     /// The normal threads ("anira-normal"), the thread group that runs NORMAL work (the Async
     /// contract's background jobs) at the normal OS class: a count, ANIRA_THREADS_AUTO (the
-    /// default: the realtime threads' count natively, ANIRA_THREADS_SHARED on WebAssembly), 0
+    /// default: half the hardware threads natively, ANIRA_THREADS_SHARED on WebAssembly), 0
     /// (the host brings them) or ANIRA_THREADS_SHARED (NORMAL work runs on the realtime
     /// threads). The group starts with the first handler whose work it runs, so a host of Hard
     /// handlers never has normal threads unless the realtime group is ANIRA_THREADS_SHARED.

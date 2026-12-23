@@ -14,6 +14,7 @@
 #include "gtest/gtest.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/ThreadGroup.h"
 
 using namespace anira;
 
@@ -60,7 +61,7 @@ TEST(CoreLifecycleTest, AutoThreadsAreHalfTheHardwareThreadsAtLeastOne) {
     ASSERT_EQ(config.m_realtime_threads, ANIRA_THREADS_AUTO) << "the config's default";
     ASSERT_EQ(config.m_normal_threads, ANIRA_THREADS_AUTO) << "the config's default";
     EXPECT_EQ(Core::prospective_realtime_work_threads(config), expected);
-    const Core::GroupSizes sizes = Core::prospective_group_sizes(config);
+    const scheduler::GroupSizes sizes = Core::prospective_group_sizes(config);
     EXPECT_EQ(sizes.m_realtime, expected);
     EXPECT_EQ(sizes.m_normal, 0U) << "no NORMAL work: the normal threads do not start";
     {
@@ -109,9 +110,6 @@ TEST(CoreLifecycleTest, NextGenerationAppliesItsOwnConfig) {
     EXPECT_EQ(Core::get_num_inference_threads(), 0u);
 }
 
-// While sessions exist, a later configuration only ever shrinks the pool (and never
-// to zero: 0 means "no preference"), it does not grow it — the rule of the previous
-// implementation, kept unchanged.
 // A later session's prepare grows the realtime threads to the largest count among the live
 // contexts and its own, and a smaller count (or 0, the host's threads) shrinks nothing (#211).
 TEST(CoreLifecycleTest, LaterSessionsOnlyGrowTheRealtimeThreads) {

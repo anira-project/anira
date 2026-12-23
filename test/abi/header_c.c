@@ -295,7 +295,6 @@ int anira_header_c_probe(void) {
         anira_dtype dtype = 0u;
         anira_miss_fn miss = NULL;
         void* miss_user_data = NULL;
-        anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF;
         anira_log_desc log = ANIRA_LOG_DESC_INIT;
         anira_engine engine = ANIRA_ENGINE_FORCE32;
         anira_provider provider = ANIRA_PROVIDER_FORCE32;
@@ -361,14 +360,9 @@ int anira_header_c_probe(void) {
                               ANIRA_ERROR_INVALID_ARGUMENT
                           ? 1
                           : 0;
+            checks += anira_context_config_realtime_threads(NULL) == 0u ? 1 : 0;
             checks +=
-                anira_context_config_realtime_threads(NULL, &count) == ANIRA_ERROR_INVALID_ARGUMENT
-                    ? 1
-                    : 0;
-            checks +=
-                anira_context_config_normal_idle_wait(NULL, &wait) == ANIRA_ERROR_INVALID_ARGUMENT
-                    ? 1
-                    : 0;
+                anira_context_config_normal_idle_wait(NULL) == ANIRA_WAIT_STRATEGY_FORCE32 ? 1 : 0;
             checks += anira_context_config_log(NULL, &log) == ANIRA_ERROR_INVALID_ARGUMENT ? 1 : 0;
         }
     }
