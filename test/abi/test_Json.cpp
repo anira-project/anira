@@ -290,6 +290,14 @@ TEST(AbiJsonModel, TheDeclarationsOfOneInferenceRoundTrip) {
     const Loaded second(once.c_str());
     ASSERT_EQ(second.m_status, ANIRA_OK) << second.m_err.message;
     EXPECT_EQ(model_text(second.m_config), once);
+
+    // A Buffer's overlap without a window, which validation refuses, is kept as it was read.
+    const Loaded overlapped(R"({"inputs": [{"name": "clip", "role": "buffer",
+                                           "axes": [["time", 64]], "overlap": 16}]})");
+    ASSERT_EQ(overlapped.m_status, ANIRA_OK) << overlapped.m_err.message;
+    const std::string kept = model_text(overlapped.m_config);
+    EXPECT_NE(kept.find("\"overlap\": 16"), std::string::npos) << kept;
+    EXPECT_EQ(kept.find("\"window\""), std::string::npos) << kept;
 }
 
 TEST(AbiJsonModel, StateSourceRejectionsNameTheKeyPath) {
