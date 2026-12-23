@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -593,14 +594,14 @@ TEST(AbiContext, TheThreadPoliciesThatCannotApplyAreRefused) {
         const char* m_name;
         uint32_t m_realtime_threads = 2;
         uint32_t m_normal_threads = ANIRA_THREADS_AUTO;
-        anira_thread_policy m_realtime = ANIRA_THREAD_POLICY_INIT;
-        anira_thread_policy m_normal = ANIRA_THREAD_POLICY_INIT;
+        std::optional<anira_thread_policy> m_realtime;  ///< empty: never set
+        std::optional<anira_thread_policy> m_normal;
         const char* m_refusal = nullptr;  ///< nullptr: created
     };
     const auto with = [](void (*fill)(anira_thread_policy&)) {
         anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
         fill(policy);
-        return policy;
+        return std::optional<anira_thread_policy>(policy);
     };
     const std::vector<Case> cases{
         {.m_name = "every field AUTO"},
@@ -707,6 +708,37 @@ TEST(AbiContext, TheThreadPoliciesThatCannotApplyAreRefused) {
          .m_normal_threads = ANIRA_THREADS_SHARED,
          .m_normal = with([](anira_thread_policy& p) { p.priority = ANIRA_THREAD_PRIORITY_LOW; }),
          .m_refusal = "normal_thread_policy is set for normal_threads ANIRA_THREADS_SHARED"},
+        {.m_name = "a policy of every field AUTO, set on a SHARED group",
+         .m_realtime_threads = ANIRA_THREADS_SHARED,
+         .m_normal_threads = 2,
+         .m_realtime = std::optional<anira_thread_policy>(ANIRA_THREAD_POLICY_INIT),
+         .m_refusal = "realtime_thread_policy is set for realtime_threads ANIRA_THREADS_SHARED"},
+        {.m_name = "the realtime fallback's nice not below the normal nice",
+         .m_realtime = with([](anira_thread_policy& p) { p.linux_nice = 5; }),
+         .m_refusal = "realtime_thread_policy.linux_nice 5 is not below "
+                      "normal_thread_policy.linux_nice 0"},
+        {.m_name = "a VERY_HIGH normal group beside a REALTIME one (both at nice -10 unless FIFO)",
+         .m_normal =
+             with([](anira_thread_policy& p) { p.priority = ANIRA_THREAD_PRIORITY_VERY_HIGH; }),
+         .m_refusal = "realtime_thread_policy.linux_nice -10 is not below "
+                      "normal_thread_policy.linux_nice -10"},
+        {.m_name = "the normal nice set above the realtime one",
+         .m_realtime = with([](anira_thread_policy& p) { p.linux_nice = -15; }),
+         .m_normal = with([](anira_thread_policy& p) {
+             p.priority = ANIRA_THREAD_PRIORITY_VERY_HIGH;
+             p.linux_nice = -12;
+         })},
+        {.m_name = "an Apple constraint past the kernel's fields",
+         .m_realtime = with([](anira_thread_policy& p) { p.apple_constraint_ms = 5000.0; }),
+         .m_refusal = "realtime_thread_policy.apple_constraint_ms 5000 ms is above 4294 ms"},
+        {.m_name = "an Apple period past the kernel's fields",
+         .m_realtime = with([](anira_thread_policy& p) { p.apple_period_ms = 4295.0; }),
+         .m_refusal = "realtime_thread_policy.apple_period_ms 4295 ms is above 4294 ms"},
+        {.m_name = "Apple's longest constraint and period",
+         .m_realtime = with([](anira_thread_policy& p) {
+             p.apple_constraint_ms = 4294.0;
+             p.apple_period_ms = 4294.0;
+         })},
         {.m_name = "one group SHARED, the other at any level",
          .m_realtime_threads = ANIRA_THREADS_SHARED,
          .m_normal_threads = 2,
@@ -722,13 +754,17 @@ TEST(AbiContext, TheThreadPoliciesThatCannotApplyAreRefused) {
         ASSERT_EQ(
             anira_context_config_set_normal_threads(config.m_config, test_case.m_normal_threads),
             ANIRA_OK);
-        ASSERT_EQ(
-            anira_context_config_set_realtime_thread_policy(config.m_config, &test_case.m_realtime),
-            ANIRA_OK)
-            << "the setter checks nothing but the size";
-        ASSERT_EQ(
-            anira_context_config_set_normal_thread_policy(config.m_config, &test_case.m_normal),
-            ANIRA_OK);
+        if (test_case.m_realtime) {
+            ASSERT_EQ(anira_context_config_set_realtime_thread_policy(config.m_config,
+                                                                      &*test_case.m_realtime),
+                      ANIRA_OK)
+                << "the setter checks nothing but the size";
+        }
+        if (test_case.m_normal) {
+            ASSERT_EQ(anira_context_config_set_normal_thread_policy(config.m_config,
+                                                                    &*test_case.m_normal),
+                      ANIRA_OK);
+        }
         anira_context* context = nullptr;
         anira_error err = ANIRA_ERROR_INIT;
         const anira_status status = anira_context_create(config.m_config, &context, &err);
@@ -776,6 +812,30 @@ TEST(AbiContext, ALaterContextWithAnotherThreadPolicyIsReported) {
                       "for another (linux_fifo_priority, linux_nice)",
                       "native"));
     EXPECT_FALSE(collector.has("the core's normal threads run under", "native"));
+    // The normal threads' policy likewise; a level's own nice spelled out is no mismatch.
+    const Config normal_later;
+    anira_thread_policy normal_spelled = ANIRA_THREAD_POLICY_INIT;
+    normal_spelled.linux_nice = 0;
+    ASSERT_EQ(anira_context_config_set_normal_thread_policy(normal_later.m_config, &normal_spelled),
+              ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_log_level(normal_later.m_config, ANIRA_LOG_WARNING),
+              ANIRA_OK);
+    anira_context* d = create(normal_later);
+    EXPECT_FALSE(collector.has("the core's normal threads run under", "native")) << "NORMAL's nice";
+    const Config normal_other;
+    anira_thread_policy low = ANIRA_THREAD_POLICY_INIT;
+    low.priority = ANIRA_THREAD_PRIORITY_LOW;
+    ASSERT_EQ(anira_context_config_set_normal_thread_policy(normal_other.m_config, &low), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_log_level(normal_other.m_config, ANIRA_LOG_WARNING),
+              ANIRA_OK);
+    anira_context* e = create(normal_other);
+    EXPECT_TRUE(
+        collector.has("thread policy mismatch: the core's normal threads run under their "
+                      "first context's policy, but a new context or session asks for "
+                      "another (priority, linux_nice)",
+                      "native"));
+    anira_context_destroy(e);
+    anira_context_destroy(d);
     anira_context_destroy(c);
     anira_context_destroy(b);
     anira_context_destroy(a);

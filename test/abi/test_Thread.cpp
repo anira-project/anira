@@ -8,6 +8,7 @@
 #include <anira/abi/tensor.h>
 #include <anira/abi/thread.h>
 #include <gtest/gtest.h>
+#include <tanh/core/threading/Thread.h>
 
 #include <array>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include <string>
 #include <system_error>
 #if defined(__linux__)
+#include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -33,10 +35,12 @@
 
 #include "../../extras/models/model_files.h"
 #include "../support/log_record_collector.h"
+#include "capi/thread_policy.h"
 #include "float_face.h"
 #include "handler_support.h"
 #include "scheduler/Core.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/ThreadGroup.h"
 
 using namespace anira;
 
@@ -279,32 +283,34 @@ TaskClass this_thread_class() {
         .value_or(TaskClass{});
 }
 
-/// Whether a thread of this process may set `nice` on itself, coming from `current`: raising it
-/// always, lowering it within RLIMIT_NICE (the lowest nice is 20 minus the limit) or as root.
-bool nice_reachable(int nice, int current) {
-    if (nice >= current || geteuid() == 0) { return true; }
-    rlimit limit{};
-    if (getrlimit(RLIMIT_NICE, &limit) != 0) { return false; }
-    return limit.rlim_cur == RLIM_INFINITY || 20 - static_cast<long long>(limit.rlim_cur) <= nice;
+/// Whether a thread this thread starts may set `nice` on itself: a scratch thread tries it, so the
+/// answer is the kernel's for anira's threads too (the same creator, rights, limits and cgroup).
+bool nice_reachable(int nice) {
+    bool reachable = false;
+    std::thread probe(
+        [nice, &reachable] { reachable = setpriority(PRIO_PROCESS, gettid(), nice) == 0; });
+    probe.join();
+    return reachable;
 }
 
 /// The nice a thread started by `creator` ends at when its level asks for `nice`: that, or the
-/// inherited one where it may not lower it (tanh-lib logs a Warning and keeps it).
+/// inherited one where it may not set it (tanh-lib logs a Warning and keeps it).
 int nice_granted(int nice, const TaskClass& creator) {
-    return nice_reachable(nice, creator.m_nice) ? nice : creator.m_nice;
+    return nice_reachable(nice) ? nice : creator.m_nice;
 }
 
-/// Whether a thread of this process may ask for SCHED_FIFO `priority`: within RLIMIT_RTPRIO, as
-/// root, or at or below the real-time priority it inherits.
-bool fifo_reachable(int priority, const TaskClass& creator) {
-    if (geteuid() == 0) { return true; }
-    if ((creator.m_policy == SCHED_FIFO || creator.m_policy == SCHED_RR) &&
-        creator.m_rt_priority >= priority) {
-        return true;
-    }
-    rlimit limit{};
-    if (getrlimit(RLIMIT_RTPRIO, &limit) != 0) { return false; }
-    return limit.rlim_cur == RLIM_INFINITY || std::cmp_greater_equal(limit.rlim_cur, priority);
+/// Whether a thread this thread starts may switch to SCHED_FIFO `priority`, asked of the kernel
+/// by a scratch thread as nice_reachable does.
+bool fifo_reachable(int priority) {
+    bool reachable = false;
+    std::thread probe([priority, &reachable] {
+        // NOLINTNEXTLINE(misc-include-cleaner) <sched.h>'s (glibc defines it in a bits header)
+        sched_param param{};
+        param.sched_priority = priority;
+        reachable = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) == 0;
+    });
+    probe.join();
+    return reachable;
 }
 
 /// The words tanh-lib's to_string(ThreadState) gives a SCHED_OTHER thread at `nice`.
@@ -409,6 +415,59 @@ TEST(AbiThreadGroups, AHostThreadOfASharedGroupWaitsByTheServingGroupsIdleWait) 
     }
 }
 
+#ifndef __EMSCRIPTEN__
+// What a group's policy hands tanh-lib, on every platform: AUTO resolved for the group (the
+// realtime threads RealTime at SCHED_FIFO 4 and Apple's 7.5 ms within 15 ms, the normal threads
+// Normal), the level's nice spelled out, the REALTIME fields on REALTIME alone and the relative
+// priority below it.
+TEST(AbiThreadGroups, AGroupsPolicyMapsToTanhLibsPolicy) {
+    using anira::capi::resolved_policy;
+    using anira::capi::to_thread_policy;
+    const thl::core::ThreadPolicy realtime_auto = to_thread_policy(
+        resolved_policy(ANIRA_THREAD_POLICY_INIT, scheduler::ThreadGroup::Realtime));
+    EXPECT_EQ(realtime_auto.m_priority, thl::core::ThreadPriority::RealTime);
+    EXPECT_EQ(realtime_auto.m_linux.m_fifo_priority, 4);
+    EXPECT_EQ(realtime_auto.m_linux.m_nice, std::optional<int>{-10});
+    EXPECT_EQ(realtime_auto.m_apple.m_time_constraint,
+              (thl::core::RealtimeConstraint{.m_period_ms = 0.0,
+                                             .m_computation_ms = 7.5,
+                                             .m_constraint_ms = 15.0}));
+    EXPECT_EQ(realtime_auto.m_apple.m_relative_priority, 0);
+    const thl::core::ThreadPolicy normal_auto =
+        to_thread_policy(resolved_policy(ANIRA_THREAD_POLICY_INIT, scheduler::ThreadGroup::Normal));
+    EXPECT_EQ(normal_auto.m_priority, thl::core::ThreadPriority::Normal);
+    EXPECT_EQ(normal_auto.m_linux.m_fifo_priority, 0);
+    EXPECT_EQ(normal_auto.m_linux.m_nice, std::optional<int>{0});
+    EXPECT_EQ(normal_auto.m_apple.m_time_constraint, thl::core::RealtimeConstraint{});
+
+    anira_thread_policy set = ANIRA_THREAD_POLICY_INIT;
+    set.linux_fifo_priority = 9;
+    set.linux_nice = -3;
+    set.apple_computation_ms = 2.5;
+    set.apple_constraint_ms = 5.0;
+    set.apple_period_ms = 10.0;
+    const thl::core::ThreadPolicy realtime_set =
+        to_thread_policy(resolved_policy(set, scheduler::ThreadGroup::Realtime));
+    EXPECT_EQ(realtime_set.m_linux.m_fifo_priority, 9);
+    EXPECT_EQ(realtime_set.m_linux.m_nice, std::optional<int>{-3});
+    EXPECT_EQ(realtime_set.m_apple.m_time_constraint,
+              (thl::core::RealtimeConstraint{.m_period_ms = 10.0,
+                                             .m_computation_ms = 2.5,
+                                             .m_constraint_ms = 5.0}));
+
+    anira_thread_policy low = ANIRA_THREAD_POLICY_INIT;
+    low.priority = ANIRA_THREAD_PRIORITY_LOW;
+    low.apple_relative_priority = -4;
+    const thl::core::ThreadPolicy normal_low =
+        to_thread_policy(resolved_policy(low, scheduler::ThreadGroup::Normal));
+    EXPECT_EQ(normal_low.m_priority, thl::core::ThreadPriority::Low);
+    EXPECT_EQ(normal_low.m_linux.m_fifo_priority, 0);
+    EXPECT_EQ(normal_low.m_linux.m_nice, std::optional<int>{10});
+    EXPECT_EQ(normal_low.m_apple.m_time_constraint, thl::core::RealtimeConstraint{});
+    EXPECT_EQ(normal_low.m_apple.m_relative_priority, -4);
+}
+#endif
+
 #if defined(__linux__)
 // The threads of a group carry its name and its OS class: the realtime threads "anira-realtime",
 // the normal threads "anira-normal" (under a realtime SHARED they run every Hard handler's work) at
@@ -477,10 +536,11 @@ TEST(AbiThreadGroups, TheRealtimeThreadsRunAtFifo4OrTheirFallbackAndTheInfoRecor
     anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
     ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
     const TaskClass creator = this_thread_class();
+    ASSERT_EQ(count_settled("anira-realtime", 2U), 2U);
     const std::vector<TaskClass> realtime = threads_named("anira-realtime");
     ASSERT_EQ(realtime.size(), 2U);
     std::string expected;
-    if (fifo_reachable(4, creator)) {
+    if (fifo_reachable(4)) {
         for (const TaskClass& thread : realtime) {
             EXPECT_EQ(thread.m_policy, SCHED_FIFO);
             EXPECT_EQ(thread.m_rt_priority, 4);
@@ -493,14 +553,42 @@ TEST(AbiThreadGroups, TheRealtimeThreadsRunAtFifo4OrTheirFallbackAndTheInfoRecor
             EXPECT_EQ(thread.m_nice, nice);
         }
         expected = other_at(nice);
-        EXPECT_TRUE(collector.has("the system refused the level asked for", "native"));
+        EXPECT_TRUE(collector.has("the system did not grant the policy asked for", "native"));
         if (nice == -10) {
             EXPECT_TRUE(collector.has(("VeryHigh " + other_at(-10)).c_str(), "native"));
         }
     }
     EXPECT_TRUE(collector.has("realtime threads: 2 started at", "native"));
     EXPECT_TRUE(collector.has(expected.c_str(), "native")) << expected;
-    EXPECT_TRUE(collector.has("under the policy RealTime (Linux: SCHED_FIFO 4", "native"));
+    EXPECT_TRUE(
+        collector.has("under the policy RealTime (Linux: SCHED_FIFO 4, nice -10", "native"));
+}
+
+// A set SCHED_FIFO priority is what the realtime threads ask for, and get where the user may: the
+// Info record names it either way.
+TEST(AbiThreadGroups, ASetFifoPriorityIsWhatTheRealtimeThreadsAskFor) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    ASSERT_EQ(count_settled("anira-realtime", 0U), 0U);
+    anira_test::RecordCollector collector;
+    anira_thread_policy fifo_3 = ANIRA_THREAD_POLICY_INIT;
+    fifo_3.linux_fifo_priority = 3;
+    const anira_test::Context context(
+        anira_test::Context::Groups{.m_realtime = 1U, .m_realtime_thread_policy = fifo_3},
+        ANIRA_LOG_INFO);
+    anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
+    EXPECT_TRUE(
+        collector.has("under the policy RealTime (Linux: SCHED_FIFO 3, nice -10", "native"));
+    ASSERT_EQ(count_settled("anira-realtime", 1U), 1U);
+    const TaskClass thread = threads_named("anira-realtime").front();
+    if (fifo_reachable(3)) {
+        EXPECT_EQ(thread.m_policy, SCHED_FIFO);
+        EXPECT_EQ(thread.m_rt_priority, 3);
+        EXPECT_TRUE(collector.has("1 started at RealTime (SCHED_FIFO 3)", "native"));
+    } else {
+        EXPECT_EQ(thread.m_policy, SCHED_OTHER) << "RealTime refused: its fallback";
+        EXPECT_TRUE(collector.has("the system did not grant the policy asked for", "native"));
+    }
 }
 
 // A group's policy is what its threads apply: a realtime level below REALTIME (a host whose audio
@@ -512,41 +600,56 @@ TEST(AbiThreadGroups, AGroupsThreadsApplyItsPolicy) {
     anira_thread_policy background = ANIRA_THREAD_POLICY_INIT;
     background.priority = ANIRA_THREAD_PRIORITY_BACKGROUND;
     const TaskClass creator = this_thread_class();
-    {
+    for (const std::optional<int32_t> nice :
+         {std::optional<int32_t>{}, std::optional<int32_t>{15}}) {
+        SCOPED_TRACE(nice ? "LOW at a set nice of 15" : "LOW at its own nice");
         ASSERT_TRUE(anira_test::fresh_core());
+        ASSERT_EQ(count_settled("anira-realtime", 0U), 0U);
+        anira_thread_policy realtime_policy = low;
+        if (nice) { realtime_policy.linux_nice = *nice; }
         const anira_test::Context context(
             anira_test::Context::Groups{.m_realtime = 2U,
-                                        .m_realtime_thread_policy = low,
+                                        .m_realtime_thread_policy = realtime_policy,
                                         .m_normal_thread_policy = background});
         anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
         ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
             << handler.m_err.message;
+        ASSERT_EQ(count_settled("anira-realtime", 2U), 2U);
         const std::vector<TaskClass> realtime = threads_named("anira-realtime");
         ASSERT_EQ(realtime.size(), 2U);
         for (const TaskClass& thread : realtime) {
             EXPECT_EQ(thread.m_policy, SCHED_OTHER);
-            EXPECT_EQ(thread.m_nice, nice_granted(10, creator)) << "LOW is nice 10";
+            EXPECT_EQ(thread.m_nice, nice_granted(nice.value_or(10), creator)) << "LOW is nice 10";
         }
     }
     {
         ASSERT_TRUE(anira_test::fresh_core());
+        ASSERT_EQ(count_settled("anira-normal", 0U), 0U);
+        anira_test::RecordCollector collector;
         const anira_test::Context context(
             anira_test::Context::Groups{.m_realtime = ANIRA_THREADS_SHARED,
                                         .m_normal = 2U,
-                                        .m_normal_thread_policy = background});
+                                        .m_normal_thread_policy = background},
+            ANIRA_LOG_INFO);
         anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
         ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK)
             << handler.m_err.message;
+        ASSERT_EQ(count_settled("anira-normal", 2U), 2U);
         const std::vector<TaskClass> normal = threads_named("anira-normal");
         ASSERT_EQ(normal.size(), 2U);
         for (const TaskClass& thread : normal) {
             EXPECT_EQ(thread.m_policy, SCHED_IDLE) << "BACKGROUND is SCHED_IDLE";
         }
+        EXPECT_TRUE(collector.has(
+            "normal threads: 2 started at Background (SCHED_IDLE), under the policy Background",
+            "native"));
+        EXPECT_FALSE(collector.has("realtime threads:", "native")) << "realtime SHARED: none";
     }
     {
         // A REALTIME host thread under a realtime SHARED runs the normal threads' work, and
         // their policy.
         ASSERT_TRUE(anira_test::fresh_core());
+        ASSERT_EQ(count_settled("anira-realtime", 0U), 0U);
         const anira_test::Context context(
             anira_test::Context::Groups{.m_realtime = ANIRA_THREADS_SHARED,
                                         .m_normal = 0U,
@@ -554,10 +657,37 @@ TEST(AbiThreadGroups, AGroupsThreadsApplyItsPolicy) {
         anira_inference_thread* thread = host_thread(context, ANIRA_THREAD_REALTIME);
         anira_error err = ANIRA_ERROR_INIT;
         ASSERT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
+        ASSERT_EQ(count_settled("anira-realtime", 1U), 1U);
         const std::vector<TaskClass> host = threads_named("anira-realtime");
         ASSERT_EQ(host.size(), 1U);
         EXPECT_EQ(host.front().m_policy, SCHED_IDLE);
         anira_inference_thread_destroy(thread);
+    }
+}
+
+// The normal threads leave a class they would inherit: NORMAL sets SCHED_OTHER at nice 0
+// explicitly (tanh-lib v0.9.0; v0.8.0's Normal set nothing). Started by a SCHED_BATCH thread,
+// which any thread may become, they run SCHED_OTHER.
+TEST(AbiThreadGroups, TheNormalThreadsLeaveTheirCreatorsClass) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    ASSERT_EQ(count_settled("anira-normal", 0U), 0U);
+    const anira_test::Context context(
+        anira_test::Context::Groups{.m_realtime = ANIRA_THREADS_SHARED, .m_normal = 2U});
+    anira_test::Handler handler(context, anira_test::gain_with_custom(), k_custom_only);
+    bool batch = false;
+    anira_status status = ANIRA_ERROR_INVALID_STATE;
+    std::thread creator([&] {
+        // NOLINTNEXTLINE(misc-include-cleaner) <sched.h>'s (glibc defines it in a bits header)
+        const sched_param param{};
+        batch = pthread_setschedparam(pthread_self(), SCHED_BATCH, &param) == 0;
+        if (batch) { status = handler.prepare(anira_test::explicit_contract()); }
+    });
+    creator.join();
+    if (!batch) { GTEST_SKIP() << "the system refuses SCHED_BATCH to a thread of this process"; }
+    ASSERT_EQ(status, ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(count_settled("anira-normal", 2U), 2U);
+    for (const TaskClass& normal : threads_named("anira-normal")) {
+        EXPECT_EQ(normal.m_policy, SCHED_OTHER) << "not the creator's SCHED_BATCH";
     }
 }
 
