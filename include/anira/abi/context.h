@@ -12,19 +12,22 @@
  * anira_context is a refcounted handle over the immortal core, one core per copy of anira (a
  * shared library has one, every static embedding its own). anira_context_create reconciles the
  * context config into the core (the first context's config takes effect whole; later contexts
- * reconcile per field: wait strategy first wins, log level most verbose wins, the thread pool
- * only shrinks and never to zero, drain mode, queue capacity and drain interval first win with
- * a warning), registers the config's log sink and probes the capabilities. The clock and the
- * shutdown family of the core are abi/core.h. Two contexts in one copy are two views of one
- * core with two log sinks. Thread pool and inference queue are core-owned and exist exactly
- * while any handler in this copy exists; anira_shutdown is refused while a context or a handler
- * lives. In this pre-release every context is Host-only (the host domain alone): the probe
- * reports the compiled-in engines on the providers their runtimes report usable here (every
- * engine on ANIRA_PROVIDER_CPU, its first row; ONNX Runtime's available execution providers,
- * the enum's value where one fits and ANIRA_PROVIDER_CUSTOM with the runtime's own name in
- * provider_id else; LiteRT's registered accelerators by hardware, "gpu", "npu", "webnn"), and
- * two edges per backend row, from the host domain to the backend and from the backend back to
- * it; a device block on the config is ANIRA_ERROR_NOT_SUPPORTED at create.
+ * reconcile per field: which thread group is ANIRA_THREADS_SHARED and the groups' idle waits
+ * first win with a warning, each group's count grows to the largest a prepare's context asks
+ * for and never shrinks while the group runs, log level most verbose wins, drain mode, queue
+ * capacity and drain interval first win with a warning), registers the config's log sink and
+ * probes the capabilities. The clock and the shutdown family of the core are abi/core.h. Two
+ * contexts in one copy are two views of one core with two log sinks. The thread groups and the
+ * inference queue are core-owned; natively a group's threads exist while a session that runs on
+ * them does (on WebAssembly the group that runs REALTIME work while a context does too);
+ * anira_shutdown is refused while a context or a handler lives. In this pre-release every
+ * context is Host-only (the host domain alone): the probe reports the compiled-in engines on
+ * the providers their runtimes report usable here (every engine on ANIRA_PROVIDER_CPU, its
+ * first row; ONNX Runtime's available execution providers, the enum's value where one fits and
+ * ANIRA_PROVIDER_CUSTOM with the runtime's own name in provider_id else; LiteRT's registered
+ * accelerators by hardware, "gpu", "npu", "webnn"), and two edges per backend row, from the
+ * host domain to the backend and from the backend back to it; a device block on the config is
+ * ANIRA_ERROR_NOT_SUPPORTED at create.
  */
 
 #include <stddef.h>
@@ -174,21 +177,25 @@ typedef struct anira_edge_info {
  * @brief Creates a context over this copy's core: reconciles the config into the core (see the
  * file comment), registers the config's log sink so that it receives every record from
  * here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and
- * probes the capabilities. A device block on the config is refused in this pre-release.
- * On WebAssembly the pool's threads are Wasm Workers
- * (anira_em_context_config_set_worker_module names the module they import), started here
- * and kept while a context or a handler's session lives (natively the pool starts at a
- * session's prepare); a Worker enters its loop only once the main thread yields, which a
- * prepare that warms up needs (anira_em_inference_threads_in_loop, Context.ready() of
- * the web package); an ANIRA_WAIT_BLOCKING the config sets (the default there is
- * SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a
- * warning.
+ * probes the capabilities. A device block on the config is refused in this pre-release,
+ * and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED
+ * group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a
+ * realtime SHARED needs a normal count). On WebAssembly the threads of the group that
+ * runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names
+ * the module they import), started here and kept while a context or a handler's session
+ * lives (natively a group starts at a session's prepare); a Worker enters its loop only
+ * once the main thread yields, which a prepare that warms up needs
+ * (anira_em_inference_threads_in_loop, Context.ready() of the web package); an
+ * ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and
+ * ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.
  * @param config The context config; copied, destroyable right after.
  * @param out Receives the handle on success.
  * @param err Nullable.
  * @return ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or out,
- *         ANIRA_ERROR_NOT_SUPPORTED for a device block, ANIRA_ERROR_EXTENSION_UNCONSUMED for a
- *         context extension nothing consumes.
+ *         ANIRA_ERROR_NOT_SUPPORTED for a device block, ANIRA_ERROR_CONFIG for both thread
+ *         groups ANIRA_THREADS_SHARED or an idle wait set for a SHARED group (the message names
+ *         the settings), ANIRA_ERROR_EXTENSION_UNCONSUMED for a context extension nothing
+ *         consumes.
  * @par Thread contract
  * [main-thread]
  * @since ABI 0.2

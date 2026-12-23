@@ -443,7 +443,7 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForSeveralStreamedOutp
 }
 
 TEST(LatencyCalculatorClosedForm, InfeasibleConfigIsFlagged) {
-    // 2 hops of work per hop on 2 processors: the pool cannot keep up.
+    // 2 hops of work per hop on 2 processors: the inference threads cannot keep up.
     OracleCase const c{.m_p = 1,
                        .m_q = 1,
                        .m_reference = 64,

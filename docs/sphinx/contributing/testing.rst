@@ -160,23 +160,22 @@ Three sanitizer presets gate the merge queue; each reproduces locally:
    ``src/utils/RealtimeSanitizer.h``): the wait of an ordinary Hard entry under a driver ratio above
    0 (opened in ``Core::wait_for_chunk`` around the wait alone; the non-real-time mode's wait stays
    checked); the wake of the inference threads asleep on the job queue, once per call that submits
-   jobs to a pool of ``ANIRA_WAIT_BLOCKING`` (opened in ``detail::JobQueue::wake`` around the
-   kernel's wake alone, which only a sleeping thread calls for; the count's adds stay checked;
+   jobs to inference threads of ``ANIRA_WAIT_BLOCKING`` (opened in ``detail::JobQueue::wake`` around
+   the kernel's wake alone, which only a sleeping thread calls for; the count's adds stay checked;
    ``AbiExecution.ASubmitWakesASleepingInferenceThreadOutsideTheScope`` proves it, and without the
    exemption it fails); the ``reset`` and ``process`` of an engine without
-   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread (opened
-   in ``Core::call_engine`` around the engine call alone; a promising engine's calls and anira's own
-   code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on whichever
-   thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call alone; that
-   function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context on an
-   inference thread too, and a promised phase stays checked there). Prepare refuses an unpromised
-   phase the driver thread would run, so the phases that run unpromised are ``before_inference``
-   and ``after_inference`` under worker execution, on an inference thread; on the driver thread
-   every phase is checked. Everything else stays checked. The
-   compile-time half is ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under
-   ``-Werror=function-effects``: a nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a
-   function converted to a nonblocking callback type (``anira_miss_fn``) is declared
-   ``ANIRA_NONBLOCKING`` itself.
+   ``ANIRA_ENGINE_FLAG_REALTIME_SAFE`` that a forced inline handler runs on the driver thread
+   (opened in ``Core::call_engine`` around the engine call alone; a promising engine's calls and
+   anira's own code stay checked); and a processor phase whose bit is not in ``realtime_phases``, on
+   whichever thread runs it (opened in ``ProcessorRunner::run_phase`` around the processor's call
+   alone; that function is ``ANIRA_NONBLOCKING``, so an inference hook runs in a real-time context
+   on an inference thread too, and a promised phase stays checked there). Prepare refuses an
+   unpromised phase the driver thread would run, so the phases that run unpromised are
+   ``before_inference`` and ``after_inference`` under worker execution, on an inference thread; on
+   the driver thread every phase is checked. Everything else stays checked. The compile-time half is
+   ``anira_abi_rt_contract`` (``test/abi/test_rt_contract.c``) under ``-Werror=function-effects``: a
+   nonblocking body calls only ``ANIRA_NONBLOCKING`` entries, and a function converted to a
+   nonblocking callback type (``anira_miss_fn``) is declared ``ANIRA_NONBLOCKING`` itself.
 
    The inline path's proof runs here. ``test/abi/realtime_run.h`` is a pipeline with every
    per-chunk piece (a Static input and output, a declared State pair, a processor that fills and

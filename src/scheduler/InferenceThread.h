@@ -1,12 +1,15 @@
 #ifndef ANIRA_INFERENCETHREAD_H
 #define ANIRA_INFERENCETHREAD_H
 
+#include <anira/abi/config.h>
 #include <anira/abi/enums.h>
+#include <anira/abi/thread.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +19,7 @@
 
 #include "../utils/Backoff.h"
 #include "SessionElement.h"
+#include "ThreadGroup.h"
 #if defined(_WIN32)
 #include "../utils/HighResolutionTimer.h"
 #endif
@@ -36,6 +40,9 @@ class InstanceWaitList;  // src/scheduler/InstanceWaitList.h: the jobs waiting f
 /// header-only anira.hpp.
 namespace scheduler {
 
+/// The OS thread name of a group's threads: "anira-realtime", "anira-normal".
+const char* thread_name(ThreadGroup group) noexcept;
+
 /**
  * @brief Thread class for executing neural network inference operations.
  *
@@ -44,10 +51,11 @@ namespace scheduler {
  * It manages a concurrent queue of inference requests and processes them with minimal
  * latency while maintaining thread safety and real-time performance guarantees.
  *
- * On native builds start() runs the loop on a thl::core::Thread at
- * thl::core::ThreadPriority::RealTime, which on Apple platforms is the Mach time-constraint
- * policy (no period, computation 7.5 ms, constraint 15 ms: realtime_constraint(), anira's choice
- * with no setting, which #255 will derive from the prepared sessions). On
+ * On native builds start() runs the loop on a thl::core::Thread named for the thread's group
+ * ("anira-realtime", "anira-normal") under the thread policy it was made with (policy(): the
+ * group's anira_thread_policy, resolved; by default REALTIME for a realtime thread, SCHED_FIFO 4
+ * on Linux and Apple's time-constraint policy at 7.5 ms within 15 ms, and NORMAL for a normal
+ * one), and the thread reads back what it got (granted()). On
  * WebAssembly start() runs it on a Wasm Worker on the
  * module's shared memory (src/platform/emscripten/em_worker.h), with a stack and thread-local
  * block of its own, which first imports the worker module (set_worker_module(): the
@@ -86,9 +94,18 @@ public:
      *                      inference data structures to process
      * @param wait_strategy How run_loop() waits for new work when the queue is
      *                      empty (anira_wait_strategy: spin with backoff, or spin and then
-     *                      block on the queue's semaphore): the core's, the context's
-     *                      (ANIRA_WAIT_BLOCKING natively unless set). Ignored on WebAssembly
-     *                      builds, where an idle Wasm Worker parks on the wake word.
+     *                      block on the queue's semaphore): the idle wait of the thread's group as
+     *                      the core reconciled it (ANIRA_WAIT_BLOCKING natively unless set).
+     *                      Ignored on WebAssembly builds, where an idle Wasm Worker parks on the
+     *                      wake word.
+     * @param group The thread's group: its name and OS class at start()
+     * @param work_classes The work the thread takes (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL,
+     *                     ORed): the queue carries REALTIME work, every Hard handler's, so a
+     *                     thread without ANIRA_THREAD_REALTIME takes nothing from it (execute()
+     *                     returns false, run_loop() waits for its stop) until NORMAL work exists
+     * @param policy The OS policy start() applies, resolved (capi::resolved_policy): the policy
+     *               of the group that runs the thread's work (Core::make_inference_thread); none
+     *               for the AUTO policy of the thread's own group. Without effect on WebAssembly.
      * @param backoff The schedule the spin-with-backoff wait follows (exponential_backoff()),
      *                and whose spin (its immediate and paused looks) the blocking wait spins
      *                before it sleeps (wait_for_job()): the library's own for every thread anira
@@ -97,7 +114,31 @@ public:
      */
     InferenceThread(InferenceQueue& next_inference,
                     anira_wait_strategy wait_strategy,
+                    ThreadGroup group = ThreadGroup::Realtime,
+                    uint32_t work_classes = ANIRA_THREAD_REALTIME,
+                    const std::optional<anira_thread_policy>& policy = std::nullopt,
                     const detail::BackoffSchedule& backoff = detail::k_backoff_schedule);
+
+    /// The thread's group (its name and OS class).
+    ThreadGroup group() const noexcept { return m_group; }
+
+    /// The work the thread takes: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, ORed.
+    uint32_t work_classes() const noexcept { return m_work_classes; }
+
+    /// How run_loop() waits while the queue is empty: the idle wait of the group whose work the
+    /// thread runs (Core::make_inference_thread).
+    anira_wait_strategy wait_strategy() const noexcept { return m_wait_strategy; }
+
+    /// The OS policy start() applies, resolved (no AUTO field left).
+    const anira_thread_policy& policy() const noexcept { return m_policy; }
+
+    /// Whether the thread takes the queue's work, REALTIME work (every Hard handler's).
+    bool takes_queue_work() const noexcept { return (m_work_classes & ANIRA_THREAD_REALTIME) != 0; }
+
+    /// The objects alive in the process that take the queue's work (takes_queue_work()), started
+    /// or not: with a group of 0 threads, the host's threads that serve REALTIME work (a prepare
+    /// warns when there is none).
+    static unsigned int num_queue_takers() noexcept;
 
     ~InferenceThread();
 
@@ -177,12 +218,14 @@ public:
 
 #ifndef __EMSCRIPTEN__
     /**
-     * @brief The time-constraint policy every thread start() starts asks for on Apple platforms
-     * (thl::core::RealtimeConstraint, which Windows and Linux ignore): no period, 7.5 ms of
-     * computation within 15 ms. anira's choice for every pool, with no setting; #255 will derive
-     * the values from the prepared sessions. Why these values: InferenceThread.cpp.
+     * @brief What the thread of start() got: thl::core::Thread::current_state(), read on the
+     * thread once it applied policy(), before it entered run_loop().
+     *
+     * Read it on the thread that called start(), after start() returned true: the write
+     * happens before the loop's entry (m_in_loop, release), which start() waits for, or before the
+     * thread's end, which it also observes. A default state before.
      */
-    static thl::core::RealtimeConstraint realtime_constraint() noexcept;
+    const thl::core::ThreadState& granted() const noexcept { return m_granted; }
 #endif
 
     /**
@@ -235,8 +278,9 @@ public:
     /**
      * @brief Number of inference threads currently active in the process.
      *
-     * Native: threads inside run_loop() right now — the auto-managed pool once started
-     * plus any user-created threads; the same number as get_num_loop_active().
+     * Native: threads inside run_loop() right now that take the queue's work — the thread
+     * groups' once started plus any user-created threads; the same number as
+     * get_num_loop_active().
      * WebAssembly: threads between start() and stop(); counted there (start() creates the
      * Wasm Worker synchronously) rather than at run_loop() entry, so the count is already
      * visible when start() returns, before the Worker imports its module and enters its
@@ -246,12 +290,16 @@ public:
     static unsigned int get_num_active_threads();
 
     /**
-     * @brief Number of threads inside run_loop() right now, on every platform.
+     * @brief Number of threads inside run_loop() right now that take the queue's work
+     * (takes_queue_work()), on every platform.
      *
      * Counts run_loop() entries and exits wherever they happen, so on WebAssembly a
      * Worker that is still inside its loop after the main instance called stop() is
      * counted until it leaves (there get_num_active_threads() already says 0).
-     * Core::release_core_if_idle() consults it.
+     * Core::release_core_if_idle() consults it. A thread that takes none of the queue's work
+     * is left out (it waits for its stop in wait_for_stop(), which touches neither the queue
+     * nor the core's state, so the core may be freed while it waits): a wait or a warm-up pass
+     * that asks whether a thread will run its job never counts on it.
      */
     static unsigned int get_num_loop_active();
 
@@ -317,7 +365,7 @@ public:
      * it once per call, as a delay of a job's start beside the inference time
      * (HardStream::m_pickup_margin_ms).
      *
-     * @param wait The pool's wait strategy (the core's, the first context's)
+     * @param wait The idle wait of the group that runs the thread's work (the core's)
      * @return The margin
      */
     static std::chrono::nanoseconds worst_pickup(anira_wait_strategy wait) noexcept;
@@ -326,7 +374,7 @@ public:
      * @brief worst_pickup() in milliseconds: the pickup margin a session on the inference
      * threads is sized for (HardStream::m_pickup_margin_ms, set by Core::create_session).
      *
-     * @param wait The pool's wait strategy (the core's, the first context's)
+     * @param wait The idle wait of the group that runs the thread's work (the core's)
      * @return The margin in milliseconds
      */
     static double worst_pickup_ms(anira_wait_strategy wait) noexcept;
@@ -347,10 +395,12 @@ public:
     static unsigned int get_num_in_flight() noexcept;
 
     /**
-     * @brief True while at least one thread is inside run_loop(), on every platform.
+     * @brief True while at least one thread that takes the queue's work is inside run_loop(),
+     * on every platform.
      *
-     * The relaxed read of the same count get_num_loop_active() reports (the auto-managed
-     * pool plus every user-created thread that runs the loop), for the waits for a chunk
+     * The relaxed read of the same count get_num_loop_active() reports (the thread groups'
+     * threads plus every user-created thread that runs the loop and takes the queue's work),
+     * for the waits for a chunk
      * (Core::wait_for_chunk): a wait whose completion no thread could ever signal ends
      * with Core::WaitOutcome::NoThread instead of running to its deadline. A host that
      * drives execute() itself without run_loop() is not counted. WebAssembly: a thread of
@@ -390,6 +440,14 @@ private:
     /// execute()'s body, without its scope of the timer on Windows: run_loop() calls it under
     /// the scope it holds for its whole life.
     bool run_next_job();
+
+    /**
+     * @brief The loop of a thread that takes none of the queue's work (takes_queue_work()
+     * false: a host thread of ANIRA_THREAD_NORMAL alone while the realtime group has threads of
+     * its own): waits for should_exit() in slices, natively of 5 ms (the blocking wait's
+     * exit-check interval), on WebAssembly parked on the wake word, which a stop bumps.
+     */
+    void wait_for_stop();
 
 #ifndef __EMSCRIPTEN__
     /**
@@ -579,6 +637,9 @@ private:
     InferenceData m_inference_data;       ///< Current inference data being processed by this thread
     anira_wait_strategy m_wait_strategy;  ///< How run_loop() waits for new work when the queue
                                           ///< is empty
+    ThreadGroup m_group;                  ///< The thread's name
+    anira_thread_policy m_policy;         ///< The OS policy start() applies, resolved
+    uint32_t m_work_classes;              ///< The work it takes (ANIRA_THREAD_* bits)
     detail::BackoffSchedule m_backoff;    ///< The schedule of exponential_backoff()
 #if defined(_WIN32)
     /// The timer the thread's backoffs sleep on (src/utils/HighResolutionTimer.h): made with the
@@ -607,6 +668,9 @@ private:
     void* m_worker_boot = nullptr;    ///< Its bootstrap's record: the cancel, the left word
 #else
     thl::core::Thread m_thread;  ///< The OS thread; its stop flag is should_exit()
+    /// What the thread got (granted()): written by the thread before run_loop()'s entry, which
+    /// publishes it (m_in_loop, release).
+    thl::core::ThreadState m_granted{};
 #endif
 };
 

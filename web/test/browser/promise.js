@@ -140,7 +140,7 @@ const run = async () => {
 
   // One Worker: each engine runs in one scope, which logs its Promise once.
   const context = Context.create(anira, {
-    threads: 1,
+    realtimeThreads: 1,
     workerModule: new URL('./promise-worker.js', import.meta.url),
   })
   await context.ready()

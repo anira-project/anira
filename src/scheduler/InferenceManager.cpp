@@ -1032,8 +1032,10 @@ void InferenceManager::set_non_realtime(bool is_non_realtime) const {
         ANIRA_LOG_WARNING(log_group::k_scheduler,
                           "set_non_realtime(true) refused: no inference threads are "
                           "configured or running, so the resulting blocking waits could never "
-                          "complete. Configure CoreConfig::m_num_threads > 0, start a thread "
-                          "from Core::make_inference_thread() first.");
+                          "complete. Give the thread group that runs REALTIME work threads (a "
+                          "realtime count above 0, or a normal count under a realtime "
+                          "ANIRA_THREADS_SHARED), or start a host thread that serves REALTIME "
+                          "work first (anira_inference_thread_create).");
         return;
     }
     m_stream.m_is_non_real_time.store(is_non_realtime, std::memory_order::release);

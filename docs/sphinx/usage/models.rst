@@ -252,10 +252,11 @@ State, instances, anchor
   inferences run one at a time and in submission order. A declared State pair makes a model
   stateful whatever this says.
 - ``max_instances(n)``: the ceiling of a stateless model's parallel instances, shared by every
-  handler that runs the model. The default, ``ANIRA_INSTANCES_AUTO``, is the inference pool's
-  thread count (at least 1; 1 when the host brings its own threads), resolved at prepare; an
-  explicit count is clamped to the pool's size, and the read-back and the JSON keep the sentinel.
-  Each instance is a full copy of the model in memory, so a large model may set
+  handler that runs the model. The default, ``ANIRA_INSTANCES_AUTO``, is the thread count of the
+  group that runs the handler's work, the realtime threads for a Hard handler, the normal threads
+  under a realtime ``SHARED`` (at least 1; 1 when the host brings its own threads), resolved at
+  prepare; an explicit count is clamped to that group's size, and the read-back and the JSON keep
+  the sentinel. Each instance is a full copy of the model in memory, so a large model may set
   ``max_instances(1)``; fewer instances can mean more latency (:doc:`../latency`, :math:`n`). The
   variants of one inference stage declare the same value, unless their handler is exclusive
   (:ref:`usage-variant-form`). How the instances are dispatched: :doc:`../architecture`.

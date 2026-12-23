@@ -170,7 +170,7 @@ TEST(AbiDriverWait, TheContractStoresThePlatformsDefaultAndEitherStrategy) {
     anira_contract_destroy(async);
 }
 
-// The contract file's "driver_wait" takes the context's "wait_strategy" words; without the key
+// The contract file's "driver_wait" takes the words of the context's idle waits; without the key
 // the contract keeps the platform's default.
 TEST(AbiDriverWait, AContractFileSaysBlockingOrSpinBackoff) {
     const auto wait_of = [](const std::string& entry) {

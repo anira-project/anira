@@ -77,6 +77,8 @@ _Static_assert(sizeof(anira_gl_threads) == 4, "anira_gl_threads is a 32-bit enum
 _Static_assert(ANIRA_GL_THREADS_FORCE32 == 0x7fffffff, "anira_gl_threads terminator");
 _Static_assert(sizeof(anira_wait_strategy) == 4, "anira_wait_strategy is a 32-bit enum");
 _Static_assert(ANIRA_WAIT_STRATEGY_FORCE32 == 0x7fffffff, "anira_wait_strategy terminator");
+_Static_assert(sizeof(anira_thread_priority) == 4, "anira_thread_priority is a 32-bit enum");
+_Static_assert(ANIRA_THREAD_PRIORITY_FORCE32 == 0x7fffffff, "anira_thread_priority terminator");
 _Static_assert(sizeof(anira_log_level) == 4, "anira_log_level is a 32-bit enum");
 _Static_assert(ANIRA_LOG_LEVEL_FORCE32 == 0x7fffffff, "anira_log_level terminator");
 _Static_assert(sizeof(anira_log_drain) == 4, "anira_log_drain is a 32-bit enum");
@@ -321,6 +323,19 @@ _Static_assert(offsetof(anira_d3d12_desc, struct_size) == 0, "anira_d3d12_desc.s
 
 _Static_assert(offsetof(anira_webgpu_desc, struct_size) == 0, "anira_webgpu_desc.struct_size first");
 
+_Static_assert(offsetof(anira_thread_policy, struct_size) == 0, "anira_thread_policy.struct_size first");
+_Static_assert(sizeof(anira_thread_policy) ==
+                   sizeof(((const anira_thread_policy*)0)->struct_size) +
+                   sizeof(((const anira_thread_policy*)0)->priority) +
+                   sizeof(((const anira_thread_policy*)0)->linux_fifo_priority) +
+                   sizeof(((const anira_thread_policy*)0)->linux_nice) +
+                   sizeof(((const anira_thread_policy*)0)->apple_computation_ms) +
+                   sizeof(((const anira_thread_policy*)0)->apple_constraint_ms) +
+                   sizeof(((const anira_thread_policy*)0)->apple_period_ms) +
+                   sizeof(((const anira_thread_policy*)0)->apple_relative_priority) +
+                   sizeof(((const anira_thread_policy*)0)->reserved),
+               "anira_thread_policy has no implicit padding");
+
 _Static_assert(offsetof(anira_backend_id, struct_size) == 0, "anira_backend_id.struct_size first");
 
 _Static_assert(offsetof(anira_edge_info, struct_size) == 0, "anira_edge_info.struct_size first");
@@ -329,8 +344,8 @@ _Static_assert(offsetof(anira_init_info, struct_size) == 0, "anira_init_info.str
 _Static_assert(sizeof(anira_init_info) ==
                    sizeof(((const anira_init_info*)0)->struct_size) +
                    sizeof(((const anira_init_info*)0)->log_level) +
-                   sizeof(((const anira_init_info*)0)->num_threads) +
-                   sizeof(((const anira_init_info*)0)->reserved) +
+                   sizeof(((const anira_init_info*)0)->realtime_threads) +
+                   sizeof(((const anira_init_info*)0)->normal_threads) +
                    sizeof(((const anira_init_info*)0)->context),
                "anira_init_info has no implicit padding");
 

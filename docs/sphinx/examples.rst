@@ -68,14 +68,14 @@ few lines:
     pipeline.add_inference(model_config);
     anira::InferenceHandler handler(context, pipeline);
 
-The files set no instance ceiling (the pool's count, ``ANIRA_INSTANCES_AUTO``), and the plugins pass
-no context configuration (the default, half the hardware threads). Every plugin also carries the
-bypass engine of ``extras/models/BypassEngine.h`` (``org.anira.examples.bypass``, a custom engine
-that needs no model file and delays the input by the latency anira reports) behind its "BYPASS"
-backend choice ("Bypassed" in the CLAP plugin). The one place a model is built in code is the benchmark sweeps: ``CNNConfig.h``,
-``HybridNNConfig.h`` and ``StatefulRNNConfig.h`` build the configurations with the hop, the batch
-count or the chunk following the host buffer; a test keeps each builder equal to its file at the
-default size.
+The files set no instance ceiling (the realtime threads' count, ``ANIRA_INSTANCES_AUTO``), and the
+plugins set the realtime threads to ``ANIRA_THREADS_AUTO`` (the default, half the hardware threads).
+Every plugin also carries the bypass engine of ``extras/models/BypassEngine.h``
+(``org.anira.examples.bypass``, a custom engine that needs no model file and delays the input by the
+latency anira reports) behind its "BYPASS" backend choice ("Bypassed" in the CLAP plugin). The one
+place a model is built in code is the benchmark sweeps: ``CNNConfig.h``, ``HybridNNConfig.h`` and
+``StatefulRNNConfig.h`` build the configurations with the hop, the batch count or the chunk
+following the host buffer; a test keeps each builder equal to its file at the default size.
 
 .. _examples-plugins:
 

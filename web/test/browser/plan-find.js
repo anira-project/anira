@@ -71,7 +71,7 @@ const run = async () => {
     .hardWarmup(anira_warmup_mode.ANIRA_WARMUP_NONE)
 
   const context = Context.create(anira, {
-    threads: 1,
+    realtimeThreads: 1,
     workerModule: new URL('./pool-worker.js', import.meta.url),
   })
   const pipeline = Pipeline.create(anira)

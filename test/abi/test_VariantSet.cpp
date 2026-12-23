@@ -3511,7 +3511,9 @@ TEST(VariantSet, AControlEntryFromAHookOnAThreadThatPumpsTheQueueIsRefused) {
     ASSERT_EQ(push_hop(rig.h(), 1), ANIRA_OK);
     anira_inference_thread* pump = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    ASSERT_EQ(anira_inference_thread_create(rig.context(), &pump, &err), ANIRA_OK) << err.message;
+    ASSERT_EQ(anira_inference_thread_create(rig.context(), ANIRA_THREAD_REALTIME, &pump, &err),
+              ANIRA_OK)
+        << err.message;
     while (!reentry.m_done.load() && anira_inference_thread_execute(pump) != 0U) {}
     anira_inference_thread_destroy(pump);
     ASSERT_TRUE(reentry.m_done.load()) << "the pump ran no chunk of the handler";

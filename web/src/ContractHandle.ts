@@ -54,7 +54,7 @@ export type HardContractOptions = {
    * The warm-up pass at prepare (`anira_warmup_mode`, `anira::Hard::warmup`): `ANIRA_WARMUP_UNTIL_STABLE`
    * (the default) until the last four inference times agree, `ANIRA_WARMUP_FIXED` with
    * `warmupIterations`, `ANIRA_WARMUP_NONE` (an explicit budget only). A prepare that warms up a
-   * worker handler needs the pool's Workers running: `await context.ready()` first. An inline
+   * worker handler needs the inference Workers running: `await context.ready()` first. An inline
    * handler's pass runs on the main thread inside `prepare` and needs no Worker (`execution`).
    */
   warmup?: number
@@ -63,7 +63,7 @@ export type HardContractOptions = {
   /**
    * Where the handler's inferences run (`anira::Hard::execution`,
    * `anira_contract_hard_set_execution`; an `anira_execution` value), the handler's for every
-   * plan, read at prepare. `ANIRA_EXECUTION_WORKER`: on the pool's Wasm Workers.
+   * plan, read at prepare. `ANIRA_EXECUTION_WORKER`: on the inference Workers.
    * `ANIRA_EXECUTION_INLINE`: on the driver thread, inside the process call that completes the
    * hop (an audio node's render callback in the audio worklet), on an executor of the handler's
    * own, with the latency's queue term dropped; it needs no Worker, and its prepare's warm-up

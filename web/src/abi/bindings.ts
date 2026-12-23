@@ -74,7 +74,12 @@ export interface AbiModule {
   _anira_contract_get_kind(_0: number): number
   _anira_contract_destroy(_0: number): void
   _anira_context_config_create(_0: number, _1: number): number
-  _anira_context_config_set_threads(_0: number, _1: number, _2: number): number
+  _anira_context_config_set_realtime_threads(_0: number, _1: number): number
+  _anira_context_config_set_realtime_idle_wait(_0: number, _1: number): number
+  _anira_context_config_set_normal_threads(_0: number, _1: number): number
+  _anira_context_config_set_normal_idle_wait(_0: number, _1: number): number
+  _anira_context_config_set_realtime_thread_policy(_0: number, _1: number): number
+  _anira_context_config_set_normal_thread_policy(_0: number, _1: number): number
   _anira_context_config_set_log_level(_0: number, _1: number): number
   _anira_context_config_set_log_drain(_0: number, _1: number, _2: number): number
   _anira_context_config_set_log_queue_capacity(_0: number, _1: number): number
@@ -168,7 +173,12 @@ export interface AbiModule {
   _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_window_max(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
-  _anira_context_config_threads(_0: number, _1: number, _2: number): number
+  _anira_context_config_realtime_threads(_0: number): number
+  _anira_context_config_realtime_idle_wait(_0: number): number
+  _anira_context_config_normal_threads(_0: number): number
+  _anira_context_config_normal_idle_wait(_0: number): number
+  _anira_context_config_realtime_thread_policy(_0: number, _1: number): number
+  _anira_context_config_normal_thread_policy(_0: number, _1: number): number
   _anira_context_config_log(_0: number, _1: number): number
   _anira_context_create(_0: number, _1: number, _2: number): number
   _anira_context_destroy(_0: number): void
@@ -186,7 +196,7 @@ export interface AbiModule {
   _anira_shutdown(): number
   _anira_release_core_if_idle(): number
   _anira_has_core(): number
-  _anira_inference_thread_create(_0: number, _1: number, _2: number): number
+  _anira_inference_thread_create(_0: number, _1: number, _2: number, _3: number): number
   _anira_inference_thread_run_loop(_0: number): void
   _anira_inference_thread_execute(_0: number): number
   _anira_inference_thread_start(_0: number, _1: number): number
@@ -195,7 +205,8 @@ export interface AbiModule {
   _anira_inference_thread_should_exit(_0: number): number
   _anira_inference_thread_is_running(_0: number): number
   _anira_inference_thread_destroy(_0: number): void
-  _anira_num_inference_threads(): number
+  _anira_num_realtime_threads(): number
+  _anira_num_normal_threads(): number
   _anira_ring_dtype(_0: number): number
   _anira_ring_num_channels(_0: number): number
   _anira_ring_available(_0: number, _1: number): number
@@ -1657,8 +1668,10 @@ export class AniraBindings {
    * the page's main thread) may not block: there a BLOCKING that is set resolves to
    * SPIN_BACKOFF when the handler is prepared, with an Info record, and a wait spins
    * without a sleep. Read at prepare only; every plan slot's wait_strategy reports what
-   * the prepare resolved. The inference threads' wait for work is the context's
-   * (anira_context_config_set_threads).
+   * the prepare resolved. The inference threads' wait for work is the idle wait of the
+   * thread group that runs the handler's work
+   * (anira_context_config_set_realtime_idle_wait;
+   * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED).
    *
    * @param contract A Hard contract.
    * @param wait ANIRA_WAIT_BLOCKING (the default natively) or ANIRA_WAIT_SPIN_BACKOFF
@@ -1804,27 +1817,28 @@ export class AniraBindings {
    * threads. INLINE: on the driver thread, inside the Hard entry that completes the hop,
    * on an executor of the handler's own, with the latency's queue term dropped
    * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
-   * runs the warm-up pass on the calling thread, and a context without a pool streams it.
-   * On WebAssembly no plan of an inline handler runs on a JavaScript engine
-   * (anira_em_pipeline_add_js_engine), which runs on the inference threads alone: a
-   * forced INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare, naming the plan and
-   * the engine, and so is anira_handler_add_variant of such a variant beside an inline
-   * stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that completes several
-   * hops sharing its inferences with the inference threads, its latency sized as a
-   * worker's with the driver thread as one more parallel inference (natively only: a
-   * WebAssembly build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful
-   * handler, a host block range in which no call completes two hops and a context without
-   * a pool resolve it to INLINE with an Info record). A processor that fills
-   * before_inference or after_inference must promise them in realtime_phases under INLINE
-   * and HYBRID, since they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare
-   * otherwise; under HYBRID they run on an inference thread too, at once with the driver
-   * thread's); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a
-   * Warning, outside RealtimeSanitizer's scope. AUTO, the default: the prepare chooses
-   * inline where every plan's engine and every filled inference hook promise real-time
-   * safety and every plan's inline load is below the driver_ratio, worker otherwise, with
-   * an Info record (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at
-   * anira_handler_prepare with the rest of the contract; the handler's, for every plan of
-   * its table (anira_handler_get_execution, anira_plan_info.execution).
+   * runs the warm-up pass on the calling thread, and a context without inference threads
+   * of its own streams it. On WebAssembly no plan of an inline handler runs on a
+   * JavaScript engine (anira_em_pipeline_add_js_engine), which runs on the inference
+   * threads alone: a forced INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare,
+   * naming the plan and the engine, and so is anira_handler_add_variant of such a variant
+   * beside an inline stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that
+   * completes several hops sharing its inferences with the inference threads, its latency
+   * sized as a worker's with the driver thread as one more parallel inference (natively
+   * only: a WebAssembly build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a
+   * stateful handler, a host block range in which no call completes two hops and a
+   * context without inference threads of its own resolve it to INLINE with an Info
+   * record). A processor that fills before_inference or after_inference must promise them
+   * in realtime_phases under INLINE and HYBRID, since they run on the driver thread then
+   * (ANIRA_ERROR_CONFIG at prepare otherwise; under HYBRID they run on an inference
+   * thread too, at once with the driver thread's); an engine that does not set
+   * ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's
+   * scope. AUTO, the default: the prepare chooses inline where every plan's engine and
+   * every filled inference hook promise real-time safety and every plan's inline load is
+   * below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO);
+   * it never chooses HYBRID. Read at anira_handler_prepare with the rest of the contract;
+   * the handler's, for every plan of its table (anira_handler_get_execution,
+   * anira_plan_info.execution).
    *
    * @param contract A Hard contract.
    * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE,
@@ -2109,10 +2123,10 @@ export class AniraBindings {
   }
 
   /**
-   * Creates a context config with the defaults: ANIRA_THREADS_AUTO threads that wait for
-   * work by the platform's default (BLOCKING natively, SPIN_BACKOFF on WebAssembly), log
-   * level WARNING, the drain thread every 10 ms, a 512-record queue, no sink, no device
-   * blocks.
+   * Creates a context config with the defaults: ANIRA_THREADS_AUTO realtime and normal
+   * threads, each group waiting for work by the platform's default (BLOCKING natively,
+   * SPIN_BACKOFF on WebAssembly), log level WARNING, the drain thread every 10 ms, a
+   * 512-record queue, no sink, no device blocks.
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -2137,33 +2151,167 @@ export class AniraBindings {
   }
 
   /**
-   * The inference thread pool the first context sizes, and how its idle threads wait for
-   * work. The strategy is the inference threads' alone: how the driver thread waits for a
-   * result is the Hard contract's driver_wait (anira_contract_hard_set_driver_wait). On
-   * WebAssembly BLOCKING becomes SPIN_BACKOFF, with a Warning (an idle Wasm Worker parks
-   * on the core's wake word all the same).
+   * The realtime threads (named "anira-realtime"): the thread group that runs REALTIME
+   * work, every Hard handler's, at the real-time OS class (SCHED_FIFO where the system
+   * grants it, Apple's time-constraint policy, Windows' TIME_CRITICAL). The group starts
+   * at the first prepare of a handler whose work it runs and stops with the last session;
+   * each group's size is the largest count among the live contexts: a prepare grows the
+   * group to its context's count, and no running group shrinks. anira_context_create
+   * refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
    *
    * @param config The config.
-   * @param num_threads Pool size; ANIRA_THREADS_AUTO = the library default, 0 = bring
-   *   your own threads.
-   * @param wait How an idle inference thread waits for work: BLOCKING (the default
-   *   natively; a call that submits inferences wakes the threads asleep on the job queue
-   *   once, a system call on the driver thread) or SPIN_BACKOFF (the default on
-   *   WebAssembly; a submit signals nothing).
-   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown wait strategy. A
-   *   failed status throws an AniraError.
+   * @param count The realtime threads anira starts: a count, ANIRA_THREADS_AUTO (the
+   *   default: half the hardware threads, at least one), 0 (none: the host's threads that
+   *   serve REALTIME work are the ones there are) or ANIRA_THREADS_SHARED (none of its own:
+   *   REALTIME work runs on the normal threads).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config. A failed status
+   *   throws an AniraError.
    * Thread: [main-thread]
    */
-  anira_context_config_set_threads(
+  anira_context_config_set_realtime_threads(config: number, count: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_set_realtime_threads(config, count),
+      'anira_context_config_set_realtime_threads'
+    )
+  }
+
+  /**
+   * How an idle realtime thread waits for work, anira's and a host thread's that serves
+   * REALTIME work (anira_inference_thread_create), and a NORMAL host thread's under a
+   * normal ANIRA_THREADS_SHARED. The strategy is the inference threads' alone: how the
+   * driver thread waits for a result is the Hard contract's driver_wait
+   * (anira_contract_hard_set_driver_wait). A Hard latency counts its worst pickup once
+   * per call (anira_plan_info.pickup_margin_ms). On WebAssembly BLOCKING becomes
+   * SPIN_BACKOFF, with a Warning (an idle Wasm Worker parks on the core's wake word all
+   * the same). anira_context_create refuses it on a realtime group set to
+   * ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits.
+   *
+   * @param config The config.
+   * @param wait BLOCKING (the default natively; a call that submits inferences wakes the
+   *   threads asleep on the job queue once, a system call on the driver thread) or
+   *   SPIN_BACKOFF (the default on WebAssembly; a submit signals nothing).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown
+   *   wait strategy. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_set_realtime_idle_wait(config: number, wait: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_set_realtime_idle_wait(config, wait),
+      'anira_context_config_set_realtime_idle_wait'
+    )
+  }
+
+  /**
+   * The normal threads (named "anira-normal"): the thread group that runs NORMAL work
+   * (the Async contract's background jobs) at the normal OS class, so that the kernel
+   * sets them aside whenever a realtime thread needs the core. The group starts at the
+   * first prepare of a handler whose work it runs, so a host of Hard handlers never has
+   * normal threads, unless the realtime group is ANIRA_THREADS_SHARED (its work then runs
+   * here); it grows as the realtime group does and never shrinks while it runs.
+   * anira_context_create refuses both groups ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG).
+   *
+   * @param config The config.
+   * @param count The normal threads anira starts: a count, ANIRA_THREADS_AUTO (the
+   *   default: half the hardware threads natively, at least one; ANIRA_THREADS_SHARED on
+   *   WebAssembly), 0 (none: the host's threads that serve NORMAL work are the ones there
+   *   are) or ANIRA_THREADS_SHARED (none of its own: NORMAL work runs on the realtime
+   *   threads).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config. A failed status
+   *   throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_set_normal_threads(config: number, count: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_set_normal_threads(config, count),
+      'anira_context_config_set_normal_threads'
+    )
+  }
+
+  /**
+   * How an idle normal thread waits for work, anira's and a host thread's that serves
+   * NORMAL work alone (anira_inference_thread_create), and under a realtime
+   * ANIRA_THREADS_SHARED every host thread's, since the normal threads then run the
+   * REALTIME work. Its own setting beside the realtime threads', since a submit may run
+   * on an audio thread: a host that keeps that thread out of the kernel chooses
+   * SPIN_BACKOFF for both groups. On WebAssembly BLOCKING becomes SPIN_BACKOFF, with a
+   * Warning. anira_context_create refuses it on a normal group set to
+   * ANIRA_THREADS_SHARED (ANIRA_ERROR_CONFIG): no thread of its own waits. Under the
+   * normal threads' ANIRA_THREADS_AUTO on WebAssembly, SHARED there, it is accepted and
+   * without effect, so one context file serves both targets.
+   *
+   * @param config The config.
+   * @param wait BLOCKING (the default natively; a submit that finds a normal thread
+   *   asleep wakes it with a system call on the submitting thread) or SPIN_BACKOFF (the
+   *   default on WebAssembly; a submit signals nothing).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or an unknown
+   *   wait strategy. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_set_normal_idle_wait(config: number, wait: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_set_normal_idle_wait(config, wait),
+      'anira_context_config_set_normal_idle_wait'
+    )
+  }
+
+  /**
+   * The realtime threads' OS policy (anira_thread_policy), by default REALTIME:
+   * SCHED_FIFO 4 on Linux and Android (below JACK2's clients at 5, above every thread
+   * that is not real-time; where the user has no rtprio rights, VERY_HIGH at nice -10
+   * with a Warning), Apple's time-constraint policy at 7.5 ms within 15 ms, Windows'
+   * TIME_CRITICAL. No SCHED_FIFO priority serves a host whose audio thread is SCHED_OTHER
+   * (a JUCE standalone on ALSA): a level below REALTIME, or the realtime threads
+   * ANIRA_THREADS_SHARED, suits it (the troubleshooting page's ordering rule). The setter
+   * checks nothing but the record's size: anira_context_create refuses what
+   * anira_thread_policy says.
+   *
+   * @param config The config.
+   * @param policy The policy, read within its struct_size and copied; NULL unsets it
+   *   (every field AUTO, and nothing set for a SHARED group to refuse).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_set_realtime_thread_policy(
     config: number,
-    num_threads: number,
-    wait: number
+    policy: number
   ): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_context_config_set_threads(config, num_threads, wait),
-      'anira_context_config_set_threads'
+      m._anira_context_config_set_realtime_thread_policy(config, policy),
+      'anira_context_config_set_realtime_thread_policy'
+    )
+  }
+
+  /**
+   * The normal threads' OS policy (anira_thread_policy), by default NORMAL: SCHED_OTHER
+   * at nice 0, the default QoS class, Windows' NORMAL. Its level stays below the realtime
+   * threads' (anira_context_create refuses it otherwise). Accepted and without effect
+   * where the normal threads are SHARED by their ANIRA_THREADS_AUTO (WebAssembly);
+   * refused for a normal group set to ANIRA_THREADS_SHARED, as its idle wait is.
+   *
+   * @param config The config.
+   * @param policy The policy, read within its struct_size and copied; NULL unsets it
+   *   (every field AUTO, and nothing set for a SHARED group to refuse).
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_set_normal_thread_policy(config: number, policy: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_set_normal_thread_policy(config, policy),
+      'anira_context_config_set_normal_thread_policy'
     )
   }
 
@@ -3177,7 +3325,8 @@ export class AniraBindings {
    *
    * @param config The config.
    * @param max_instances Memory ceiling of loaded model instances; >= 1, or
-   *   ANIRA_INSTANCES_AUTO (the default): the inference pool's thread count.
+   *   ANIRA_INSTANCES_AUTO (the default): the thread count of the group that runs the
+   *   handler's work.
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for 0. A failed status throws an
    *   AniraError.
    * Thread: [main-thread]
@@ -4028,9 +4177,9 @@ export class AniraBindings {
 
   /**
    * The instance limit anira_model_config_set_max_instances stored, unresolved:
-   * ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the pool's thread
-   * count when it is prepared; anira_engine_load_info.instances reports the resolved
-   * count).
+   * ANIRA_INSTANCES_AUTO when never set (the handler resolves it to the thread count of
+   * the group that runs its work when it is prepared; anira_engine_load_info.instances
+   * reports the resolved count).
    *
    * @param config The config.
    * @returns The limit, at least 1, or ANIRA_INSTANCES_AUTO; 0 for NULL.
@@ -4614,32 +4763,101 @@ export class AniraBindings {
   }
 
   /**
-   * The pool size and the wait strategy as anira_context_config_set_threads (or a context
-   * file) stored them.
+   * The realtime threads' count as anira_context_config_set_realtime_threads (or a
+   * context file's "realtime_threads") stored it, unresolved.
    *
    * @param config The config.
-   * @returns What the entry writes to num_threads, wait. A failed status throws an
-   *   AniraError.
+   * @returns The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when
+   *   never set; 0 for NULL.
    * Thread: [main-thread]
    */
-  anira_context_config_threads(config: number): { num_threads: number; wait: number } {
+  anira_context_config_realtime_threads(config: number): number {
     const m = this.module
-    const sp = m.stackSave()
-    try {
-      const num_threads_ = stackSlot(m)
-      const wait_ = stackSlot(m)
-      checkStatus(
-        m,
-        m._anira_context_config_threads(config, num_threads_, wait_),
-        'anira_context_config_threads'
-      )
-      return {
-        num_threads: heap(m).HEAPU32[num_threads_ >>> 2],
-        wait: heap(m).HEAPU32[wait_ >>> 2],
-      }
-    } finally {
-      m.stackRestore(sp)
-    }
+    return m._anira_context_config_realtime_threads(config) >>> 0
+  }
+
+  /**
+   * How the realtime threads wait for work, as
+   * anira_context_config_set_realtime_idle_wait (or a context file's
+   * "realtime_idle_wait") stored it.
+   *
+   * @param config The config.
+   * @returns The idle wait as stored, the platform's default (BLOCKING natively,
+   *   SPIN_BACKOFF on WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
+   * Thread: [main-thread]
+   */
+  anira_context_config_realtime_idle_wait(config: number): number {
+    const m = this.module
+    return m._anira_context_config_realtime_idle_wait(config) >>> 0
+  }
+
+  /**
+   * The normal threads' count as anira_context_config_set_normal_threads (or a context
+   * file's "normal_threads") stored it, unresolved.
+   *
+   * @param config The config.
+   * @returns The count: a number, 0, ANIRA_THREADS_SHARED, or ANIRA_THREADS_AUTO when
+   *   never set; 0 for NULL.
+   * Thread: [main-thread]
+   */
+  anira_context_config_normal_threads(config: number): number {
+    const m = this.module
+    return m._anira_context_config_normal_threads(config) >>> 0
+  }
+
+  /**
+   * How the normal threads wait for work, as anira_context_config_set_normal_idle_wait
+   * (or a context file's "normal_idle_wait") stored it.
+   *
+   * @param config The config.
+   * @returns The idle wait as stored, the platform's default (BLOCKING natively,
+   *   SPIN_BACKOFF on WebAssembly) when never set; ANIRA_WAIT_STRATEGY_FORCE32 for NULL.
+   * Thread: [main-thread]
+   */
+  anira_context_config_normal_idle_wait(config: number): number {
+    const m = this.module
+    return m._anira_context_config_normal_idle_wait(config) >>> 0
+  }
+
+  /**
+   * The realtime threads' policy as anira_context_config_set_realtime_thread_policy (or a
+   * context file's "realtime_thread_policy") stored it, unresolved: an AUTO field reads
+   * back as AUTO.
+   *
+   * @param config The config.
+   * @param out Receives the policy as stored, every field AUTO when never set, written
+   *   within its struct_size (set it before the call), which it keeps.
+   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_realtime_thread_policy(config: number, out: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_realtime_thread_policy(config, out),
+      'anira_context_config_realtime_thread_policy'
+    )
+  }
+
+  /**
+   * The normal threads' policy as anira_context_config_set_normal_thread_policy (or a
+   * context file's "normal_thread_policy") stored it, unresolved.
+   *
+   * @param config The config.
+   * @param out Receives the policy as stored, every field AUTO when never set, written
+   *   within its struct_size (set it before the call), which it keeps.
+   * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL argument or a struct_size
+   *   below the record's fields. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_context_config_normal_thread_policy(config: number, out: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_context_config_normal_thread_policy(config, out),
+      'anira_context_config_normal_thread_policy'
+    )
   }
 
   /**
@@ -4668,15 +4886,17 @@ export class AniraBindings {
    * Creates a context over this copy's core: reconciles the config into the core (see the
    * file comment), registers the config's log sink so that it receives every record from
    * here on, applies the config's ANIRA_LOG_FLAG_* switches while the context lives, and
-   * probes the capabilities. A device block on the config is refused in this pre-release.
-   * On WebAssembly the pool's threads are Wasm Workers
-   * (anira_em_context_config_set_worker_module names the module they import), started
-   * here and kept while a context or a handler's session lives (natively the pool starts
-   * at a session's prepare); a Worker enters its loop only once the main thread yields,
-   * which a prepare that warms up needs (anira_em_inference_threads_in_loop,
-   * Context.ready() of the web package); an ANIRA_WAIT_BLOCKING the config sets (the
-   * default there is SPIN_BACKOFF) and ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF
-   * and MANUAL with a warning.
+   * probes the capabilities. A device block on the config is refused in this pre-release,
+   * and so are both thread groups ANIRA_THREADS_SHARED and an idle wait set for a SHARED
+   * group (on WebAssembly, where the normal group's ANIRA_THREADS_AUTO is SHARED, a
+   * realtime SHARED needs a normal count). On WebAssembly the threads of the group that
+   * runs REALTIME work are Wasm Workers (anira_em_context_config_set_worker_module names
+   * the module they import), started here and kept while a context or a handler's session
+   * lives (natively a group starts at a session's prepare); a Worker enters its loop only
+   * once the main thread yields, which a prepare that warms up needs
+   * (anira_em_inference_threads_in_loop, Context.ready() of the web package); an
+   * ANIRA_WAIT_BLOCKING the config sets (the default there is SPIN_BACKOFF) and
+   * ANIRA_LOG_DRAIN_THREAD are coerced to SPIN_BACKOFF and MANUAL with a warning.
    *
    * @param config The context config; copied, destroyable right after.
    * @returns What the entry writes to out. A failed status throws an AniraError with the
@@ -5018,10 +5238,10 @@ export class AniraBindings {
   }
 
   /**
-   * Frees the core when nothing uses it: no context, no handler, no pool thread, no
-   * user-driven inference thread and, on WebAssembly, no inference loop still running.
-   * Never blocks; the unload hook's call, after it stopped the pool (see anira_shutdown
-   * for an unload with an inference in flight).
+   * Frees the core when nothing uses it: no context, no handler, no thread of anira's
+   * thread groups, no user-driven inference thread and, on WebAssembly, no inference loop
+   * still running. Never blocks; the unload hook's call, after it stopped the thread
+   * groups (see anira_shutdown for an unload with an inference in flight).
    *
    * @returns Nonzero when the core was freed.
    * Thread: [main-thread]
@@ -5043,16 +5263,28 @@ export class AniraBindings {
   }
 
   /**
-   * Creates an inference thread bound to the core's queue. Nothing runs until
-   * anira_inference_thread_start or anira_inference_thread_run_loop.
+   * Creates an inference thread bound to the core's queue, a host thread of the group of
+   * its classes: the realtime group's for a thread that serves REALTIME work (alone or
+   * with NORMAL), the normal group's for NORMAL alone. It waits for work by that group's
+   * idle wait as the core reconciled it (the first user's), and
+   * anira_inference_thread_start gives it the group's name and OS class. The classes are
+   * read against the core's groups as they are now. Nothing runs until
+   * anira_inference_thread_start or anira_inference_thread_run_loop. Every Hard handler's
+   * work is REALTIME and NORMAL work comes with the Async contract, so until then a
+   * thread that serves NORMAL alone, the realtime group not SHARED, takes no work:
+   * anira_inference_thread_execute returns 0 and its loop waits for its stop.
    *
-   * @param context The context whose core the thread serves; the thread waits with the
-   *   core's reconciled wait strategy, the first user's.
+   * @param context The context whose core the thread serves.
+   * @param classes The work the thread serves: ANIRA_THREAD_REALTIME,
+   *   ANIRA_THREAD_NORMAL, or both ORed (REALTIME work first); never implied. The class of
+   *   a group set to ANIRA_THREADS_SHARED rides with the other: a NORMAL thread serves
+   *   REALTIME work under a realtime SHARED, a REALTIME thread NORMAL work under a normal
+   *   SHARED.
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
    * Thread: [main-thread]
    */
-  anira_inference_thread_create(context: number): number {
+  anira_inference_thread_create(context: number, classes: number): number {
     const m = this.module
     const sp = m.stackSave()
     try {
@@ -5060,7 +5292,7 @@ export class AniraBindings {
       const err = stackError(m)
       checkStatus(
         m,
-        m._anira_inference_thread_create(context, out_, err),
+        m._anira_inference_thread_create(context, classes, out_, err),
         'anira_inference_thread_create',
         err
       )
@@ -5100,14 +5332,18 @@ export class AniraBindings {
   }
 
   /**
-   * Spawns a thread that runs the loop: natively an OS thread at the inference-thread
-   * scheduling class (real-time where granted), which this call waits for until it is
-   * inside the loop, so a prepare that warms up (its pass needs a thread in its loop)
-   * finds it serving; on WebAssembly a Wasm Worker on the module's memory, which imports
-   * the context's worker module (anira_em_context_config_set_worker_module) first and
-   * enters the loop after this call returned. A second start while the loop runs, and an
-   * operating system or browser that refuses the thread, are returned, never silent:
-   * is_running stays 0 then.
+   * Spawns a thread that runs the loop: natively an OS thread of its group (the classes
+   * it serves, anira_inference_thread_create), named and scheduled as the group's own
+   * threads: "anira-realtime" at the real-time OS class (where granted) for a thread that
+   * serves REALTIME work, "anira-normal" at the normal class for one that serves NORMAL
+   * work alone; a loop on the host's own thread (anira_inference_thread_run_loop,
+   * anira_inference_thread_execute) keeps the host's. This call waits for the thread
+   * until it is inside the loop, so a prepare that warms up (its pass needs a thread in
+   * its loop) finds it serving; on WebAssembly a Wasm Worker on the module's memory,
+   * which imports the context's worker module (anira_em_context_config_set_worker_module)
+   * first and enters the loop after this call returned. A second start while the loop
+   * runs, and an operating system or browser that refuses the thread, are returned, never
+   * silent: is_running stays 0 then.
    *
    * @param thread The object.
    * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL thread;
@@ -5202,16 +5438,33 @@ export class AniraBindings {
   }
 
   /**
-   * The size of the default inference thread pool in this copy of anira: the pool exists
-   * while a handler does, so 0 before the first handler and when the context brought its
-   * own threads. User-driven threads are not counted.
+   * The realtime threads anira runs in this copy now: a group's threads exist while a
+   * session that runs on them does, so 0 before the first prepare of a handler whose work
+   * they run, and under a count of 0 or ANIRA_THREADS_SHARED (on WebAssembly the group
+   * that runs REALTIME work starts with the first context). Host threads
+   * (anira_inference_thread_create) are not counted.
    *
-   * @returns The pool size.
+   * @returns The realtime threads' count.
    * Thread: [thread-safe]
    */
-  anira_num_inference_threads(): number {
+  anira_num_realtime_threads(): number {
     const m = this.module
-    return m._anira_num_inference_threads() >>> 0
+    return m._anira_num_realtime_threads() >>> 0
+  }
+
+  /**
+   * The normal threads anira runs in this copy now: 0 before the first prepare of a
+   * handler whose work they run (NORMAL work, or REALTIME work under a realtime
+   * ANIRA_THREADS_SHARED, so a host of Hard handlers alone has none), and under a count
+   * of 0 or ANIRA_THREADS_SHARED. Host threads (anira_inference_thread_create) are not
+   * counted.
+   *
+   * @returns The normal threads' count.
+   * Thread: [thread-safe]
+   */
+  anira_num_normal_threads(): number {
+    const m = this.module
+    return m._anira_num_normal_threads() >>> 0
   }
 
   /**
@@ -6209,7 +6462,7 @@ export class AniraBindings {
 
   /**
    * Destroys a handler: releases its session (in-flight inferences are drained, the
-   * thread pool joins with the last session of this copy, which is why the call must not
+   * thread groups join with the last session of this copy, which is why the call must not
    * run under a loader lock), then calls the processor's unprepare for this handler when
    * its prepare succeeded (no phase call runs afterwards), frees the plan report, stops
    * counting as a user of the core, drops the handler's reference on its context and its
@@ -6292,28 +6545,28 @@ export class AniraBindings {
    * logs the measurement (one record per plan of the group anira.capi, at Warning for a
    * marginal or not real-time plan, a pass that did not settle and an explicit budget
    * below its measurement, then one record for the session: its budget, the worst
-   * verdict, the latency and the entries, at Warning when the pool cannot keep up), the
-   * report (Info records: the counts and the selected plan, then one record per plan, per
-   * slot and per consumed extension) and re-arms the real-time latches, logging the count
-   * of failures suppressed since the last prepare or reset. A second prepare replaces the
-   * previous session whole: the processor's unprepare of the previous prepare runs once
-   * the old session is released, before the new prepare. It builds the variants the
-   * handler has then: one anira_handler_add_variant added is among them, one
-   * anira_handler_remove_variant took out is not; the remaining variants keep their
-   * indices (anira_plan_info.variant), the plans are numbered anew without a removed row,
-   * and the first variant the handler has takes the role of the first (the form the
-   * others are compared with, the defaults that select the initial plan). A failed
-   * prepare leaves the handler unprepared, the previous prepare's unprepare called all
-   * the same. A model too slow for the stream is not refused: the session is sized as for
-   * an infeasible explicit budget (for one host block's burst), and the plan rows carry
-   * what was measured. A prepare that warms up needs an inference thread inside its loop
-   * (a context without a pool needs a host thread in anira_inference_thread_run_loop; on
-   * WebAssembly the pool's Workers must have started) and fails with
-   * ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass has not
-   * completed within 10 s; an inference of the pass that fails fails it with
-   * ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release: an Async contract
-   * (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no inference
-   * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
+   * verdict, the latency and the entries, at Warning when the inference threads cannot
+   * keep up), the report (Info records: the counts and the selected plan, then one record
+   * per plan, per slot and per consumed extension) and re-arms the real-time latches,
+   * logging the count of failures suppressed since the last prepare or reset. A second
+   * prepare replaces the previous session whole: the processor's unprepare of the
+   * previous prepare runs once the old session is released, before the new prepare. It
+   * builds the variants the handler has then: one anira_handler_add_variant added is
+   * among them, one anira_handler_remove_variant took out is not; the remaining variants
+   * keep their indices (anira_plan_info.variant), the plans are numbered anew without a
+   * removed row, and the first variant the handler has takes the role of the first (the
+   * form the others are compared with, the defaults that select the initial plan). A
+   * failed prepare leaves the handler unprepared, the previous prepare's unprepare called
+   * all the same. A model too slow for the stream is not refused: the session is sized as
+   * for an infeasible explicit budget (for one host block's burst), and the plan rows
+   * carry what was measured. A prepare that warms up needs an inference thread inside its
+   * loop (a context without inference threads of its own needs a host thread in
+   * anira_inference_thread_run_loop; on WebAssembly the context's inference Workers must
+   * have started) and fails with ANIRA_ERROR_INVALID_STATE without one or when an
+   * inference of the pass has not completed within 10 s; an inference of the pass that
+   * fails fails it with ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release:
+   * an Async contract (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs
+   * no inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
    * ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's channel
    * count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK without a
    * function (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed
@@ -6928,12 +7181,13 @@ export class AniraBindings {
    * call by the block the last anchored call moved. The submit: a call that submits
    * inferences to the inference threads (worker execution, a hybrid call's offered
    * chunks) wakes the threads asleep on the context's job queue once, for all of them,
-   * under the pool's ANIRA_WAIT_BLOCKING (the context's default natively,
-   * anira_context_config_set_threads): a system call on the driver thread while an
-   * inference thread sleeps there (on Apple platforms one semaphore_signal per thread
-   * woken), made outside RealtimeSanitizer's scope (the wake alone); under
-   * ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no
-   * system call. The wait: at a resolved driver_ratio of 0
+   * under ANIRA_WAIT_BLOCKING, the idle wait of the thread group that runs the handler's
+   * work (the default natively: anira_context_config_set_realtime_idle_wait;
+   * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED): a
+   * system call on the driver thread while an inference thread sleeps there (on Apple
+   * platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's
+   * scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread
+   * sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0
    * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
    * worker execution) the call never waits and reads no clock. Above 0, a call that
    * requests a Streamed output (shape[1] of out above 0) waits for its block from the
@@ -7464,16 +7718,19 @@ export class AniraBindings {
    * native default, or polling the word with a backoff whose every sleep ends at the
    * deadline at the latest under ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the
    * timeout is an on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without
-   * an inference thread inside its loop (anira_inference_thread_run_loop, or the core's
-   * pool) the call does what the ANIRA_NONBLOCKING entry does, records
+   * an inference thread inside its loop (anira_inference_thread_run_loop, or the
+   * context's thread groups) the call does what the ANIRA_NONBLOCKING entry does, records
    * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
    * leaving during a wait is noticed within 10 ms. A host that pumps
    * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
    * entries. Accepts a planar tensor. Legal from the driver thread only if the host
-   * accepts a wait there; on WebAssembly every wait spins. Whatever thread calls it is
-   * the handler's driver thread for the length of the call, the wait included: a _wait
-   * twin never overlaps another driver-thread entry or _wait twin of the same handler
-   * (ANIRA_ERROR_CONCURRENT_CALL).
+   * accepts a wait there; on WebAssembly every wait spins. On an audio thread the wait is
+   * a priority inversion by construction: the audio thread waits for an inference only an
+   * inference thread, at a lower priority, can complete, and a semaphore or a futex has
+   * no owner to inherit the priority, so only the timeout bounds it (the troubleshooting
+   * page's ordering rule). Whatever thread calls it is the handler's driver thread for
+   * the length of the call, the wait included: a _wait twin never overlaps another
+   * driver-thread entry or _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
    *
    * @param handler The handler.
    * @param in_ The input block of in_slot, as in anira_handler_process.
@@ -8011,16 +8268,16 @@ export class AniraBindings {
 
   /**
    * The one web-only field of a context config: the ES module every inference Worker
-   * imports before it enters its loop. The context's pool threads are Wasm Workers (as
-   * natively they are OS threads), and anira_inference_thread_start starts one for a
+   * imports before it enters its loop. The context's inference threads are Wasm Workers
+   * (as natively they are OS threads), and anira_inference_thread_start starts one for a
    * user-driven thread; each imports this module first, which defines the JavaScript
    * engines and processors of its scope on the registry
    * globalThis[Symbol.for('anira.registry')] (the package's defineEngine and
    * defineProcessor), and awaits the registry's boot (the engines' async init) before the
    * loop. A module that fails to load is reported on the console and the Worker runs
-   * without it. Like the wait strategy, the first context's module is the one in effect
-   * for the process's pool; a later context naming another is warned about. Not part of
-   * the context config's JSON.
+   * without it. Like the idle waits, the first context's module is the one in effect for
+   * the process's thread groups; a later context naming another is warned about. Not part
+   * of the context config's JSON.
    *
    * @param config The config.
    * @param url The absolute URL of an ES module, copied; NULL or empty for none.
@@ -8046,13 +8303,15 @@ export class AniraBindings {
   }
 
   /**
-   * The inference threads inside their loops now, the pool's and the user-driven ones
-   * alike. A Wasm Worker anira starts enters its loop asynchronously, once the browser
-   * has started it (the main thread must yield to its event loop first) and its worker
-   * module is imported and booted: a host that waits for the inferences of a prepared
-   * handler on the main thread (an offline render, anira_handler_process_wait) first
-   * waits, yielding, until this reaches anira_num_inference_threads; natively the pool is
-   * inside its loops by the time anira_handler_prepare returns.
+   * The inference threads inside their loops now, the thread groups' and the user-driven
+   * ones alike (a user-driven thread that takes none of the queue's work is not counted).
+   * A Wasm Worker anira starts enters its loop asynchronously, once the browser has
+   * started it (the main thread must yield to its event loop first) and its worker module
+   * is imported and booted: a host that waits for the inferences of a prepared handler on
+   * the main thread (an offline render, anira_handler_process_wait) first waits,
+   * yielding, until this reaches anira_num_realtime_threads plus
+   * anira_num_normal_threads; natively the thread groups are inside their loops by the
+   * time anira_handler_prepare returns.
    *
    * @returns The count.
    * Thread: [thread-safe] ANIRA_NONBLOCKING

@@ -19,12 +19,13 @@ How does anira stay real-time safe?
    of preallocated rings, runs the processor's ``pre_process`` / ``post_process`` (which must keep
    the processor's real-time promise) and enqueues chunks into a lock-free queue. Under worker
    execution, what ``auto`` chooses for every built-in engine, the inferences run on the context's
-   inference threads, one pool per process for every handler (:ref:`usage-execution` for inline
-   and hybrid). The driver thread waits only where the host asks for it: in a ``_wait`` twin, and
-   in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0 (:ref:`usage-ratio-wait`). Under
-   the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands sleeping inference threads work
-   wakes them with one system call (on Apple platforms one ``semaphore_signal`` per thread woken);
-   ``ANIRA_WAIT_SPIN_BACKOFF`` makes none (:doc:`architecture`).
+   inference threads, two thread groups per process shared by every handler (:ref:`usage-execution`
+   for inline and hybrid). The driver thread waits only where the host asks for it: in a ``_wait``
+   twin, and in ``process`` / ``pop_data`` under a ``driver_ratio`` above 0
+   (:ref:`usage-ratio-wait`). Under the context's default ``ANIRA_WAIT_BLOCKING`` a call that hands
+   sleeping inference threads work wakes them with one system call (on Apple platforms one
+   ``semaphore_signal`` per thread woken); ``ANIRA_WAIT_SPIN_BACKOFF`` makes none
+   (:doc:`architecture`).
 
 What latency can I get?
    The figure anira computes from the host blocks, the model, the contract's inference budget and
@@ -33,7 +34,8 @@ What latency can I get?
    at the price of waiting on the audio thread (:ref:`usage-ratio-wait`).
 
 Can I run several models at once?
-   Yes: one handler per model. All handlers of a process share the one inference pool.
+   Yes: one handler per model. All handlers of a process share the two thread groups
+   (:ref:`usage-thread-groups`).
 
 Is anira free and open source?
    Yes, under the Apache-2.0 license.
@@ -90,11 +92,14 @@ Prepare fails with ``ANIRA_ERROR_INVALID_STATE`` about the warm-up
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The contract's warm-up pass (the default) runs on the inference threads, so a prepare needs one in
-its loop. Natively that is a context of ``threads(0)`` with no thread started: start an
-:cpp:class:`anira::InferenceThread` (``anira_inference_thread_start`` returns once it is in its loop)
-or run ``run_loop`` on a thread of your own before the prepare. On the web it is a prepare before
-``await context.ready()``. The same status names a pass inference that did not complete within 10 s.
-An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread (:ref:`usage-budget-warmup`).
+its loop. Natively that is a context of ``realtime_threads(0)`` with no thread started: start an
+:cpp:class:`anira::InferenceThread` of the REALTIME class (``ANIRA_THREAD_REALTIME``;
+``anira_inference_thread_start`` returns once it is in its loop) or run ``run_loop`` on a thread of
+your own before the prepare. A thread of ``ANIRA_THREAD_NORMAL`` alone does not count: it takes no
+Hard handler's work unless the realtime threads are ``ANIRA_THREADS_SHARED``. On the web it is a
+prepare before ``await context.ready()``. The same status names a pass inference that did not
+complete within 10 s. An explicit budget with ``ANIRA_WARMUP_NONE`` needs no thread
+(:ref:`usage-budget-warmup`).
 
 Missed blocks right after a JUCE standalone starts
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -116,23 +121,93 @@ is the entry's engine's, and that the tensor specs match the export's shapes; th
 how each slot was bound. Try another engine or provider. The minimal-inference examples run a file
 on an engine without anira (:doc:`examples`).
 
-``wait strategy mismatch`` in the log
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+``idle wait mismatch`` or ``thread group mismatch`` in the log
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-All handlers of a process share one pool, which waits with the strategy of the first context; a
-later context asking for another one is ignored with this warning. The results are the same, but
-the idle-CPU and pickup behaviour stays the first context's. Use one wait strategy in every
-context config and context file of the process. How the driver thread waits is each handler's own
-(the contract's ``driver_wait``, :ref:`usage-driver-wait`) and is not part of this.
+All handlers of a process share the two thread groups (:ref:`usage-thread-groups`). Which group is
+``ANIRA_THREADS_SHARED`` and how each group's idle threads wait are the first context's; a later
+context asking for another one is ignored with one of these warnings, naming the group. The results
+are the same, but the idle-CPU and pickup behaviour stays the first context's. Use one idle wait per
+group, and one choice of a SHARED group, in every context config and context file of the process.
+A group's count is not compared: a prepare grows the group to the largest count among the live
+contexts. How the driver thread waits is each handler's own (the contract's ``driver_wait``,
+:ref:`usage-driver-wait`) and is not part of this.
 
-Thread priority fails on Linux
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.. _troubleshooting-thread-order:
 
-Allow real-time priorities for your user in ``/etc/security/limits.conf`` and log in again:
+Dropouts while the inference threads run: the ordering rule
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The inference threads must run below the host's audio thread and above the desktop's load. Above
+the audio thread, an inference preempts it for a whole job, milliseconds, and the stream drops
+out; below the desktop's load, a busy machine delays every job. By default the realtime threads
+run at ``SCHED_FIFO`` 4 on Linux (:ref:`usage-thread-scheduling`): below JACK2's clients at 5,
+RTKit's PipeWire (at most 20), JUCE's ``startRealtimeThread`` (``SCHED_RR`` 50), threaded IRQs (50)
+and PipeWire with rtprio rights (83 and 88), and above every thread that is not real-time. On
+macOS and iOS (the time-constraint policy, below Core Audio's I/O threads) and on Windows
+(``TIME_CRITICAL``, below MMCSS's Pro Audio class) the order holds as it is. On Android an app is
+normally refused ``SCHED_FIFO`` and its threads run at nice -10, below AAudio's callbacks; where
+``SCHED_FIFO`` 4 is granted, the realtime threads sit above the app's real-time callbacks, which
+Android runs at ``SCHED_FIFO`` 1 to 3: give them a ``linux_fifo_priority`` below the callback's
+or a level below ``REALTIME``.
+
+Check it on Linux with the host running and its audio playing:
 
 .. code-block:: text
 
-    your_username - rtprio 99
+    ps -eLo pid,tid,cls,rtprio,ni,comm | grep -E 'anira|<the host audio thread>'
+    chrt -p <tid>
+
+``CLS`` reads ``FF`` for ``SCHED_FIFO`` (``RR`` for ``SCHED_RR``) with its priority in ``RTPRIO``,
+``TS`` for a thread that is not real-time with its nice in ``NI``. anira's threads are named
+``anira-realtime`` and ``anira-normal``, and the prepare logs what they got at Info (set the
+context's level to ``ANIRA_LOG_INFO``): ``realtime threads: 2 started at RealTime (SCHED_FIFO 4),
+under the policy ...``.
+
+- **The host's audio thread is real-time** above priority 4 (JACK2, PipeWire, JUCE's
+  ``startRealtimeThread``): the order holds. A host thread at 4 or below lowers the realtime
+  threads' ``linux_fifo_priority`` beneath it.
+- **The host's audio thread is not real-time** (``TS``: a JUCE standalone on ALSA runs its I/O
+  thread at ``SCHED_OTHER``): any ``SCHED_FIFO`` thread preempts it, so no priority serves it, and
+  the real fix is a real-time audio thread (JACK2, PipeWire, JUCE's ``startRealtimeThread``). Short
+  of that, a level below ``REALTIME`` is a trade: ``realtime_thread_policy({.priority =
+  ANIRA_THREAD_PRIORITY_VERY_HIGH})`` (nice -10) or ``HIGH`` (nice -5) stays above the desktop's
+  load but still outweighs an audio thread at nice 0 on a shared core (the scheduler gives it about
+  90 % and 75 % of the core), while ``NORMAL`` (``realtime_threads(ANIRA_THREADS_SHARED)``, or the
+  realtime threads at ``NORMAL`` beside normal threads at ``LOW``) shares the core evenly with the
+  audio thread and with the desktop's load.
+- **The realtime threads cannot get** ``SCHED_FIFO`` (a Warning of group ``thl.thread``:
+  ``SCHED_FIFO 4 refused (error 1): give the user rtprio rights``): they run at ``VERY_HIGH``,
+  nice -10, below every real-time audio thread, which keeps the order; a nice below 0 needs
+  ``RLIMIT_NICE``, else they keep the nice they inherit (the Warning says so too), level with
+  normal threads at ``NORMAL``. To grant both,
+  add the user to the ``audio`` or ``realtime`` group or to ``/etc/security/limits.conf``, and log
+  in again:
+
+  .. code-block:: text
+
+      your_username - rtprio 4
+      your_username - nice -10
+
+  ``rtprio 4`` suffices for anira's default; a higher ``linux_fifo_priority`` needs as much.
+- **The process is killed with SIGXCPU or SIGKILL** where ``RLIMIT_RTTIME`` is set (RTKit asks its
+  clients for it; systemd's ``LimitRTTIME``): a ``SCHED_FIFO`` thread that runs past it without
+  blocking is signalled. The realtime threads block whenever their queue runs dry, but under
+  sustained overload, a queue that never empties, they may not: lower the load, or raise the limit.
+
+A host thread anira starts (``anira_inference_thread_start``) carries the name of the classes it
+declared (``anira-realtime`` for one that serves REALTIME work) and the policy of the group that
+runs its work: under a realtime ``ANIRA_THREADS_SHARED`` an ``anira-realtime`` host thread runs the
+normal threads' policy.
+
+The ``_wait`` entries (``anira_handler_process_wait``, ``anira_handler_pop_data_wait``, ...) and the
+compatibility layer's ``blocking_ratio`` above 0 (``anira/compat/v2.hpp``, :doc:`migration/compat`)
+make the audio thread wait for an inference
+that only an inference thread of a lower priority can complete: a priority inversion by
+construction. A semaphore or a futex has no owner, so priority inheritance cannot help; only the
+wait's timeout bounds it. The ordinary Hard entries never wait under a ``driver_ratio`` of 0, the
+default of worker execution; a ratio above 0 waits the same way, at most its share of the block
+(:ref:`usage-ratio-wait`).
 
 The time-constraint policy is refused on macOS or iOS
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

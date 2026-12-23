@@ -165,7 +165,9 @@ typedef struct anira_plan_slot {
      * anira_wait_strategy: how the driver thread waits for a completion on this edge, the
      * handler's driver_wait as the last prepare resolved it
      * (anira_contract_hard_set_driver_wait; SPIN_BACKOFF on WebAssembly). The inference
-     * threads' wait for work is the context's and is reported by anira_context_config_threads.
+     * threads' wait for work is the idle wait of the thread group that runs the plan's
+     * inferences: the realtime threads' (anira_context_config_realtime_idle_wait), the normal
+     * threads' under a realtime ANIRA_THREADS_SHARED.
      */
     uint32_t wait_strategy;
     /**
@@ -379,12 +381,12 @@ typedef struct anira_plan_info {
      * model, a declared State pair) and for an inline one (ANIRA_EXECUTION_INLINE), k for a
      * hybrid one (ANIRA_EXECUTION_HYBRID: 1 + the shared instances below, the driver thread's
      * executor beside them), else the shared instances of the plan's model: the max_instances
-     * its variant declares, ANIRA_INSTANCES_AUTO resolved to the inference pool's thread count
-     * and a count clamped to it. The variants of a stage declare one value
-     * (anira_pipeline_add_inference), so in the rows of a prepare it is the count the session
-     * is sized for and the latency is computed with; a row anira_handler_add_variant appends is
-     * resolved against the pool as it is at that call. A tail field: a caller whose header ends
-     * before it gets its rows without it.
+     * its variant declares, ANIRA_INSTANCES_AUTO resolved to the thread count of the group that
+     * runs the handler's work and a count clamped to it. The variants of a stage declare one
+     * value (anira_pipeline_add_inference), so in the rows of a prepare it is the count the
+     * session is sized for and the latency is computed with; a row anira_handler_add_variant
+     * appends is resolved against the thread group that runs the handler's work as it is at
+     * that call. A tail field: a caller whose header ends before it gets its rows without it.
      */
     uint32_t rt_parallel;
     /**
@@ -457,14 +459,16 @@ typedef struct anira_plan_info {
     /**
      * The pickup margin the plan's latency is sized with, in milliseconds: under
      * ANIRA_EXECUTION_WORKER and ANIRA_EXECUTION_HYBRID, where the inference threads run the
-     * plan's inferences, an idle inference thread's worst pickup under the pool's wait strategy
-     * (the core's first context's, anira_context_config_set_threads), which the latency counts
-     * once per call as a delay of a job's start beside the inference time; 0 under
-     * ANIRA_EXECUTION_INLINE, whose call runs its inferences itself. It costs no throughput:
-     * rt_factor and a worker plan's verdict leave it out, and a hybrid plan's verdict counts it
-     * once in the driver thread's share. The handler's, the same in every row of a report; a
-     * plan anira_handler_add_variant adds carries it, and a removed plan's row keeps what it
-     * said. A tail field: a caller whose header ends before it gets its rows without it.
+     * plan's inferences, an idle inference thread's worst pickup under the idle wait of the
+     * thread group that runs the plan's inferences (the core's first context's:
+     * anira_context_config_set_realtime_idle_wait, or anira_context_config_set_normal_idle_wait
+     * under a realtime ANIRA_THREADS_SHARED), which the latency counts once per call as a delay
+     * of a job's start beside the inference time; 0 under ANIRA_EXECUTION_INLINE, whose call
+     * runs its inferences itself. It costs no throughput: rt_factor and a worker plan's verdict
+     * leave it out, and a hybrid plan's verdict counts it once in the driver thread's share.
+     * The handler's, the same in every row of a report; a plan anira_handler_add_variant adds
+     * carries it, and a removed plan's row keeps what it said. A tail field: a caller whose
+     * header ends before it gets its rows without it.
      */
     double pickup_margin_ms;
 } anira_plan_info;
@@ -870,7 +874,7 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_create(anira_context* context,
 
 /**
  * @brief Destroys a handler: releases its session (in-flight inferences are drained, the thread
- * pool joins with the last session of this copy, which is why the call must not run
+ * groups join with the last session of this copy, which is why the call must not run
  * under a loader lock), then calls the processor's unprepare for this handler when its
  * prepare succeeded (no phase call runs afterwards), frees the plan report, stops
  * counting as a user of the core, drops the handler's reference on its context and its
@@ -951,26 +955,27 @@ ANIRA_API void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NO
  * record per plan of the group anira.capi, at Warning for a marginal or not real-time
  * plan, a pass that did not settle and an explicit budget below its measurement, then
  * one record for the session: its budget, the worst verdict, the latency and the
- * entries, at Warning when the pool cannot keep up), the report (Info records: the
- * counts and the selected plan, then one record per plan, per slot and per consumed
- * extension) and re-arms the real-time latches, logging the count of failures suppressed
- * since the last prepare or reset. A second prepare replaces the previous session whole:
- * the processor's unprepare of the previous prepare runs once the old session is
- * released, before the new prepare. It builds the variants the handler has then: one
- * anira_handler_add_variant added is among them, one anira_handler_remove_variant took
- * out is not; the remaining variants keep their indices (anira_plan_info.variant), the
- * plans are numbered anew without a removed row, and the first variant the handler has
- * takes the role of the first (the form the others are compared with, the defaults that
- * select the initial plan). A failed prepare leaves the handler unprepared, the previous
- * prepare's unprepare called all the same. A model too slow for the stream is not
- * refused: the session is sized as for an infeasible explicit budget (for one host
- * block's burst), and the plan rows carry what was measured. A prepare that warms up
- * needs an inference thread inside its loop (a context without a pool needs a host
- * thread in anira_inference_thread_run_loop; on WebAssembly the pool's Workers must have
- * started) and fails with ANIRA_ERROR_INVALID_STATE without one or when an inference of
- * the pass has not completed within 10 s; an inference of the pass that fails fails it
- * with ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release: an Async
- * contract (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no
+ * entries, at Warning when the inference threads cannot keep up), the report (Info
+ * records: the counts and the selected plan, then one record per plan, per slot and per
+ * consumed extension) and re-arms the real-time latches, logging the count of failures
+ * suppressed since the last prepare or reset. A second prepare replaces the previous
+ * session whole: the processor's unprepare of the previous prepare runs once the old
+ * session is released, before the new prepare. It builds the variants the handler has
+ * then: one anira_handler_add_variant added is among them, one
+ * anira_handler_remove_variant took out is not; the remaining variants keep their
+ * indices (anira_plan_info.variant), the plans are numbered anew without a removed row,
+ * and the first variant the handler has takes the role of the first (the form the others
+ * are compared with, the defaults that select the initial plan). A failed prepare leaves
+ * the handler unprepared, the previous prepare's unprepare called all the same. A model
+ * too slow for the stream is not refused: the session is sized as for an infeasible
+ * explicit budget (for one host block's burst), and the plan rows carry what was
+ * measured. A prepare that warms up needs an inference thread inside its loop (a context
+ * without inference threads of its own needs a host thread in
+ * anira_inference_thread_run_loop; on WebAssembly the context's inference Workers must
+ * have started) and fails with ANIRA_ERROR_INVALID_STATE without one or when an
+ * inference of the pass has not completed within 10 s; an inference of the pass that
+ * fails fails it with ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release:
+ * an Async contract (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no
  * inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
  * ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's channel
  * count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK without a
@@ -1529,13 +1534,14 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* ha
  * slot fills zeros on a miss) and measure the driver ratio's wait of the other call by
  * the block the last anchored call moved. The submit: a call that submits inferences to
  * the inference threads (worker execution, a hybrid call's offered chunks) wakes the
- * threads asleep on the context's job queue once, for all of them, under the pool's
- * ANIRA_WAIT_BLOCKING (the context's default natively,
- * anira_context_config_set_threads): a system call on the driver thread while an
- * inference thread sleeps there (on Apple platforms one semaphore_signal per thread
- * woken), made outside RealtimeSanitizer's scope (the wake alone); under
- * ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread sleeps, the submit makes no
- * system call. The wait: at a resolved driver_ratio of 0
+ * threads asleep on the context's job queue once, for all of them, under
+ * ANIRA_WAIT_BLOCKING, the idle wait of the thread group that runs the handler's work
+ * (the default natively: anira_context_config_set_realtime_idle_wait;
+ * anira_context_config_set_normal_idle_wait under a realtime ANIRA_THREADS_SHARED): a
+ * system call on the driver thread while an inference thread sleeps there (on Apple
+ * platforms one semaphore_signal per thread woken), made outside RealtimeSanitizer's
+ * scope (the wake alone); under ANIRA_WAIT_SPIN_BACKOFF, and while no inference thread
+ * sleeps, the submit makes no system call. The wait: at a resolved driver_ratio of 0
  * (anira_contract_hard_set_driver_ratio; ANIRA_DRIVER_RATIO_AUTO resolves to 0 under
  * worker execution) the call never waits and reads no clock. Above 0, a call that
  * requests a Streamed output (shape[1] of out above 0) waits for its block from the
@@ -2015,15 +2021,19 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_rt_error(const anira_handler* ha
  * or polling the word with a backoff whose every sleep ends at the deadline at the
  * latest under ANIRA_WAIT_SPIN_BACKOFF. A block not completed at the timeout is an
  * on_miss event as in the ANIRA_NONBLOCKING entry, ANIRA_MISSED. Without an inference
- * thread inside its loop (anira_inference_thread_run_loop, or the core's pool) the call
- * does what the ANIRA_NONBLOCKING entry does, records ANIRA_ERROR_INVALID_STATE in
- * anira_handler_rt_error and returns it at once; a thread leaving during a wait is
- * noticed within 10 ms. A host that pumps anira_inference_thread_execute itself is not
- * counted and uses the ANIRA_NONBLOCKING entries. Accepts a planar tensor. Legal from
- * the driver thread only if the host accepts a wait there; on WebAssembly every wait
- * spins. Whatever thread calls it is the handler's driver thread for the length of the
- * call, the wait included: a _wait twin never overlaps another driver-thread entry or
- * _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
+ * thread inside its loop (anira_inference_thread_run_loop, or the context's thread
+ * groups) the call does what the ANIRA_NONBLOCKING entry does, records
+ * ANIRA_ERROR_INVALID_STATE in anira_handler_rt_error and returns it at once; a thread
+ * leaving during a wait is noticed within 10 ms. A host that pumps
+ * anira_inference_thread_execute itself is not counted and uses the ANIRA_NONBLOCKING
+ * entries. Accepts a planar tensor. Legal from the driver thread only if the host
+ * accepts a wait there; on WebAssembly every wait spins. On an audio thread the wait is
+ * a priority inversion by construction: the audio thread waits for an inference only an
+ * inference thread, at a lower priority, can complete, and a semaphore or a futex has no
+ * owner to inherit the priority, so only the timeout bounds it (the troubleshooting
+ * page's ordering rule). Whatever thread calls it is the handler's driver thread for the
+ * length of the call, the wait included: a _wait twin never overlaps another
+ * driver-thread entry or _wait twin of the same handler (ANIRA_ERROR_CONCURRENT_CALL).
  * @param handler The handler.
  * @param in The input block of in_slot, as in anira_handler_process.
  * @param in_slot The slot of in: the tensor's position in the model config's input list; a

@@ -91,9 +91,9 @@ int main(void) {
     anira_contract* contract = NULL;
     check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
     /* No pool: the Worker of this test is the context's one thread. */
-    check_status(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
+    check_status(anira_context_config_set_realtime_threads(config, 0),
                  NULL,
-                 "anira_context_config_set_threads");
+                 "anira_context_config_set_realtime_threads");
     check_status(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
                  NULL,
                  "anira_context_config_set_log_drain");
@@ -129,7 +129,7 @@ int main(void) {
                  NULL,
                  "anira_contract_hard_set_warmup");
     check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
-    check_status(anira_inference_thread_create(context, &s_thread, &err),
+    check_status(anira_inference_thread_create(context, ANIRA_THREAD_REALTIME, &s_thread, &err),
                  &err,
                  "anira_inference_thread_create");
 
