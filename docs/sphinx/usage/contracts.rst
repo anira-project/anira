@@ -643,14 +643,16 @@ pre-release; its fields are declared, stored and read back.
 - **Window max** (``window_max``; C ``anira_contract_async_set_window_max`` /
   ``anira_contract_async_window_max``; ``"window_max"``): the host's limit on one inference of a
   job, what it can hold in memory, in Time-axis elements of the model's anchor tensor
-  (:ref:`usage-instances`), above 0. ``std::nullopt``, the default, is no limit (the C value
+  (:ref:`usage-instances`), from 1 to 2^53 - 1 (9007199254740991, which every read-back holds
+  exactly, TypeScript's included). ``std::nullopt``, the default, is no limit (the C value
   ``ANIRA_UNBOUNDED``, ``"unbounded"`` in a file). A maximum only: the smallest window is the
   model's ``window_min``. Three limits meet in one inference: the model's in the tensor's window
   (:ref:`usage-windows`), the engine's, and the host's here; the effective window of one inference
   is the job's extent clamped to ``[window_min, min(the spec's window_max, this)]`` on the window
   quantum's grid. A Streamed job longer than that is cut into windows of at most that size (a
   10-minute file through a model with a 1 s cap runs as windows of at most 1 s); a Buffer job above
-  it is refused. A limit of 0 or below is ``ANIRA_ERROR_INVALID_ARGUMENT``.
+  it is refused. A limit of 0 or below, or above the bound, is ``ANIRA_ERROR_INVALID_ARGUMENT``
+  (``ANIRA_ERROR_JSON`` in a contract file).
 - **Edge cost** (``edge_cost``), as above.
 
 ``parallel``, ``max_tickets`` and the late policy are one C call,

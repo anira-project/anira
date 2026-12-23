@@ -146,8 +146,8 @@ decoder files add ``"on_miss": "zeros"``):
      - The root of an Async contract (:ref:`usage-async`): ``deadline_ms`` (a number, milliseconds
        from a job's submit, at most 9223372036854; a negative one or no key: none), ``on_late``
        (``"finish"`` or ``"drop"``), ``parallel`` and ``max_tickets`` (counts; 0 or no key: auto),
-       ``window_max`` (an integer above 0 in anchor elements, or ``"unbounded"``, also without the
-       key). ``ContractHandle::async()`` reads it back.
+       ``window_max`` (an integer from 1 to 9007199254740991 in anchor elements, or
+       ``"unbounded"``, also without the key). ``ContractHandle::async()`` reads it back.
    * - ``edge_cost``
      - ``"zero_copy"``, ``"copy"``, ``"unified_transfer"`` or ``"dedicated_transfer"``; no key: no
        limit

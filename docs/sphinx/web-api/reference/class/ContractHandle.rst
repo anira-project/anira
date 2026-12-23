@@ -37,8 +37,9 @@ that is smaller (:ref:`usage-fractional-blocks`).
 (``deadlineMs``, ``onLate``, ``parallel``, ``maxTickets``, ``windowMax``, ``edgeCost``; the twin of
 ``anira::Async``, :ref:`usage-async`), ``asyncDeadline``, ``asyncPolicy`` and ``asyncWindowMax`` set
 it on a handle (``windowMax``, the host's limit on one inference of a job in anchor elements, is a
-number where the C entry takes a 64-bit integer; ``undefined`` is no limit, and a value that is no
-positive integer throws ``ANIRA_ERROR_INVALID_ARGUMENT``), and
+number where the C entry takes a 64-bit integer, bounded by ``Number.MAX_SAFE_INTEGER`` there too;
+``undefined`` is no limit, and a value that is no positive safe integer throws
+``ANIRA_ERROR_INVALID_ARGUMENT``), and
 a handle's ``async()`` reads an Async contract back into those options, a loaded file's alike:
 ``ContractHandle.async(anira, contract.async())`` gives an equal contract. An Async contract is
 refused at prepare in this pre-release; the Async calls on a Hard contract, and the Hard ones on an

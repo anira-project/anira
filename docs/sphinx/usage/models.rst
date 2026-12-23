@@ -264,7 +264,8 @@ State, instances, anchor
   audio output, an encoder-decoder under Async on its target. Under an Async contract the anchor
   may be a Buffer tensor with a Time axis; under a Hard contract it is a Streamed tensor, which
   the model must have. A name that is no such tensor is ``ANIRA_ERROR_CONFIG`` when the model is
-  validated (at create, and at prepare for the contract's rules).
+  validated (at create, and at prepare for the contract's rules); under a Hard contract a Buffer
+  anchor, like every Buffer tensor, is refused first with ``ANIRA_ERROR_NOT_SUPPORTED``.
 
 .. _usage-read-back:
 
