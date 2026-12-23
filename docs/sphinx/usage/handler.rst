@@ -254,7 +254,8 @@ plan line name the pickup margin the row carries.
     ...
 
 A slot line names how a window was chosen where the spec did not fix it: ``derived from the Time
-extent``, ``derived, flexible, pinned to the anchor hop`` or ``flexible, pinned to the anchor hop``.
+extent``, ``derived, flexible, at the smallest anchor hop`` or ``flexible, at the smallest anchor
+hop`` (:ref:`usage-flexible-windows`).
 
 .. _usage-select-plan:
 
@@ -373,7 +374,8 @@ model files that spell one window differently are variants.
    * - **Identical**
      - The number of tensors per side, and at every position the role, the canonical name, the
        dtype, the resolved extents, the channel count, the window in effect (minimum, maximum,
-       overlap, the value a flexible one is pinned to), the hop and the Time axis; the anchor; the
+       overlap, the window it runs at), the hop and the Time axis; the anchor and the range of
+       anchor hops (:ref:`usage-flexible-windows`); the
        State pairs (which input is fed from which output); whether the handler is exclusive (a
        stateful model or a declared State pair); and, unless the handler is exclusive,
        ``max_instances``.
@@ -391,8 +393,8 @@ count. The latency is computed for one instance count (:doc:`../latency`, :math:
 with fewer instances would run below it. An exclusive handler runs one inference at a time whatever
 its variants declare, so the value is not compared there.
 
-The rule is checked three times: at ``anira_handler_create`` on the configurations alone (a
-flexible window is compared as the smallest anchor hop pins it), at ``anira_handler_prepare`` under
+The rule is checked three times: at ``anira_handler_create`` on the configurations alone (the
+anchor hops depend on the model alone), at ``anira_handler_prepare`` under
 the contract, and at ``anira_handler_add_variant``. A difference is ``ANIRA_ERROR_CONFIG``, and the
 message names the variant, the property and both values, and for a tensor's property its slot:
 

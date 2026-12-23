@@ -234,7 +234,7 @@ more (:doc:`custom_engines`).
      - Once per prepare of each handler, on its caller, after the plan report is built, with an
        ``anira_prepare_info`` (:cpp:class:`anira::PrepareInfo`: ``handler()``, ``report()``,
        ``num_entries()``, a template of every slot's model end (the spec's dtype and shape at the
-       pinned window, the host domain, all-zero strides, no memory), the canonical names,
+       window in use, the host domain, all-zero strides, no memory), the canonical names,
        ``flags()`` / ``exclusive()``: ``ANIRA_PREPARE_EXCLUSIVE`` when the inferences run one at a
        time and in order, and ``own_executor()``: ``ANIRA_PREPARE_OWN_EXECUTOR`` when an engine
        builds an executor of its own for the handler, both informational for a processor). Size the per-entry scratch here and hand
