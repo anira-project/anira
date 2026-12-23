@@ -996,12 +996,13 @@ TEST(Variants, TheRefusalNamesTheVariantThatDiffers) {
                     "variants[2]: the number of input tensors is 2, but 1 in variants[0]");
 }
 
-// The form is compared again under the contract at prepare, where a flexible window is pinned
-// to the host block. Both variants take 256 to 1024 samples per inference and produce 256; the
-// second declares its output's time ratio as 1/1, which fixes its anchor hop at 256. Without a
-// contract both take the smallest hop, 256, and are of one form; under host blocks of 512 the
-// first takes 512 per inference and the second 256.
-TEST(Variants, TheFormIsComparedAgainUnderTheContract) {
+// The form includes the anchor hops a call may run (D31), which the windows and the time ratios
+// give together, whatever the contract. Both variants take 256 to 1024 samples per inference and
+// produce 256; the second declares its output's time ratio as 1/1, which fixes its anchor hop at
+// 256, while the first's may vary per call: they are of other forms at create already. Under a
+// Hard contract the first alone is refused too: its fixed output has no ratio to follow hops
+// that vary.
+TEST(Variants, TheFormComparesTheRangeOfAnchorHops) {
     const auto flexible = [](bool declared_ratio) {
         anira::ModelConfig config;
         config.add_model_path(k_engine, "2");
@@ -1016,18 +1017,19 @@ TEST(Variants, TheFormIsComparedAgainUnderTheContract) {
     };
     const anira::ModelConfig first = flexible(false);
     const anira::ModelConfig second = flexible(true);
-    Rig rig({&first, &second});
-    ASSERT_EQ(rig.m_status, ANIRA_OK) << rig.m_message;
-    EXPECT_EQ(rig.prepare(plain_contract()), ANIRA_ERROR_CONFIG);
+    const Rig rig({&first, &second});
+    EXPECT_EQ(rig.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(rig.m_message,
-                    "variants[1]: input slot 0 'in': the shape is [1, 256], but [1, 512] in "
+                    "variants[1]: the range of anchor hops is only 256, but 256 to 1024 in "
                     "variants[0]");
-    EXPECT_EQ(anira_handler_plan_report(rig.h()), nullptr) << "a refused prepare prepares nothing";
 
-    // Each of them alone prepares under that contract.
-    Rig alone({&second});
+    Rig alone({&first});
     ASSERT_EQ(alone.m_status, ANIRA_OK) << alone.m_message;
-    EXPECT_EQ(alone.prepare(plain_contract()), ANIRA_OK) << alone.m_message;
+    EXPECT_EQ(alone.prepare(plain_contract()), ANIRA_ERROR_CONFIG);
+    expect_contains(alone.m_message,
+                    "tensor 'out': window 256 without a time ratio keeps a hop of its own");
+    EXPECT_EQ(anira_handler_plan_report(alone.h()), nullptr)
+        << "a refused prepare prepares nothing";
 }
 
 // The variants of a shared stage declare one max_instances, because the latency is computed for
