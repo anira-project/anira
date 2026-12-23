@@ -761,7 +761,7 @@ typedef enum anira_execution {
      * ANIRA_ENGINE_FLAG_REALTIME_SAFE it runs all the same, with a Warning at prepare and at an
      * anira_handler_add_variant that adds such plans (a flexible window's plans excepted: an
      * inline or hybrid execution needs ANIRA_ENGINE_FLAG_DYNAMIC_TIME and
-     * ANIRA_ENGINE_FLAG_REALTIME_SAFE for them, and refuses or drops a plan without both,
+     * ANIRA_ENGINE_FLAG_REALTIME_SAFE for them, and refuses or drops a plan that lacks either,
      * ANIRA_ERROR_NOT_SUPPORTED).
      */
     ANIRA_EXECUTION_INLINE = 2,
@@ -1370,9 +1370,9 @@ typedef enum anira_phase {
  * that adds such plans, and its calls outside RealtimeSanitizer's scope (a flexible
  * window's plans excepted: an inline or hybrid execution needs
  * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE for them, and
- * refuses or drops a plan without both, ANIRA_ERROR_NOT_SUPPORTED). ANIRA_EXECUTION_AUTO
- * chooses inline only for a handler whose every plan's engine sets it. No built-in
- * engine sets it.
+ * refuses or drops a plan that lacks either, ANIRA_ERROR_NOT_SUPPORTED).
+ * ANIRA_EXECUTION_AUTO chooses inline only for a handler whose every plan's engine sets
+ * it. No built-in engine sets it.
  */
 #define ANIRA_ENGINE_FLAG_REALTIME_SAFE 2u
 

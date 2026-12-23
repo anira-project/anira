@@ -3478,7 +3478,8 @@ struct EngineTrampolines;
  * anira_plan_info::engine_flags; the default promises nothing. A host that forces inline
  * execution runs an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE on its driver thread all the
  * same, with a Warning at prepare and its calls outside RealtimeSanitizer's scope (a plan of a
- * flexible window is refused instead: it needs ANIRA_ENGINE_FLAG_DYNAMIC_TIME and this promise);
+ * flexible window is dropped or refused instead: it needs ANIRA_ENGINE_FLAG_DYNAMIC_TIME and this
+ * promise);
  * ANIRA_EXECUTION_AUTO chooses inline only where every plan's engine sets it. process and
  * reset are noexcept (an override that throws does not compile without it, and terminates with it)
  * and carry no real-time attribute of their own, like the C typedefs: whether process is real-time

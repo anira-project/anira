@@ -6313,24 +6313,24 @@ export class AniraBindings {
    * prepare leaves the handler unprepared, the previous prepare's unprepare called all
    * the same. A model too slow for the stream is not refused: the session is sized as for
    * an infeasible explicit budget (for one host block's burst), and the plan rows carry
-   * what was measured; the one exception is a forced inline execution of a flexible
-   * window whose calls cannot fit their period (ANIRA_ERROR_NOT_SUPPORTED naming the
-   * block). A prepare that warms up needs an inference thread inside its loop (a context
-   * without a pool needs a host thread in anira_inference_thread_run_loop; on WebAssembly
-   * the pool's Workers must have started) and fails with ANIRA_ERROR_INVALID_STATE
-   * without one or when an inference of the pass has not completed within 10 s; an
-   * inference of the pass that fails fails it with ANIRA_ERROR_ENGINE naming the plan.
-   * Refused in this pre-release: an Async contract (ANIRA_ERROR_NOT_SUPPORTED), a
-   * MEASURED budget whose warm-up runs no inference (ANIRA_WARMUP_NONE, FIXED 0;
-   * ANIRA_ERROR_CONFIG naming the warm-up), ANIRA_MISS_BYPASS when the anchor is an
-   * output or when a streamed output's channel count or ring dtype differs from the
-   * anchored input's, ANIRA_MISS_CALLBACK without a function
-   * (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed tensor, or one
-   * that differs from its spec's dtype while the processor does not fill the phase that
-   * moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor with a filled
-   * pre_process, post_process or reset whose bit is missing from its realtime_phases,
-   * since under a Hard contract those three phases run on the driver thread
-   * (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
+   * what was measured; the one exception is a forced inline execution (or a forced hybrid
+   * one that resolves to inline) of a flexible window whose calls cannot fit their period
+   * (ANIRA_ERROR_NOT_SUPPORTED naming the block). A prepare that warms up needs an
+   * inference thread inside its loop (a context without a pool needs a host thread in
+   * anira_inference_thread_run_loop; on WebAssembly the pool's Workers must have started)
+   * and fails with ANIRA_ERROR_INVALID_STATE without one or when an inference of the pass
+   * has not completed within 10 s; an inference of the pass that fails fails it with
+   * ANIRA_ERROR_ENGINE naming the plan. Refused in this pre-release: an Async contract
+   * (ANIRA_ERROR_NOT_SUPPORTED), a MEASURED budget whose warm-up runs no inference
+   * (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up),
+   * ANIRA_MISS_BYPASS when the anchor is an output or when a streamed output's channel
+   * count or ring dtype differs from the anchored input's, ANIRA_MISS_CALLBACK without a
+   * function (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed
+   * tensor, or one that differs from its spec's dtype while the processor does not fill
+   * the phase that moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor
+   * with a filled pre_process, post_process or reset whose bit is missing from its
+   * realtime_phases, since under a Hard contract those three phases run on the driver
+   * thread (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
    *
    * @param handler The handler.
    * @param contract A Hard contract, copied; the handle may be destroyed when the call
@@ -6784,8 +6784,8 @@ export class AniraBindings {
    * with a plan on a JavaScript engine (WebAssembly), which never runs on the driver
    * thread, is no such plan: beside an inline stream, forced or chosen by auto, the add
    * is refused with ANIRA_ERROR_NOT_SUPPORTED before anything is built. Those plans run
-   * inline all the same (a flexible window's excepted: a plan without
-   * ANIRA_ENGINE_FLAG_DYNAMIC_TIME and ANIRA_ENGINE_FLAG_REALTIME_SAFE is dropped or
+   * inline all the same (a flexible window's excepted: a plan that lacks
+   * ANIRA_ENGINE_FLAG_DYNAMIC_TIME or ANIRA_ENGINE_FLAG_REALTIME_SAFE is dropped or
    * refused, and one whose calls cannot fit their period refused,
    * ANIRA_ERROR_NOT_SUPPORTED) until the next prepare, which resolves the execution again
    * over every variant; under a forced inline nothing would resolve otherwise, and that

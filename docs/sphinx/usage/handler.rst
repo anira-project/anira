@@ -169,7 +169,8 @@ of that and the driver thread's share of a block against the driver ratio (:ref:
    * - ``ANIRA_RT_NOT_REALTIME``
      - 1 or more
      - The pool cannot finish what the stream submits: misses are certain, and the miss policy
-       fills them. The session is sized for one host block's burst, and the prepare succeeds.
+       fills them. The session is sized for one host block's burst, and the prepare succeeds
+       (an inline execution of a flexible window excepted, :ref:`usage-flexible-windows`).
    * - ``ANIRA_RT_UNMEASURED``
      -
      - No pass (an explicit budget with ``ANIRA_WARMUP_NONE`` or ``FIXED`` 0): the factor is the
@@ -726,11 +727,12 @@ group ``anira.capi`` (:doc:`../logging`).
   it brings that auto would not have chosen inline for, with what the plan lacks: the engine's
   real-time promise and an inline load below the driver ratio. The plans run inline all the same
   until the next prepare. Beside a forced inline stream there is no such record (a prepare would
-  run them inline too). A flexible window's plans are the exception beside either inline: they
-  need the per-call lengths and the real-time promise, and their calls fit their period, or the
-  add fails (:ref:`usage-flexible-windows`). For a plan without the promise the add also writes, in either case, the
+  run them inline too). For a plan without the promise the add also writes, in either case, the
   prepare's Warning, which says that its engine's ``reset`` and ``process`` run on the driver
-  thread outside RealtimeSanitizer's scope (:ref:`logging-prepare`).
+  thread outside RealtimeSanitizer's scope (:ref:`logging-prepare`). A flexible window's plans are
+  the exception beside either inline: they need the per-call lengths and the real-time promise,
+  and their calls fit their period, or the add drops or refuses them
+  (:ref:`usage-flexible-windows`).
 
 .. code-block:: text
 
