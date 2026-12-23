@@ -2,6 +2,7 @@ import { AniraBindings, type AbiModule, heap } from './abi/bindings'
 import { anira_phase, anira_status } from './abi/enums'
 import { anira_engine_ctx, anira_log_record, anira_tensor } from './abi/layout'
 import { errorText } from './errorText'
+import { consoleLogSink } from './log'
 import { type TypedArray, typedView } from './dtype'
 
 /**
@@ -210,8 +211,13 @@ export class Registry {
   /** @hidden */
   private readonly engines = new Map<number, EngineEntry>()
   private env: ScopeEnv | null = null
-  /** The scope's log sink (`anira_em_set_log_hook`); none: the records are not shown here. */
-  logSink: ((record: LogRecord) => void) | null = null
+  /**
+   * The scope's log sink while the log hook is on (`anira_em_set_log_hook`, which
+   * `Anira.setLogSink` turns on with the module's platform sink off on every thread): the
+   * records this scope logs. `consoleLogSink` by default, so a Worker's or the worklet's own
+   * records reach its console when the page sets a sink of its own; null drops them.
+   */
+  logSink: ((record: LogRecord) => void) | null = consoleLogSink
 
   defineProcessor(name: string, factory: ProcessorFactory): number {
     return this.define(this.processors, { name, factory, instance: null })

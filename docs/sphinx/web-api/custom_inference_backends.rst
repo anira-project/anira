@@ -205,8 +205,11 @@ of an entry's path, and :js:meth:`ModelConfig.fromUrl`'s and :js:meth:`ContractH
 fetches) is tried again when the request or the reading of its body fails (a network error, a body
 shorter than its ``Content-Length``) or the status is 408, 429 or 5xx: 4 attempts in all, 0.5, 1
 and 2 s apart, each retry a Warning record through anira's log (group ``anira.web``, written with
-``anira_log``, so it reaches the sinks the host set, :doc:`../logging`) naming the URL, the
-attempt and the cause. Any other status (a 404) fails at once. The last failure throws an error
+``anira_log``, :doc:`../logging`) naming the URL, the attempt and the cause. A download made on
+the main thread (:js:meth:`ModelConfig.fromUrl`, :js:meth:`ContractHandle.fromUrl`) reports
+through the page's sink (:js:meth:`Anira.setLogSink`, else the console); one made inside an
+inference Worker (this engine's) reaches that Worker's console, or the sink the worker module
+sets with ``scopeRegistry().logSink``. Any other status (a 404) fails at once. The last failure throws an error
 naming the URL, the number of attempts and the last cause; in an ``init`` it fails the Worker's
 boot, and :js:meth:`Context.ready` rejects with it.
 

@@ -6,7 +6,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AbiModule } from '../src/abi/bindings'
-import { anira_phase, anira_status } from '../src/abi/enums'
+import { anira_log_level, anira_phase, anira_status } from '../src/abi/enums'
+import { consoleLogSink } from '../src/log'
 import { Registry, keyOf, type Engine, type EngineLoadInfo } from '../src/registry'
 
 const fakeModule = () =>
@@ -500,4 +501,36 @@ test('a key nobody defined, and two names of one key, are refused', () => {
   registry.defineProcessor('org.example.same', () => ({}))
   // Defining the same name again replaces the factory.
   registry.defineProcessor('org.example.same', () => ({}))
+})
+
+// The log hook hands a record to the registry of the scope that logs it. Anira.setLogSink() turns
+// the hook on and the platform sink off on every thread and sets the main thread's sink alone: an
+// inference Worker's or the worklet's registry keeps its own, consoleLogSink by default, so what
+// such a thread logs itself reaches its console once; a scope that sets null drops it.
+test("a scope's registry writes the records it is handed to the console unless its sink is set", (t) => {
+  const buffer = new ArrayBuffer(1 << 12)
+  const strings: Record<number, string> = { 1024: 'anira.web', 2048: 'a warning' }
+  const module = {
+    HEAPU8: new Uint8Array(buffer),
+    HEAPU32: new Uint32Array(buffer),
+    HEAPU64: new BigUint64Array(buffer),
+    UTF8ToString: (ptr: number) => strings[ptr] ?? '',
+  } as unknown as AbiModule
+  const RECORD = 64
+  module.HEAPU32[RECORD >>> 2] = anira_log_level.ANIRA_LOG_WARNING
+  module.HEAPU32[(RECORD + 40) >>> 2] = 1024
+  module.HEAPU32[(RECORD + 48) >>> 2] = 2048
+  const warn = t.mock.method(console, 'warn', () => {})
+
+  const registry = new Registry()
+  assert.equal(registry.logSink, consoleLogSink)
+  registry.log(module, RECORD)
+  assert.deepEqual(
+    warn.mock.calls.map((call) => call.arguments),
+    [['[anira.web] a warning']]
+  )
+
+  registry.logSink = null
+  registry.log(module, RECORD)
+  assert.equal(warn.mock.callCount(), 1, 'a null sink drops the record')
 })

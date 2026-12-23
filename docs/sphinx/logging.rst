@@ -387,8 +387,11 @@ Windows, the browser console by level on WebAssembly (``console.debug`` … ``co
 own stderr sink, which the glue would print as ``console.error`` for every level, stays off there).
 ``ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK`` switches it off while that context lives (counted across
 contexts), for a host that shows its own log or a DAW that mirrors stderr; the JavaScript log hook
-(``anira.setLogSink()``, ``anira_em_set_log_hook``) takes the same hold while it is set, so a record
-reaches the console once, at its level.
+(``anira.setLogSink()``, ``anira_em_set_log_hook``) takes the same hold while it is set, on every
+thread, so a record reaches the console once, at its level. The hook hands a record to the registry
+of the scope that logs it: the page's sink on the main thread; on an inference Worker or the audio
+worklet that scope's ``scopeRegistry().logSink``, ``consoleLogSink`` unless the scope's module
+sets another, so a Worker's own records still reach its console.
 
 **The host sink.** ``log_sink(callback, user_data)`` (``anira_context_config_set_log_sink``, the
 ``callback`` of ``anira_log_desc``) receives **every** record the platform sink would, as an

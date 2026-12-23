@@ -1,8 +1,9 @@
 import AniraWebFactory from '../wasm/AniraWeb'
 import { AniraBindings, type AbiModule } from './abi/bindings'
-import { anira_log_level, anira_status } from './abi/enums'
+import { anira_status } from './abi/enums'
 import { AniraError } from './AniraError'
 import { requireCrossOriginIsolation } from './isolation'
+import { consoleLogSink } from './log'
 import { scopeRegistry, type LogRecord } from './registry'
 
 /** The module's shared memory, in bytes (rounded up to 64 KiB WebAssembly pages). */
@@ -82,24 +83,6 @@ const sharedMemory = (sizes: AniraMemory = {}): WebAssembly.Memory => {
   }
 }
 
-/** The console sink: one line per record, at the console level of its anira level. */
-export const consoleLogSink = (record: LogRecord): void => {
-  const line = `[${record.group}] ${record.message}`
-  switch (record.level) {
-    case anira_log_level.ANIRA_LOG_ERROR:
-      console.error(line)
-      break
-    case anira_log_level.ANIRA_LOG_WARNING:
-      console.warn(line)
-      break
-    case anira_log_level.ANIRA_LOG_INFO:
-      console.info(line)
-      break
-    default:
-      console.debug(line)
-  }
-}
-
 /**
  * The module on the page's main thread: its typed C ABI (`abi`), the instance (`module`) and its
  * shared memory. Every other thread of the page (the context's inference Workers, the audio
@@ -160,16 +143,16 @@ export class Anira {
   }
 
   /**
-   * Route the log of the main thread to `onRecord` (the console when omitted; `null` removes the
-   * sink): the records logged here and those `drainLog` delivers here, the real-time records of
-   * every thread among them (`anira_em_set_log_hook`). The web twin of
+   * Route the log of the main thread to `onRecord` (`consoleLogSink` when omitted; `null` removes
+   * the sink): the records logged here and those `drainLog` delivers here, the real-time records
+   * of every thread among them (`anira_em_set_log_hook`). The web twin of
    * `anira::ContextConfig::log_sink`, set on the module rather than a context config (the sink
    * is the scope's registry, one per realm, called with a record object instead of the C
-   * function and its `user_data`). Records a Worker logs itself reach that scope's registry,
-   * which writes them to the console unless the Worker's module sets
-   * `scopeRegistry().logSink`. While a sink is set it replaces the module's platform sink (the
-   * console by level), so each record reaches the console once; `null` restores the platform
-   * sink.
+   * function and its `user_data`). Records an inference Worker or the audio worklet logs itself
+   * reach that scope's registry, whose sink is `consoleLogSink` unless the scope's module sets
+   * `scopeRegistry().logSink`: they reach that thread's console, never `onRecord`. While a sink is
+   * set it replaces the module's platform sink (the console by level) on every thread, so each
+   * record reaches the console once; `null` restores the platform sink.
    */
   setLogSink(onRecord: ((record: LogRecord) => void) | null = consoleLogSink): void {
     scopeRegistry().logSink = onRecord
