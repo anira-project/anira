@@ -1076,8 +1076,12 @@ export class AniraBindings {
    * ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else anira_handler_prepare drops or refuses the plan;
    * a model of one length declares a fixed window. Every inference of the tensor runs a
    * legal window: the anchor hops a Hard session's calls run are the joint grid of the
-   * time ratios and the window quanta within every window, and the window in use is the
-   * one at the smallest. A declared window always wins. A Static or State spec, a Buffer
+   * time ratios and the window quanta within every window, and each call runs the largest
+   * legal windows its elements allow (they accumulate until the window at the smallest
+   * anchor hop, a small host block waiting for the next, and every window is then the
+   * largest legal one at or below what has accumulated, up to the largest a call can
+   * hold, so a large block runs as several inferences, each at its own Time extent, the
+   * overlap retained). A declared window always wins. A Static or State spec, a Buffer
    * spec without a Time axis and a data-dependent Time axis (ANIRA_DATA_DEPENDENT) have
    * no window: a declared one is ANIRA_ERROR_CONFIG, naming the tensor. The derivation
    * never writes into the spec: anira_tensor_spec_window reads (0, 0, 0),
@@ -5335,7 +5339,7 @@ export class AniraBindings {
 
   /**
    * Pushes count elements into one channel. A full ring overwrites its oldest elements;
-   * anira sizes an output ring so that one hop per submitted chunk always fits.
+   * anira sizes an output ring so that the hop of every submitted chunk always fits.
    *
    * @param ring An output ring of the processor context, or NULL.
    * @param channel The channel, below anira_ring_num_channels.
@@ -5705,13 +5709,13 @@ export class AniraBindings {
    * The default pre_process, for a processor that wants it ("call super"): for every
    * Streamed input it pops one hop per channel from the ring into the model tensor, which
    * it reads as packed row-major memory: channel c of a tensor of n elements per channel
-   * starts at element c * n. Where n is the hop, that is the plain pop. Where n is above
-   * the hop, the receptive field of a sliding-window model, the n minus hop elements at
-   * the head of the channel are the ring's history (anira_ring_peek_past_block) and the
-   * hop is popped behind them. It never touches a tensor of another role. Real-time by
-   * construction: no allocation, no lock, no system call. anira runs it itself, once per
-   * chunk, when the processor's pre_process slot is NULL (or the pipeline has no
-   * processor).
+   * starts at element c * n. Where n is the hop (the chunk's: a flexible window's varies
+   * per chunk), that is the plain pop. Where n is above the hop, the receptive field of a
+   * sliding-window model, the n minus hop elements at the head of the channel are the
+   * ring's history (anira_ring_peek_past_block) and the hop is popped behind them. It
+   * never touches a tensor of another role. Real-time by construction: no allocation, no
+   * lock, no system call. anira runs it itself, once per chunk, when the processor's
+   * pre_process slot is NULL (or the pipeline has no processor).
    *
    * @param ctx The context the processor's pre_process received.
    * @returns ANIRA_OK; ANIRA_ERROR_INVALID_ARGUMENT for a NULL ctx or a ctx of another

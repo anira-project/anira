@@ -87,10 +87,26 @@ depend on the model alone:
   follow, and a Hard contract refuses it (``ANIRA_ERROR_CONFIG``, naming the tensor): declare its
   time ratio, or a fixed window on the anchor.
 
-A flexible window runs at the window of the smallest anchor hop, whatever the blocks (the plan
-report's ``window``). The engine's load record spans its windows from there to the largest a call
-can hold: fewer elements than the smallest anchor hop waiting, beside one block of
-``host_block_max``.
+**Each call runs the largest legal windows its elements allow.** The anchor elements a call brings
+join those waiting; while at least the smallest anchor hop waits, the call runs the largest legal
+anchor hop at or below what waits, one window after the other, and fewer than the smallest wait for
+the next call. A small block accumulates: under a window ``[64, 256]`` two blocks of 32 run as one
+window of 64. A large block splits: a block of 512 runs as two windows of 256. A block between runs
+at once as one window of its own length. Every inference runs at its own Time extent, on the window
+quantum's multiples, the overlap read from the stream's history whatever the window before it. This
+holds under worker, inline and hybrid execution, and a generator's windows follow the samples its
+pops ask for. The largest window a call can hold is the largest legal one at or below the smallest
+anchor hop less one, the most that waits, plus one block of ``host_block_max``. The engine's load
+record spans the windows from the smallest to that one, every chunk's buffers are built for it, and
+a warm-up pass measures the plan's figure there. The plan report's ``window`` of a flexible slot is
+the smallest a call runs.
+
+**The latency.** Hard reports one latency per session. Where the declared blocks hold sizes below
+the smallest legal window, what waits for the next call counts in every call's latency: fewer than
+the smallest anchor hop. A model whose smallest window is 1 waits for nothing, so an inline session
+whose every block is a legal window adds no latency, the classic plugin mode. Under worker and
+hybrid execution the latency adds the calls a window's inference may take, every window's time
+taken as the plan's figure, over every block of the contract's grid as a constant block.
 
 **What prepare asks of the engines.** Every plan of a model with a flexible window runs on an engine
 that takes each call at its own Time extent (``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``: every built-in
@@ -181,9 +197,9 @@ block or quantum too small to represent (below about 1e-6 of a hop), and a range
 block is too large to count on that grid (``ANIRA_ERROR_CONFIG``). A fixed block, and two ends a
 relative 1e-6 apart, ignore it.
 
-A flexible window under a fractional block runs at the smallest anchor hop, as under any block: a
-latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, and an output at
-``time_ratio(2, 1)`` beside it gets a window of 2.
+A flexible window under a fractional block runs the windows its calls allow, as under any block: a
+latent input ``[1, unbounded]`` under 0.25 runs on one frame every fourth call, the one element a
+call can hold, and an output at ``time_ratio(2, 1)`` beside it gets a window of 2.
 
 .. _usage-budget-warmup:
 

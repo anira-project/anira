@@ -12,7 +12,7 @@ its variant, engine and provider (a ``PlanQuery``, ``anira::PlanQuery``), null w
 empty optional. A slot row (``PlanSlot``) says where its edge takes the bytes (``edgeClass``, an
 ``anira_edge_class``) and who moves them (``movedBy``, an ``anira_mover_flags``: nobody, anira's own
 code, or the engine's runtime), with ``reason`` saying why, and the window a Streamed slot runs at
-(``window`` and ``hop``, a flexible window's at the smallest anchor hop; ``windowDerived`` where its
+(``window`` and ``hop``, a flexible window's the smallest a call runs; ``windowDerived`` where its
 spec declared none and the window was derived from the Time axis); a plan row (``PlanInfo``) names the
 memory its provider computes in (``memoryKind``, an ``anira_memory_kind``: unified on the CPU path,
 unknown for a device provider, since a browser exposes no device's memory kind, so its slots read

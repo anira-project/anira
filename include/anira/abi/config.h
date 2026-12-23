@@ -337,8 +337,12 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_axis(anira_tensor_spec* 
  * anira_handler_prepare drops or refuses the plan; a model of one length declares a
  * fixed window. Every inference of the tensor runs a legal window: the anchor hops a
  * Hard session's calls run are the joint grid of the time ratios and the window quanta
- * within every window, and the window in use is the one at the smallest. A declared
- * window always wins. A Static or State spec, a Buffer spec without a Time axis and a
+ * within every window, and each call runs the largest legal windows its elements allow
+ * (they accumulate until the window at the smallest anchor hop, a small host block
+ * waiting for the next, and every window is then the largest legal one at or below what
+ * has accumulated, up to the largest a call can hold, so a large block runs as several
+ * inferences, each at its own Time extent, the overlap retained). A declared window
+ * always wins. A Static or State spec, a Buffer spec without a Time axis and a
  * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
  * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
  * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window

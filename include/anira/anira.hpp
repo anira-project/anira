@@ -856,8 +856,9 @@ public:
     /// A flexible window on a Streamed tensor's dynamic Time axis (ANIRA_ERROR_CONFIG on a fixed
     /// Time extent) promises that the model runs any legal length per
     /// call: its plans need an engine with ANIRA_ENGINE_FLAG_DYNAMIC_TIME (prepare drops or
-    /// refuses the others), and it runs at the smallest anchor hop the model allows; a model of
-    /// one length declares a fixed window (window_min == window_max).
+    /// refuses the others), and each call runs the largest legal windows its elements allow (they
+    /// accumulate until the smallest, a large block runs as several, each at its own length); a
+    /// model of one length declares a fixed window (window_min == window_max).
     TensorSpec& window(int64_t window_min, int64_t window_max, int64_t overlap) {
         detail::check(anira_tensor_spec_set_window(m_spec, window_min, window_max, overlap),
                       "anira_tensor_spec_set_window");

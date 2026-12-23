@@ -255,8 +255,8 @@ plan line name the pickup margin the row carries.
     ...
 
 A slot line names how a window was chosen where the spec did not fix it: ``derived from the Time
-extent``, ``derived, flexible, at the smallest anchor hop`` or ``flexible, at the smallest anchor
-hop`` (:ref:`usage-flexible-windows`).
+extent``, ``derived, flexible: the smallest a call runs`` or ``flexible: the smallest a call runs``
+(each call runs the largest legal windows its elements allow, :ref:`usage-flexible-windows`).
 
 .. _usage-select-plan:
 

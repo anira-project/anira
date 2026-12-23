@@ -167,7 +167,10 @@ moves nothing, returns 0 and records ``ANIRA_ERROR_CONFIG`` (a channel out of ra
 when the processor fills the phase that moves that ring; its channel count and domain never do.
 
 **The hop rule.** After ``pre_process`` every Streamed input ring must have given up exactly its hop
-per channel, after ``post_process`` every Streamed output ring gained exactly its hop. A shortfall
+per channel, after ``post_process`` every Streamed output ring gained exactly its hop. The hop is the
+chunk's: under a flexible window each call runs the largest legal windows its elements allow
+(:ref:`usage-flexible-windows`), so a slot's hop varies from chunk to chunk, and it is the slot's
+model tensor's Time extent in that chunk less its overlap; a processor reads it there. A shortfall
 is repaired (missing elements discarded from an input ring, an output topped up with zeros), an
 excess cannot be undone; either way ``rt_error()`` reads ``ANIRA_ERROR_CONFIG`` and one record names
 the phase, the tensor and both counts.

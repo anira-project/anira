@@ -124,6 +124,17 @@ Note that a smaller host block can require *more* latency and more slots than th
 
 A range of whole samples without a quantum counts every whole anchor sample from ``host_block_min`` (:math:`S = 1`, :math:`G = R`). A control-rate anchor at 1/2048 of the audio rate under audio blocks of 1 to 512 samples is the range 1/2048 to 512/2048, whose quantum is 1/2048 with or without a declaration: :math:`G = 2048 R`, every audio block of the range counted. A stream faster than the anchor adds no blocks: the grid is the anchor's, so a model anchored on a control-rate stream beside an audio one declares the audio sample as its quantum where its host's blocks are finer than its smallest block. The guarantee is the same either way: every block of the range held from call to call. A varying sequence is covered exactly under inline execution, whose latency is the adaptation alone; under worker execution a sequence that completes a hop with a short block and then needs it within a longer one can still need more (`#228 <https://github.com/anira-project/anira/issues/228>`_, which a fractional range shares).
 
+Calls that vary in length
+-------------------------
+
+Where the model declares a flexible window, each call runs the largest legal windows its elements allow (:ref:`usage-flexible-windows`): fewer than the smallest legal anchor hop :math:`R` (the reference stream size above) wait for the next call, and a call forms windows of several lengths, so the closed forms' one inference per hop no longer counts them. The calculator counts windows instead, per block :math:`j/G` of the contract's grid as a constant block. A call forms at most :math:`r` windows (several of the largest a call holds, one between and, where the legal hops step by more than :math:`R`, the smallest ones their remainder still holds), and :math:`w` calls at most :math:`\min(w r, \lceil w j / G \rceil)`, since each window is at least :math:`R`; so the :math:`x` windows from one to another span at least :math:`g(x) = \max(\lceil x/r \rceil, \lfloor (x-1) G / j \rfloor + 1) - 1` calls. With every window's time the plan's figure (a warm-up pass measures it at the largest window a call runs), a window is done at most :math:`\delta = \max_m [(m+1)\tau + \tau_\mu - g(mn + 1)]` blocks after its call, collected :math:`D = \max(0, \lceil \delta - \beta \rceil)` calls later, and the latency is
+
+.. math::
+
+   \Lambda = \frac{U - 1}{U} + \frac{D j}{G}
+
+hops at the worst block, :math:`U = \operatorname{lcm}(G, R)` the units of a hop that count whole elements: what may wait, fewer than :math:`R` elements, and the :math:`D` blocks the host pops meanwhile. A model whose smallest window is 1 waits for nothing, so an inline session (:math:`D = 0`) whose every block is a legal window has no latency at all. The slots are :math:`\min((D+1) r, \lceil (D+1) j/G \rceil)`, the send rings one block and :math:`R - 1` elements, and the search over :math:`m` is finite while :math:`\tau \min(r, j/G) < n`. The bound covers constant blocks; it is an upper bound, checked against an exact event simulation of the windows.
+
 Internal model latency
 ----------------------
 
