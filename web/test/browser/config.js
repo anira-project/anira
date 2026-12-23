@@ -77,8 +77,8 @@ const run = async () => {
   // contract's read-back is WRONG_CONTRACT.
   const asyncFile = ContractHandle.fromJson(
     anira,
-    '{"async": {"deadline_ms": 33.3, "on_late": "drop", "parallel": 2, "max_tickets": 3},' +
-      ' "edge_cost": "zero_copy"}'
+    '{"async": {"deadline_ms": 33.3, "on_late": "drop", "parallel": 2, "max_tickets": 3,' +
+      ' "window_max": 48000}, "edge_cost": "zero_copy"}'
   )
   const loaded = asyncFile.async()
   asyncFile.destroy()
@@ -87,6 +87,7 @@ const run = async () => {
       loaded.onLate === anira_late_policy.ANIRA_LATE_DROP &&
       loaded.parallel === 2 &&
       loaded.maxTickets === 3 &&
+      loaded.windowMax === 48000 &&
       loaded.edgeCost === anira_edge_class.ANIRA_EDGE_ZERO_COPY,
     `an Async contract file reads back as written (${JSON.stringify(loaded)})`
   )
@@ -122,12 +123,30 @@ const run = async () => {
   const past = refusalOf(9223372036855)
   const nan = refusalOf(Number.NaN)
   const atBound = refusalOf(9223372036854)
+  // The module's window_max rule: a positive count of anchor elements; 0 is refused, and
+  // undefined restores no limit.
+  let zeroLimit = anira_status.ANIRA_OK
+  try {
+    bounded.asyncWindowMax(0)
+  } catch (error) {
+    zeroLimit = error instanceof AniraError ? error.status : `${error}`
+  }
+  bounded.asyncWindowMax(4096)
+  const limited = bounded.async().windowMax
+  bounded.asyncWindowMax(undefined)
+  const unlimited = bounded.async().windowMax
   bounded.destroy()
   check(
     past === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
       nan === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
       atBound === anira_status.ANIRA_OK,
     `the module refuses a deadline past the bound and NaN, and takes the bound (${past}, ${nan}, ${atBound})`
+  )
+  check(
+    zeroLimit === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
+      limited === 4096 &&
+      unlimited === undefined,
+    `the module refuses a window_max of 0, keeps 4096 and restores no limit (${zeroLimit}, ${limited}, ${unlimited})`
   )
 
   // The file's warm-up runs at prepare on the pool's Workers, which start with the context:
