@@ -3112,6 +3112,8 @@ TEST(VariantSet, AnAddBesideAnAutoInlineStreamNamesThePlansAutoWouldNotChoose) {
     driver.stop();
     ASSERT_TRUE(driver.wait());
     driver.expect_continuous();
+    EXPECT_EQ(anira_handler_rt_error(rig.h()), ANIRA_OK)
+        << "a hop of the stream was dropped or an inference failed";
     EXPECT_EQ(anira_handler_get_execution(rig.h()), ANIRA_EXECUTION_INLINE);
     const std::vector<anira_plan_info> rows = rows_of(anira_handler_plan_report(rig.h()));
     ASSERT_EQ(rows.size(), 7U);
