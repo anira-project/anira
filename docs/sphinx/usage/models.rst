@@ -73,8 +73,9 @@ end to end.
        Hard entry carries it.
    * - ``ANIRA_ROLE_BUFFER``
      - One inference per job: the job's whole tensor is the model tensor, never cut (a frame, an
-       image, a token sequence, a whole clip), the payload of an Async job. With a Time axis it has
-       a window (:ref:`usage-windows`) and may be the anchor. A Hard contract refuses it at prepare
+       image, a token sequence, a whole clip), the payload of an Async job. With a Time axis the
+       job sets (not ``ANIRA_DATA_DEPENDENT``) it has a window (:ref:`usage-windows`) and may be the
+       anchor. A Hard contract refuses it at prepare
        (``ANIRA_ERROR_NOT_SUPPORTED``, naming the tensor); a persistent side input under Hard is
        Static.
 
@@ -114,7 +115,7 @@ advancing by the hop, a Buffer job (one inference) is refused.
 - **A Buffer's overlap is 0:** one object has no previous window. A text encoder with 512
   positions is a Buffer ``[1, T = ANIRA_DYNAMIC]`` with the window ``[1, 512]``; a job of 600
   tokens is refused. A Buffer without a Time axis (an image) has no window, and neither has a
-  Static or State tensor: a window, a window quantum or a time ratio on one is
+  Static or State tensor: a window, a window quantum above 1 or a time ratio on one is
   ``ANIRA_ERROR_CONFIG``.
 - **The window quantum,** ``window_quantum(q)`` (``"window_quantum"`` in a model file): the legal
   windows are the multiples of ``q`` inside the window, whose ends need not be multiples, for a
@@ -262,7 +263,8 @@ State, instances, anchor
   a time ratio in such a model is ``ANIRA_ERROR_CONFIG``, naming the tensor (name its anchor).
   Name one when the host's stream is another tensor: a decoder of latent frames anchors on its
   audio output, an encoder-decoder under Async on its target. Under an Async contract the anchor
-  may be a Buffer tensor with a Time axis; under a Hard contract it is a Streamed tensor, which
+  may be a Buffer tensor with a Time axis the job sets (not ``ANIRA_DATA_DEPENDENT``); under a
+  Hard contract it is a Streamed tensor, which
   the model must have. A name that is no such tensor is ``ANIRA_ERROR_CONFIG`` when the model is
   validated (at create, and at prepare for the contract's rules); under a Hard contract a Buffer
   anchor, like every Buffer tensor, is refused first with ``ANIRA_ERROR_NOT_SUPPORTED``.

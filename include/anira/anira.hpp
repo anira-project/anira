@@ -2006,8 +2006,8 @@ public:
     }
     /// The tensor whose Time axis is the model's clock, by canonical name; empty = default (the
     /// first Streamed input, else output, else the first Buffer input with a Time axis). A
-    /// Streamed tensor, or under an Async contract a Buffer tensor with a Time axis
-    /// (anira_model_config_set_anchor).
+    /// Streamed tensor, or under an Async contract a Buffer tensor with a Time axis the job sets,
+    /// not ANIRA_DATA_DEPENDENT (anira_model_config_set_anchor).
     ModelConfig& anchor(std::string_view canonical) {
         const std::string name(canonical);
         detail::check(
