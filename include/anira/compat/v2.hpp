@@ -2076,15 +2076,16 @@ public:
     }
 
     /// Prepares for the host's stream: the configuration's legacy contract with the host
-    /// blocks (host_block_max m_buffer_size, a fractional one included; host_block_min 1 when
-    /// smaller blocks come, half the block when it is one sample or less), the reference tensor as
-    /// the model's anchor. The settings of the last successful prepare only reset the stream (the
-    /// models stay loaded); other host blocks prepare again and load the models again; another
-    /// reference tensor rebuilds the C handler. The selected backend is applied again. @throws
-    /// Error: ANIRA_ERROR_CONFIG for a block size or rate that is not finite and above 0,
-    /// ANIRA_ERROR_INVALID_ARGUMENT for a reference tensor out of range or not streamable, else the
-    /// status of anira_handler_prepare (a model that does not load, a rule of the configuration);
-    /// the handler is then unprepared.
+    /// blocks (host_block_max m_buffer_size, a fractional one included; when smaller blocks come,
+    /// host_block_min and host_block_quantum one sample of the finest stream, 2.x's grid, or the
+    /// block itself where that is no larger: one sample where the reference is the finest
+    /// stream), the reference tensor as the model's anchor. The settings of the last successful
+    /// prepare only reset the stream (the models stay loaded); other host blocks prepare again and
+    /// load the models again; another reference tensor rebuilds the C handler. The selected backend
+    /// is applied again. @throws Error: ANIRA_ERROR_CONFIG for a block size or rate that is not
+    /// finite and above 0, ANIRA_ERROR_INVALID_ARGUMENT for a reference tensor out of range or not
+    /// streamable, else the status of anira_handler_prepare (a model that does not load, a rule of
+    /// the configuration); the handler is then unprepared.
     void prepare(HostConfig new_audio_config) { prepare_with(new_audio_config, {}); }
     /// prepare() with the stream latency of one output declared (the 2.x custom latency): what
     /// get_latency reports for it and what its receive ring is primed with, in place of the
@@ -2454,6 +2455,31 @@ private:
         return std::string(spec.name());
     }
 
+    /// One sample of the finest stream (the largest hop of the processing spec) in elements of the
+    /// reference tensor (`host`'s, else the 2.x default: the first streamable input, else the
+    /// first streamable output): the reference's hop over the largest, 1 where the reference is
+    /// the finest stream.
+    double finest_sample_of(const HostConfig& host) const {
+        const std::vector<size_t>& inputs = m_config.get_preprocess_input_size();
+        const std::vector<size_t>& outputs = m_config.get_postprocess_output_size();
+        size_t finest = 0;
+        for (const size_t hop : inputs) { finest = std::max(finest, hop); }
+        for (const size_t hop : outputs) { finest = std::max(finest, hop); }
+        size_t reference = 0;
+        if (host.m_tensor_index != HostConfig::k_first_streamable) {
+            const std::vector<size_t>& side = host.m_tensor_is_input ? inputs : outputs;
+            if (host.m_tensor_index < side.size()) { reference = side[host.m_tensor_index]; }
+        } else {
+            for (const std::vector<size_t>* side : {&inputs, &outputs}) {
+                for (const size_t hop : *side) {
+                    if (reference == 0 && hop > 0) { reference = hop; }
+                }
+            }
+        }
+        if (reference == 0 || finest == 0) { return 1.0; }
+        return static_cast<double>(reference) / static_cast<double>(finest);
+    }
+
     /// The declared latency of one Streamed output, raised to the model's internal latency with
     /// the 2.x Warning.
     void declare_latency(std::map<std::string, uint32_t>& latencies,
@@ -2511,12 +2537,14 @@ private:
         }
         anira::Hard hard = m_config.hard();
         // The float as it is: the host blocks are doubles, and the latency calculation recovers
-        // the rational the host meant from either. The translation reads only whether
-        // host_block_min is below host_block_max, so a block of one sample or less says that
-        // smaller blocks come with half of itself.
+        // the rational the host meant from either. 2.x's smaller blocks were every whole sample
+        // of the finest stream up to the buffer size, the grid its latency walked from one: that
+        // sample in elements of the reference tensor is both the smallest block and the quantum
+        // of the range, whose blocks every latency figure counts.
         const auto frames = static_cast<double>(block);
         if (host.m_allow_smaller_buffers) {
-            hard.host_block_min = frames > 1.0 ? 1.0 : frames / 2.0;
+            hard.host_block_min = std::min(finest_sample_of(host), frames);
+            hard.host_block_quantum = hard.host_block_min;
         } else {
             hard.host_block_min = frames;
         }

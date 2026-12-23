@@ -10,14 +10,18 @@
 // times the gain after the handler's latency. The verdict is window.anira_test_result.
 import {
   Anira,
+  AniraError,
   Context,
   ContractHandle,
   InferenceHandler,
   ModelConfig,
   Pipeline,
   anira_budget_kind,
+  anira_edge_class,
   anira_engine,
+  anira_late_policy,
   anira_rt_verdict,
+  anira_status,
   anira_warmup_outcome,
 } from '../../dist/index.js'
 
@@ -67,6 +71,82 @@ const run = async () => {
     abi.anira_contract_hard_budget(contract.native()).kind ===
       anira_budget_kind.ANIRA_BUDGET_MEASURED,
     'the contract file is read as written (the measured budget)'
+  )
+  // An Async contract reads back through the module's getters, from its JSON text as from
+  // ContractHandle.async, and minting what async() answers gives an equal contract; the Hard
+  // contract's read-back is WRONG_CONTRACT.
+  const asyncFile = ContractHandle.fromJson(
+    anira,
+    '{"async": {"deadline_ms": 33.3, "on_late": "drop", "parallel": 2, "max_tickets": 3,' +
+      ' "window_max": 48000}, "edge_cost": "zero_copy"}'
+  )
+  const loaded = asyncFile.async()
+  asyncFile.destroy()
+  check(
+    loaded.deadlineMs === 33.3 &&
+      loaded.onLate === anira_late_policy.ANIRA_LATE_DROP &&
+      loaded.parallel === 2 &&
+      loaded.maxTickets === 3 &&
+      loaded.windowMax === 48000 &&
+      loaded.edgeCost === anira_edge_class.ANIRA_EDGE_ZERO_COPY,
+    `an Async contract file reads back as written (${JSON.stringify(loaded)})`
+  )
+  const minted = ContractHandle.async(anira, loaded)
+  const again = minted.async()
+  minted.destroy()
+  check(
+    JSON.stringify(again) === JSON.stringify(loaded),
+    `minting the read-back gives an equal Async contract (${JSON.stringify(again)})`
+  )
+  let wrong = undefined
+  try {
+    contract.async()
+  } catch (error) {
+    wrong = error
+  }
+  check(
+    wrong instanceof AniraError &&
+      wrong.status === anira_status.ANIRA_ERROR_WRONG_CONTRACT,
+    `a Hard contract's async() throws WRONG_CONTRACT (${wrong})`
+  )
+  // The module's deadline rule: past 9223372036854 ms (the range of a 64-bit count of
+  // nanoseconds) and NaN are refused, the bound itself taken.
+  const bounded = ContractHandle.async(anira)
+  const refusalOf = (deadlineMs) => {
+    try {
+      bounded.asyncDeadline(deadlineMs)
+    } catch (error) {
+      return error instanceof AniraError ? error.status : `${error}`
+    }
+    return anira_status.ANIRA_OK
+  }
+  const past = refusalOf(9223372036855)
+  const nan = refusalOf(Number.NaN)
+  const atBound = refusalOf(9223372036854)
+  // The module's window_max rule: a positive count of anchor elements; 0 is refused, and
+  // undefined restores no limit.
+  let zeroLimit = anira_status.ANIRA_OK
+  try {
+    bounded.asyncWindowMax(0)
+  } catch (error) {
+    zeroLimit = error instanceof AniraError ? error.status : `${error}`
+  }
+  bounded.asyncWindowMax(4096)
+  const limited = bounded.async().windowMax
+  bounded.asyncWindowMax(undefined)
+  const unlimited = bounded.async().windowMax
+  bounded.destroy()
+  check(
+    past === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
+      nan === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
+      atBound === anira_status.ANIRA_OK,
+    `the module refuses a deadline past the bound and NaN, and takes the bound (${past}, ${nan}, ${atBound})`
+  )
+  check(
+    zeroLimit === anira_status.ANIRA_ERROR_INVALID_ARGUMENT &&
+      limited === 4096 &&
+      unlimited === undefined,
+    `the module refuses a window_max of 0, keeps 4096 and restores no limit (${zeroLimit}, ${limited}, ${unlimited})`
   )
 
   // The file's warm-up runs at prepare on the pool's Workers, which start with the context:

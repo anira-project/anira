@@ -43,6 +43,7 @@ export interface AbiModule {
   _anira_tensor_spec_create(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_tensor_spec_set_axis(_0: number, _1: number, _2: number, _3: bigint): number
   _anira_tensor_spec_set_window(_0: number, _1: bigint, _2: bigint, _3: bigint): number
+  _anira_tensor_spec_set_window_quantum(_0: number, _1: bigint): number
   _anira_tensor_spec_set_time_ratio(_0: number, _1: bigint, _2: bigint): number
   _anira_tensor_spec_set_latency(_0: number, _1: bigint): number
   _anira_tensor_spec_set_state_source(_0: number, _1: number): number
@@ -52,7 +53,7 @@ export interface AbiModule {
   _anira_contract_create_hard(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_contract_create_async(_0: number, _1: number): number
   _anira_contract_hard_set_host_blocks(_0: number, _1: number, _2: number, _3: number): number
-  _anira_contract_hard_set_host_block_step(_0: number, _1: number): number
+  _anira_contract_hard_set_host_block_quantum(_0: number, _1: number): number
   _anira_contract_hard_set_budget(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_warmup(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_on_miss(_0: number, _1: number): number
@@ -64,7 +65,8 @@ export interface AbiModule {
   _anira_contract_hard_set_variant_state(_0: number, _1: number): number
   _anira_contract_hard_set_execution(_0: number, _1: number): number
   _anira_contract_async_set_deadline(_0: number, _1: number): number
-  _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number): number
+  _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number): number
+  _anira_contract_async_set_window_max(_0: number, _1: bigint): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
   _anira_contract_set_host_domain(_0: number, _1: number, _2: number): number
   _anira_contract_set_ext(_0: number, _1: number, _2: number): number
@@ -115,7 +117,7 @@ export interface AbiModule {
   _anira_job_options_create(_0: number, _1: number): number
   _anira_job_options_set_head_trim(_0: number, _1: number, _2: number): number
   _anira_job_options_set_tail_flush(_0: number, _1: number): number
-  _anira_job_options_set_below_min(_0: number, _1: number): number
+  _anira_job_options_set_pad(_0: number, _1: number): number
   _anira_job_options_set_ext(_0: number, _1: number): number
   _anira_job_options_set_ext_json(_0: number, _1: number, _2: number, _3: number): number
   _anira_job_options_destroy(_0: number): void
@@ -132,6 +134,7 @@ export interface AbiModule {
   _anira_tensor_spec_ndim(_0: number): number
   _anira_tensor_spec_axis(_0: number, _1: number, _2: number, _3: number): number
   _anira_tensor_spec_window(_0: number, _1: number, _2: number, _3: number): number
+  _anira_tensor_spec_window_quantum(_0: number): bigint
   _anira_tensor_spec_time_ratio(_0: number, _1: number, _2: number): number
   _anira_tensor_spec_latency(_0: number): bigint
   _anira_tensor_spec_state_source(_0: number): number
@@ -148,7 +151,7 @@ export interface AbiModule {
   _anira_model_config_tensor_layout(_0: number, _1: number, _2: number, _3: number, _4: number): number
   _anira_model_config_model_ext(_0: number, _1: number, _2: number): number
   _anira_contract_hard_host_blocks(_0: number, _1: number, _2: number, _3: number): number
-  _anira_contract_hard_host_block_step(_0: number, _1: number): number
+  _anira_contract_hard_host_block_quantum(_0: number, _1: number): number
   _anira_contract_hard_budget(_0: number, _1: number, _2: number): number
   _anira_contract_hard_warmup(_0: number, _1: number, _2: number): number
   _anira_contract_hard_on_miss(_0: number, _1: number): number
@@ -161,6 +164,9 @@ export interface AbiModule {
   _anira_contract_hard_latency(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_hard_variant_state(_0: number, _1: number): number
   _anira_contract_hard_execution(_0: number, _1: number): number
+  _anira_contract_async_deadline(_0: number, _1: number): number
+  _anira_contract_async_policy(_0: number, _1: number, _2: number, _3: number): number
+  _anira_contract_async_window_max(_0: number, _1: number): number
   _anira_contract_edge_cost(_0: number): number
   _anira_context_config_threads(_0: number, _1: number, _2: number): number
   _anira_context_config_log(_0: number, _1: number): number
@@ -1022,17 +1028,20 @@ export class AniraBindings {
 
   /**
    * Sets one axis; axis index order is model memory order (NCHW vs NHWC is just axis
-   * order).
+   * order). Which axis and role a marker may stand on is checked when the model is
+   * validated (anira_handler_create, anira_handler_prepare), ANIRA_ERROR_CONFIG naming
+   * the tensor.
    *
    * @param spec The spec.
    * @param i Axis index in model memory order; i < ANIRA_MAX_RANK; ndim becomes max(i +
    *   1).
    * @param tag The axis' meaning.
-   * @param extent Extent > 0, or ANIRA_DYNAMIC on the Time axis of a Streamed or Buffer
-   *   spec.
+   * @param extent Extent > 0; ANIRA_DYNAMIC (set by the job) on the Time axis of a
+   *   Streamed or Buffer spec; ANIRA_DATA_DEPENDENT (decided by the model) on one axis of a
+   *   Buffer output.
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for i >= ANIRA_MAX_RANK, an
-   *   unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC. A failed status
-   *   throws an AniraError.
+   *   unknown tag, or an extent that is neither positive nor ANIRA_DYNAMIC nor
+   *   ANIRA_DATA_DEPENDENT. A failed status throws an AniraError.
    * Thread: [main-thread]
    */
   anira_tensor_spec_set_axis(
@@ -1050,12 +1059,20 @@ export class AniraBindings {
   }
 
   /**
-   * The window of a Streamed spec, in elements along the Time axis; the fixed case is
-   * window_min == window_max. Optional: a Streamed spec without a window (this setter
-   * never called, or called with (0, 0)) has one derived at validation, the fixed window
-   * of its Time extent, or, on a dynamic Time axis, the flexible window [1,
-   * ANIRA_UNBOUNDED] that the anchor hop pins like any flexible window; the overlap is 0
-   * then. A declared window always wins. The derivation never writes into the spec:
+   * The window of a Streamed or Buffer spec: the Time extents one inference accepts, in
+   * elements along the Time axis; the fixed case is window_min == window_max, and a
+   * window quantum (anira_tensor_spec_set_window_quantum) narrows it to its multiples.
+   * Beyond window_max the role decides: a Streamed job is cut into windows advancing by
+   * the hop, a Buffer job (one inference, never cut) is refused at submit. A Buffer's
+   * overlap is 0 (one object has no previous window): any other is ANIRA_ERROR_CONFIG,
+   * naming the tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis,
+   * without a window (this setter never called, or called with (0, 0)) has one derived at
+   * validation, the fixed window of its Time extent, or, on a dynamic Time axis, the
+   * flexible window [1, ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract
+   * the anchor hop pins like any flexible window; the overlap is 0 then. A declared
+   * window always wins. A Static or State spec, a Buffer spec without a Time axis and a
+   * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
+   * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
    * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window
    * back, and the window in use is the plan report's (anira_plan_slot.window,
    * window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG,
@@ -1090,11 +1107,50 @@ export class AniraBindings {
   }
 
   /**
-   * The tensor's Time advance relative to the anchor tensor. A flexible window is pinned
-   * at prepare from the anchor hop, the anchor elements one inference consumes, chosen
-   * once for the whole model: the tensor's hop is the anchor hop times this ratio, so the
-   * anchor hop is a multiple of den (the ratio reduced); a ratio of 0 is
-   * ANIRA_ERROR_CONFIG at prepare.
+   * The window quantum of a Streamed or Buffer spec (the model file's "window_quantum"):
+   * the legal windows, the Time extents one inference accepts, are the multiples of the
+   * quantum inside [window_min, window_max], the window declared or derived
+   * (anira_tensor_spec_set_window); the two ends need not be multiples (a quantum of 128
+   * over [100, 1000] admits 128, 256, ..., 896). What a model needs of its length is
+   * divisibility (a U-Net's multiples of 128), so the grid starts at 0, not at
+   * window_min. Checked when the model is validated (anira_handler_create,
+   * anira_handler_prepare), ANIRA_ERROR_CONFIG naming the tensor: a window with no
+   * multiple of the quantum inside it, and a quantum above 1 on a spec without a window
+   * (Static, State, a Buffer without a Time axis, a data-dependent Time axis). Under an
+   * Async contract a job whose extent is off the grid is refused or padded by the job's
+   * pad option (anira_job_options_set_pad). A Hard contract pins one window per flexible
+   * Streamed tensor at prepare in this pre-release, and refuses a pinned window that is
+   * not a multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and
+   * the quantum): declare host blocks whose anchor hop lands on the grid, or a fixed
+   * window on it. A second call replaces the quantum.
+   *
+   * @param spec The spec.
+   * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default)
+   *   declares none, and 1 means the same.
+   * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL spec or a negative
+   *   quantum. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_tensor_spec_set_window_quantum(spec: number, quantum: bigint): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_tensor_spec_set_window_quantum(spec, quantum),
+      'anira_tensor_spec_set_window_quantum'
+    )
+  }
+
+  /**
+   * The tensor's Time advance relative to the anchor tensor
+   * (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time
+   * axis: a Buffer output's Time extent follows the anchor's by it. A flexible window is
+   * pinned at prepare under a Hard contract from the anchor hop, the anchor elements one
+   * inference consumes, chosen once for the whole model: the tensor's hop is the anchor
+   * hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a
+   * ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec
+   * without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
+   * ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG,
+   * naming the tensor.
    *
    * @param spec The spec.
    * @param num This tensor advances num elements ...
@@ -1266,19 +1322,23 @@ export class AniraBindings {
    * (ANIRA_WAIT_SPIN_BACKOFF on WebAssembly), auto execution (ANIRA_EXECUTION_AUTO), no
    * edge-cost limit (ANIRA_EDGE_UNKNOWN). The blocks are both 0 (the host blocks left
    * unset, completed by hard_set_host_blocks or refused at prepare: 0, 0, 0 is legal
-   * here) or both finite and > 0 with host_block_min <= host_block_max; host_block_min <
-   * host_block_max allows every smaller block (whole samples of the finest stream, unless
-   * anira_contract_hard_set_host_block_step declares the step between them). A block need
-   * not be whole: a fractional block (for a model with no stream at the host rate, e.g. a
-   * control-rate decoder at samplesPerBlock / 2048.0) is taken as the rational the
-   * latency calculation recovers from it (1e-6 relative, denominator at most 2^20), and
-   * the host moves an element of a stream only once a whole one has accumulated: after
-   * its k-th call it has pushed and popped floor(k * b) elements of a stream whose block
-   * is b, so one call carries floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on
-   * every fourth call); under a range of fractional blocks, floor(b_1 + ... + b_k) of the
-   * blocks so far, the same rule for a varying block, and such a range declares its step
-   * (anira_contract_hard_set_host_block_step: audio blocks of 1 to 512 samples over 2048
-   * are the range 1/2048 to 512/2048 with the step 1/2048).
+   * here) or both finite and > 0 with host_block_min <= host_block_max
+   * (anira_handler_prepare refuses a host_block_max above 2^48 anchor elements,
+   * ANIRA_ERROR_CONFIG); host_block_min < host_block_max allows the blocks between them
+   * on the range's quantum (anira_contract_hard_set_host_block_quantum: its multiples;
+   * without one, every whole anchor element, or every multiple of host_block_min where
+   * that is below one anchor element, so a host that may pass blocks below its announced
+   * minimum announces a smaller one). A block need not be whole: a fractional block (for
+   * a model with no stream at the host rate, e.g. a control-rate decoder at
+   * samplesPerBlock / 2048.0) is taken as the rational the latency calculation recovers
+   * from it (1e-6 relative, denominator at most 2^20), and the host moves an element of a
+   * stream only once a whole one has accumulated: after its k-th call it has pushed and
+   * popped floor(k * b) elements of a stream whose block is b, so one call carries
+   * floor(b) or ceil(b) of them (0 or 1 for 0.25, the 1 on every fourth call); under a
+   * range of fractional blocks, floor(b_1 + ... + b_k) of the blocks so far, the same
+   * rule for a varying block, and such a range declares its quantum
+   * (anira_contract_hard_set_host_block_quantum: audio blocks of 1 to 512 samples over
+   * 2048 are the range 1/2048 to 512/2048 with the quantum 1/2048).
    *
    * @param host_block_min Smallest block the host callback delivers, in Time-axis
    *   elements of the anchor tensor; may be fractional (0.25: one element every fourth
@@ -1319,9 +1379,9 @@ export class AniraBindings {
   }
 
   /**
-   * Creates an Async contract: no deadline (the offline posture), FINISH on late, AUTO
-   * priority, auto lanes and depth, POLLED delivery, no edge-cost limit
-   * (ANIRA_EDGE_UNKNOWN).
+   * Creates an Async contract: no deadline (the offline posture), FINISH on late,
+   * parallel and max_tickets auto (0), no window_max (ANIRA_UNBOUNDED), no edge-cost
+   * limit (ANIRA_EDGE_UNKNOWN).
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -1348,9 +1408,8 @@ export class AniraBindings {
   /**
    * Patches the host blocks, e.g. of a contract loaded from a file (section 8), under the
    * rules of anira_contract_create_hard; a refusal leaves the host blocks as they were. A
-   * stored host_block_step stays: a range narrower than it is refused at
-   * anira_handler_prepare (ANIRA_ERROR_CONFIG); patch the step with the blocks
-   * (anira_contract_hard_set_host_block_step).
+   * stored host_block_quantum stays: its multiples between the new ends are the new
+   * range's blocks (anira_contract_hard_set_host_block_quantum).
    *
    * @param contract A Hard contract.
    * @param host_block_min See anira_contract_create_hard; may be fractional.
@@ -1382,47 +1441,54 @@ export class AniraBindings {
   }
 
   /**
-   * The step between two blocks of the host block range: a range's blocks are its two
-   * ends as they are and every block host_block_min + k * host_block_step between them (k
-   * = 1, 2, ...), and the worker latency and inference-slot count, the inline load and
-   * its verdict (anira_rt_verdict), hybrid execution's delay and verdict and
-   * ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. For a range of
-   * fractional blocks, whose blocks no grid of whole samples finds: audio blocks of 1 to
-   * 512 samples on a control-rate anchor at 1/2048 of the audio rate are the range 1/2048
-   * to 512/2048 with the step 1/2048 (a range from 64 samples has the smallest block
-   * 1/32, and 65/2048 occurs). The host moves a stream's elements by the accumulation
-   * rule, floor(b_1 + ... + b_k) by its k-th call, whatever block each call carries
-   * (anira_contract_create_hard). With a step or without, under worker execution the
-   * latency covers each block of the range held from call to call, and a sequence that
-   * varies the block can need more (issue #228); inline, a varying sequence never misses.
-   * 0, the default, declares none: the blocks between the ends are whole samples of the
-   * finest stream (the stream of the largest hop), and the worker latency counts every
-   * such block from one sample up, as before the step existed. A fixed contract
-   * (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have one
-   * block whatever the step. Read at prepare, which refuses a step wider than the range
-   * (ANIRA_ERROR_CONFIG) and one whose blocks share no common denominator of at most 2^31
-   * per hop with the anchor's hop. The contract file's "host_block_step".
+   * The quantum of the host block range: a range's blocks are its two ends as they are
+   * and every multiple of host_block_quantum between them (the rule of a tensor's window
+   * quantum), and the worker latency and inference-slot count, the inline load and its
+   * verdict (anira_rt_verdict), hybrid execution's delay and verdict and
+   * ANIRA_EXECUTION_AUTO's time rule count exactly those blocks. The ends need not be
+   * multiples: a quantum of 64 over the range 32 to 64 gives the blocks 32 and 64 (40
+   * gives 32, 40 and 64), and a quantum at or above host_block_max, of any finite size,
+   * its two ends alone. For a range of fractional blocks, whose blocks no grid of whole
+   * samples finds: audio blocks of 1 to 512 samples on a control-rate anchor at 1/2048 of
+   * the audio rate are the range 1/2048 to 512/2048 with the quantum 1/2048 (a range from
+   * 64 samples has the smallest block 1/32, and 65/2048 occurs). The host moves a
+   * stream's elements by the accumulation rule, floor(b_1 + ... + b_k) by its k-th call,
+   * whatever block each call carries (anira_contract_create_hard). With a quantum or
+   * without, under worker execution the latency covers each block of the range held from
+   * call to call, and a sequence that varies the block can need more (issue #228);
+   * inline, a varying sequence never misses. 0, the default, declares none: the quantum
+   * is then one anchor element, or host_block_min where that is smaller (the blocks of a
+   * range from 1/2048 are its multiples), counted from host_block_min on every figure; a
+   * range whose host_block_min is below one anchor element logs one Warning at
+   * anira_handler_prepare naming that step and this field. Known limit: a host whose
+   * blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a
+   * control-rate frame, where 65/2048 occurs) is under-counted, which anira cannot
+   * detect: it declares its quantum. A fixed contract (host_block_min == host_block_max),
+   * and two ends a relative 1e-6 apart, have one block whatever the quantum. Read at
+   * prepare, which refuses blocks and a quantum, declared or the default, that share no
+   * common denominator of at most 2^31 per hop with the anchor's hop, a block or quantum
+   * too small to represent (below about 1e-6 of a hop), and a range whose largest block
+   * is too large to count on that grid (ANIRA_ERROR_CONFIG). The contract file's
+   * "host_block_quantum".
    *
    * @param contract A Hard contract.
-   * @param host_block_step The step between two blocks of the host block range, in
-   *   Time-axis elements of the anchor tensor, finite and > 0; 0 (the default) declares
-   *   none.
+   * @param host_block_quantum The quantum of the host block range, in Time-axis elements
+   *   of the anchor tensor, finite and > 0; 0 (the default) declares none.
    * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
-   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a step that is NaN, infinite or
-   *   negative, or one above the width of the contract's range (host_block_max -
-   *   host_block_min, where the host blocks are set and differ); a refusal leaves the step
-   *   as it was. A failed status throws an AniraError.
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or a quantum that is NaN, infinite
+   *   or negative; a refusal leaves the quantum as it was. A failed status throws an
+   *   AniraError.
    * Thread: [main-thread]
    */
-  anira_contract_hard_set_host_block_step(
+  anira_contract_hard_set_host_block_quantum(
     contract: number,
-    host_block_step: number
+    host_block_quantum: number
   ): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_contract_hard_set_host_block_step(contract, host_block_step),
-      'anira_contract_hard_set_host_block_step'
+      m._anira_contract_hard_set_host_block_quantum(contract, host_block_quantum),
+      'anira_contract_hard_set_host_block_quantum'
     )
   }
 
@@ -1778,14 +1844,18 @@ export class AniraBindings {
   }
 
   /**
-   * The per-job deadline of an Async contract; an absolute per-job override is the
-   * deadline_ms argument of anira_handler_submit.
+   * The per-job deadline of an Async contract (the contract file's "deadline_ms" of the
+   * async object); an absolute per-job override is the deadline_ms argument of
+   * anira_handler_submit. A refusal leaves the deadline as it was.
    *
    * @param contract An Async contract.
-   * @param deadline_ms < 0 (default) = none, the offline posture; the clock starts at
-   *   submit.
-   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract. A failed status
-   *   throws an AniraError.
+   * @param deadline_ms The relative deadline in milliseconds, the clock starting at
+   *   submit, at most 9223372036854 (about 292 years, the range of a signed 64-bit count of
+   *   nanoseconds); < 0 (the default) = none, the offline posture.
+   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a deadline that is NaN, infinite
+   *   or above 9223372036854 ms (no read-back could hold it). A failed status throws an
+   *   AniraError.
    * Thread: [main-thread]
    */
   anira_contract_async_set_deadline(contract: number, deadline_ms: number): number {
@@ -1798,41 +1868,78 @@ export class AniraBindings {
   }
 
   /**
-   * The scheduling policy of an Async contract.
+   * The scheduling policy of an Async contract: what a job past its deadline does, how
+   * many of the handler's inferences run at once, and how many tickets it holds open (the
+   * contract file's "on_late", "parallel" and "max_tickets" of the async object). Read at
+   * anira_handler_prepare, which refuses an Async contract in this pre-release
+   * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the policy as it was.
    *
    * @param contract An Async contract.
    * @param on_late FINISH (default) or DROP (cancels at chunk boundaries, enables
    *   admission control).
-   * @param priority AUTO (default): INTERACTIVE iff a deadline is set, else BATCH.
-   * @param lanes Parallel plan instances; 0 = auto (1 if STATEFUL, else
-   *   min(max_instances, pool-derived)).
-   * @param max_in_flight Per-lane pipelining; 0 = auto (shallow iff deadline, else deep).
-   * @param delivery POLLED (default) or IMMEDIATE.
+   * @param parallel The most inferences of the handler that run at once, the plan row's
+   *   rt_parallel; 0 (the default) = auto, the resolved instance count of the load the
+   *   handler runs on (max_instances), so a stateless job's chunks fill every instance. A
+   *   stateful handler runs one at a time on its own executor, and above 1 it is
+   *   ANIRA_ERROR_NOT_SUPPORTED at prepare. A value below auto leaves threads to everything
+   *   else (an offline render beside a stream).
+   * @param max_tickets The most tickets the handler holds open: a ticket is open from its
+   *   submit to its close (anira_handler_ticket_close), and one closed while its job is
+   *   pending counts until the job ends; a submit with none free is ANIRA_ERROR_CAPACITY. 0
+   *   (the default) = auto: parallel + 1 under a contract deadline (one job per parallel
+   *   inference and the next one), 64 without.
    * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
-   *   ANIRA_ERROR_INVALID_ARGUMENT for an unknown enum value. A failed status throws an
-   *   AniraError.
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or an on_late that anira_late_policy
+   *   does not name. A failed status throws an AniraError.
    * Thread: [main-thread]
    */
   anira_contract_async_set_policy(
     contract: number,
     on_late: number,
-    priority: number,
-    lanes: number,
-    max_in_flight: number,
-    delivery: number
+    parallel: number,
+    max_tickets: number
   ): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_contract_async_set_policy(
-        contract,
-        on_late,
-        priority,
-        lanes,
-        max_in_flight,
-        delivery
-      ),
+      m._anira_contract_async_set_policy(contract, on_late, parallel, max_tickets),
       'anira_contract_async_set_policy'
+    )
+  }
+
+  /**
+   * The host's limit on one inference of an Async job (the contract file's "window_max"
+   * of the async object), what it can hold in memory: a maximum only (the smallest window
+   * is the model's window_min; a job below it is the job's pad option's,
+   * anira_job_options_set_pad). Three limits meet in one inference: the model's in the
+   * spec's window (anira_tensor_spec_set_window), the engine's as a refusal of an
+   * unbounded load, and the host's here; the effective window of one inference is the
+   * job's extent clamped to [window_min, min(the spec's window_max, this window_max)] on
+   * the window quantum's grid (anira_tensor_spec_set_window_quantum), the tensors other
+   * than the anchor following by their time ratios. A Streamed job longer than the
+   * effective maximum is cut into windows of at most that size; a Buffer job above it is
+   * refused at submit. An unbounded effective maximum stages nothing of the job's size:
+   * prepare refuses a slot that could need staging, naming this field. Read at
+   * anira_handler_prepare, which refuses an Async contract in this pre-release
+   * (ANIRA_ERROR_NOT_SUPPORTED). A refusal leaves the limit as it was.
+   *
+   * @param contract An Async contract.
+   * @param window_max The largest window one inference of a job takes, in Time-axis
+   *   elements of the model's anchor tensor (anira_model_config_set_anchor), from 1 to
+   *   9007199254740991 (2^53 - 1, which every read-back holds exactly, TypeScript's number
+   *   included); ANIRA_UNBOUNDED (the default) sets no limit.
+   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on a Hard contract;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a window_max of 0, negative
+   *   other than ANIRA_UNBOUNDED, or above 9007199254740991. A failed status throws an
+   *   AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_set_window_max(contract: number, window_max: bigint): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_contract_async_set_window_max(contract, window_max),
+      'anira_contract_async_set_window_max'
     )
   }
 
@@ -3044,7 +3151,8 @@ export class AniraBindings {
    * Whether the model carries state across inferences (v2's session_exclusive_processor).
    *
    * @param config The config.
-   * @param state STATELESS (default) or STATEFUL (session-exclusive, lanes forced to 1).
+   * @param state STATELESS (default) or STATEFUL (session-exclusive, one inference at a
+   *   time).
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for an unknown state. A failed
    *   status throws an AniraError.
    * Thread: [main-thread]
@@ -3059,12 +3167,13 @@ export class AniraBindings {
   }
 
   /**
-   * The ceiling within which the planner allocates lanes and pool instances (v2's
-   * num_parallel_processors). Each instance is a full copy of the model in memory; set 1
-   * to keep one. A stateful model (or one with a declared State pair) has no shared
-   * instance whatever it says: each of its handlers runs on its own. The variants of one
-   * inference stage declare the same value, unless their handler is exclusive (the form
-   * rule of anira_pipeline_add_inference).
+   * The ceiling within which the planner allocates pool instances (v2's
+   * num_parallel_processors), and so the most inferences an Async handler of the model
+   * runs at once (anira_contract_async_set_policy's parallel). Each instance is a full
+   * copy of the model in memory; set 1 to keep one. A stateful model (or one with a
+   * declared State pair) has no shared instance whatever it says: each of its handlers
+   * runs on its own. The variants of one inference stage declare the same value, unless
+   * their handler is exclusive (the form rule of anira_pipeline_add_inference).
    *
    * @param config The config.
    * @param max_instances Memory ceiling of loaded model instances; >= 1, or
@@ -3083,17 +3192,26 @@ export class AniraBindings {
   }
 
   /**
-   * The anchor: the streamed tensor whose Time axis is the model's clock. A Hard
-   * contract's host blocks and host rate (host_block_min, host_block_max, host_rate) are
-   * counted in its elements, and every other streamed tensor's time ratio is stated
-   * against it (v2's HostConfig reference stream). Default: the first streamed input, or,
-   * for a model without one (a generator), the first streamed output. Resolved at
-   * prepare, where a name that is not a streamed tensor of this config fails with
-   * ANIRA_ERROR_CONFIG.
+   * The anchor: the tensor whose Time axis is the model's clock. A Hard contract's host
+   * blocks and host rate (host_block_min, host_block_max, host_rate) and an Async
+   * contract's window_max (anira_contract_async_set_window_max) are counted in its
+   * elements, and every other tensor's time ratio is stated against it (v2's HostConfig
+   * reference stream). A Streamed tensor, or under an Async contract a Buffer tensor with
+   * a Time axis (an encoder-decoder anchors its target; a Buffer output's Time extent
+   * follows the anchor's by its ratio). Default: the first Streamed input, else, for a
+   * model without one (a generator), the first Streamed output, else, for a model without
+   * a Streamed tensor, the first Buffer input with a Time axis; a model with none of them
+   * (an image model) has no anchor and runs under an Async contract alone. Resolved when
+   * the model is validated (anira_handler_create, anira_handler_prepare): a name that is
+   * no tensor of this config, a Static or State tensor, a Buffer tensor without a Time
+   * axis or with a data-dependent one (ANIRA_DATA_DEPENDENT) fails with
+   * ANIRA_ERROR_CONFIG. Under a Hard contract a Buffer anchor, like every Buffer spec, is
+   * refused first with ANIRA_ERROR_NOT_SUPPORTED (ANIRA_ROLE_BUFFER), and a model without
+   * a Streamed tensor is ANIRA_ERROR_CONFIG.
    *
    * @param config The config.
-   * @param canonical Your canonical name of a streamed tensor, copied; NULL or empty
-   *   restores the default.
+   * @param canonical Your canonical name of a Streamed tensor, or of a Buffer tensor with
+   *   a Time axis, copied; NULL or empty restores the default.
    * @returns ANIRA_OK, or ANIRA_ERROR_INVALID_ARGUMENT for a NULL config. A failed status
    *   throws an AniraError.
    * Thread: [main-thread]
@@ -3185,9 +3303,9 @@ export class AniraBindings {
   }
 
   /**
-   * Creates job options with the defaults: no head trim, tail flush on, REJECT below the
-   * window minimum. Build once, reuse across submits; never mutate concurrently with a
-   * submit that reads it.
+   * Creates job options with the defaults: no head trim, tail flush on, ANIRA_PAD_REJECT
+   * for a job whose extent is no legal window. Build once, reuse across submits; never
+   * mutate concurrently with a submit that reads it.
    *
    * @returns What the entry writes to out. A failed status throws an AniraError with the
    *   entry's message.
@@ -3250,7 +3368,11 @@ export class AniraBindings {
   }
 
   /**
-   * What happens to a submitted buffer shorter than the window minimum.
+   * What happens to a job whose extent is no legal window, a submitted buffer shorter
+   * than the window minimum or off the window quantum's grid
+   * (anira_tensor_spec_set_window_quantum): ANIRA_PAD_REJECT (the default) refuses it at
+   * submit, ANIRA_PAD_ZEROS pads it with zeros up to the next legal window (staged), its
+   * outputs trimmed back by their ratios.
    *
    * @param options The options.
    * @param policy REJECT (default) or ZEROS.
@@ -3258,12 +3380,12 @@ export class AniraBindings {
    *   status throws an AniraError.
    * Thread: [main-thread]
    */
-  anira_job_options_set_below_min(options: number, policy: number): number {
+  anira_job_options_set_pad(options: number, policy: number): number {
     const m = this.module
     return checkStatus(
       m,
-      m._anira_job_options_set_below_min(options, policy),
-      'anira_job_options_set_below_min'
+      m._anira_job_options_set_pad(options, policy),
+      'anira_job_options_set_pad'
     )
   }
 
@@ -3333,13 +3455,16 @@ export class AniraBindings {
   }
 
   /**
-   * Loads a model config from JSON text (section 8.1). A version 2 document is upgraded
-   * (section 8.4): the result carries the models, tensors and scalars, holds back
-   * max_inference_time / warm_up / blocking_ratio as a legacy Hard contract for
-   * anira_model_config_take_legacy_contract (blocking_ratio as its driver_ratio,
-   * one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one warning per
-   * process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as extensions
-   * and fail prepare by name.
+   * Loads a model config from JSON text (section 8.1): an axis extent is a positive
+   * integer, "dynamic" (ANIRA_DYNAMIC) or "data_dependent" (ANIRA_DATA_DEPENDENT), a
+   * tensor's "window" is {"min": n, "max": n or "unbounded"} beside its "overlap", and
+   * its "window_quantum" an integer >= 0 (anira_tensor_spec_set_window_quantum). A
+   * version 2 document is upgraded (section 8.4): the result carries the models, tensors
+   * and scalars, holds back max_inference_time / warm_up / blocking_ratio as a legacy
+   * Hard contract for anira_model_config_take_legacy_contract (blocking_ratio as its
+   * driver_ratio, one-to-one up to 1, a larger one clamped to 1 with a Warning), logs one
+   * warning per process, and returns ANIRA_SUCCESS_UPGRADED. Unknown keys are stored as
+   * extensions and fail prepare by name.
    *
    * @param utf8 The document text (a v3 model file, or a v2 document with an
    *   inference_config root).
@@ -3549,13 +3674,14 @@ export class AniraBindings {
   /**
    * Loads a contract from JSON text (section 8.3): budget is "measured" or {"ms": x},
    * warmup is "until_stable", "none" or {"fixed": n}, variant_state is "fresh" or "keep"
-   * (anira_contract_hard_set_variant_state), host_block_step is a number, under the
-   * setter's rule against the file's host blocks
-   * (anira_contract_hard_set_host_block_step; absent: none), driver_wait is "blocking" or
-   * "spin_backoff" (anira_contract_hard_set_driver_wait; absent: the platform's default,
-   * blocking natively and spin_backoff on WebAssembly); a file with both roots or neither
-   * is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract directly
-   * (ANIRA_SUCCESS_UPGRADED).
+   * (anira_contract_hard_set_variant_state), host_block_quantum is a number, under the
+   * setter's rule (anira_contract_hard_set_host_block_quantum; absent: none), driver_wait
+   * is "blocking" or "spin_backoff" (anira_contract_hard_set_driver_wait; absent: the
+   * platform's default, blocking natively and spin_backoff on WebAssembly), the async
+   * object's window_max is an integer from 1 to 9007199254740991 or "unbounded"
+   * (anira_contract_async_set_window_max; absent: unbounded); a file with both roots or
+   * neither is ANIRA_ERROR_JSON. A version 2 document yields its legacy Hard contract
+   * directly (ANIRA_SUCCESS_UPGRADED).
    *
    * @param utf8 The document text: {"hard": {...}} or {"async": {...}} with an optional
    *   top-level edge_cost (the worst edge class allowed, by its word: "zero_copy", "copy",
@@ -3671,8 +3797,8 @@ export class AniraBindings {
 
   /**
    * The window as anira_tensor_spec_set_window stored it; 0, 0, 0 until it ran, on every
-   * role. Never the window a validation derives for a Streamed spec without one: that one
-   * is the plan report's (anira_plan_slot.window).
+   * role. Never the window a validation derives for a spec without one: that one is the
+   * plan report's (anira_plan_slot.window).
    *
    * @param spec The spec.
    * @returns What the entry writes to window_min, window_max, overlap. A failed status
@@ -3701,6 +3827,19 @@ export class AniraBindings {
     } finally {
       m.stackRestore(sp)
     }
+  }
+
+  /**
+   * The window quantum as anira_tensor_spec_set_window_quantum or the model file's
+   * "window_quantum" stored it; 0 (none) when never set.
+   *
+   * @param spec The spec.
+   * @returns The quantum; 0 for a spec without one and for a NULL spec.
+   * Thread: [main-thread]
+   */
+  anira_tensor_spec_window_quantum(spec: number): bigint {
+    const m = this.module
+    return m._anira_tensor_spec_window_quantum(spec)
   }
 
   /**
@@ -3904,7 +4043,8 @@ export class AniraBindings {
 
   /**
    * The anchor's canonical name as anira_model_config_set_anchor wrote it, unresolved:
-   * whether it names a streamed tensor is prepare's question.
+   * whether it names a tensor that may be the anchor is validation's question
+   * (anira_handler_create, anira_handler_prepare).
    *
    * @param config The config.
    * @returns Object-owned; NULL for the default anchor and for NULL.
@@ -4051,26 +4191,26 @@ export class AniraBindings {
   }
 
   /**
-   * The step between two blocks of the host block range as
-   * anira_contract_hard_set_host_block_step or the contract file's "host_block_step"
-   * stored it: 0, the default, when none is declared.
+   * The quantum of the host block range as anira_contract_hard_set_host_block_quantum or
+   * the contract file's "host_block_quantum" stored it: 0, the default, when none is
+   * declared.
    *
    * @param contract A Hard contract.
-   * @returns What the entry writes to host_block_step. A failed status throws an
+   * @returns What the entry writes to host_block_quantum. A failed status throws an
    *   AniraError.
    * Thread: [main-thread]
    */
-  anira_contract_hard_host_block_step(contract: number): number {
+  anira_contract_hard_host_block_quantum(contract: number): number {
     const m = this.module
     const sp = m.stackSave()
     try {
-      const host_block_step_ = stackSlot(m)
+      const host_block_quantum_ = stackSlot(m)
       checkStatus(
         m,
-        m._anira_contract_hard_host_block_step(contract, host_block_step_),
-        'anira_contract_hard_host_block_step'
+        m._anira_contract_hard_host_block_quantum(contract, host_block_quantum_),
+        'anira_contract_hard_host_block_quantum'
       )
-      return heap(m).HEAPF64[host_block_step_ >>> 3]
+      return heap(m).HEAPF64[host_block_quantum_ >>> 3]
     } finally {
       m.stackRestore(sp)
     }
@@ -4373,6 +4513,88 @@ export class AniraBindings {
         'anira_contract_hard_execution'
       )
       return heap(m).HEAPU32[execution_ >>> 2]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The per-job deadline as anira_contract_async_set_deadline or the contract file's
+   * "deadline_ms" stored it: -1 (none, the offline posture) when never set.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to deadline_ms. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_deadline(contract: number): number {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const deadline_ms_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_deadline(contract, deadline_ms_),
+        'anira_contract_async_deadline'
+      )
+      return heap(m).HEAPF64[deadline_ms_ >>> 3]
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The scheduling policy as anira_contract_async_set_policy or the contract file's
+   * "on_late", "parallel" and "max_tickets" stored it: ANIRA_LATE_FINISH, 0 and 0 when
+   * never set. An auto value stays 0 here: a prepare resolves it.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to on_late, parallel, max_tickets. A failed status
+   *   throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_policy(
+    contract: number
+  ): { on_late: number; parallel: number; max_tickets: number } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const on_late_ = stackSlot(m)
+      const parallel_ = stackSlot(m)
+      const max_tickets_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_policy(contract, on_late_, parallel_, max_tickets_),
+        'anira_contract_async_policy'
+      )
+      return {
+        on_late: heap(m).HEAPU32[on_late_ >>> 2],
+        parallel: heap(m).HEAPU32[parallel_ >>> 2],
+        max_tickets: heap(m).HEAPU32[max_tickets_ >>> 2],
+      }
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The limit on one inference of a job as anira_contract_async_set_window_max or the
+   * contract file's "window_max" stored it: ANIRA_UNBOUNDED (no limit) when never set.
+   *
+   * @param contract An Async contract.
+   * @returns What the entry writes to window_max. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_async_window_max(contract: number): bigint {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const window_max_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_async_window_max(contract, window_max_),
+        'anira_contract_async_window_max'
+      )
+      return heap(m).HEAP64[window_max_ >>> 3]
     } finally {
       m.stackRestore(sp)
     }
@@ -4863,7 +5085,10 @@ export class AniraBindings {
   /**
    * One step of the loop: dequeues and dispatches one inference if any is pending. The
    * dequeue is allocation-free; the engine call and host callbacks may allocate and
-   * block.
+   * block. A thread's first call may allocate what its platform allocates at a thread's
+   * first access to the library's thread-local storage (an Apple dynamic library, a
+   * dlopen'ed library on glibc); later calls do not, but on glibc one may once after the
+   * process loaded or unloaded another library with thread-local storage.
    *
    * @param thread The object.
    * @returns Nonzero when an inference was dispatched.
@@ -5995,9 +6220,11 @@ export class AniraBindings {
    * anira_handler_remove_variant) is waited for; called from inside a callback of one, on
    * its thread, the destroy does nothing and logs one Error record (the handler stays
    * alive); so it does from inside a driver-thread entry of the handler (a processor's
-   * phase or hook, or the miss callback, which that entry runs on the driver thread). A
-   * plugin must destroy its handlers, then its contexts, before its host unloads it (its
-   * instance teardown or module-exit entry point), and never from its own static
+   * phase or hook, or the miss callback, which that entry runs on the driver thread), and
+   * on an inference thread inside a chunk of the handler's session (a processor's
+   * inference hook or an engine's process there), whose drain would wait for that chunk.
+   * A plugin must destroy its handlers, then its contexts, before its host unloads it
+   * (its instance teardown or module-exit entry point), and never from its own static
    * destructors or DllMain, which run inside the unload under the loader lock.
    *
    * @param handler The handle; NULL is a no-op.
@@ -6119,9 +6346,11 @@ export class AniraBindings {
    *   anira_em_audio_node_prepare), and when called from inside a callback of a control
    *   entry of the same handler, or from inside a driver-thread entry of it (a processor's
    *   phase or hook, or the miss callback, which that entry runs on the driver thread: the
-   *   call would wait for the entry it runs in, or tear down what that entry runs on) (the
-   *   handler as that entry leaves it). A failed status throws an AniraError with the
-   *   entry's message.
+   *   call would wait for the entry it runs in, or tear down what that entry runs on), or
+   *   on an inference thread inside a chunk of its session (a processor's inference hook or
+   *   an engine's process, which run there inside the chunk, a warm-up pass's included: the
+   *   call could wait for that chunk) (the handler as that entry leaves it). A failed
+   *   status throws an AniraError with the entry's message.
    * Thread: [main-thread & !processing]
    */
   anira_handler_prepare(handler: number, contract: number): number {
@@ -6638,11 +6867,13 @@ export class AniraBindings {
    *   variant of the selected plan, and when called from inside a callback of a control
    *   entry of the same handler, or from inside a driver-thread entry of it (a processor's
    *   phase or hook, or the miss callback, which that entry runs on the driver thread: the
-   *   call would wait for the entry it runs in, or tear down what that entry runs on). A
-   *   refused call changes nothing, and neither does one that runs out of memory
-   *   (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates exists before the first
-   *   row is marked, so the variant is still there and still runs. A failed status throws
-   *   an AniraError with the entry's message.
+   *   call would wait for the entry it runs in, or tear down what that entry runs on), or
+   *   on an inference thread inside a chunk of its session (a processor's inference hook or
+   *   an engine's process, which run there inside the chunk, a warm-up pass's included: the
+   *   call could wait for that chunk). A refused call changes nothing, and neither does one
+   *   that runs out of memory (ANIRA_ERROR_OUT_OF_MEMORY): everything the removal allocates
+   *   exists before the first row is marked, so the variant is still there and still runs.
+   *   A failed status throws an AniraError with the entry's message.
    * Thread: [main-thread]
    */
   anira_handler_remove_variant(handler: number, variant: number): number {
@@ -6695,9 +6926,9 @@ export class AniraBindings {
    * keep the streams aligned but lose ANIRA_MISS_BYPASS (the call that does not carry the
    * anchored slot fills zeros on a miss) and measure the driver ratio's wait of the other
    * call by the block the last anchored call moved. The submit: a call that submits
-   * inferences to the inference threads (worker execution, a hybrid call's shared chunks)
-   * wakes the threads asleep on the context's job queue once, for all of them, under the
-   * pool's ANIRA_WAIT_BLOCKING (the context's default natively,
+   * inferences to the inference threads (worker execution, a hybrid call's offered
+   * chunks) wakes the threads asleep on the context's job queue once, for all of them,
+   * under the pool's ANIRA_WAIT_BLOCKING (the context's default natively,
    * anira_context_config_set_threads): a system call on the driver thread while an
    * inference thread sleeps there (on Apple platforms one semaphore_signal per thread
    * woken), made outside RealtimeSanitizer's scope (the wake alone); under

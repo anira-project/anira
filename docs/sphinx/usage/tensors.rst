@@ -103,10 +103,11 @@ Ownership, release and sync tokens
 ----------------------------------
 
 - ``release == NULL`` means borrowed: the memory stays the caller's and must stay valid until the call
-  returns (Hard) or the ticket is terminal (Async). A non-NULL ``release`` frees what the producer attached through
-  ``manager_ctx``; anira would call it exactly once per submitted copy, never on the driver thread
-  (it may block and free), but no entry takes ownership in this pre-release, so the holder calls it
-  once itself. A DLPack tensor's ``release`` disarms the record before it calls the deleter.
+  returns (Hard) or the job's ticket has ended (Async). A non-NULL ``release`` frees what the
+  producer attached through ``manager_ctx``. No entry takes ownership of a tensor, so anira never
+  calls it: the holder calls it once itself, under an Async contract once the job's ticket has ended
+  (anira no longer touches the memory then), never on the driver thread (it may block and free). A
+  DLPack tensor's ``release`` disarms the record before it calls the deleter.
 
 .. warning::
     A DLPack deleter is not real-time safe (it frees memory; a Python producer's takes the

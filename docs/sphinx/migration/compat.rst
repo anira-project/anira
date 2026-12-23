@@ -273,8 +273,9 @@ What differs from 2.x:
   models again; another reference tensor (``m_tensor_index``, ``m_tensor_is_input``) rebuilds
   the C handler, whose ``native()`` changes, and loads again. A fractional ``m_buffer_size``
   works as in 2.x (``samplesPerBlock / 2048.f`` for a control-rate reference): it becomes the
-  Hard host block as it is (``host_block_min`` is half of it when smaller blocks come and it is one
-  sample or less); a block that is not finite and above 0 is ``ANIRA_ERROR_CONFIG``.
+  Hard host block as it is (when smaller blocks come, the range starts at one sample of the finest
+  stream, its quantum, or is the block alone where that is no larger); a block that is not finite
+  and above 0 is ``ANIRA_ERROR_CONFIG``.
 - **Custom latencies:** the two ``prepare`` forms declare the stream latency of an output on the
   contract (``anira_contract_hard_set_latency``), raised to the model's internal latency with a
   Warning as in 2.x; an index out of range, or a figure on a non-streamable output, is
@@ -287,7 +288,9 @@ What differs from 2.x:
   ``ANIRA_ERROR_INVALID_ARGUMENT`` in ``rt_error()``, as every Hard entry of the C handler does
   (:ref:`usage-fractional-blocks`). 2.x took any count and kept the tail of a
   push larger than its ring. Prepare with the largest block the host passes, with
-  ``m_allow_smaller_buffers`` for the smaller ones.
+  ``m_allow_smaller_buffers`` for the smaller ones: the Hard contract's range then starts at one
+  sample of the finest stream, which is also its quantum (``host_block_min`` and
+  ``host_block_quantum``), so the latency counts every smaller block 2.x counted.
 - **Waits:** ``push_data`` never waits (2.x waited under ``set_non_realtime``); ``pop_data`` with
   a deadline also waits on a handler without a blocking ratio (2.x neither waited nor
   collected), and every wait sleeps on the inference's semaphore as 2.x's blocking wait did

@@ -26,6 +26,7 @@
 #include "gtest/gtest.h"
 #include "scheduler/CompletionWord.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/SessionElement.h"
 #include "utils/Backoff.h"
@@ -131,7 +132,7 @@ struct WaitRig {
     /// The struct of the chunk `age` places behind the oldest in flight (0: the collection's
     /// next one), or none.
     SessionElement::ThreadSafeStruct* in_flight(size_t age = 0) const {
-        const std::vector<unsigned long>& stamps = m_session->m_time_stamps;
+        const std::vector<unsigned long>& stamps = m_session->hard_stream().m_time_stamps;
         if (stamps.size() <= age) { return nullptr; }
         const unsigned long stamp = stamps[stamps.size() - 1 - age];
         for (const auto& chunk : m_session->m_struct_pool) {
@@ -415,13 +416,13 @@ TEST(WaitForChunkWindows, ASpinWaitSleepsOnTheSessionsTimer) {
     ASSERT_NE(chunk, nullptr);
     const std::vector<std::chrono::nanoseconds> waited =
         anira_test::timed_waits(k_waits, [&](Clock::time_point start) {
-            const uint32_t sleeps_before = rig.m_session->m_driver_timer.sleeps();
+            const uint32_t sleeps_before = rig.m_session->hard_stream().m_driver_timer.sleeps();
             EXPECT_EQ(Core::wait_for_chunk(rig.m_session,
                                            *chunk,
                                            start + k_deadline,
                                            Core::Waiter::DriverRatio),
                       Core::WaitOutcome::Deadline);
-            EXPECT_GT(rig.m_session->m_driver_timer.sleeps(), sleeps_before)
+            EXPECT_GT(rig.m_session->hard_stream().m_driver_timer.sleeps(), sleeps_before)
                 << "the wait's sleeps did not go through the session's timer";
             EXPECT_EQ(anira::detail::HighResolutionTimer::of_this_thread(), nullptr)
                 << "the wait left the session's timer installed";
@@ -429,7 +430,7 @@ TEST(WaitForChunkWindows, ASpinWaitSleepsOnTheSessionsTimer) {
     rig.m_gate.m_open.store(true);
     const std::chrono::nanoseconds median = waited[k_waits / 2];
     EXPECT_GE(median, k_deadline);
-    if (rig.m_session->m_driver_timer.is_high_resolution()) {
+    if (rig.m_session->hard_stream().m_driver_timer.is_high_resolution()) {
         EXPECT_LT(waited.front(), std::chrono::milliseconds(8))
             << "the wait's sleeps ended on the system's timer tick, not on the session's timer";
     }

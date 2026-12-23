@@ -3,6 +3,7 @@
 
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
+#include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "Core.h"
+#include "HardStream.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
 #include "Warmup.h"
@@ -74,6 +76,7 @@ public:
      * against the configuration in effect) and the handler's real-time latch. The table is
      * the session's for its life: nothing replaces it.
      *
+     * @param handler The C handler the session is made for (SessionElement::m_handler)
      * @param processor The handler's processor runner: the phases of every chunk, and the port
      * vectors that hold the session's rings (it outlives the manager)
      * @param bounds What sizes the session over the handler's variants (VariantBounds), copied
@@ -89,7 +92,8 @@ public:
      * manager); nullptr gives the session its own
      * @throws std::invalid_argument for an empty request list
      */
-    InferenceManager(capi::ProcessorRunner& processor,
+    InferenceManager(const anira_handler& handler,
+                     capi::ProcessorRunner& processor,
                      const VariantBounds& bounds,
                      const capi::Derived& derived,
                      const capi::HardContract& hard,
@@ -123,7 +127,7 @@ public:
     /**
      * @brief The inference time the next prepare() sizes the session for
      *
-     * The contract's explicit budget until it is set (SessionElement::m_budget_ms): a handler
+     * The contract's explicit budget until it is set (HardStream::m_budget_ms): a handler
      * sets it before each prepare, the provisional figure of its warm-up pass and then the
      * pass's result. Control thread, while no chunk of the session exists.
      *
@@ -576,7 +580,7 @@ public:
      *
      * @return The latency in samples per output tensor index
      */
-    const std::vector<unsigned int>& latencies() const noexcept { return m_session->m_latency; }
+    const std::vector<unsigned int>& latencies() const noexcept { return m_stream.m_latency; }
 
     /**
      * @brief The session behind this manager
@@ -1001,6 +1005,10 @@ private:
 
 private:
     std::shared_ptr<SessionElement> m_session;  ///< Shared pointer to the current inference session
+    /// The session's Hard stream: what the stems drive (the rings, the time stamps, the
+    /// latency, the contract's Hard half). Every manager's session is built under a Hard
+    /// contract, so it has one; it lives as long as m_session.
+    HardStream& m_stream;
 
     std::vector<size_t> m_missing_samples;  ///< Track missing samples for latency compensation and
                                             ///< buffering

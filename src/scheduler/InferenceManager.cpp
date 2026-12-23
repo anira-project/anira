@@ -21,6 +21,7 @@
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
 #include "Core.h"
+#include "HardStream.h"
 #include "InferenceThread.h"
 #include "LatencyCalculator.h"
 #include "SessionElement.h"
@@ -29,7 +30,8 @@
 
 namespace anira {
 
-InferenceManager::InferenceManager(capi::ProcessorRunner& processor,
+InferenceManager::InferenceManager(const anira_handler& handler,
+                                   capi::ProcessorRunner& processor,
                                    const VariantBounds& bounds,
                                    const capi::Derived& derived,
                                    const capi::HardContract& hard,
@@ -37,17 +39,19 @@ InferenceManager::InferenceManager(capi::ProcessorRunner& processor,
                                    const anira_context_config& context_config,
                                    anira::RtLatch* rt_latch,
                                    std::atomic<uint32_t>* selection)
-    : m_session(Core::create_session(processor,
+    : m_session(Core::create_session(&handler,
+                                     processor,
                                      bounds,
                                      derived,
-                                     hard,
+                                     &hard,
                                      std::move(requests),
                                      context_config,
                                      rt_latch,
-                                     selection)) {}
+                                     selection))
+    , m_stream(m_session->hard_stream()) {}
 
 InferenceManager::~InferenceManager() {
-    m_session->m_dropped_hops = nullptr;
+    m_stream.m_dropped_hops = nullptr;
     Core::release_session(m_session);
 }
 
@@ -64,7 +68,7 @@ bool InferenceManager::set_plan_if(uint32_t& expected, uint32_t plan) noexcept A
 }
 
 void InferenceManager::set_budget(double budget_ms) noexcept {
-    m_session->m_budget_ms = budget_ms;
+    m_stream.m_budget_ms = budget_ms;
 }
 
 WarmupFigure InferenceManager::warm_up_plan(uint32_t plan) {
@@ -92,16 +96,16 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
         if (m_session->input_hop(i) == 0) { continue; }
         m_input_slots[i].m_streamed = true;
         m_input_slots[i].m_channels = m_session->input_channels(i);
-        m_input_slots[i].m_dtype = m_session->send_ring(i).dtype();
-        m_input_slots[i].m_element_size = m_session->send_ring(i).element_size();
+        m_input_slots[i].m_dtype = m_stream.send_ring(i).dtype();
+        m_input_slots[i].m_element_size = m_stream.send_ring(i).element_size();
     }
     m_output_slots.assign(num_outputs, SlotCopy{});
     for (size_t i = 0; i < num_outputs; ++i) {
         if (m_session->output_hop(i) == 0) { continue; }
         m_output_slots[i].m_streamed = true;
         m_output_slots[i].m_channels = m_session->output_channels(i);
-        m_output_slots[i].m_dtype = m_session->receive_ring(i).dtype();
-        m_output_slots[i].m_element_size = m_session->receive_ring(i).element_size();
+        m_output_slots[i].m_dtype = m_stream.receive_ring(i).dtype();
+        m_output_slots[i].m_element_size = m_stream.receive_ring(i).element_size();
     }
     m_input_counts.assign(num_inputs, 0);
     m_output_counts.assign(num_outputs, 0);
@@ -128,7 +132,7 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
             if (!m_output_slots[i].m_streamed) { continue; }
             // One host block of host_block_max on the output's stream.
             const size_t capacity =
-                LatencyCalculator::block_samples(m_session->m_block_hops, m_session->output_hop(i));
+                LatencyCalculator::block_samples(m_stream.m_block_hops, m_session->output_hop(i));
             m_hold_capacity[i] = capacity;
             m_hold[i].assign(
                 m_output_slots[i].m_channels * capacity * m_output_slots[i].m_element_size,
@@ -156,7 +160,7 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
         for (size_t i = 0; i < num_outputs; ++i) {
             if (!m_output_slots[i].m_streamed) { continue; }
             const size_t hop = m_session->output_hop(i);
-            const size_t latency = m_session->m_latency[i];
+            const size_t latency = m_stream.m_latency[i];
             m_drop_capacity = std::max(m_drop_capacity, ((latency + hop - 1) / hop) + 2);
         }
         for (size_t i = 0; i < num_outputs; ++i) {
@@ -184,7 +188,7 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
                                2,
                                shape.data());
     }
-    m_session->m_dropped_hops = this;
+    m_stream.m_dropped_hops = this;
 }
 
 unsigned char* InferenceManager::drop_store_at(size_t slot, size_t hop, size_t channel) noexcept {
@@ -198,7 +202,7 @@ void InferenceManager::drop() {
         for (size_t i = 0; i < m_input_slots.size(); ++i) {
             if (!m_input_slots[i].m_streamed) { continue; }
             for (size_t channel = 0; channel < m_input_slots[i].m_channels; ++channel) {
-                m_session->send_ring(i).discard(channel, m_session->input_hop(i));
+                m_stream.send_ring(i).discard(channel, m_session->input_hop(i));
             }
         }
         return;
@@ -219,13 +223,13 @@ void InferenceManager::drop() {
                            i == m_session->reference_slot());
         for (size_t channel = 0; channel < m_input_slots[i].m_channels; ++channel) {
             if (keep) {
-                m_session->send_ring(i).pop_block(
+                m_stream.send_ring(i).pop_block(
                     channel,
                     m_drop_inputs[i].data() + (channel * hop * m_input_slots[i].m_element_size),
                     m_input_slots[i].m_dtype,
                     hop);
             } else {
-                m_session->send_ring(i).discard(channel, hop);
+                m_stream.send_ring(i).discard(channel, hop);
             }
         }
     }
@@ -315,12 +319,12 @@ void InferenceManager::place() {
         const size_t samples = m_session->output_hop(i);
         for (size_t channel = 0; channel < m_output_slots[i].m_channels; ++channel) {
             if (zeros) {
-                m_session->receive_ring(i).push_zeros(channel, samples);
+                m_stream.receive_ring(i).push_zeros(channel, samples);
             } else {
-                m_session->receive_ring(i).push_block(channel,
-                                                      drop_store_at(i, m_drop_head, channel),
-                                                      m_output_slots[i].m_dtype,
-                                                      samples);
+                m_stream.receive_ring(i).push_block(channel,
+                                                    drop_store_at(i, m_drop_head, channel),
+                                                    m_output_slots[i].m_dtype,
+                                                    samples);
             }
         }
     }
@@ -417,9 +421,9 @@ const size_t* InferenceManager::process_wait_loaded(const anira_tensor* inputs,
                                                     bool share) {
     process_input(inputs, m_input_counts.data());
     request_output(m_output_counts.data());
-    const size_t in_flight = m_session->m_time_stamps.size();
+    const size_t in_flight = m_stream.m_time_stamps.size();
     submit(plans, share);
-    const size_t formed = m_session->m_time_stamps.size() - in_flight;
+    const size_t formed = m_stream.m_time_stamps.size() - in_flight;
     outcome = budget == std::chrono::steady_clock::duration::max()
                   ? Core::wait_for_every_chunk(m_session)
                   : wait_for_block(outputs, start + budget, formed, waiter);
@@ -446,9 +450,9 @@ const size_t* InferenceManager::pop_data_wait_loaded(const anira_tensor* outputs
                                                      Core::Waiter waiter,
                                                      bool share) {
     request_output(m_output_counts.data());
-    const size_t in_flight = m_session->m_time_stamps.size();
-    if (!m_session->m_input_driven) { submit(plans, share); }
-    const size_t formed = m_session->m_time_stamps.size() - in_flight;
+    const size_t in_flight = m_stream.m_time_stamps.size();
+    if (!m_stream.m_input_driven) { submit(plans, share); }
+    const size_t formed = m_stream.m_time_stamps.size() - in_flight;
     outcome = budget == std::chrono::steady_clock::duration::max()
                   ? Core::wait_for_every_chunk(m_session)
                   : wait_for_block(outputs, start + budget, formed, waiter);
@@ -514,11 +518,11 @@ const size_t* InferenceManager::pop_data(const anira_tensor* outputs,
     // The 2.x deadline form keeps its own body: the driver ratio branch and its record.
     load_call_counts(m_empty_inputs.data(), outputs);
     request_output(m_output_counts.data());
-    const size_t in_flight = m_session->m_time_stamps.size();
-    if (!m_session->m_input_driven) { submit(nullptr, shares_call()); }
-    const size_t formed = m_session->m_time_stamps.size() - in_flight;
+    const size_t in_flight = m_stream.m_time_stamps.size();
+    if (!m_stream.m_input_driven) { submit(nullptr, shares_call()); }
+    const size_t formed = m_stream.m_time_stamps.size() - in_flight;
     // 2.x waited only under a blocking ratio, the driver ratio; the primitive is driver_wait's.
-    if (m_session->m_hard.m_driver_ratio > 0.0) {
+    if (m_stream.m_contract.m_driver_ratio > 0.0) {
         // A deadline is a bounded wait, the block rule; time_point::max() is none, every chunk.
         if (wait_until == Core::k_forever) {
             static_cast<void>(Core::wait_for_every_chunk(m_session));
@@ -557,7 +561,7 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
     // collected by later calls. Then a Streamed output the call requests, by the output counts
     // the entry loaded.
     const auto requests_wait = [this, outputs] {
-        if (!(m_session->m_hard.m_driver_ratio > 0.0)) { return false; }
+        if (!(m_stream.m_contract.m_driver_ratio > 0.0)) { return false; }
         return requests_stream(outputs, m_output_counts.data());
     };
     switch (m_session->execution()) {
@@ -572,7 +576,7 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
             // one of this call's an inference thread takes (Core::run_batch shares a call of two
             // chunks or more when the call shares). Anything else runs on this thread and reads no
             // clock.
-            if (!m_session->m_time_stamps.empty()) { return true; }
+            if (!m_stream.m_time_stamps.empty()) { return true; }
             if (!share) { return false; }
             return hops_formable(inputs) >= 2;
         case ANIRA_EXECUTION_WORKER: return requests_wait();
@@ -584,12 +588,12 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
 }
 
 size_t InferenceManager::hops_formable(const anira_tensor* inputs) const {
-    if (!m_session->m_input_driven) {
+    if (!m_stream.m_input_driven) {
         // A generator: the demand and this call's request on the reference output.
         const size_t slot = m_session->reference_slot();
         const size_t hop = m_session->output_hop(slot);
         if (hop == 0) { return 0; }
-        return (m_session->m_pending_pull_samples + m_output_counts[slot]) / hop;
+        return (m_stream.m_pending_pull_samples + m_output_counts[slot]) / hop;
     }
     // A pop of an input-driven session pushes nothing and forms nothing.
     if (inputs == nullptr) { return 0; }
@@ -597,7 +601,7 @@ size_t InferenceManager::hops_formable(const anira_tensor* inputs) const {
     for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
         const size_t hop = m_session->input_hop(slot);
         if (hop == 0) { continue; }
-        const size_t held = m_session->send_ring(slot).available(0) + m_input_counts[slot];
+        const size_t held = m_stream.send_ring(slot).available(0) + m_input_counts[slot];
         hops = std::min(hops, held / hop);
     }
     return hops == SIZE_MAX ? 0 : hops;
@@ -611,15 +615,15 @@ std::chrono::steady_clock::duration InferenceManager::ratio_budget(
     const int64_t carried = side != nullptr ? side[m_session->reference_slot()].shape[1] : 0;
     const double block =
         carried > 0 ? static_cast<double>(carried) : static_cast<double>(m_reference_block);
-    return ratio_budget_of(std::min(block, m_session->m_hard.m_host_block_max));
+    return ratio_budget_of(std::min(block, m_stream.m_contract.m_host_block_max));
 }
 
 std::chrono::steady_clock::duration InferenceManager::ratio_budget_of(double block) const noexcept {
     // The block is measured in elements of the reference stream (input or output), at the
     // contract's host_rate; the wait is truncated to whole microseconds.
-    const double block_seconds = block / m_session->m_hard.m_host_rate;
+    const double block_seconds = block / m_stream.m_contract.m_host_rate;
     return std::chrono::microseconds(
-        static_cast<long>(block_seconds * 1e6 * m_session->m_hard.m_driver_ratio));
+        static_cast<long>(block_seconds * 1e6 * m_stream.m_contract.m_driver_ratio));
 }
 
 Core::WaitOutcome InferenceManager::wait_for_block(const anira_tensor* outputs,
@@ -643,7 +647,7 @@ bool InferenceManager::block_deliverable(const anira_tensor* outputs, size_t for
     // has no block: its wait ends once the chunks it formed are collected. Samples come out in
     // order and nothing is formed while it waits, so that is when nothing is in flight any more.
     if (!requests_stream(outputs, m_output_counts.data())) {
-        return formed == 0 || m_session->m_time_stamps.empty();
+        return formed == 0 || m_stream.m_time_stamps.empty();
     }
     return rings_hold_block(outputs, m_output_counts.data());
 }
@@ -667,7 +671,7 @@ bool InferenceManager::rings_hold_block(const anira_tensor* outputs,
                                         const size_t* num_samples) const {
     for (size_t i = 0; i < m_output_slots.size(); ++i) {
         if (!delivers(outputs, num_samples, i)) { continue; }
-        if (m_session->receive_ring(i).available(0) < m_missing_samples[i] + num_samples[i]) {
+        if (m_stream.receive_ring(i).available(0) < m_missing_samples[i] + num_samples[i]) {
             return false;
         }
     }
@@ -699,8 +703,8 @@ void InferenceManager::request_output(const size_t* num_output_samples) {
     // A generator is pulled: the samples the host asks for on the reference output are the
     // demand that drives inference (see Core::new_data_submitted). Input-driven sessions
     // are unaffected.
-    if (!m_session->m_input_driven) {
-        m_session->m_pending_pull_samples += num_output_samples[m_session->reference_slot()];
+    if (!m_stream.m_input_driven) {
+        m_stream.m_pending_pull_samples += num_output_samples[m_session->reference_slot()];
     }
     // The reference block of an output-anchored session, for a later call that does not carry
     // it (ratio_budget()).
@@ -726,7 +730,7 @@ const size_t* InferenceManager::pop_data_nowait_loaded(const anira_tensor* outpu
                                                        const SessionElement::PlanTable* plans,
                                                        bool share) {
     request_output(m_output_counts.data());
-    if (!m_session->m_input_driven) { submit(plans, share); }
+    if (!m_stream.m_input_driven) { submit(plans, share); }
     collect_nonblocking();
 
     return process_output(outputs,
@@ -771,7 +775,7 @@ void InferenceManager::process_input(const anira_tensor* inputs, size_t* num_sam
         for (size_t channel = 0; channel < slot.m_channels; ++channel) {
             const tensor_run::Run run =
                 tensor_run::channel_run(input, channel, slot.m_element_size);
-            m_session->send_ring(tensor_index)
+            m_stream.send_ring(tensor_index)
                 .push_block(channel,
                             run.m_data,
                             slot.m_dtype,
@@ -816,11 +820,11 @@ size_t* InferenceManager::process_output(const anira_tensor* outputs,
         size_t discarded = 0;
         for (size_t i = 0; i < num_outputs; ++i) {
             if (m_session->output_hop(i) == 0 || m_missing_samples[i] == 0) { continue; }
-            size_t const available = m_session->receive_ring(i).available(0);
+            size_t const available = m_stream.receive_ring(i).available(0);
             size_t const to_drop = std::min(m_missing_samples[i], available);
             if (to_drop == 0) { continue; }
             for (size_t channel = 0; channel < m_session->output_channels(i); ++channel) {
-                m_session->receive_ring(i).discard(channel, to_drop);
+                m_stream.receive_ring(i).discard(channel, to_drop);
             }
             m_missing_samples[i] -= to_drop;
             discarded += to_drop;
@@ -848,7 +852,7 @@ size_t* InferenceManager::process_output(const anira_tensor* outputs,
             for (size_t channel = 0; channel < slot.m_channels; ++channel) {
                 const tensor_run::Run run =
                     tensor_run::channel_run(output, channel, slot.m_element_size);
-                m_session->receive_ring(tensor_index)
+                m_stream.receive_ring(tensor_index)
                     .pop_block(channel,
                                run.m_data,
                                slot.m_dtype,
@@ -996,14 +1000,14 @@ void InferenceManager::clear_output(const anira_tensor& output,
 }
 
 std::vector<unsigned int> InferenceManager::get_latency() const {
-    return m_session->m_latency;
+    return m_stream.m_latency;
 }
 
 size_t InferenceManager::get_available_samples(size_t tensor_index, size_t channel) const {
     // Collects what the completion words say is done, never waiting.
     Core::collect_completed(m_session);
     if (m_session->output_hop(tensor_index) > 0) {
-        return m_session->receive_ring(tensor_index).available(channel);
+        return m_stream.receive_ring(tensor_index).available(channel);
     } else {
         return 0;
     }
@@ -1032,7 +1036,7 @@ void InferenceManager::set_non_realtime(bool is_non_realtime) const {
                           "from Core::make_inference_thread() first.");
         return;
     }
-    m_session->m_is_non_real_time.store(is_non_realtime, std::memory_order::release);
+    m_stream.m_is_non_real_time.store(is_non_realtime, std::memory_order::release);
 }
 
 void InferenceManager::reset() {

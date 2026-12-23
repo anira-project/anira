@@ -233,7 +233,9 @@ naming the engine (``the engine 'com.example.myengine' refused load: it returned
        inline handler, and every call a hybrid handler's driver thread runs); the two kinds of one
        handler run at once under hybrid execution, the driver thread's own call beside the
        inference threads' shared ones of the same call. It may block, never allocate per call; on
-       the driver thread its time is the host's callback's.
+       the driver thread its time is the host's callback's. A control entry of the handler called
+       from inside it is refused, wherever it runs (``prepare``, ``add_variant``,
+       ``remove_variant``: ``ANIRA_ERROR_INVALID_STATE``; ``destroy`` does nothing).
    * - ``reset(ctx, prepared, user_data)``
      - Re-initialises what an **exclusive** handler keeps per stream (a hidden state the model does
        not declare, a variable tensor, a filter's history): at the first inference of a new stream

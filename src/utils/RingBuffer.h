@@ -21,7 +21,7 @@ struct RtLatch;
  *
  * The C ring accessors of `abi/processor.h` receive an `anira_ring*` and nothing else, yet a
  * refused call has to land in `anira_handler_rt_error`. Every ring of a prepared session
- * therefore points at the session's one RingOwner (SessionElement::m_ring_owner). A ring built
+ * therefore points at the session's one RingOwner (HardStream::m_ring_owner). A ring built
  * outside a session has none and records nothing.
  */
 struct RingOwner {
@@ -149,8 +149,8 @@ public:
             m_storage);
     }
 
-    // ---- What a session tells its rings (SessionElement::prepare); a ring built elsewhere has
-    // a hop of 0 and no owner. ------------------------------------------------------------------
+    // ---- What a session's Hard stream tells its rings (HardStream::prepare); a ring built
+    // elsewhere has a hop of 0 and no owner. ----------------------------------------------------
 
     /// Sets the hop (the elements per channel one inference consumes from, or produces into,
     /// this ring) and the owning session's RingOwner.

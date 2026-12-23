@@ -17,7 +17,9 @@
 #include "../utils/Backoff.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "ChunkMark.h"
 #include "Core.h"
+#include "HardStream.h"
 #include "InstanceWaitList.h"
 #include "SessionElement.h"
 
@@ -62,14 +64,14 @@ void count_wait([[maybe_unused]] std::atomic<uint64_t>& counter,
     counted = true;
 #endif
 }
-// Process-wide counts of the hybrid tickets served and dropped (test seams that count only in a
-// build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_tickets_served / num_tickets_dropped).
-std::atomic<uint64_t> s_num_tickets_served{0};
-std::atomic<uint64_t> s_num_tickets_dropped{0};
-// The seam InferenceThread::set_ticket_claimed_seam sets, and its context (called in a build with
+// Process-wide counts of the hybrid offers served and dropped (test seams that count only in a
+// build with tests, ANIRA_TEST_SEAMS; InferenceThread::num_offers_served / num_offers_dropped).
+std::atomic<uint64_t> s_num_offers_served{0};
+std::atomic<uint64_t> s_num_offers_dropped{0};
+// The seam InferenceThread::set_offer_claimed_seam sets, and its context (called in a build with
 // tests alone, ANIRA_TEST_SEAMS).
-std::atomic<void (*)(void*)> s_ticket_claimed_seam{nullptr};
-std::atomic<void*> s_ticket_claimed_context{nullptr};
+std::atomic<void (*)(void*)> s_offer_claimed_seam{nullptr};
+std::atomic<void*> s_offer_claimed_context{nullptr};
 // One wake of a thread asleep on a semaphore, from the release to its return: 0.1 ms, above every
 // p99 pickup anira_backoff_probe measured on CI's seven legs for a thread that blocked 0.1 or 1 ms
 // on the job queue's semaphore (ANIRA_WAIT_BLOCKING, build_benchmark run 50841701910 at 1addebf5:
@@ -291,17 +293,17 @@ uint64_t InferenceThread::num_spin_waits() noexcept {
     return s_num_spin_waits.load(std::memory_order::relaxed);
 }
 
-uint64_t InferenceThread::num_tickets_served() noexcept {
-    return s_num_tickets_served.load(std::memory_order::relaxed);
+uint64_t InferenceThread::num_offers_served() noexcept {
+    return s_num_offers_served.load(std::memory_order::relaxed);
 }
 
-uint64_t InferenceThread::num_tickets_dropped() noexcept {
-    return s_num_tickets_dropped.load(std::memory_order::relaxed);
+uint64_t InferenceThread::num_offers_dropped() noexcept {
+    return s_num_offers_dropped.load(std::memory_order::relaxed);
 }
 
-void InferenceThread::set_ticket_claimed_seam(void (*seam)(void* context), void* context) noexcept {
-    s_ticket_claimed_context.store(context, std::memory_order::release);
-    s_ticket_claimed_seam.store(seam, std::memory_order::release);
+void InferenceThread::set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept {
+    s_offer_claimed_context.store(context, std::memory_order::release);
+    s_offer_claimed_seam.store(seam, std::memory_order::release);
 }
 
 std::chrono::nanoseconds InferenceThread::worst_pickup(anira_wait_strategy wait) noexcept {
@@ -353,6 +355,9 @@ void InferenceThread::run_loop() {
     // (src/utils/HighResolutionTimer.h). The object made it; nothing here makes one.
     const detail::HighResolutionTimer::ThreadScope timer_scope(m_timer);
 #endif
+    // Whatever the platform allocates for this thread's chunk marks it allocates here, before the
+    // first job: every job runs inside one (process_job), and none may allocate.
+    ChunkMark::prime_this_thread();
     // Count this thread as inside its loop, and mark the exit on the object, on every
     // platform: natively the active count, everywhere what release_core_if_idle() and
     // (on WebAssembly) the destroy of a user-driven thread consult.
@@ -487,6 +492,9 @@ bool InferenceThread::execute() {
     // Windows: the object's timer is the calling thread's for the call (see run_loop()).
     const detail::HighResolutionTimer::ThreadScope timer_scope(m_timer);
 #endif
+    // A host thread that pumps this call may never have run the loop: its first access to the
+    // chunk marks is made here, ahead of the job's mark (run_loop()).
+    ChunkMark::prime_this_thread();
     return run_next_job();
 }
 
@@ -561,12 +569,14 @@ void InferenceThread::process_dequeued_inference() {
     engine::Loaded* loaded = nullptr;
     InstanceWaitList* const waiting = wait_list_of(job, loaded);
     if (waiting == nullptr) {
-        // This thread names the executor: a gated session's own (the gate makes this thread its
-        // one caller), any other job's the claim loop on the shared slots, never an own
-        // executor beside them, which is the driver thread's.
-        process_job(job,
-                    job.m_session->has_dispatch_gate() ? Core::k_own : Core::k_unclaimed,
-                    nullptr);
+        // This thread names the executor: a stateful worker session's own (its chunks run one at a
+        // time: a Hard stream's gate makes this thread its one caller, a session without one has
+        // one chunk), any other job's the claim loop on the shared slots, never an own executor
+        // beside them, which is the driver thread's.
+        process_job(
+            job,
+            job.m_session->inference_threads_run_own_executor() ? Core::k_own : Core::k_unclaimed,
+            nullptr);
         return;
     }
     InstanceHold hold{.m_waiting = waiting, .m_loaded = loaded};
@@ -647,7 +657,7 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
     const InferenceData::Ticket named = ticket.m_ticket;
     const auto drop = [] {
 #ifdef ANIRA_TEST_SEAMS
-        s_num_tickets_dropped.fetch_add(1, std::memory_order::relaxed);
+        s_num_offers_dropped.fetch_add(1, std::memory_order::relaxed);
 #endif
         return false;
     };
@@ -681,9 +691,9 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
         return hold.m_taken;
     };
 #ifdef ANIRA_TEST_SEAMS
-    if (void (*const seam)(void*) = s_ticket_claimed_seam.load(std::memory_order::acquire);
+    if (void (*const seam)(void*) = s_offer_claimed_seam.load(std::memory_order::acquire);
         seam != nullptr) {
-        seam(s_ticket_claimed_context.load(std::memory_order::acquire));
+        seam(s_offer_claimed_context.load(std::memory_order::acquire));
     }
 #endif
     // Jobs of the model that wait for a slot go first (no precedence for a ticket), and a chunk
@@ -704,7 +714,7 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
         return give_back();
     }
 #ifdef ANIRA_TEST_SEAMS
-    s_num_tickets_served.fetch_add(1, std::memory_order::relaxed);
+    s_num_offers_served.fetch_add(1, std::memory_order::relaxed);
 #endif
     // With the chunk its plan slot is this thread's (the chunk counts on it from its
     // formation): the inference on the claimed slot, unless a reset made the chunk
@@ -721,6 +731,9 @@ bool InferenceThread::serve_ticket(InferenceData& ticket, InstanceHold& hold) {
                     return static_cast<const InferenceThread*>(thread)->should_exit();
                 },
             .m_context = this};
+        // The chunk's inference runs inside this thread's mark of the session, as a job's does
+        // (process_job); the ticket's guard holds the session beyond it.
+        const ChunkMark mark(*session);
         Core::run_inference(session, chunk, chunk_slot, instance, stop);
     }
     chunk.m_completion.complete();
@@ -815,6 +828,11 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
     const std::shared_ptr<SessionElement>& session = job.m_session;
     const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct =
         job.m_thread_safe_struct;
+    // This thread runs a chunk of the session from here: a control entry of the session's handler
+    // called inside it (from a processor's inference hook, an engine's call) is refused instead of
+    // waiting for the chunk (ChunkMark). Declared behind the guard, so it ends before the guard
+    // drops the job's hold on the session.
+    const ChunkMark mark(*session);
 
     // Whether the struct's done signal was published: a struct is signalled exactly once,
     // whatever path it takes (a second signal would let a later try_acquire succeed for a
@@ -860,7 +878,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
             // pending task to the pool. Only one task per session is ever in flight, keeping
             // execution in order and mutually exclusive with no spinning.
             if (session->has_dispatch_gate()) {
-                session->release_dispatch(gate_token);
+                session->hard_stream().release_dispatch(gate_token);
                 dispatch_next_pending(session);
             }
         } else {
@@ -885,7 +903,9 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
             // behind the drain, which waits for the job.
             session->complete_with_zeros(thread_safe_struct);
             signalled = true;
-            if (session->has_dispatch_gate()) { session->release_dispatch(gate_token); }
+            if (session->has_dispatch_gate()) {
+                session->hard_stream().release_dispatch(gate_token);
+            }
         }
     } catch (...) {
         // Last resort (Core::run_inference catches what the model throws): a struct is never
@@ -899,7 +919,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
         if (!signalled) {
             session->complete_with_zeros(thread_safe_struct);
             if (session->has_dispatch_gate()) {
-                session->release_dispatch(gate_token);
+                session->hard_stream().release_dispatch(gate_token);
                 if (session->m_initialized.load(std::memory_order::seq_cst)) {
                     dispatch_next_pending(session);
                 }
@@ -917,13 +937,13 @@ void InferenceThread::dispatch_next_pending(const std::shared_ptr<SessionElement
     // Until a chunk is in the inference queue (the gate stays busy with it) or nothing is
     // parked: a chunk the queue refuses is dropped, the gate freed, and the pending queue looked
     // at again, which is what every release of the gate owes while the session runs
-    // (SessionElement::try_acquire_next_dispatch). To leave behind the freed gate would keep
+    // (HardStream::try_acquire_next_dispatch). To leave behind the freed gate would keep
     // the chunks behind the dropped one parked until the driver thread's next call. One turn
     // per parked chunk. Their number is not fixed at the entry here, as it is when the driver
     // thread runs this loop (Core::try_dispatch_stateful): that thread can park more while
     // this one loops. Never more than the struct pool holds at once, though: it forms a chunk
     // only in a free struct, and gets a dropped chunk's struct back only by collecting it.
-    while (auto next = session->try_acquire_next_dispatch()) {
+    while (auto next = session->hard_stream().try_acquire_next_dispatch()) {
         // The gate's token, ahead of the chunk's done signal on the drop path below.
         const uint64_t gate_token = next->m_dispatch_epoch;
         // Safe to use the session's producer token here: the dispatch gate
@@ -948,7 +968,7 @@ void InferenceThread::dispatch_next_pending(const std::shared_ptr<SessionElement
                                 "Could not enqueue next inference! "
                                 "Dropping the inference and zero-filling its output.");
         session->complete_with_zeros(next);
-        session->release_dispatch(gate_token);
+        session->hard_stream().release_dispatch(gate_token);
     }
 }
 

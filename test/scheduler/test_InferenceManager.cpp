@@ -54,6 +54,7 @@ anira::ModelConfig model_of(const InferenceManagerTestParams& params) {
 
 anira::ContractHandle contract_of(const InferenceManagerTestParams& params) {
     return anira_test::sizing_contract(params.m_host_blocks,
+                                       model_of(params),
                                        params.m_budget_ms,
                                        params.m_driver_ratio);
 }
@@ -229,14 +230,14 @@ TEST(InferenceManagerCustomLatency, RefusesAFigureBelowTheInternalModelLatency) 
                                                               {k_internal_latency});
     const SizingHostBlocks blocks = anira_test::sizing_host_blocks(2048, 48000, true);
     {
-        anira::ContractHandle contract = anira_test::sizing_contract(blocks, 1.0, 0.0);
+        anira::ContractHandle contract = anira_test::sizing_contract(blocks, model, 1.0, 0.0);
         contract.hard_latency("out0", 10);
         const SizingSession session(model, contract);
         EXPECT_EQ(session.prepared(), ANIRA_ERROR_CONFIG)
             << "a custom latency below the internal model latency is refused";
     }
     {
-        anira::ContractHandle contract = anira_test::sizing_contract(blocks, 1.0, 0.0);
+        anira::ContractHandle contract = anira_test::sizing_contract(blocks, model, 1.0, 0.0);
         contract.hard_latency("out0", static_cast<uint32_t>(k_internal_latency));
         const SizingSession session(model, contract);
         ASSERT_EQ(session.prepared(), ANIRA_OK) << session.message();
@@ -245,7 +246,7 @@ TEST(InferenceManagerCustomLatency, RefusesAFigureBelowTheInternalModelLatency) 
             << "the internal model latency itself is a figure the contract may declare";
     }
     {
-        anira::ContractHandle contract = anira_test::sizing_contract(blocks, 1.0, 0.0);
+        anira::ContractHandle contract = anira_test::sizing_contract(blocks, model, 1.0, 0.0);
         contract.hard_latency("out0", 500);
         const SizingSession session(model, contract);
         ASSERT_EQ(session.prepared(), ANIRA_OK) << session.message();
@@ -382,13 +383,14 @@ INSTANTIATE_TEST_SUITE_P(CustomLatency,
 
 TEST(InferenceManagerOneSided, GeneratorLatencyEqualsTwoSidedTwin) {
     const SizingHostBlocks blocks = anira_test::sizing_host_blocks(512, 48000, true);
-    const anira::ContractHandle contract = anira_test::sizing_contract(blocks, 10.0, 0.0);
-    const SizingSession generator(
-        anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}}, {{.m_elements = 2048}}, 2),
-        contract);
-    const SizingSession twin(
-        anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2),
-        contract);
+    const anira::ModelConfig generator_model =
+        anira_test::sizing_model({{.m_elements = 4, .m_hop = 0}}, {{.m_elements = 2048}}, 2);
+    const anira::ModelConfig twin_model =
+        anira_test::sizing_model({{.m_elements = 2048}}, {{.m_elements = 2048}}, 2);
+    const SizingSession generator(generator_model,
+                                  anira_test::sizing_contract(blocks, generator_model, 10.0, 0.0));
+    const SizingSession twin(twin_model,
+                             anira_test::sizing_contract(blocks, twin_model, 10.0, 0.0));
     ASSERT_EQ(generator.prepared(), ANIRA_OK) << generator.message();
     ASSERT_EQ(twin.prepared(), ANIRA_OK) << twin.message();
 
@@ -396,11 +398,16 @@ TEST(InferenceManagerOneSided, GeneratorLatencyEqualsTwoSidedTwin) {
 }
 
 TEST(InferenceManagerOneSided, AnalyserLatencyIsZero) {
-    const SizingSession analyser(
+    const anira::ModelConfig model =
         anira_test::sizing_model({{.m_elements = 2048}, {.m_elements = 1, .m_hop = 0}},
                                  {{.m_elements = 1, .m_hop = 0}},
-                                 2),
-        anira_test::sizing_contract(anira_test::sizing_host_blocks(512, 48000, true), 10.0, 0.0));
+                                 2);
+    const SizingSession analyser(
+        model,
+        anira_test::sizing_contract(anira_test::sizing_host_blocks(512, 48000, true),
+                                    model,
+                                    10.0,
+                                    0.0));
     ASSERT_EQ(analyser.prepared(), ANIRA_OK) << analyser.message();
 
     EXPECT_EQ(latencies_of(analyser, 1), std::vector<unsigned int>{0});

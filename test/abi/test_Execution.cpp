@@ -54,6 +54,7 @@
 #include "handler_support.h"
 #include "realtime_run.h"
 #include "scheduler/Core.h"
+#include "scheduler/HardStream.h"
 #include "scheduler/InferenceThread.h"
 #include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
@@ -936,17 +937,17 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             ASSERT_NE(session, nullptr);
             EXPECT_EQ(session->m_num_instances, stateful ? 1U : 2U);
             // The budget apart from the margin, in anira::Budget's whole nanoseconds.
-            EXPECT_NEAR(session->m_budget_ms, budget_ms, 1e-6);
-            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+            EXPECT_NEAR(session->hard_stream().m_budget_ms, budget_ms, 1e-6);
+            EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, margin_ms);
             const anira::LatencyCalculator alone(session->m_derived,
-                                                 session->m_hard,
+                                                 session->hard_stream().m_contract,
                                                  session->m_num_instances,
-                                                 session->m_budget_ms,
+                                                 session->hard_stream().m_budget_ms,
                                                  0.0);
             const anira::LatencyCalculator with_margin(session->m_derived,
-                                                       session->m_hard,
+                                                       session->hard_stream().m_contract,
                                                        session->m_num_instances,
-                                                       session->m_budget_ms,
+                                                       session->hard_stream().m_budget_ms,
                                                        margin_ms);
             EXPECT_TRUE(with_margin.is_feasible());
             EXPECT_EQ(alone.get_synced_output_latencies()[0], k_block)
@@ -971,7 +972,7 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             const std::shared_ptr<anira::SessionElement> session =
                 anira_test::session_of(handler.m_handler);
             ASSERT_NE(session, nullptr);
-            EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, margin_ms);
+            EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, margin_ms);
             EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 2 * k_block)
                 << "the margin decides";
         }
@@ -989,7 +990,8 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
             const std::shared_ptr<anira::SessionElement> session =
                 anira_test::session_of(handler.m_handler);
             ASSERT_NE(session, nullptr);
-            EXPECT_EQ(session->m_pickup_margin_ms, 0.0) << "an inline call picks up nothing";
+            EXPECT_EQ(session->hard_stream().m_pickup_margin_ms, 0.0)
+                << "an inline call picks up nothing";
             EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0), 0U)
                 << "a block of one hop: no buffer-adaptation delay, no queue term, no pickup";
         }
@@ -999,7 +1001,7 @@ TEST(AbiExecution, EverySessionOnTheInferenceThreadsIsSizedForThePickup) {
 // The margin is the pool's wait strategy's, and the pool's strategy is the core's first user's: a
 // context that asks for another one later (a Warning the core writes) gets the core's strategy for
 // its sessions, and the margin taken for it, both ways round. The session records the strategy
-// (SessionElement::m_pickup_wait), which tells the two apart where their margins are equal.
+// (HardStream::m_pickup_wait), which tells the two apart where their margins are equal.
 TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
     for (const auto& [first, later] : {std::pair{ANIRA_WAIT_SPIN_BACKOFF, ANIRA_WAIT_BLOCKING},
                                        std::pair{ANIRA_WAIT_BLOCKING, ANIRA_WAIT_SPIN_BACKOFF}}) {
@@ -1014,15 +1016,15 @@ TEST(AbiExecution, ThePickupMarginFollowsThePoolsWaitStrategy) {
         const std::shared_ptr<anira::SessionElement> session =
             anira_test::session_of(handler.m_handler);
         ASSERT_NE(session, nullptr);
-        EXPECT_EQ(session->m_pickup_wait, first) << "the core's strategy";
-        EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms,
+        EXPECT_EQ(session->hard_stream().m_pickup_wait, first) << "the core's strategy";
+        EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms,
                          anira::scheduler::InferenceThread::worst_pickup_ms(first))
             << "the margin taken for it";
     }
 }
 
 // Every row of a plan report says the pickup margin its plan's latency is sized with
-// (anira_plan_info.pickup_margin_ms, #303), the session's (SessionElement::m_pickup_margin_ms): the
+// (anira_plan_info.pickup_margin_ms, #303), the session's (HardStream::m_pickup_margin_ms): the
 // worst pickup of the pool's wait strategy for a worker plan, a stateful one included, and 0 for an
 // inline plan. Under both wait strategies, each set explicitly on a fresh core (the pool's strategy
 // is its first user's). The rows of a variant added at run time carry the playing stream's margin,
@@ -1062,8 +1064,9 @@ TEST(AbiExecution, EveryRowSaysThePickupMarginItsPlanIsSizedWith) {
                 const std::shared_ptr<anira::SessionElement> session =
                     anira_test::session_of(handler.m_handler);
                 ASSERT_NE(session, nullptr);
-                EXPECT_EQ(session->m_pickup_wait, wait);
-                EXPECT_DOUBLE_EQ(session->m_pickup_margin_ms, expected) << "the one source";
+                EXPECT_EQ(session->hard_stream().m_pickup_wait, wait);
+                EXPECT_DOUBLE_EQ(session->hard_stream().m_pickup_margin_ms, expected)
+                    << "the one source";
             }
             for (const anira_plan_info& row : rows_of(handler.m_handler)) {
                 EXPECT_EQ(row.execution, static_cast<uint32_t>(c.m_execution));
@@ -1602,7 +1605,7 @@ TEST(AbiExecution, ABlockingRatioWaitSleepsOnTheChunkOutsideTheScope) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    if (session->m_hard.m_driver_wait != ANIRA_WAIT_BLOCKING) {
+    if (session->hard_stream().m_contract.m_driver_wait != ANIRA_WAIT_BLOCKING) {
         GTEST_SKIP() << "the prepare resolved BLOCKING to SPIN_BACKOFF: the driver thread may not "
                         "block here (WebAssembly)";
     }
@@ -1772,12 +1775,12 @@ TEST(AbiExecution, ACallOfSeveralChunksWakesTheSleepersOnce) {
     EXPECT_GE(woken, 1U) << "no call woke the sleeping thread";
 }
 
-// A hybrid call's tickets wake the inference threads asleep on the job queue once, as a worker
-// call's jobs do (#302): each ticket is counted at once and the call wakes behind its loop
+// A hybrid call's offers wake the inference threads asleep on the job queue once, as a worker
+// call's jobs do (#302): each offer is counted at once and the call wakes behind its loop
 // (Core::enqueue_tickets). The pool's three threads sleep before every call of four hops, whose
-// three tickets would otherwise wake them three times, once per ticket. A call makes one wake
+// three offers would otherwise wake them three times, once per offer. A call makes one wake
 // call, or none where every thread's slice ended during the call.
-TEST(AbiExecution, AHybridCallsTicketsWakeTheSleepersOnce) {
+TEST(AbiExecution, AHybridCallsOffersWakeTheSleepersOnce) {
     ASSERT_TRUE(anira_test::fresh_core());
     constexpr uint32_t k_threads = 3;
     const Context context(k_threads);
@@ -1816,8 +1819,8 @@ TEST(AbiExecution, AHybridCallsTicketsWakeTheSleepersOnce) {
     std::vector<float> block(size_t{k_hops} * k_block, 0.25F);
     const std::array<float*, 1> planes{block.data()};
     const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
-    const uint64_t tickets = anira::scheduler::InferenceThread::num_tickets_served() +
-                             anira::scheduler::InferenceThread::num_tickets_dropped();
+    const uint64_t offers = anira::scheduler::InferenceThread::num_offers_served() +
+                            anira::scheduler::InferenceThread::num_offers_dropped();
     uint32_t woken = 0;
     constexpr int k_calls = 16;
     for (int call = 0; call < k_calls; ++call) {
@@ -1830,33 +1833,33 @@ TEST(AbiExecution, AHybridCallsTicketsWakeTheSleepersOnce) {
             anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered);
         EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
         const uint32_t wakes = anira::Core::num_queue_wake_calls() - before;
-        EXPECT_LE(wakes, 1U) << "a wake per ticket";
+        EXPECT_LE(wakes, 1U) << "a wake per offer";
         woken += wakes;
-        // Every ticket of the call is taken (served, or dropped for a chunk the driver thread
+        // Every offer of the call is taken (served, or dropped for a chunk the driver thread
         // claimed first) before the threads are asked to sleep again.
         ASSERT_TRUE(until([&] {
-            return anira::scheduler::InferenceThread::num_tickets_served() +
-                       anira::scheduler::InferenceThread::num_tickets_dropped() >=
-                   tickets + static_cast<uint64_t>(call + 1) * (k_hops - 1);
-        })) << "the woken threads never took the call's tickets";
+            return anira::scheduler::InferenceThread::num_offers_served() +
+                       anira::scheduler::InferenceThread::num_offers_dropped() >=
+                   offers + static_cast<uint64_t>(call + 1) * (k_hops - 1);
+        })) << "the woken threads never took the call's offers";
     }
     EXPECT_GE(woken, 1U) << "no call woke the sleeping threads";
 }
 
 // Hybrid execution (#260) is inside the scope up to its wait: the run without the State pair (a
 // stateful model resolves to inline) on a context of three inference threads, whose calls of four
-// hops hand their chunks to the inference threads as tickets and run the rest on the driver
-// thread's own executor, the promising engine's calls inside the scope; the wait for the helpers'
-// chunks is outside it, under either driver_wait. With every batch inside half a call (5 ms, d = 0)
-// and with one call later (30 ms, d = 1). The twins are driven at a timeout of 0, whose wait ends
-// at its start and never sleeps: the twin's body, its chunks offered to the inference threads
-// included, is inside the scope in full (a longer twin's wait is the host's choice to block, which
-// the library does not exempt). Whether an inference thread serves one of the run's tickets is
-// timing alone (the pass-through takes no time, so the driver thread often claims every chunk of a
-// call before an idle inference thread wakes, and where a sleep ends on the system's timer tick,
-// 15.6 ms on Windows, it always does); one more call of four hops makes it certain by order: its
-// first chunk waits on the driver thread until an inference thread has entered a chunk of the same
-// call.
+// hops offer every chunk but the first to the inference threads and run every chunk no inference
+// thread took on the driver thread's own executor, the promising engine's calls inside the scope;
+// the wait for the helpers' chunks is outside it, under either driver_wait. With every batch inside
+// half a call (5 ms, d = 0) and with one call later (30 ms, d = 1). The twins are driven at a
+// timeout of 0, whose wait ends at its start and never sleeps: the twin's body, its chunks offered
+// to the inference threads included, is inside the scope in full (a longer twin's wait is the
+// host's choice to block, which the library does not exempt). Whether an inference thread serves
+// one of the run's offers is timing alone (the pass-through takes no time, so the driver thread
+// often claims every chunk of a call before an idle inference thread wakes, and where a sleep ends
+// on the system's timer tick, 15.6 ms on Windows, it always does); one more call of four hops makes
+// it certain by order: its first chunk waits on the driver thread until an inference thread has
+// entered a chunk of the same call.
 TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
     const Context context(3);
     const anira_test::RealtimeEngine engine;
@@ -1894,14 +1897,14 @@ TEST(AbiExecution, TheHybridRunIsRealtimeSafeUpToItsWait) {
     std::vector<float> block(four_hops->m_max, 0.25F);
     const std::array<float*, 1> planes{block.data()};
     const anira_tensor io = anira_test::planar_f32(planes.data(), 1, block.size());
-    const uint64_t served = anira::scheduler::InferenceThread::num_tickets_served();
+    const uint64_t served = anira::scheduler::InferenceThread::num_offers_served();
     engine.arm_own_wait();
     size_t delivered = 0;
     EXPECT_FALSE(
         ANIRA_FAILED(anira_handler_process(handler.m_handler, &io, 0, &io, 0, &delivered)));
     EXPECT_EQ(engine.m_own_timeouts.load(), 0) << "no inference thread entered the call's chunk";
-    EXPECT_GT(anira::scheduler::InferenceThread::num_tickets_served(), served)
-        << "an inference thread served a ticket of the driver thread's call";
+    EXPECT_GT(anira::scheduler::InferenceThread::num_offers_served(), served)
+        << "an inference thread served an offer of the driver thread's call";
 }
 
 // ---- failures --------------------------------------------------------------------------------
