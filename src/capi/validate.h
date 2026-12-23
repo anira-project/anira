@@ -61,8 +61,8 @@ struct DerivedSpec {
     int64_t m_overlap = 0;
     bool m_window_derived = false;
     /// The spec's window quantum on a tensor with a window: the legal windows are its multiples
-    /// inside [m_window_min, m_window_max] (0 and 1 declare none); check_spec refused a window
-    /// that holds none.
+    /// inside [m_window_min, m_window_max]; 0 for none, a declared 1 included (the one spelling
+    /// every reader compares); check_spec refused a window that holds no multiple.
     int64_t m_window_quantum = 0;
     int64_t m_window_used = 0;  ///< Streamed only: the window, a flexible one pinned from the
                                 ///< anchor hop (pin_anchor_hop); 0 until pinned, and on a Buffer

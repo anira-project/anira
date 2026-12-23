@@ -1277,6 +1277,18 @@ TEST(AbiValidate, AWindowAHardContractPinsOffTheQuantumsGridIsRefused) {
     outcome = derive(overlapped, host_blocks(512));
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message, "is pinned to 544 by the anchor hop");
+
+    // An output's pinned window, as an input's.
+    ModelConfig output_side;
+    output_side.add_model_path(k_custom, "model.custom");
+    output_side.input(flexible("in", 1));
+    output_side.output(flexible("out", 1).window_quantum(48));
+    EXPECT_EQ(derive(output_side, host_blocks(480)).m_status, ANIRA_OK);
+    outcome = derive(output_side, host_blocks(500));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'out': window [1, unbounded] is pinned to 500 by the anchor hop, no "
+                    "multiple of its window_quantum 48");
 }
 
 // ANIRA_DATA_DEPENDENT (D4): an extent the model decides, on one axis of a Buffer output, any
@@ -1393,6 +1405,22 @@ TEST(AbiValidate, TheAnchorMayBeABufferTensorWithoutAHardContract) {
     outcome = derive_structural(image);
     ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
     EXPECT_FALSE(outcome.m_derived.m_has_anchor);
+    // Without an anchor a time ratio has nothing to be stated against.
+    ModelConfig unanchored_ratio;
+    unanchored_ratio.add_model_path(k_custom, "model.custom");
+    unanchored_ratio.input(
+        TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 8));
+    unanchored_ratio.output(buffer_spec("sequence", ANIRA_DYNAMIC).time_ratio(2, 1));
+    outcome = derive_structural(unanchored_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'sequence': a time ratio is stated against the anchor, and the model "
+                    "has none");
+    unanchored_ratio.anchor("sequence");
+    outcome = derive_structural(unanchored_ratio);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG)
+        << "named, it is the anchor, whose ratio is 1:1";
+    expect_contains(outcome.m_message, "the anchor's time ratio is 1:1 by definition");
 
     // A named Buffer anchor beside a stream: the structural pass takes it, a Hard contract does
     // not; a Buffer without a Time axis, or with a data-dependent one, is never the anchor.
@@ -1470,6 +1498,38 @@ TEST(AbiValidate, TheFormRuleComparesTheQuantumAndTheAnchor) {
     expect_contains(
         refused.m_message,
         "variants[1]: input slot 0 'in': the window quantum is 64, but 0 in variants[0]");
+
+    // An image-to-sequence model has no anchor by default; one variant naming its Buffer output
+    // the anchor is of another form than one that does not.
+    const auto sequence_model = [](bool anchored) {
+        ModelConfig model;
+        model.add_model_path(k_custom, "model.custom");
+        model.input(
+            TensorSpec("frame", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER).axis(0, ANIRA_AXIS_HEIGHT, 8));
+        model.output(buffer_spec("sequence", 64));
+        if (anchored) { model.anchor("sequence"); }
+        return model;
+    };
+    const ModelConfig unanchored = sequence_model(false);
+    const ModelConfig anchored = sequence_model(true);
+    const Outcome without = derive_structural(unanchored);
+    const Outcome with = derive_structural(anchored);
+    ASSERT_EQ(without.m_status, ANIRA_OK) << without.m_message;
+    ASSERT_EQ(with.m_status, ANIRA_OK) << with.m_message;
+    EXPECT_FALSE(without.m_derived.m_has_anchor);
+    EXPECT_TRUE(with.m_derived.m_has_anchor);
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(classified(&err,
+                         [&] {
+                             anira::capi::check_same_form(*unanchored.native(),
+                                                          without.m_derived,
+                                                          *anchored.native(),
+                                                          with.m_derived,
+                                                          1);
+                         }),
+              ANIRA_ERROR_CONFIG);
+    expect_contains(err.message,
+                    "variants[1]: the anchor is output slot 0 'sequence', but none in variants[0]");
 }
 
 TEST(AbiValidate, LatencyIsAnOutputProperty) {
@@ -1557,7 +1617,7 @@ TEST(AbiValidate, AnchorRules) {
     not_streamed.anchor("gain");
     outcome = derive(not_streamed);
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
-    expect_contains(outcome.m_message, "anchor 'gain' is Static");
+    expect_contains(outcome.m_message, "anchor 'gain' is a Static tensor");
 
     ModelConfig ratio;
     ratio.add_model_path(k_custom, "model.custom");

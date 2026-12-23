@@ -125,6 +125,15 @@ bool holds_a_multiple(int64_t window_min, int64_t window_max, int64_t quantum) {
     return window_max / quantum >= first;
 }
 
+// A tensor that has no window, as a refusal of its window, quantum, time ratio or anchor names
+// it: a Static or State tensor by its role, a Buffer tensor by what it lacks (a Time axis, or one
+// the job sets rather than the model).
+std::string windowless(anira_role role, bool has_time_axis) {
+    if (role != ANIRA_ROLE_BUFFER) { return std::string("a ") + role_word(role) + " tensor"; }
+    return has_time_axis ? "a Buffer output whose Time axis is data-dependent"
+                         : "a Buffer tensor without a Time axis";
+}
+
 // A window as a message names it: "window 512", "window [1, unbounded]".
 std::string window_text(int64_t window_min, int64_t window_max) {
     if (window_min == window_max) { return "window " + std::to_string(window_min); }
@@ -138,7 +147,6 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
     if (spec.m_ndim == 0) { config_error(where + "no axis was set"); }
     const bool streamed = spec.m_role == ANIRA_ROLE_STREAMED;
     const bool buffer = spec.m_role == ANIRA_ROLE_BUFFER;
-    const char* role = role_word(spec.m_role);
 
     std::optional<size_t> time_axis;
     std::optional<size_t> channel_axis;
@@ -219,22 +227,19 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
     const bool time_is_data_dependent =
         time_axis.has_value() && data_dependent.has_value() && *time_axis == *data_dependent;
     const bool windowed = streamed || (buffer && time_axis.has_value() && !time_is_data_dependent);
-    std::string unwindowed = std::string("a ") + role + " tensor";
-    if (buffer) {
-        unwindowed = time_axis.has_value() ? "a Buffer output whose Time axis is data-dependent"
-                                           : "a Buffer tensor without a Time axis";
-    }
+    const std::string unwindowed = windowless(spec.m_role, time_axis.has_value());
 
     if (windowed) {
+        // One object has no previous window, declared or derived.
+        if (buffer && spec.m_overlap != 0) {
+            config_error(where + "overlap " + std::to_string(spec.m_overlap) +
+                         " on a Buffer tensor, whose overlap is 0: one inference takes the whole "
+                         "tensor and has no previous window");
+        }
         if (!spec.window_declared()) {
             // An omitted window is derived from the Time axis: its fixed extent is the window,
             // a dynamic one makes it flexible ([1, unbounded]), for a Streamed tensor pinned with
             // the anchor hop (pin_anchor_hop).
-            if (buffer && spec.m_overlap != 0) {
-                config_error(where + "overlap " + std::to_string(spec.m_overlap) +
-                             " on a Buffer tensor, whose overlap is 0: one inference takes the "
-                             "whole tensor and has no previous window");
-            }
             if (spec.m_overlap != 0) {
                 config_error(where + "overlap " + std::to_string(spec.m_overlap) +
                              " without a window: declare the window it belongs to "
@@ -253,11 +258,6 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
                 config_error(where + "window_max " + std::to_string(spec.m_window_max) +
                              " is below window_min " + std::to_string(spec.m_window_min));
             }
-            if (buffer && spec.m_overlap != 0) {
-                config_error(where + "overlap " + std::to_string(spec.m_overlap) +
-                             " on a Buffer tensor, whose overlap is 0: one inference takes the "
-                             "whole tensor and has no previous window");
-            }
             if (spec.m_overlap >= spec.m_window_min) {
                 config_error(where + "overlap " + std::to_string(spec.m_overlap) +
                              " must be below window_min " + std::to_string(spec.m_window_min));
@@ -267,10 +267,11 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
             out.m_overlap = spec.m_overlap;
         }
         // The legal windows are the multiples of the quantum inside the window, declared or
-        // derived; the ends need not be multiples. 0 and 1 declare none.
-        out.m_window_quantum = spec.m_window_quantum;
-        if (spec.m_window_quantum > 1 &&
-            !holds_a_multiple(out.m_window_min, out.m_window_max, spec.m_window_quantum)) {
+        // derived; the ends need not be multiples. 0 and 1 declare none, which the derivation
+        // keeps as 0, its one spelling.
+        out.m_window_quantum = spec.m_window_quantum > 1 ? spec.m_window_quantum : 0;
+        if (out.m_window_quantum != 0 &&
+            !holds_a_multiple(out.m_window_min, out.m_window_max, out.m_window_quantum)) {
             config_error(where + window_text(out.m_window_min, out.m_window_max) +
                          (out.m_window_derived ? " (derived from the Time extent)" : "") +
                          " holds no multiple of its window_quantum " +
@@ -544,7 +545,7 @@ bool buffer_with_job_time(const anira_tensor_spec& spec, const DerivedSpec& deri
 // Async's: a Streamed tensor or a Buffer tensor whose Time axis the job sets, and a model with
 // neither (an image model) has no anchor. The default: the first Streamed input, else the first
 // Streamed output (a generator), else the first such Buffer input.
-void resolve_anchor(const anira_model_config& model, bool hard, Derived& out) {
+void resolve_anchor(const anira_model_config& model, const HardContract* hard, Derived& out) {
     const auto derived_of = [&](bool is_input, size_t index) -> const DerivedSpec& {
         return is_input ? out.m_inputs[index] : out.m_outputs[index];
     };
@@ -555,7 +556,7 @@ void resolve_anchor(const anira_model_config& model, bool hard, Derived& out) {
     for (const anira_tensor_spec& spec : model.m_outputs) {
         any_streamed = any_streamed || spec.m_role == ANIRA_ROLE_STREAMED;
     }
-    if (hard && !any_streamed) {
+    if (hard != nullptr && !any_streamed) {
         config_error(
             "no Streamed tensor: a Hard contract's reference stream needs one on either side (a "
             "model without one runs under an Async contract)");
@@ -584,9 +585,20 @@ void resolve_anchor(const anira_model_config& model, bool hard, Derived& out) {
                 return;
             }
         }
+        // No anchor: a time ratio has nothing to be stated against.
         out.m_has_anchor = false;
         out.m_anchor_is_input = true;
         out.m_anchor_index = 0;
+        for (const std::vector<anira_tensor_spec>* side : {&model.m_inputs, &model.m_outputs}) {
+            for (const anira_tensor_spec& spec : *side) {
+                if (spec.m_ratio_num != 0 || spec.m_ratio_den != 0) {
+                    config_error(at(spec) +
+                                 "a time ratio is stated against the anchor, and the model has "
+                                 "none (no Streamed tensor, no Buffer input with a Time axis): "
+                                 "name a Buffer tensor with a Time axis as the anchor");
+                }
+            }
+        }
         return;
     }
     bool is_input = true;
@@ -595,17 +607,13 @@ void resolve_anchor(const anira_model_config& model, bool hard, Derived& out) {
     if (spec == nullptr) { config_error("anchor '" + model.m_anchor + "' names no tensor"); }
     const bool buffer_anchor = buffer_with_job_time(*spec, derived_of(is_input, index));
     if (spec->m_role != ANIRA_ROLE_STREAMED && !buffer_anchor) {
-        std::string what = role_word(spec->m_role);
-        if (spec->m_role == ANIRA_ROLE_BUFFER) {
-            what = derived_of(is_input, index).m_time_axis.has_value()
-                       ? "a Buffer output whose Time axis is data-dependent"
-                       : "a Buffer tensor without a Time axis";
-        }
+        const std::string what =
+            windowless(spec->m_role, derived_of(is_input, index).m_time_axis.has_value());
         config_error("anchor '" + model.m_anchor + "' is " + what +
                      "; the anchor is a Streamed tensor, or under an Async contract a Buffer "
                      "tensor whose Time axis the job sets");
     }
-    if (hard && buffer_anchor) {
+    if (hard != nullptr && buffer_anchor) {
         config_error("anchor '" + model.m_anchor +
                      "' is a Buffer tensor; under a Hard contract the anchor is a Streamed tensor "
                      "(a Buffer anchor runs under an Async contract)");
@@ -809,8 +817,8 @@ void check_pinned_windows(const anira_model_config& model, const Derived& out) {
                                const std::vector<DerivedSpec>& side) {
         for (size_t i = 0; i < specs.size(); ++i) {
             const DerivedSpec& derived = side[i];
-            const int64_t quantum = derived.m_window_quantum;
-            if (specs[i].m_role != ANIRA_ROLE_STREAMED || quantum <= 1 ||
+            const int64_t quantum = derived.m_window_quantum;  // 0: none
+            if (specs[i].m_role != ANIRA_ROLE_STREAMED || quantum == 0 ||
                 derived.m_window_used % quantum == 0) {
                 continue;
             }
@@ -1182,7 +1190,7 @@ void validate(const anira_model_config& model,
     for (size_t i = 0; i < model.m_outputs.size(); ++i) {
         check_spec(model.m_outputs[i], false, out.m_outputs[i]);
     }
-    resolve_anchor(model, hard != nullptr, out);
+    resolve_anchor(model, hard, out);
     pin_anchor_hop(model, hard, out);
     // Without a contract the pinned windows are provisional (the smallest anchor hop): only a Hard
     // contract's are the windows its stream runs at.
@@ -1314,9 +1322,8 @@ void check_same_side(const std::vector<anira_tensor_spec>& first_specs,
                     std::to_string(derived.m_overlap),
                     std::to_string(first_derived.m_overlap));
         }
-        // The legal windows are the multiples of the quantum: 0 and 1 declare the same (none).
-        if (std::max<int64_t>(derived.m_window_quantum, 1) !=
-            std::max<int64_t>(first_derived.m_window_quantum, 1)) {
+        // The legal windows are the multiples of the quantum (none is 0, a declared 1 too).
+        if (derived.m_window_quantum != first_derived.m_window_quantum) {
             differs("window quantum",
                     std::to_string(derived.m_window_quantum),
                     std::to_string(first_derived.m_window_quantum));
