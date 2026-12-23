@@ -676,6 +676,12 @@ int64_t inverse_mod(int64_t a, int64_t m) {
     return old_s < 0 ? old_s + m : old_s % m;
 }
 
+// The x in [0, m) with divisor * x = value modulo m, for 0 <= value < m and gcd(divisor, m) = 1:
+// the one solve of a linear congruence the anchor hops make (a quantum's residue, two grids met).
+int64_t divide_mod(int64_t value, int64_t divisor, int64_t m) {
+    return mul_mod(value, inverse_mod(divisor % m, m), m);
+}
+
 // The anchor hops a set of tensors allows: every hop T in [m_low, m_high] with
 // T mod m_period == m_offset, 0 <= m_offset < m_period. The period is the joint grid of the time
 // ratios' denominators and of the window quanta, the offset what the quanta and the overlaps add.
@@ -716,25 +722,33 @@ std::string hops_text(const HopRange& range) {
            (range.m_high == k_open ? std::string("unbounded") : std::to_string(range.m_high)) + "]";
 }
 
-// The anchor hops of both ranges, the two grids met by the Chinese remainder theorem; m_period 0
-// when no hop lies on both grids, and the subject's overflow refusal when their joint period
-// passes int64_t.
-HopRange merge(const HopRange& a, const HopRange& b, const anira_tensor_spec& spec) {
-    HopRange merged{.m_low = std::max(a.m_low, b.m_low), .m_high = std::min(a.m_high, b.m_high)};
+// The anchor hops both ranges allow (their meet), the two grids met by the Chinese remainder
+// theorem; m_period 0 when no hop lies on both grids, and the subject's overflow refusal when
+// their joint period passes int64_t.
+HopRange meet(const HopRange& a, const HopRange& b, const anira_tensor_spec& spec) {
+    HopRange both{.m_low = std::max(a.m_low, b.m_low), .m_high = std::min(a.m_high, b.m_high)};
     const int64_t common = std::gcd(a.m_period, b.m_period);
     if ((b.m_offset - a.m_offset) % common != 0) {
-        merged.m_period = 0;
-        return merged;
+        both.m_period = 0;
+        return both;
     }
     // T = a.offset + a.period * t, with a.period * t = b.offset - a.offset modulo b.period.
     const int64_t reduced = b.m_period / common;
     int64_t difference = ((b.m_offset - a.m_offset) / common) % reduced;
     if (difference < 0) { difference += reduced; }
-    const int64_t t =
-        mul_mod(difference, inverse_mod((a.m_period / common) % reduced, reduced), reduced);
-    merged.m_period = product(a.m_period, reduced, spec);
-    merged.m_offset = a.m_offset + (a.m_period * t);  // below a.period * reduced: no overflow
-    return merged;
+    const int64_t t = divide_mod(difference, a.m_period / common, reduced);
+    both.m_period = product(a.m_period, reduced, spec);
+    both.m_offset = a.m_offset + (a.m_period * t);  // below a.period * reduced: no overflow
+    return both;
+}
+
+// The legal anchor hops a model allows as a refusal or a record names them: "only 256",
+// "192 to 236", "2048 to unbounded in steps of 2048".
+std::string anchor_hops_text(const AnchorHops& hops) {
+    if (!hops.varies()) { return "only " + std::to_string(hops.m_first); }
+    return std::to_string(hops.m_first) + " to " +
+           (hops.m_last == k_open ? std::string("unbounded") : std::to_string(hops.m_last)) +
+           (hops.m_step == 1 ? std::string() : " in steps of " + std::to_string(hops.m_step));
 }
 
 // One tensor whose hop follows the anchor hop T: it advances T * num / den elements per inference
@@ -801,8 +815,7 @@ void resolve_anchor_hops(const anira_model_config& model, Derived& out) {
                 const int64_t modulus = quantum / common;
                 int64_t wanted = (resolved.m_overlap / common) % modulus;  // u * num' = -overlap'
                 wanted = wanted == 0 ? 0 : modulus - wanted;
-                const int64_t u =
-                    mul_mod(wanted, inverse_mod((need.m_num / common) % modulus, modulus), modulus);
+                const int64_t u = divide_mod(wanted, need.m_num / common, modulus);
                 need.m_range.m_period = product(need.m_den, modulus, spec);
                 need.m_range.m_offset = need.m_den * u;  // below den * modulus: no overflow
             }
@@ -835,8 +848,8 @@ void resolve_anchor_hops(const anira_model_config& model, Derived& out) {
                          " no whole anchor hop");
         }
 
-        const HopRange merged = merge(range, need.m_range, spec);
-        if (merged.m_period == 0 || first_hop(merged) == 0) {
+        const HopRange both = meet(range, need.m_range, spec);
+        if (both.m_period == 0 || first_hop(both) == 0) {
             std::string names;
             for (const std::string& name : folded) {
                 names += (names.empty() ? "'" : ", '") + name + "'";
@@ -851,7 +864,7 @@ void resolve_anchor_hops(const anira_model_config& model, Derived& out) {
                               : std::string(one ? " allows" : " allow") + " an anchor hop " +
                                     hops_text(range)));
         }
-        range = merged;
+        range = both;
         folded.push_back(spec.m_name);
         needs.push_back(need);
     };
@@ -905,15 +918,11 @@ void check_own_hops(const anira_model_config& model, const Derived& out) {
         for (size_t i = 0; i < specs.size(); ++i) {
             const DerivedSpec& derived = side[i];
             if (specs[i].m_role != ANIRA_ROLE_STREAMED || derived.m_follow_den != 0) { continue; }
-            const HopRange legal{.m_period = std::max<int64_t>(hops.m_step, 1),
-                                 .m_offset = hops.m_first % std::max<int64_t>(hops.m_step, 1),
-                                 .m_low = hops.m_first,
-                                 .m_high = hops.m_last};
             config_error(at(specs[i]) + window_text(derived.m_window_min, derived.m_window_max) +
                          " without a time ratio keeps a hop of its own, but each call runs an "
-                         "anchor hop of its own, " +
-                         hops_text(legal) +
-                         ", which a hop of its own does not follow: declare its time ratio, or a "
+                         "anchor hop of its own (" +
+                         anchor_hops_text(hops) +
+                         "), which a hop of its own does not follow: declare its time ratio, or a "
                          "fixed window on the anchor");
         }
     };
@@ -1237,7 +1246,13 @@ std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
 
 int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept {
     if (derived.m_follow_den <= 0) { return derived.m_window_used; }
-    return (anchor_hop / derived.m_follow_den * derived.m_follow_num) + derived.m_overlap;
+    // Saturated where it passes int64_t (a ratio's numerator over an unbounded window): no load
+    // takes such a template.
+    const int64_t steps = anchor_hop / derived.m_follow_den;
+    if (derived.m_follow_num != 0 && steps > (k_open - derived.m_overlap) / derived.m_follow_num) {
+        return k_open;
+    }
+    return (steps * derived.m_follow_num) + derived.m_overlap;
 }
 
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept {
@@ -1262,9 +1277,15 @@ std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& mo
         const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
         const std::vector<DerivedSpec>& side = is_input ? derived.m_inputs : derived.m_outputs;
         for (size_t slot = 0; slot < specs.size() && slot < side.size(); ++slot) {
-            if (specs[slot].m_role == ANIRA_ROLE_STREAMED &&
-                side[slot].m_window_min != side[slot].m_window_max) {
-                return FlexibleWindow{.m_is_input = is_input, .m_slot = slot};
+            const anira_tensor_spec& spec = specs[slot];
+            const std::optional<size_t> time = side[slot].m_time_axis;
+            if (spec.m_role == ANIRA_ROLE_STREAMED &&
+                side[slot].m_window_min != side[slot].m_window_max && time.has_value() &&
+                *time < spec.m_ndim && spec.m_axes[*time].m_extent == ANIRA_DYNAMIC) {
+                return FlexibleWindow{.m_is_input = is_input,
+                                      .m_slot = slot,
+                                      .m_spec = &spec,
+                                      .m_derived = &side[slot]};
             }
         }
     }
@@ -1518,19 +1539,11 @@ void check_same_form(const anira_model_config& first,
     }
     // The anchor hops a call may run (D31), which the windows and the time ratios give together.
     if (other_derived.m_anchor_hops != first_derived.m_anchor_hops) {
-        const auto hops_of = [](const AnchorHops& hops) {
-            if (!hops.varies()) { return "only " + std::to_string(hops.m_first); }
-            return std::to_string(hops.m_first) + " to " +
-                   (hops.m_last == k_open ? std::string("unbounded")
-                                          : std::to_string(hops.m_last)) +
-                   (hops.m_step == 1 ? std::string()
-                                     : " in steps of " + std::to_string(hops.m_step));
-        };
         form_error(variant,
                    {},
                    "range of anchor hops",
-                   hops_of(other_derived.m_anchor_hops),
-                   hops_of(first_derived.m_anchor_hops));
+                   anchor_hops_text(other_derived.m_anchor_hops),
+                   anchor_hops_text(first_derived.m_anchor_hops));
     }
     // The State pairs, in the order of the State inputs, which the equal roles make the same
     // slots on both sides: the output each one is fed from.
@@ -1573,6 +1586,14 @@ void check_same_form(const anira_model_config& first,
                    instances_text(other.m_max_instances),
                    instances_text(first.m_max_instances));
     }
+}
+
+std::string flexible_window_text(const FlexibleWindow& flexible) {
+    const DerivedSpec& derived = *flexible.m_derived;
+    return slot_text(flexible.m_is_input, flexible.m_slot, flexible.m_spec->m_name) +
+           " declares the flexible " + window_text(derived.m_window_min, derived.m_window_max) +
+           (derived.m_window_derived ? " (derived: its Time axis is dynamic)" : "") +
+           ", the promise that the model runs any legal length per call";
 }
 
 Derived form_of(const Derived& derived) {

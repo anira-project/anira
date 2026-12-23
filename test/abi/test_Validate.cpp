@@ -573,8 +573,8 @@ TEST(AbiValidate, AFixedWindowOfItsOwnHopNeedsAFixedAnchorHop) {
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
     expect_contains(outcome.m_message,
                     "tensor 'out': window 512 without a time ratio keeps a hop of its own, but "
-                    "each call runs an anchor hop of its own, in [192, 236], which a hop of its "
-                    "own does not follow: declare its time ratio, or a fixed window on the anchor");
+                    "each call runs an anchor hop of its own (192 to 236), which a hop of its own "
+                    "does not follow: declare its time ratio, or a fixed window on the anchor");
     outcome = derive_structural(model);
     ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
     EXPECT_EQ(hops(outcome.m_derived.m_inputs), (std::vector<size_t>{192}));
@@ -1399,6 +1399,20 @@ TEST(AbiValidate, TheWindowQuantaArePartOfTheAnchorHops) {
     expect_contains(outcome.m_message,
                     "tensor 'out': time ratio 1/1 and window 100 need an anchor hop of 100, but "
                     "tensor 'in' allows an anchor hop that is a multiple of 64 in [1, unbounded]");
+
+    // Two grids that never meet: the input's windows are even hops, the output's (an overlap of
+    // 1 on a quantum of 2) odd ones.
+    ModelConfig apart;
+    apart.add_model_path(k_custom, "model.custom");
+    apart.input(flexible("in", 1).window_quantum(2));
+    apart.output(flexible("out", 2, ANIRA_UNBOUNDED, 1).window_quantum(2));
+    outcome = derive_structural(apart);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_CONFIG);
+    expect_contains(outcome.m_message,
+                    "tensor 'out': time ratio 1/1 (a flexible window's default) and window [2, "
+                    "unbounded] on window_quantum 2 with overlap 1 need an anchor hop that is 1 "
+                    "plus a multiple of 2 in [1, unbounded], but tensor 'in' allows an anchor hop "
+                    "that is a multiple of 2 in [1, unbounded]");
 
     // A ratio, an overlap and a quantum that no hop satisfies: the windows 2 T + 1 are odd.
     ModelConfig odd;

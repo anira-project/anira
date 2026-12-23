@@ -256,14 +256,22 @@ struct CallAnchorHops {
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept;
 
 /// A Streamed tensor of a model whose window is flexible (window_min below window_max, declared
-/// or derived from a dynamic Time axis): the promise that the model runs any legal length per
-/// call (D31). The first one, inputs before outputs, or none.
+/// or derived, on a dynamic Time axis): the promise that the model runs any legal length per
+/// call (D31). The first one, inputs before outputs, or none. The pointers point into the model
+/// and the derivation it was found in.
 struct FlexibleWindow {
     bool m_is_input = true;
     size_t m_slot = 0;
+    const anira_tensor_spec* m_spec = nullptr;
+    const DerivedSpec* m_derived = nullptr;
 };
 std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& model,
                                                     const Derived& derived);
+
+/// A flexible window as a refusal names it: "input slot 0 'in' declares the flexible window
+/// [1, unbounded] (derived: its Time axis is dynamic), the promise that the model runs any legal
+/// length per call".
+std::string flexible_window_text(const FlexibleWindow& flexible);
 
 /// The lower-case engine name of the JSON vocabulary, or the custom id.
 /// The row's engine in a message (words.h engine_label over its two fields).
