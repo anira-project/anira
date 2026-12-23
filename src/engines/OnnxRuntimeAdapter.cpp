@@ -22,11 +22,13 @@
 #include <onnxruntime_c_api.h>
 #include <onnxruntime_cxx_api.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -344,12 +346,16 @@ public:
     /// One inference over the context's descriptors, each at the extents it carries
     /// (call_extents: a Time extent up to the template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME):
     /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
-    /// ANIRA_ERROR_ENGINE for a failing run.
+    /// ANIRA_ERROR_ENGINE for a failing run, ANIRA_ERROR_CAPACITY for an output whose extent the
+    /// model decides past its destination's capacity (CallSlot::deliver).
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
 private:
     /// Binds every descriptor of the context and runs; throws StatusError for a descriptor
-    /// it cannot bind and Ort::Exception for a failing run.
+    /// it cannot bind and Ort::Exception for a failing run. An output whose extent the model
+    /// decides (D4) is not bound: the runtime allocates it, and its produced elements are
+    /// delivered into the descriptor's memory after the run (CallSlot::deliver), or, in the
+    /// warm-up, discarded.
     void run(const anira_engine_ctx& ctx);
 
     Ort::MemoryInfo m_memory_info;
@@ -367,6 +373,12 @@ private:
     const Model* m_record = nullptr;
     std::vector<Ort::Value> m_inputs;   ///< per input slot, created over the descriptor per call
     std::vector<Ort::Value> m_outputs;  ///< per output slot, likewise
+    /// Per output slot: whether the model decides its extent (the runtime allocates it), and the
+    /// call's memory of such a slot, delivered into after the run.
+    std::vector<bool> m_output_data_dependent;
+    std::vector<CallSlot::Memory> m_output_memory;
+    bool m_discarding = false;  ///< the warm-up's runs: what a data-dependent output makes is
+                                ///< dropped
 };
 
 Instance::Instance(std::shared_ptr<const SharedEnvironment> shared, const Model& model)
@@ -418,6 +430,7 @@ void Instance::bind(const Model& model,
     m_record = &model;
     m_inputs.clear();
     m_outputs.clear();
+    m_output_data_dependent.clear();
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         m_name_store.push_back(m_session->GetInputNameAllocated(inputs[slot].m_index, m_allocator));
         m_input_names.push_back(m_name_store.back().get());
@@ -430,7 +443,9 @@ void Instance::bind(const Model& model,
         m_output_names.push_back(m_name_store.back().get());
         m_output_slots.emplace_back(model.m_outputs[slot], k_engine, "output", slot);
         m_outputs.emplace_back(nullptr);
+        m_output_data_dependent.push_back(model.m_outputs[slot].data_dependent_axis().has_value());
     }
+    m_output_memory.assign(outputs.size(), CallSlot::Memory{});
 }
 
 void Instance::run(const anira_engine_ctx& ctx) {
@@ -460,7 +475,16 @@ void Instance::run(const anira_engine_ctx& ctx) {
         m_inputs[slot] = value_over(ctx.inputs[slot], m_input_slots[slot]);
     }
     for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
-        m_outputs[slot] = value_over(ctx.outputs[slot], m_output_slots[slot]);
+        if (!m_output_data_dependent[slot]) {
+            m_outputs[slot] = value_over(ctx.outputs[slot], m_output_slots[slot]);
+            continue;
+        }
+        // The runtime allocates an output whose extent the model decides (it refuses a caller
+        // buffer of another shape than the produced one): an empty value it fills.
+        m_outputs[slot] = Ort::Value{nullptr};
+        if (!m_discarding) {
+            m_output_memory[slot] = m_output_slots[slot].memory_of(ctx.outputs[slot]);
+        }
     }
     m_session->Run(Ort::RunOptions{nullptr},
                    m_input_names.data(),
@@ -469,10 +493,36 @@ void Instance::run(const anira_engine_ctx& ctx) {
                    m_output_names.data(),
                    m_outputs.data(),
                    m_outputs.size());
+    if (m_discarding) { return; }
+    // What the runtime produced on each such output, into the front of its descriptor's memory.
+    for (size_t slot = 0; slot < m_outputs.size(); ++slot) {
+        if (!m_output_data_dependent[slot]) { continue; }
+        const Ort::TensorTypeAndShapeInfo info = m_outputs[slot].GetTensorTypeAndShapeInfo();
+        const anira_dtype dtype = m_output_slots[slot].record().m_dtype;
+        if (info.GetElementType() != onnx_type_of(dtype)) {
+            throw StatusError(ANIRA_ERROR_ENGINE,
+                              std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                                  ": the runtime produced another element type than " +
+                                  capi::dtype_word(dtype));
+        }
+        // The runtime's shape of what it made (an allocation, as the output itself is).
+        const std::vector<int64_t> produced = info.GetShape();
+        m_output_slots[slot].deliver(m_output_memory[slot],
+                                     produced,
+                                     m_outputs[slot].GetTensorRawData(),
+                                     ctx.outputs[slot]);
+        count_copy_out();
+    }
 }
 
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0 || m_record == nullptr) { return; }
+    // What a data-dependent output makes in the warm-up is dropped: its scratch has no capacity.
+    m_discarding = true;
+    struct Restore {
+        bool& m_flag;
+        ~Restore() { m_flag = false; }
+    } const restore{m_discarding};
     // At the template (the largest Time extent, where the arena grows for the last time), then,
     // for a record whose calls vary in length, at the smallest (memory patterns off: #322).
     warm_up_over_scratch(*m_record,
@@ -540,6 +590,22 @@ public:
         return false;
     }
 
+    /// Every slot is bound in place (a value over the slot's memory): the provider rule of the
+    /// slot's direction (provider_edge). An output whose extent the model decides is the
+    /// exception: the runtime allocates it and the adapter copies the produced elements into the
+    /// front of the destination, COPY with the adapter's bit, beside the provider's move under
+    /// the worse class off the host path.
+    SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
+        SlotEdge edge = provider_edge(is_input);
+        if (is_input || slot >= m_output_data_dependent.size() || !m_output_data_dependent[slot]) {
+            return edge;
+        }
+        edge.m_class = (std::max)(edge.m_class, ANIRA_EDGE_COPY);
+        edge.m_moved_by |= ANIRA_MOVER_ANIRA;
+        edge.m_reason = m_data_dependent_reason.c_str();
+        return edge;
+    }
+
     std::string provider_reason() const override {
         std::string reason =
             "the ONNX Runtime of this build reports these execution providers "
@@ -577,6 +643,19 @@ protected:
                                       k_engine,
                                       "output");
         probe->bind(model, m_input_bindings, m_output_bindings);
+        m_output_data_dependent.clear();
+        for (const TensorInfo& tensor : model.m_outputs) {
+            m_output_data_dependent.push_back(tensor.data_dependent_axis().has_value());
+        }
+        // The copy's reason, and off the host path the provider's beside it (its readback).
+        m_data_dependent_reason =
+            "onnxruntime: the model decides the output's extent, so the runtime allocates it and "
+            "the adapter copies the produced elements into the front of the destination";
+        const SlotEdge device = provider_edge(false);
+        if (device.m_reason != nullptr) {
+            m_data_dependent_reason += "; ";
+            m_data_dependent_reason += device.m_reason;
+        }
         set_bindings(bindings_of(m_input_bindings, m_output_bindings));
         adopt(std::move(probe));
     }
@@ -592,6 +671,8 @@ private:
     std::shared_ptr<const SharedEnvironment> m_shared;  ///< freed with the last executor over it
     std::vector<SlotBinding> m_input_bindings;
     std::vector<SlotBinding> m_output_bindings;
+    std::vector<bool> m_output_data_dependent;  ///< per output slot: the model decides its extent
+    std::string m_data_dependent_reason;        ///< the plan row's reason of such an output
 };
 
 }  // namespace

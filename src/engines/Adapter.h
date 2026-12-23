@@ -94,8 +94,13 @@ struct TensorInfo {
     bool time_varies() const noexcept;
 
     /// The template's element count, the product of m_dims: 0 where an extent is not positive
-    /// (an unbounded or an empty one) or the product does not fit a size_t.
+    /// (an unbounded or an empty one, a data-dependent one) or the product does not fit a size_t.
     size_t template_elements() const noexcept;
+
+    /// The axis whose extent the model decides (ANIRA_DATA_DEPENDENT in m_dims, D4): an output's,
+    /// at most one; none for every other tensor. A call's extent on it is the destination's
+    /// capacity, every other extent the template's (call_extents).
+    std::optional<size_t> data_dependent_axis() const noexcept;
 
     bool operator==(const TensorInfo& other) const = default;
 };
@@ -111,7 +116,9 @@ struct TensorInfo {
 /// 0 where the call fits neither (a call of no element, another count without a Time axis, a
 /// Time extent outside the axis's range, a count the other extents do not divide) and for a
 /// template without an element count (template_elements: an extent that is not positive, or a
-/// product past a size_t).
+/// product past a size_t). A slot with a data-dependent axis (TensorInfo::data_dependent_axis)
+/// takes any call whose count the product of its other extents divides: its extent there is the
+/// capacity, every other the template's.
 size_t call_extents(const TensorInfo& slot,
                     const anira_tensor& call,
                     std::span<int64_t> dims) noexcept;
@@ -144,8 +151,23 @@ public:
     /// anira::StatusError(ANIRA_ERROR_INVALID_ARGUMENT) naming the engine, the side and slot (with
     /// the call's element count and what the slot takes: the template's extents and, for a Time
     /// axis that varies, the range of its extent); that failure path allocates, taking a call does
-    /// not. (The slot's binding to the engine's tensor is load's; this is the call's memory.)
+    /// not. (The slot's binding to the engine's tensor is load's; this is the call's memory.) A
+    /// data-dependent output's descriptor carries the engine's rank, the record's (it takes the
+    /// produced extent back, deliver), else it is refused the same way.
     Memory memory_of(const anira_tensor& call);
+
+    /// Delivers what the runtime produced on a data-dependent output (D4): `produced`, the
+    /// runtime's extents, `data` its packed elements of the record's dtype, against the call's
+    /// `memory` (memory_of). Every extent but the data-dependent axis's must be the call's, else
+    /// anira::StatusError(ANIRA_ERROR_ENGINE); past the capacity (the call's extent there) it is
+    /// anira::StatusError(ANIRA_ERROR_CAPACITY) naming the engine, the slot, the produced extent
+    /// and the capacity, and nothing is copied (nothing truncated). Else the produced elements go
+    /// into the front of the memory, the rest of it untouched, and the produced extent into
+    /// `descriptor`'s shape on that axis, where the caller reads it. Returns the bytes copied.
+    size_t deliver(const Memory& memory,
+                   std::span<const int64_t> produced,
+                   const void* data,
+                   anira_tensor& descriptor) const;
 
 private:
     const TensorInfo* m_record;
@@ -158,7 +180,8 @@ private:
 /// Zeroed scratch of `record`'s template element count and dtype in `bytes`, described by
 /// `tensor` at the template's extents (the largest Time extent), or with `at_smallest` at the
 /// smallest Time extent a call carries on it (the template's for a tensor whose Time axis does
-/// not vary, TensorInfo::time_varies): what warm_up_over_scratch runs over.
+/// not vary, TensorInfo::time_varies): what warm_up_over_scratch runs over. A data-dependent
+/// axis is described at a capacity of 1: an adapter discards what its warm-up produces there.
 void warm_up_scratch(const TensorInfo& record,
                      bool at_smallest,
                      std::vector<std::byte>& bytes,
@@ -960,8 +983,16 @@ void require_f32(const Model& model, const char* engine);
 /// its template (CallSlot, the executor's blocks and buffers), so every extent of every template
 /// must be positive. Throws anira::StatusError(ANIRA_ERROR_NOT_SUPPORTED) naming `engine` and
 /// the first slot (inputs, then outputs) with an extent that is not (an unbounded Time extent,
-/// D3's pass-through), its axis and the extent.
+/// D3's pass-through), its axis and the extent. An output's data-dependent axis is no template
+/// extent: its capacity is each call's (call_extents).
 void require_bounded(const Model& model, const char* engine);
+
+/// The rule of an engine that takes no output whose extent the model decides (D4: every
+/// built-in engine but ONNX Runtime and LibTorch, and a registered engine): throws
+/// anira::StatusError(ANIRA_ERROR_NOT_SUPPORTED) naming `engine` and the first output with a
+/// data-dependent axis (TensorInfo::data_dependent_axis), its axis. Run at load, before
+/// require_bounded.
+void require_no_data_dependent(const Model& model, const char* engine);
 
 }  // namespace anira::engine
 

@@ -439,4 +439,11 @@ TEST(AdapterExecuTorch, AStaticExportRefusesAVaryingRecordAtLoad) {
         "executorch: Module::execute");
 }
 
+// An output whose extent the model decides (D4) is refused at load, naming the engine.
+TEST(AdapterExecuTorch, ADataDependentOutputIsRefusedAtLoad) {
+    anira_test::expect_a_data_dependent_output_is_refused_at_load(ANIRA_ENGINE_EXECUTORCH,
+                                                                  "pte",
+                                                                  "executorch");
+}
+
 #endif  // USE_EXECUTORCH

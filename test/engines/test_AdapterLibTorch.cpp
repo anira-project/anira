@@ -32,6 +32,7 @@
 #include <dlfcn.h>
 #endif
 
+#include "data_dependent_models.h"
 #include "engine_test_support.h"
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
@@ -446,6 +447,16 @@ TEST(AdapterLibTorch, InitPinsOpenBlasToOneThread) {
 // output copied once (a module returns its own tensors); a call outside the range is refused.
 TEST(AdapterLibTorch, EachCallRunsAtItsOwnTimeExtentWithOneOutputCopy) {
     anira_test::expect_each_call_runs_at_its_time_extent(ANIRA_ENGINE_LIBTORCH, "pt", 1);
+}
+
+// An output whose extent the model decides (D4, #325): a NonZero module fills the front of its
+// destination's capacity and reports the produced extent; past the capacity it fails with
+// ANIRA_ERROR_CAPACITY and copies nothing. The plan row says the adapter copies.
+TEST(AdapterLibTorch, ADataDependentOutputFillsTheFrontOfItsCapacity) {
+    anira_test::expect_a_data_dependent_output_fills_the_front_of_its_capacity(
+        ANIRA_ENGINE_LIBTORCH,
+        anira_test::k_nonzero_pt.data(),
+        anira_test::k_nonzero_pt.size());
 }
 
 // A call whose output descriptor is at another legal extent than its input's fails

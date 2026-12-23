@@ -24,6 +24,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -228,6 +229,9 @@ private:
     /// dtype against the record and its element count against the descriptor's at the extents
     /// it carries; throws StatusError.
     void deliver(const c10::IValue& result, const anira_engine_ctx& ctx);
+    /// The warm-up's runs: what an output whose extent the model decides makes is dropped (its
+    /// scratch has no capacity).
+    bool m_discarding = false;
 
     torch::jit::Module m_module;
     std::optional<torch::jit::Method> m_method;
@@ -378,8 +382,28 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
         // The output at the extent its descriptor carries (its time ratio's, for a call whose
         // Time extent is not the template's).
         CallSlot& output = m_output_slots[slot];
-        const auto [data, elements, dims] = output.memory_of(ctx.outputs[slot]);
         const anira_dtype dtype = output.record().m_dtype;
+        if (output.record().data_dependent_axis().has_value()) {
+            // The model decides this output's extent: its produced elements go into the front of
+            // the destination, whose extent there is the capacity (CallSlot::deliver).
+            if (m_discarding) { continue; }
+            const CallSlot::Memory memory = output.memory_of(ctx.outputs[slot]);
+            if (tensor.scalar_type() != torch_type_of(dtype)) {
+                throw StatusError(ANIRA_ERROR_ENGINE,
+                                  std::string(k_engine) + ": output slot " + std::to_string(slot) +
+                                      ": the method returned a " +
+                                      std::string(c10::toString(tensor.scalar_type())) +
+                                      " tensor, not " + capi::dtype_word(dtype));
+            }
+            const at::Tensor packed = tensor.contiguous();
+            output.deliver(memory,
+                           std::span<const int64_t>(packed.sizes().data(), packed.sizes().size()),
+                           packed.const_data_ptr(),
+                           ctx.outputs[slot]);
+            count_copy_out();
+            continue;
+        }
+        const auto [data, elements, dims] = output.memory_of(ctx.outputs[slot]);
         if (tensor.scalar_type() != torch_type_of(dtype) ||
             std::cmp_not_equal(tensor.numel(), elements)) {
             throw StatusError(ANIRA_ERROR_ENGINE,
@@ -411,6 +435,11 @@ static_assert(ExecutorLoaded::k_creation_warm_up > 0,
 void Instance::warm_up(uint32_t iterations) {
     if (iterations == 0 || m_record == nullptr) { return; }
     const Model& model = *m_record;
+    m_discarding = true;
+    struct Restore {
+        bool& m_flag;
+        ~Restore() { m_flag = false; }
+    } const restore{m_discarding};
     // At the template (the largest Time extent), at least the graph executor's two calls, then,
     // for a record whose calls vary in length, at the smallest (#322).
     warm_up_over_scratch(
@@ -433,7 +462,13 @@ void Instance::warm_up(uint32_t iterations) {
                 // shape meet the record, at load.
                 for (size_t slot = 0; slot < m_result_of_slot.size(); ++slot) {
                     const at::Tensor tensor = result_of(result, slot);
-                    const std::vector<int64_t> sizes(tensor.sizes().begin(), tensor.sizes().end());
+                    std::vector<int64_t> sizes(tensor.sizes().begin(), tensor.sizes().end());
+                    // The extent the model decides matches the record's marker: it is dynamic.
+                    const std::optional<size_t> data_dependent =
+                        model.m_outputs[slot].data_dependent_axis();
+                    if (data_dependent.has_value() && *data_dependent < sizes.size()) {
+                        sizes[*data_dependent] = -1;
+                    }
                     EngineTensor engine_tensor;
                     engine_tensor.m_dims = sizes;
                     engine_tensor.m_dtype = dtype_of(tensor.scalar_type());
@@ -532,12 +567,20 @@ public:
         : ExecutorLoaded(std::move(engine)) {}
 
     /// The inputs are bound in place (from_blob); a method returns tensors of its own, so the
-    /// adapter copies every output into the chunk.
-    SlotEdge slot_edge(bool is_input, uint32_t /*slot*/) const noexcept override {
+    /// adapter copies every output into the chunk, an output whose extent the model decides into
+    /// the front of the destination.
+    SlotEdge slot_edge(bool is_input, uint32_t slot) const noexcept override {
         if (is_input) { return SlotEdge{}; }
+        const bool data_dependent = slot < model().m_outputs.size() &&
+                                    model().m_outputs[slot].data_dependent_axis().has_value();
         return SlotEdge{.m_class = ANIRA_EDGE_COPY,
                         .m_moved_by = ANIRA_MOVER_ANIRA,
-                        .m_reason = "libtorch: the method returns tensors of its own"};
+                        .m_reason = data_dependent
+                                        ? "libtorch: the method returns tensors of its own, and "
+                                          "the model decides this output's extent: the adapter "
+                                          "copies the produced elements into the front of the "
+                                          "destination"
+                                        : "libtorch: the method returns tensors of its own"};
     }
 
     std::string provider_reason() const override {
