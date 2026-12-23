@@ -770,6 +770,52 @@ TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
     }
 }
 
+// A reset while chunks of the stream before it are still in flight: their structs keep the time
+// stamps the new stream numbers its own chunks with, and a drop of the new stream owes its fills
+// to the new stream's youngest chunk, never to a stale struct of the same stamp (whose fills its
+// reclaim would lose, the output then short of them for good). With the engine held, calls of 256
+// (one window each) fill all structs but two; a reset; the new stream's chunks take the two, and
+// the next call finds none and drops its hops. Once the engine runs, every output sample after
+// the reset is the stream at its latency or a fill, never a shifted one, and back at its latency.
+TEST(AbiCallWindows, ADropAfterAResetOwesItsFillsToTheNewStream) {
+    const Legal legal{.m_first = 64, .m_step = 1, .m_last = 256};
+    anira_custom_engine* engine = make_engine(Body::GatedPassThrough);
+    {
+        Rig rig(custom_flexible_model(legal, 256), custom_row(), engine);
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(
+            range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+        anira_handler* h = rig.m_handler.m_handler;
+        const size_t structs = h->m_manager->session().m_struct_pool.size();
+        ASSERT_GE(structs, 4U) << "two stale structs below the new stream's two";
+        constexpr size_t k_block = 256;
+        const size_t reset_at = (structs - 2) * k_block;
+        std::vector<float> output;
+        {
+            const GateHeld held;
+            static_cast<void>(
+                stream_missing(h, std::vector<size_t>(structs - 2, k_block), 0, false));
+            anira_handler_reset(h);
+            output = stream_missing(h, std::vector<size_t>(3, k_block), reset_at, false);
+            EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_CAPACITY) << "the third call dropped";
+        }
+        const std::vector<float> after =
+            stream(h, std::vector<size_t>(16, k_block), true, 1, reset_at + (3 * k_block));
+        output.insert(output.end(), after.begin(), after.end());
+        const size_t latency = anira_handler_get_latency(h, 0);
+        for (size_t n = 0; n < output.size(); ++n) {
+            const float exact = n < latency ? 0.0F : input_sample(reset_at + n - latency);
+            ASSERT_TRUE(output[n] == exact || output[n] == 0.0F)
+                << "output sample " << n << " after the reset is " << output[n] << ", the stream "
+                << exact;
+        }
+        for (size_t n = output.size() - (size_t{4} * k_block); n < output.size(); ++n) {
+            ASSERT_EQ(output[n], input_sample(reset_at + n - latency))
+                << "output sample " << n << " after the reset: back at the latency";
+        }
+    }
+    anira_custom_engine_destroy(engine);
+}
+
 namespace {
 
 /// The windows each call of `blocks` runs, by the rule (walk_windows), per call.

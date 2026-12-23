@@ -504,11 +504,15 @@ int64_t HardStream::next_anchor_hop() const {
 
 void HardStream::owe_fills(size_t hops) {
     // The youngest chunk not yet collected is the newest timestamp (pre_process inserts at the
-    // front); every struct that holds one is of the current generation (a reset clears the
-    // list).
+    // front), held by a struct of the current generation: a reset clears the list and the new
+    // stream numbers its chunks afresh, while a struct of the stream before it, still in flight
+    // and not yet reclaimed, keeps its own stamp, which may be the same (reclaim_stale_structs
+    // would drop fills credited to it).
     if (!m_time_stamps.empty()) {
+        const uint64_t generation = m_session.m_generation.load(std::memory_order::relaxed);
         for (const auto& chunk : m_session.m_struct_pool) {
             if (!chunk->m_free.load(std::memory_order::relaxed) &&
+                chunk->m_dispatch_generation == generation &&
                 chunk->m_time_stamp == m_time_stamps.front()) {
                 chunk->m_fills_after += hops;
                 return;
