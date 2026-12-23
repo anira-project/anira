@@ -793,6 +793,8 @@ public:
         }
         return out;
     }
+    /// The window quantum as set (TensorSpec::window_quantum); 0, none, until then.
+    int64_t window_quantum() const noexcept { return anira_tensor_spec_window_quantum(m_spec); }
     TimeRatio time_ratio() const noexcept {
         TimeRatio out;
         if (anira_tensor_spec_time_ratio(m_spec, &out.num, &out.den) != ANIRA_OK) { return {}; }
@@ -813,8 +815,9 @@ private:
 
 /**
  * @brief One input or output of the model: your canonical name, the data type, the role, the
- * tagged axes in the model's memory order, and, for a streamed tensor, the window and overlap
- * it is consumed with. Move-only; copied into a ModelConfig by input()/output().
+ * tagged axes in the model's memory order, and, for a Streamed tensor or a Buffer tensor with a
+ * Time axis, the window one inference accepts, its quantum and the overlap. Move-only; copied
+ * into a ModelConfig by input()/output().
  */
 class TensorSpec {
 public:
@@ -838,19 +841,33 @@ public:
         return *this;
     }
 
-    /// Axis i (model memory order) with its tag and extent (ANIRA_DYNAMIC on a streamed
-    /// Time axis). @throws Error{ANIRA_ERROR_INVALID_ARGUMENT}
+    /// Axis i (model memory order) with its tag and extent: ANIRA_DYNAMIC on the Time axis of a
+    /// Streamed or Buffer spec (set by the job), ANIRA_DATA_DEPENDENT on one axis of a Buffer
+    /// output (decided by the model). @throws Error{ANIRA_ERROR_INVALID_ARGUMENT}
     TensorSpec& axis(uint32_t i, AxisTag tag, int64_t extent) {
         detail::check(anira_tensor_spec_set_axis(m_spec, i, tag, extent),
                       "anira_tensor_spec_set_axis");
         return *this;
     }
-    /// Streamed only: elements along the Time axis per inference and the overlap kept. Optional:
-    /// without it the window is derived at validation (the fixed Time extent, or a flexible
-    /// window pinned to the anchor hop on a dynamic Time axis); an overlap needs a window.
+    /// Streamed, or Buffer with a Time axis: the Time extents one inference accepts, and the
+    /// overlap kept (a Buffer's is 0). Beyond window_max a Streamed job is cut into windows, a
+    /// Buffer job refused. Optional: without it the window is derived at validation (the fixed
+    /// Time extent, or [1, ANIRA_UNBOUNDED] on a dynamic Time axis, which a Hard contract pins
+    /// to the anchor hop for a Streamed tensor); an overlap needs a window.
     TensorSpec& window(int64_t window_min, int64_t window_max, int64_t overlap) {
         detail::check(anira_tensor_spec_set_window(m_spec, window_min, window_max, overlap),
                       "anira_tensor_spec_set_window");
+        return *this;
+    }
+    /// Streamed, or Buffer with a Time axis: the legal windows are the multiples of `quantum`
+    /// inside the window, its ends need not be (anira_tensor_spec_set_window_quantum); 0, the
+    /// default, declares none. A window without a multiple, and a quantum on a tensor without a
+    /// window, are ANIRA_ERROR_CONFIG when the model is validated; so, in this pre-release, is a
+    /// window a Hard contract pins off the grid. @throws Error{ANIRA_ERROR_INVALID_ARGUMENT} for
+    /// a negative quantum.
+    TensorSpec& window_quantum(int64_t quantum) {
+        detail::check(anira_tensor_spec_set_window_quantum(m_spec, quantum),
+                      "anira_tensor_spec_set_window_quantum");
         return *this;
     }
     /// Time advance against the anchor: num elements per den anchor elements.
@@ -1954,7 +1971,10 @@ public:
                       "anira_model_config_set_max_instances");
         return *this;
     }
-    /// The streamed tensor that is the model's clock, by canonical name; empty = default.
+    /// The tensor whose Time axis is the model's clock, by canonical name; empty = default (the
+    /// first Streamed input, else output, else the first Buffer input with a Time axis). A
+    /// Streamed tensor, or under an Async contract a Buffer tensor with a Time axis
+    /// (anira_model_config_set_anchor).
     ModelConfig& anchor(std::string_view canonical) {
         const std::string name(canonical);
         detail::check(
