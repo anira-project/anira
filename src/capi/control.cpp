@@ -315,7 +315,7 @@ void publish_latencies(anira_handler& handler) noexcept {
 
 // The host-block rule of prepare: the session is sized for the contract's host_block_max at its
 // host_rate, so both must be set. A contract without host blocks is legal at create and to the
-// validator (a flexible window runs at the smallest anchor hop); prepare is where it is first
+// validator (the anchor hops are the model's, whatever the blocks); prepare is where it is first
 // needed.
 void check_host_blocks(const anira::capi::HardContract& hard) {
     if (!(hard.m_host_block_max > 0.0) || !(hard.m_host_rate > 0.0)) {
@@ -1044,14 +1044,11 @@ anira::engine::Model model_of_row(const anira_model_config& model,
             // The Time axis in the engine's order. The template's extent there is the largest a
             // call carries, its smallest the window at the smallest anchor hop (the derived one):
             // where the calls vary, a dynamic Time extent that follows the anchor hop runs every
-            // window between the two, the template at the largest a call can hold; else no call
-            // varies in length.
-            const std::optional<size_t> spec_time = rows[i].m_time_axis;
+            // window between the two, the template at the largest a call can hold
+            // (CallAnchorHops::vary_extent_of); else no call varies in length.
             if (const std::optional<size_t> time = anira::capi::engine_time_axis(rows[i], layout)) {
                 const int64_t smallest = info.m_dims[*time];
-                const bool follows = rows[i].m_follow_den > 0 && spec_time.has_value() &&
-                                     specs[i].m_axes[*spec_time].m_extent == ANIRA_DYNAMIC;
-                if (follows && calls.varies()) {
+                if (calls.vary_extent_of(rows[i])) {
                     info.m_dims[*time] =
                         anira::capi::window_at_anchor_hop(rows[i], calls.m_largest);
                 }
@@ -2883,10 +2880,8 @@ std::vector<anira_tensor> model_end_templates(const std::vector<anira::capi::Der
         const uint32_t ndim = has_shape ? static_cast<uint32_t>(derived[slot].m_dims.size()) : 0U;
         const int64_t* extents = has_shape ? derived[slot].m_dims.data() : nullptr;
         anira_tensor_init_host(&templates[slot], nullptr, specs[slot].m_dtype, ndim, extents);
-        const std::optional<size_t> time =
-            has_shape ? derived[slot].m_time_axis : std::optional<size_t>{};
-        if (time.has_value() && calls.varies() && derived[slot].m_follow_den > 0) {
-            templates[slot].shape[*time] =
+        if (has_shape && calls.vary_extent_of(derived[slot])) {
+            templates[slot].shape[derived[slot].m_time_axis.value_or(0)] =
                 anira::capi::window_at_anchor_hop(derived[slot], calls.m_largest);
         }
         if (slot < domains.size()) {

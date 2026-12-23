@@ -1253,16 +1253,30 @@ std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
     return std::nullopt;
 }
 
-int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept {
-    if (derived.m_follow_den <= 0) { return derived.m_window_used; }
+int64_t hop_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept {
+    if (derived.m_follow_den <= 0) { return derived.m_hop; }
     // Saturated where it passes int64_t (a ratio's numerator over an unbounded window): no load
     // takes such a template.
     const int64_t steps = anchor_hop / derived.m_follow_den;
-    if (derived.m_follow_num != 0 && steps > (k_open - derived.m_overlap) / derived.m_follow_num) {
-        return k_open;
-    }
-    return (steps * derived.m_follow_num) + derived.m_overlap;
+    if (derived.m_follow_num != 0 && steps > k_open / derived.m_follow_num) { return k_open; }
+    return steps * derived.m_follow_num;
 }
+
+int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept {
+    if (derived.m_follow_den <= 0) { return derived.m_window_used; }
+    const int64_t hop = hop_at_anchor_hop(derived, anchor_hop);
+    return hop > k_open - derived.m_overlap ? k_open : hop + derived.m_overlap;
+}
+
+namespace {
+
+// What a call may hold of the anchor's elements: fewer than the smallest anchor hop waiting, and
+// what its block brings; saturated at INT64_MAX.
+int64_t held_by_call(int64_t smallest, int64_t brought) noexcept {
+    return brought > k_open - smallest ? k_open : smallest - 1 + brought;
+}
+
+}  // namespace
 
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept {
     const AnchorHops& hops = derived.m_anchor_hops;
@@ -1275,15 +1289,13 @@ CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard
     }
     CallAnchorHops calls{.m_smallest = smallest, .m_largest = smallest};
     if (!hops.varies() || !(hard.m_host_block_max > 0.0)) { return calls; }
-    calls.m_step = hops.m_step;
     // The most anchor elements one call brings: the host moves whole elements, at most the ceiling
     // of its largest block (check_contract bounded the block to 2^48 elements).
     const anira::LatencyCalculator::Rational block =
         anira::LatencyCalculator::rationalize(hard.m_host_block_max);
     const int64_t brought = (block.m_numerator / block.m_denominator) +
                             (block.m_numerator % block.m_denominator != 0 ? 1 : 0);
-    const int64_t held = brought > k_open - hops.m_first ? k_open : hops.m_first - 1 + brought;
-    const int64_t bound = std::min(hops.m_last, held);
+    const int64_t bound = std::min(hops.m_last, held_by_call(hops.m_first, brought));
     calls.m_largest = hops.m_first + ((bound - hops.m_first) / hops.m_step * hops.m_step);
     calls.m_step = calls.varies() ? hops.m_step : 0;
     return calls;
@@ -1310,8 +1322,7 @@ int64_t CallAnchorHops::windows_over(int64_t available, int64_t at_most) const n
 
 int64_t CallAnchorHops::most_windows(int64_t brought) const noexcept {
     if (m_smallest <= 0 || brought <= 0) { return 0; }
-    // What a call may hold: fewer than the smallest waiting, and what it brings.
-    const int64_t held = brought > k_open - m_smallest ? k_open : m_smallest - 1 + brought;
+    const int64_t held = held_by_call(m_smallest, brought);
     const int64_t of_the_smallest = held / m_smallest;
     if (!varies()) { return of_the_smallest; }
     // Over `held` elements the windows are the largest as often as it fits (K), then, over the

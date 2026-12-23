@@ -327,22 +327,12 @@ size_t SessionElement::output_hop(size_t slot) const noexcept {
     return static_cast<size_t>(m_derived.m_outputs[slot].m_hop);
 }
 
-namespace {
-
-/// The hop of a slot of `spec` under the anchor hop `anchor_hop` (SessionElement::input_hop_at).
-size_t hop_at(const capi::DerivedSpec& spec, int64_t anchor_hop) noexcept {
-    if (spec.m_follow_den <= 0) { return static_cast<size_t>(spec.m_hop); }
-    return static_cast<size_t>(anchor_hop / spec.m_follow_den * spec.m_follow_num);
-}
-
-}  // namespace
-
 size_t SessionElement::input_hop_at(size_t slot, int64_t anchor_hop) const noexcept {
-    return hop_at(m_derived.m_inputs[slot], anchor_hop);
+    return static_cast<size_t>(capi::hop_at_anchor_hop(m_derived.m_inputs[slot], anchor_hop));
 }
 
 size_t SessionElement::output_hop_at(size_t slot, int64_t anchor_hop) const noexcept {
-    return hop_at(m_derived.m_outputs[slot], anchor_hop);
+    return static_cast<size_t>(capi::hop_at_anchor_hop(m_derived.m_outputs[slot], anchor_hop));
 }
 
 std::optional<int64_t> SessionElement::input_anchor_elements(size_t slot,
@@ -363,14 +353,15 @@ std::optional<int64_t> SessionElement::input_anchor_elements(size_t slot,
 void SessionElement::shape_chunk(ThreadSafeStruct& chunk,
                                  int64_t anchor_hop) const noexcept ANIRA_NONBLOCKING {
     chunk.m_anchor_hop = anchor_hop;
-    if (m_hard_stream == nullptr || !m_hard_stream->m_call_hops.varies()) { return; }
+    if (m_hard_stream == nullptr) { return; }
     // Where the calls vary every Streamed slot follows the anchor hop (capi::check_own_hops) on a
     // dynamic Time axis (a flexible window), whose extent is the chunk's window.
-    const auto side = [anchor_hop](const std::vector<capi::DerivedSpec>& specs,
-                                   std::vector<anira_tensor>& tensors) noexcept {
+    const capi::CallAnchorHops& calls = m_hard_stream->m_call_hops;
+    const auto side = [&calls, anchor_hop](const std::vector<capi::DerivedSpec>& specs,
+                                           std::vector<anira_tensor>& tensors) noexcept {
         for (size_t slot = 0; slot < specs.size() && slot < tensors.size(); ++slot) {
             const capi::DerivedSpec& spec = specs[slot];
-            if (spec.m_follow_den <= 0 || !spec.m_time_axis.has_value()) { continue; }
+            if (!calls.vary_extent_of(spec)) { continue; }
             tensors[slot].shape[*spec.m_time_axis] = capi::window_at_anchor_hop(spec, anchor_hop);
         }
     };
@@ -534,12 +525,10 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
         m_hard_stream != nullptr ? m_hard_stream->m_call_hops : capi::CallAnchorHops{};
     std::vector<capi::DerivedSpec> inputs = m_derived.m_inputs;
     std::vector<capi::DerivedSpec> outputs = m_derived.m_outputs;
-    if (calls.varies()) {
-        for (std::vector<capi::DerivedSpec>* side : {&inputs, &outputs}) {
-            for (capi::DerivedSpec& spec : *side) {
-                if (spec.m_follow_den <= 0 || !spec.m_time_axis.has_value()) { continue; }
-                spec.m_dims[*spec.m_time_axis] = capi::window_at_anchor_hop(spec, calls.m_largest);
-            }
+    for (std::vector<capi::DerivedSpec>* side : {&inputs, &outputs}) {
+        for (capi::DerivedSpec& spec : *side) {
+            if (!calls.vary_extent_of(spec)) { continue; }
+            spec.m_dims[*spec.m_time_axis] = capi::window_at_anchor_hop(spec, calls.m_largest);
         }
     }
     for (size_t i = 0; i < m_num_structs; ++i) {

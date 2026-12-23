@@ -4436,16 +4436,17 @@ TEST(AbiEngine, UnderInlineEveryCallOfAFlexibleWindowFitsItsPeriod) {
 
 // The rule holds for a variant added beside an inline stream: the add measures its plans, and a
 // slower variant whose calls cannot fit their period is refused, naming the block, while the
-// handler keeps the variant it had, beside a forced inline and beside the inline auto chose.
+// handler keeps the variant it had, beside a forced inline and beside the inline auto chose. Each
+// call of a block of 2 runs one window of 2 (its largest legal one, D22).
 TEST(AbiEngine, AnAddedFlexibleVariantUnderInlineFitsItsPeriodToo) {
     ASSERT_TRUE(anira_test::fresh_core());
     PassThroughRig rig(pass_through_model({k_realtime_id}),
                        custom_candidates({k_realtime_id, k_slow_id}));
     ASSERT_NE(rig.m_handler, nullptr);
-    // At 1 kHz a sample's period is 1 ms: the pass-through's few microseconds per call fit any
+    // At 1 kHz a block of 2 lasts 2 ms: the pass-through's few microseconds per window fit any
     // build, the slow engine's 3 ms never do.
-    anira::ContractHandle measured(anira::Hard{.host_block_min = 64.0,
-                                               .host_block_max = 64.0,
+    anira::ContractHandle measured(anira::Hard{.host_block_min = 2.0,
+                                               .host_block_max = 2.0,
                                                .host_rate = 1000.0,
                                                .budget = anira::Budget::measured()});
     measured.hard_warmup(ANIRA_WARMUP_FIXED, 2);
@@ -4454,8 +4455,8 @@ TEST(AbiEngine, AnAddedFlexibleVariantUnderInlineFitsItsPeriodToo) {
     EXPECT_EQ(rig.add_variant(pass_through_model({k_slow_id})), ANIRA_ERROR_NOT_SUPPORTED);
     expect_contains(rig.m_message,
                     "anira_handler_add_variant: execution inline: plan 1 "
-                    "(test.slow_realtime_per_call): a call of the host block of 64 samples of the "
-                    "anchor completes up to");
+                    "(test.slow_realtime_per_call): a call of the host block of 2 samples of the "
+                    "anchor completes up to 1 inferences");
     EXPECT_EQ(rig.plans(), (std::vector<std::string>{k_realtime_id})) << "the add left nothing";
 
     // The same beside the inline auto chose: an add keeps the execution, so it cannot run the slow

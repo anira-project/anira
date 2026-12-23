@@ -1518,55 +1518,6 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
     session->m_initialized.store(true, std::memory_order::release);
 }
 
-bool Core::inputs_ready(const std::shared_ptr<SessionElement>& session) {
-    for (size_t tensor_index = 0; tensor_index < session->num_inputs(); tensor_index++) {
-        if (session->input_hop(tensor_index) > 0) {
-            for (size_t channel = 0; channel < session->input_channels(tensor_index); channel++) {
-                if (session->hard_stream().send_ring(tensor_index).available(channel) <
-                    session->input_hop(tensor_index)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-int64_t Core::ready_anchor_elements(const std::shared_ptr<SessionElement>& session) {
-    int64_t ready = INT64_MAX;
-    const HardStream& stream = session->hard_stream();
-    for (size_t slot = 0; slot < session->num_inputs(); ++slot) {
-        const size_t hop = session->input_hop(slot);
-        if (hop == 0) { continue; }
-        size_t fewest = SIZE_MAX;
-        for (size_t channel = 0; channel < session->input_channels(slot); ++channel) {
-            fewest = std::min(fewest, stream.send_ring(slot).available(channel));
-        }
-        const std::optional<int64_t> covered = session->input_anchor_elements(slot, fewest);
-        if (!covered.has_value()) {
-            // A hop of its own: one hop or nothing.
-            if (fewest < hop) { return 0; }
-            continue;
-        }
-        ready = std::min(ready, *covered);
-    }
-    return ready;
-}
-
-int64_t Core::next_chunk_hop(const std::shared_ptr<SessionElement>& session) {
-    const HardStream& stream = session->hard_stream();
-    const capi::CallAnchorHops& calls = stream.m_call_hops;
-    if (stream.m_input_driven) {
-        // One legal anchor hop: a chunk per full hop of every streamable input.
-        if (!calls.varies()) { return inputs_ready(session) ? calls.m_smallest : 0; }
-        return calls.next_hop(ready_anchor_elements(session));
-    }
-    // A generator: the demanded reference-output samples (the anchor's) no chunk covers yet.
-    const size_t demand = stream.m_pending_pull_samples;
-    return calls.next_hop(
-        static_cast<int64_t>(std::min<size_t>(demand, static_cast<size_t>(INT64_MAX))));
-}
-
 void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                               const SessionElement::PlanTable& plans,
                               bool share) {
@@ -1589,7 +1540,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
         // The call's next window (D22): the largest legal one its anchor elements allow, an
         // input-driven session's in its send rings, a generator's in its demand; none once fewer
         // than the smallest legal anchor hop are left.
-        const int64_t anchor_hop = next_chunk_hop(session);
+        const int64_t anchor_hop = stream.next_anchor_hop();
         if (anchor_hop == 0) { break; }
         SessionElement::ThreadSafeStruct* const chunk =
             pre_process(session, plans, anchor_hop, unwoken);
@@ -1612,7 +1563,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                 stream.drop_hop();
                 ++dropped;
                 if (stream.m_input_driven) {
-                    if (!inputs_ready(session)) { break; }
+                    if (!stream.inputs_ready()) { break; }
                 } else if (stream.m_pending_pull_samples < smallest) {
                     break;
                 }

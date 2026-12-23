@@ -162,6 +162,35 @@ public:
     /// (m_dropped_hops; without one, the fill is silence). Driver thread only.
     void drop_hop();
 
+    /// Whether every Streamed send ring holds one hop of its slot (SessionElement::input_hop) in
+    /// every channel: the per-hop rule where the calls run one anchor hop, and what a drop
+    /// consumes (drop_hop). Driver thread only.
+    bool inputs_ready() const;
+
+    /**
+     * @brief The anchor elements every Streamed send ring holds for the next chunks
+     *
+     * Of each Streamed input slot, the elements of its emptiest channel in anchor elements
+     * (SessionElement::input_anchor_elements); the fewest over the slots. A slot that keeps its
+     * own hop (which only a session whose calls run one anchor hop has) holds as many as it may
+     * (INT64_MAX) once it holds its hop, else none. Driver thread only.
+     *
+     * @return The anchor elements, at most INT64_MAX
+     */
+    int64_t ready_anchor_elements() const;
+
+    /**
+     * @brief The anchor hop of the call's next chunk (D22), 0 when the call forms none
+     *
+     * The largest legal window the stream's ready anchor elements allow (m_call_hops,
+     * capi::CallAnchorHops::next_hop): an input-driven stream's over what its send rings hold
+     * (ready_anchor_elements(); inputs_ready() where only one anchor hop is legal, the per-hop rule
+     * exactly), a generator's over the demand no chunk covers yet (m_pending_pull_samples). Core::
+     * new_data_submitted forms one chunk per answer until it is 0. No allocation, no lock: the
+     * driver thread's.
+     */
+    int64_t next_anchor_hop() const;
+
     /**
      * @brief Owes the receive rings one hop of fill per dropped hop, in stream order
      *

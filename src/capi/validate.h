@@ -235,9 +235,14 @@ std::vector<int64_t> engine_dims_of(const anira_tensor_spec& spec,
 std::optional<size_t> engine_time_axis(const DerivedSpec& derived,
                                        const std::vector<uint32_t>& layout);
 
+/// The hop a tensor that follows the anchor hop (DerivedSpec::m_follow_den above 0) advances under
+/// the anchor hop `anchor_hop`: anchor_hop * m_follow_num / m_follow_den, saturated at INT64_MAX.
+/// Its own hop (m_hop) for a tensor that keeps its own hop, and 0 for one without a stream.
+int64_t hop_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
+
 /// The window a tensor that follows the anchor hop (DerivedSpec::m_follow_den above 0) runs at
-/// under the anchor hop `anchor_hop`: its hop there, anchor_hop * m_follow_num / m_follow_den,
-/// plus its overlap. Its own window_used for a tensor that keeps its own hop.
+/// under the anchor hop `anchor_hop`: its hop there (hop_at_anchor_hop) plus its overlap, saturated
+/// at INT64_MAX. Its own window_used for a tensor that keeps its own hop.
 int64_t window_at_anchor_hop(const DerivedSpec& derived, int64_t anchor_hop) noexcept;
 
 /// The anchor hops the calls of a Hard session can run (D22): the smallest legal one
@@ -277,6 +282,15 @@ struct CallAnchorHops {
     /// and, where the step passes the smallest, the smallest ones a remainder below the step
     /// still holds.
     int64_t most_windows(int64_t brought) const noexcept;
+
+    /// Whether the Time extent of `derived` varies with the calls: they vary (varies()) and it is
+    /// a Streamed tensor that follows the anchor hop on its Time axis, which is then a flexible
+    /// window on a dynamic one (every Streamed tensor follows where the calls vary). The one test
+    /// of every place that sets such a tensor's extent at an anchor hop: the engine's load record,
+    /// the chunks, the prepare record's templates.
+    bool vary_extent_of(const DerivedSpec& derived) const noexcept {
+        return varies() && derived.m_follow_den > 0 && derived.m_time_axis.has_value();
+    }
 };
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept;
 

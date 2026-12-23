@@ -355,11 +355,15 @@ public:
      * contract's one block, or a range's two ends and the multiples of its quantum between them.
      * A fixed block and the two ends of a range count as the blocks they are, a fractional one
      * included (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$ the block in hops as rationalize()
-     * recovers it).
+     * recovers it). Where the calls vary in length (D22) a call runs its windows instead, at most
+     * capi::CallAnchorHops::most_windows of a block's elements, each counted as one inference of
+     * the plan's figure: @f$\max_b r(b) R / b@f$ (worst_inline_block()), below 1 where a call's one
+     * window spans several hops of @f$R@f$.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and quantum)
-     * @return The factor, at least 1; 1 for an anchor without a stream
+     * @return The factor, at least 1 where the calls run one anchor hop; 1 for an anchor without a
+     * stream
      */
     static double inline_load_factor(const capi::Derived& derived, const capi::HardContract& hard);
 
@@ -391,9 +395,11 @@ public:
      * take the largest share of its period
      */
     struct InlineBlock {
-        double m_factor = 1.0;  ///< inline_load_factor(), at least 1
+        double m_factor = 1.0;  ///< inline_load_factor()
         double m_block = 0.0;   ///< the block, in samples of the reference stream (the anchor)
-        int64_t m_hops = 0;     ///< the hops a call of it completes at most
+        /// The inferences a call of it runs at most: the hops it completes, or where the calls
+        /// vary in length (D22) its windows (capi::CallAnchorHops::most_windows)
+        int64_t m_hops = 0;
     };
 
     /**
@@ -413,8 +419,9 @@ public:
      *
      * A call carries at most @f$\lceil b_{max} \rceil@f$ samples of the reference stream (hop
      * @f$R@f$) on top of a leftover of at most @f$R - 1@f$, so it completes at most that many
-     * hops. Below 2, no call shares anything under hybrid execution: prepare resolves a forced
-     * hybrid to inline.
+     * hops. Where the calls vary in length (D22) it runs its windows instead, at most
+     * capi::CallAnchorHops::most_windows of @f$\lceil b_{max} \rceil@f$. Below 2, no call shares
+     * anything under hybrid execution: prepare resolves a forced hybrid to inline.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host_block_max)

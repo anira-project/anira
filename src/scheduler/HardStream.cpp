@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -455,6 +456,50 @@ void HardStream::drop_hop() {
             send_ring(i).discard(channel, hop);
         }
     }
+}
+
+bool HardStream::inputs_ready() const {
+    const SessionElement& session = m_session;
+    for (size_t slot = 0; slot < session.num_inputs(); ++slot) {
+        const size_t hop = session.input_hop(slot);
+        if (hop == 0) { continue; }
+        for (size_t channel = 0; channel < session.input_channels(slot); ++channel) {
+            if (send_ring(slot).available(channel) < hop) { return false; }
+        }
+    }
+    return true;
+}
+
+int64_t HardStream::ready_anchor_elements() const {
+    const SessionElement& session = m_session;
+    int64_t ready = INT64_MAX;
+    for (size_t slot = 0; slot < session.num_inputs(); ++slot) {
+        const size_t hop = session.input_hop(slot);
+        if (hop == 0) { continue; }
+        size_t fewest = SIZE_MAX;
+        for (size_t channel = 0; channel < session.input_channels(slot); ++channel) {
+            fewest = std::min(fewest, send_ring(slot).available(channel));
+        }
+        const std::optional<int64_t> covered = session.input_anchor_elements(slot, fewest);
+        if (!covered.has_value()) {
+            // A hop of its own: one hop or nothing.
+            if (fewest < hop) { return 0; }
+            continue;
+        }
+        ready = std::min(ready, *covered);
+    }
+    return ready;
+}
+
+int64_t HardStream::next_anchor_hop() const {
+    if (m_input_driven) {
+        // One legal anchor hop: a chunk per full hop of every streamable input.
+        if (!m_call_hops.varies()) { return inputs_ready() ? m_call_hops.m_smallest : 0; }
+        return m_call_hops.next_hop(ready_anchor_elements());
+    }
+    // A generator: the demanded reference-output samples (the anchor's) no chunk covers yet.
+    return m_call_hops.next_hop(static_cast<int64_t>(
+        std::min<size_t>(m_pending_pull_samples, static_cast<size_t>(INT64_MAX))));
 }
 
 void HardStream::owe_fills(size_t hops) {

@@ -2056,10 +2056,11 @@ TEST(AbiHybrid, AHybridTwinWithoutAnInferenceThreadRunsInlinesWork) {
     EXPECT_EQ(engine.m_shared_calls.load(), 0);
 }
 
-// A generator shares a call by its demand (InferenceManager::hops_formable's generator branch): a
-// pop of four hops forms four chunks from the demand and shares them (its first chunk held until
-// a helper's has started), and the call takes the ratio's wait, which a call that cannot share
-// does not; a pop of one hop forms one chunk and takes none. Every pop delivers its block.
+// A generator shares a call by its demand (InferenceManager::forms_several_chunks's generator
+// branch): a pop of four hops forms four chunks from the demand and shares them (its first chunk
+// held until a helper's has started), and the call takes the ratio's wait, which a call that
+// cannot share does not; a pop of one hop forms one chunk and takes none. Every pop delivers its
+// block.
 TEST(AbiHybrid, AGeneratorSharesACallByItsDemand) {
     const Context context(k_pool);
     HybridEngine engine;
