@@ -926,27 +926,28 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_co
  * threads. INLINE: on the driver thread, inside the Hard entry that completes the hop,
  * on an executor of the handler's own, with the latency's queue term dropped
  * (anira_handler_get_latency). An inline handler needs no inference thread: its prepare
- * runs the warm-up pass on the calling thread, and a context without a pool streams it.
- * On WebAssembly no plan of an inline handler runs on a JavaScript engine
- * (anira_em_pipeline_add_js_engine), which runs on the inference threads alone: a forced
- * INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare, naming the plan and the
- * engine, and so is anira_handler_add_variant of such a variant beside an inline stream,
- * forced or chosen by AUTO. HYBRID: as INLINE, a call that completes several hops
- * sharing its inferences with the inference threads, its latency sized as a worker's
- * with the driver thread as one more parallel inference (natively only: a WebAssembly
- * build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host
- * block range in which no call completes two hops and a context without a pool resolve
- * it to INLINE with an Info record). A processor that fills before_inference or
- * after_inference must promise them in realtime_phases under INLINE and HYBRID, since
- * they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare otherwise; under
- * HYBRID they run on an inference thread too, at once with the driver thread's); an
- * engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside
- * RealtimeSanitizer's scope. AUTO, the default: the prepare chooses inline where every
- * plan's engine and every filled inference hook promise real-time safety and every
- * plan's inline load is below the driver_ratio, worker otherwise, with an Info record
- * (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at anira_handler_prepare with
- * the rest of the contract; the handler's, for every plan of its table
- * (anira_handler_get_execution, anira_plan_info.execution).
+ * runs the warm-up pass on the calling thread, and a context without inference threads
+ * of its own streams it. On WebAssembly no plan of an inline handler runs on a
+ * JavaScript engine (anira_em_pipeline_add_js_engine), which runs on the inference
+ * threads alone: a forced INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare,
+ * naming the plan and the engine, and so is anira_handler_add_variant of such a variant
+ * beside an inline stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that
+ * completes several hops sharing its inferences with the inference threads, its latency
+ * sized as a worker's with the driver thread as one more parallel inference (natively
+ * only: a WebAssembly build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a
+ * stateful handler, a host block range in which no call completes two hops and a context
+ * without inference threads of its own resolve it to INLINE with an Info record). A
+ * processor that fills before_inference or after_inference must promise them in
+ * realtime_phases under INLINE and HYBRID, since they run on the driver thread then
+ * (ANIRA_ERROR_CONFIG at prepare otherwise; under HYBRID they run on an inference thread
+ * too, at once with the driver thread's); an engine that does not set
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's
+ * scope. AUTO, the default: the prepare chooses inline where every plan's engine and
+ * every filled inference hook promise real-time safety and every plan's inline load is
+ * below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO);
+ * it never chooses HYBRID. Read at anira_handler_prepare with the rest of the contract;
+ * the handler's, for every plan of its table (anira_handler_get_execution,
+ * anira_plan_info.execution).
  * @param contract A Hard contract.
  * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID or
  *        ANIRA_EXECUTION_AUTO (default).

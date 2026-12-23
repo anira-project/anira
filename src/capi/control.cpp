@@ -2459,9 +2459,9 @@ void log_plan_measurement(const std::string& subject,
 // plan's measurement are a Warning each. Then one record for the session: its budget (the
 // slowest plan's under MEASURED), its pickup margin (HardStream::m_pickup_margin_ms, counted
 // once per call), the worst verdict, the latency of every Streamed output and the entries;
-// Warning when the inference threads cannot keep up with the budget the session is sized for (one host
-// block's burst, so the stream misses blocks). An inline session is sized for no inference time
-// and no pickup: its record names the execution, the resolved driver ratio and the largest
+// Warning when the inference threads cannot keep up with the budget the session is sized for (one
+// host block's burst, so the stream misses blocks). An inline session is sized for no inference
+// time and no pickup: its record names the execution, the resolved driver ratio and the largest
 // inline load of its plans instead of a budget, and a plan above an explicit budget only says so
 // in its verdict. A hybrid session is sized as a worker's: its record is a worker's with the
 // execution, the resolved driver ratio, its k parallel inferences and the largest delay of a

@@ -2458,9 +2458,9 @@ WarmupFigure Core::warm_up_plan(const std::shared_ptr<SessionElement>& session, 
                               ", which the session does not have");
     }
     // The pass's jobs are ordinary jobs: some thread must be inside its loop to take them. A
-    // pool's threads are once prepare_session() started them (natively it waits for that); a
-    // context without a pool has only its host's threads. A session on the driver thread runs
-    // its pass on this thread (warm_up_inference) and needs none.
+    // group's threads are once prepare_session() started them (natively it waits for that); a
+    // context without threads of its own has only its host's threads. A session on the driver
+    // thread runs its pass on this thread (warm_up_inference) and needs none.
     if (!session->on_driver_thread() && scheduler::InferenceThread::get_num_loop_active() == 0) {
 #ifdef __EMSCRIPTEN__
         throw StatusError(ANIRA_ERROR_INVALID_STATE,

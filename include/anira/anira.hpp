@@ -3092,11 +3092,10 @@ public:
     /// anira_handler_prepare of a handler of that pipeline, on its caller's thread ([main-thread];
     /// it may allocate), before that handler's prepare, with the facts of the core in effect (the
     /// level, the two thread groups' sizes, the handler's context, whose capabilities are legal to
-    /// query). What
-    /// the processor keeps for its whole registration (a lookup table, a thread of its own) is
-    /// built here, as a member of the object. It may throw, as prepare may: the status fails that
-    /// anira_handler_prepare, the registration counts as uninitialised, and the next prepare
-    /// calls init again. The base class does nothing.
+    /// query). What the processor keeps for its whole registration (a lookup table, a thread of its
+    /// own) is built here, as a member of the object. It may throw, as prepare may: the status
+    /// fails that anira_handler_prepare, the registration counts as uninitialised, and the next
+    /// prepare calls init again. The base class does nothing.
     virtual void init(const InitInfo& /*info*/) {}
     /// Called by anira_handler_prepare on its caller's thread after the plan report is built,
     /// once per prepare of each handler ([main-thread]; it may allocate): returns the Prepared

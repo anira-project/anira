@@ -776,17 +776,17 @@ typedef enum anira_execution {
      * figure and, once per call, an idle inference thread's worst pickup (the backoff
      * schedule's longest sleep under ANIRA_WAIT_SPIN_BACKOFF, one semaphore wake under
      * ANIRA_WAIT_BLOCKING), with the driver thread as one more parallel inference (k = 1 + the
-     * model's shared slots, at most the pool's threads) and the driver_ratio as its wait share:
-     * inline's latency where a call's batch fits that share of the call, more by the whole
-     * calls it needs otherwise, so a slow model costs latency, not misses. A call whose block
-     * is not deliverable after its own share waits for the oldest chunk in flight by the
+     * model's shared slots, at most the inference threads) and the driver_ratio as its wait
+     * share: inline's latency where a call's batch fits that share of the call, more by the
+     * whole calls it needs otherwise, so a slow model costs latency, not misses. A call whose
+     * block is not deliverable after its own share waits for the oldest chunk in flight by the
      * contract's driver_wait, until its start plus driver_ratio times its block's period
      * (outside RealtimeSanitizer's scope, and it may read the clock); a chunk not done by then
      * is a miss (on_miss, ANIRA_MISSED), which only contention makes. The verdict is the worse
      * of a worker's of k parallel inferences and the driver thread's share of a block against
      * the driver_ratio (anira_rt_verdict). A stateful handler, a host block range in which no
-     * call completes two hops, and a context without a pool resolve to ANIRA_EXECUTION_INLINE
-     * with an Info record; a WebAssembly build refuses it at prepare
+     * call completes two hops, and a context without inference threads of its own resolve to
+     * ANIRA_EXECUTION_INLINE with an Info record; a WebAssembly build refuses it at prepare
      * (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own (ANIRA_EXECUTION_AUTO never
      * resolves to it).
      */

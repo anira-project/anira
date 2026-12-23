@@ -354,7 +354,7 @@ public:
      * it once per call, as a delay of a job's start beside the inference time
      * (HardStream::m_pickup_margin_ms).
      *
-     * @param wait The idle wait of the group whose work the thread runs (the core's)
+     * @param wait The idle wait of the group that runs the thread's work (the core's)
      * @return The margin
      */
     static std::chrono::nanoseconds worst_pickup(anira_wait_strategy wait) noexcept;
@@ -363,7 +363,7 @@ public:
      * @brief worst_pickup() in milliseconds: the pickup margin a session on the inference
      * threads is sized for (HardStream::m_pickup_margin_ms, set by Core::create_session).
      *
-     * @param wait The idle wait of the group whose work the thread runs (the core's)
+     * @param wait The idle wait of the group that runs the thread's work (the core's)
      * @return The margin in milliseconds
      */
     static double worst_pickup_ms(anira_wait_strategy wait) noexcept;
