@@ -430,17 +430,19 @@ inline anira_status ANIRA_CALL passthrough_process(const anira_engine_ctx* ctx,
 /// The pass-through engine: of the nine slots it fills process alone. load and prepare are
 /// NULL, so loaded and prepared are NULL in every call and a shared and an exclusive call run
 /// the same body; no init, reset, unprepare, unload or release; no providers list
-/// (ANIRA_PROVIDER_CPU alone); flags 0.
-inline anira_engine_desc passthrough_desc() noexcept {
+/// (ANIRA_PROVIDER_CPU alone); `flags` 0 by default. It copies by element count, so it runs a
+/// call at any Time extent: a test of a flexible window declares ANIRA_ENGINE_FLAG_DYNAMIC_TIME.
+inline anira_engine_desc passthrough_desc(uint32_t flags = 0) noexcept {
     anira_engine_desc desc = ANIRA_ENGINE_DESC_INIT;
     desc.process = passthrough_process;
+    desc.flags = flags;
     return desc;
 }
 
-/// A new pass-through engine object under `id` (anira.v2.custom by default); the caller owns
-/// the handle (anira_custom_engine_destroy).
-inline anira_custom_engine* make_passthrough(const char* id = k_custom) {
-    const anira_engine_desc desc = passthrough_desc();
+/// A new pass-through engine object under `id` (anira.v2.custom by default) with the
+/// descriptor's `flags`; the caller owns the handle (anira_custom_engine_destroy).
+inline anira_custom_engine* make_passthrough(const char* id = k_custom, uint32_t flags = 0) {
+    const anira_engine_desc desc = passthrough_desc(flags);
     anira_custom_engine* engine = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
     EXPECT_EQ(anira_custom_engine_create(id, &desc, &engine, &err), ANIRA_OK) << err.message;

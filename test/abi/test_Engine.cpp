@@ -4096,6 +4096,212 @@ TEST(AbiEngine, FlagsRoundTripThroughThePlanReport) {
     }
 }
 
+// ---- flexible windows: a promise of per-call lengths (D31, D33) ---------------------------------
+
+namespace {
+
+constexpr const char* k_fixed_length_id = "test.fixed_length";
+constexpr const char* k_per_call_id = "test.per_call";
+constexpr const char* k_realtime_id = "test.realtime_per_call";
+
+/// A mono pass-through model on one custom row per id of `ids`, in that order: input "in" and
+/// output "out", each [Channel 1, Time], with the window [1, unbounded] over a dynamic Time axis
+/// (`flexible`) or the fixed window 64.
+ModelConfig pass_through_model(std::initializer_list<const char*> ids, bool flexible = true) {
+    ModelConfig model;
+    for (const char* id : ids) { model.add_model_path(id, "custom-processor"); }
+    for (const bool input : {true, false}) {
+        TensorSpec spec(input ? "in" : "out", ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
+        spec.axis(0, ANIRA_AXIS_CHANNEL, 1)
+            .axis(1, ANIRA_AXIS_TIME, flexible ? ANIRA_DYNAMIC : 64)
+            .window(flexible ? 1 : 64, flexible ? ANIRA_UNBOUNDED : 64, 0);
+        if (input) {
+            model.input(spec);
+        } else {
+            model.output(spec);
+        }
+    }
+    return model;
+}
+
+/// The three pass-through engines, without per-call lengths, with them, and with them and the
+/// real-time promise, added to `pipe`.
+void add_pass_through_engines(Pipe& pipe) {
+    ASSERT_EQ(pipe.add_new_engine(k_fixed_length_id, anira_test::passthrough_desc()), ANIRA_OK)
+        << pipe.m_err.message;
+    ASSERT_EQ(pipe.add_new_engine(k_per_call_id,
+                                  anira_test::passthrough_desc(ANIRA_ENGINE_FLAG_DYNAMIC_TIME)),
+              ANIRA_OK)
+        << pipe.m_err.message;
+    ASSERT_EQ(pipe.add_new_engine(k_realtime_id,
+                                  anira_test::passthrough_desc(ANIRA_ENGINE_FLAG_DYNAMIC_TIME |
+                                                               ANIRA_ENGINE_FLAG_REALTIME_SAFE)),
+              ANIRA_OK)
+        << pipe.m_err.message;
+}
+
+/// The candidates naming the custom engines of `ids` on the CPU path.
+std::vector<anira_backend_id> custom_candidates(std::initializer_list<const char*> ids) {
+    std::vector<anira_backend_id> candidates;
+    for (const char* id : ids) {
+        candidates.push_back(anira_backend_id{.struct_size = sizeof(anira_backend_id),
+                                              .engine = ANIRA_ENGINE_CUSTOM,
+                                              .provider = ANIRA_PROVIDER_CPU,
+                                              .engine_id = id});
+    }
+    return candidates;
+}
+
+/// What one prepare of `model` over the three pass-through engines answered: its status, its
+/// message and the engine ids of its plans.
+struct FlexiblePrepare {
+    anira_status m_status = ANIRA_OK;
+    std::string m_message;
+    std::vector<std::string> m_plans;
+};
+FlexiblePrepare prepare_pass_through(const ModelConfig& model,
+                                     const std::vector<anira_backend_id>& candidates,
+                                     const anira::ContractHandle& contract) {
+    const Context context;
+    Pipe pipe;
+    add_pass_through_engines(pipe);
+    pipe.add_inference(model, candidates);
+    anira_handler* handler = nullptr;
+    FlexiblePrepare outcome;
+    EXPECT_EQ(pipe.create_handler(context, &handler), ANIRA_OK) << pipe.m_err.message;
+    if (handler == nullptr) { return outcome; }
+    anira_error err = ANIRA_ERROR_INIT;
+    outcome.m_status = anira_handler_prepare(handler, contract.native(), &err);
+    outcome.m_message = err.message;
+    if (outcome.m_status == ANIRA_OK) {
+        for (const anira_plan_info& row : plan_rows(handler)) {
+            outcome.m_plans.emplace_back(row.engine_id != nullptr ? row.engine_id : "");
+        }
+    }
+    anira_handler_destroy(handler);
+    return outcome;
+}
+
+void expect_contains(const std::string& message, std::string_view needle) {
+    EXPECT_NE(message.find(needle), std::string::npos)
+        << "expected \"" << needle << "\" in \"" << message << "\"";
+}
+
+}  // namespace
+
+// A flexible window promises any legal length per call (D31): under the default set a plan whose
+// engine lacks ANIRA_ENGINE_FLAG_DYNAMIC_TIME is dropped, and with none left the prepare fails with
+// ANIRA_ERROR_NOT_SUPPORTED naming the engine and the tensor; a named candidate without the flag
+// fails it at once. A fixed window runs on any engine, as before.
+TEST(AbiEngine, AFlexibleWindowNeedsAnEngineWithPerCallLengths) {
+    const anira::ContractHandle contract = explicit_contract(64);
+    // The default set: the engine without per-call lengths leaves the plan table.
+    FlexiblePrepare outcome =
+        prepare_pass_through(pass_through_model({k_fixed_length_id, k_per_call_id}), {}, contract);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_plans, (std::vector<std::string>{k_per_call_id}));
+
+    // ... and with none left, the prepare fails naming the tensor and the engine.
+    outcome = prepare_pass_through(pass_through_model({k_fixed_length_id}), {}, contract);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
+    expect_contains(outcome.m_message,
+                    "input slot 0 'in' declares the flexible window [1, unbounded], the promise "
+                    "that the model runs any legal length per call, and no plan of the default "
+                    "candidate set runs it: models[0] on test.fixed_length runs on an engine "
+                    "without per-call lengths (ANIRA_ENGINE_FLAG_DYNAMIC_TIME); declare a fixed "
+                    "window (window_min = window_max) for an engine without per-call lengths");
+
+    // A named candidate without the flag is refused, whatever the others are.
+    outcome = prepare_pass_through(pass_through_model({k_per_call_id, k_fixed_length_id}),
+                                   custom_candidates({k_per_call_id, k_fixed_length_id}),
+                                   contract);
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
+    expect_contains(outcome.m_message,
+                    "input slot 0 'in' declares the flexible window [1, unbounded], the promise "
+                    "that the model runs any legal length per call, and models[1] on "
+                    "test.fixed_length runs on an engine without per-call lengths");
+
+    // A fixed window behaves as today: every engine serves it.
+    outcome = prepare_pass_through(pass_through_model({k_fixed_length_id, k_per_call_id}, false),
+                                   custom_candidates({k_fixed_length_id, k_per_call_id}),
+                                   contract);
+    ASSERT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    EXPECT_EQ(outcome.m_plans, (std::vector<std::string>{k_fixed_length_id, k_per_call_id}));
+}
+
+// Inline and hybrid execution run a flexible window's lengths on the driver thread, so their
+// plans need the real-time promise beside the per-call lengths (D33): a forced inline or hybrid
+// refuses an engine without ANIRA_ENGINE_FLAG_REALTIME_SAFE, naming it; worker execution needs
+// the lengths alone, and auto runs such a plan on the inference threads.
+TEST(AbiEngine, InlineAndHybridNeedTheRealTimePromiseForAFlexibleWindow) {
+    const ModelConfig model = pass_through_model({k_per_call_id});
+    const std::vector<anira_backend_id> candidates = custom_candidates({k_per_call_id});
+    for (const anira_execution execution : {ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID}) {
+        SCOPED_TRACE(static_cast<int>(execution));
+        anira::ContractHandle contract =
+            explicit_contract(64, anira_test::k_rate, ANIRA_MISS_BYPASS, 0.0, 0.001);
+        contract.hard_execution(execution);
+        const FlexiblePrepare outcome = prepare_pass_through(model, candidates, contract);
+        EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
+        expect_contains(outcome.m_message,
+                        "models[0] on test.per_call runs on an engine that does not promise to "
+                        "run a new length without allocating (ANIRA_ENGINE_FLAG_REALTIME_SAFE)");
+        expect_contains(
+            outcome.m_message,
+            execution == ANIRA_EXECUTION_INLINE ? "execution inline" : "execution hybrid");
+    }
+    for (const anira_execution execution : {ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_AUTO}) {
+        SCOPED_TRACE(static_cast<int>(execution));
+        anira::ContractHandle contract =
+            explicit_contract(64, anira_test::k_rate, ANIRA_MISS_BYPASS, 0.0, 0.001);
+        contract.hard_execution(execution);
+        const FlexiblePrepare outcome = prepare_pass_through(model, candidates, contract);
+        EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+    }
+    // With the promise, inline runs it.
+    anira::ContractHandle contract =
+        explicit_contract(64, anira_test::k_rate, ANIRA_MISS_BYPASS, 0.0, 0.001);
+    contract.hard_execution(ANIRA_EXECUTION_INLINE);
+    const FlexiblePrepare outcome = prepare_pass_through(pass_through_model({k_realtime_id}),
+                                                         custom_candidates({k_realtime_id}),
+                                                         contract);
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+}
+
+// Under inline execution every call of a flexible window runs its inferences inside its own
+// period (D22): a figure no call of the contract's blocks fits (5 ms against the 1.333 ms of a
+// block of 64 at 48 kHz) refuses the prepare, ANIRA_ERROR_NOT_SUPPORTED naming the block; one that
+// fits prepares. A fixed window keeps its verdict instead (not real-time), as before.
+TEST(AbiEngine, UnderInlineEveryCallOfAFlexibleWindowFitsItsPeriod) {
+    const std::vector<anira_backend_id> candidates = custom_candidates({k_realtime_id});
+    const auto inline_contract = [](double budget_ms) {
+        anira::ContractHandle contract =
+            explicit_contract(64, anira_test::k_rate, ANIRA_MISS_BYPASS, 0.0, budget_ms);
+        contract.hard_execution(ANIRA_EXECUTION_INLINE);
+        return contract;
+    };
+    FlexiblePrepare outcome =
+        prepare_pass_through(pass_through_model({k_realtime_id}), candidates, inline_contract(5.0));
+    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
+    expect_contains(outcome.m_message,
+                    "contract: execution inline: plan 0 (test.realtime_per_call): a call of the "
+                    "host block of 64 samples of the anchor completes up to");
+    expect_contains(outcome.m_message, "inferences of 5.000 ms, beyond its period of 1.333 ms");
+    expect_contains(outcome.m_message,
+                    "input slot 0 'in' has a flexible window, and under inline execution every "
+                    "call's inferences fit that call's period: use ANIRA_EXECUTION_WORKER");
+
+    outcome = prepare_pass_through(pass_through_model({k_realtime_id}),
+                                   candidates,
+                                   inline_contract(0.0001));
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+
+    outcome = prepare_pass_through(pass_through_model({k_realtime_id}, false),
+                                   candidates,
+                                   inline_contract(5.0));
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
+}
+
 // A status other than ANIRA_OK from process fails the chunk as an engine failure: the block
 // delivers zeros at its stream position, ANIRA_ERROR_ENGINE is on anira_handler_rt_error with
 // one record naming the status the engine returned, and the next block runs as before.
