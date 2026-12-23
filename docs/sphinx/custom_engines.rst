@@ -510,7 +510,8 @@ As measured, no built-in engine qualifies: each one's call allocates inside the 
      - no
      - ``Ort::Value::CreateTensor`` per slot and call (an ``OrtValue`` over the chunk's memory);
        ``Session::Run`` allocates its execution frame and its feed names, and locks the session's
-       memory-pattern mutex and the CPU arena's.
+       memory-pattern mutex and the CPU arena's; an output whose extent the model decides
+       (``ANIRA_DATA_DEPENDENT``) is the runtime's own allocation on every call.
      - `#273 <https://github.com/anira-project/anira/issues/273>`_
    * - LibTorch 2.12.0
      - no
