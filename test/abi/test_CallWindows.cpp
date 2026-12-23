@@ -18,6 +18,7 @@
 #include <anira/abi/enums.h>
 #include <anira/abi/export.h>
 #include <anira/abi/handler.h>
+#include <anira/abi/lifecycle.h>
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
@@ -33,10 +34,13 @@
 #include <ratio>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "handler_support.h"
+#include "scheduler/InferenceManager.h"
+#include "scheduler/InferenceThread.h"
 
 namespace {
 
@@ -55,6 +59,8 @@ struct WindowLog {
     static constexpr size_t k_capacity = 4096;
     std::array<int64_t, k_capacity> m_extents{};
     std::atomic<size_t> m_count{0};
+    /// The Time extent of input slot 0's template in the processor's prepare record.
+    int64_t m_template = 0;
 
     void clear() noexcept { m_count.store(0, std::memory_order_relaxed); }
     std::vector<int64_t> extents() const {
@@ -77,12 +83,73 @@ anira_status ANIRA_CALL log_window(const anira_processor_ctx* ctx,
     return ANIRA_OK;
 }
 
-/// A processor of after_inference alone, promised real-time (inline runs it on the driver
-/// thread), that logs every inference's Time extent into `log`.
-anira_processor_desc window_logger(WindowLog& log) noexcept {
+/// The processor's prepare: keeps the Time extent of input slot 0's template.
+anira_status ANIRA_CALL log_template(const anira_prepare_info* info,
+                                     void* user_data,
+                                     void** /*out_prepared*/) noexcept {
+    auto& log = *static_cast<WindowLog*>(user_data);
+    if (info->num_inputs == 0 || info->inputs[0].ndim == 0) { return ANIRA_ERROR_INTERNAL; }
+    log.m_template = info->inputs[0].shape[info->inputs[0].ndim - 1];
+    return ANIRA_OK;
+}
+
+/// How a processor moves the rings: the default bodies, its own phases at the chunk's hop (the
+/// model tensor's Time extent, D22), or its own phases at a fixed hop of 64.
+enum class Moves { Default, ChunksHop, FixedHop };
+
+constexpr size_t k_fixed_hop = 64;
+
+/// pre_process and post_process of a processor that moves slot 0's ring itself, mono and without
+/// an overlap: `count` elements per chunk, the chunk's hop or a fixed one.
+anira_status move_slot_zero(const anira_processor_ctx* ctx, bool input, bool fixed) noexcept {
+    anira_tensor tensor{};
+    anira_ring* ring = nullptr;
+    const anira_status exposed = input ? anira_processor_input_tensor(ctx, 0, &tensor)
+                                       : anira_processor_output_tensor(ctx, 0, &tensor);
+    const anira_status ringed = input ? anira_processor_input_ring(ctx, 0, &ring)
+                                      : anira_processor_output_ring(ctx, 0, &ring);
+    if (exposed != ANIRA_OK || ringed != ANIRA_OK) { return ANIRA_ERROR_INTERNAL; }
+    auto* data = static_cast<float*>(anira_tensor_data(&tensor, ANIRA_DTYPE_F32));
+    const size_t extent = anira_test::elements_of(tensor);
+    const size_t count = fixed ? std::min(k_fixed_hop, extent) : extent;
+    if (input) {
+        anira_ring_pop_block(ring, 0, data, ANIRA_DTYPE_F32, count);
+    } else {
+        anira_ring_push_block(ring, 0, data, ANIRA_DTYPE_F32, count);
+    }
+    return ANIRA_OK;
+}
+
+anira_status ANIRA_CALL pre_chunks_hop(const anira_processor_ctx* ctx, void*, void*) noexcept {
+    return move_slot_zero(ctx, true, false);
+}
+anira_status ANIRA_CALL post_chunks_hop(const anira_processor_ctx* ctx, void*, void*) noexcept {
+    return move_slot_zero(ctx, false, false);
+}
+anira_status ANIRA_CALL pre_fixed_hop(const anira_processor_ctx* ctx, void*, void*) noexcept {
+    return move_slot_zero(ctx, true, true);
+}
+anira_status ANIRA_CALL post_fixed_hop(const anira_processor_ctx* ctx, void*, void*) noexcept {
+    return move_slot_zero(ctx, false, true);
+}
+
+/// A processor, promised real-time in every phase it fills (inline runs them on the driver
+/// thread), that logs every inference's Time extent and its prepare record's template into `log`,
+/// and moves the rings as `moves` says.
+anira_processor_desc window_logger(WindowLog& log, Moves moves = Moves::Default) noexcept {
     anira_processor_desc desc = ANIRA_PROCESSOR_DESC_INIT;
+    desc.prepare = &log_template;
     desc.after_inference = &log_window;
-    desc.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE);
+    desc.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_AFTER_INFERENCE) |
+                           ANIRA_PHASE_BIT(ANIRA_PHASE_PRE_PROCESS) |
+                           ANIRA_PHASE_BIT(ANIRA_PHASE_POST_PROCESS);
+    if (moves == Moves::ChunksHop) {
+        desc.pre_process = &pre_chunks_hop;
+        desc.post_process = &post_chunks_hop;
+    } else if (moves == Moves::FixedHop) {
+        desc.pre_process = &pre_fixed_hop;
+        desc.post_process = &post_fixed_hop;
+    }
     desc.user_data = &log;
     return desc;
 }
@@ -153,15 +220,56 @@ anira_status ANIRA_CALL ones_process(const anira_engine_ctx* ctx,
     return ANIRA_OK;
 }
 
-/// What an engine of make_engine() computes.
-enum class Body { PassThrough, Difference, Ones };
+/// The upsampling engine: output 0 holds every element of input 0 twice (out[2i] = out[2i + 1] =
+/// in[i]), the engine of an output at the time ratio 2/1.
+anira_status ANIRA_CALL upsample_process(const anira_engine_ctx* ctx,
+                                         void* /*prepared*/,
+                                         void* /*user_data*/) noexcept {
+    const anira_tensor& in = ctx->inputs[0];
+    const anira_tensor& out = ctx->outputs[0];
+    const auto* source = static_cast<const float*>(anira_tensor_data(&in, ANIRA_DTYPE_F32));
+    auto* target = static_cast<float*>(anira_tensor_data(&out, ANIRA_DTYPE_F32));
+    const size_t count = anira_test::elements_of(in);
+    if (source == nullptr || target == nullptr || anira_test::elements_of(out) != 2 * count) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        target[2 * i] = source[i];
+        target[(2 * i) + 1] = source[i];
+    }
+    return ANIRA_OK;
+}
 
-/// A new engine object under anira.v2.custom of `body`, with per-call lengths and the real-time
-/// promise. The caller owns the handle.
+/// Whether the gated engine's calls may run; while not, each waits in process.
+std::atomic<bool> g_gate_open{true};
+
+/// The gated engine: the pass-through, or the ones engine of a generator, behind g_gate_open.
+anira_status ANIRA_CALL gated_process(const anira_engine_ctx* ctx,
+                                      void* /*prepared*/,
+                                      void* user_data) noexcept {
+    while (!g_gate_open.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return user_data != nullptr ? ones_process(ctx, nullptr, nullptr)
+                                : anira_test::passthrough(*ctx);
+}
+
+/// What an engine of make_engine() computes.
+enum class Body { PassThrough, Difference, Ones, Upsample, GatedPassThrough, GatedOnes };
+
+/// A new engine object under anira.v2.custom of `body`, with per-call lengths and, but for the
+/// gated engines (worker only: they wait), the real-time promise. The caller owns the handle.
 anira_custom_engine* make_engine(Body body) {
     anira_engine_desc desc = anira_test::passthrough_desc(k_per_call_flags);
     if (body == Body::Difference) { desc.process = &difference_process; }
     if (body == Body::Ones) { desc.process = &ones_process; }
+    if (body == Body::Upsample) { desc.process = &upsample_process; }
+    if (body == Body::GatedPassThrough || body == Body::GatedOnes) {
+        desc.process = &gated_process;
+        desc.flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME;
+        static int ones_marker = 0;
+        desc.user_data = body == Body::GatedOnes ? &ones_marker : nullptr;
+    }
     anira_custom_engine* engine = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
     EXPECT_EQ(anira_custom_engine_create(anira_test::k_custom, &desc, &engine, &err), ANIRA_OK)
@@ -244,17 +352,23 @@ float input_sample(size_t n) {
 
 /// Streams `blocks` of the input stream through a prepared handler, one call per block, worker
 /// calls waiting for every inference (anira_handler_process_wait without limit), inline calls the
-/// ordinary entry; every call delivers its block. The output stream.
-std::vector<float> stream(anira_handler* handler, const std::vector<size_t>& blocks, bool wait) {
+/// ordinary entry; every call delivers its block, `ratio` output samples per input sample. The
+/// input stream from its sample `start` on. The output stream.
+std::vector<float> stream(anira_handler* handler,
+                          const std::vector<size_t>& blocks,
+                          bool wait,
+                          size_t ratio = 1,
+                          size_t start = 0) {
     std::vector<float> output;
-    size_t position = 0;
+    size_t position = start;
     for (const size_t block : blocks) {
         std::vector<float> in(block);
         for (size_t i = 0; i < block; ++i) { in[i] = input_sample(position + i); }
-        std::vector<float> out(block, -1.0F);
+        std::vector<float> out(ratio * block, -1.0F);
         const std::array<int64_t, 2> extents{1, static_cast<int64_t>(block)};
+        const std::array<int64_t, 2> out_extents{1, static_cast<int64_t>(ratio * block)};
         const Tensor source = Tensor::from_host(in.data(), ANIRA_DTYPE_F32, extents);
-        const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
+        const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, out_extents);
         size_t delivered = 0;
         const anira_status status =
             wait ? anira_handler_process_wait(handler,
@@ -266,7 +380,7 @@ std::vector<float> stream(anira_handler* handler, const std::vector<size_t>& blo
                                               ANIRA_WAIT_FOREVER)
                  : anira_handler_process(handler, &source, 0, &sink, 0, &delivered);
         EXPECT_EQ(status, ANIRA_OK) << "the call of block " << block << " at " << position;
-        EXPECT_EQ(delivered, block) << "the call of block " << block << " at " << position;
+        EXPECT_EQ(delivered, ratio * block) << "the call of block " << block << " at " << position;
         output.insert(output.end(), out.begin(), out.end());
         position += block;
     }
@@ -311,19 +425,23 @@ const std::vector<size_t> k_blocks{32, 32,  32,  100, 512, 1,   63,  64, 300, 51
 struct Rig {
     Rig(const ModelConfig& model,
         const std::vector<anira_backend_id>& candidates,
-        const anira_custom_engine* engine)
-        : m_processor(window_logger(m_log))
+        const anira_custom_engine* engine,
+        Moves moves = Moves::Default)
+        : m_processor(window_logger(m_log, moves))
         , m_handler(m_context,
                     model,
                     candidates,
                     std::span<const anira_processor_desc>(&m_processor, 1),
                     engine) {}
 
-    /// Prepares under `contract` and forgets what a warm-up logged.
+    /// Prepares under `contract`; what a warm-up pass logged moves to m_warm_up.
     void prepare(const ContractHandle& contract) {
         ASSERT_EQ(m_handler.prepare(contract), ANIRA_OK) << m_handler.m_err.message;
+        m_warm_up = m_log.extents();
         m_log.clear();
     }
+
+    std::vector<int64_t> m_warm_up;
 
     WindowLog m_log;
     anira_processor_desc m_processor;
@@ -402,15 +520,18 @@ TEST(AbiCallWindows, TheOverlapIsRetainedAcrossWindowsOfEveryLength) {
 // Inline, with every block of the range a legal window (from a smallest window of 1): every call
 // runs its block as one window inside the ordinary entry, and the stream has no latency at all.
 // From a smallest window of 16 the blocks below it accumulate, inside the calls too, and the
-// latency is what may wait, 15. RealtimeSanitizer checks the entries in its tree.
+// latency is what may wait, 15. Under a largest window of 64 a call of 512 runs eight windows,
+// each shaped on the driver thread. RealtimeSanitizer checks the entries in its tree.
 TEST(AbiCallWindows, InlineRunsEachCallsWindowsInsideTheCall) {
     const std::vector<size_t> blocks{1, 7, 512, 64, 3, 300, 16, 15, 1, 200, 511, 2};
-    for (const int64_t smallest : {int64_t{1}, int64_t{16}}) {
-        SCOPED_TRACE("smallest window " + std::to_string(smallest));
-        const Legal legal{.m_first = smallest, .m_step = 1, .m_last = 4096};
+    for (const auto& [smallest, largest] : {std::pair{int64_t{1}, int64_t{4096}},
+                                            std::pair{int64_t{16}, int64_t{4096}},
+                                            std::pair{int64_t{16}, int64_t{64}}}) {
+        SCOPED_TRACE("window [" + std::to_string(smallest) + ", " + std::to_string(largest) + "]");
+        const Legal legal{.m_first = smallest, .m_step = 1, .m_last = largest};
         anira_custom_engine* engine = make_engine(Body::PassThrough);
         {
-            Rig rig(custom_flexible_model(legal, 4096), custom_row(), engine);
+            Rig rig(custom_flexible_model(legal, largest), custom_row(), engine);
             // 1 kHz: a sample's period is 1 ms, which the pass-through's call fits under any
             // sanitizer (the refusal of a call that does not fit its period reads the budget).
             ASSERT_NO_FATAL_FAILURE(
@@ -423,6 +544,11 @@ TEST(AbiCallWindows, InlineRunsEachCallsWindowsInsideTheCall) {
             if (smallest == 1) {
                 EXPECT_EQ(expected, std::vector<int64_t>(blocks.begin(), blocks.end()))
                     << "every block its own window";
+            }
+            if (largest == 64) {
+                EXPECT_EQ(std::ranges::count(expected, 64), 24)
+                    << "512 and 511 split into eight windows of 64 each, 300 into four, 200 into "
+                       "three, 64 is one";
             }
             expect_delayed(output, static_cast<size_t>(smallest - 1), input_sample);
             EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_OK);
@@ -455,9 +581,205 @@ TEST(AbiCallWindows, AGeneratorRunsTheWindowsOfItsDemand) {
     anira_custom_engine_destroy(engine);
 }
 
-// Under hybrid execution a call of several windows shares them with the inference threads: the
-// windows are the rule's (in the order their threads finish them), and the stream is the input
-// delayed by the latency.
+// The warm-up pass times the largest window a call runs, the stand-in for every window's time
+// (D34's estimate comes with its own measurements), and the processor's prepare record carries
+// that window too: 63 elements waiting beside a block of 512 under a window [64, 4096], 575.
+TEST(AbiCallWindows, TheWarmUpAndThePrepareRecordTakeTheLargestWindowACallRuns) {
+    ASSERT_TRUE(anira_test::fresh_core());
+    anira_custom_engine* engine = make_engine(Body::PassThrough);
+    {
+        Rig rig(custom_flexible_model(Legal{.m_first = 64}, 4096), custom_row(), engine);
+        ContractHandle contract(anira::Hard{.host_block_min = 1.0,
+                                            .host_block_max = 512.0,
+                                            .host_rate = anira_test::k_rate,
+                                            .budget = anira::Budget::measured()});
+        contract.hard_warmup(ANIRA_WARMUP_FIXED, 3);
+        contract.hard_execution(ANIRA_EXECUTION_WORKER);
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(contract));
+        EXPECT_EQ(rig.m_warm_up, std::vector<int64_t>(3, 575));
+        EXPECT_EQ(rig.m_log.m_template, 575);
+    }
+    anira_custom_engine_destroy(engine);
+}
+
+// An output at the time ratio 2/1 follows the anchor hop: each window of the input's T elements
+// is one of 2T on the output, and the upsampled stream comes out whole, at the latency in the
+// output's samples.
+TEST(AbiCallWindows, AnOutputAtATimeRatioFollowsEachWindow) {
+    const Legal legal{.m_first = 64, .m_step = 1, .m_last = 256};
+    anira_custom_engine* engine = make_engine(Body::Upsample);
+    {
+        ModelConfig model;
+        model.add_model_path(anira_test::k_custom, "custom-processor");
+        model.input(flexible_tensor("in", false, 64, 256, 0, 0));
+        model.output(flexible_tensor("out", false, 128, 512, 0, 0).time_ratio(2, 1));
+        Rig rig(model, custom_row(), engine);
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(
+            range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+        const std::vector<float> output = stream(rig.m_handler.m_handler, k_blocks, true, 2);
+        std::vector<int64_t> expected = walk_windows(k_blocks, legal);
+        for (int64_t& window : expected) { window *= 2; }
+        EXPECT_EQ(rig.m_log.extents(), expected);
+        expect_delayed(output, anira_handler_get_latency(rig.m_handler.m_handler, 0), [](size_t n) {
+            return input_sample(n / 2);
+        });
+        EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_OK);
+    }
+    anira_custom_engine_destroy(engine);
+}
+
+// A processor that moves the rings itself moves the chunk's hop, its model tensor's Time extent,
+// and the stream comes out whole; one that moves a fixed hop of 64 meets anira's count check, which
+// records ANIRA_ERROR_CONFIG at the first window of another length.
+TEST(AbiCallWindows, AProcessorMovesTheChunksHop) {
+    const Legal legal{.m_first = 64, .m_step = 1, .m_last = 256};
+    anira_custom_engine* engine = make_engine(Body::PassThrough);
+    {
+        Rig rig(custom_flexible_model(legal, 256), custom_row(), engine, Moves::ChunksHop);
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(
+            range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+        const std::vector<float> output = stream(rig.m_handler.m_handler, k_blocks, true);
+        EXPECT_EQ(rig.m_log.extents(), walk_windows(k_blocks, legal));
+        expect_delayed(output, anira_handler_get_latency(rig.m_handler.m_handler, 0), input_sample);
+        EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_OK);
+    }
+    {
+        Rig rig(custom_flexible_model(legal, 256), custom_row(), engine, Moves::FixedHop);
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(
+            range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+        static_cast<void>(stream(rig.m_handler.m_handler, {64}, true));
+        EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_OK)
+            << "a window of 64 is the fixed hop";
+        static_cast<void>(stream(rig.m_handler.m_handler, {100}, true, 1, 64));
+        EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_ERROR_CONFIG)
+            << "a window of 100 moved by 64";
+    }
+    anira_custom_engine_destroy(engine);
+}
+
+namespace {
+
+/// Holds the gated engine's gate closed for its scope and opens it when the scope ends, whatever
+/// a test's assertion did.
+struct GateHeld {
+    GateHeld() { g_gate_open.store(false, std::memory_order_release); }
+    ~GateHeld() { g_gate_open.store(true, std::memory_order_release); }
+    GateHeld(const GateHeld&) = delete;
+    GateHeld& operator=(const GateHeld&) = delete;
+    GateHeld(GateHeld&&) = delete;
+    GateHeld& operator=(GateHeld&&) = delete;
+};
+
+/// One ordinary call per block, from input sample `start` on (a pop of each block for a
+/// generator, `pop`), which may miss: the output stream.
+std::vector<float> stream_missing(anira_handler* handler,
+                                  const std::vector<size_t>& blocks,
+                                  size_t start,
+                                  bool pop) {
+    std::vector<float> output;
+    size_t position = start;
+    for (const size_t block : blocks) {
+        std::vector<float> in(block);
+        for (size_t i = 0; i < block; ++i) { in[i] = input_sample(position + i); }
+        std::vector<float> out(block, -1.0F);
+        const std::array<int64_t, 2> extents{1, static_cast<int64_t>(block)};
+        const Tensor source = Tensor::from_host(in.data(), ANIRA_DTYPE_F32, extents);
+        const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
+        size_t delivered = 0;
+        const anira_status status =
+            pop ? anira_handler_pop_data(handler, &sink, 0, &delivered)
+                : anira_handler_process(handler, &source, 0, &sink, 0, &delivered);
+        EXPECT_TRUE(status == ANIRA_OK || status == ANIRA_MISSED) << status;
+        output.insert(output.end(), out.begin(), out.end());
+        position += block;
+    }
+    return output;
+}
+
+/// The model of a generator: a Static input and the Streamed output "out" of the window
+/// [64, 256].
+ModelConfig generator_model() {
+    ModelConfig model;
+    model.add_model_path(anira_test::k_custom, "custom-processor");
+    model.input(anira_test::static_tensor("gain", {1}));
+    model.output(flexible_tensor("out", false, 64, 256, 0, 0));
+    return model;
+}
+
+}  // namespace
+
+// Under overload every hop of the smallest anchor hop a call made ready is dropped and filled
+// (ANIRA_ERROR_CAPACITY), whatever windows the calls run: while the engine is held, calls of 512
+// run out of chunks; once it runs again every output sample is the stream at its latency or a
+// fill (zeros), never a shifted one, and the stream is back at its latency. A generator drops the
+// hops of its demand the same way.
+TEST(AbiCallWindows, ADropUnderOverloadKeepsTheStreamAligned) {
+    const Legal legal{.m_first = 64, .m_step = 1, .m_last = 256};
+    for (const bool generator : {false, true}) {
+        SCOPED_TRACE(generator ? "generator" : "input-driven");
+        anira_custom_engine* engine =
+            make_engine(generator ? Body::GatedOnes : Body::GatedPassThrough);
+        {
+            Rig rig(generator ? generator_model() : custom_flexible_model(legal, 256),
+                    custom_row(),
+                    engine);
+            ASSERT_NO_FATAL_FAILURE(rig.prepare(
+                range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_WORKER, 0.1)));
+            anira_handler* h = rig.m_handler.m_handler;
+            const std::vector<size_t> blocks(12, 512);
+            std::vector<float> output;
+            {
+                const GateHeld held;
+                output = stream_missing(h, blocks, 0, generator);
+                EXPECT_EQ(anira_handler_rt_error(h), ANIRA_ERROR_CAPACITY);
+            }
+            const std::vector<float> after =
+                generator ? pop_stream(h, blocks) : stream(h, blocks, true, 1, size_t{512} * 12);
+            output.insert(output.end(), after.begin(), after.end());
+            const size_t latency = anira_handler_get_latency(h, 0);
+            for (size_t n = 0; n < output.size(); ++n) {
+                const float exact =
+                    n < latency ? 0.0F : (generator ? 1.0F : input_sample(n - latency));
+                ASSERT_TRUE(output[n] == exact || output[n] == 0.0F)
+                    << "output sample " << n << " is " << output[n] << ", the stream " << exact;
+            }
+            for (size_t n = output.size() - (size_t{4} * 512); n < output.size(); ++n) {
+                ASSERT_EQ(output[n], generator ? 1.0F : input_sample(n - latency))
+                    << "output sample " << n << ": back at the latency";
+            }
+        }
+        anira_custom_engine_destroy(engine);
+    }
+}
+
+namespace {
+
+/// The windows each call of `blocks` runs, by the rule (walk_windows), per call.
+std::vector<size_t> windows_per_call(const std::vector<size_t>& blocks, const Legal& legal) {
+    std::vector<size_t> counts;
+    std::vector<size_t> prefix;
+    size_t before = 0;
+    for (const size_t block : blocks) {
+        prefix.push_back(block);
+        const size_t total = walk_windows(prefix, legal).size();
+        counts.push_back(total - before);
+        before = total;
+    }
+    return counts;
+}
+
+/// The offers the inference threads took off the queue so far, served or dropped.
+uint64_t offers_taken() {
+    using anira::scheduler::InferenceThread;
+    return InferenceThread::num_offers_served() + InferenceThread::num_offers_dropped();
+}
+
+}  // namespace
+
+// Under hybrid execution a call of several windows shares them with the inference threads: every
+// window but the first of such a call is offered (served or dropped by an inference thread, once
+// each), the windows are the rule's (in the order their threads finish them), and the stream is
+// the input delayed by the latency.
 TEST(AbiCallWindows, HybridSharesTheWindowsOfACall) {
     const Legal legal{.m_first = 64, .m_step = 1, .m_last = 256};
     anira_custom_engine* engine = make_engine(Body::PassThrough);
@@ -465,6 +787,7 @@ TEST(AbiCallWindows, HybridSharesTheWindowsOfACall) {
         Rig rig(custom_flexible_model(legal, 256), custom_row(), engine);
         ASSERT_NO_FATAL_FAILURE(rig.prepare(
             range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_HYBRID, 0.1)));
+        const uint64_t taken = offers_taken();
         const std::vector<float> output = stream(rig.m_handler.m_handler, k_blocks, true);
         std::vector<int64_t> extents = rig.m_log.extents();
         std::vector<int64_t> expected = walk_windows(k_blocks, legal);
@@ -473,8 +796,55 @@ TEST(AbiCallWindows, HybridSharesTheWindowsOfACall) {
         EXPECT_EQ(extents, expected);
         expect_delayed(output, anira_handler_get_latency(rig.m_handler.m_handler, 0), input_sample);
         EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_OK);
+        uint64_t offers = 0;
+        for (const size_t count : windows_per_call(k_blocks, legal)) {
+            offers += count >= 2 ? count - 1 : 0;
+        }
+        ASSERT_GT(offers, 0U);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (offers_taken() - taken < offers && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(offers_taken() - taken, offers);
     }
     anira_custom_engine_destroy(engine);
+}
+
+// Under hybrid execution an ordinary call waits by the driver ratio only where it shares, a call
+// of two windows or more: a block of 130 runs one window (it holds two hops of the smallest anchor
+// hop, 64) and does not wait; a block of 512 runs two windows and does. The same for a generator's
+// pops.
+TEST(AbiCallWindows, AHybridCallWaitsWhereItFormsSeveralWindows) {
+    const Legal legal{.m_first = 64, .m_step = 1, .m_last = 256};
+    for (const bool generator : {false, true}) {
+        SCOPED_TRACE(generator ? "generator" : "input-driven");
+        anira_custom_engine* engine = make_engine(generator ? Body::Ones : Body::PassThrough);
+        {
+            Rig rig(generator ? generator_model() : custom_flexible_model(legal, 256),
+                    custom_row(),
+                    engine);
+            ASSERT_NO_FATAL_FAILURE(rig.prepare(
+                range_contract(1.0, 512.0, anira_test::k_rate, ANIRA_EXECUTION_HYBRID, 0.1)));
+            anira_handler* h = rig.m_handler.m_handler;
+            const anira::InferenceManager& manager = *h->m_manager;
+            // A call that collects everything ahead of each probe: nothing is in flight then.
+            const auto flush = [&](size_t start) {
+                if (generator) {
+                    static_cast<void>(pop_stream(h, {64}));
+                } else {
+                    static_cast<void>(stream(h, {64}, true, 1, start));
+                }
+            };
+            flush(0);
+            const uint64_t waits = manager.ratio_waits();
+            static_cast<void>(stream_missing(h, {130}, 64, generator));
+            EXPECT_EQ(manager.ratio_waits(), waits) << "one window: no wait";
+            flush(194);
+            static_cast<void>(stream_missing(h, {512}, 258, generator));
+            EXPECT_EQ(manager.ratio_waits(), waits + 1) << "two windows: the ratio's wait";
+        }
+        anira_custom_engine_destroy(engine);
+    }
 }
 
 #if defined(USE_ONNXRUNTIME) || defined(USE_LIBTORCH)

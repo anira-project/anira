@@ -426,9 +426,10 @@ std::vector<unsigned int> LatencyCalculator::sync_latencies(
     int64_t steps = 0;  // k, the common delay in 1/g hops
     for (size_t i = 0; i < latencies.size(); ++i) {
         if (output_sizes[i] > 0) {
+            // ceil(g L_i / P_i) as ceil(L_i / (P_i / g)): g divides P_i, and no product forms.
             steps = std::max(steps,
-                             ceil_div(grid * static_cast<int64_t>(latencies[i]),
-                                      static_cast<int64_t>(output_sizes[i])));
+                             ceil_div(static_cast<int64_t>(latencies[i]),
+                                      static_cast<int64_t>(output_sizes[i]) / grid));
         }
     }
     std::vector<unsigned int> result;
@@ -687,20 +688,20 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
             "most "
             "2^48 steps per hop; declare blocks of smaller denominators.");
     }
-    m_window_units = grid.m_hop * factor;
+    m_varying_units = grid.m_hop * factor;
     // The worst block: the two ends, each the block it is, and the multiples between them, band by
     // band.
     WindowsWorstCase worst;
     for_each_band(grid, [&](int64_t low, int64_t high) {
         windows_over_band(calls, grid, low, high, pickup, worst);
     });
-    if (worst.m_delay > (k_max_grid_units - m_window_units) / factor) {
+    if (worst.m_delay > (k_max_grid_units - m_varying_units) / factor) {
         throw std::invalid_argument(
             "contract: the latency of the host blocks under this inference time is too large to "
             "represent.");
     }
     // Lambda = (U - 1) / U + D j / G hops at the worst block.
-    m_window_numerator = (m_window_units - 1) + (worst.m_delay * factor);
+    m_varying_numerator = (m_varying_units - 1) + (worst.m_delay * factor);
     m_num_structs = static_cast<size_t>(std::max<int64_t>(worst.m_structs, 1));
     m_feasible = worst.m_feasible;
 }
@@ -764,7 +765,7 @@ void LatencyCalculator::size_for_one_hop(const BlockGrid& grid, double pickup) {
 
 double LatencyCalculator::get_latency_hops() const {
     if (m_calls_vary) {
-        return static_cast<double>(m_window_numerator) / static_cast<double>(m_window_units);
+        return static_cast<double>(m_varying_numerator) / static_cast<double>(m_varying_units);
     }
     return static_cast<double>(m_latency_numerator) / static_cast<double>(m_rho.m_denominator);
 }
@@ -786,6 +787,37 @@ std::vector<float> LatencyCalculator::get_output_latencies() const {
     return result;
 }
 
+namespace {
+
+/// floor(size * numerator / denominator), the latency of an output of hop `size` at
+/// numerator / denominator hops, in samples: reduced by the greatest common divisor of the size
+/// and the denominator first, exact in int64 where the product fits, else rounded up in long
+/// double (a latency only errs long). std::invalid_argument past what an unsigned int holds.
+unsigned int latency_samples(int64_t size, int64_t numerator, int64_t denominator) {
+    if (denominator <= 0) { return 0; }  // no grid has no units; never one of the calculator's
+    const int64_t common =
+        std::max<int64_t>(LatencyCalculator::greatest_common_divisor(size, denominator), 1);
+    const int64_t reduced_size = size / common;
+    const int64_t reduced_denominator = denominator / common;
+    long double samples = 0.0L;
+    if (numerator == 0 || reduced_size <= INT64_MAX / numerator) {
+        const int64_t exact = reduced_size * numerator / reduced_denominator;  // the floor
+        samples = static_cast<long double>(exact);
+    } else {
+        samples =
+            std::ceil(static_cast<long double>(reduced_size) * static_cast<long double>(numerator) /
+                      static_cast<long double>(reduced_denominator));
+    }
+    if (samples > static_cast<long double>(std::numeric_limits<unsigned int>::max())) {
+        throw std::invalid_argument(
+            "contract: the latency of the host blocks under this inference time passes the "
+            "largest a ring counts (2^32 - 1 samples).");
+    }
+    return static_cast<unsigned int>(samples);
+}
+
+}  // namespace
+
 std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const {
     // floor(P_i Lambda) in exact integer arithmetic, for the fixed block and for the grid,
     // each synchronized across the outputs; the larger of the two per output.
@@ -793,15 +825,15 @@ std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const
         std::vector<unsigned int> latencies;
         latencies.reserve(m_output_sizes.size());
         for (size_t const output_size : m_output_sizes) {
-            latencies.push_back(output_size > 0
-                                    ? static_cast<unsigned int>(static_cast<int64_t>(output_size) *
-                                                                numerator / denominator)
-                                    : 0U);
+            latencies.push_back(
+                output_size > 0
+                    ? latency_samples(static_cast<int64_t>(output_size), numerator, denominator)
+                    : 0U);
         }
         return sync_latencies(latencies, m_output_sizes);
     };
     // Calls that vary in length: the one bound over every block (size_for_varying_windows()).
-    if (m_calls_vary) { return per_output(m_window_numerator, m_window_units); }
+    if (m_calls_vary) { return per_output(m_varying_numerator, m_varying_units); }
     std::vector<unsigned int> result = per_output(m_latency_numerator, m_rho.m_denominator);
     if (m_is_range) {
         std::vector<unsigned int> const grid = per_output(m_grid_numerator, m_grid_hop);

@@ -793,10 +793,10 @@ private:
     int64_t m_latency_numerator = 0;  ///< Fixed block: @f$\Lambda = numerator / q@f$
     int64_t m_grid_numerator = 0;     ///< Grid: @f$\Lambda' = numerator / m\_grid\_hop@f$
     /// Whether the calls vary in length (capi::CallAnchorHops::varies): the figures are the bound
-    /// of size_for_varying_windows(), m_window_numerator over m_window_units hops
+    /// of size_for_varying_windows(), m_varying_numerator over m_varying_units hops
     bool m_calls_vary = false;
-    int64_t m_window_units = 1;               ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
-    int64_t m_window_numerator = 0;           ///< Varying calls: @f$\Lambda = numerator / U@f$
+    int64_t m_varying_units = 1;               ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
+    int64_t m_varying_numerator = 0;           ///< Varying calls: @f$\Lambda = numerator / U@f$
     size_t m_num_structs = 0;                 ///< Slots, max over fixed block and grid
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };

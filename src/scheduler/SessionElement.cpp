@@ -361,8 +361,9 @@ void SessionElement::shape_chunk(ThreadSafeStruct& chunk,
                                            std::vector<anira_tensor>& tensors) noexcept {
         for (size_t slot = 0; slot < specs.size() && slot < tensors.size(); ++slot) {
             const capi::DerivedSpec& spec = specs[slot];
-            if (!calls.vary_extent_of(spec)) { continue; }
-            tensors[slot].shape[*spec.m_time_axis] = capi::window_at_anchor_hop(spec, anchor_hop);
+            const std::optional<size_t> time = spec.m_time_axis;
+            if (!time.has_value() || !calls.vary_extent_of(spec)) { continue; }
+            tensors[slot].shape[*time] = capi::window_at_anchor_hop(spec, anchor_hop);
         }
     };
     side(m_derived.m_inputs, chunk.m_input_tensors);
@@ -527,8 +528,9 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
     std::vector<capi::DerivedSpec> outputs = m_derived.m_outputs;
     for (std::vector<capi::DerivedSpec>* side : {&inputs, &outputs}) {
         for (capi::DerivedSpec& spec : *side) {
-            if (!calls.vary_extent_of(spec)) { continue; }
-            spec.m_dims[*spec.m_time_axis] = capi::window_at_anchor_hop(spec, calls.m_largest);
+            const std::optional<size_t> time = spec.m_time_axis;
+            if (!time.has_value() || !calls.vary_extent_of(spec)) { continue; }
+            spec.m_dims[*time] = capi::window_at_anchor_hop(spec, calls.m_largest);
         }
     }
     for (size_t i = 0; i < m_num_structs; ++i) {
