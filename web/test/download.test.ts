@@ -72,7 +72,7 @@ test('logWarning writes a Warning record in the group anira.web through anira_lo
 test('a body cut short is fetched again, and the second attempt is the result', async (t) => {
   const warn = warnings(t)
   const { fetcher, calls } = fakeFetch([cutShort, ok])
-  const bytes = await download(URL_, 'anira', warn, fetcher, NO_WAIT)
+  const bytes = await download(URL_, { label: 'anira', warn }, fetcher, NO_WAIT)
   assert.deepEqual([...bytes], BYTES)
   assert.equal(calls.length, 2)
   assert.equal(warn.mock.callCount(), 1)
@@ -86,7 +86,10 @@ test('a body cut short is fetched again, and the second attempt is the result', 
 test('a request that throws is made again', async (t) => {
   const warn = warnings(t)
   const { fetcher, calls } = fakeFetch([new TypeError('Failed to fetch'), ok])
-  assert.deepEqual([...(await download(URL_, 'anira', warn, fetcher, NO_WAIT))], BYTES)
+  assert.deepEqual(
+    [...(await download(URL_, { label: 'anira', warn }, fetcher, NO_WAIT))],
+    BYTES
+  )
   assert.equal(calls.length, 2)
 })
 
@@ -94,7 +97,10 @@ test('503, 408 and 429 are tried again', async (t) => {
   const warn = warnings(t)
   for (const code of [503, 408, 429, 500]) {
     const { fetcher, calls } = fakeFetch([status(code), ok])
-    assert.deepEqual([...(await download(URL_, 'anira', warn, fetcher, NO_WAIT))], BYTES)
+    assert.deepEqual(
+      [...(await download(URL_, { label: 'anira', warn }, fetcher, NO_WAIT))],
+      BYTES
+    )
     assert.equal(calls.length, 2, `${code}: two attempts`)
   }
   assert.match(String(warn.mock.calls[0].arguments[0]), /attempt 1 of 4: HTTP 503\)/)
@@ -105,7 +111,7 @@ test('404 (and any other status) is final at once', async (t) => {
   for (const code of [404, 403, 401, 400]) {
     const { fetcher, calls } = fakeFetch([status(code), ok])
     await assert.rejects(
-      download(URL_, 'onnxruntime-web', warn, fetcher, NO_WAIT),
+      download(URL_, { label: 'onnxruntime-web', warn }, fetcher, NO_WAIT),
       new RegExp(`^Error: onnxruntime-web: fetching ${URL_} failed: HTTP ${code}$`)
     )
     assert.equal(calls.length, 1, `${code}: one attempt`)
@@ -123,7 +129,7 @@ test('after the last attempt the error names the URL, the attempts and the last 
     () => ({ ...cutShort(), arrayBuffer: () => Promise.reject(last) }) as Response,
   ])
   await assert.rejects(
-    download(new URL(URL_), 'anira', warn, fetcher, NO_WAIT),
+    download(new URL(URL_), { label: 'anira', warn }, fetcher, NO_WAIT),
     (error: Error) => {
       assert.equal(
         error.message,
@@ -171,20 +177,23 @@ test('the synchronous request is made again after a throw or a 5xx, and a 404 is
     503,
     200,
   ])
-  assert.deepEqual([...downloadSync(URL_, 'onnxruntime-web', warn, NO_WAIT)], BYTES)
+  assert.deepEqual(
+    [...downloadSync(URL_, { label: 'onnxruntime-web', warn }, NO_WAIT)],
+    BYTES
+  )
   assert.equal(attempts(), 3)
   assert.equal(warn.mock.callCount(), 2)
 
   attempts = fakeXhr(t, [404, 200])
   assert.throws(
-    () => downloadSync(URL_, 'onnxruntime-web', warn, NO_WAIT),
+    () => downloadSync(URL_, { label: 'onnxruntime-web', warn }, NO_WAIT),
     new RegExp(`^Error: onnxruntime-web: fetching ${URL_} failed: HTTP 404$`)
   )
   assert.equal(attempts(), 1)
 
   attempts = fakeXhr(t, [0])
   assert.throws(
-    () => downloadSync(URL_, 'onnxruntime-web', warn, NO_WAIT),
+    () => downloadSync(URL_, { label: 'onnxruntime-web', warn }, NO_WAIT),
     (error: Error) =>
       error.message ===
         `onnxruntime-web: fetching ${URL_} failed after 4 attempts: the request did not ` +

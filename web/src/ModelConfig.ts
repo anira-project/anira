@@ -121,7 +121,7 @@ export class ModelConfig {
     const fetcher: Fetcher = options.fetch ?? globalThis.fetch
     const configUrl = new URL(url, pageUrl())
     const json = new TextDecoder().decode(
-      await download(configUrl, 'anira', logWarning(anira.abi), fetcher)
+      await download(configUrl, { label: 'anira', warn: logWarning(anira.abi) }, fetcher)
     )
     return ModelConfig.fromJson(anira, json, {
       ...options,
@@ -138,6 +138,7 @@ export class ModelConfig {
     const { abi } = anira
     const fetcher: Fetcher = options.fetch ?? globalThis.fetch
     const baseUrl = new URL(options.baseUrl ?? pageUrl() ?? '', pageUrl())
+    const log = { label: 'anira', warn: logWarning(abi) }
     const config = new ModelConfig(abi, abi.anira_model_config_from_json(json, null))
     try {
       const enabled = enabledEngines(abi)
@@ -166,10 +167,7 @@ export class ModelConfig {
           url: new URL(path, baseUrl),
         }
         if (!fetchModel(entry)) continue
-        config.setModelBytes(
-          index,
-          await download(entry.url, 'anira', logWarning(abi), fetcher)
-        )
+        config.setModelBytes(index, await download(entry.url, log, fetcher))
       }
     } catch (error) {
       config.destroy()

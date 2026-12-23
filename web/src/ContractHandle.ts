@@ -157,7 +157,11 @@ export class ContractHandle {
       (globalThis as { location?: { href: string } }).location?.href
     )
     const json = new TextDecoder().decode(
-      await download(contractUrl, 'anira', logWarning(anira.abi), fetcher)
+      await download(
+        contractUrl,
+        { label: 'anira', warn: logWarning(anira.abi) },
+        fetcher
+      )
     )
     return ContractHandle.fromJson(anira, json)
   }
