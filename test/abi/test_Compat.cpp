@@ -2346,6 +2346,22 @@ TEST(AbiCompat, SmallerBuffersAreTheFinestStreamsSamples) {
                   whole_latent_samples.get_synced_output_latencies()[0])
             << "the finest stream's samples are blocks the whole latent samples do not count";
     }
+    // The reference named by its index is read: the audio output, the finest stream itself, whose
+    // sample is one anchor element.
+    shim.m_handler.prepare(v2::HostConfig(32.F, 800.F, true, 0, false));
+    const std::shared_ptr<anira::SessionElement> audio =
+        anira_test::session_of(shim.m_handler.native());
+    ASSERT_NE(audio, nullptr);
+    EXPECT_EQ(audio->hard_stream().m_contract.m_host_block_min, 1.0);
+    EXPECT_EQ(audio->hard_stream().m_contract.m_host_block_quantum, 1.0);
+    EXPECT_EQ(audio->hard_stream().m_contract.m_host_block_max, 32.0);
+    // A buffer below one sample of the finest stream is its own smallest block: one block.
+    shim.m_handler.prepare(v2::HostConfig(0.1F, 100.F, true));
+    const std::shared_ptr<anira::SessionElement> below =
+        anira_test::session_of(shim.m_handler.native());
+    ASSERT_NE(below, nullptr);
+    EXPECT_EQ(below->hard_stream().m_contract.m_host_block_min, static_cast<double>(0.1F));
+    EXPECT_EQ(below->hard_stream().m_contract.m_host_block_max, static_cast<double>(0.1F));
     shim.m_handler.prepare(v2::HostConfig(4.F, 100.F));
     const std::shared_ptr<anira::SessionElement> fixed =
         anira_test::session_of(shim.m_handler.native());
