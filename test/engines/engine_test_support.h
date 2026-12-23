@@ -10,13 +10,14 @@
 // engines that set ANIRA_ENGINE_FLAG_DYNAMIC_TIME (a record of the bundled VariantGainNetwork
 // whose Time axis varies, run through a session's own executor).
 
+#include <anira/abi/config.h>
+#include <anira/abi/context.h>
 #include <anira/abi/engine.h>
 #include <anira/abi/enums.h>
 #include <anira/abi/lifecycle.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
-#include <anira/anira.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -592,6 +593,28 @@ inline void expect_a_run_sized_output_is_checked_after_a_change_of_length(anira_
     }
 }
 
+/// A context of the default config for as long as it lives: a core, whose real-time log queue a
+/// failing call's record goes through (an engine test holds no handler). Made through the C
+/// entries: an engine test's translation unit may include a runtime's headers beside this one,
+/// and anira.hpp's anira::Tensor would meet LibTorch's forward-declared at::Tensor there
+/// (clang-tidy's bugprone-forward-declaration-namespace).
+struct ScopedContext {
+    ScopedContext() {
+        anira_error error = ANIRA_ERROR_INIT;
+        anira_context_config* config = nullptr;
+        EXPECT_EQ(anira_context_config_create(&config, &error), ANIRA_OK) << error.message;
+        EXPECT_EQ(anira_context_create(config, &m_context, &error), ANIRA_OK) << error.message;
+        anira_context_config_destroy(config);
+    }
+    ~ScopedContext() { anira_context_destroy(m_context); }
+    ScopedContext(const ScopedContext&) = delete;
+    ScopedContext& operator=(const ScopedContext&) = delete;
+    ScopedContext(ScopedContext&&) = delete;
+    ScopedContext& operator=(ScopedContext&&) = delete;
+
+    anira_context* m_context = nullptr;
+};
+
 /// The zero-position model's record on `engine` from `bytes` (data_dependent_models.h): input
 /// "data" float32 [16], output "indices" int64 [1, ANIRA_DATA_DEPENDENT], the positions of the
 /// input's zero elements (D4).
@@ -661,7 +684,7 @@ inline void expect_a_data_dependent_output_fills_the_front_of_its_capacity(
     const unsigned char* bytes,
     size_t size) {
     // A context: the core's real-time log queue, which the failing call's record goes through.
-    const anira::Context context{anira::ContextConfig{}};
+    const ScopedContext context;
     RecordCollector collector;
     const OwnExecutorSession session(zero_positions_record(engine, bytes, size));
     ASSERT_NE(session.own(), nullptr);
