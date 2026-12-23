@@ -468,9 +468,9 @@ axis exact), packed in the produced shape and the rest untouched, and writes the
 into the destination's descriptor. The plan row's slot reads ``ANIRA_EDGE_COPY`` with
 ``ANIRA_MOVER_ANIRA`` and a reason that says so (ONNX Runtime's beside its provider's readback off
 the host path). A result past the capacity is ``ANIRA_ERROR_CAPACITY``, the needed extent in the
-message, and nothing is copied into that output. TensorFlow Lite, LiteRT, ExecuTorch and a registered engine refuse
-the marker at load (``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine): ``process`` has no way yet to
-state the extent it produced.
+message, and nothing is copied into that output. TensorFlow Lite, LiteRT, ExecuTorch and a
+registered engine refuse the marker at load (``ANIRA_ERROR_NOT_SUPPORTED``, naming the engine):
+``process`` has no way yet to state the extent it produced.
 
 ``ANIRA_PREPARE_EXCLUSIVE``, ``ANIRA_PREPARE_OWN_EXECUTOR``
 and ``ANIRA_ENGINE_CALL_OWN_EXECUTOR`` are anira's, not the engine's: they say what the handler is and

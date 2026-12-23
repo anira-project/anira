@@ -208,7 +208,8 @@ public:
     /// (call_extents: a Time extent up to the template's, ANIRA_ENGINE_FLAG_DYNAMIC_TIME):
     /// ANIRA_ERROR_INVALID_ARGUMENT for a descriptor this adapter cannot hand the engine,
     /// ANIRA_ERROR_ENGINE for a failing run or a result of another dtype or size than the
-    /// call's output descriptor.
+    /// call's output descriptor, ANIRA_ERROR_CAPACITY for an output whose extent the model
+    /// decides past its destination's capacity (CallSlot::deliver_data_dependent).
     anira_status process(const anira_engine_ctx& ctx) noexcept override;
 
     /// The calls at the template a warm-up makes at least: TorchScript's graph executor profiles
@@ -394,7 +395,7 @@ void Instance::deliver(const c10::IValue& result, const anira_engine_ctx& ctx) {
                                   std::string(c10::toString(tensor.scalar_type())) +
                                   " tensor, not " + capi::dtype_word(dtype));
         }
-        if (output.record().data_dependent_axis().has_value()) {
+        if (m_record->output_is_data_dependent(slot)) {
             // The model decides this output's extent: its produced elements go into the front of
             // the destination, whose extent there is the capacity (deliver_data_dependent).
             if (m_discarding) { continue; }
