@@ -52,6 +52,8 @@ The memory is shared, so a config, a handler, a ring or a tensor lives at one ad
 thread and a pointer crosses as a number. ``std::mutex`` is a real futex mutex across the
 threads (the module links ``-pthread``); the audio thread never waits on one.
 
+.. _web-registry:
+
 The Scope Registry
 ------------------
 
@@ -68,7 +70,14 @@ the scope's ``env`` (its bindings and its ``Module``). :js:func:`~registry.defin
 
 A hook that throws is caught in the trampoline and reported on the console (rate-limited); the
 call fails the usual way (zeros, the real-time error latched). No JavaScript exception unwinds
-through a C frame.
+through a C frame. A hook that returns a Promise (an ``async`` method, also one that never awaits)
+fails its call the same way: the C call returns before the Promise settles, so anira cannot wait
+for it, and the registry answers the status a throw gets, ``ANIRA_ERROR_ENGINE`` for an engine's
+``process`` and ``ANIRA_ERROR_UNKNOWN`` for a processor's phase. The first such Promise of a method
+in a scope logs one Error record (``anira.web``) naming the engine or the processor and the method,
+through the real-time queue, which the page's ``drainLog`` delivers from every scope.
+Asynchronous JavaScript callbacks come in M4 (:ref:`web-realms`); an engine's ``init``, which the
+Worker awaits before its loop, may be asynchronous already.
 
 Where Each Phase Runs
 ---------------------
@@ -157,7 +166,8 @@ instantiate) and then enters the C loop, which blocks: it parks on ``memory.atom
 the queue is empty and calls ``process`` synchronously when work arrives. From then until the stop
 the Worker's event loop never runs again: no promise continuation, no ``onmessage``, no
 ``setTimeout`` and no ``fetch`` completion. ``process`` is therefore synchronous; ``init`` may be
-``async``.
+``async``. A ``process``, or a processor's phase, that returns a Promise fails its call
+(:ref:`the scope registry <web-registry>`).
 
 Once the Workers run, what reaches a processor or an engine is what the shared memory carries:
 
@@ -178,8 +188,10 @@ clock).
 .. warning::
    **Asynchronous engines are not supported.** An inference that completes as a promise cannot
    run in ``process``: onnxruntime-web's ``session.run()``, a WebGPU readback (``mapAsync``),
-   tfjs's ``data()``. They come with the Async contract in a later pre-release: an engine that
-   completes a job later.
+   tfjs's ``data()``. A ``process`` that returns a Promise fails every inference with
+   ``ANIRA_ERROR_ENGINE``, also an ``async`` one that wrote its outputs before it returned.
+   Asynchronous JavaScript callbacks, these engines and WebGPU in the browser among them, come in
+   M4 of the 3.0 roadmap.
 
 The Memory and Its Views
 ------------------------

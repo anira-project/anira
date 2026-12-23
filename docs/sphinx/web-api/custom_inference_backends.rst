@@ -47,7 +47,7 @@ The object ``load`` returns (``Engine.Loaded``) is one loaded model of the engin
   that dtype over the tensor's data (``Float32Array`` for float32, ``Int16Array`` for int16,
   ``BigInt64Array`` for int64, the 16-bit words as a ``Uint16Array`` for float16 and bfloat16, the
   bytes as a ``Uint8Array`` for bool8); and ``f32``, ``data`` when the tensor is float32. It fills
-  the outputs and returns an ``anira_status``.
+  the outputs and returns an ``anira_status``, synchronously (below).
 - ``reset(ctx)`` (optional, with ``hooks: ANIRA_EM_ENGINE_HOOK_RESET`` in ``addEngine``) runs at a
   new stream of an exclusive handler and at the first inference behind a switch to another model
   variant under ``ANIRA_VARIANT_STATE_FRESH`` (:ref:`usage-variant-state`), on the Worker that takes
@@ -60,7 +60,12 @@ threads.
 
 ``process`` must be synchronous: the Worker's event loop does not run while it is in its loop, so
 an engine whose inference is a promise (onnxruntime-web's ``session.run()``, a WebGPU readback)
-cannot run there yet. :ref:`web-realms` says what an engine can reach once the Worker runs.
+cannot run there yet. A ``process`` that returns a Promise fails its inference with
+``ANIRA_ERROR_ENGINE``, as one that throws does (zeros, the real-time error latched), and the first
+one on a Worker logs one Error record naming the engine. An ``async`` ``process`` that never
+awaits returns a Promise too, so it fails although it wrote its outputs: remove the ``async``.
+Asynchronous engines come in M4 of the 3.0 roadmap; ``init`` is the one member that may be
+asynchronous now. :ref:`web-realms` says what an engine can reach once the Worker runs.
 
 .. _web-engine-loaded:
 
