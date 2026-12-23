@@ -68,6 +68,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -442,6 +443,7 @@ public:
     SetRig& operator=(SetRig&&) = delete;
 
     anira_handler* h() const { return m_handler; }
+    anira_context* context() const { return m_context.m_context; }
 
     anira_status prepare(const anira::ContractHandle& contract) {
         anira_error err = ANIRA_ERROR_INIT;
@@ -3260,6 +3262,16 @@ namespace {
 constexpr const char* k_inside_chunk =
     "called on an inference thread inside a chunk of the same handler's session";
 
+/// The first hop the test pushed (the ramp's block 1), delivered: the latency's silence out of the
+/// output ring, then the hop times `factor`, the gain of the variant its chunk ran on.
+void expect_first_hop(anira_handler* handler, size_t latency, float factor) {
+    ASSERT_TRUE(wait_for([&] { return anira_test::available(handler) >= latency + k_hop; }));
+    pop_latency(handler);
+    const std::vector<float> out = pop_hop(handler);
+    const std::vector<float> in = anira_test::ramp(1, k_hop);
+    for (size_t i = 0; i < k_hop; ++i) { ASSERT_EQ(out[i], in[i] * factor) << "sample " << i; }
+}
+
 /// The refusals reentering_control_calls() got back: the three statuses and the removal's
 /// message, and the destroy's one Error record (in a build that logs).
 void expect_refused_inside_chunk(const ControlReentry& reentry, RecordCollector& collector) {
@@ -3319,12 +3331,7 @@ TEST(VariantSet, AControlEntryFromAHookOnAnInferenceThreadIsRefused) {
     EXPECT_EQ(anira_handler_get_plan(rig.h()), 0U) << "the hook's selection";
     EXPECT_EQ(rig.m_engine.calls_of(4.0F), 0) << "a refused add ran its pass";
 
-    // The chunk is in the stream: the latency's silence, then the hop times its factor.
-    ASSERT_TRUE(wait_for([&] { return anira_test::available(rig.h()) >= latency + k_hop; }));
-    pop_latency(rig.h());
-    const std::vector<float> out = pop_hop(rig.h());
-    const std::vector<float> in = anira_test::ramp(1, k_hop);
-    for (size_t i = 0; i < k_hop; ++i) { ASSERT_EQ(out[i], in[i] * 2.0F) << "sample " << i; }
+    expect_first_hop(rig.h(), latency, 2.0F);
     ASSERT_EQ(rig.remove(1), ANIRA_OK) << rig.m_message;
 }
 
@@ -3398,11 +3405,7 @@ TEST(VariantSet, AControlEntryFromAnEnginesProcessOnAnInferenceThreadIsRefused) 
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}))
         << "a refused removal removed";
-    ASSERT_TRUE(wait_for([&] { return anira_test::available(rig.h()) >= latency + k_hop; }));
-    pop_latency(rig.h());
-    const std::vector<float> out = pop_hop(rig.h());
-    const std::vector<float> in = anira_test::ramp(1, k_hop);
-    for (size_t i = 0; i < k_hop; ++i) { ASSERT_EQ(out[i], in[i] * 2.0F) << "sample " << i; }
+    expect_first_hop(rig.h(), latency, 2.0F);
 }
 
 // The session an add builds for its variant is the handler's too: under worker execution the
@@ -3448,10 +3451,10 @@ TEST(VariantSet, AControlEntryFromAnEngineInsideAnAddsWarmUpIsRefused) {
         << "the add's own pass, and no pass of the refused add";
 }
 
-// A host thread that pumps the queue itself (InferenceThread::execute, which
-// anira_inference_thread_execute calls, on an object that never runs the loop) runs a job inside
-// the same mark as a pool's thread: on a context without a pool the test's own thread takes the
-// worker chunk of variants[1], and the control entries its before_inference calls are refused.
+// A host thread that pumps the queue itself (anira_inference_thread_execute on an inference
+// thread object that never runs the loop) runs a job inside the same mark as an inference thread
+// of the pool: on a context without a pool the test's own thread takes the worker chunk of
+// variants[1], and the control entries its before_inference calls are refused.
 TEST(VariantSet, AControlEntryFromAHookOnAThreadThatPumpsTheQueueIsRefused) {
     const anira::ModelConfig one = gain_model("1");
     const anira::ModelConfig two = gain_model("2");
@@ -3475,20 +3478,18 @@ TEST(VariantSet, AControlEntryFromAHookOnAThreadThatPumpsTheQueueIsRefused) {
     ASSERT_EQ(anira_handler_set_variant(rig.h(), 1), ANIRA_OK);
     reentry.m_armed.store(true);
     ASSERT_EQ(push_hop(rig.h(), 1), ANIRA_OK);
-    const std::unique_ptr<anira::scheduler::InferenceThread> pump =
-        anira::Core::make_inference_thread();
-    while (!reentry.m_done.load() && pump->execute()) {}
+    anira_inference_thread* pump = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_inference_thread_create(rig.context(), &pump, &err), ANIRA_OK) << err.message;
+    while (!reentry.m_done.load() && anira_inference_thread_execute(pump) != 0U) {}
+    anira_inference_thread_destroy(pump);
     ASSERT_TRUE(reentry.m_done.load()) << "the pump ran no chunk of the handler";
     EXPECT_EQ(reentry.m_thread, std::this_thread::get_id()) << "the hook ran on the pump";
     expect_refused_inside_chunk(reentry, collector);
     EXPECT_EQ(states_of(anira_handler_plan_report(rig.h())),
               (std::vector<uint32_t>{k_ready, k_ready}))
         << "a refused removal removed";
-    ASSERT_GE(anira_test::available(rig.h()), latency + k_hop);
-    pop_latency(rig.h());
-    const std::vector<float> out = pop_hop(rig.h());
-    const std::vector<float> in = anira_test::ramp(1, k_hop);
-    for (size_t i = 0; i < k_hop; ++i) { ASSERT_EQ(out[i], in[i] * 2.0F) << "sample " << i; }
+    expect_first_hop(rig.h(), latency, 2.0F);
 }
 
 // ==== real models =============================================================================
