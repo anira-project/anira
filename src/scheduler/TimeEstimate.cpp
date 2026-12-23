@@ -41,13 +41,16 @@ TimeEstimate TimeEstimate::through(const MeasuredPoints& points) noexcept {
     // stability tolerance, the curve through the three points.
     const double above = middle.m_ms - estimate.value(static_cast<double>(middle.m_window));
     estimate.m_middle_above_line = above;
-    const double tolerance = std::max(WarmupEstimator::k_spread * middle.m_ms,
-                                      static_cast<double>(clock_step_ns()) / k_ns_per_ms);
-    if (above > tolerance) {
+    if (above > tolerance(middle.m_ms)) {
         estimate.m_bow = above / (static_cast<double>(middle.m_window - low.m_window) *
                                   static_cast<double>(high.m_window - middle.m_window));
     }
     return estimate;
+}
+
+double TimeEstimate::tolerance(double middle_ms) noexcept {
+    return std::max(WarmupEstimator::k_spread * middle_ms,
+                    static_cast<double>(clock_step_ns()) / k_ns_per_ms);
 }
 
 double TimeEstimate::value(double window) const noexcept {

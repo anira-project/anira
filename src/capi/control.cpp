@@ -56,6 +56,7 @@
 #include "../scheduler/InferenceThread.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
+#include "../scheduler/TimeEstimate.h"
 #include "../scheduler/Warmup.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
@@ -1792,13 +1793,43 @@ anira_rt_verdict rt_verdict_of(double rt_factor, uint32_t rt_parallel) noexcept 
     return ANIRA_RT_COMFORTABLE;
 }
 
-// The inline load of a plan of real-time factor `rt_factor` (D6): the largest share of a host
-// block's period the inferences that block completes take on the driver thread, over every block
-// of the contract's range (LatencyCalculator::inline_load_factor).
-double inline_load_of(double rt_factor,
+// D34's estimate of a plan's inference time at each window from what its warm-up measured: the
+// line through the measured ends, or the curve through all three points (TimeEstimate::through); a
+// figure without points (one a warm-up of one window measured before it had them) is its one
+// figure for every window.
+anira::TimeEstimate estimate_of(const anira::WarmupFigure& figure) noexcept {
+    if (figure.m_points.m_high.m_window <= 0) {
+        return anira::TimeEstimate::flat(figure.m_measured_ms);
+    }
+    return anira::TimeEstimate::through(figure.m_points);
+}
+
+// The same estimate as a plan's row states it: through the row's measured points
+// (anira_plan_info.measured_low_window and the five beside it), from which it follows, or without
+// a measurement (ANIRA_RT_UNMEASURED) the row's budget for every window. What every figure of a
+// built row reads: its inline load, hybrid's driver share, the session's budget.
+anira::TimeEstimate estimate_of(const anira_plan_info& info) noexcept {
+    if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
+        return anira::TimeEstimate::flat(info.budget_ms);
+    }
+    anira::WarmupFigure figure;
+    figure.m_measured_ms = info.measured_ms;
+    figure.m_points = {
+        .m_low = {.m_window = info.measured_low_window, .m_ms = info.measured_low_ms},
+        .m_mid = {.m_window = info.measured_mid_window, .m_ms = info.measured_mid_ms},
+        .m_high = {.m_window = info.measured_high_window, .m_ms = info.measured_high_ms}};
+    return estimate_of(figure);
+}
+
+// The inline load of a plan whose inference at each window takes `times` (D6, D34: estimate_of):
+// the largest share of a host block's period the inferences that block completes take on the
+// driver thread, over every block of the contract's range, each inference at its window's estimate
+// (LatencyCalculator::worst_inline_block; the plan's real-time factor times
+// LatencyCalculator::inline_load_factor where the calls run one window).
+double inline_load_of(const anira::TimeEstimate& times,
                       const anira::capi::Derived& form,
                       const anira::capi::HardContract& hard) {
-    return rt_factor * anira::LatencyCalculator::inline_load_factor(form, hard);
+    return anira::LatencyCalculator::worst_inline_block(form, hard, times).m_load;
 }
 
 // Whether an inline load (inline_load_of) fits the resolved driver ratio: the inferences a host
@@ -1906,7 +1937,7 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
                 handler,
                 handler.m_pipeline.m_variants[row.m_variant].m_models[row.m_row],
                 static_cast<anira_provider>(info.provider));
-            load = inline_load_of(info.rt_factor, handler.m_derived, hard);
+            load = inline_load_of(estimate_of(info), handler.m_derived, hard);
             fits = inline_load_fits(load, hard.m_driver_ratio);
         }
         const bool unchosen_plan = missing != nullptr || !fits;
@@ -1962,15 +1993,16 @@ void warn_inline_plans([[maybe_unused]] const char* entry,
 // Under an inline execution (`hard` resolved: ANIRA_EXECUTION_INLINE, forced, a hybrid one that
 // resolved to inline, or the one auto chose at the prepare an add keeps), a model with a flexible
 // window runs every call's inferences inside that call's period (D22): a plan whose inferences a
-// call of some block of the contract's grid completes take that period or more (an inline load of
-// 1 or above: the block LatencyCalculator::worst_inline_block names) is refused,
-// ANIRA_ERROR_NOT_SUPPORTED naming the plan, the block, its inferences and their time; worker
-// execution counts what the calls wait in its latency. Nothing under another execution, and a
-// model of fixed windows keeps its verdict (not real-time) as before. `subject` begins the message
-// (the entry), `rows` are the plan rows with the figures the verdicts read, the first of them the
-// table's plan `first`, `form` the stream's form. A prepare checks its rows after its pass, except
-// in auto's own inline build, which stands only below the driver ratio and is built again as
-// worker otherwise; an add checks the rows it adds after its own pass.
+// call of some block of the contract's grid completes take that period or more, each at its
+// window's estimate (D34, estimate_of: an inline load of 1 or above, the block
+// LatencyCalculator::worst_inline_block names), is refused, ANIRA_ERROR_NOT_SUPPORTED naming the
+// plan, the block, its inferences and their estimated time; worker execution counts what the
+// calls wait in its latency. Nothing under another execution, and a model of fixed windows keeps
+// its verdict (not real-time) as before. `subject` begins the message (the entry), `rows` are the
+// plan rows with the figures the verdicts read, the first of them the table's plan `first`, `form`
+// the stream's form. A prepare checks its rows after its pass, except in auto's own inline build,
+// which stands only below the driver ratio and is built again as worker otherwise; an add checks
+// the rows it adds after its own pass.
 void refuse_unfit_inline_calls(const char* subject,
                                const anira_handler& handler,
                                const std::vector<anira::capi::Plan>& rows,
@@ -1983,28 +2015,24 @@ void refuse_unfit_inline_calls(const char* subject,
     const std::optional<anira::capi::FlexibleWindow> flexible =
         anira::capi::first_flexible_window(model, form);
     if (!flexible.has_value()) { return; }
-    const anira::LatencyCalculator::InlineBlock worst =
-        anira::LatencyCalculator::worst_inline_block(form, hard);
-    if (worst.m_inferences == 0) { return; }
     for (size_t plan = 0; plan < rows.size(); ++plan) {
         const anira_plan_info& info = rows[plan].m_info;
-        const double load = info.rt_factor * worst.m_factor;
-        if (!(load >= 1.0)) { continue; }
-        const double time_ms =
-            info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
+        const anira::LatencyCalculator::InlineBlock worst =
+            anira::LatencyCalculator::worst_inline_block(form, hard, estimate_of(info));
+        if (worst.m_inferences == 0 || !(worst.m_load >= 1.0)) { continue; }
         const double period_ms = 1000.0 * worst.m_block / hard.m_host_rate;
         std::array<char, 256> numbers{};
         static_cast<void>(
             std::snprintf(numbers.data(),
                           numbers.size(),
-                          ": a call of the host block of %g samples of the anchor completes up to "
-                          "%lld inferences of %.3f ms, beyond its period of %.3f ms (an inline "
-                          "load of %.2f); ",
+                          ": a call of the host block of %g samples of the anchor runs up to "
+                          "%lld inferences, estimated at %.3f ms in all, beyond its period of "
+                          "%.3f ms (an inline load of %.2f); ",
                           worst.m_block,
                           static_cast<long long>(worst.m_inferences),
-                          time_ms,
+                          worst.m_load * period_ms,
                           period_ms,
-                          load));
+                          worst.m_load));
         throw StatusError(
             ANIRA_ERROR_NOT_SUPPORTED,
             std::string(subject) + ": execution inline: plan " + std::to_string(first + plan) +
@@ -2036,8 +2064,10 @@ int verdict_rank(anira_rt_verdict verdict) {
 // LatencyCalculator::hybrid_driver_share: the share of a host block's period from a call's start
 // to its last batch's end, its ceil(c / k) inferences on the driver thread when every inference
 // thread takes its chunk and the pickup margin the row carries (pickup_margin_ms) once, over
-// every block of the contract's range: the host's callback keeps up).
+// every block of the contract's range: the host's callback keeps up). `times` is the plan's
+// estimate (estimate_of), which the row may not state yet.
 anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
+                                   const anira::TimeEstimate& times,
                                    const anira::capi::Derived& form,
                                    const anira::capi::HardContract& hard) {
     const anira_rt_verdict worker = rt_verdict_of(info.rt_factor, info.rt_parallel);
@@ -2045,7 +2075,7 @@ anira_rt_verdict hybrid_verdict_of(const anira_plan_info& info,
         inline_verdict_of(anira::LatencyCalculator::hybrid_driver_share(form,
                                                                         hard,
                                                                         info.rt_parallel,
-                                                                        info.measured_ms,
+                                                                        times,
                                                                         info.pickup_margin_ms),
                           hard.m_driver_ratio);
     return verdict_rank(driver) > verdict_rank(worker) ? driver : worker;
@@ -2068,11 +2098,13 @@ void set_measured_points(anira_plan_info& info, const anira::MeasuredPoints& poi
 // measurement's counts and times), nothing without either; what the processor's two inference
 // hooks took of it, the figure's own two times, and where those come from (`hook_source`:
 // ANIRA_HOOK_SOURCE_NONE for a figure measured without the hooks, whose two times are 0); the
-// real-time factor of the plan's inference time (the measurement, else the row's budget) over
-// the anchor's hop period (LatencyCalculator::hop_periods, the latency model's kappa), the
-// session's parallel inferences and the verdict (UNMEASURED without a measurement; under inline
-// execution the inline load against the resolved driver ratio, inline_verdict_of; under hybrid
-// execution hybrid_verdict_of, with the pickup margin the row carries).
+// measured points (set_measured_points); the real-time factor of the plan's inference time (the
+// measurement, else the row's budget) over the anchor's hop period, the worst over the windows
+// the calls run where they vary in length (LatencyCalculator::worst_hop_periods over the
+// estimate, estimate_of: the latency model's kappa), the session's parallel inferences and the
+// verdict (UNMEASURED without a measurement; under inline execution the inline load against the
+// resolved driver ratio, inline_verdict_of; under hybrid execution hybrid_verdict_of, with the
+// pickup margin the row carries).
 void set_real_time(anira_plan_info& info,
                    const anira::WarmupFigure* figure,
                    bool reused,
@@ -2090,7 +2122,10 @@ void set_real_time(anira_plan_info& info,
         info.after_inference_ms = 0.0;
         info.hook_source = ANIRA_HOOK_SOURCE_NONE;
         set_measured_points(info, anira::MeasuredPoints{});
-        info.rt_factor = anira::LatencyCalculator::hop_periods(derived, hard, info.budget_ms);
+        info.rt_factor =
+            anira::LatencyCalculator::worst_hop_periods(derived,
+                                                        hard,
+                                                        anira::TimeEstimate::flat(info.budget_ms));
         info.rt_verdict = ANIRA_RT_UNMEASURED;
         return;
     }
@@ -2106,17 +2141,17 @@ void set_real_time(anira_plan_info& info,
     info.after_inference_ms = figure->m_after_inference_ms;
     info.hook_source = static_cast<uint32_t>(hook_source);
     set_measured_points(info, figure->m_points);
-    info.rt_factor = anira::LatencyCalculator::hop_periods(derived, hard, figure->m_measured_ms);
+    const anira::TimeEstimate times = estimate_of(*figure);
+    info.rt_factor = anira::LatencyCalculator::worst_hop_periods(derived, hard, times);
     // Inline: the inline load against the driver ratio. Hybrid: the worse of a worker's verdict
     // of its k parallel inferences (rt_parallel) and the driver thread's share against the ratio.
     switch (hard.m_execution) {
         case ANIRA_EXECUTION_INLINE:
             info.rt_verdict = static_cast<uint32_t>(
-                inline_verdict_of(inline_load_of(info.rt_factor, derived, hard),
-                                  hard.m_driver_ratio));
+                inline_verdict_of(inline_load_of(times, derived, hard), hard.m_driver_ratio));
             break;
         case ANIRA_EXECUTION_HYBRID:
-            info.rt_verdict = static_cast<uint32_t>(hybrid_verdict_of(info, derived, hard));
+            info.rt_verdict = static_cast<uint32_t>(hybrid_verdict_of(info, times, derived, hard));
             break;
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
@@ -2479,10 +2514,12 @@ void log_plan_measurement(const std::string& subject,
     double load = 0.0;
     bool callback_decides = false;
     std::array<char, 320> factor{};
+    // The plan's estimate of each window's time (D34), what its loads read.
+    const anira::TimeEstimate times = estimate_of(info);
     switch (hard.m_execution) {
         case ANIRA_EXECUTION_INLINE:
             // The inline load against the driver ratio, which the host's callback carries.
-            load = inline_load_of(info.rt_factor, form, hard);
+            load = inline_load_of(times, form, hard);
             callback_decides = true;
             static_cast<void>(std::snprintf(factor.data(),
                                             factor.size(),
@@ -2496,14 +2533,12 @@ void log_plan_measurement(const std::string& subject,
             // The larger of the load of the plan's parallel inferences and the driver thread's
             // share; the share decides where its verdict is not better than the inferences'. Both
             // of the time the real-time factor is of, the share with the pickup once per call.
-            const double time_ms =
-                info.rt_verdict == ANIRA_RT_UNMEASURED ? info.budget_ms : info.measured_ms;
             const double worker_load = info.rt_factor / static_cast<double>(info.rt_parallel);
             const double driver_share =
                 anira::LatencyCalculator::hybrid_driver_share(form,
                                                               hard,
                                                               info.rt_parallel,
-                                                              time_ms,
+                                                              times,
                                                               info.pickup_margin_ms);
             load = std::max(worker_load, driver_share);
             callback_decides = verdict_rank(inline_verdict_of(driver_share, hard.m_driver_ratio)) >=
@@ -2524,10 +2559,10 @@ void log_plan_measurement(const std::string& subject,
                     anira::LatencyCalculator::hybrid_delay(form,
                                                            hard,
                                                            info.rt_parallel,
-                                                           time_ms,
+                                                           times,
                                                            info.pickup_margin_ms)),
                 info.pickup_margin_ms,
-                inline_load_of(info.rt_factor, form, hard)));
+                inline_load_of(times, form, hard)));
             break;
         }
         case ANIRA_EXECUTION_AUTO:
@@ -2630,6 +2665,81 @@ void log_plan_measurement(const std::string& subject,
         ANIRA_LOG_INFO(anira::log_group::k_capi, "%s", line.data());
     }
 }
+
+// The Info record of the estimate a plan's figures read where the calls vary in length (D34),
+// one per plan, behind its measurement's record: which estimate it is and why, from the row's
+// points (estimate_of). "estimate: line" through the two ends, with where the middle point lay
+// (on or below the line, or above it within the warm-up's tolerance; none without a legal window
+// between the ends); "estimate: curve, the middle point lay x ms above the line" beyond the
+// tolerance; without a measurement the budget for every window. `subject` names the entry and the
+// plan.
+void log_plan_estimate(const std::string& subject, const anira_plan_info& info) {
+    if (info.rt_verdict == ANIRA_RT_UNMEASURED) {
+        ANIRA_LOG_INFO(anira::log_group::k_capi,
+                       "%s: estimate: the explicit budget %.3f ms for every window, without a "
+                       "measurement",
+                       subject.c_str(),
+                       info.budget_ms);
+        return;
+    }
+    const anira::TimeEstimate times = estimate_of(info);
+    const anira::MeasuredPoints& points = times.points();
+    const auto window = [](const anira::MeasuredPoint& point) {
+        return static_cast<long long>(point.m_window);
+    };
+    const double tolerance = anira::TimeEstimate::tolerance(points.m_mid.m_ms);
+    std::array<char, 512> line{};
+    if (times.is_curve()) {
+        static_cast<void>(std::snprintf(line.data(),
+                                        line.size(),
+                                        "%s: estimate: curve, the middle point lay %.3f ms above "
+                                        "the line, beyond the warm-up's tolerance of %.3f ms: the "
+                                        "parabola through the windows %lld, %lld and %lld (%.3f, "
+                                        "%.3f and %.3f ms), only between the two ends",
+                                        subject.c_str(),
+                                        times.middle_above_line(),
+                                        tolerance,
+                                        window(points.m_low),
+                                        window(points.m_mid),
+                                        window(points.m_high),
+                                        points.m_low.m_ms,
+                                        points.m_mid.m_ms,
+                                        points.m_high.m_ms));
+    } else {
+        std::array<char, 192> middle{};
+        if (points.m_mid.m_window == 0) {
+            static_cast<void>(
+                std::snprintf(middle.data(), middle.size(), "no legal window between them"));
+        } else if (times.middle_above_line() > 0.0) {
+            static_cast<void>(std::snprintf(middle.data(),
+                                            middle.size(),
+                                            "the middle point (window %lld, %.3f ms) %.3f ms above "
+                                            "it, within the warm-up's tolerance of %.3f ms",
+                                            window(points.m_mid),
+                                            points.m_mid.m_ms,
+                                            times.middle_above_line(),
+                                            tolerance));
+        } else {
+            static_cast<void>(std::snprintf(middle.data(),
+                                            middle.size(),
+                                            "the middle point (window %lld, %.3f ms) on or below "
+                                            "it",
+                                            window(points.m_mid),
+                                            points.m_mid.m_ms));
+        }
+        static_cast<void>(std::snprintf(line.data(),
+                                        line.size(),
+                                        "%s: estimate: line through the windows %lld and %lld "
+                                        "(%.3f and %.3f ms), %s",
+                                        subject.c_str(),
+                                        window(points.m_low),
+                                        window(points.m_high),
+                                        points.m_low.m_ms,
+                                        points.m_high.m_ms,
+                                        middle.data()));
+    }
+    ANIRA_LOG_INFO(anira::log_group::k_capi, "%s", line.data());
+}
 #endif
 
 // What prepare measured, as records of the group anira.capi, after the session's final sizing
@@ -2655,6 +2765,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
     const bool on_driver_thread = anira::capi::runs_on_driver_thread(hard.m_execution);
     const anira::SessionElement& session = handler.m_manager->session();
     const anira_plan_report& report = *handler.m_reports.back();
+    // Where the calls vary in length every plan's figures read an estimate per window (D34).
+    const bool calls_vary = anira::capi::call_anchor_hops(handler.m_derived, hard).varies();
     uint32_t worst = ANIRA_RT_UNMEASURED;
     for (uint32_t i = 0; i < report.m_plans.size(); ++i) {
         const anira_plan_info& info = report.m_plans[i];
@@ -2682,27 +2794,34 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
             on_driver_thread ? "on the preparing thread" : "on the inference threads",
             handler.m_derived,
             hard);
+        if (calls_vary) { log_plan_estimate(subject, info); }
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
-        // A pass that did not settle said so at the prepare that ran it; a reuse does not.
+        // A pass that did not settle said so at the prepare that ran it; a reuse does not. Where
+        // the calls vary in length one of the measured lengths' passes did not (their inferences
+        // together), the times the largest window's.
         if (info.warmup_outcome == ANIRA_WARMUP_OUTCOME_CAPPED) {
-            ANIRA_LOG_WARNING(anira::log_group::k_capi,
-                              "%s: the warm-up did not settle in %u inferences (the last four "
-                              "%.3f-%.3f ms); %s their maximum, %.3f ms",
-                              subject.c_str(),
-                              info.warmup_iterations,
-                              measurements[i].m_figure.m_figure.m_fastest_ms,
-                              info.measured_ms,
-                              measured ? "the budget is" : "the measurement is",
-                              info.measured_ms);
+            ANIRA_LOG_WARNING(
+                anira::log_group::k_capi,
+                "%s: the warm-up did not settle in %u inferences (%sthe last four "
+                "%.3f-%.3f ms); %s their maximum, %.3f ms",
+                subject.c_str(),
+                info.warmup_iterations,
+                calls_vary ? "over the measured window lengths; the largest window's: " : "",
+                measurements[i].m_figure.m_figure.m_fastest_ms,
+                info.measured_ms,
+                measured ? "the budget is" : "the measurement is",
+                info.measured_ms);
         }
-        // An inline session is sized for no inference time: its verdict says what fits.
-        if (anira::capi::uses_inference_threads(hard.m_execution) && !measured &&
-            info.measured_ms > info.budget_ms) {
+        // An inline session is sized for no inference time: its verdict says what fits. The
+        // slowest window's estimate where the calls vary in length.
+        if (const double slowest_ms = estimate_of(info).peak();
+            anira::capi::uses_inference_threads(hard.m_execution) && !measured &&
+            slowest_ms > info.budget_ms) {
             ANIRA_LOG_WARNING(anira::log_group::k_capi,
                               "%s: measured %.3f ms per inference, above the explicit budget "
                               "%.3f ms; the latency is sized for %.3f ms",
                               subject.c_str(),
-                              info.measured_ms,
+                              slowest_ms,
                               info.budget_ms,
                               info.budget_ms);
         }
@@ -2728,7 +2847,7 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
             for (const anira_plan_info& info : report.m_plans) {
                 worst_inline_load =
                     std::max(worst_inline_load,
-                             inline_load_of(info.rt_factor, handler.m_derived, hard));
+                             inline_load_of(estimate_of(info), handler.m_derived, hard));
             }
             ANIRA_LOG_INFO(anira::log_group::k_capi,
                            "anira_handler_prepare: execution inline, driver ratio %.2f, inline "
@@ -3054,8 +3173,9 @@ const char* figure_words(PlanMeasurement::Source source) noexcept {
     }
 }
 
-// What auto finds for one plan whose inference takes `time_ms` (the hooks included; `figure` says
-// where the time comes from, figure_words): its inline load under the Hard half inline resolves
+// What auto finds for one plan whose inference at each window takes `times` (D34, estimate_of; the
+// hooks included; `figure` says where the time comes from, figure_words): its inline load under
+// the Hard half inline resolves
 // (`inline_hard`, over the stream's form `form`), whether it fits the driver ratio
 // (inline_load_fits), and where it does not, why, in words naming the plan (`plan`).
 struct AutoLoad {
@@ -3065,25 +3185,37 @@ struct AutoLoad {
 };
 
 AutoLoad auto_load_of(const std::string& plan,
-                      double time_ms,
+                      const anira::TimeEstimate& times,
                       const char* figure,
                       const anira::capi::Derived& form,
                       const anira::capi::HardContract& inline_hard) {
     AutoLoad found;
-    found.m_load = inline_load_of(anira::LatencyCalculator::hop_periods(form, inline_hard, time_ms),
-                                  form,
-                                  inline_hard);
+    found.m_load = inline_load_of(times, form, inline_hard);
     found.m_fits = inline_load_fits(found.m_load, inline_hard.m_driver_ratio);
     if (!found.m_fits) {
-        std::array<char, 160> numbers{};
+        // One figure, or where the calls vary in length the estimate at the two ends.
+        const anira::MeasuredPoints& points = times.points();
+        std::array<char, 96> time{};
+        if (points.m_low.m_window > 0 && points.m_high.m_window > points.m_low.m_window) {
+            static_cast<void>(std::snprintf(time.data(),
+                                            time.size(),
+                                            "%.3f ms per inference at the smallest window to "
+                                            "%.3f ms at the largest",
+                                            points.m_low.m_ms,
+                                            points.m_high.m_ms));
+        } else {
+            static_cast<void>(
+                std::snprintf(time.data(), time.size(), "%.3f ms per inference", times.peak()));
+        }
+        std::array<char, 224> numbers{};
         static_cast<void>(std::snprintf(numbers.data(),
                                         numbers.size(),
                                         "inline load %.2f, not below the driver ratio %.2f (%s, "
-                                        "%.3f ms per inference)",
+                                        "%s)",
                                         found.m_load,
                                         inline_hard.m_driver_ratio,
                                         figure,
-                                        time_ms));
+                                        time.data()));
         found.m_misfit = plan + ": " + numbers.data();
     }
     return found;
@@ -3256,7 +3388,7 @@ ExecutionChoice choose_execution(const anira_handler& handler,
     const ExecutionChoice worker_choice{.m_execution = ANIRA_EXECUTION_WORKER};
     if (!hard.warms_up()) {
         const AutoLoad budget = auto_load_of("every plan",
-                                             hard.m_budget_ms,
+                                             anira::TimeEstimate::flat(hard.m_budget_ms),
                                              figure_words(PlanMeasurement::Source::None),
                                              form,
                                              inline_hard);
@@ -3282,7 +3414,7 @@ ExecutionChoice choose_execution(const anira_handler& handler,
                                          hard.m_warmup_iterations);
             if (!figure.has_value()) { continue; }
             const AutoLoad known = auto_load_of(plan_key_label(handler, variant, key),
-                                                figure->m_figure.m_measured_ms,
+                                                estimate_of(figure->m_figure),
                                                 figure_words(PlanMeasurement::Source::Reused),
                                                 form,
                                                 inline_hard);
@@ -3623,7 +3755,8 @@ BuildOutcome build_handler(anira_handler& handler,
     KnownFigures figures =
         known_figures(handler, session, handler.m_plans, prepared_hard, /*with_hooks=*/true);
     // The first sizing: the explicit budget; under a MEASURED one the slowest plan's figure when
-    // every plan has one (no pass: this is the only sizing), else for the pass the smallest
+    // every plan has one (no pass: this is the only sizing; where the calls vary in length the
+    // largest its estimate gives any window a call runs, D34), else for the pass the smallest
     // figure there is above the sizing's instant-inference tolerance (LatencyCalculator::
     // pass_sizing_ms: it sizes the session as every figure below the first struct edge does, so
     // the second sizing below usually keeps the entry count). An inline session is sized at an
@@ -3637,7 +3770,8 @@ BuildOutcome build_handler(anira_handler& handler,
         first_budget_ms = anira::LatencyCalculator::pass_sizing_ms(prepared_hard);
         if (!figures.m_pass) {
             for (const PlanMeasurement& known : figures.m_measurements) {
-                first_budget_ms = std::max(first_budget_ms, known.m_figure.m_figure.m_measured_ms);
+                first_budget_ms =
+                    std::max(first_budget_ms, estimate_of(known.m_figure.m_figure).peak());
             }
         }
     }
@@ -3750,9 +3884,12 @@ BuildOutcome build_handler(anira_handler& handler,
                 measurement =
                     measure_plan(*handler.m_manager, plan, figures.m_keys[plan], prepared_hard);
             }
-            slowest_ms = std::max(slowest_ms, measurement.m_figure.m_figure.m_measured_ms);
-            // A MEASURED plan's budget is its figure; the session runs the slowest plan's. The
-            // row takes the figure, its real-time factor and its verdict.
+            // The slowest window's estimate (D34): the figure itself where the calls run one
+            // window, else the largest the estimate gives any window a call runs.
+            slowest_ms = std::max(slowest_ms, estimate_of(measurement.m_figure.m_figure).peak());
+            // A MEASURED plan's budget is its figure (where the calls vary in length its largest
+            // window's); the session runs the slowest plan's slowest window. The row takes the
+            // figure, its real-time factor and its verdict.
             anira_plan_info& row = handler.m_plans[plan].m_info;
             set_measurement(row,
                             measurement,
@@ -3805,13 +3942,11 @@ BuildOutcome build_handler(anira_handler& handler,
             for (const anira::capi::PlanKey& key : handler.m_variant_derived[variant].m_plans) {
                 const PlanMeasurement& measurement = figures.m_measurements[plan];
                 const anira_plan_info& row = handler.m_plans[plan].m_info;
-                const AutoLoad found = auto_load_of(
-                    plan_key_label(handler, variant, key),
-                    measurement.m_source == PlanMeasurement::Source::None ? row.budget_ms
-                                                                          : row.measured_ms,
-                    figure_words(measurement.m_source),
-                    prepared,
-                    prepared_hard);
+                const AutoLoad found = auto_load_of(plan_key_label(handler, variant, key),
+                                                    estimate_of(row),
+                                                    figure_words(measurement.m_source),
+                                                    prepared,
+                                                    prepared_hard);
                 if (!found.m_fits) { return {.m_prepared = false, .m_misfit = found.m_misfit}; }
                 largest = std::max(largest, found.m_load);
                 ++plan;
@@ -4162,6 +4297,8 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                      [[maybe_unused]] size_t first) {
 #ifdef ENABLE_LOGGING
     const anira::capi::HardContract& hard = *handler.m_contract.hard();
+    // Where the calls vary in length every plan's figures read an estimate per window (D34).
+    const bool calls_vary = anira::capi::call_anchor_hops(handler.m_derived, hard).varies();
     for (size_t plan = 0; plan < plans.size(); ++plan) {
         const anira_plan_info& info = plans[plan].m_info;
         std::string subject = "anira_handler_add_variant: variants[";
@@ -4179,7 +4316,12 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                                  : "on the inference threads, beside the playing stream",
                              handler.m_derived,
                              hard);
+        if (calls_vary) { log_plan_estimate(subject, info); }
         if (info.rt_verdict == ANIRA_RT_UNMEASURED) { continue; }
+        // The plan's estimate (D34) and its slowest window's time, the figure itself where the
+        // calls run one window.
+        const anira::TimeEstimate times = estimate_of(info);
+        const double slowest_ms = times.peak();
         switch (hard.m_execution) {
             case ANIRA_EXECUTION_INLINE:
                 // An inline stream is sized for no inference time: the verdict says what fits.
@@ -4194,7 +4336,7 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                     anira::LatencyCalculator::hybrid_delay(handler.m_derived,
                                                            hard,
                                                            live.m_num_instances,
-                                                           info.measured_ms,
+                                                           times,
                                                            info.pickup_margin_ms);
                 const int64_t sized =
                     anira::LatencyCalculator::hybrid_delay(handler.m_derived,
@@ -4209,7 +4351,7 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
                                       "%.3f ms and %lld calls; expect misses on it until the "
                                       "next prepare",
                                       subject.c_str(),
-                                      info.measured_ms,
+                                      slowest_ms,
                                       static_cast<long long>(needed),
                                       live.hard_stream().m_budget_ms,
                                       static_cast<long long>(sized));
@@ -4219,12 +4361,12 @@ void log_added_plans([[maybe_unused]] const anira_handler& handler,
             case ANIRA_EXECUTION_AUTO:
             case ANIRA_EXECUTION_FORCE32: anira::capi::unresolved_execution(); [[fallthrough]];
             case ANIRA_EXECUTION_WORKER:
-                if (info.measured_ms > live.hard_stream().m_budget_ms) {
+                if (slowest_ms > live.hard_stream().m_budget_ms) {
                     ANIRA_LOG_WARNING(anira::log_group::k_capi,
                                       "%s needs %.3f ms per inference, the stream is sized for "
                                       "%.3f ms; expect misses on it until the next prepare",
                                       subject.c_str(),
-                                      info.measured_ms,
+                                      slowest_ms,
                                       live.hard_stream().m_budget_ms);
                 }
                 break;

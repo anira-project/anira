@@ -1320,21 +1320,25 @@ int64_t CallAnchorHops::windows_over(int64_t available, int64_t at_most) const n
     return windows;
 }
 
+int64_t CallAnchorHops::held(int64_t brought) const noexcept {
+    return held_by_call(m_smallest, brought);
+}
+
 int64_t CallAnchorHops::most_windows(int64_t brought) const noexcept {
     if (m_smallest <= 0 || brought <= 0) { return 0; }
-    const int64_t held = held_by_call(m_smallest, brought);
-    const int64_t of_the_smallest = held / m_smallest;
+    const int64_t elements = held(brought);
+    const int64_t of_the_smallest = elements / m_smallest;
     if (!varies()) { return of_the_smallest; }
-    // Over `held` elements the windows are the largest as often as it fits (K), then, over the
+    // Over `elements` the windows are the largest as often as it fits (K), then, over the
     // rest R when R reaches the smallest, the largest legal hop at or below R and, from what that
     // leaves below the step, the smallest as often as it fits: at most (step - 1) / smallest of
     // those (the tail; none while the step is at most the smallest). So every count over at most
-    // `held` elements is at most K + 1 + tail where `held`'s own rest reaches the smallest, and K +
+    // `elements` is at most K + 1 + tail where its own rest reaches the smallest, and K +
     // tail otherwise (fewer elements fill one largest fewer, and their rest's windows no more).
-    const int64_t largest = held / m_largest;
+    const int64_t largest = elements / m_largest;
     const int64_t tail = m_step > m_smallest ? (m_step - 1) / m_smallest : 0;
     const int64_t rest_windows =
-        held % m_largest >= m_smallest ? 1 + tail : (largest >= 1 ? tail : 0);
+        elements % m_largest >= m_smallest ? 1 + tail : (largest >= 1 ? tail : 0);
     return std::min(of_the_smallest, largest + rest_windows);
 }
 

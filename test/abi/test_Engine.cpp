@@ -4409,8 +4409,10 @@ TEST(AbiEngine, UnderInlineEveryCallOfAFlexibleWindowFitsItsPeriod) {
     EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
     expect_contains(outcome.m_message,
                     "contract: execution inline: plan 0 (test.realtime_per_call): a call of the "
-                    "host block of 64 samples of the anchor completes up to");
-    expect_contains(outcome.m_message, "inferences of 5.000 ms, beyond its period of 1.333 ms");
+                    "host block of 64 samples of the anchor runs up to 1 inferences");
+    expect_contains(outcome.m_message,
+                    "estimated at 5.000 ms in all, beyond its period of 1.333 ms (an inline load "
+                    "of 3.75)");
     expect_contains(outcome.m_message,
                     "input slot 0 'in' declares the flexible window [1, unbounded], the promise "
                     "that the model runs any legal length per call, and under inline execution "
@@ -4456,7 +4458,7 @@ TEST(AbiEngine, AnAddedFlexibleVariantUnderInlineFitsItsPeriodToo) {
     expect_contains(rig.m_message,
                     "anira_handler_add_variant: execution inline: plan 1 "
                     "(test.slow_realtime_per_call): a call of the host block of 2 samples of the "
-                    "anchor completes up to 1 inferences");
+                    "anchor runs up to 1 inferences, estimated at");
     EXPECT_EQ(rig.plans(), (std::vector<std::string>{k_realtime_id})) << "the add left nothing";
 
     // The same beside the inline auto chose: an add keeps the execution, so it cannot run the slow

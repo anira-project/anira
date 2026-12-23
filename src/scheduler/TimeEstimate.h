@@ -99,6 +99,10 @@ public:
     /// Whether the estimate is the curve: the middle lay above the line beyond the tolerance.
     bool is_curve() const noexcept { return m_bow > 0.0; }
 
+    /// The warm-up's stability tolerance a middle point measured at `middle_ms` must lie above the
+    /// line by for the curve: max(20 % of it, one clock step), in ms.
+    static double tolerance(double middle_ms) noexcept;
+
     /// How far the middle point lay above the line (negative below it; 0 without a middle), in
     /// the estimate's unit.
     double middle_above_line() const noexcept { return m_middle_above_line; }

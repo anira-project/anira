@@ -7,6 +7,8 @@
 
 namespace anira {
 
+class TimeEstimate;
+
 namespace capi {
 /// What the validator derives for a model config and the Hard half of a contract
 /// (src/capi/validate.h and src/capi/handles.h, private): the constructor reads both by
@@ -355,10 +357,11 @@ public:
      * contract's one block, or a range's two ends and the multiples of its quantum between them.
      * A fixed block and the two ends of a range count as the blocks they are, a fractional one
      * included (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$ the block in hops as rationalize()
-     * recovers it). Where the calls vary in length (D22) a call runs its windows instead, at most
-     * capi::CallAnchorHops::most_windows of a block's elements, each counted as one inference of
-     * the plan's figure: @f$\max_b r(b) R / b@f$ (worst_inline_block()), below 1 where a call's one
-     * window spans several hops of @f$R@f$.
+     * recovers it). Where the calls vary in length (D22) a call runs its windows instead, each
+     * counted here as one inference of one hop period: the most windows a call of a block forms
+     * over its elements and the fewer than @f$R@f$ that may wait, @f$\max_b r(b) R / b@f$, below 1
+     * where a call's one window spans several hops of @f$R@f$. A plan's inline load, each window at
+     * its own length's estimate, is worst_inline_block()'s with the plan's TimeEstimate.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and quantum)
@@ -391,27 +394,76 @@ public:
     static double inline_load_factor(const BlockGrid& grid);
 
     /**
-     * @brief The block whose share is inline_load_factor(): where the inferences a call completes
-     * take the largest share of its period
+     * @brief The block whose call's inferences take the largest share of its period, and that
+     * share
      */
     struct InlineBlock {
-        double m_factor = 1.0;  ///< inline_load_factor()
-        double m_block = 0.0;   ///< the block, in samples of the reference stream (the anchor)
+        /// The share: the inline load of the estimate given, inline_load_factor() at one hop
+        /// period per inference
+        double m_load = 1.0;
+        double m_block = 0.0;  ///< the block, in samples of the reference stream (the anchor)
         /// The inferences a call of it runs at most: the hops it completes, or where the calls
-        /// vary in length (D22) its windows (capi::CallAnchorHops::most_windows)
+        /// vary in length (D22) the windows of the call whose estimated times take the share
         int64_t m_inferences = 0;
     };
 
     /**
-     * @brief inline_load_factor() with the block that has it (InlineBlock), what a refusal names
+     * @brief A plan's inline load with the block that has it (InlineBlock), what a refusal names:
+     * the largest share of a host block's period the inferences of its call take, over every block
+     * of the contract's grid, each inference at its window's estimate
+     *
+     * Where the calls run one anchor hop, the estimate's one figure in hop periods times
+     * inline_load_factor(). Where the calls vary in length (D22, D34), a call of a block of
+     * @f$b@f$ samples runs the largest legal windows over its elements and the fewer than the
+     * smallest anchor hop that may wait, at most @f$h = R - 1 + \lceil b \rceil@f$ anchor
+     * elements: the share is the largest sum of @p times over the windows the calls form from at
+     * most @f$h@f$ elements (capi::CallAnchorHops::next_hop one after the other), over the block's
+     * period. That sum is exact where the step between two legal windows is at most the smallest,
+     * and else bounds a call's short windows of a remainder below the step by their most; between
+     * two legal windows the estimate's peak bounds the windows of one length. The blocks are
+     * walked in the bands of hybrid's share, each bounded by its largest block's elements over its
+     * smallest block's period.
      *
      * @param derived What the validator derived (the anchor and its hop)
-     * @param hard The contract's Hard half (its host blocks and quantum)
+     * @param hard The contract's Hard half (its host blocks, quantum and host rate)
+     * @param times The plan's estimate of an inference at each window, in ms (TimeEstimate: the
+     * measured points, or one figure for every window)
+     * @return The load, the block and its inferences; the estimate's peak in hop periods and no
+     * block (0) without a host block, nothing for an anchor without a stream
+     */
+    static InlineBlock worst_inline_block(const capi::Derived& derived,
+                                          const capi::HardContract& hard,
+                                          const TimeEstimate& times);
+
+    /**
+     * @brief worst_inline_block() at one hop period per inference: inline_load_factor() with the
+     * block that has it
+     *
      * @return The factor, the block and its inferences; the factor 1 and no block (0) for an
      * anchor without a stream or no host block
      */
     static InlineBlock worst_inline_block(const capi::Derived& derived,
                                           const capi::HardContract& hard);
+
+    /**
+     * @brief The real-time factor of a plan: the largest inference time per hop period over the
+     * windows the calls run, @f$\max_h \kappa(h)@f$
+     *
+     * Where the calls run one anchor hop, hop_periods() of the estimate's one figure. Where they
+     * vary in length (D34), @f$\max_h T(h) f_s / (1000 h)@f$ over the legal anchor hops @f$h@f$ a
+     * call runs, @f$T(h)@f$ the estimate at the anchor's window there
+     * (TimeEstimate::largest_per_hop): usually at the smallest, where an inference's overhead
+     * weighs most. The pool keeps up with a stream of any of those windows while it stays below
+     * the parallel inferences.
+     *
+     * @param derived What the validator derived (the anchor and its hop)
+     * @param hard The contract's Hard half (its host blocks and host rate)
+     * @param times The plan's estimate, in ms
+     * @return The factor; 0 for an anchor without a stream
+     */
+    static double worst_hop_periods(const capi::Derived& derived,
+                                    const capi::HardContract& hard,
+                                    const TimeEstimate& times);
 
     /**
      * @brief The most inferences one call of the contract runs: the hops it completes,
@@ -453,20 +505,29 @@ public:
      * @f$k@f$ hops, each stretch @f$\kappa@f$ and every block @f$\kappa_\mu@f$ more, in a few
      * steps rather than one per block; a fixed contract is its one block. Where the calls vary in
      * length (D22) @f$c@f$ is a call's windows instead, at most capi::CallAnchorHops::most_windows
-     * of the elements a block brings, each window one inference time (the plan's figure stands in
-     * for each window's own), @f$R@f$ the smallest anchor hop; the blocks walked in the bands
-     * worst_inline_block() walks, each bounded by its largest block's windows over its smallest
-     * block.
+     * of the elements a block brings, @f$R@f$ the smallest anchor hop, each window at most the
+     * largest the estimate gives a window the call can run (D34: the driver thread runs one window
+     * of each batch, which one unknown); at @f$k = 1@f$, the driver thread running every window,
+     * the call's windows at their own lengths' estimates, as worst_inline_block() sums them. The
+     * blocks walked in the bands worst_inline_block() walks, each bounded by its largest block's
+     * windows over its smallest block.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and host rate)
      * @param parallel k, the hybrid session's parallel inferences
-     * @param time_ms The inference time @f$T@f$ in ms: the plan's figure (a verdict), or the
-     * budget the session is sized for (HardStream::m_budget_ms)
+     * @param times The estimate of an inference at each window in ms: the plan's (a verdict), or
+     * the budget the session is sized for (HardStream::m_budget_ms) for every window
      * @param pickup_ms The pickup @f$\mu@f$ in ms (HardStream::m_pickup_margin_ms), 0 for
      * none
      * @return The share; 0 for an anchor without a stream
      */
+    static double hybrid_driver_share(const capi::Derived& derived,
+                                      const capi::HardContract& hard,
+                                      uint32_t parallel,
+                                      const TimeEstimate& times,
+                                      double pickup_ms);
+
+    /// hybrid_driver_share() of one inference time @p time_ms for every window.
     static double hybrid_driver_share(const capi::Derived& derived,
                                       const capi::HardContract& hard,
                                       uint32_t parallel,
@@ -496,10 +557,17 @@ public:
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)
      * @param parallel k, the hybrid session's parallel inferences
-     * @param time_ms The inference time @f$T@f$ in ms
+     * @param times The estimate of an inference at each window in ms (hybrid_driver_share())
      * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none
      * @return The calls; 0 for an anchor without a stream
      */
+    static int64_t hybrid_delay(const capi::Derived& derived,
+                                const capi::HardContract& hard,
+                                uint32_t parallel,
+                                const TimeEstimate& times,
+                                double pickup_ms);
+
+    /// hybrid_delay() of one inference time @p time_ms for every window.
     static int64_t hybrid_delay(const capi::Derived& derived,
                                 const capi::HardContract& hard,
                                 uint32_t parallel,
@@ -746,8 +814,10 @@ private:
      * @f$w@f$ calls at most @f$\min(w r, \lceil w j / G \rceil)@f$ (each at least @f$R@f$), so the
      * @f$x@f$ windows from one to another span at least @f$g(x) = \max(\lceil x / r \rceil,
      * \lfloor (x - 1) G / j \rfloor + 1) - 1@f$ calls. With every window's time the session's
-     * budget @f$\tau@f$ (in blocks of the band's smallest; D34's estimate stands in for it from
-     * #329 on) and the scheduler's model (n lanes, a pickup per lane start), a window is done at
+     * budget @f$\tau@f$ (in blocks of the band's smallest; under a MEASURED budget the largest the
+     * slowest plan's estimate gives any window a call runs, D34, so a safe bound for each window's
+     * own; each window's estimate in the bound is #228's) and the scheduler's model (n lanes, a
+     * pickup per lane start), a window is done at
      * most @f$\delta = \max_m [(m + 1)\tau + \tau_\mu - g(mn + 1)]@f$ blocks after its call and
      * collected @f$D = \max(0, \lceil \delta - \beta \rceil)@f$ calls later (batch_delay()). By
      * then the host has popped @f$D@f$ blocks more than the call brought, and the call left fewer

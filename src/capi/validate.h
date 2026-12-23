@@ -283,6 +283,11 @@ struct CallAnchorHops {
     /// still holds.
     int64_t most_windows(int64_t brought) const noexcept;
 
+    /// The most anchor elements one call holds when it brings at most `brought`: fewer than
+    /// m_smallest waiting beside them, m_smallest - 1 + `brought`, saturated at INT64_MAX. What
+    /// most_windows() and the time of a call's windows (D34) count over.
+    int64_t held(int64_t brought) const noexcept;
+
     /// The legal anchor hop nearest the middle of m_smallest and m_largest (the lower of two
     /// equally near), the middle length D34's warm-up measures; 0 where no legal anchor hop lies
     /// strictly between the two (the calls run one or two lengths).
