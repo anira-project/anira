@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v3.0.0-alpha.5] - 2026-12-29
+
+A web fix release: what runs is alpha.4's. On the web a page boots or says why it cannot. Every download the package makes is tried again on a failure on its way (a body cut short, a network error, 408, 429 or 5xx), which a model that Firefox cut short in an engine's `init` failed for good before. A Worker whose boot failed is reported: `Context.ready()` rejects with the failure and a prepare on the inference threads is refused with it, where a load threw "load before the engine initialised" and the warm-up failed later. `Context.ready()` waits without a time limit by default. `Anira.create` refuses a page that is not cross-origin isolated, naming the headers and coi-serviceworker's setting for Safari. A Worker's or the worklet's own log records reach that thread's console when the page sets a sink, where they were dropped. ABI 0.5: 242 promised names, 4 draft, 13 Emscripten-only (`anira_em_inference_thread_boot_failure` added, nothing changed). npm: `@anira-project/anira` 3.0.0-alpha.5 on `next`.
+
 ### Added
 
 - **Web, a Worker's failed boot (#247):** `anira_em_inference_thread_boot_failure()` (Emscripten-only, `[thread-safe]`, nonblocking, ABI 0.5) returns what the first inference Worker whose boot failed recorded, NULL while none did: "the inference Worker module <url> failed to load: <error>" or "... failed its boot: the JavaScript engine '<id>' failed its init: <error>". The record is kept until the pool stops (the last context and session gone); a cancelled boot records nothing.
@@ -878,7 +882,8 @@ anira v2.3.0 is the last release of the 2.x line. Development continues on the v
 
 - Initial release (Version 0.0.1)
 
-[Unreleased]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.4...HEAD
+[Unreleased]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.5...HEAD
+[v3.0.0-alpha.5]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.4...v3.0.0-alpha.5
 [v3.0.0-alpha.4]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.3...v3.0.0-alpha.4
 [v3.0.0-alpha.3]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.2...v3.0.0-alpha.3
 [v3.0.0-alpha.2]: https://github.com/anira-project/anira/compare/v3.0.0-alpha.1...v3.0.0-alpha.2
