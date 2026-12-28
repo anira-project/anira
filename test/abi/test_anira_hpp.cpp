@@ -634,16 +634,18 @@ TEST(AbiCxx, ContextConfigThreadPoliciesLandInTheHandle) {
                                  .apple_period_ms = 2.0})
         .normal_thread_policy(
             {.priority = ANIRA_THREAD_PRIORITY_LOW, .apple_relative_priority = -4});
-    ASSERT_TRUE(context.native()->m_realtime_thread_policy.has_value());
-    ASSERT_TRUE(context.native()->m_normal_thread_policy.has_value());
-    const anira_thread_policy& realtime = *context.native()->m_realtime_thread_policy;
+    const std::optional<anira_thread_policy>& realtime_set =
+        context.native()->m_realtime_thread_policy;
+    const std::optional<anira_thread_policy>& normal_set = context.native()->m_normal_thread_policy;
+    if (!realtime_set.has_value() || !normal_set.has_value()) { FAIL() << "both policies are set"; }
+    const anira_thread_policy& realtime = *realtime_set;
     EXPECT_EQ(realtime.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_REALTIME));
     EXPECT_EQ(realtime.linux_fifo_priority, 6);
     EXPECT_EQ(realtime.linux_nice, -8);
     EXPECT_EQ(realtime.apple_computation_ms, 3.0);
     EXPECT_EQ(realtime.apple_constraint_ms, 6.0);
     EXPECT_EQ(realtime.apple_period_ms, 2.0);
-    const anira_thread_policy& normal = *context.native()->m_normal_thread_policy;
+    const anira_thread_policy& normal = *normal_set;
     EXPECT_EQ(normal.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_LOW));
     EXPECT_EQ(normal.linux_nice, ANIRA_NICE_AUTO) << "an empty optional";
     EXPECT_EQ(normal.apple_relative_priority, -4);
@@ -651,8 +653,10 @@ TEST(AbiCxx, ContextConfigThreadPoliciesLandInTheHandle) {
     EXPECT_NE(accepted.native(), nullptr);
 
     context.realtime_thread_policy({});
-    ASSERT_TRUE(context.native()->m_realtime_thread_policy.has_value()) << "set, every field AUTO";
-    const anira_thread_policy& reset = *context.native()->m_realtime_thread_policy;
+    const std::optional<anira_thread_policy>& reset_set =
+        context.native()->m_realtime_thread_policy;
+    if (!reset_set.has_value()) { FAIL() << "set, every field AUTO"; }
+    const anira_thread_policy& reset = *reset_set;
     EXPECT_EQ(reset.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_AUTO));
     EXPECT_EQ(reset.linux_fifo_priority, 0);
     EXPECT_EQ(reset.linux_nice, ANIRA_NICE_AUTO);
