@@ -677,8 +677,8 @@ public:
         static constexpr float k_blocking_ratio = 0.F;
         /// Half the hardware threads, at least 1: the count 2.x wrote, and what the shim reads
         /// back for a model that leaves the count to the realtime threads (the constructors'
-        /// default, ANIRA_INSTANCES_AUTO; the library's default realtime threads are as many). A function
-        /// where 2.x had a static member: a header has no out-of-line definition, and an
+        /// default, ANIRA_INSTANCES_AUTO; the library's default realtime threads are as many). A
+        /// function where 2.x had a static member: a header has no out-of-line definition, and an
         /// inline variable would be bound STB_GNU_UNIQUE by GCC, which pins a plugin in memory.
         static unsigned num_parallel_processors() noexcept {
             const unsigned hardware = std::thread::hardware_concurrency();
