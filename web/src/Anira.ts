@@ -1,7 +1,9 @@
 import AniraWebFactory from '../wasm/AniraWeb'
 import { AniraBindings, type AbiModule } from './abi/bindings'
-import { anira_log_level, anira_status } from './abi/enums'
+import { anira_status } from './abi/enums'
 import { AniraError } from './AniraError'
+import { requireCrossOriginIsolation } from './isolation'
+import { consoleLogSink } from './log'
 import { scopeRegistry, type LogRecord } from './registry'
 
 /** The module's shared memory, in bytes (rounded up to 64 KiB WebAssembly pages). */
@@ -81,24 +83,6 @@ const sharedMemory = (sizes: AniraMemory = {}): WebAssembly.Memory => {
   }
 }
 
-/** The console sink: one line per record, at the console level of its anira level. */
-export const consoleLogSink = (record: LogRecord): void => {
-  const line = `[${record.group}] ${record.message}`
-  switch (record.level) {
-    case anira_log_level.ANIRA_LOG_ERROR:
-      console.error(line)
-      break
-    case anira_log_level.ANIRA_LOG_WARNING:
-      console.warn(line)
-      break
-    case anira_log_level.ANIRA_LOG_INFO:
-      console.info(line)
-      break
-    default:
-      console.debug(line)
-  }
-}
-
 /**
  * The module on the page's main thread: its typed C ABI (`abi`), the instance (`module`) and its
  * shared memory. Every other thread of the page (the context's inference Workers, the audio
@@ -118,8 +102,19 @@ export class Anira {
   /**
    * Instantiate the module on a shared memory (`options.memory`: 128 MiB growing to 2 GiB by
    * default) and boot the main thread's registry.
+   *
+   * The page must be cross-origin isolated: the memory is shared with the inference Workers and
+   * the audio worklet, which a browser allows only then. Where `crossOriginIsolated` is false,
+   * `create` throws an `AniraError` (`ANIRA_ERROR_NOT_SUPPORTED`) saying so, before anything is
+   * made (a browser would refuse later, Safari with "DataCloneError: The object can not be
+   * cloned" at the first message to a Worker). Serve the page with
+   * `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`;
+   * on a host that cannot set headers, register coi-serviceworker, configured for
+   * `require-corp` in Safari, which does not support `credentialless`. Where
+   * `crossOriginIsolated` is undefined (Node) nothing is checked.
    */
   static async create(options: AniraOptions = {}): Promise<Anira> {
+    requireCrossOriginIsolation()
     const memory = sharedMemory(options.memory)
     const module = (await AniraWebFactory({
       wasmMemory: memory,
@@ -148,16 +143,18 @@ export class Anira {
   }
 
   /**
-   * Route the log of the main thread to `onRecord` (the console when omitted; `null` removes the
-   * sink): the records logged here and those `drainLog` delivers here, the real-time records of
-   * every thread among them (`anira_em_set_log_hook`). The web twin of
+   * Route the log of the main thread to `onRecord` (`consoleLogSink` when omitted; `null` removes
+   * the sink): the records logged here and those `drainLog` delivers here, the real-time records
+   * of every thread among them (`anira_em_set_log_hook`). The web twin of
    * `anira::ContextConfig::log_sink`, set on the module rather than a context config (the sink
    * is the scope's registry, one per realm, called with a record object instead of the C
-   * function and its `user_data`). Records a Worker logs itself reach that scope's registry,
-   * which writes them to the console unless the Worker's module sets
-   * `scopeRegistry().logSink`. While a sink is set it replaces the module's platform sink (the
-   * console by level), so each record reaches the console once; `null` restores the platform
-   * sink.
+   * function and its `user_data`). Records an inference Worker or the audio worklet logs itself
+   * reach that thread's console, never `onRecord`: through the scope's registry if it has one,
+   * whose `logSink` is `consoleLogSink` unless the scope's module sets another (`null` drops
+   * them), and as the platform sink writes them if it has none (a Worker whose module defined
+   * nothing, or that has no module). While a sink is set it replaces the module's platform sink
+   * (the console by level) on every thread, so each record reaches the console once; `null`
+   * restores the platform sink.
    */
   setLogSink(onRecord: ((record: LogRecord) => void) | null = consoleLogSink): void {
     scopeRegistry().logSink = onRecord

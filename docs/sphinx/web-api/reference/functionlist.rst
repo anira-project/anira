@@ -37,4 +37,4 @@ Configs
 Log
 ---
 
-.. js:autofunction:: Anira.consoleLogSink
+.. js:autofunction:: log.consoleLogSink

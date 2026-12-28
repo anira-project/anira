@@ -58,6 +58,10 @@
 #include <tanh/core/threading/Thread.h>  // what a group's threads got, logged at their start
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include "../platform/emscripten/em_worker.h"
+#endif
+
 #include "../capi/handles.h"  // IWYU pragma: keep - the body of anira_context_config
 #include "../capi/handles.h"
 #include "../capi/processor.h"
@@ -552,6 +556,8 @@ bool any_plan_holds(const std::vector<std::shared_ptr<SessionElement>>& sessions
 // holds an instance takes no more waiting jobs once told (it gives each up), so a join waits for
 // the inferences inside an engine and nothing else. Only a full stop comes here: a running group
 // never shrinks (#211), so no live group's thread gives a waiting job of another session up.
+// On WebAssembly the stop also forgets the boot failure the Workers recorded (em::boot_failure),
+// so that the Workers of the next groups boot afresh.
 void stop_and_join(ThreadGroups& groups) {
     for (const GroupThreads& group : groups) {
         for (const std::unique_ptr<scheduler::InferenceThread>& thread : group) {
@@ -559,6 +565,9 @@ void stop_and_join(ThreadGroups& groups) {
         }
     }
     for (GroupThreads& group : groups) { group.clear(); }
+#ifdef __EMSCRIPTEN__
+    em::clear_boot_failure();
+#endif
 }
 
 /// Whether either thread group has threads (anira's own, started or not).
@@ -1798,6 +1807,17 @@ bool Core::release_core_if_idle() {
 void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
                            const CustomLatencies& custom_latencies,
                            const RingDtypes& ring_dtypes) {
+#ifdef __EMSCRIPTEN__
+    // A Worker of a thread group whose boot failed (its worker module's import, a JavaScript
+    // engine's init) runs its loop without what the module defines, and the session's first
+    // inference there would fail on the missing engine (a warm-up's ANIRA_ERROR_ENGINE, which
+    // names neither). Refused before anything changes, with what the Worker recorded.
+    if (session->uses_inference_threads()) {
+        if (const char* failure = em::boot_failure()) {
+            throw StatusError(ANIRA_ERROR_INVALID_STATE, failure);
+        }
+    }
+#endif
     // Every prepare re-arms the scheduler's site latches, and nothing else does: a
     // condition that persisted since the last prepare is logged once more on its next
     // occurrence, and a fresh prepare never inherits a latch an earlier session armed (one

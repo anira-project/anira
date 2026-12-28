@@ -3,7 +3,8 @@
 // UNTIL_STABLE, as the library's defaults; budgetMs is an explicit budget, warmup and
 // warmupIterations reach the setter as given; hardBudget and hardWarmup set them on a handle
 // afterwards. Context.ready() waits for every Worker of both thread groups and, without one, for
-// one thread in its loop. Stand-in modules with the few exports the calls make.
+// one thread in its loop, and rejects with a Worker's recorded boot failure. Stand-in modules with
+// the few exports the calls make.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AniraBindings, type AbiModule } from '../src/abi/bindings'
@@ -17,6 +18,7 @@ import {
   anira_wait_strategy,
   anira_warmup_mode,
 } from '../src/abi/enums'
+import { AniraError } from '../src/AniraError'
 import { Context, type ContextOptions } from '../src/Context'
 import { ContractHandle } from '../src/ContractHandle'
 
@@ -108,17 +110,19 @@ test('hardBudget and hardWarmup set the budget and the warm-up of a handle', () 
   contract.destroy()
 })
 
-// A context over a module whose realtime threads are `pool`, whose normal threads are `normal` and
-// whose loop count is `inLoop()`, created with `options` (`realtimeThreads: pool` unless they say
-// otherwise); every call of a thread group's count or idle wait setter lands in `setThreads` as
-// [the setter, its value], every thread policy in `policies` as [the setter, its record's fields].
+// A context over a module whose realtime threads are `pool`, whose normal threads are `normal`,
+// whose loop count is `inLoop()` and whose recorded boot failure is `bootFailure()`, created with
+// `options` (`realtimeThreads: pool` unless they say otherwise); every call of a thread group's
+// count or idle wait setter lands in `setThreads` as [the setter, its value], every thread policy
+// in `policies` as [the setter, its record's fields].
 const contextOn = (
   pool: number,
   inLoop: () => number,
   options: ContextOptions = { realtimeThreads: pool },
   setThreads: Array<[string, number]> = [],
   normal = 0,
-  policies: Array<[string, number[]]> = []
+  policies: Array<[string, number[]]> = [],
+  bootFailure: () => string | null = () => null
 ) => {
   const buffer = new ArrayBuffer(1 << 16)
   let sp = buffer.byteLength
@@ -143,7 +147,7 @@ const contextOn = (
       sp = value
     },
     stackAlloc: (bytes: number) => (sp = (sp - bytes) & ~7),
-    UTF8ToString: () => '',
+    UTF8ToString: (ptr: number) => (ptr === FAILURE ? (bootFailure() ?? '') : ''),
     _anira_status_string: () => 0,
     _anira_context_config_create: (out: number) => {
       module.HEAPU32[out >>> 2] = 11
@@ -182,10 +186,13 @@ const contextOn = (
     _anira_num_realtime_threads: () => pool,
     _anira_num_normal_threads: () => normal,
     _anira_em_inference_threads_in_loop: () => inLoop(),
+    _anira_em_inference_thread_boot_failure: () => (bootFailure() === null ? 0 : FAILURE),
   }
   const abi = new AniraBindings(module as unknown as AbiModule)
   return Context.create({ abi }, options)
 }
+// Where the stand-in's recorded boot failure lies.
+const FAILURE = 4096
 
 // Context.create calls a thread group's setter per field it is given, as anira::ContextConfig's
 // builder does, and nothing for a field left out (the config keeps its own: ANIRA_THREADS_AUTO and
@@ -305,5 +312,60 @@ test('without threads of its own, ready() waits for one thread of the page in it
   inLoop = 1
   await ready
   assert.equal(resolved, true)
-  await assert.rejects(contextOn(0, () => 0).ready(50), /did not start in time/)
+  await assert.rejects(
+    contextOn(0, () => 0).ready(50),
+    /^Error: anira: the inference Workers did not start in time: 0 of 1 in their loops after 50 ms$/
+  )
+})
+
+// The time limit is the caller's: the rejection says how many Workers reached their loops of how
+// many, and after how long.
+test('ready(timeoutMs) rejects after the limit, saying how many Workers are in their loops', async () => {
+  await assert.rejects(
+    contextOn(3, () => 1).ready(40),
+    /^Error: anira: the inference Workers did not start in time: 1 of 3 in their loops after 40 ms$/
+  )
+})
+
+// A Worker records a failed boot (its module's import, an engine's init) and enters its loop all
+// the same: ready() rejects with what it recorded as soon as it is there, whether the other
+// Workers are in their loops yet or not, and whatever the count says.
+test('ready() rejects with the recorded boot failure as soon as there is one', async () => {
+  const MESSAGE =
+    'the inference Worker module https://example.org/worker.js failed its boot: the ' +
+    "JavaScript engine 'org.example.engine' failed its init: TypeError: network error"
+  let failure: string | null = null
+  const context = contextOn(
+    2,
+    () => 0,
+    { realtimeThreads: 2 },
+    [],
+    0,
+    [],
+    () => failure
+  )
+  let settled = false
+  const ready = context.ready().finally(() => (settled = true))
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(settled, false, 'no Worker in its loop and no failure: still waiting')
+  failure = MESSAGE
+  await assert.rejects(ready, (error: AniraError) => {
+    assert.ok(error instanceof AniraError)
+    assert.equal(error.status, anira_status.ANIRA_ERROR_INVALID_STATE)
+    assert.equal(error.message, `anira: ${MESSAGE}`)
+    return true
+  })
+  // Every Worker in its loop, one of them failed: rejected too, not resolved.
+  await assert.rejects(
+    contextOn(
+      2,
+      () => 2,
+      { realtimeThreads: 2 },
+      [],
+      0,
+      [],
+      () => MESSAGE
+    ).ready(),
+    /failed its init: TypeError: network error/
+  )
 })
