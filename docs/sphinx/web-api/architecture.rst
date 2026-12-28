@@ -32,12 +32,21 @@ The context's inference Workers
    ``num_threads`` and ``ANIRA_THREADS_AUTO`` size the pool as natively, and
    ``anira_inference_thread_start`` starts a Worker for a user-driven thread. A Worker starts
    only once the main thread yields to its event loop: :js:meth:`Context.ready` waits for every
-   Worker to be inside its loop (``anira_em_inference_threads_in_loop``). When the last context
+   Worker to be inside its loop (``anira_em_inference_threads_in_loop``), with no time limit of its
+   own, since the wait includes the engines' ``init`` and the model downloads in it. A Worker whose
+   import of the worker module or whose engine's ``init`` fails records the failure in the shared
+   memory (the first one wins: the module's URL, the engine's id and the error) and enters its
+   loop all the same, so the pool's accounting stays as it is. :js:meth:`Context.ready` rejects
+   with the record as soon as there is one (``anira_em_inference_thread_boot_failure``), a prepare
+   of a session on the inference threads is refused with it (``ANIRA_ERROR_INVALID_STATE``), and
+   a load of the failed engine on that Worker throws it instead of reaching the engine. The stop
+   of the pool forgets the record, so a new context boots afresh. When the last context
    and session are gone the pool stops: each Worker leaves its loop and is terminated. A Worker still booting
    (loading the glue, importing the worker module, awaiting its engines' ``init``) is not
    terminated there, which a browser reports as an error: the stop cancels its boot, the Worker
    finishes it without entering the loop, and a main-thread timer frees its memory once it is
-   done (one that never finishes is terminated after 10 s, its 4 MiB region left allocated).
+   done (one that never finishes is terminated after 10 s, its 4 MiB region left allocated). A
+   cancelled boot records no failure.
 
 The audio thread
    :js:meth:`InferenceHandler.createAudioNode` creates a Wasm Audio Worklet node
