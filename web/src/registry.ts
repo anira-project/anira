@@ -1,8 +1,8 @@
 import { AniraBindings, type AbiModule, heap } from './abi/bindings'
-import { anira_log_level, anira_phase, anira_status } from './abi/enums'
+import { anira_phase, anira_status } from './abi/enums'
 import { anira_engine_ctx, anira_log_record, anira_tensor } from './abi/layout'
 import { errorText } from './errorText'
-import { consoleLogSink } from './log'
+import { consoleLogSink, logRtError } from './log'
 import { type TypedArray, typedView } from './dtype'
 
 /**
@@ -418,9 +418,9 @@ export class Registry {
    * Error record naming the processor or the engine, once for the scope's life (the scope sees
    * no prepare to re-arm at); later ones fail like any failing status, which the C side records
    * on the handler's latch with a record of its own. The record goes through the real-time
-   * queue (`anira_log_rt`), which every scope may write and the main thread drains, so it
-   * reaches the page's sink from a Worker and the worklet as well. The reason comes first and
-   * the user's name after it, so a long name cuts only the record's tail.
+   * queue (`logRtError`, in the web group), which every scope may write and the main thread
+   * drains, so it reaches the page's sink from a Worker and the worklet as well. The reason
+   * comes first and the user's name after it, so a long name cuts only the record's tail.
    */
   private status(
     module: AbiModule,
@@ -435,9 +435,8 @@ export class Registry {
     const entry = (callee === 'engine' ? this.engines : this.processors).get(key)
     if (entry !== undefined && (entry.promiseLogged & (1 << phase)) === 0) {
       entry.promiseLogged |= 1 << phase
-      this.envOf(module).abi.anira_log_rt(
-        anira_log_level.ANIRA_LOG_ERROR,
-        'anira.web',
+      logRtError(
+        this.envOf(module).abi,
         'asynchronous JavaScript callbacks are not supported until M4, so a Promise fails ' +
           `its call (remove the async): the JavaScript ${callee} '${entry.name}', its ` +
           `${METHOD_OF_PHASE[phase]}; phase, status`,
