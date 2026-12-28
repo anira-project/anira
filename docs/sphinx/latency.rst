@@ -10,7 +10,8 @@ The model behind the formulas is the scheduler's actual worst case:
 * at most :math:`n` inferences run at once (the session's instances), in submission order,
 * an inference is submitted by the host callback that completes its hop of input,
 * results are collected once per callback, after a wait of up to ``driver_ratio`` block periods: under a ratio above 0 the ordinary ``process`` and ``pop_data`` wait that long for their block (:ref:`usage-ratio-wait`), at 0 they collect what has completed,
-* the host pushes and pops a sample only once a whole one has accumulated in its block, so that a block may be a fractional number of samples on a stream (see the note below).
+* the host pushes and pops a sample only once a whole one has accumulated in its block, so that a block may be a fractional number of samples on a stream (see the note below),
+* over a block range, the host calls the blocks of one device period back to back, in any order (a burst host, :ref:`latency-sequences`).
 
 Quantities
 ----------
@@ -122,7 +123,7 @@ For hosts that may use smaller blocks than the contract's maximum (``host_block_
 
 Note that a smaller host block can require *more* latency and more slots than the maximum block: a block slightly shorter than one inference time means that results arrive two callbacks after their submission instead of one.
 
-A range of whole samples without a quantum counts every whole anchor sample from ``host_block_min`` (:math:`S = 1`, :math:`G = R`). A control-rate anchor at 1/2048 of the audio rate under audio blocks of 1 to 512 samples is the range 1/2048 to 512/2048, whose quantum is 1/2048 with or without a declaration: :math:`G = 2048 R`, every audio block of the range counted. A stream faster than the anchor adds no blocks: the grid is the anchor's, so a model anchored on a control-rate stream beside an audio one declares the audio sample as its quantum where its host's blocks are finer than its smallest block. The guarantee is the same either way: every block of the range held from call to call. A varying sequence is covered exactly under inline execution, whose latency is the adaptation alone; under worker execution a sequence that completes a hop with a short block and then needs it within a longer one can still need more (`#228 <https://github.com/anira-project/anira/issues/228>`_, which a fractional range shares).
+A range of whole samples without a quantum counts every whole anchor sample from ``host_block_min`` (:math:`S = 1`, :math:`G = R`). A control-rate anchor at 1/2048 of the audio rate under audio blocks of 1 to 512 samples is the range 1/2048 to 512/2048, whose quantum is 1/2048 with or without a declaration: :math:`G = 2048 R`, every audio block of the range counted. A stream faster than the anchor adds no blocks: the grid is the anchor's, so a model anchored on a control-rate stream beside an audio one declares the audio sample as its quantum where its host's blocks are finer than its smallest block. The guarantee is the same either way: every block of the range held from call to call here, and every sequence of the blocks below (:ref:`latency-sequences`), where a range's figure may be larger.
 
 Calls that vary in length
 -------------------------
@@ -133,7 +134,29 @@ Where the model declares a flexible window, each call runs the largest legal win
 
    \Lambda = \frac{U - 1}{U} + \frac{D j}{G}
 
-hops at the worst block, :math:`U = \operatorname{lcm}(G, R)` the units of a hop that count whole elements: what may wait, fewer than :math:`R` elements, and the :math:`D` blocks the host pops meanwhile. A model whose smallest window is 1 waits for nothing, so an inline session (:math:`D = 0`) whose every block is a legal window has no latency at all. The slots are :math:`\min((D+1) r, \lceil (D+1) j/G \rceil)`, the send rings one block and :math:`R - 1` elements, and the search over :math:`m` is finite while :math:`\tau \min(r, j/G) < n`. The bound covers constant blocks; it is an upper bound, checked against an exact event simulation of the windows. Units past :math:`2^{48}` per hop are ``ANIRA_ERROR_CONFIG`` at prepare.
+hops at the worst block, :math:`U = \operatorname{lcm}(G, R)` the units of a hop that count whole elements: what may wait, fewer than :math:`R` elements, and the :math:`D` blocks the host pops meanwhile. A model whose smallest window is 1 waits for nothing, so an inline session (:math:`D = 0`) whose every block is a legal window has no latency at all. The slots are :math:`\min((D+1) r, \lceil (D+1) j/G \rceil)`, the send rings one block and :math:`R - 1` elements, and the search over :math:`m` is finite while :math:`\tau \min(r, j/G) < n`. The bound covers constant blocks, and the next section every sequence of them; it is an upper bound, checked against an exact event simulation of the windows. Units past :math:`2^{48}` per hop are ``ANIRA_ERROR_CONFIG`` at prepare.
+
+.. _latency-sequences:
+
+Sequences of host blocks
+------------------------
+
+A range's host may pass its blocks in any order, and what a call needs depends on the calls before it (`#228 <https://github.com/anira-project/anira/issues/228>`_): a short block that completes a hop, followed at once by a long one, needs that hop's result sooner than any block held from call to call. The latency covers every sequence of the grid's blocks under a **burst host**: the blocks of one device period, at most ``host_block_max`` in all, are called at the period's start, each as soon as the call before it returned, and the next period starts the period's samples later (a DAW that splits its device buffer at automation points or loop ends). A **paced host**, each call one block's period after the one before, is the burst host with one block per period, so the figure covers it too, and constant blocks are one of its sequences.
+
+Counted in units of :math:`1/U` hops and of a hop's period (:math:`U = G`, or :math:`\operatorname{lcm}(G, R)` where the calls vary in length), a window is formed by a call that starts at most when the window's first element arrived plus the fewer than :math:`R` elements that waited before it, and must be done when the first call that needs it has waited its own block's share :math:`\beta b`. Two cases decide:
+
+* **Every call's windows end inside its own wait.** Where, at every block of the grid, the windows of one call, run from an idle pool, end within :math:`\beta` of the call's block (in :math:`\lceil c/n \rceil` batches of the slowest it holds and one pickup, or at their own estimates one after the other on one executor: the share hybrid's driver share forms), every call collects what it formed before it returns, the next finds the pool idle, and the adaptation alone holds every sequence. Inline execution, sized for no inference time, is always this case.
+* **Otherwise** a later call of the window's own device period may need it at once, so the latency holds that period whole: :math:`\Lambda U \ge U - 1 + X` (where two blocks never fit in a period, :math:`2M > X`, only the call that formed the window can, up to the largest block whose wait the window outlasts). Where the window also outlasts a smallest block and its wait, a call of a later period may need it too, a period that starts at least :math:`M` after the window's call and no earlier than :math:`X` before the samples it brings:
+
+  .. math::
+
+     \Lambda U \;\ge\; U - 2 + \Omega + Q, \qquad \Omega = \begin{cases} X - \beta M & 2M \le X \\ (1 - \beta) X & \text{otherwise,} \end{cases}
+
+  :math:`Q` the time the window and its pickup take beyond the stream's time of the windows queued ahead of it: of the queues whose end passes the wait, the first (each later window adds its time over :math:`n`, less than the time its elements bring, while the pool keeps up). One window per hop queues on the lane of :math:`n` it falls to, :math:`Q = \kappa_\mu U + (m+1) \kappa U - m n U`; windows of their own lengths (D34) are bounded three ways and the least is taken: windows of the estimate's peak on the lanes, each window at its own estimate in submission order on :math:`n` executors, and each call's windows at their sum.
+
+The slots then cover every window formed after the first one not yet done at the last collection: at most :math:`(2X + \delta + U - 1)/U` windows, :math:`\delta` the longest a window takes from its submission to its end, and :math:`(2X + U - 1)/U` where :math:`\delta \le M`. The figure is checked against an exact time-based event simulation of both hosts (random sequences, the worst pattern of a window completed by a smallest block alone in its period followed by a full period, #228's pattern, and #294's control-rate case, which needs 2 samples where every block held from call to call needs 1).
+
+For example, a fixed window of 512 at 48 kHz under blocks of 1 to 512, a 0.05 ms inference and the 0.1 ms pickup margin (7.2 samples in all): a hop that a 1-sample block completes can be needed 7 samples later by a full period of 512, so the latency is :math:`511 - 1 + 512 + 7.2`, 1030 samples, where every block held from call to call needs 1023. A plugin's range of 32 to 512 over a hop of 128 at the same times needs the period alone, :math:`127 + 512 = 639` samples, which the largest block held from call to call already needs.
 
 Internal model latency
 ----------------------

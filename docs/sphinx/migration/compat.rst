@@ -290,7 +290,10 @@ What differs from 2.x:
   push larger than its ring. Prepare with the largest block the host passes, with
   ``m_allow_smaller_buffers`` for the smaller ones: the Hard contract's range then starts at one
   sample of the finest stream, which is also its quantum (``host_block_min`` and
-  ``host_block_quantum``), so the latency counts every smaller block 2.x counted.
+  ``host_block_quantum``), so the latency counts every smaller block 2.x counted, and every
+  sequence of them besides, which 2.x did not (:ref:`latency-sequences`): where an inference does
+  not fit the smallest block's wait, the figure holds at least one hop and a whole buffer, more
+  than 2.x reported for the same configuration.
 - **Waits:** ``push_data`` never waits (2.x waited under ``set_non_realtime``); ``pop_data`` with
   a deadline also waits on a handler without a blocking ratio (2.x neither waited nor
   collected), and every wait sleeps on the inference's semaphore as 2.x's blocking wait did
