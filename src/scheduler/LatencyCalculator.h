@@ -115,6 +115,33 @@ struct CallAnchorHops;
  * the worker's latency and slots here, the inline load (inline_load_factor()) and hybrid
  * execution's share and delay (hybrid_driver_share(), hybrid_delay()).
  *
+ * @par Sequences of blocks (#228)
+ * Over a range the host may also pass its blocks in any order, and a burst host calls the blocks of
+ * one device period (at most host_block_max in all) at the period's start, each when the one
+ * before returned; a paced host, each call one block's period after the one before, is the burst
+ * host with one block per period. Measured in units of @f$1/U@f$ hops (@f$U = G@f$, or
+ * @f$\mathrm{lcm}(G, R)@f$ where the calls vary in length), a window is formed by a call that
+ * starts at most when its first element arrived plus the @f$U - 1@f$ before it that may wait, and
+ * needed first by a call that starts no earlier than its own device period: from @f$X@f$ blocks
+ * back, waiting @f$\beta b@f$ of its own block. When every call's windows, run from an idle pool,
+ * end inside the call's own wait at every block of the grid (the share largest_windows_share() or
+ * hybrid's driver share forms, at most @f$\beta@f$), every call collects what it formed and the
+ * chunking's latency holds every sequence. Otherwise the latency is at least
+ * @f[
+ *   \Lambda U = U - 2 + \Omega + Q, \qquad \Omega = X - \beta M \;(2M \le X),\; (1 - \beta) X
+ *   \;\text{else},
+ * @f]
+ * where @f$Q@f$ is the first queue of windows ahead of the needed one whose end passes the smallest
+ * block's wait @f$\beta M@f$: the needed window's own time (the estimate's peak over the windows a
+ * call runs, D34) and the pickup @f$\mu@f$ once, then each window ahead adding its time over
+ * @f$n@f$ less the stream's time of its elements (for one window per hop the lane of @f$n@f$ it
+ * falls to: @f$(m + 1)\kappa U - m n U@f$). Every later queue adds less while the pool keeps up, so
+ * the first decides, and none counts where it ends within one period of the needed window's start
+ * (@f$Q \le \beta M - X + 1@f$). The slots then cover every window formed after the first not yet
+ * done at the last collection: at most @f$(2X + \delta + U - 1)/U@f$ windows, @f$\delta@f$ the
+ * longest a window takes from its submission to its end (size_for_block_sequences()). A fixed
+ * contract's one block is its only sequence.
+ *
  * All of this is computed once, in the constructor; the getters are trivial. The class
  * is public so that the formulas can be unit-tested against a brute-force simulation.
  */
@@ -213,20 +240,33 @@ public:
     double get_latency_hops() const;
 
     /**
-     * @brief The worst-case latency in hops over every block of the contract's grid
+     * @brief The worst-case latency in hops over every block of the contract's grid, each held
+     * from call to call
      *
-     * Equal to get_latency_hops() for a fixed contract, whose grid is its one block.
+     * Equal to get_latency_hops() for a fixed contract, whose grid is its one block, and where the
+     * calls vary in length, whose bound covers every block of the grid already.
      *
      * @return Latency in hops, as a floating-point number
      */
     double get_latency_hops_over_grid() const;
 
     /**
+     * @brief The worst-case latency in hops over every sequence of the grid's blocks under a burst
+     * host, which bounds a paced one (#228): the latency the session reports
+     *
+     * At least get_latency_hops_over_grid() (a block held from call to call is one sequence);
+     * equal to it for a fixed contract and wherever every call's windows end inside its own wait.
+     *
+     * @return Latency in hops, as a floating-point number
+     */
+    double get_latency_hops_over_sequences() const;
+
+    /**
      * @brief Per-output float latency in samples of that output
      *
      * @f$P_i \Lambda@f$ for every streamable output tensor @f$i@f$, 0 for a non-streamable
-     * one, over every block of the contract's grid (get_latency_hops_over_grid()).
-     * Index-aligned with the output tensor list.
+     * one, over every sequence of the blocks of the contract's grid
+     * (get_latency_hops_over_sequences()). Index-aligned with the output tensor list.
      *
      * @return Latency values in samples, one per output tensor
      */
@@ -238,8 +278,8 @@ public:
      * @f$\lfloor P_i \Lambda \rfloor@f$ per streamable output; with more than one streamed
      * output the latencies are then raised to the least common delay on the grid of
      * @f$1/g@f$ hops, @f$g@f$ the gcd of their hops (see sync_latencies()). Over a range, the
-     * largest block and the range's grid are each synchronized and the larger of the two is taken
-     * per output, which stays coherent. Non-streamable outputs
+     * largest block, the range's grid and the sequences of its blocks are each synchronized and the
+     * largest is taken per output, which stays coherent. Non-streamable outputs
      * (Static values, the output half of a State pair) report 0 and never trigger that
      * rounding. This is what SessionElement primes its receive rings with, before the internal
      * model latency and any custom latency are applied.
@@ -251,7 +291,8 @@ public:
     /**
      * @brief The steady-state number of inference slots, @f$S@f$
      *
-     * The maximum number of inferences submitted but not yet collected at any callback.
+     * The maximum number of inferences submitted but not yet collected at any callback, over
+     * every sequence of the contract's blocks (get_latency_hops_over_sequences()).
      * SessionElement allocates twice this many ThreadSafeStructs: a wait-free reset
      * leaves the in-flight inferences in their slots until the workers finish, while
      * the fresh schedule needs @f$S@f$ slots of its own.
@@ -259,6 +300,14 @@ public:
      * @return Maximum number of inferences in flight at any callback, @f$S@f$
      */
     size_t get_num_structs() const;
+
+    /**
+     * @brief The slots of every block of the grid held from call to call: the closed forms'
+     * figure, which get_num_structs() raises to the sequences' where they need more
+     *
+     * @return The slots over the grid's constant blocks
+     */
+    size_t get_num_structs_over_grid() const;
 
     /**
      * @brief Send ring sizes per input tensor
@@ -894,6 +943,25 @@ private:
                                   double pickup);
 
     /**
+     * @brief The latency and the slots over every sequence of a range's blocks under a burst host
+     * (#228), into m_sequence_numerator and m_sequence_structs (the class comment's "Sequences of
+     * blocks"); nothing where every call's windows end inside its own wait, and nothing for a
+     * session that does not keep up, which is flagged
+     *
+     * @param calls The anchor hops the calls run
+     * @param grid The contract's blocks (block_grid())
+     * @param periods The session's estimate in hop periods (D34)
+     * @param derived What the validator derived (the anchor's window at each hop)
+     * @param pickup The pickup in hop periods, @f$\kappa_\mu@f$
+     * @throws std::invalid_argument when the latency would pass @f$2^{48}@f$ units
+     */
+    void size_for_block_sequences(const capi::CallAnchorHops& calls,
+                                  const BlockGrid& grid,
+                                  const TimeEstimate& periods,
+                                  const capi::Derived& derived,
+                                  double pickup);
+
+    /**
      * @brief The closed forms of a session whose calls run one anchor hop: the fixed block's
      * timing and, over a range, the grid's worst case (grid_worst_case())
      *
@@ -917,9 +985,15 @@ private:
     /// Whether the calls vary in length (capi::CallAnchorHops::varies): the figures are the bound
     /// of size_for_varying_windows(), m_varying_numerator over m_varying_units hops
     bool m_calls_vary = false;
-    int64_t m_varying_units = 1;              ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
-    int64_t m_varying_numerator = 0;          ///< Varying calls: @f$\Lambda = numerator / U@f$
+    int64_t m_varying_units = 1;      ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
+    int64_t m_varying_numerator = 0;  ///< Varying calls: @f$\Lambda = numerator / U@f$
+    /// Sequences of a range's blocks (size_for_block_sequences()): @f$\Lambda = numerator /
+    /// units@f$, the units those of the grid (one window per hop) or m_varying_units; 0 units where
+    /// no sequence needs more than a block held from call to call
+    int64_t m_sequence_units = 0;
+    int64_t m_sequence_numerator = 0;
     size_t m_num_structs = 0;                 ///< Slots, max over fixed block and grid
+    size_t m_sequence_structs = 0;            ///< Slots over the sequences of a range's blocks
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };
 

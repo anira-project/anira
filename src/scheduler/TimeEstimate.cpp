@@ -127,6 +127,41 @@ double TimeEstimate::largest_per_hop(const capi::CallAnchorHops& calls,
     return largest;
 }
 
+double TimeEstimate::largest_above(const capi::CallAnchorHops& calls,
+                                   int64_t overlap,
+                                   double per_element) const noexcept {
+    const int64_t first_hop = calls.m_smallest;
+    const int64_t step = calls.varies() ? calls.m_step : 0;
+    if (first_hop < 1) { return std::numeric_limits<double>::lowest(); }
+    const auto above = [this, overlap, per_element](int64_t hop) {
+        const int64_t window = hop > std::numeric_limits<int64_t>::max() - overlap
+                                   ? std::numeric_limits<int64_t>::max()
+                                   : hop + overlap;
+        return at(window) - (per_element * static_cast<double>(hop));
+    };
+    double largest = above(first_hop);
+    if (step <= 0 || calls.m_largest <= first_hop) { return largest; }
+    const int64_t last_legal = first_hop + ((calls.m_largest - first_hop) / step * step);
+    largest = std::max(largest, above(last_legal));
+    if (!(m_bow > 0.0) || !spans_windows()) { return largest; }
+    // In the hop h (largest_per_hop): T = A + B h - bow h^2, so T - p h is concave with its top at
+    // h = (B - p) / (2 bow); the two legal hops around it decide between the ends.
+    const auto span = static_cast<double>(m_points.m_high.m_window - m_points.m_low.m_window);
+    const auto shift = static_cast<double>(overlap - m_points.m_low.m_window);
+    const double rise = m_slope + (m_bow * span);
+    const double top = (rise - (2.0 * m_bow * shift) - per_element) / (2.0 * m_bow);
+    if (!(top > static_cast<double>(first_hop) && top < static_cast<double>(last_legal))) {
+        return largest;
+    }
+    const int64_t below =
+        first_hop +
+        (static_cast<int64_t>((top - static_cast<double>(first_hop)) / static_cast<double>(step)) *
+         step);
+    largest = std::max(largest, above(below));
+    if (below <= last_legal - step) { largest = std::max(largest, above(below + step)); }
+    return largest;
+}
+
 TimeEstimate TimeEstimate::covering(const TimeEstimate& first,
                                     const TimeEstimate& second) noexcept {
     const bool first_spans = first.spans_windows();

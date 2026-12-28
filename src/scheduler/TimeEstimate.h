@@ -93,6 +93,25 @@ public:
     double largest_per_hop(const capi::CallAnchorHops& calls, int64_t overlap) const noexcept;
 
     /**
+     * @brief The largest amount by which a window's time exceeds a time per anchor element, over
+     * the legal anchor hops
+     *
+     * max over the legal anchor hops h a call runs (as largest_per_hop()) of at(h + overlap) -
+     * `per_element` h: how far one inference outlasts the stream's time of the elements its window
+     * advances, at `per_element` per element (LatencyCalculator's queue of windows behind one
+     * another). Exact over the legal hops: the difference is linear in h, or concave on the curve
+     * (its top between two legal hops, both evaluated).
+     *
+     * @param calls The anchor hops the calls run; its smallest at least 1
+     * @param overlap What the anchor's window holds beyond its hop
+     * @param per_element The time per anchor element subtracted, in the estimate's unit
+     * @return The largest difference; the lowest double for a smallest hop below 1
+     */
+    double largest_above(const capi::CallAnchorHops& calls,
+                         int64_t overlap,
+                         double per_element) const noexcept;
+
+    /**
      * @brief One estimate at or above two at every window: what a session whose plans have these
      * estimates is sized for (any plan may run any call)
      *
