@@ -26,6 +26,13 @@
 // Static row of a block that became a miss (as every missed block's in its transcript) and the
 // fill of a later HOLD_LAST miss (it repeats the last block delivered, an earlier one now). The
 // commit that recorded them lists every changed call with how late its samples were.
+//
+// Recorded again once, with Fares' authorisation (2026-12-29), when the Hard latency came to cover
+// every sequence of a range's blocks under a burst host (#330, #228): k_manager_waiting_stems
+// alone, whose contract (blocks of 1 to 8 at a driver ratio of 0.5) reports 15 samples where every
+// block held from call to call needed 8 (a period of eight 1-sample calls needs a hop its first
+// call completed, before the 0.88-sample inference ends). Its latency, its structs (2 to 4), its
+// receive capacity (24 to 47) and its outputs (7 samples later) changed, nothing else.
 
 //
 // Recorded again with Fares' authorisation (2026-11-05) for #235: a non-streamed output no longer
@@ -899,47 +906,47 @@ latency=[15] send_capacity=[0] recv_capacity=[47] structs=4 send=[-] recv=[15]
 )oracle";
 
 inline constexpr std::string_view k_manager_waiting_stems = R"oracle(
-latency=[8] send_capacity=[15] recv_capacity=[24] structs=2 send=[0/0] recv=[8/8]
-#1 process in=[8] out=[8] -> in=[8] out=[8] returned=out missed=0 send=[0/0] recv=[8/8]
+latency=[15] send_capacity=[15] recv_capacity=[47] structs=4 send=[0/0] recv=[15/15]
+#1 process in=[8] out=[8] -> in=[8] out=[8] returned=out missed=0 send=[0/0] recv=[15/15]
   out0.c0: 0 0 0 0 0 0 0 0 | . .
   out0.c1: 0 0 0 0 0 0 0 0 | . .
-  settled: send=[0/0] recv=[8/8]
-#2 process in=[8] out=[8] -> in=[8] out=[8] returned=out missed=0 send=[0/0] recv=[8/8]
-  out0.c0: 1 2 3 4 5 6 7 8 | . .
-  out0.c1: 1001 1002 1003 1004 1005 1006 1007 1008 | . .
-  settled: send=[0/0] recv=[8/8]
-#3 process_wait in=[8] out=[8] -> in=[8] out=[8] returned=out missed=0 outcome=Done send=[0/0] recv=[8/8]
-  out0.c0: 9 10 11 12 13 14 15 16 | . .
-  out0.c1: 1009 1010 1011 1012 1013 1014 1015 1016 | . .
-  settled: send=[0/0] recv=[8/8]
-#4 process_wait in=[2] out=[2] in-place -> in=[2] out=[2] returned=out missed=0 outcome=Done send=[2/2] recv=[6/6]
-  io0.c0: 17 18 | . .
-  io0.c1: 1017 1018 | . .
-  settled: send=[2/2] recv=[6/6]
-#5 process_nowait in=[13] out=[13] -> in=[13] out=[13] returned=out missed=0 send=[7/7] recv=[1/1]
-  out0.c0: 19 20 21 22 23 24 25 26 27 28 29 30 31 | . .
-  out0.c1: 1019 1020 1021 1022 1023 1024 1025 1026 1027 1028 1029 1030 1031 | . .
-  settled: send=[7/7] recv=[1/1]
-#6 push_data in=[8] -> in=[8] send=[7/7] recv=[1/1]
-  settled: send=[7/7] recv=[9/9]
-#7 pop_data_until out=[8] -> out=[8] returned=out missed=0 send=[7/7] recv=[1/1]
-  out0.c0: 32 33 34 35 36 37 38 39 | . .
-  out0.c1: 1032 1033 1034 1035 1036 1037 1038 1039 | . .
-  settled: send=[7/7] recv=[1/1]
-#8 push_data in=[8] -> in=[8] send=[7/7] recv=[1/1]
-  settled: send=[7/7] recv=[9/9]
-#9 pop_data_wait out=[8] -> out=[8] returned=out missed=0 outcome=Done send=[7/7] recv=[1/1]
-  out0.c0: 40 41 42 43 44 45 46 47 | . .
-  out0.c1: 1040 1041 1042 1043 1044 1045 1046 1047 | . .
-  settled: send=[7/7] recv=[1/1]
-#10 pop_data out=[3] -> out=[0] returned=out missed=1 send=[7/7] recv=[1/1]
-  out0.c0: 0 0 0 | . .
-  out0.c1: 0 0 0 | . .
-  settled: send=[7/7] recv=[1/1]
-#11 process_wait in=[8] out=[40] -> in=[8] out=[0] returned=out missed=1 outcome=Done send=[7/7] recv=[6/6]
+  settled: send=[0/0] recv=[15/15]
+#2 process in=[8] out=[8] -> in=[8] out=[8] returned=out missed=0 send=[0/0] recv=[15/15]
+  out0.c0: 0 0 0 0 0 0 0 1 | . .
+  out0.c1: 0 0 0 0 0 0 0 1001 | . .
+  settled: send=[0/0] recv=[15/15]
+#3 process_wait in=[8] out=[8] -> in=[8] out=[8] returned=out missed=0 outcome=Done send=[0/0] recv=[15/15]
+  out0.c0: 2 3 4 5 6 7 8 9 | . .
+  out0.c1: 1002 1003 1004 1005 1006 1007 1008 1009 | . .
+  settled: send=[0/0] recv=[15/15]
+#4 process_wait in=[2] out=[2] in-place -> in=[2] out=[2] returned=out missed=0 outcome=Done send=[2/2] recv=[13/13]
+  io0.c0: 10 11 | . .
+  io0.c1: 1010 1011 | . .
+  settled: send=[2/2] recv=[13/13]
+#5 process_nowait in=[13] out=[13] -> in=[13] out=[13] returned=out missed=0 send=[7/7] recv=[8/8]
+  out0.c0: 12 13 14 15 16 17 18 19 20 21 22 23 24 | . .
+  out0.c1: 1012 1013 1014 1015 1016 1017 1018 1019 1020 1021 1022 1023 1024 | . .
+  settled: send=[7/7] recv=[8/8]
+#6 push_data in=[8] -> in=[8] send=[7/7] recv=[8/8]
+  settled: send=[7/7] recv=[16/16]
+#7 pop_data_until out=[8] -> out=[8] returned=out missed=0 send=[7/7] recv=[8/8]
+  out0.c0: 25 26 27 28 29 30 31 32 | . .
+  out0.c1: 1025 1026 1027 1028 1029 1030 1031 1032 | . .
+  settled: send=[7/7] recv=[8/8]
+#8 push_data in=[8] -> in=[8] send=[7/7] recv=[8/8]
+  settled: send=[7/7] recv=[16/16]
+#9 pop_data_wait out=[8] -> out=[8] returned=out missed=0 outcome=Done send=[7/7] recv=[8/8]
+  out0.c0: 33 34 35 36 37 38 39 40 | . .
+  out0.c1: 1033 1034 1035 1036 1037 1038 1039 1040 | . .
+  settled: send=[7/7] recv=[8/8]
+#10 pop_data out=[3] -> out=[3] returned=out missed=0 send=[7/7] recv=[5/5]
+  out0.c0: 41 42 43 | . .
+  out0.c1: 1041 1042 1043 | . .
+  settled: send=[7/7] recv=[5/5]
+#11 process_wait in=[8] out=[40] -> in=[8] out=[0] returned=out missed=1 outcome=Done send=[7/7] recv=[13/13]
   out0.c0: 56 57 58 59 60 61 62 63 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 | . .
   out0.c1: 1056 1057 1058 1059 1060 1061 1062 1063 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 | . .
-  settled: send=[7/7] recv=[6/6]
+  settled: send=[7/7] recv=[13/13]
 #12 process in=[8] out=[40] in-place -> in=[8] out=[0] returned=out missed=1 send=[7/7] recv=[0/0]
   io0.c0: 64 65 66 67 68 69 70 71 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 | . .
   io0.c1: 1064 1065 1066 1067 1068 1069 1070 1071 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 | . .
