@@ -121,14 +121,17 @@ struct CallAnchorHops;
  * before returned; a paced host, each call one block's period after the one before, is the burst
  * host with one block per period. Measured in units of @f$1/U@f$ hops (@f$U = G@f$, or
  * @f$\mathrm{lcm}(G, R)@f$ where the calls vary in length), a window is formed by a call that
- * starts at most when its first element arrived plus the @f$U - 1@f$ before it that may wait, and
- * needed first by a call that starts no earlier than its own device period: from @f$X@f$ blocks
- * back, waiting @f$\beta b@f$ of its own block. When every call's windows, run from an idle pool,
- * end inside the call's own wait at every block of the grid (the share largest_windows_share() or
- * hybrid's driver share forms, at most @f$\beta@f$), every call collects what it formed and the
- * chunking's latency holds every sequence. Otherwise the latency is at least
+ * starts at most when its first element arrived plus the @f$W = U - 1@f$ before it that may wait
+ * (@f$W = 0@f$ where nothing ever waits, nothing_waits(): every block of the grid is consumed
+ * exactly by its call's windows, so each window is formed by the call that brings its first
+ * element), and needed first by a call that starts no earlier than its own device period: from
+ * @f$X@f$ blocks back, waiting @f$\beta b@f$ of its own block. When every call's windows, run from
+ * an idle pool, end inside the call's own wait at every block of the grid (the share
+ * largest_windows_share() or hybrid's driver share forms, at most @f$\beta@f$), every call collects
+ * what it formed and the chunking's latency holds every sequence. Otherwise the latency is at
+ * least @f$W + X@f$ where a later call of the window's own period may need it, and
  * @f[
- *   \Lambda U = U - 2 + \Omega + Q, \qquad \Omega = X - \beta M \;(2M \le X),\; (1 - \beta) X
+ *   \Lambda U = W - 1 + \Omega + Q, \qquad \Omega = X - \beta M \;(2M \le X),\; (1 - \beta) X
  *   \;\text{else},
  * @f]
  * where @f$Q@f$ is the first queue of windows ahead of the needed one whose end passes the smallest
@@ -332,6 +335,21 @@ public:
      * @return True if the configuration is feasible
      */
     bool is_feasible() const;
+
+    /**
+     * @brief Whether nothing ever waits between two calls, where the calls vary in length (D22's
+     * plugin case)
+     *
+     * True where every block of the contract's grid brings whole anchor elements and, from nothing
+     * waiting, the windows a call forms of them consume them exactly: by
+     * induction no call of any sequence of the grid's blocks leaves an element waiting, each
+     * window is formed by the call that brings its first element, and the latency counts no
+     * adaptation (an inline session then reports 0). False for a fixed window, whose adaptation is
+     * the closed forms' (0 where every block is a whole number of hops).
+     *
+     * @return True if no call of the session's grid leaves an element waiting
+     */
+    bool nothing_waits() const noexcept { return m_nothing_waits; }
 
     /**
      * @brief An inference time in hop periods of the reference stream, @f$\kappa = T \cdot f_s /
@@ -892,7 +910,8 @@ private:
      * collected @f$D = \max(0, \lceil \delta - \beta \rceil)@f$ calls later (batch_delay()). By
      * then the host has popped @f$D@f$ blocks more than the call brought, and the call left fewer
      * than @f$R@f$ elements waiting, so a latency of @f$(U - 1)/U + D j / G@f$ hops covers it
-     * (@f$U@f$ the units of size_for_varying_windows()), and @f$\min((D + 1) r, \lceil (D + 1)
+     * (@f$U@f$ the units of size_for_varying_windows(), which drops the @f$(U - 1)/U@f$ where
+     * nothing ever waits, nothing_waits()), and @f$\min((D + 1) r, \lceil (D + 1)
      * j / G \rceil)@f$ chunks are formed and not collected at most. The search over @f$m@f$ is
      * finite while @f$\tau \min(r, j / G) < n@f$; a band beyond it is capped at one call's burst,
      * as burst_batches() caps a hop, and reported not feasible.
@@ -985,6 +1004,10 @@ private:
     /// Whether the calls vary in length (capi::CallAnchorHops::varies): the figures are the bound
     /// of size_for_varying_windows(), m_varying_numerator over m_varying_units hops
     bool m_calls_vary = false;
+    /// Where the calls vary in length: whether nothing ever waits between two calls
+    /// (nothing_waits()), so that the adaptation, what may wait, is 0 instead of @f$(U-1)/U@f$ in
+    /// size_for_varying_windows() and size_for_block_sequences()
+    bool m_nothing_waits = false;
     int64_t m_varying_units = 1;      ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
     int64_t m_varying_numerator = 0;  ///< Varying calls: @f$\Lambda = numerator / U@f$
     /// Sequences of a range's blocks (size_for_block_sequences()): @f$\Lambda = numerator /
