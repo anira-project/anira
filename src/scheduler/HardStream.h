@@ -345,7 +345,7 @@ public:
     /// chunk's deadline (ThreadSafeStruct::m_deadline_after_call).
     ChunkDeadline m_deadline_rule;
 
-    unsigned long m_current_queue = 0;         ///< The time stamp of the next submitted chunk
+    unsigned long m_next_time_stamp = 0;       ///< The time stamp of the next submitted chunk
     std::vector<unsigned long> m_time_stamps;  ///< Vector of timestamps for performance monitoring
     size_t m_pending_pull_samples = 0;  ///< Generator sessions only (!m_input_driven): samples of
                                         ///< the reference output the driver thread has demanded

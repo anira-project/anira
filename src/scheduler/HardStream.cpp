@@ -71,7 +71,7 @@ void HardStream::clear() {
         if (session.output_hop(i) > 0) { receive_ring(i).clear_with_positions(); }
     }
     m_time_stamps.clear();
-    m_current_queue = 0;
+    m_next_time_stamp = 0;
     m_pending_pull_samples = 0;
     m_pending_fills = 0;
 

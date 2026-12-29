@@ -247,7 +247,7 @@ TEST(RunList, EveryBusyModelIsPassedOverForAChunkThatMayStart) {
 #if !defined(__EMSCRIPTEN__)
 // A pick that runs out of attempts owes the unit it came with: a storm of stale offers (a session
 // that does not run, whose every offer the pick pops and drops) ends the pick after its bound, the
-// unit owed (Taken::m_owes_unit, which its caller adds back) and the rest of the offers on the
+// unit owed (Owed::Unit, which its caller adds back) and the rest of the offers on the
 // ring.
 TEST(RunList, APickOutOfAttemptsOwesItsUnit) {
     const StandIn stale(80, 32);
@@ -263,7 +263,7 @@ TEST(RunList, APickOutOfAttemptsOwesItsUnit) {
     EXPECT_FALSE(list.take(reader, taken));
     EXPECT_EQ(RunList::num_offers_dropped() - dropped, 18U) << "one stale offer per attempt";
     EXPECT_EQ(stale.actor().size(), 12U);
-    EXPECT_TRUE(taken.m_owes_unit) << "the pick's unit is not owed back";
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit) << "the pick's unit is not owed back";
     list.remove(stale.session());
 }
 #endif
@@ -296,11 +296,12 @@ struct InsideThePick {
     std::thread m_remover;
 };
 
-void inside_the_pick(void* context) {
+void inside_the_pick(void* context, RunList::PickSeamPoint point) {
+    if (point != RunList::PickSeamPoint::OfferPopped) { return; }
     auto& inside = *static_cast<InsideThePick*>(context);
     Taken nested;
     inside.m_second_took = inside.m_list->take(inside.m_reader, nested);
-    inside.m_second_owes = nested.m_owes_unit && nested.m_slot_busy;
+    inside.m_second_owes = nested.m_owed == anira::scheduler::Owed::UnitToASleeper;
     inside.m_second_looked = inside.m_list->any_startable(inside.m_reader);
     inside.m_remover = std::thread([&inside] {
         inside.m_list->remove(*inside.m_removed);
@@ -314,8 +315,8 @@ void inside_the_pick(void* context) {
 
 // One reader slot, two users at once (two host threads calling execute() on one thread object):
 // the second, inside the first's pick, reads nothing (its take() takes nothing though a chunk may
-// start, and owes its unit back; its any_startable() answers true), and the grace period still
-// waits for the first: a removal on another thread returns only once the first pick has ended.
+// start, and owes its unit to a sleeper; its any_startable() answers true), and the grace period
+// still waits for the first: a removal on another thread returns only once the first pick ended.
 TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst) {
     auto model = slots_only(1);
     const StandIn offering(80, 1);
@@ -332,10 +333,10 @@ TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst)
     list.add(offering.session());
     list.add(other.session());
     InsideThePick inside{.m_list = &list, .m_reader = reader, .m_removed = &other.session()};
-    RunList::set_offer_claimed_seam(&inside_the_pick, &inside);
+    RunList::set_pick_seam(&inside_the_pick, &inside);
     Taken taken;
     const bool took = list.take(reader, taken);
-    RunList::set_offer_claimed_seam(nullptr, nullptr);
+    RunList::set_pick_seam(nullptr, nullptr);
     inside.m_remover.join();
     EXPECT_FALSE(inside.m_second_took) << "the second user took the other session's chunk";
     EXPECT_TRUE(inside.m_second_looked);
@@ -354,7 +355,7 @@ TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst)
 #if defined(ANIRA_TEST_SEAMS)
 namespace {
 
-/// What the hold seam of the test below does: at the hold, it empties the held session's ring
+/// What the pick seam of the test below does: at the hold, it empties the held session's ring
 /// as another holder would have; when the pick found it empty, it pushes a chunk on it, as a
 /// driver thread that finds the session held would (its look posts nothing), and one on a session
 /// of a higher priority, which the pick's scan then takes.
@@ -366,7 +367,9 @@ struct AtTheHold {
 
 void at_the_hold(void* context, RunList::PickSeamPoint point) {
     auto& at = *static_cast<AtTheHold*>(context);
-    if (point == RunList::PickSeamPoint::Claimed) { return; }
+    if (point != RunList::PickSeamPoint::Held && point != RunList::PickSeamPoint::FoundEmpty) {
+        return;
+    }
     ++at.m_points;
     if (point == RunList::PickSeamPoint::Held) {
         uint64_t head = 0;
@@ -400,7 +403,8 @@ TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
     EXPECT_EQ(at.m_points, 2);
     ASSERT_TRUE(took);
     EXPECT_EQ(taken.m_session, &higher.session());
-    EXPECT_TRUE(taken.m_owes_unit) << "the chunk behind the let-go has no unit";
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
+        << "the chunk behind the let-go has no unit";
     EXPECT_FALSE(held.actor().held());
     EXPECT_EQ(held.actor().size(), 1U);
     give_back(taken);
@@ -410,25 +414,30 @@ TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
 
 namespace {
 
-/// What the pick seam of the tests below does at an instance's claim, once: it pops the chunk, as
-/// the winner of the race for it would, and leaves `m_then` at the head of the list (a session of
-/// a higher priority with a chunk of its own, which the pick's scan takes next).
-struct AtTheClaim {
+/// What the pick seam of the tests below does at an instance's claim: for each race of
+/// `m_races` in turn, it pops the chunk the pick claimed for, as the winner of the race would, and
+/// pushes the race's next chunk (a session of a higher priority, its model), which the pick's scan
+/// chooses next; at the claim behind the last race it does nothing.
+struct Race {
     const StandIn* m_raced = nullptr;
-    const StandIn* m_then = nullptr;
-    anira::engine::Loaded* m_then_model = nullptr;
-    bool m_done = false;
+    const StandIn* m_next = nullptr;
+    anira::engine::Loaded* m_next_model = nullptr;
+};
+
+struct AtTheClaim {
+    std::vector<Race> m_races;
+    size_t m_done = 0;
 };
 
 void at_the_claim(void* context, RunList::PickSeamPoint point) {
     auto& at = *static_cast<AtTheClaim*>(context);
-    if (point != RunList::PickSeamPoint::Claimed || at.m_done) { return; }
-    at.m_done = true;
+    if (point != RunList::PickSeamPoint::Claimed || at.m_done == at.m_races.size()) { return; }
+    const Race& race = at.m_races[at.m_done++];
     uint64_t head = 0;
     ChunkRef ref;
-    ASSERT_TRUE(at.m_raced->actor().peek(head, ref));
-    ASSERT_TRUE(at.m_raced->actor().pop(head));
-    ASSERT_TRUE(at.m_then->push(0, 50, at.m_then_model));
+    ASSERT_TRUE(race.m_raced->actor().peek(head, ref));
+    ASSERT_TRUE(race.m_raced->actor().pop(head));
+    ASSERT_TRUE(race.m_next->push(0, 50, race.m_next_model));
 }
 
 }  // namespace
@@ -437,7 +446,7 @@ void at_the_claim(void* context, RunList::PickSeamPoint point) {
 // it then takes a chunk of another model or of a session whose chunks run one at a time (a chunk
 // of the raced model may start on the instance given back), and nothing when the chunk it takes
 // is of the same model (it runs on that instance).
-TEST(RunList, ALostRaceOwesAUnitOnlyBehindAnotherModelsChunk) {
+TEST(RunList, ALostRaceOwesAUnitUnlessTheChunkTakenRunsOnItsInstance) {
     enum class Then : uint8_t { AnotherModel, SameModel, Held };
     for (const Then then_kind : {Then::AnotherModel, Then::SameModel, Then::Held}) {
         const bool same_model = then_kind == Then::SameModel;
@@ -454,19 +463,55 @@ TEST(RunList, ALostRaceOwesAUnitOnlyBehindAnotherModelsChunk) {
         anira::engine::Loaded* then_model = other_model.get();
         if (then_kind == Then::SameModel) { then_model = raced_model.get(); }
         if (then_kind == Then::Held) { then_model = nullptr; }
-        AtTheClaim at{.m_raced = &raced, .m_then = &then, .m_then_model = then_model};
+        AtTheClaim at{
+            .m_races = {Race{.m_raced = &raced, .m_next = &then, .m_next_model = then_model}}};
         RunList::set_pick_seam(&at_the_claim, &at);
         Taken taken;
         const bool took = list.take(reader, taken);
         RunList::set_pick_seam(nullptr, nullptr);
         ASSERT_TRUE(took);
         EXPECT_EQ(taken.m_session, &then.session());
-        EXPECT_EQ(taken.m_owes_unit, !same_model);
+        EXPECT_EQ(taken.m_owed,
+                  same_model ? anira::scheduler::Owed::Nothing : anira::scheduler::Owed::Unit);
         give_back(taken);
         EXPECT_EQ(raced_model->free_instances(), 2U);
         list.remove(raced.session());
         list.remove(then.session());
     }
+}
+// Two lost races in one pick, on two models, then a chunk of the second model: the second race's
+// instance runs that chunk, the first's is owed for.
+TEST(RunList, TwoLostRacesOnTwoModelsOweForTheFirst) {
+    auto first_model = slots_only(1);
+    auto second_model = slots_only(2);
+    const StandIn first(80, 1);
+    const StandIn second(90, 1);
+    const StandIn third(95, 1);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(first.session());
+    list.add(second.session());
+    list.add(third.session());
+    ASSERT_TRUE(first.push(0, 100, first_model.get()));
+    AtTheClaim at{
+        .m_races = {
+            Race{.m_raced = &first, .m_next = &second, .m_next_model = second_model.get()},
+            Race{.m_raced = &second, .m_next = &third, .m_next_model = second_model.get()}}};
+    RunList::set_pick_seam(&at_the_claim, &at);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_pick_seam(nullptr, nullptr);
+    ASSERT_TRUE(took);
+    EXPECT_EQ(at.m_done, 2U);
+    EXPECT_EQ(taken.m_session, &third.session());
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
+        << "the first race's instance is not owed for";
+    give_back(taken);
+    EXPECT_EQ(first_model->free_instances(), 1U);
+    EXPECT_EQ(second_model->free_instances(), 2U);
+    list.remove(first.session());
+    list.remove(second.session());
+    list.remove(third.session());
 }
 #endif
 
@@ -486,11 +531,12 @@ TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
     Taken taken;
     ASSERT_TRUE(list.take(reader, taken));
     EXPECT_EQ(taken.m_entry, 0U);
-    EXPECT_FALSE(taken.m_owes_unit) << "the new head is on the same model";
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Nothing) << "the new head is on the same model";
     give_back(taken);
     ASSERT_TRUE(list.take(reader, taken));
     EXPECT_EQ(taken.m_entry, 1U);
-    EXPECT_TRUE(taken.m_owes_unit) << "the new head is on another model, free";
+    EXPECT_EQ(taken.m_owed, anira::scheduler::Owed::Unit)
+        << "the new head is on another model, free";
     give_back(taken);
     list.remove(session.session());
 }
@@ -498,9 +544,11 @@ TEST(RunList, APopThatLeavesAHeadOnAnotherFreeModelOwesAUnit) {
 // ---- units ------------------------------------------------------------------------------------
 
 #if !defined(__EMSCRIPTEN__)
-// A unit posted is taken once; added without a wake, it is there for the next look all the same.
-// A thread asleep on the semaphore wakes at a post, and the wake is one system call.
-TEST(RunList, AUnitIsTakenOnceAndAPostWakesASleeper) {
+// A unit posted is taken once; added without a wake, it is there for the next look all the same,
+// and no system call is made while no thread waits. A thread waiting on the semaphore takes a unit
+// posted (woken by the post, or finding it at its look before it sleeps, when the post's wake then
+// sees no waiter: the wake's count of system calls says nothing here).
+TEST(RunList, AUnitIsTakenOnceAndAWaitingThreadTakesAPost) {
     RunList list;
     EXPECT_FALSE(list.try_take_unit());
     list.post(1);
@@ -524,7 +572,6 @@ TEST(RunList, AUnitIsTakenOnceAndAPostWakesASleeper) {
     list.post(1);
     sleeper.join();
     EXPECT_TRUE(woken.load());
-    EXPECT_GE(list.wake_calls(), 1U);
 }
 #endif
 

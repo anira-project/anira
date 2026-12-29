@@ -53,7 +53,7 @@
  * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
  * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
  * thread outside its loop (a host's execute()) wakes one. A pick owes a unit too where it gave
- * one back or made a chunk startable that it did not take (Taken::m_owes_unit); a chunk whose
+ * one back or made a chunk startable that it did not take (Taken::m_owed); a chunk whose
  * ring holds an earlier one gets no unit from its push when its session's chunks run one at a
  * time (the holder of the earlier one looks behind its let-go).
  * Each pair is a store and a load on either side, all sequentially consistent: a push and the
@@ -84,6 +84,22 @@ class SessionElement;
 
 namespace scheduler {
 
+/// What a pick owes the units' count beside what it took (Taken::m_owed).
+enum class Owed : uint8_t {
+    /// Nothing.
+    Nothing,
+    /// A unit: one it gave back (out of attempts), or one for a chunk it made startable that its
+    /// own scan did not take (a let-go with chunks behind it, an instance given back after a lost
+    /// race unless the chunk it took runs on it, a new head on another model behind its pop). Its
+    /// caller adds it alone when its own next look comes at once, and posts it with a wake
+    /// otherwise (InferenceThread::pick_and_run).
+    Unit,
+    /// A unit to a sleeper, posted with a wake whatever the caller: the caller's reader slot had
+    /// another user inside a section (a host's execute() beside a loop that is starting), so its
+    /// own next look would be refused as well.
+    UnitToASleeper,
+};
+
 /**
  * @brief What a pick took: a chunk of a session, with what it claimed for it
  */
@@ -100,17 +116,8 @@ struct Taken {
     uint32_t m_instance = 0;
     /// The pick holds the session (one at a time) and gives the hold back behind the chunk.
     bool m_held = false;
-    /// The pick owes the count a unit, whether it took a chunk or not: it gave back the unit it
-    /// came with (a second user of its slot, out of attempts), or it made a chunk startable
-    /// that its own scan did not take (a let-go, an instance given back after a lost race when
-    /// it then takes a chunk of another model, a new head on another model behind its pop). Its
-    /// caller adds the unit, and wakes a sleeper for it unless its own next look comes at once
-    /// (InferenceThread::pick_and_run).
-    bool m_owes_unit = false;
-    /// The caller's reader slot had another user inside a section (a host's execute() beside a
-    /// loop that is starting): the caller's own next look would be refused as well, so its owed
-    /// unit goes to a sleeper with a wake.
-    bool m_slot_busy = false;
+    /// What the pick owes the count, whether it took a chunk or not (Owed).
+    Owed m_owed = Owed::Nothing;
 };
 
 /**
@@ -177,7 +184,8 @@ public:
      * all, so the list recycles them). The slot's user passes it to every take() and
      * any_startable(), from one thread at a time, handed over through something that orders the
      * two (a thread's start and join). A second caller on the slot while one is inside reads
-     * nothing: take() takes nothing and owes its unit back, any_startable() answers true.
+     * nothing: take() takes nothing and owes its unit to a sleeper (Owed::UnitToASleeper),
+     * any_startable() answers true.
      */
     Reader acquire_reader();
 
@@ -272,35 +280,25 @@ public:
     /// An offer ended without an inference thread running its chunk.
     static void note_offer_dropped() noexcept;
 
-    /**
-     * @brief A test seam of take(): `seam(context)` is called on the picking thread once it
-     * claimed an instance for an offer and popped the offer, before it claims the offer's chunk;
-     * nullptr removes it
-     *
-     * The white-box tests of an offer's race let the driver thread claim the chunk there, or form
-     * another chunk in its struct. The seam runs inside the pick's read section: it must not wait
-     * for the run list's grace period (a release, a prepare, a removal). Only a build with tests
-     * (ANIRA_TEST_SEAMS) calls it; any other build stores it and never looks. Set and removed
-     * while no thread picks an offer.
-     */
-    static void set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept;
-
     /// Where take()'s pick seam is called (set_pick_seam()).
     enum class PickSeamPoint : uint8_t {
-        Held,        ///< the pick took the hold of a session its scan found a chunk on
-        FoundEmpty,  ///< ... and then found its ring empty, before it lets go
-        Claimed,     ///< the pick claimed an instance of the chunk's model, before its pop
+        Held,         ///< the pick took the hold of a session its scan found a chunk on
+        FoundEmpty,   ///< ... and then found its ring empty, before it lets go
+        Claimed,      ///< the pick claimed an instance of the chunk's model, before its pop
+        OfferPopped,  ///< the pick popped an offer, before it claims the offer's chunk
     };
 
     /**
      * @brief A test seam of take(): `seam(context, point)` is called on the picking thread at the
      * points of PickSeamPoint; nullptr removes it
      *
-     * The white-box tests of what a pick owes act as the threads it races: at Held they empty
-     * the held ring, as another holder would have, and at FoundEmpty push on it, as a driver
-     * thread that finds the session held would; at Claimed they pop the chunk, as the winner of
-     * a race for it would. The seam runs inside the pick's read section. Only a build with tests
-     * (ANIRA_TEST_SEAMS) calls it. Set and removed while no thread picks.
+     * The white-box tests act as the threads a pick races: at Held they empty the held ring, as
+     * another holder would have, and at FoundEmpty push on it, as a driver thread that finds the
+     * session held would; at Claimed they pop the chunk, as the winner of a race for it would; at
+     * OfferPopped the driver thread claims the offer's chunk, or forms another in its struct. The
+     * seam runs inside the pick's read section: it must not wait for the run list's grace period
+     * (a release, a prepare, a removal). Only a build with tests (ANIRA_TEST_SEAMS) calls it; any
+     * other build stores nothing. Set and removed while no thread picks.
      */
     static void set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
                               void* context) noexcept;

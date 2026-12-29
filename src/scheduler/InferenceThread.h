@@ -430,9 +430,10 @@ private:
      * @brief Picks a chunk (RunList::take) and runs it: whether one was taken
      *
      * The thread holds a unit natively (or none: a pick that finds nothing drops it, a spurious
-     * wake). A unit the pick owes (Taken::m_owes_unit) goes back to the count: added alone when
-     * the thread took nothing and its loop looks again at once (`looping`), and with a wake of
-     * a sleeper otherwise.
+     * wake). A unit the pick owes (Taken::m_owed) goes back to the count: added alone when the
+     * thread took nothing and its loop looks again at once (`looping`), and with a wake of a
+     * sleeper otherwise. A unit owed to a sleeper (its reader slot busy) is posted with a wake
+     * always, and a loop refused so sleeps k_busy_slot_pause before its next look.
      */
     bool pick_and_run(bool looping);
 
@@ -456,7 +457,7 @@ private:
      */
     void run_taken(const Taken& taken, bool looping) noexcept;
 
-    /// A unit the thread owes the run list (a pick's Taken::m_owes_unit, the post behind a
+    /// A unit the thread owes the run list (a pick's Taken::m_owed, the post behind a
     /// release or a let-go): added alone when the thread's own next look comes at once
     /// (`next_look_now`, and not told to stop), posted with a wake of a sleeper otherwise.
     void owe_unit(bool next_look_now) noexcept;

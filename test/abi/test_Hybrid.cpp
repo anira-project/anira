@@ -23,9 +23,9 @@
 // captured; the offer's paths of instance-aware dispatch and a sequence that wrapped onto
 // another plan, stepped by a thread of the test's own (InferenceThread::execute) behind a pool
 // held busy on another engine, and a seam inside the offer's service
-// (RunList::set_offer_claimed_seam). Counts, orders and exact streams; a wait that must
-// end early has a deadline of seconds that a passing run never reaches (host rate 50 Hz: a hop of
-// 512 samples lasts 10.24 s), and a time is only ever waited past, never raced.
+// (RunList::set_pick_seam, PickSeamPoint::OfferPopped). Counts, orders and exact streams; a wait
+// that must end early has a deadline of seconds that a passing run never reaches (host rate 50 Hz:
+// a hop of 512 samples lasts 10.24 s), and a time is only ever waited past, never raced.
 #include <anira/abi/config.h>
 #include <anira/abi/context.h>
 #include <anira/abi/engine.h>
@@ -534,13 +534,14 @@ private:
     std::unique_ptr<InferenceThread> m_thread;
 };
 
-/// Sets the offer's seam of a pick (RunList::set_offer_claimed_seam) to `seam` for its life.
+/// Sets the offer's seam of a pick (RunList::set_pick_seam at PickSeamPoint::OfferPopped) to
+/// `seam` for its life.
 class OfferSeam {
 public:
     explicit OfferSeam(std::function<void()> seam) : m_seam(std::move(seam)) {
-        RunList::set_offer_claimed_seam(&call, this);
+        RunList::set_pick_seam(&call, this);
     }
-    ~OfferSeam() { RunList::set_offer_claimed_seam(nullptr, nullptr); }
+    ~OfferSeam() { RunList::set_pick_seam(nullptr, nullptr); }
     OfferSeam(const OfferSeam&) = delete;
     OfferSeam& operator=(const OfferSeam&) = delete;
     OfferSeam(OfferSeam&&) = delete;
@@ -549,7 +550,8 @@ public:
     std::atomic<int> m_calls{0};
 
 private:
-    static void call(void* context) {
+    static void call(void* context, RunList::PickSeamPoint point) {
+        if (point != RunList::PickSeamPoint::OfferPopped) { return; }
         auto* self = static_cast<OfferSeam*>(context);
         self->m_calls.fetch_add(1);
         self->m_seam();

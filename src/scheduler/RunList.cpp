@@ -60,13 +60,10 @@ void pick_seam(RunList::PickSeamPoint point) noexcept {
 }
 #endif
 
-// The offers' test seams (RunList::num_offers_served, num_offers_dropped,
-// set_offer_claimed_seam): file-scope statics, not inline static members, which GCC would bind
-// STB_GNU_UNIQUE (see Core).
+// The offers' counters (RunList::num_offers_served, num_offers_dropped): file-scope statics, not
+// inline static members, which GCC would bind STB_GNU_UNIQUE (see Core).
 std::atomic<uint64_t> s_num_offers_served{0};
 std::atomic<uint64_t> s_num_offers_dropped{0};
-std::atomic<void (*)(void*)> s_offer_claimed_seam{nullptr};
-std::atomic<void*> s_offer_claimed_context{nullptr};
 
 }  // namespace
 
@@ -99,11 +96,6 @@ void RunList::set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
     static_cast<void>(seam);
     static_cast<void>(context);
 #endif
-}
-
-void RunList::set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept {
-    s_offer_claimed_context.store(context, std::memory_order::release);
-    s_offer_claimed_seam.store(seam, std::memory_order::release);
 }
 
 /// A read section on one reader's slot: its word odd from the constructor to the destructor.
@@ -251,8 +243,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
     // nothing, and owes the unit it came with.
     const Section section(*this, reader);
     if (!section.open()) {
-        out.m_owes_unit = true;
-        out.m_slot_busy = true;
+        out.m_owed = Owed::UnitToASleeper;
         return false;
     }
     if (section.table() == nullptr) { return false; }
@@ -260,14 +251,18 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
     const size_t count = table.m_entries.size();
     if (count == 0) { return false; }
     const size_t start = m_turn.fetch_add(1, std::memory_order::relaxed) % count;
-    // Whether this pick made a chunk startable that its scan may not take: it owes a unit then,
-    // also when it takes another chunk (Taken::m_owes_unit).
+    // Whether this pick owes a unit for a chunk it made startable that its scan may not take
+    // (Owed::Unit), also when it takes another chunk.
     bool owes = false;
-    // The model of an instance this pick gave back after a lost race: owed for only if the pick
-    // then takes a chunk of another model (behind the race's winner, which holds an instance of
-    // the same model, its release looks at the list; a chunk of the same model taken here uses
-    // the instance given back).
+    // The model of an instance this pick gave back after a lost race: owed for unless the chunk
+    // the pick takes next runs on it, one of the same model (behind the race's winner, which
+    // holds an instance of the same model, its release looks at the list). A held chunk claims
+    // no model; a second lost race on another model owes for the first one's.
     const engine::Loaded* released = nullptr;
+    const auto owed_for_released = [&released](const engine::Loaded* next_model) noexcept {
+        return released != nullptr && released != next_model;
+    };
+    const auto owed = [&owes]() noexcept { return owes ? Owed::Unit : Owed::Nothing; };
     // Every attempt below that does not take a chunk lost a race to another thread: the last
     // free instance of a model the scan read free, the chunk, or the hold of a session whose
     // chunk another holder took; or it dropped a stale offer. The bound only keeps a pick finite
@@ -294,7 +289,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             }
         }
         if (chosen == nullptr) {
-            out.m_owes_unit = owes;
+            out.m_owed = owed();
             return false;
         }
         Actor& actor = chosen->m_actor;
@@ -317,11 +312,11 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             }
             chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
             static_cast<void>(actor.pop(chosen_head));
-            // A held chunk claims no model: an instance given back after a lost race is owed for.
+            owes = owes || owed_for_released(nullptr);
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
                         .m_held = true,
-                        .m_owes_unit = owes || released != nullptr};
+                        .m_owed = owed()};
             return true;
         }
         // A stale offer (its chunk claimed by the driver thread, or its session not running) is
@@ -345,12 +340,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
         bool taken = actor.pop(chosen_head);
 #ifdef ANIRA_TEST_SEAMS
-        if (taken && chosen_ref.offer()) {
-            if (void (*const seam)(void*) = s_offer_claimed_seam.load(std::memory_order::acquire);
-                seam != nullptr) {
-                seam(s_offer_claimed_context.load(std::memory_order::acquire));
-            }
-        }
+        if (taken && chosen_ref.offer()) { pick_seam(PickSeamPoint::OfferPopped); }
 #endif
         if (taken && chosen_ref.offer()) {
             // The chunk is the inference threads' from this claim on; the driver thread may have
@@ -367,8 +357,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             // An instance given back inside this pick: its look is the scan below.
             if (chosen_ref.m_model != nullptr) {
                 chosen_ref.m_model->release(instance);
-                // A second lost race on another model: the first one's is owed for now.
-                owes = owes || (released != nullptr && released != chosen_ref.m_model);
+                owes = owes || owed_for_released(chosen_ref.m_model);
                 released = chosen_ref.m_model;
             }
             continue;
@@ -382,18 +371,18 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             (next.m_model == nullptr || next.m_model->free_instances() > 0)) {
             owes = true;
         }
-        if (released != nullptr && released != chosen_ref.m_model) { owes = true; }
+        owes = owes || owed_for_released(chosen_ref.m_model);
         out = Taken{.m_session = chosen,
                     .m_entry = chosen_ref.m_entry,
                     .m_offer = chosen_ref.offer(),
                     .m_model = chosen_ref.m_model,
                     .m_instance = instance,
-                    .m_owes_unit = owes};
+                    .m_owed = owed()};
         return true;
     }
     // Out of attempts with a chunk perhaps startable: the pick owes the unit it came with, so
     // that a chunk whose post it consumed is not left without one.
-    out.m_owes_unit = true;
+    out.m_owed = Owed::Unit;
     return false;
 }
 

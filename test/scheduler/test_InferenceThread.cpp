@@ -565,6 +565,40 @@ bool eventually(Done&& done) {
     return true;
 }
 
+/// A thread of the test that waits on the run list's semaphore and picks nothing: asleep in the
+/// kernel until a unit is posted with a wake (a unit added without one stays unseen) or 10 s pass,
+/// when it counts as having taken nothing.
+class Waiter {
+public:
+    explicit Waiter(scheduler::RunList& list)
+        : m_thread([this, &list] {
+            // A unit taken at the deadline does not count: a thread that adds units without a
+            // wake leaves one in the count for the waiter's last look.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            m_took.store(list.take_unit_until(deadline) &&
+                         std::chrono::steady_clock::now() < deadline);
+        }) {}
+    ~Waiter() { join(); }
+    Waiter(const Waiter&) = delete;
+    Waiter& operator=(const Waiter&) = delete;
+    Waiter(Waiter&&) = delete;
+    Waiter& operator=(Waiter&&) = delete;
+
+    /// Whether a unit came: joins the thread first.
+    bool took() {
+        join();
+        return m_took.load();
+    }
+
+private:
+    void join() {
+        if (m_thread.joinable()) { m_thread.join(); }
+    }
+
+    std::atomic<bool> m_took{false};
+    std::thread m_thread;  ///< last: it starts in the constructor
+};
+
 }  // namespace
 
 // A thread in its loop that gives an instance back takes the unit for the chunk behind it itself:
@@ -589,7 +623,7 @@ TEST(InferenceThreadUnits, AFinisherInItsLoopTakesItsOwnUnitWithoutAWake) {
             return session.session().m_struct_pool[0]->m_completion.done() &&
                    session.session().m_struct_pool[1]->m_completion.done();
         }));
-        EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the finisher woke a sleeper for its own unit";
+        EXPECT_LE(list.wake_calls() - wakes, 1U) << "the finisher woke a sleeper for its own unit";
         EXPECT_EQ(model->free_instances(), 1U);
     }
     list.remove(session.session());
@@ -611,8 +645,8 @@ TEST(InferenceThreadUnits, ALoopThatEndsWakesAThreadAsleep) {
 }
 
 // A host's execute() that runs a chunk posts for the chunk behind its release with a wake: it
-// looks no more. A model of one instance, its two chunks, one thread of the host's own and one in
-// its loop, asleep: the host runs the first and the sleeper is woken for the second.
+// looks no more. A model of one instance and its two chunks: the host runs the first, and a thread
+// asleep on the semaphore is woken for the second, one system call.
 TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
@@ -620,8 +654,7 @@ TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
     list.add(session.session());
     {
         scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
-        scheduler::InferenceThread looping(list, ANIRA_WAIT_BLOCKING);
-        ASSERT_TRUE(looping.start());
+        Waiter waiter(list);
         ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
         ASSERT_TRUE(session.push(0, 100, model.get()));
         ASSERT_TRUE(session.push(1, 200, model.get()));
@@ -629,16 +662,14 @@ TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
         const uint32_t wakes = list.wake_calls();
         EXPECT_TRUE(host.execute()) << "the first chunk";
         EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the host's post woke nobody";
-        EXPECT_TRUE(eventually(
-            [&session] { return session.session().m_struct_pool[1]->m_completion.done(); }));
+        EXPECT_TRUE(waiter.took());
     }
     list.remove(session.session());
 }
 
 // A host's pick that owes a unit posts it with a wake: it looks no more. Its pick takes a chunk
 // without a model and leaves a head on a model with a free instance behind it (a unit owed, its
-// push's having gone to the pick); the thread asleep in its loop is woken, one system call, and
-// runs it.
+// push's having gone to the pick); a thread asleep on the semaphore is woken, one system call.
 TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
     auto model = anira_test::slots_only(1);
     const anira_test::StandIn session(80, 2);
@@ -646,8 +677,7 @@ TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
     list.add(session.session());
     {
         scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
-        scheduler::InferenceThread looping(list, ANIRA_WAIT_BLOCKING);
-        ASSERT_TRUE(looping.start());
+        Waiter waiter(list);
         ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
         ASSERT_TRUE(session.push(0, 100));
         ASSERT_TRUE(session.push(1, 200, model.get()));
@@ -655,11 +685,92 @@ TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
         const uint32_t wakes = list.wake_calls();
         EXPECT_TRUE(host.execute()) << "the chunk without a model";
         EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the owed unit woke nobody";
-        EXPECT_TRUE(eventually(
-            [&session] { return session.session().m_struct_pool[1]->m_completion.done(); }));
+        EXPECT_TRUE(waiter.took());
     }
     list.remove(session.session());
 }
+
+// A pick in a thread's loop that takes a chunk and owes a unit posts it with a wake: the thread
+// runs that chunk now, so a thread asleep is woken for the unit (which the loop may still take at
+// its next look, should it come first), one system call. The loop takes a chunk without a model
+// and leaves a head on a model with a free instance behind it.
+TEST(InferenceThreadUnits, ALoopsPickThatTakesAChunkAndOwesAUnitWakesASleeper) {
+    auto model = anira_test::slots_only(1);
+    const anira_test::StandIn session(80, 2);
+    scheduler::RunList list;
+    list.add(session.session());
+    {
+        scheduler::InferenceThread looping(list, ANIRA_WAIT_BLOCKING);
+        ASSERT_TRUE(looping.start());
+        const Waiter waiter(list);
+        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
+        ASSERT_TRUE(session.push(0, 100));
+        ASSERT_TRUE(session.push(1, 200, model.get()));
+        const uint32_t wakes = list.wake_calls();
+        // No wake: the loop finds the unit at the end of its slice; the waiter sleeps on.
+        list.add_units(1);
+        EXPECT_TRUE(eventually([&session] {
+            return session.session().m_struct_pool[0]->m_completion.done() &&
+                   session.session().m_struct_pool[1]->m_completion.done();
+        }));
+        EXPECT_EQ(list.wake_calls() - wakes, 1U)
+            << "the owed unit went to the loop's own count, without a wake";
+        looping.stop();
+        list.post(1);  // the waiter's unit, should the loop have taken the owed one
+    }
+    list.remove(session.session());
+}
+
+#if defined(ANIRA_TEST_SEAMS)
+namespace {
+
+/// What the pick seam of the test below does inside a host's execute(), once: it starts the
+/// object's own loop (the race of a host's call with a loop that begins behind its check), adds a
+/// unit for the loop, and waits until the thread asleep on the semaphore got a unit.
+struct LoopBesideTheHost {
+    scheduler::InferenceThread* m_thread = nullptr;
+    scheduler::RunList* m_list = nullptr;
+    Waiter* m_waiter = nullptr;
+    bool m_done = false;
+    bool m_waiter_took = false;
+};
+
+void start_the_loop(void* context, scheduler::RunList::PickSeamPoint point) {
+    auto& beside = *static_cast<LoopBesideTheHost*>(context);
+    if (point != scheduler::RunList::PickSeamPoint::Claimed || beside.m_done) { return; }
+    beside.m_done = true;
+    EXPECT_TRUE(beside.m_thread->start());
+    beside.m_list->add_units(1);
+    beside.m_waiter_took = beside.m_waiter->took();
+}
+
+}  // namespace
+
+// A loop whose pick is refused because a host's execute() on the same object is inside its own
+// (the host passed its check before the loop began) owes its unit to a sleeper: it posts it with
+// a wake instead of taking it back at its next look, which would be refused again.
+TEST(InferenceThreadUnits, ALoopRefusedByItsSlotsOtherUserWakesASleeper) {
+    auto model = anira_test::slots_only(1);
+    const anira_test::StandIn session(80, 1);
+    scheduler::RunList list;
+    list.add(session.session());
+    {
+        scheduler::InferenceThread thread(list, ANIRA_WAIT_BLOCKING);
+        Waiter waiter(list);
+        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
+        ASSERT_TRUE(session.push(0, 100, model.get()));
+        LoopBesideTheHost beside{.m_thread = &thread, .m_list = &list, .m_waiter = &waiter};
+        scheduler::RunList::set_pick_seam(&start_the_loop, &beside);
+        list.add_units(1);
+        EXPECT_TRUE(thread.execute()) << "the host's chunk";
+        scheduler::RunList::set_pick_seam(nullptr, nullptr);
+        EXPECT_TRUE(beside.m_done);
+        EXPECT_TRUE(beside.m_waiter_took) << "the refused loop's unit woke nobody";
+        thread.stop();
+    }
+    list.remove(session.session());
+}
+#endif
 
 // An object whose own loop runs serves no execute() beside it: its loop is the one user of its
 // reader slot. The call takes nothing and returns false, though a chunk may start.

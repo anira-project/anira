@@ -88,6 +88,11 @@ constexpr std::chrono::microseconds k_semaphore_wake{100};
 // InferenceThread::worst_pickup adds under SPIN_BACKOFF on Windows.
 constexpr std::chrono::microseconds k_timer_lateness{400};
 #endif
+// How long a loop whose reader slot another user holds (a host's execute() that passed its check
+// before the loop began) sleeps before its next look: a pick or more. Emscripten spins a sleep
+// this short (emscripten_thread_sleep spins what is left below 0.1 ms); the other user runs on
+// another thread there, so the spin only bounds the loop's rounds.
+constexpr std::chrono::microseconds k_busy_slot_pause{100};
 #ifdef __EMSCRIPTEN__
 // The active count on WebAssembly: threads between start() and stop(), maintained on the
 // main instance, since the Worker enters run_loop() asynchronously (see
@@ -539,9 +544,20 @@ bool InferenceThread::run_next_chunk(bool looping) {
 bool InferenceThread::pick_and_run(bool looping) {
     Taken taken;
     const bool took = m_run_list.take(m_reader, taken);
-    // A unit the pick gave back, or one for a chunk it made startable and did not take: the
-    // thread's own next look comes at once only when it took nothing inside its loop.
-    if (taken.m_owes_unit) { owe_unit(!took && looping && !taken.m_slot_busy); }
+    // What the pick owes the units' count (Owed): the thread's own next look comes at once only
+    // when it took nothing inside its loop.
+    switch (taken.m_owed) {
+        case Owed::Nothing: break;
+        case Owed::Unit: owe_unit(!took && looping); break;
+        case Owed::UnitToASleeper:
+            owe_unit(false);
+            // The slot's other user (a host's execute() that passed its check before this loop
+            // began) is inside one pick: this loop's next look would be refused as well, and
+            // would take the unit it just posted. It sleeps through that pick instead (a sleep
+            // also lets a host of a lower priority run where a yield would not).
+            if (looping) { std::this_thread::sleep_for(k_busy_slot_pause); }
+            break;
+    }
     if (!took) { return false; }
     run_taken(taken, looping);
     return true;

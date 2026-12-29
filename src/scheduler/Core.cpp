@@ -2290,8 +2290,8 @@ SessionElement::ThreadSafeStruct* Core::pre_process(
             const bool reset_inside = session->m_struct_pool[i]->m_dispatch_generation !=
                                       session->m_generation.load(std::memory_order::relaxed);
             if (!reset_inside) {
-                stream.m_time_stamps.insert(stream.m_time_stamps.begin(), stream.m_current_queue);
-                session->m_struct_pool[i]->m_time_stamp = stream.m_current_queue;
+                stream.m_time_stamps.insert(stream.m_time_stamps.begin(), stream.m_next_time_stamp);
+                session->m_struct_pool[i]->m_time_stamp = stream.m_next_time_stamp;
             }
             if (reset_inside || formed != ANIRA_OK) {
                 // A stale chunk completes as zeros at once, unrun, and the next call's reclaim
@@ -2318,10 +2318,10 @@ SessionElement::ThreadSafeStruct* Core::pre_process(
                            call_start_ns(call_start) + deadline_after_call.count(),
                            units);
             }
-            if (stream.m_current_queue >= UINT16_MAX) {
-                stream.m_current_queue = 0;
+            if (stream.m_next_time_stamp >= UINT16_MAX) {
+                stream.m_next_time_stamp = 0;
             } else {
-                stream.m_current_queue++;
+                stream.m_next_time_stamp++;
             }
             return session->m_struct_pool[i].get();
         }
