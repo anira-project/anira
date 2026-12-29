@@ -28,6 +28,8 @@
 
 #include "../abi/float_face.h"
 #include "../abi/handler_support.h"
+#include "capi/handles.h"
+#include "capi/validate.h"
 #include "gtest/gtest.h"
 #include "scheduler/ChunkDeadline.h"
 #include "scheduler/HardStream.h"
@@ -113,6 +115,22 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
               stamp_of(0.5));
     EXPECT_EQ(range.after_call_of_elements(ElementRange{.m_least = 199.0, .m_most = 201.0}, 512.0),
               stamp_of(256.0));
+    // A count whose rounding kept its phase across a reset shows 300 where 270 wait, at a lead of
+    // 290 (the true gap 20: a later call's, at 16 for a block of 32): read either way within 63,
+    // the range straddles the lead; read only upwards, it would not, and the forming call's own
+    // collection at 127.5 would be late.
+    const ChunkDeadline kept_phase(ChunkDeadline::Facts{.m_lead = 290.0,
+                                                        .m_smallest_block = 32.0,
+                                                        .m_largest_block = 512.0,
+                                                        .m_lattice_numerator = 1,
+                                                        .m_driver_ratio = 0.5,
+                                                        .m_host_rate = k_rate});
+    EXPECT_DOUBLE_EQ(kept_phase.after_call(270.0, 255.0), seconds(16.0));
+    EXPECT_EQ(kept_phase.after_call_of_elements(ElementRange::around(300.0, 63.0), 255.0),
+              stamp_of(16.0));
+    EXPECT_EQ(
+        kept_phase.after_call_of_elements(ElementRange{.m_least = 300.0, .m_most = 363.0}, 255.0),
+        stamp_of(127.5));
     // A lead of 2000: the needing call ends at least 1999 past a block of 64, so its period starts
     // no earlier than 1999 - 512 past this call's end.
     const ChunkDeadline far(ChunkDeadline::Facts{.m_lead = 2000.0,
@@ -192,6 +210,42 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     EXPECT_EQ(unknown.call_share_of_elements(4.0), std::chrono::nanoseconds{0});
 }
 
+// of() keeps the lattice as an exact fraction of elements, lattice * hop / G reduced, and leaves
+// none where its numerator would pass int64 (a fixed block of 2^23 hops of 2^40 elements): every
+// reading then takes its widest range.
+TEST(ChunkDeadline, OfKeepsTheLatticeExactOrNone) {
+    const auto rule_of = [](int64_t hop, double block_min, double block_max) {
+        anira::capi::DerivedSpec spec;
+        spec.m_dims = {1, hop};
+        spec.m_window_used = hop;
+        spec.m_hop = hop;
+        spec.m_time_axis = 1;
+        anira::capi::Derived derived;
+        derived.m_inputs.push_back(spec);
+        derived.m_outputs.push_back(spec);
+        derived.m_anchor_is_input = true;
+        derived.m_anchor_index = 0;
+        anira::capi::HardContract hard;
+        hard.m_host_block_min = block_min;
+        hard.m_host_block_max = block_max;
+        hard.m_host_rate = k_rate;
+        return ChunkDeadline::of(derived, hard, 1.0);
+    };
+    const ChunkDeadline::Facts thirds = rule_of(3, 1.0, 2.0).facts();
+    EXPECT_EQ(thirds.m_lattice_numerator, 1);
+    EXPECT_EQ(thirds.m_lattice_denominator, 1);
+    const ChunkDeadline::Facts fixed = rule_of(128, 0.0, 512.0).facts();
+    EXPECT_EQ(fixed.m_lattice_numerator, 512);
+    EXPECT_EQ(fixed.m_lattice_denominator, 1);
+    const ChunkDeadline::Facts halves = rule_of(512, 0.5, 2.0).facts();
+    EXPECT_EQ(halves.m_lattice_numerator, 1);
+    EXPECT_EQ(halves.m_lattice_denominator, 2);
+    const int64_t huge_hop = int64_t{1} << 40;
+    const ChunkDeadline huge = rule_of(huge_hop, 0.0, 0x1p63);
+    EXPECT_EQ(huge.facts().m_lattice_numerator, 0);
+    EXPECT_DOUBLE_EQ(huge.floor_shortfall(1, 1), 1.0) << "no lattice: one element";
+}
+
 // How far a position on the lattice may lie from what a floored count of a stream shows: a control
 // stream of one value per 64 anchor elements on a lattice of 1, up to 63 elements; on a lattice of
 // 512, whose positions are whole values of it, none; the reference stream itself on a lattice of
@@ -218,10 +272,11 @@ TEST(ChunkDeadline, WhatAFlooredCountFallsShort) {
     EXPECT_DOUBLE_EQ(ChunkDeadline{}.floor_shortfall(2, 128), 64.0);
     // A denominator past what a double's reciprocal gives back exactly: the lattice is an exact
     // fraction, so the shortfall is too.
+    // (100000010 comes back from 1 / (1 - (1 - 1/d)) as 100000009.)
     const ChunkDeadline fine(
-        ChunkDeadline::Facts{.m_lattice_numerator = 1, .m_lattice_denominator = 100000007});
-    EXPECT_DOUBLE_EQ(fine.floor_shortfall(1, 1), 1.0 - (1.0 / 100000007.0));
-    EXPECT_DOUBLE_EQ(fine.floor_shortfall(100000007, 1), 0.0) << "q r whole";
+        ChunkDeadline::Facts{.m_lattice_numerator = 1, .m_lattice_denominator = 100000010});
+    EXPECT_DOUBLE_EQ(fine.floor_shortfall(1, 1), 1.0 - (1.0 / 100000010.0));
+    EXPECT_DOUBLE_EQ(fine.floor_shortfall(100000010, 1), 0.0) << "q r whole";
     // The denominator's product past int64: one element of the stream.
     const ChunkDeadline deep(
         ChunkDeadline::Facts{.m_lattice_numerator = 1, .m_lattice_denominator = int64_t{1} << 62});
@@ -725,6 +780,7 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
             // Per chunk: the rule at its true position and block, and at the ring as it stands.
             std::vector<std::chrono::nanoseconds> exact;
             size_t ring_late = 0;
+            size_t one_sided_late = 0;
             std::vector<float> audio(512, 0.0F);
             std::vector<float> control(16, 0.0F);
             std::vector<float> out(512, 0.0F);
@@ -752,6 +808,16 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
                         ElementRange::exactly(static_cast<double>(control_left * k_per_control)),
                         static_cast<double>(block));
                     if (by_ring > due) { ++ring_late; }
+                    // What one-sided readings, [x, x + u] of the ring and x of a push's carried
+                    // count, would stamp.
+                    const auto held = static_cast<double>(control_left * k_per_control);
+                    const double carried = pushes ? static_cast<double>(controls * k_per_control)
+                                                  : static_cast<double>(block);
+                    const auto one_sided = rule.after_call_of_elements(
+                        ElementRange{.m_least = held,
+                                     .m_most = held + rule.floor_shortfall(2, k_hop)},
+                        carried);
+                    if (one_sided > due) { ++one_sided_late; }
                     control_left -= 2;
                     start += k_hop;
                 }
@@ -805,6 +871,11 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
             // a count whose phase runs ahead shows more.
             if (!exact_reading && shape.m_phase == 0) {
                 EXPECT_GT(ring_late, 0U) << "the ring as it stands would stamp some chunk late";
+            }
+            // The kept phase is what a one-sided reading misses: a push's would stamp some chunk
+            // late (the ring's side by hand: TheThreeCasesByHand).
+            if (shape.m_phase != 0 && pushes) {
+                EXPECT_GT(one_sided_late, 0U) << "a one-sided reading would stamp some chunk late";
             }
         }
     }

@@ -816,8 +816,9 @@ public:
      * @param share Whether the call shares its chunks with the inference threads, as its entry
      * decided once for the whole call (InferenceManager::shares_call): run_batch's tickets
      * @param call_block The least the call may carry on the reference stream, its block
-     * (InferenceManager::reference_block_of_call: its count less the grid's fraction; 0 or less
-     * where it carries none)
+     * (InferenceManager::reference_block_of_call: its count or request less the grid's fraction,
+     * a push on an output reference the least its inputs' counts allow; 0 or less where it
+     * carries none)
      */
     static void new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                    const SessionElement::PlanTable& plans,
