@@ -2690,7 +2690,7 @@ TEST(LatencyCalculatorVarying, NothingWaitsWhereEveryBlockOfTheGridIsConsumedExa
     EXPECT_EQ(inline_latency({.m_first = 64, .m_step = 1, .m_last = 200}, 64.0),
               std::pair(false, 63U))
         << "256 runs 200 and leaves 56";
-    // A step past 64 smallest windows: hops 2, 130, 258, ... under blocks of 128 and 256 elements.
+    // A step of 64 smallest windows: hops 2, 130, 258, ... under blocks of 128 and 256 elements.
     // A block of 128 runs 64 windows of 2 and 256 runs 130 and 63 of 2: nothing waits (1 sample
     // without the rule).
     capi::HardContract wide = hard_contract(256.0, 8000.0, 0.0, 0.0);

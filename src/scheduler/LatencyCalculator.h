@@ -344,8 +344,9 @@ public:
      * waiting, the windows a call forms of them consume them exactly: by induction no call of any
      * sequence of the grid's blocks leaves an element waiting, each window is formed by the call
      * that brings its first element, and the latency counts no adaptation (an inline session then
-     * reports 0). False for a grid of more than 2^20 blocks, which is not walked, and for a fixed
-     * window, whose adaptation is the closed forms' (0 where every block is a whole number of
+     * reports 0). False for a grid of more than 2^20 blocks, which is not walked, and where the
+     * calls do not vary in length (a fixed window, or a flexible one whose calls hold one legal
+     * window), whose adaptation is the closed forms' (0 where every block is a whole number of
      * hops).
      *
      * @return True if no call of the session's grid leaves an element waiting

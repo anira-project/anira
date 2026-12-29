@@ -265,10 +265,10 @@ constexpr int64_t k_most_blocks_walked = int64_t{1} << 20;
 /// anchor hop), and from nothing waiting the windows a call forms of them one after the other
 /// (CallAnchorHops::next_hop: the largest window a call holds while that many remain, then the
 /// largest legal one at or below the rest, then windows of the smallest over what that leaves)
-/// consume them exactly. Then every call starts with
-/// nothing waiting, by induction over the calls, whatever the order of the blocks, and each window
-/// is formed by the call that brings its first element. Each of the grid's blocks is checked: its
-/// two ends and its multiples, at most k_most_blocks_walked of them (false beyond).
+/// consume them exactly. Then every call starts with nothing waiting, by induction over the calls,
+/// whatever the order of the blocks, and each window is formed by the call that brings its first
+/// element. Each of the grid's blocks is checked: its two ends and its multiples, at most
+/// k_most_blocks_walked of them (false beyond).
 bool grid_leaves_nothing_waiting(const capi::CallAnchorHops& calls,
                                  const LatencyCalculator::BlockGrid& grid) {
     const int64_t hop = calls.m_smallest;
