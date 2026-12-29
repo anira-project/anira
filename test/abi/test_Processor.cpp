@@ -344,7 +344,8 @@ struct Lifetime {
     anira_status m_init_return = ANIRA_OK;
     uint32_t m_init_struct_size = 0;
     uint32_t m_init_log_level = 0;
-    uint32_t m_init_num_threads = 0;
+    uint32_t m_init_realtime_threads = 0;
+    uint32_t m_init_normal_threads = ~0U;
     const anira_context* m_init_context = nullptr;
     uint32_t m_flags = 0;
     anira_handler* m_handler = nullptr;
@@ -369,7 +370,8 @@ anira_status ANIRA_CALL on_init(const anira_init_info* info, void* user_data) {
     if (lifetime->m_init_return != ANIRA_OK) { return lifetime->m_init_return; }
     lifetime->m_init_struct_size = info->struct_size;
     lifetime->m_init_log_level = info->log_level;
-    lifetime->m_init_num_threads = info->num_threads;
+    lifetime->m_init_realtime_threads = info->realtime_threads;
+    lifetime->m_init_normal_threads = info->normal_threads;
     lifetime->m_init_context = info->context;
     return ANIRA_OK;
 }
@@ -686,7 +688,8 @@ TEST(AbiProcessor, PrepareSeesTheReportReleaseFiresOnce) {
     EXPECT_EQ(lifetime.m_init_struct_size, sizeof(anira_init_info));
     EXPECT_EQ(lifetime.m_init_log_level, static_cast<uint32_t>(ANIRA_LOG_ERROR))
         << "the context's level, the one in effect";
-    EXPECT_EQ(lifetime.m_init_num_threads, 2U) << "the pool of the context";
+    EXPECT_EQ(lifetime.m_init_realtime_threads, 2U) << "the realtime threads of the context";
+    EXPECT_EQ(lifetime.m_init_normal_threads, 0U) << "no NORMAL work: no normal threads";
     EXPECT_EQ(lifetime.m_init_context, context.m_context);
     EXPECT_EQ(lifetime.m_prepared, 1);
     EXPECT_EQ(lifetime.m_handler, first);

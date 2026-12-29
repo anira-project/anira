@@ -55,6 +55,7 @@
 #include "../scheduler/InferenceThread.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
+#include "../scheduler/ThreadGroup.h"
 #include "../scheduler/Warmup.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
@@ -2458,9 +2459,9 @@ void log_plan_measurement(const std::string& subject,
 // plan's measurement are a Warning each. Then one record for the session: its budget (the
 // slowest plan's under MEASURED), its pickup margin (HardStream::m_pickup_margin_ms, counted
 // once per call), the worst verdict, the latency of every Streamed output and the entries;
-// Warning when the pool cannot keep up with the budget the session is sized for (one host
-// block's burst, so the stream misses blocks). An inline session is sized for no inference time
-// and no pickup: its record names the execution, the resolved driver ratio and the largest
+// Warning when the inference threads cannot keep up with the budget the session is sized for (one
+// host block's burst, so the stream misses blocks). An inline session is sized for no inference
+// time and no pickup: its record names the execution, the resolved driver ratio and the largest
 // inline load of its plans instead of a budget, and a plan above an explicit budget only says so
 // in its verdict. A hybrid session is sized as a worker's: its record is a worker's with the
 // execution, the resolved driver ratio, its k parallel inferences and the largest delay of a
@@ -2591,7 +2592,8 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
     if (kappa >= static_cast<double>(std::max<uint32_t>(session.m_num_instances, 1))) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_prepare: %sbudget %.3f ms, %s, pickup margin %.3f ms, "
-                          "counted once per call: %s; the pool cannot keep up (every hop brings "
+                          "counted once per call: %s; the inference threads cannot keep up (every "
+                          "hop brings "
                           "%.2f hop periods of inference for %u parallel inference%s): latency "
                           "%s samples and %u entries are sized for one host block's burst, and "
                           "the stream will miss blocks",
@@ -2999,7 +3001,7 @@ ExecutionChoice choose_hybrid(const anira_handler& handler,
         why =
             "the model is stateful (ANIRA_MODEL_STATEFUL, or a declared State pair), so its "
             "inferences run one at a time, in order";
-    } else if (anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
+    } else if (anira::Core::prospective_realtime_work_threads(handler.m_context->m_config) == 0) {
         why =
             "the context starts no inference threads of its own, so no inference thread shares "
             "a call";
@@ -3217,12 +3219,15 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // The processor's init, once per registration, at the first prepare of a handler of the
     // pipeline that survives validation, before any model loads (a refused init throws none of
     // that work away and is tried again by the next prepare), with the facts of the core in
-    // effect: the level, the pool this session will run on, this handler's context.
+    // effect: the level, the thread groups as this session's prepare leaves them, this handler's
+    // context.
     if (processor != nullptr) {
+        const anira::scheduler::GroupSizes groups =
+            anira::Core::prospective_group_sizes(handler.m_context->m_config);
         anira_init_info init = ANIRA_INIT_INFO_INIT;
         init.log_level = static_cast<uint32_t>(anira::get_log_level());
-        init.num_threads = static_cast<uint32_t>(
-            anira::Core::prospective_thread_pool_size(handler.m_context->m_config));
+        init.realtime_threads = groups.m_realtime;
+        init.normal_threads = groups.m_normal;
         init.context = handler.m_context;
         const anira_status init_status = processor->ensure_init(init);
         if (init_status != ANIRA_OK) {
@@ -3475,7 +3480,7 @@ BuildOutcome build_handler(anira_handler& handler,
     // anira_inference_thread_execute concurrently) can run them. An inline handler waits for
     // nothing: its calls run their inferences themselves.
     if (session.uses_inference_threads() && prepared_hard.m_driver_ratio > 0.0 &&
-        anira::Core::prospective_thread_pool_size(handler.m_context->m_config) == 0) {
+        anira::Core::prospective_realtime_work_threads(handler.m_context->m_config) == 0) {
         ANIRA_LOG_WARNING(anira::log_group::k_capi,
                           "anira_handler_prepare: driver_ratio %g, and the context starts no "
                           "inference threads of its own: the ordinary Hard entries wait up to "

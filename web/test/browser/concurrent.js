@@ -92,7 +92,7 @@ const run = async () => {
   const check = (ok, what) => checks.push({ ok: Boolean(ok), what })
   const anira = await Anira.create()
   anira.setLogSink(() => {})
-  const context = Context.create(anira, { threads: 1 })
+  const context = Context.create(anira, { realtimeThreads: 1 })
   const model = await ModelConfig.fromUrl(
     anira,
     new URL(`${MODELS}gain.model.json`, import.meta.url)

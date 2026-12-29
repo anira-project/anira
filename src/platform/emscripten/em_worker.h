@@ -45,15 +45,15 @@ bool cancel_boot(Worker& worker);
 bool has_left(const Worker& worker);
 
 /// The message of the first failed boot of a worker that was not cancelled, since the process
-/// started or the pool last stopped: "the inference Worker module <url> failed to load: <error>"
-/// or "... failed its boot: <error>", the error of the registry's boot naming the JavaScript
-/// engine whose init failed. Null while none failed. Recorded before that worker enters its
-/// loop, so a caller that saw it in its loop (InferenceThread::get_num_loop_active) sees its
-/// failure too. Valid until clear_boot_failure(). Any thread; nonblocking.
+/// started or the thread groups last stopped: "the inference Worker module <url> failed to load:
+/// <error>" or "... failed its boot: <error>", the error of the registry's boot naming the
+/// JavaScript engine whose init failed. Null while none failed. Recorded before that worker
+/// enters its loop, so a caller that saw it in its loop (InferenceThread::get_num_loop_active)
+/// sees its failure too. Valid until clear_boot_failure(). Any thread; nonblocking.
 const char* boot_failure() noexcept;
 
-/// Forgets the recorded boot failure: the pool stopped (Core, once every worker of it left its
-/// loop or was cancelled), and the next pool's workers boot afresh. Main thread.
+/// Forgets the recorded boot failure: the thread groups stopped (Core, once every worker of them
+/// left its loop or was cancelled), and the next groups' workers boot afresh. Main thread.
 void clear_boot_failure() noexcept;
 
 /// Terminates the worker. With `free_memory` its region and record are freed too, which is

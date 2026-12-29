@@ -3,7 +3,8 @@ About
 
 **anira** runs neural networks inside real-time audio applications. The audio thread hands its
 blocks to a handler and gets processed blocks back at a fixed latency; the inferences run on the
-inference threads of a process-wide pool, so the audio thread never allocates, locks or waits.
+inference threads of two process-wide thread groups, so the audio thread never allocates, locks or
+waits.
 
 - **Engines:** ONNX Runtime, LibTorch, LiteRT (or the legacy TensorFlow Lite runtime), ExecuTorch,
   any engine you register, and ONNX Runtime Web in the browser. A model file names an export per

@@ -85,8 +85,8 @@ way forward, and the header lets that happen one class at a time
 - ``HostConfig::resolve_reference``, ``get_reference_size`` and the relative size and rate
   getters;
 - ``Context`` beyond those five statics (``get_instance``, ``make_inference_thread``, the
-  session statics; an :cpp:class:`anira::InferenceThread` on a ``threads(0)`` context is the
-  successor of ``make_inference_thread``);
+  session statics; an :cpp:class:`anira::InferenceThread` of ``ANIRA_THREAD_REALTIME`` on a
+  ``realtime_threads(0)`` context is the successor of ``make_inference_thread``);
 - the ``InferenceConfig`` setters, ``get_tensor_shape(backend)``, ``clear_processing_spec`` /
   ``update_processing_spec`` and ``Defaults::m_num_parallel_processors`` (the function
   ``Defaults::num_parallel_processors()``);
@@ -110,7 +110,8 @@ wait sleeps on the inference's semaphore (the contract's ``driver_wait``, :ref:`
 block alone, timed from the start of the call;
 ``set_non_realtime`` is never refused (a waiting call without an inference loop fails instead);
 ``set_inference_backend`` of a backend without a plan logs and keeps the selection;
-``get_num_inference_threads`` is the pool size, 0 until the first ``prepare``;
+``get_num_inference_threads`` is the pool size, 3.x's realtime threads, 0 until the first
+``prepare``;
 ``Context::shutdown()`` is refused while a handler lives; a processor that throws fails its chunk;
 a Static input a custom processor leaves alone reads zeros; the ``JsonConfigLoader`` has no
 leniency, resolves relative paths against the document's directory and keeps rows of engines
@@ -197,7 +198,10 @@ What differs from 2.x:
   ``default_num_threads()`` and ``default_log_level()``).
 - **ContextConfig** defaults its thread count to ``ContextConfig::k_threads_auto``, the sentinel
   anira resolves (half the hardware threads, at least one), where 2.x stored the resolved
-  count; ``to_context_config()`` mints the ``anira::ContextConfig``.
+  count; ``to_context_config()`` mints the ``anira::ContextConfig``: 2.x's one pool is 3.x's
+  realtime threads, so ``m_num_threads`` and ``m_wait_strategy`` are their count and idle wait
+  (``realtime_threads``, ``realtime_idle_wait``), and the normal threads keep their default (no
+  2.x work runs on them).
 - **HostConfig** keeps its fields and ``operator==``; the session's arithmetic of 2.x
   (``resolve_reference``, ``get_reference_size``, the relative size and rate getters) is not
   declared.
@@ -231,7 +235,7 @@ What differs from 2.x:
   reached the host. A Static input a custom ``pre_process`` leaves alone reads zeros.
 - **Context::shutdown()** returns ``ANIRA_ERROR_INVALID_STATE`` while a context or a handler
   lives (2.x stopped the pool regardless), and ``get_num_inference_threads()`` is the pool
-  size, 0 until the first handler is prepared.
+  size (``anira_num_realtime_threads``), 0 until the first handler is prepared.
 - **The engine code is the host's.** The header is compiled into the host, so the
   ``PassthroughEngine`` and every 2.x custom engine run code of the module that includes it,
   where 2.x ran its pass-through inside libanira: destroy the handler before that module
@@ -310,8 +314,9 @@ What differs from 2.x:
   C handler they read, the rule ``anira_handler_set_plan`` states. 2.x promised the switch while
   audio runs, never alongside ``prepare``; a host that switches from a UI thread and re-prepares
   from another serialises the two itself.
-- **get_num_inference_threads()** is the pool size, 0 until the first ``prepare`` in the
-  process; ``drain_log()`` drains the process's queue.
+- **get_num_inference_threads()** is the pool size, the realtime threads
+  (``anira_num_realtime_threads``), 0 until the first ``prepare`` in the process; ``drain_log()``
+  drains the process's queue.
 - **The real-time attribute:** ``reset``, ``get_latency``, ``get_available_samples``,
   ``set_inference_backend``, ``get_inference_backend`` and ``rt_error`` carry
   ``ANIRA_NONBLOCKING``; the ``process``, ``push_data`` and ``pop_data`` forms do not (a blocking

@@ -22,11 +22,11 @@
  * library. One registration serves every handler created from the pipeline. init runs once per
  * registration, at the first anira_handler_prepare of a handler of the pipeline, before that
  * handler's prepare, with an anira_init_info (anira/abi/lifecycle.h: the log level and the
- * thread count in effect, the handler's context); a refused init fails that prepare and the
- * next one calls init again. Each handler is prepared on its own: anira_handler_prepare calls
- * the processor's prepare with an anira_prepare_info (the same header: the handler, the plan
- * report, the entry count, a template of the model end of every slot, the canonical names and
- * the flags of the prepare) and keeps the prepared pointer it hands back for that handler,
+ * thread groups' sizes in effect, the handler's context); a refused init fails that prepare and
+ * the next one calls init again. Each handler is prepared on its own: anira_handler_prepare
+ * calls the processor's prepare with an anira_prepare_info (the same header: the handler, the
+ * plan report, the entry count, a template of the model end of every slot, the canonical names
+ * and the flags of the prepare) and keeps the prepared pointer it hands back for that handler,
  * which every phase call, the reset and the unprepare of that handler receive beside the
  * registration's user_data, as (ctx, prepared, user_data). What a processor keeps per handler
  * (its per-entry scratch, sized by num_entries) lives behind prepared, never behind user_data,

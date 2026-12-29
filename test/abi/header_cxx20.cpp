@@ -112,12 +112,17 @@ static_assert(std::is_trivially_copyable_v<anira::InitInfo> &&
               !std::is_default_constructible_v<anira::InitInfo>);
 static_assert(
     std::is_same_v<decltype(std::declval<const anira::InitInfo&>().log_level()), anira_log_level> &&
-    std::is_same_v<decltype(std::declval<const anira::InitInfo&>().num_threads()), uint32_t> &&
+    std::is_same_v<decltype(std::declval<const anira::InitInfo&>().realtime_threads()), uint32_t> &&
     std::is_same_v<decltype(std::declval<const anira::InitInfo&>().context()),
                    const anira_context*> &&
     noexcept(std::declval<const anira::InitInfo&>().log_level()) &&
-    noexcept(std::declval<const anira::InitInfo&>().num_threads()) &&
+    noexcept(std::declval<const anira::InitInfo&>().realtime_threads()) &&
     noexcept(std::declval<const anira::InitInfo&>().context()));
+static_assert(
+    std::is_same_v<decltype(std::declval<const anira::InitInfo&>().normal_threads()), uint32_t>,
+    "the normal threads' count");
+static_assert(noexcept(std::declval<const anira::InitInfo&>().normal_threads()),
+              "the normal threads' count is noexcept");
 static_assert(std::is_trivially_copyable_v<anira::PrepareInfo> &&
               !std::is_default_constructible_v<anira::PrepareInfo>);
 static_assert(
@@ -451,7 +456,7 @@ public:
         if (info.context() == nullptr || info.log_level() > ANIRA_LOG_ERROR) {
             throw anira::Error(ANIRA_ERROR_CONFIG, "nothing to init");
         }
-        m_num_threads = info.num_threads();
+        m_num_threads = info.realtime_threads() + info.normal_threads();
     }
 
     std::unique_ptr<anira::Processor::Prepared> prepare(const anira::PrepareInfo& info) override {
@@ -516,7 +521,7 @@ public:
     uint32_t flags() const noexcept override { return ANIRA_ENGINE_FLAG_REALTIME_SAFE; }
     // The query: every declared provider but the first is usable here.
     std::uint64_t query(const anira::InitInfo& info) const override {
-        return info.num_threads() > 0 ? ~std::uint64_t{1} : 0;
+        return info.realtime_threads() > 0 ? ~std::uint64_t{1} : 0;
     }
 
     void init(const anira::InitInfo& info) override {
@@ -781,7 +786,7 @@ int anira_header_cxx20_probe() {
         checks += handler.pop_data_wait(waited_block, 0, 10.0) == ANIRA_OK ? 1 : 0;
         checks += handler.pop_data_wait(waited_slots, 10.0, &waited) == ANIRA_OK ? 1 : 0;
         checks += handler.native() != nullptr ? 1 : 0;
-        anira::InferenceThread thread(running);
+        anira::InferenceThread thread(running, ANIRA_THREAD_REALTIME | ANIRA_THREAD_NORMAL);
         thread.start();
         thread.stop();
         thread.run_loop();
@@ -806,7 +811,8 @@ int anira_header_cxx20_probe() {
         const std::size_t rows = capabilities.domains().size() + capabilities.ext_kinds().size() +
                                  capabilities.edges().size() + anira::enabled_engines().size() +
                                  anira::drain_log();
-        const uint64_t numbers = anira::num_inference_threads() + edge.available + back.available +
+        const uint64_t numbers = anira::num_realtime_threads() + anira::num_normal_threads() +
+                                 edge.available + back.available +
                                  running.byte_image_bytes(1, ANIRA_DTYPE_F32) + anira::now_ns();
         checks += rows > 0 ? 1 : 0;
         checks += numbers > 0 ? 1 : 0;

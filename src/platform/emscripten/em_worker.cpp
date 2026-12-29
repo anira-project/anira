@@ -50,9 +50,9 @@ struct Boot {
     std::array<char, k_failure_bytes> m_failure{};
 };
 
-// The boot failure the main thread reads (boot_failure()): the first one a worker of the pool
-// recorded, kept until the pool stops (clear_boot_failure()). The word says whether the message
-// is there; a worker writes the message only while it holds the word at k_failure_writing.
+// The boot failure the main thread reads (boot_failure()): the first one a worker of the thread
+// groups recorded, kept until the groups stop (clear_boot_failure()). The word says whether the
+// message is there; a worker writes the message only while it holds the word at k_failure_writing.
 constexpr uint32_t k_failure_none = 0;
 constexpr uint32_t k_failure_writing = 1;
 constexpr uint32_t k_failure_recorded = 2;
@@ -60,10 +60,10 @@ std::atomic<uint32_t> s_failure_state{k_failure_none};
 std::array<char, k_failure_bytes> s_failure{};
 
 // Called back by the bootstrap when the worker's module failed to load or its registry's boot
-// failed, with the message in the record, before the entry: the first failure of the pool is
-// kept, and later ones are dropped silently (nothing logs them: the first is what ready() and the
-// prepare hand back). A cancelled worker records nothing (its pool stopped, and nobody waits for
-// it). Its cancel and this record race, and so do the clear of a stopped pool
+// failed, with the message in the record, before the entry: the first failure of the thread
+// groups is kept, and later ones are dropped silently (nothing logs them: the first is what
+// ready() and the prepare hand back). A cancelled worker records nothing (its groups stopped, and
+// nobody waits for it). Its cancel and this record race, and so do the clear of stopped groups
 // and this record: the word goes to k_failure_writing before the boot's state is looked at
 // again, all in one total order (seq_cst), so either this call sees the cancel and gives the
 // word back, or the clear, which comes after the cancel, sees the word taken and waits for it.
@@ -162,7 +162,7 @@ size_t round_up(size_t bytes, size_t align) {
 // refuses with it) and enters the loop all the same: the stop and the reaper count on every worker
 // that was not cancelled entering it. It logs nothing: the failure is handed back (ready(), the
 // prepare), and a call that hands a failure back stays quiet (logging.rst, "The rule"). A failure
-// that loses to the pool's first one, and a cancelled worker's, is dropped without a word.
+// that loses to the thread groups' first one, and a cancelled worker's, is dropped without a word.
 // `failed` renders the error as errorText() of web/src/errorText.ts does (an Error's message after
 // its name unless that is the plain Error, else String(e)), which this body cannot import: change
 // the two together.
@@ -298,9 +298,9 @@ const char* boot_failure() noexcept {
 }
 
 void clear_boot_failure() noexcept {
-    // Every worker of the stopped pool left its loop or was cancelled; a cancelled one still
-    // booting either sees its cancel and records nothing, or holds the word for its few bytes
-    // (record_failure).
+    // Every worker of the stopped thread groups left its loop or was cancelled; a cancelled one
+    // still booting either sees its cancel and records nothing, or holds the word for its few
+    // bytes (record_failure).
     while (true) {
         uint32_t state = s_failure_state.load();
         if (state == k_failure_none) { return; }

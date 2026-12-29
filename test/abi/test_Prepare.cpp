@@ -1177,7 +1177,7 @@ TEST(AbiPrepare, AModelThatDoesNotLoadIsReportedAtPrepare) {
             << err.message;
         expect_unprepared(handler.m_handler);
         EXPECT_EQ(anira::Core::get_num_sessions(), 0);
-        EXPECT_EQ(anira_num_inference_threads(), 0U) << "the create-session rollback";
+        EXPECT_EQ(anira_num_realtime_threads(), 0U) << "the create-session rollback";
     }
 #ifdef USE_ONNXRUNTIME
     {
@@ -1203,7 +1203,7 @@ TEST(AbiPrepare, AModelThatDoesNotLoadIsReportedAtPrepare) {
             expect_contains(err.message, "onnxruntime");
             expect_unprepared(handler.m_handler);
             EXPECT_EQ(anira::Core::get_num_sessions(), 0);
-            EXPECT_EQ(anira_num_inference_threads(), 0U);
+            EXPECT_EQ(anira_num_realtime_threads(), 0U);
         }
         std::filesystem::remove(model_path);
     }
@@ -1553,7 +1553,9 @@ TEST(AbiPrepare, TheContextOutlivesItsDestroyWhileAHandlerLives) {
     anira_context_config* config = nullptr;
     anira_context* context = nullptr;
     ASSERT_EQ(anira_context_config_create(&config, &err), ANIRA_OK) << err.message;
-    ASSERT_EQ(anira_context_config_set_threads(config, 2, ANIRA_WAIT_SPIN_BACKOFF), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_realtime_threads(config, 2), ANIRA_OK);
+    ASSERT_EQ(anira_context_config_set_realtime_idle_wait(config, ANIRA_WAIT_SPIN_BACKOFF),
+              ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_level(config, ANIRA_LOG_ERROR), ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10), ANIRA_OK);
     ASSERT_EQ(anira_context_create(config, &context, &err), ANIRA_OK) << err.message;
@@ -1591,7 +1593,7 @@ TEST(AbiPrepare, TheContextOutlivesItsDestroyWhileAHandlerLives) {
     run_waited_block(h, 2);
     EXPECT_EQ(anira_shutdown(), ANIRA_ERROR_INVALID_STATE) << "a session lives too";
     for (size_t k = 3; k <= 6; ++k) { run_waited_block(h, k); }
-    EXPECT_EQ(anira_num_inference_threads(), 2U) << "the handler's copy of the config";
+    EXPECT_EQ(anira_num_realtime_threads(), 2U) << "the handler's copy of the config";
 
     anira_handler_destroy(h);
     EXPECT_EQ(anira_shutdown(), ANIRA_OK);
@@ -1840,10 +1842,10 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     EXPECT_EQ(count_records(collector, verdict, "native"), 1U);
     EXPECT_EQ(find_record(collector, verdict, "native").m_level,
               static_cast<uint32_t>(ANIRA_LOG_WARNING));
-    EXPECT_EQ(count_records(collector, "the pool cannot keep up", "native"), 1U);
+    EXPECT_EQ(count_records(collector, "the inference threads cannot keep up", "native"), 1U);
     // The Warning names the pickup margin the session is sized for beside the budget.
     const std::string warning =
-        find_record(collector, "the pool cannot keep up", "native").m_message;
+        find_record(collector, "the inference threads cannot keep up", "native").m_message;
     EXPECT_NE(warning.find(", pickup margin " + anira_test::pickup_text(ANIRA_WAIT_SPIN_BACKOFF) +
                            ", counted once per call: "),
               std::string::npos)

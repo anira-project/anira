@@ -291,7 +291,7 @@ static void check_inline_against_worker(anira_context* context) {
     check(anira_handler_get_execution(worker_handler) == ANIRA_EXECUTION_WORKER,
           "the second handler runs worker");
     anira_inference_thread* thread = NULL;
-    check_status(anira_inference_thread_create(context, &thread, &err),
+    check_status(anira_inference_thread_create(context, ANIRA_THREAD_REALTIME, &thread, &err),
                  &err,
                  "anira_inference_thread_create");
     const uint32_t worker_latency = anira_handler_get_latency(worker_handler, 0);
@@ -349,9 +349,9 @@ int main(void) {
     anira_context* context = NULL;
     check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
     /* No pool: inline needs none, and worker's queue is driven by this test. */
-    check_status(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
+    check_status(anira_context_config_set_realtime_threads(config, 0),
                  NULL,
-                 "anira_context_config_set_threads");
+                 "anira_context_config_set_realtime_threads");
     check_status(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
                  NULL,
                  "anira_context_config_set_log_drain");

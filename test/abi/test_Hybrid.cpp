@@ -37,6 +37,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -483,7 +484,7 @@ public:
 /// mono stream on a gate (another engine object, so another loaded model: the hybrid handlers'
 /// shared slots stay free), whose k_pool calls wait on the closed gate. The queue then keeps the
 /// offers of a hybrid call until release() or the end of the object, and a test steps
-/// it with a thread of its own (PoolThread).
+/// it with a thread of its own (HostThread).
 class BusyPool {
 public:
     explicit BusyPool(const Context& context)
@@ -521,9 +522,9 @@ private:
 
 /// An inference thread of the test's own, never started: execute() takes one item of the queue
 /// on the calling thread (one offer, one job, with the waiting jobs it runs behind it).
-class PoolThread {
+class HostThread {
 public:
-    PoolThread() : m_thread(anira::Core::make_inference_thread()) {}
+    HostThread() : m_thread(anira::Core::make_inference_thread(ANIRA_THREAD_REALTIME)) {}
 
     /// Whether the call took an item of the queue.
     bool execute() { return m_thread->execute(); }
@@ -1272,7 +1273,7 @@ std::unique_ptr<Background> held_call(HybridEngine& engine,
 
 /// A hybrid and a worker handler of one stateless model of one shared slot (k = 2), on a context
 /// whose pool a BusyPool holds: the hybrid calls (two hops, one offer each, at 50 Hz) and the
-/// worker's jobs wait in the queue until a PoolThread of the test takes them.
+/// worker's jobs wait in the queue until a HostThread of the test takes them.
 struct OfferRig {
     static constexpr uint32_t k_pair = 2 * k_block;
 
@@ -1639,8 +1640,8 @@ TEST(AbiHybrid, AJobTakenFromAWaitListIsNamedAJob) {
 // the driver thread the offer's chunk; the slot is free afterwards.
 TEST(AbiHybrid, AnOfferThatFindsJobsWaitingRunsTheOldestOnItsSlot) {
     OfferRig rig;
-    PoolThread serving;
-    PoolThread pushing;
+    HostThread serving;
+    HostThread pushing;
     bool waited = false;
     const OfferSeam seam([&] {
         static_cast<void>(process(rig.m_worker.m_handler, ramp_from(0, k_block)));
@@ -1677,7 +1678,7 @@ TEST(AbiHybrid, AnOfferThatFindsJobsWaitingRunsTheOldestOnItsSlot) {
 // first. The offer counts as dropped, no shared call runs, and the slot is free afterwards.
 TEST(AbiHybrid, AnOfferThatLosesItsChunkToTheDriverThreadGivesItsSlotBack) {
     OfferRig rig;
-    PoolThread serving;
+    HostThread serving;
     const OfferSeam seam([&rig] {
         rig.m_engine.m_own_open.store(true);
         const anira::SessionElement::ThreadSafeStruct& second =
@@ -1707,8 +1708,8 @@ TEST(AbiHybrid, AnOfferThatLosesItsChunkToTheDriverThreadGivesItsSlotBack) {
 // the offer's chunk.
 TEST(AbiHybrid, AServedOfferTakesTheModelsNextWaitingJob) {
     OfferRig rig;
-    PoolThread serving;
-    PoolThread pushing;
+    HostThread serving;
+    HostThread pushing;
     rig.m_engine.m_shared_open.store(false);
     rig.m_engine.m_hold_next_shared.store(true);
     const uint64_t served = InferenceThread::num_offers_served();
@@ -1773,7 +1774,7 @@ TEST(AbiHybrid, AnOfferWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZer
     const uint64_t dropped = InferenceThread::num_offers_dropped();
     const int shared = engine.m_shared_calls.load();
     EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
-    PoolThread stepping;
+    HostThread stepping;
     EXPECT_TRUE(stepping.execute()) << "the first call's offer";
     EXPECT_EQ(InferenceThread::num_offers_dropped() - dropped, 1U);
     EXPECT_EQ(engine.m_shared_calls.load(), shared) << "nothing ran on the first plan's slot";

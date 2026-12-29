@@ -33,6 +33,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -111,13 +112,59 @@ struct Context {
                      uint32_t interval_ms = 10,
                      uint32_t queue_capacity = 0) {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
-        EXPECT_EQ(anira_context_config_set_threads(m_config, threads, wait), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, threads), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_idle_wait(m_config, wait), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_drain(m_config, drain, interval_ms), ANIRA_OK);
         if (queue_capacity > 0) {
             EXPECT_EQ(anira_context_config_set_log_queue_capacity(m_config, queue_capacity),
                       ANIRA_OK);
         }
+        EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
+    }
+
+    /// The two thread groups' counts (a count, 0, ANIRA_THREADS_SHARED or ANIRA_THREADS_AUTO).
+    struct Groups {
+        uint32_t m_realtime = ANIRA_THREADS_AUTO;
+        uint32_t m_normal = ANIRA_THREADS_AUTO;
+        /// The idle waits, left to the platform when empty (a SHARED group refuses a set one).
+        std::optional<anira_wait_strategy> m_realtime_idle_wait{};
+        std::optional<anira_wait_strategy> m_normal_idle_wait{};
+        /// The thread policies, every field AUTO when empty.
+        std::optional<anira_thread_policy> m_realtime_thread_policy{};
+        std::optional<anira_thread_policy> m_normal_thread_policy{};
+    };
+
+    /// A context over the two groups' counts, idle waits and thread policies.
+    explicit Context(Groups groups, anira_log_level level = ANIRA_LOG_ERROR) {
+        EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, groups.m_realtime), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_normal_threads(m_config, groups.m_normal), ANIRA_OK);
+        if (groups.m_realtime_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_idle_wait(m_config, *groups.m_realtime_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_idle_wait(m_config, *groups.m_normal_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_realtime_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_thread_policy(m_config,
+                                                                &*groups.m_realtime_thread_policy),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_thread_policy(m_config,
+                                                              &*groups.m_normal_thread_policy),
+                ANIRA_OK);
+        }
+        EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_log_drain(m_config, ANIRA_LOG_DRAIN_MANUAL, 10),
+                  ANIRA_OK);
         EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
     }
     ~Context() {

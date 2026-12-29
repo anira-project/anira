@@ -104,12 +104,12 @@ Nothing to do: the two copies never meet, with a shared or a static anira, on ev
 Unloading a plugin
 ------------------
 
-A host unloads a plugin (``dlclose`` / ``FreeLibrary``) once its last instance is gone, and a
-thread still running inside it would then execute unmapped code. anira holds the invariant *no
-anira thread exists once the last handler and context are destroyed*: the last handler's destructor
-stops and joins the inference pool before it returns, and the log drain thread stops with the last
-context or handler. The core's state is never destroyed while the library is loaded, so calling
-into anira stays valid even from late static destructors.
+A host unloads a plugin (``dlclose`` / ``FreeLibrary``) once its last instance is gone, and a thread
+still running inside it would then execute unmapped code. anira holds the invariant *no anira thread
+exists once the last handler and context are destroyed*: the last handler's destructor stops and
+joins the inference threads before it returns, and the log drain thread stops with the last context
+or handler. The core's state is never destroyed while the library is loaded, so calling into anira
+stays valid even from late static destructors.
 
 - **Tear down from the instance or the module-exit entry point** (CLAP ``deinit``, VST3
   ``ExitDll``): every handler, then every context (:ref:`usage-teardown`). Never from the
@@ -117,18 +117,18 @@ into anira stays valid even from late static destructors.
   On Windows call ``anira_shutdown()`` there after the handlers and contexts, as
   ``examples/clap-audio-plugin`` does: it is idempotent and refuses with
   ``ANIRA_ERROR_INVALID_STATE`` while a context or handler still exists.
-- **The backstop on Linux and macOS:** a library-unload hook joins an idle pool. An inference in
-  flight gets up to two seconds. One still running then can never finish during the unload, so the
-  hook writes ``anira: the library is being unloaded while an inference is still running ...`` to
-  stderr and aborts instead of hanging the host.
-- **At process exit** the core's exit handler stops the pool earlier and waits up to two seconds,
-  before the engines' static state is torn down, then stops the log drain thread and flushes its
-  queue, before the logger's static state is torn down. The hook then joins without a bound, and the
-  process exits normally. Neither waits for the core's lifecycle lock when the exiting thread holds
-  it, so an engine that ends the process from inside a prepare exits with its own status. On
-  Windows nothing at ``DLL_PROCESS_DETACH`` may join a thread.
-- **Your own inference threads** (``context.threads(0)`` and :cpp:class:`anira::InferenceThread`)
-  are yours to stop before the library can unload.
+- **The backstop on Linux and macOS:** a library-unload hook joins idle inference threads. An
+  inference in flight gets up to two seconds. One still running then can never finish during the
+  unload, so the hook writes ``anira: the library is being unloaded while an inference is still
+  running ...`` to stderr and aborts instead of hanging the host.
+- **At process exit** the core's exit handler stops the inference threads earlier and waits up to
+  two seconds, before the engines' static state is torn down, then stops the log drain thread and
+  flushes its queue, before the logger's static state is torn down. The hook then joins without a
+  bound, and the process exits normally. Neither waits for the core's lifecycle lock when the
+  exiting thread holds it, so an engine that ends the process from inside a prepare exits with its
+  own status. On Windows nothing at ``DLL_PROCESS_DETACH`` may join a thread.
+- **Your own inference threads** (``context.realtime_threads(0)`` and
+  :cpp:class:`anira::InferenceThread`) are yours to stop before the library can unload.
 - **A library that never unloads under GCC/Linux:** glibc keeps any object with an
   ``STB_GNU_UNIQUE`` symbol. Compile your plugin with ``-fno-gnu-unique`` and hidden visibility, as
   anira does. ``nm -DC your_plugin.so | grep ' u '`` must print nothing.

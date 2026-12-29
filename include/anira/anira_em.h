@@ -13,7 +13,7 @@
  * Outside WebAssembly this header declares nothing; under __EMSCRIPTEN__ it declares the
  * entries JavaScript needs beside the C ABI and cannot write itself. The module runs on one
  * shared memory in every thread of the page: the main thread, the Wasm Workers anira starts
- * (the context's pool, anira_inference_thread_start), the context's Wasm Audio Worklet
+ * (the context's thread groups, anira_inference_thread_start), the context's Wasm Audio Worklet
  * (anira_em_audio_node_create). Emscripten gives each its stack and thread-local block. Each
  * scope has one registry object, globalThis[Symbol.for('anira.registry')], which the package's
  * defineProcessor and defineEngine install: { version, processor(Module, key, phase, a, b),
@@ -340,8 +340,8 @@ ANIRA_API void ANIRA_CALL anira_em_set_log_hook(anira_bool enable) ANIRA_NOEXCEP
 
 /**
  * @brief The one web-only field of a context config: the ES module every inference Worker
- * imports before it enters its loop. The context's pool threads are Wasm Workers (as
- * natively they are OS threads), and anira_inference_thread_start starts one for a
+ * imports before it enters its loop. The context's inference threads are Wasm Workers
+ * (as natively they are OS threads), and anira_inference_thread_start starts one for a
  * user-driven thread; each imports this module first, which defines the JavaScript
  * engines and processors of its scope on the registry
  * globalThis[Symbol.for('anira.registry')] (the package's defineEngine and
@@ -349,9 +349,9 @@ ANIRA_API void ANIRA_CALL anira_em_set_log_hook(anira_bool enable) ANIRA_NOEXCEP
  * loop. A module that fails to load, or a boot that fails (an engine's init), is
  * recorded (anira_em_inference_thread_boot_failure, which Context.ready() rejects with
  * and a prepare of a session on the inference threads is refused with), not logged, and
- * the Worker runs its loop without it. Like the wait strategy, the first context's
- * module is the one in effect for the process's pool; a later context naming another is
- * warned about. Not part of the context config's JSON.
+ * the Worker runs its loop without it. Like the idle waits, the first context's module
+ * is the one in effect for the process's thread groups; a later context naming another
+ * is warned about. Not part of the context config's JSON.
  * @param config The config.
  * @param url The absolute URL of an ES module, copied; NULL or empty for none.
  * @param err Nullable.
@@ -365,14 +365,16 @@ ANIRA_API anira_status ANIRA_CALL anira_em_context_config_set_worker_module(anir
                                                                             anira_error* err) ANIRA_NOEXCEPT;
 
 /**
- * @brief The inference threads inside their loops now, the pool's and the user-driven ones
- * alike. A Wasm Worker anira starts enters its loop asynchronously, once the browser has
+ * @brief The inference threads inside their loops now, the thread groups' and the user-driven
+ * ones alike (a user-driven thread that takes none of the queue's work is not counted).
+ * A Wasm Worker anira starts enters its loop asynchronously, once the browser has
  * started it (the main thread must yield to its event loop first) and its worker module
  * is imported and booted: a host that waits for the inferences of a prepared handler on
  * the main thread (an offline render, anira_handler_process_wait) first waits, yielding,
- * until this reaches anira_num_inference_threads; natively the pool is inside its loops
- * by the time anira_handler_prepare returns. A Worker whose boot failed enters its loop
- * too and is counted: read anira_em_inference_thread_boot_failure beside the count.
+ * until this reaches anira_num_realtime_threads plus anira_num_normal_threads; natively
+ * the thread groups are inside their loops by the time anira_handler_prepare returns. A
+ * Worker whose boot failed enters its loop too and is counted: read
+ * anira_em_inference_thread_boot_failure beside the count.
  * @return The count.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
@@ -382,24 +384,24 @@ ANIRA_API uint32_t ANIRA_CALL anira_em_inference_threads_in_loop(void)
                                                                  ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
 
 /**
- * @brief Why an inference thread's boot failed: the first Wasm Worker anira started (the pool's
- * or a user-driven one) whose worker module failed to import, or whose scope registry's
- * boot rejected (a JavaScript engine's init threw), since the module started or the pool
- * last stopped. The Worker still enters its loop, without what the module defines; it
- * records the failure before it does, so a host that sees the count of
- * anira_em_inference_threads_in_loop reach anira_num_inference_threads sees the failure
- * of every Worker counted there. Kept until the pool stops (the last context destroyed,
- * its sessions gone), when it is forgotten and the next pool's Workers boot afresh; a
- * Worker whose boot a stop cancelled records nothing. While one is recorded,
- * anira_handler_prepare refuses a handler whose session runs on the inference threads
- * (worker execution, the only one of a JavaScript engine) with ANIRA_ERROR_INVALID_STATE
- * and this text, before its warm-up and before any inference; Context.ready() of the web
- * package rejects with it.
+ * @brief Why an inference thread's boot failed: the first Wasm Worker anira started (a thread
+ * group's or a user-driven one) whose worker module failed to import, or whose scope
+ * registry's boot rejected (a JavaScript engine's init threw), since the module started
+ * or the thread groups last stopped. The Worker still enters its loop, without what the
+ * module defines; it records the failure before it does, so a host that sees the count
+ * of anira_em_inference_threads_in_loop reach anira_num_realtime_threads plus
+ * anira_num_normal_threads sees the failure of every Worker counted there. Kept until
+ * the thread groups stop (the last context destroyed, its sessions gone), when it is
+ * forgotten and the next groups' Workers boot afresh; a Worker whose boot a stop
+ * cancelled records nothing. While one is recorded, anira_handler_prepare refuses a
+ * handler whose session runs on the inference threads (worker execution, the only one of
+ * a JavaScript engine) with ANIRA_ERROR_INVALID_STATE and this text, before its warm-up
+ * and before any inference; Context.ready() of the web package rejects with it.
  * @return NULL while no boot failed; else the message, UTF-8 in static storage, at most 1023
  *         bytes (a longer one cut at a character): "the inference Worker module <url> failed to
  *         load: <error>" or "the inference Worker module <url> failed its boot: the JavaScript
  *         engine '<id>' failed its init: <error>" (<url> "(none)" for a context without a
- *         worker module). Valid until the pool stops: copy it.
+ *         worker module). Valid until the thread groups stop: copy it.
  * @par Thread contract
  * [thread-safe] ANIRA_NONBLOCKING
  * @since ABI 0.5

@@ -711,11 +711,18 @@ TEST(AbiLayout, StableFillReproducesTheTreesPerBackendShapes) {
 
 TEST(AbiContextConfig, DefaultsScalarsAndClamps) {
     const Config m;
-    EXPECT_EQ(m.m_config->m_num_threads, ANIRA_THREADS_AUTO);
+    EXPECT_EQ(m.m_config->m_realtime_threads, ANIRA_THREADS_AUTO);
+    EXPECT_EQ(m.m_config->m_normal_threads, ANIRA_THREADS_AUTO);
     EXPECT_EQ(m.m_config->m_queue_capacity, 512u);
-    EXPECT_EQ(anira_context_config_set_threads(m.m_config, 2, ANIRA_WAIT_BLOCKING), ANIRA_OK);
-    EXPECT_EQ(anira_context_config_set_threads(m.m_config, 2, bad_enum<anira_wait_strategy>(9)),
-              ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(anira_context_config_set_realtime_threads(m.m_config, 2), ANIRA_OK);
+    EXPECT_EQ(anira_context_config_set_realtime_idle_wait(m.m_config, ANIRA_WAIT_BLOCKING),
+              ANIRA_OK);
+    EXPECT_EQ(
+        anira_context_config_set_realtime_idle_wait(m.m_config, bad_enum<anira_wait_strategy>(9)),
+        ANIRA_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        anira_context_config_set_normal_idle_wait(m.m_config, bad_enum<anira_wait_strategy>(9)),
+        ANIRA_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(anira_context_config_set_log_level(m.m_config, ANIRA_LOG_DEBUG), ANIRA_OK);
     EXPECT_EQ(anira_context_config_set_log_level(m.m_config, bad_enum<anira_log_level>(4)),
               ANIRA_ERROR_INVALID_ARGUMENT);
@@ -1317,9 +1324,13 @@ TEST(AbiEnums, TheContractRefusesANegativeValue) {
 TEST(AbiEnums, TheContextConfigRefusesANegativeValue) {
     const Config c;
     for (const int value : k_negative) {
-        EXPECT_EQ(
-            anira_context_config_set_threads(c.m_config, 2, bad_enum<anira_wait_strategy>(value)),
-            ANIRA_ERROR_INVALID_ARGUMENT)
+        EXPECT_EQ(anira_context_config_set_realtime_idle_wait(c.m_config,
+                                                              bad_enum<anira_wait_strategy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
+            << value;
+        EXPECT_EQ(anira_context_config_set_normal_idle_wait(c.m_config,
+                                                            bad_enum<anira_wait_strategy>(value)),
+                  ANIRA_ERROR_INVALID_ARGUMENT)
             << value;
         EXPECT_EQ(anira_context_config_set_log_level(c.m_config, bad_enum<anira_log_level>(value)),
                   ANIRA_ERROR_INVALID_ARGUMENT)

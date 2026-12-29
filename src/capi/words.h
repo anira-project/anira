@@ -42,6 +42,19 @@ inline constexpr std::array<std::pair<const char*, anira_provider>, 7> k_provide
     {"xnnpack", ANIRA_PROVIDER_XNNPACK},
 }};
 
+/// The levels of a thread group's OS policy: the "priority" word of a context file's
+/// "realtime_thread_policy" and "normal_thread_policy" (ANIRA_THREAD_PRIORITY_AUTO is the key
+/// left out) and every message that names a level.
+inline constexpr std::array<std::pair<const char*, anira_thread_priority>, 6>
+    k_thread_priority_words{{
+        {"background", ANIRA_THREAD_PRIORITY_BACKGROUND},
+        {"low", ANIRA_THREAD_PRIORITY_LOW},
+        {"normal", ANIRA_THREAD_PRIORITY_NORMAL},
+        {"high", ANIRA_THREAD_PRIORITY_HIGH},
+        {"very_high", ANIRA_THREAD_PRIORITY_VERY_HIGH},
+        {"realtime", ANIRA_THREAD_PRIORITY_REALTIME},
+    }};
+
 /// The provider a word spells; nothing for a word the enum does not name (a custom provider).
 inline std::optional<anira_provider> provider_of_word(std::string_view word) noexcept {
     for (const auto& [name, value] : k_provider_words) {

@@ -208,18 +208,18 @@ four inferences; under an explicit budget the timings are only reported.
   reproducible one. A model too slow for the stream is not refused: the session is sized for one
   host block's burst, the stream misses blocks under the miss policy, and the plan's real-time
   verdict says so (:ref:`usage-plan-report`).
-- The pass needs an inference thread in its loop, unless the handler runs inline (its pass runs
-  on the preparing thread, :ref:`usage-execution`): a context without a pool needs a host thread in
-  ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()`` first), else
-  ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10 s (a hang
-  guard). An inference of the pass that fails fails the prepare with ``ANIRA_ERROR_ENGINE`` naming
-  the plan. anira's prepare never answers ``ANIRA_ERROR_DEADLINE`` (an Async job's error,
-  :ref:`usage-async`) for a slow model. Apart from the pass, every executor of a built-in engine
-  warms up over its own scratch when it is made (at load, or at an exclusive handler's prepare): one
-  inference at the template's extents (two for LibTorch, whose graph executor profiles a method's
-  first call and optimises at its second), and one more at the smallest extents for a model whose
-  calls vary in length, which also checks at load that the model runs them (a static export fails
-  the load there).
+- The pass needs an inference thread in its loop, unless the handler runs inline (its pass runs on
+  the preparing thread, :ref:`usage-execution`): a context without inference threads of its own
+  needs a host thread in ``anira_inference_thread_run_loop`` (on the web, ``await context.ready()``
+  first), else ``ANIRA_ERROR_INVALID_STATE``, as for an inference of the pass not complete within 10
+  s (a hang guard). An inference of the pass that fails fails the prepare with
+  ``ANIRA_ERROR_ENGINE`` naming the plan. anira's prepare never answers ``ANIRA_ERROR_DEADLINE`` (an
+  Async job's error, :ref:`usage-async`) for a slow model. Apart from the pass, every executor of a
+  built-in engine warms up over its own scratch when it is made (at load, or at an exclusive
+  handler's prepare): one inference at the template's extents (two for LibTorch, whose graph
+  executor profiles a method's first call and optimises at its second), and one more at the smallest
+  extents for a model whose calls vary in length, which also checks at load that the model runs them
+  (a static export fails the load there).
 
 **The model's figure.** The inference time belongs to the model: the core keeps what every pass
 measured, under either budget kind, keyed like its pool of loaded models (the engine, the provider
@@ -295,11 +295,12 @@ real-time safety, a handler that says nothing runs worker.
 
 What inline needs and changes:
 
-- **No inference thread.** A context without a pool streams an inline handler; its prepare runs
-  the warm-up pass on the thread that calls ``prepare``, on the handler's own executor, the
-  processor's hooks included, and that figure stands in for the driver thread's. A prepare of
-  inline handlers alone starts no inference thread. The ``_wait`` twins of an inline handler wait for
-  nothing: they deliver the call's block at once, with or without an inference thread.
+- **No inference thread.** A context without inference threads of its own streams an inline handler;
+  its prepare runs the warm-up pass on the thread that calls ``prepare``, on the handler's own
+  executor, the processor's hooks included, and that figure stands in for the driver thread's. A
+  prepare of inline handlers alone starts no inference thread. The ``_wait`` twins of an inline
+  handler wait for nothing: they deliver the call's block at once, with or without an inference
+  thread.
 - **The promises.** The processor's ``before_inference`` and ``after_inference`` run on the driver
   thread, so a filled one needs its bit in ``realtime_phases`` (``ANIRA_ERROR_CONFIG`` naming the
   phase otherwise). The engine runs on the host's thread: one that does not set
@@ -356,19 +357,19 @@ driver thread and the inference threads:
   the first is offered to the inference threads, in the queue's order behind other handlers' jobs
   (no precedence), and the driver thread claims the call's chunks in order and runs each one no
   inference thread has taken on the handler's own executor. An inference thread takes an offered
-  chunk only if it can start at once: a shared slot of the plan's model is free and no job waits
-  for one; otherwise it leaves the chunk to the driver thread. With every inference thread busy, a
-  call is inline's work, and the driver thread runs all of it without a look at the clock: a
-  model that fits the host's callback only with the inference threads' help then overruns it, as a
-  forced inline handler of that model would (the price of a busy pool; nothing caps the call at the
-  driver ratio's share).
+  chunk only if it can start at once: a shared slot of the plan's model is free and no job waits for
+  one; otherwise it leaves the chunk to the driver thread. With every inference thread busy, a call
+  is inline's work, and the driver thread runs all of it without a look at the clock: a model that
+  fits the host's callback only with the inference threads' help then overruns it, as a forced
+  inline handler of that model would (the price of busy inference threads; nothing caps the call at
+  the driver ratio's share).
 - **The pooled model.** The plan runs on the model's ordinary load, a worker handler's, with its
   shared slots, and the engine builds one executor of its own beside them for the driver thread
   (``ANIRA_PREPARE_OWN_EXECUTOR``): a worker and a hybrid handler of one stateless model load
   it once. The engine's calls on its own executor and on the shared slots of one handler run at once
   (:ref:`engines-flags`).
 - **The latency** is sized as a worker's (:doc:`../latency`) from the plan's figure, with the
-  driver thread as one more parallel inference, ``k = 1 + min(shared slots, pool threads)``
+  driver thread as one more parallel inference, ``k = 1 + min(shared slots, inference threads)``
   (``rt_parallel``), and the driver ratio as its wait share (0.5 when left to the execution). Each
   inference counts the figure, and a call once an idle inference thread's worst pickup, as a
   worker's does (:ref:`usage-pickup-margin`): the backoff schedule's longest sleep (0.1 ms; on

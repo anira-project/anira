@@ -68,11 +68,11 @@
  * once with Tensor::from_host_planar), the forms return the C status (the multi forms write one
  * delivered count per output slot), the latency vector is get_latencies(), the C entry's name,
  * the 2.x survivors (the static thread count, a member drain_log) are the free functions
- * num_inference_threads() and drain_log(), and set_variant / set_backend take the variant's index
- * and a PlanQuery::Backend and return the C status: each moves one axis of the selection and
- * keeps the other, where set_plan sets both by a plan's index of the PlanReport. add_variant and
- * remove_variant, which change the variants of a handler while its stream plays, throw like
- * prepare (add_variant returns the new variant's index).
+ * num_realtime_threads(), num_normal_threads() and drain_log(), and set_variant / set_backend take
+ * the variant's index and a PlanQuery::Backend and return the C status: each moves one axis of the
+ * selection and keeps the other, where set_plan sets both by a plan's index of the PlanReport.
+ * add_variant and remove_variant, which change the variants of a handler while its stream plays,
+ * throw like prepare (add_variant returns the new variant's index).
  *
  * Requirements: C++20 with exceptions; std::filesystem, which on Apple platforms means a
  * deployment target of macOS 10.15 / iOS 13 or later.
@@ -187,14 +187,6 @@ struct ProviderRef {
 // NOLINTEND(readability-identifier-naming)
 
 namespace detail {
-
-/// The platform's default wait strategy of the inference threads, anira_context_config_create's:
-/// ANIRA_WAIT_BLOCKING natively, ANIRA_WAIT_SPIN_BACKOFF on WebAssembly.
-#if defined(__EMSCRIPTEN__)
-inline constexpr anira_wait_strategy k_default_wait = ANIRA_WAIT_SPIN_BACKOFF;
-#else
-inline constexpr anira_wait_strategy k_default_wait = ANIRA_WAIT_BLOCKING;
-#endif
 
 /// ANIRA_FAILED / ANIRA_SUCCEEDED without the C macros (no C-style cast in the wrapper).
 constexpr bool failed(anira_status status) noexcept {
@@ -1035,8 +1027,9 @@ struct Hard {
     /// ANIRA_WAIT_SPIN_BACKOFF polling with the backoff, never past the deadline.
     /// std::nullopt, the default, leaves the platform's default: BLOCKING natively,
     /// SPIN_BACKOFF on WebAssembly, where a BLOCKING that is set resolves to SPIN_BACKOFF at
-    /// prepare with an Info record. The inference threads' wait for work is the context's
-    /// (ContextConfig::threads). ContractHandle::hard() reads the stored strategy back.
+    /// prepare with an Info record. The inference threads' wait for work is their thread group's
+    /// idle wait (ContextConfig::realtime_idle_wait). ContractHandle::hard() reads the stored
+    /// strategy back.
     std::optional<anira_wait_strategy> driver_wait{};
     /// The ring dtype per Streamed tensor by canonical name (anira_contract_hard_set_ring_dtype;
     /// the spec's dtype for every tensor not named): the element type of the host's samples, set
@@ -1895,8 +1888,8 @@ public:
     }
     /// As set; a model with a declared State pair runs as ANIRA_MODEL_STATEFUL anyway.
     anira_model_state state() const noexcept { return anira_model_config_state(m_config); }
-    /// As set: a count, or ANIRA_INSTANCES_AUTO (the default, the pool's thread count once a
-    /// handler is prepared).
+    /// As set: a count, or ANIRA_INSTANCES_AUTO (the default: the thread count of the group that
+    /// runs the handler's work once a handler is prepared).
     uint32_t max_instances() const noexcept { return anira_model_config_max_instances(m_config); }
     /// The anchor's canonical name as set; empty for the default.
     std::string_view anchor() const noexcept {
@@ -1996,9 +1989,9 @@ public:
         return *this;
     }
     /// The shared instances of a stateless model, at least 1, or ANIRA_INSTANCES_AUTO (the
-    /// default): as many as the inference pool has threads. Each is a full copy of the model in
-    /// memory; 1 keeps one. The variants of one inference stage declare the same value, unless
-    /// their handler is exclusive (Pipeline::add_inference).
+    /// default): as many as the thread group that runs the handler's work has threads. Each is a
+    /// full copy of the model in memory; 1 keeps one. The variants of one inference stage declare
+    /// the same value, unless their handler is exclusive (Pipeline::add_inference).
     ModelConfig& max_instances(uint32_t value) {
         detail::check(anira_model_config_set_max_instances(m_config, value),
                       "anira_model_config_set_max_instances");
@@ -2072,7 +2065,53 @@ private:
 // ---- context config (section 4) ------------------------------------------------------------
 
 /**
- * @brief The process: the inference thread pool, logging, the devices anira may use.
+ * @brief A thread group's OS policy (anira_thread_policy): a portable level and the Linux and
+ * Apple fields that refine it, every field AUTO by default.
+ *
+ * ContextConfig::realtime_thread_policy and normal_thread_policy take it; the Context refuses
+ * (ANIRA_ERROR_CONFIG, naming the field) a value out of its range, a field the level does not
+ * read, a realtime level not strictly above the normal level and a policy set on a group set
+ * to ANIRA_THREADS_SHARED, the same on every platform. AUTO gives the realtime threads REALTIME
+ * (SCHED_FIFO 4 on Linux, VERY_HIGH at nice -10 where refused; Apple's time-constraint policy at
+ * 7.5 ms within 15 ms) and the normal threads NORMAL. Without effect on WebAssembly.
+ */
+// NOLINTBEGIN(readability-identifier-naming) the aggregate spells anira_thread_policy's fields
+struct ThreadPolicy {
+    /// The level; ANIRA_THREAD_PRIORITY_AUTO for the group's default.
+    anira_thread_priority priority = ANIRA_THREAD_PRIORITY_AUTO;
+    /// Linux and Android, REALTIME only: the SCHED_FIFO priority, 1 to 99; 0 for the default, 4.
+    int32_t linux_fifo_priority = 0;
+    /// Linux and Android: the level's nice, -20 to 19 (REALTIME's and BACKGROUND's as their
+    /// fallback's); empty for the level's own.
+    std::optional<int32_t> linux_nice;
+    /// Apple platforms, REALTIME only: the time-constraint policy's computation (0.05 to 50 ms),
+    /// constraint (from the computation to 4294 ms) and period (0, aperiodic, to 4294 ms); 0 for
+    /// anira's values, 7.5 ms within 15 ms. An expert setting: it holds for every session the group
+    /// runs.
+    double apple_computation_ms = 0;
+    double apple_constraint_ms = 0;
+    double apple_period_ms = 0;
+    /// Apple platforms, the levels below REALTIME: the QoS relative priority, -15 to 0.
+    int32_t apple_relative_priority = 0;
+};
+// NOLINTEND(readability-identifier-naming)
+
+namespace detail {
+inline anira_thread_policy native_policy(const ThreadPolicy& policy) noexcept {
+    anira_thread_policy native = ANIRA_THREAD_POLICY_INIT;
+    native.priority = static_cast<uint32_t>(policy.priority);
+    native.linux_fifo_priority = policy.linux_fifo_priority;
+    native.linux_nice = policy.linux_nice.value_or(ANIRA_NICE_AUTO);
+    native.apple_computation_ms = policy.apple_computation_ms;
+    native.apple_constraint_ms = policy.apple_constraint_ms;
+    native.apple_period_ms = policy.apple_period_ms;
+    native.apple_relative_priority = policy.apple_relative_priority;
+    return native;
+}
+}  // namespace detail
+
+/**
+ * @brief The process: the inference thread groups, logging, the devices anira may use.
  * Move-only.
  */
 class ContextConfig {
@@ -2111,17 +2150,66 @@ public:
         return *this;
     }
 
-    /// The thread pool: ANIRA_THREADS_AUTO sizes it, 0 means the host brings its threads; `wait`
-    /// is how an idle inference thread waits for work (the driver thread's waits follow the
+    /// The realtime threads ("anira-realtime"), the thread group that runs REALTIME work, every
+    /// Hard handler's, at the real-time OS class: a count, ANIRA_THREADS_AUTO (the default: half
+    /// the hardware threads, at least one), 0 (this context asks for none: the host brings them,
+    /// InferenceThread, unless another live context asks for some) or ANIRA_THREADS_SHARED
+    /// (REALTIME work runs on the normal threads). A prepare grows the group to the largest count
+    /// among the live contexts; no running group shrinks.
+    ContextConfig& realtime_threads(uint32_t count) {
+        detail::check(anira_context_config_set_realtime_threads(m_config, count),
+                      "anira_context_config_set_realtime_threads");
+        return *this;
+    }
+    /// How an idle realtime thread waits for work (the driver thread's waits follow the
     /// contract's Hard::driver_wait), by default the platform's: ANIRA_WAIT_BLOCKING natively
     /// (the backoff schedule's immediate and paused looks, then asleep on the job queue's
     /// semaphore, which a call of the driver thread posts once while an inference thread sleeps
     /// there: a system call on the driver thread) and ANIRA_WAIT_SPIN_BACKOFF on WebAssembly.
-    /// ANIRA_WAIT_SPIN_BACKOFF keeps the driver thread free of system calls.
-    ContextConfig& threads(uint32_t num_threads,
-                           anira_wait_strategy wait = detail::k_default_wait) {
-        detail::check(anira_context_config_set_threads(m_config, num_threads, wait),
-                      "anira_context_config_set_threads");
+    /// ANIRA_WAIT_SPIN_BACKOFF keeps the driver thread free of system calls. Refused by the
+    /// Context for a realtime group set to ANIRA_THREADS_SHARED.
+    ContextConfig& realtime_idle_wait(anira_wait_strategy wait) {
+        detail::check(anira_context_config_set_realtime_idle_wait(m_config, wait),
+                      "anira_context_config_set_realtime_idle_wait");
+        return *this;
+    }
+    /// The normal threads ("anira-normal"), the thread group that runs NORMAL work (the Async
+    /// contract's background jobs) at the normal OS class: a count, ANIRA_THREADS_AUTO (the
+    /// default: half the hardware threads natively, ANIRA_THREADS_SHARED on WebAssembly), 0
+    /// (the host brings them) or ANIRA_THREADS_SHARED (NORMAL work runs on the realtime
+    /// threads). The group starts with the first handler whose work it runs, so a host of Hard
+    /// handlers never has normal threads unless the realtime group is ANIRA_THREADS_SHARED.
+    /// Both groups ANIRA_THREADS_SHARED is refused by the Context.
+    ContextConfig& normal_threads(uint32_t count) {
+        detail::check(anira_context_config_set_normal_threads(m_config, count),
+                      "anira_context_config_set_normal_threads");
+        return *this;
+    }
+    /// How an idle normal thread waits for work; the platform's default as realtime_idle_wait.
+    /// Refused by the Context for a normal group set to ANIRA_THREADS_SHARED (accepted and without
+    /// effect under ANIRA_THREADS_AUTO on WebAssembly, where that is SHARED).
+    ContextConfig& normal_idle_wait(anira_wait_strategy wait) {
+        detail::check(anira_context_config_set_normal_idle_wait(m_config, wait),
+                      "anira_context_config_set_normal_idle_wait");
+        return *this;
+    }
+    /// The realtime threads' OS policy (ThreadPolicy), by default REALTIME: SCHED_FIFO 4 on
+    /// Linux and Android (below JACK2's clients at 5; VERY_HIGH at nice -10 where the user has no
+    /// rtprio rights), Apple's time-constraint policy, Windows' TIME_CRITICAL. A host whose audio
+    /// thread is not real-time (SCHED_OTHER) keeps the realtime threads below it with a lower
+    /// level, or with realtime_threads(ANIRA_THREADS_SHARED).
+    ContextConfig& realtime_thread_policy(const ThreadPolicy& policy) {
+        const anira_thread_policy native = detail::native_policy(policy);
+        detail::check(anira_context_config_set_realtime_thread_policy(m_config, &native),
+                      "anira_context_config_set_realtime_thread_policy");
+        return *this;
+    }
+    /// The normal threads' OS policy (ThreadPolicy), by default NORMAL; its level stays below
+    /// the realtime threads'.
+    ContextConfig& normal_thread_policy(const ThreadPolicy& policy) {
+        const anira_thread_policy native = detail::native_policy(policy);
+        detail::check(anira_context_config_set_normal_thread_policy(m_config, &native),
+                      "anira_context_config_set_normal_thread_policy");
         return *this;
     }
     ContextConfig& log_level(anira_log_level level) {
@@ -2427,9 +2515,13 @@ inline uint64_t now_ns() noexcept {
 inline std::size_t drain_log() noexcept {
     return anira_drain_log();
 }
-/// anira_num_inference_threads: the size of the core's inference thread pool.
-inline uint32_t num_inference_threads() noexcept {
-    return anira_num_inference_threads();
+/// anira_num_realtime_threads: the realtime threads anira runs now (host threads uncounted).
+inline uint32_t num_realtime_threads() noexcept {
+    return anira_num_realtime_threads();
+}
+/// anira_num_normal_threads: the normal threads anira runs now (host threads uncounted).
+inline uint32_t num_normal_threads() noexcept {
+    return anira_num_normal_threads();
 }
 
 /// anira_shutdown: effective only when no Context and no handler exist in this copy, so a
@@ -2500,7 +2592,7 @@ public:
     /// after_inference_ms, with hook_source, an anira_hook_source, saying where the two come
     /// from), where its inferences run (execution, an anira_execution) and the pickup margin its
     /// latency is sized with (pickup_margin_ms: an idle inference thread's worst pickup under the
-    /// pool's wait strategy for a worker or hybrid plan, 0 for an inline one).
+    /// idle wait of the group that runs the work for a worker or hybrid plan, 0 for an inline one).
     std::vector<anira_plan_info> plans() const {
         return detail::enumerate<anira_plan_info>(
             [this](uint32_t* count, anira_plan_info* out) {
@@ -2793,9 +2885,11 @@ public:
     anira_log_level log_level() const noexcept {
         return static_cast<anira_log_level>(m_info->log_level);
     }
-    /// The size of the inference-thread pool this copy of anira runs; 0 when the context
-    /// brought its own threads or on a target without threads.
-    uint32_t num_threads() const noexcept { return m_info->num_threads; }
+    /// The realtime threads this copy of anira runs once the prepare is done; 0 when the group
+    /// is ANIRA_THREADS_SHARED, its threads are the host's, or on a target without threads.
+    uint32_t realtime_threads() const noexcept { return m_info->realtime_threads; }
+    /// The normal threads likewise: 0 until a handler whose work they run is prepared.
+    uint32_t normal_threads() const noexcept { return m_info->normal_threads; }
     /// The context of the handler whose prepare reached the registration first: its
     /// capabilities are legal to query; valid until init returns, never kept.
     const anira_context* context() const noexcept { return m_info->context; }
@@ -3062,11 +3156,11 @@ public:
     /// Called once per Pipeline::add_processor of this processor, by the first
     /// anira_handler_prepare of a handler of that pipeline, on its caller's thread ([main-thread];
     /// it may allocate), before that handler's prepare, with the facts of the core in effect (the
-    /// level, the thread count, the handler's context, whose capabilities are legal to query). What
-    /// the processor keeps for its whole registration (a lookup table, a thread of its own) is
-    /// built here, as a member of the object. It may throw, as prepare may: the status fails that
-    /// anira_handler_prepare, the registration counts as uninitialised, and the next prepare
-    /// calls init again. The base class does nothing.
+    /// level, the two thread groups' sizes, the handler's context, whose capabilities are legal to
+    /// query). What the processor keeps for its whole registration (a lookup table, a thread of its
+    /// own) is built here, as a member of the object. It may throw, as prepare may: the status
+    /// fails that anira_handler_prepare, the registration counts as uninitialised, and the next
+    /// prepare calls init again. The base class does nothing.
     virtual void init(const InitInfo& /*info*/) {}
     /// Called by anira_handler_prepare on its caller's thread after the plan report is built,
     /// once per prepare of each handler ([main-thread]; it may allocate): returns the Prepared
@@ -3648,8 +3742,8 @@ public:
     /// it (a row of the engine survives validation), under the core's lifecycle lock
     /// ([main-thread]; it may allocate and log, and may query the context's capabilities, but
     /// must not call an entry that takes that lock), before the engine's first load, with the
-    /// facts of the core in effect: the level, the thread count, the handler's context. What
-    /// the engine keeps for its whole life (a device context, a thread pool, a weights cache)
+    /// facts of the core in effect: the level, the two thread groups' sizes, the handler's context.
+    /// What the engine keeps for its whole life (a device context, a thread pool, a weights cache)
     /// is built here, as a member of the object. It may throw, as load may: the status fails
     /// that anira_handler_prepare, the C engine counts as uninitialised, and the next prepare
     /// calls init again. The base class does nothing.
@@ -4608,19 +4702,22 @@ private:
 
 /**
  * @brief An inference thread the host drives (anira_inference_thread of anira/abi/thread.h),
- * for a context configured with no pool threads (ContextConfig::threads(0)): start() runs the
- * loop on a thread of anira's, or the host calls run_loop() or execute() on a thread of its own.
- * Move-only; the destructor is anira_inference_thread_destroy, which natively stops and joins a
- * started thread first (on WebAssembly the thread must have left its loop: stop(), then wait for
- * has_exited()).
+ * for a context whose thread group brings none of its own (ContextConfig::realtime_threads(0)),
+ * serving the classes it declares (ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, or both): start()
+ * runs the loop on a thread of anira's, or the host calls run_loop() or execute() on a thread of
+ * its own. Move-only; the destructor is anira_inference_thread_destroy, which natively stops and
+ * joins a started thread first (on WebAssembly the thread must have left its loop: stop(), then
+ * wait for has_exited()).
  */
 class InferenceThread {
 public:
+    /// `classes`: ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL, or both ORed (REALTIME work first).
     /// @throws Error with the status of anira_inference_thread_create.
-    explicit InferenceThread(Context& context) {
+    InferenceThread(Context& context, uint32_t classes) {
         detail::abi_check_once();
         anira_error err{};
-        detail::check(anira_inference_thread_create(context.native(), &m_thread, &err), err);
+        detail::check(anira_inference_thread_create(context.native(), classes, &m_thread, &err),
+                      err);
     }
     ~InferenceThread() { anira_inference_thread_destroy(m_thread); }
     InferenceThread(const InferenceThread&) = delete;
@@ -4635,7 +4732,9 @@ public:
         return *this;
     }
 
-    /// anira_inference_thread_start: the loop on a real-time thread of anira's.
+    /// anira_inference_thread_start: the loop on a thread of anira's, named and scheduled as its
+    /// group's own threads ("anira-realtime" at the real-time OS class for one that serves REALTIME
+    /// work).
     /// @throws Error when the thread cannot be started.
     void start() {
         anira_error err{};

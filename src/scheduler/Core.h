@@ -98,14 +98,16 @@ struct RtLatch;
  * @par Configuration
  * The core reads the context config, the C struct behind anira_context_config_* (its body is
  * src/capi/handles.h): a 3.x context passes its own through register_context(), and a
- * handler's session passes its context's through create_session(). Of the struct only the six
- * scalars matter here — threads, wait strategy, log level, drain, drain interval and queue
- * capacity; the sink, the flags, the device blocks and the extensions are the context's business.
- * The first user's config (sanitized: see sanitize_config()) is the one in effect; every later one
- * is reconciled against it (log level: the most verbose requested level wins; wait strategy, drain
- * mode, queue capacity and interval: the first wins, with a warning; thread count: the pool only
- * shrinks, and never to zero). Decision and mutation happen in one critical section, so no session
- * can observe a configuration other than the one its pool was built with.
+ * handler's session passes its context's through create_session(). Of the struct only the
+ * scalars matter here — the two thread groups' counts and idle waits, log level, drain, drain
+ * interval and queue capacity; the sink, the flags, the device blocks and the extensions are the
+ * context's business. The first user's config (sanitized: see sanitize_config()) is the one in
+ * effect; every later one is reconciled against it (log level: the most verbose requested level
+ * wins; which thread group is SHARED, the groups' idle waits, drain mode, queue capacity and
+ * interval: the first wins, with a warning; a group's count: a prepare grows the group to the
+ * largest among the live contexts and its own, and no running group shrinks, #211). Decision and
+ * mutation happen in one critical section, so no session can observe a configuration other than
+ * the one its group was built with.
  *
  * @note One core per binary. A shared libanira is shared by everything that links it;
  *       a plugin that embeds anira statically has its own. (On GCC/Linux, two such plugins
@@ -453,23 +455,32 @@ public:
      * A live context counts like a session for the configuration in effect and for the
      * real-time log queue: the first user's configuration (context, handler or session) is
      * the one in effect, every later one is reconciled against it (log level most verbose
-     * wins; wait strategy, drain mode, queue capacity and interval first win with a
-     * warning; the thread count only shrinks and never to zero), the log queue and, under
-     * ANIRA_LOG_DRAIN_THREAD, the drain thread exist while any user does. The inference
-     * thread pool is still built by the first session and torn down with the last one.
+     * wins; which thread group is SHARED, the groups' idle waits, drain mode, queue capacity
+     * and interval first win with a warning), the log queue and, under
+     * ANIRA_LOG_DRAIN_THREAD, the drain thread exist while any user does. The context's two
+     * thread counts join the ones a later prepare grows a group to while it lives
+     * (group_target_locked). A thread group still starts at the first session that runs on it
+     * and stops with the last one (on WebAssembly the group that runs REALTIME work starts
+     * here and lives while a context does).
      *
      * @param context_config The context's configuration, the C struct itself (its
-     * extensions were already walked by anira_context_create; the core reads the six
-     * scalars)
+     * extensions were already walked by anira_context_create; the core reads the scalars)
+     * @return The context's two counts as the core holds them, what unregister_context() takes
+     * back (a count resolved again later could differ: ANIRA_THREADS_AUTO follows the online CPU
+     * count)
      * @throws std::runtime_error when the drain thread cannot be started
      */
-    static void register_context(const anira_context_config& context_config);
+    static scheduler::GroupSizes register_context(const anira_context_config& context_config);
 
     /**
      * @brief Unregisters a context; when it was the last user of the core the drain
      * thread is stopped and the queue flushed through the sinks on the calling thread.
+     * Its thread counts leave the ones a later prepare grows a group to; no running group
+     * shrinks.
+     *
+     * @param counts What register_context() returned for the context
      */
-    static void unregister_context();
+    static void unregister_context(const scheduler::GroupSizes& counts);
 
     /// Number of registered contexts (0 without a core).
     static unsigned int get_num_contexts();
@@ -497,34 +508,65 @@ public:
     static unsigned int get_num_handlers();
 
     /**
-     * @brief Size of the inference thread pool right now (0 without a core, before the
-     * first prepared session and for a configuration that brings its own threads);
-     * what anira_num_inference_threads reports.
+     * @brief The threads of a thread group right now (0 without a core, before the first
+     * prepared session that runs on it, and for a group whose threads are the host's or
+     * SHARED); what anira_num_realtime_threads and anira_num_normal_threads report.
      */
-    static size_t get_thread_pool_size();
+    static size_t get_group_size(scheduler::ThreadGroup group);
 
     /**
-     * @brief The size the inference thread pool will have once a session under this
-     * context configuration is registered
+     * @brief The sizes the two thread groups will have once a session under this context
+     * configuration is registered
      *
      * What the init record of a registration names for a session that does not exist yet
-     * (the processor's init runs before the session's models load): the pool in effect, clamped
-     * by the configuration's thread count, or the configuration's count when no user has a
-     * pool yet; 0 for a configuration that brings its own threads. Takes the lifecycle lock.
+     * (the processor's init runs before the session's models load): the group that runs the
+     * session's work (REALTIME work: the realtime threads, or the normal threads under a
+     * realtime SHARED) grown to the largest count among the live contexts and this one's, the
+     * other as it is; 0 for a group whose threads are the host's or SHARED. Takes the lifecycle
+     * lock.
      *
      * @param context_config The context's configuration, the C struct itself
-     * @return The pool's prospective size
+     * @return The groups' prospective sizes
      */
-    static size_t prospective_thread_pool_size(const anira_context_config& context_config);
+    static scheduler::GroupSizes prospective_group_sizes(
+        const anira_context_config& context_config);
+
+    /**
+     * @brief The threads of the group that will run a session's REALTIME work once a session
+     * under this context configuration is registered: of prospective_group_sizes(), the realtime
+     * threads, or the normal threads under a realtime SHARED; 0 when they are the host's. What
+     * a prepare asks to know whether anira runs inference threads for the handler. Takes the
+     * lifecycle lock.
+     */
+    static size_t prospective_realtime_work_threads(const anira_context_config& context_config);
 
     /**
      * @brief The thread count ANIRA_THREADS_AUTO stands for: half the hardware threads, at
      * least one
      *
-     * What sanitize_config() resolves the count of a configuration to, and what an engine's
-     * query reads for a context that leaves the count to anira.
+     * What sanitize_config() resolves a group's ANIRA_THREADS_AUTO to (the normal threads'
+     * on WebAssembly is SHARED), and what an engine's query reads for a context that leaves the
+     * count to anira.
      */
     static unsigned int default_num_threads() noexcept;
+
+    /**
+     * @brief A thread group's count as a context config sets it, ANIRA_THREADS_AUTO resolved: the
+     * realtime threads default_num_threads(); the normal threads the same natively and
+     * ANIRA_THREADS_SHARED on WebAssembly, where a Wasm Worker has no OS class to tell the groups
+     * apart. A count, 0 or ANIRA_THREADS_SHARED: what sanitize_config() stores and the refusal of
+     * both groups SHARED (capi::thread_groups_refusal) checks.
+     */
+    static uint32_t resolved_count(const anira_context_config& config,
+                                   scheduler::ThreadGroup group) noexcept;
+
+    /**
+     * @brief The threads a context config's count of `group` starts: resolved_count(), 0 for
+     * ANIRA_THREADS_SHARED (and for 0, the host's threads). What the live contexts' counts hold
+     * and what an engine's query reads for the count the context asks for.
+     */
+    static uint32_t threads_started(const anira_context_config& config,
+                                    scheduler::ThreadGroup group) noexcept;
 
     /**
      * @brief Prepares a session for the Hard contract it reads
@@ -1027,18 +1069,30 @@ public:
      * the unload hook joins only the core's own pool (it waits for an inference in flight
      * on such a thread too, and aborts with a message when one is still running).
      *
-     * This is purely additive: the auto-managed thread pool sized via the configuration's
-     * thread count (anira_context_config_set_threads) continues to work unchanged. Users who want
-     * full control over threading typically configure 0 threads so that no auto-pool threads exist,
-     * then create and manage threads themselves via this factory.
+     * This is purely additive: the thread groups sized via the configuration's counts
+     * (anira_context_config_set_realtime_threads, anira_context_config_set_normal_threads)
+     * continue to work unchanged. Users who want full control over threading typically
+     * configure a group's count to 0 so that anira starts none of its threads (unless another
+     * live context asks for some: a group grows to the largest count among them), then create
+     * and manage threads themselves via this factory.
+     *
+     * The thread is of the group of its classes, whose name and OS class it takes at start():
+     * the realtime group's ("anira-realtime", the real-time OS class) for one that serves
+     * REALTIME work, alone or with NORMAL, the normal group's for NORMAL alone. It takes the
+     * work of its classes, and of a SHARED group's class beside the other's (the core's groups
+     * as they are now): a NORMAL thread under a realtime SHARED takes REALTIME work. It waits by
+     * the idle wait of the group that runs its group's work: its own group's, or the other's
+     * when its own is SHARED.
      *
      * The returned thread references the global inference queue, which lives in the
      * immortal core — so the thread remains valid even after all sessions have
      * been released.
      *
+     * @param classes ANIRA_THREAD_REALTIME, ANIRA_THREAD_NORMAL or both, nothing else (the C
+     *        entry checks)
      * @return Unique pointer to a new user-owned InferenceThread.
      */
-    static std::unique_ptr<scheduler::InferenceThread> make_inference_thread();
+    static std::unique_ptr<scheduler::InferenceThread> make_inference_thread(uint32_t classes);
 
     /**
      * @brief Number of inference threads currently active in the process.
@@ -1106,11 +1160,12 @@ private:
     /**
      * @brief Coerces a requested configuration to what this platform can honor
      *
-     * Resolves ANIRA_THREADS_AUTO to default_num_threads(). WebAssembly: the queue has no
-     * semaphore and no drain thread exists, so ANIRA_WAIT_BLOCKING becomes
-     * ANIRA_WAIT_SPIN_BACKOFF (an idle Wasm Worker parks on the wake word all the same) and
-     * ANIRA_LOG_DRAIN_THREAD becomes ANIRA_LOG_DRAIN_MANUAL, each with a warning; the pool's
-     * threads are Wasm Workers. Native: only the AUTO resolution.
+     * Resolves each thread group's ANIRA_THREADS_AUTO (default_num_threads(); the normal
+     * group's is SHARED on WebAssembly) and fills an idle wait left unset with the platform's
+     * default. WebAssembly: the queue has no semaphore and no drain thread exists, so an
+     * ANIRA_WAIT_BLOCKING idle wait becomes ANIRA_WAIT_SPIN_BACKOFF (an idle Wasm Worker parks
+     * on the wake word all the same) and ANIRA_LOG_DRAIN_THREAD becomes ANIRA_LOG_DRAIN_MANUAL,
+     * each with a warning; the groups' threads are Wasm Workers. Native: only the resolutions.
      *
      * @param context_config Configuration as requested by a session or a context
      * @return Configuration to apply
@@ -1163,20 +1218,65 @@ private:
      *
      * Called with the lifecycle lock held. No user: the configuration becomes the one in
      * effect. Otherwise it is compared with the one in effect — log level (most verbose
-     * wins), wait strategy (first wins), drain mode, queue capacity and interval (first
-     * win) and thread count (the pool only shrinks, and never to zero) — and every
-     * mismatch is reported. Then the log queue and the drain thread are made to exist,
-     * and for the first session of a generation the inference thread pool is built from
-     * the configuration in effect (threads are created but not started).
+     * wins), which thread group is SHARED and the groups' idle waits (first win), drain mode,
+     * queue capacity and interval (first win) — and every mismatch is reported. Then the log
+     * queue and the drain thread are made to exist, and for a session the thread group that
+     * runs its work grows to group_target_locked() (threads are created but not started; none
+     * is ever stopped here).
      *
      * @param state The core's state
      * @param context_config Sanitized configuration of the session or context
-     * @param builds_pool True for a session (the pool exists while sessions do), false
+     * @param grows_group True for a session (a group exists while sessions on it do), false
      *        for a context
      */
     static void apply_or_compare_config_locked(State& state,
                                                const anira_context_config& context_config,
-                                               bool builds_pool);
+                                               bool grows_group);
+
+    /// The configuration whose groups' shape (which one is SHARED) and idle waits are in
+    /// effect: the core's while it has a user, else `context_config`, the first user's to be.
+    /// Called with the lifecycle lock held; the pointer is valid while the lock is held and
+    /// `context_config` lives.
+    static const anira_context_config* shape_locked(const State& state,
+                                                    const anira_context_config* context_config);
+
+    /// Whether something keeps the thread groups' threads: a session (natively), or a session
+    /// or a context (WebAssembly, register_context). Called with the lifecycle lock held.
+    static bool groups_in_use_locked(const State& state);
+
+    /**
+     * @brief The count a prepare grows a thread group to: the largest among the live contexts'
+     * (State::m_context_counts) and the preparing session's own; 0 for a group the core's shape
+     * sets SHARED. Called with the lifecycle lock held.
+     *
+     * @param context_config Sanitized configuration of the session being prepared
+     */
+    static uint32_t group_target_locked(const State& state,
+                                        const anira_context_config& context_config,
+                                        scheduler::ThreadGroup group);
+
+    /**
+     * @brief The sizes the two thread groups will have once the given configuration has been
+     * applied
+     *
+     * Side-effect free; used by create_session() to clamp a session's instance count before the
+     * group grows (at registration, the last step) and to fill an engine's init record: the
+     * group that runs the session's work grown to group_target_locked(), the other as it is.
+     * Called with the lifecycle lock held.
+     *
+     * @param context_config Sanitized configuration of the session being created
+     */
+    static scheduler::GroupSizes prospective_group_sizes_locked(
+        const State& state,
+        const anira_context_config& context_config);
+
+    /**
+     * @brief Grows a thread group to `count` threads, never shrinks it
+     *
+     * Called with the lifecycle lock held. Creates (unstarted) threads of the group, with its
+     * idle wait and the work classes the core's shape gives it (prepare_session() starts them).
+     */
+    static void grow_group_locked(State& state, scheduler::ThreadGroup group, size_t count);
 
     /**
      * @brief Adds a fully constructed session to the registry
@@ -1223,40 +1323,16 @@ private:
     static void unregister_user(State& state, unsigned int& counter);
 
     /**
-     * @brief Size the pool will have once the given configuration has been applied
-     *
-     * Side-effect free; used by create_session() to clamp a session's parallel-processor
-     * count before the pool exists (it is built at registration, the last step).
-     *
-     * @param state The core's state
-     * @param context_config Sanitized configuration of the session being created
-     * @return Number of pool threads after apply_or_compare_config_locked()
-     */
-    static size_t prospective_pool_size_locked(const State& state,
-                                               const anira_context_config& context_config);
-
-    /**
-     * @brief Resizes the inference thread pool
-     *
-     * Called with the lifecycle lock held. Creates (unstarted) threads to grow, or stops
-     * and joins threads to shrink.
-     *
-     * @param state The core's state
-     * @param new_num_threads New number of threads for the inference thread pool
-     */
-    static void resize_pool_locked(State& state, unsigned int new_num_threads);
-
-    /**
-     * @brief Starts every pool thread that is not running yet
+     * @brief Starts every thread of the two groups that is not running yet
      *
      * Called with the lifecycle lock held, from prepare_session(). Natively it returns only
-     * once every pool thread is inside its run_loop() (InferenceThread::is_in_loop()), so a
+     * once every such thread is inside its run_loop() (InferenceThread::is_in_loop()), so a
      * wait on the session's completion primitive finds a thread able to signal it from the
      * first call after prepare on; on WebAssembly the Worker enters its loop asynchronously.
      *
      * @param state The core's state
      */
-    static void start_thread_pool_locked(State& state);
+    static void start_groups_locked(State& state);
 
     /**
      * @brief Performs preprocessing for a session
@@ -1520,9 +1596,9 @@ private:
      *
      * @param state The core's state
      * @param request The plan's request (its model's log level is the one in effect)
-     * @param pool_size The size the inference-thread pool will have once this session's
-     * configuration is applied (0: the caller brings its own threads), what the init record
-     * of a registered engine names
+     * @param group_sizes The sizes the two thread groups will have once this session's
+     * configuration is applied (0 for a group whose threads are the host's or SHARED), what the
+     * init record of an engine names
      * @param slot The plan's slot: its m_loaded is set to the loaded model, its m_waiting to
      * the pool entry's wait list; nothing is set on a throw
      * @throws anira::StatusError what the engine's init and load throw (MODEL_LOAD,
@@ -1531,7 +1607,7 @@ private:
      */
     static void acquire_loaded_locked(State& state,
                                       const engine::PlanRequest& request,
-                                      size_t pool_size,
+                                      const scheduler::GroupSizes& group_sizes,
                                       SessionElement::PlanSlot& slot);
 
     /**
