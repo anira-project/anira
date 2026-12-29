@@ -26,13 +26,6 @@
 // Static row of a block that became a miss (as every missed block's in its transcript) and the
 // fill of a later HOLD_LAST miss (it repeats the last block delivered, an earlier one now). The
 // commit that recorded them lists every changed call with how late its samples were.
-//
-// Recorded again once, with Fares' authorisation (2026-12-29), when the Hard latency came to cover
-// every sequence of a range's blocks under a burst host (#330, #228): k_manager_waiting_stems
-// alone, whose contract (blocks of 1 to 8 at a driver ratio of 0.5) reports 15 samples where every
-// block held from call to call needed 8 (a period of eight 1-sample calls needs a hop its first
-// call completed, before the 0.88-sample inference ends). Its latency, its structs (2 to 4), its
-// receive capacity (24 to 47) and its outputs (7 samples later) changed, nothing else.
 
 //
 // Recorded again with Fares' authorisation (2026-11-05) for #235: a non-streamed output no longer
@@ -43,6 +36,15 @@
 // Their prepare line says latency=[15,0] and recv_capacity=[47,0] (16 and 48 before), every
 // receive ring holds one sample less, and every output sample arrives one position earlier;
 // every call's outcome is the recording of the previous file.
+//
+// Recorded again once, with Fares' authorisation (2026-12-29), when the Hard latency came to cover
+// every sequence of a range's blocks under a burst host (#330, #228): k_manager_waiting_stems
+// alone, whose contract (blocks of 1 to 8 at a driver ratio of 0.5) reports 15 samples where every
+// block held from call to call needed 8 (a period of eight 1-sample calls needs a hop its first
+// call completed, before the 0.88-sample inference ends). Its latency, its structs (2 to 4), its
+// receive capacity (24 to 47) and every receive ring level (7 higher) changed, the outputs of
+// calls #2 to #9 come 7 samples later, and call #10 (a pop of 3 samples without input) is
+// delivered from the 7 samples more where it missed; nothing else.
 //
 // Reading a transcript. The first line is what prepare left: the latencies, the ring
 // capacities, the inference structs, the samples waiting per channel in every send and receive
