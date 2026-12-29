@@ -55,8 +55,8 @@ install(FILES "${ANIRA_GENERATED_INCLUDE_DIR}/anira/abi/build_info.h"
     COMPONENT dev
 )
 
-# install the target and create export-set: libanira alone (tanh-lib, the queue and the JSON
-# library are inside it or header-only, and private).
+# install the target and create export-set: libanira alone (tanh-lib and the JSON library are
+# inside it or header-only, and private).
 # GNUInstallDirs layout: shared libraries into the libdir; on Windows the DLL is a
 # RUNTIME artifact and goes to the bindir next to the executables (where the loader
 # looks), the import library into the libdir. The engine DLLs (below) follow the same
