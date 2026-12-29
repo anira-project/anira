@@ -1,8 +1,10 @@
-// The run list (src/scheduler/RunList.h, #337), white-box: a session's ring (scheduler::Actor),
-// the pick's order (priority, then deadline, then in turn), its hold of a session whose chunks run
-// one at a time, its claim of an instance before a chunk, the look a release owes, the units, and
-// the protocol under several picking threads and pushing threads at once.
+// The run list (src/scheduler/RunList.h, #337), white-box: the pick's order (priority, then
+// deadline, then in turn), its hold of a session whose chunks run one at a time, its claim of an
+// instance before a chunk, the look a release owes, what a pick gives back, the reader slots and
+// their sections, the units, a thread's own unit and the wake behind its loop, and the protocol
+// under several picking threads and pushing threads at once. The ring itself: test_Actor.cpp.
 
+#include <anira/abi/enums.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -15,192 +17,24 @@
 #include <thread>
 #include <vector>
 
-#include "capi/handles.h"
-#include "capi/port.h"
-#include "capi/processor.h"
-#include "capi/validate.h"
-#include "engines/Adapter.h"
+#include "run_list_support.h"
 #include "scheduler/Actor.h"
-#include "scheduler/ChunkStorage.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
 
 using anira::SessionElement;
-using anira::scheduler::Actor;
 using anira::scheduler::ChunkRef;
 using anira::scheduler::RunList;
 using anira::scheduler::Taken;
-
-/// A loaded model of shared slots and no engine: what a pick claims an instance of.
-class SlotsOnly final : public anira::engine::Loaded {
-private:
-    void do_load(const anira::engine::Model& model) override { static_cast<void>(model); }
-    std::unique_ptr<anira::engine::Prepared> do_prepare(
-        const anira::engine::PrepareRequest& request) override {
-        static_cast<void>(request);
-        return nullptr;
-    }
-};
-
-/// A loaded model of `instances` shared slots.
-std::unique_ptr<SlotsOnly> slots_only(uint32_t instances) {
-    auto loaded = std::make_unique<SlotsOnly>();
-    anira::engine::Model model;
-    model.m_instances = instances;
-    loaded->load(model);
-    return loaded;
-}
-
-/// A session of no tensors, no processor and no engine with `chunks` chunks of no tensors and a
-/// ring of as many, at `priority`: what a pick reads.
-class StandIn {
-public:
-    StandIn(int32_t priority, uint32_t chunks, bool one_at_a_time = false)
-        : m_session(std::make_shared<SessionElement>(0,
-                                                     nullptr,
-                                                     m_runner,
-                                                     std::vector<size_t>{},
-                                                     m_derived,
-                                                     &m_hard,
-                                                     1)) {
-        for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
-            m_session->m_struct_pool.push_back(std::make_shared<SessionElement::ThreadSafeStruct>(
-                std::vector<anira::capi::DerivedSpec>{},
-                std::vector<anira::capi::DerivedSpec>{},
-                std::vector<bool>{},
-                std::vector<bool>{},
-                anira::host_chunk_storage(),
-                64));
-        }
-        m_session->m_priority = priority;
-        m_session->m_actor.prepare(chunks, priority, one_at_a_time);
-    }
-
-    SessionElement& session() const { return *m_session; }
-    Actor& actor() const { return m_session->m_actor; }
-    int active() const { return m_session->m_active_inferences->load(); }
-
-    /// A chunk reference onto the ring, as the driver thread pushes one.
-    bool push(uint32_t entry, int64_t deadline_ns, anira::engine::Loaded* model = nullptr) const {
-        return actor().push(
-            ChunkRef{.m_entry = entry, .m_model = model, .m_deadline_ns = deadline_ns});
-    }
-
-private:
-    anira::capi::Ports m_inputs{0};
-    anira::capi::Ports m_outputs{0};
-    anira::capi::ProcessorRunner m_runner{nullptr, m_inputs, m_outputs};
-    anira::capi::Derived m_derived;
-    anira::capi::HardContract m_hard;
-    std::shared_ptr<SessionElement> m_session;
-};
-
-/// What InferenceThread::run_taken gives back behind a chunk it ran, without the run: the
-/// instance, the hold, the in-flight count.
-void give_back(const Taken& taken) {
-    if (taken.m_model != nullptr) { taken.m_model->release(taken.m_instance); }
-    if (taken.m_held) { taken.m_session->m_actor.let_go(); }
-    taken.m_session->m_active_inferences->fetch_sub(1);
-}
+using anira_test::give_back;
+using anira_test::slots_only;
+using anira_test::SlotsOnly;
+using anira_test::StandIn;
 
 }  // namespace
-
-// ---- the ring ---------------------------------------------------------------------------------
-
-// A ring holds as many references as it was prepared for and refuses one more; they come out in
-// the order they went in, each with what it carried; a pop names the head its peek read, so a pop
-// of a head another pop already took fails.
-TEST(RunListActor, TheRingIsBoundedAndFirstInFirstOut) {
-    auto model = slots_only(1);
-    Actor actor;
-    actor.prepare(3, 70, false);
-    EXPECT_EQ(actor.capacity(), 3U);
-    EXPECT_EQ(actor.priority(), 70);
-    EXPECT_FALSE(actor.one_at_a_time());
-    EXPECT_TRUE(actor.empty());
-    for (uint32_t entry = 0; entry < 3; ++entry) {
-        EXPECT_TRUE(actor.push(ChunkRef{.m_entry = entry,
-                                        .m_offer = ChunkRef::k_offer | (entry + 5),
-                                        .m_model = model.get(),
-                                        .m_deadline_ns = int64_t{100} + entry}));
-    }
-    EXPECT_FALSE(actor.push(ChunkRef{.m_entry = 9})) << "a full ring refuses";
-    EXPECT_EQ(actor.size(), 3U);
-    for (uint32_t entry = 0; entry < 3; ++entry) {
-        uint64_t head = 0;
-        ChunkRef ref;
-        ASSERT_TRUE(actor.peek(head, ref));
-        EXPECT_EQ(ref.m_entry, entry);
-        EXPECT_TRUE(ref.offer());
-        EXPECT_EQ(ref.sequence(), entry + 5);
-        EXPECT_EQ(ref.m_model, model.get());
-        EXPECT_EQ(ref.m_deadline_ns, int64_t{100} + entry);
-        EXPECT_TRUE(actor.pop(head));
-        EXPECT_FALSE(actor.pop(head)) << "the head moved on";
-    }
-    EXPECT_TRUE(actor.empty());
-    uint64_t head = 0;
-    ChunkRef ref;
-    EXPECT_FALSE(actor.peek(head, ref));
-    EXPECT_TRUE(actor.push(ChunkRef{.m_entry = 4})) << "room again, past the wrap";
-}
-
-// A ring prepared for no chunk holds one; a prepare starts every index over and lets go.
-TEST(RunListActor, APrepareStartsOver) {
-    Actor actor;
-    actor.prepare(0, 80, true);
-    EXPECT_EQ(actor.capacity(), 1U);
-    EXPECT_TRUE(actor.push(ChunkRef{}));
-    EXPECT_TRUE(actor.try_hold());
-    EXPECT_FALSE(actor.try_hold()) << "one holder";
-    EXPECT_TRUE(actor.held());
-    actor.prepare(2, 90, false);
-    EXPECT_TRUE(actor.empty());
-    EXPECT_FALSE(actor.held());
-    EXPECT_EQ(actor.priority(), 90);
-}
-
-// One pushing thread, several popping: every reference comes out exactly once, and a popping
-// thread sees them in the order they went in.
-TEST(RunListActor, EveryReferenceIsPoppedOnceUnderSeveralPoppers) {
-    constexpr uint32_t k_count = 200000;
-    constexpr size_t k_poppers = 4;
-    Actor actor;
-    actor.prepare(64, 80, false);
-    std::vector<std::atomic<uint32_t>> seen(k_count);
-    std::atomic<uint32_t> popped{0};
-    std::vector<std::thread> poppers;
-    poppers.reserve(k_poppers);
-    std::atomic<bool> out_of_order{false};
-    for (size_t p = 0; p < k_poppers; ++p) {
-        poppers.emplace_back([&] {
-            int64_t last = -1;
-            while (popped.load(std::memory_order::relaxed) < k_count) {
-                uint64_t head = 0;
-                ChunkRef ref;
-                if (!actor.peek(head, ref)) { continue; }
-                if (!actor.pop(head)) { continue; }
-                if (ref.m_deadline_ns <= last) { out_of_order.store(true); }
-                last = ref.m_deadline_ns;
-                seen[static_cast<size_t>(ref.m_deadline_ns)].fetch_add(1,
-                                                                       std::memory_order::relaxed);
-                popped.fetch_add(1, std::memory_order::relaxed);
-            }
-        });
-    }
-    for (uint32_t i = 0; i < k_count; ++i) {
-        while (!actor.push(ChunkRef{.m_entry = i % 64, .m_deadline_ns = i})) {
-            std::this_thread::yield();
-        }
-    }
-    for (std::thread& popper : poppers) { popper.join(); }
-    EXPECT_FALSE(out_of_order.load());
-    EXPECT_TRUE(std::ranges::all_of(seen, [](const std::atomic<uint32_t>& count) {
-        return count.load() == 1;
-    })) << "a reference lost or taken twice";
-}
 
 // ---- the pick ---------------------------------------------------------------------------------
 
@@ -380,6 +214,145 @@ TEST(RunList, ARemovedSessionIsNotPicked) {
     EXPECT_EQ(a.active(), 0);
 }
 
+// A chunk whose model has no free instance is passed over by the scan, however many such models
+// there are: seventeen sessions of a higher priority, each on a model of one instance held
+// elsewhere, and the chunk of a session without a model behind them is taken.
+TEST(RunList, EveryBusyModelIsPassedOverForAChunkThatMayStart) {
+    constexpr size_t k_busy = 17;
+    std::vector<std::unique_ptr<SlotsOnly>> models;
+    std::vector<std::unique_ptr<StandIn>> busy;
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    for (size_t index = 0; index < k_busy; ++index) {
+        models.push_back(slots_only(1));
+        uint32_t instance = 0;
+        ASSERT_TRUE(models.back()->try_claim(instance));
+        busy.push_back(std::make_unique<StandIn>(90, 1));
+        ASSERT_TRUE(busy.back()->push(0, 100, models.back().get()));
+        list.add(busy.back()->session());
+    }
+    const StandIn free(10, 1);
+    ASSERT_TRUE(free.push(0, 900));
+    list.add(free.session());
+    Taken taken;
+    ASSERT_TRUE(list.take(reader, taken));
+    EXPECT_EQ(taken.m_session, &free.session());
+    give_back(taken);
+    for (const auto& session : busy) {
+        EXPECT_EQ(session->actor().size(), 1U);
+        list.remove(session->session());
+    }
+    list.remove(free.session());
+    for (const auto& model : models) { model->release(0); }
+}
+
+#if !defined(__EMSCRIPTEN__)
+// A pick that runs out of attempts gives its unit back: a storm of stale offers (a session that
+// does not run, whose every offer the pick pops and drops) ends the pick after its bound, with
+// the unit back in the count and the rest of the offers on the ring.
+TEST(RunList, APickOutOfAttemptsGivesItsUnitBack) {
+    const StandIn stale(80, 32);
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(stale.session());
+    for (uint32_t offer = 0; offer < 30; ++offer) {
+        ASSERT_TRUE(stale.actor().push(
+            ChunkRef{.m_entry = 0, .m_offer = ChunkRef::k_offer | offer, .m_deadline_ns = 100}));
+    }
+    const uint64_t dropped = RunList::num_offers_dropped();
+    Taken taken;
+    EXPECT_FALSE(list.take(reader, taken));
+    EXPECT_EQ(RunList::num_offers_dropped() - dropped, 18U) << "one stale offer per attempt";
+    EXPECT_EQ(stale.actor().size(), 12U);
+    EXPECT_TRUE(list.try_take_unit()) << "the pick's unit went back";
+    EXPECT_FALSE(list.try_take_unit());
+    list.remove(stale.session());
+}
+#endif
+
+// A reader slot given back is the next one handed out; a new one is made only when none is spare.
+TEST(RunList, AReaderSlotGivenBackIsHandedOutAgain) {
+    RunList list;
+    const RunList::Reader first = list.acquire_reader();
+    const RunList::Reader second = list.acquire_reader();
+    EXPECT_FALSE(first == second);
+    list.release_reader(first);
+    EXPECT_TRUE(list.acquire_reader() == first);
+    EXPECT_FALSE(list.acquire_reader() == second) << "a third slot, none spare";
+    EXPECT_FALSE(static_cast<bool>(RunList::Reader{}));
+}
+
+#if defined(ANIRA_TEST_SEAMS)
+namespace {
+
+/// What the seam of the test below does inside the first user's pick, and what it saw.
+struct InsideThePick {
+    RunList* m_list = nullptr;
+    RunList::Reader m_reader;
+    SessionElement* m_removed = nullptr;
+    bool m_second_took = true;
+    bool m_second_looked = false;
+    std::atomic<bool> m_removal_done{false};
+    bool m_removal_done_inside = true;
+    std::thread m_remover;
+};
+
+void inside_the_pick(void* context) {
+    auto& inside = *static_cast<InsideThePick*>(context);
+    Taken nested;
+    inside.m_second_took = inside.m_list->take(inside.m_reader, nested);
+    inside.m_second_looked = inside.m_list->any_startable(inside.m_reader);
+    inside.m_remover = std::thread([&inside] {
+        inside.m_list->remove(*inside.m_removed);
+        inside.m_removal_done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    inside.m_removal_done_inside = inside.m_removal_done.load();
+}
+
+}  // namespace
+
+// One reader slot, two users at once (two host threads calling execute() on one thread object):
+// the second, inside the first's pick, reads nothing (its take() takes nothing though a chunk may
+// start, and gives its unit back; its any_startable() answers true), and the grace period still
+// waits for the first: a removal on another thread returns only once the first pick has ended.
+TEST(RunList, ASecondUserOfOneSlotReadsNothingAndTheGracePeriodWaitsForTheFirst) {
+    auto model = slots_only(1);
+    const StandIn offering(80, 1);
+    offering.session().m_initialized.store(true);
+    offering.session().m_struct_pool[0]->m_completion.form_unclaimed(7);
+    ASSERT_TRUE(offering.actor().push(ChunkRef{.m_entry = 0,
+                                               .m_offer = ChunkRef::k_offer | 7U,
+                                               .m_model = model.get(),
+                                               .m_deadline_ns = 100}));
+    const StandIn other(10, 1);
+    ASSERT_TRUE(other.push(0, 900));
+    RunList list;
+    const RunList::Reader reader = list.acquire_reader();
+    list.add(offering.session());
+    list.add(other.session());
+    InsideThePick inside{.m_list = &list, .m_reader = reader, .m_removed = &other.session()};
+    RunList::set_offer_claimed_seam(&inside_the_pick, &inside);
+    Taken taken;
+    const bool took = list.take(reader, taken);
+    RunList::set_offer_claimed_seam(nullptr, nullptr);
+    inside.m_remover.join();
+    EXPECT_FALSE(inside.m_second_took) << "the second user took the other session's chunk";
+    EXPECT_TRUE(inside.m_second_looked);
+    EXPECT_FALSE(inside.m_removal_done_inside) << "the grace period missed the first user";
+    EXPECT_TRUE(inside.m_removal_done.load());
+    // The offer's chunk carries no plan slot of the model: its claim completes it as zeros.
+    EXPECT_FALSE(took);
+    EXPECT_TRUE(offering.session().m_struct_pool[0]->m_completion.done());
+    EXPECT_EQ(model->free_instances(), 1U);
+#if !defined(__EMSCRIPTEN__)
+    EXPECT_TRUE(list.try_take_unit()) << "the second user's unit went back";
+#endif
+    list.remove(offering.session());
+    offering.session().m_initialized.store(false);
+}
+#endif
+
 // ---- units ------------------------------------------------------------------------------------
 
 #if !defined(__EMSCRIPTEN__)
@@ -410,6 +383,66 @@ TEST(RunList, AUnitIsTakenOnceAndAPostWakesASleeper) {
     sleeper.join();
     EXPECT_TRUE(woken.load());
     EXPECT_GE(list.wake_calls(), 1U);
+}
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+namespace {
+
+/// Waits until `done` holds, at most 20 s; whether it held.
+template <typename Done>
+bool eventually(Done&& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) { return false; }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+
+}  // namespace
+
+// A thread in its loop that gives an instance back takes the unit for the chunk behind it itself:
+// two threads asleep, one woken for the first of two chunks of a model of one instance, and the
+// second chunk runs without a second wake (the other thread sleeps on).
+TEST(RunList, AFinisherInItsLoopTakesItsOwnUnitWithoutAWake) {
+    auto model = slots_only(1);
+    const StandIn session(80, 2);
+    RunList list;
+    list.add(session.session());
+    {
+        anira::scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
+        anira::scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
+        ASSERT_TRUE(first.start());
+        ASSERT_TRUE(second.start());
+        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
+        const uint32_t wakes = list.wake_calls();
+        ASSERT_TRUE(session.push(0, 100, model.get()));
+        ASSERT_TRUE(session.push(1, 200, model.get()));
+        list.post(1);
+        ASSERT_TRUE(eventually([&session] {
+            return session.session().m_struct_pool[0]->m_completion.done() &&
+                   session.session().m_struct_pool[1]->m_completion.done();
+        }));
+        EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the finisher woke a sleeper for its own unit";
+        EXPECT_EQ(model->free_instances(), 1U);
+    }
+    list.remove(session.session());
+}
+
+// A loop that ends wakes one thread asleep on the run list, for a unit it added for itself and
+// had no turn left to take: two threads asleep, one stopped, and the other is woken.
+TEST(RunList, ALoopThatEndsWakesAThreadAsleep) {
+    RunList list;
+    anira::scheduler::InferenceThread first(list, ANIRA_WAIT_BLOCKING);
+    anira::scheduler::InferenceThread second(list, ANIRA_WAIT_BLOCKING);
+    ASSERT_TRUE(first.start());
+    ASSERT_TRUE(second.start());
+    ASSERT_TRUE(eventually([&list] { return list.sleepers() == 2; }));
+    const uint32_t wakes = list.wake_calls();
+    first.stop();
+    EXPECT_GE(list.wake_calls() - wakes, 1U) << "the ending loop woke nobody";
+    second.stop();
 }
 #endif
 

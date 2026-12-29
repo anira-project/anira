@@ -375,9 +375,10 @@ public:
         /// chunk's count back (PlanSlot::release_chunk) when it is done with the slot. NULL
         /// when the slot was taken before, or never stamped.
         PlanSlot* take_slot() noexcept;
-        /// Ends the chunk's count on its plan slot, for a chunk that no inference thread gets
-        /// (dropped before or at an enqueue, discarded from a queue, completed by a drain): the
-        /// slot is taken off the chunk and the count given back at once. Nothing for a chunk
+        /// Ends the chunk's count on its plan slot, for a chunk that no inference thread runs
+        /// (dropped before or at its push, discarded from its ring by a reset, completed as zeros
+        /// by a release's or a prepare's quiesce): the slot is taken off the chunk and the count
+        /// given back at once. Nothing for a chunk
         /// whose slot was taken before. The caller holds the chunk.
         void leave_slot() noexcept;
 
@@ -577,6 +578,11 @@ public:
         /// A registered engine's plan: its Prepared is the C handler's to make, with the
         /// record of its prepare; null until then.
         bool m_registered = false;
+
+        /// The loaded model whose shared instance a chunk of this plan claims before an inference
+        /// thread takes it (the plan's handle claims one: engine::Prepared::claims_instance()),
+        /// or null: a plan that runs on its own executor alone, or one not prepared yet.
+        engine::Loaded* shared_model() const noexcept;
 
         // Defined in SessionElement.cpp, where the two engine-room types are complete: a
         // unique_ptr over a forward-declared type needs its deleter there, not here.
@@ -955,9 +961,9 @@ public:
 
     /// The session's priority on its run list (D15): the C handler's resolved scheduling value
     /// (anira_handler_get_scheduling), set by the handler before the session's prepare; AUTO's
-    /// value for a Hard handler, REALTIME 80, for a session built without one (a 2.x session, a
-    /// test's). Read by Core::prepare_session alone, which hands it to the actor.
-    int32_t m_priority = 80;
+    /// value for a Hard handler (capi::k_auto_hard_priority) for a session built without one (a
+    /// 2.x session, a test's). Read by Core::prepare_session alone, which hands it to the actor.
+    int32_t m_priority;
 
     /** @brief Complete a task without running inference: zero its output tensors and signal
      * completion. Used when a chunk is dropped (its ring had no room, its session is being
@@ -985,6 +991,31 @@ public:
      * chunk of that formation (claimed already, collected, or formed anew)
      */
     ThreadSafeStruct* offer_chunk(uint32_t entry, uint32_t sequence) const noexcept;
+
+    /// What an inference thread's claim of an offered chunk came to (claim_offer()).
+    enum class OfferClaim : uint8_t {
+        Lost,     ///< the chunk is claimed already, or its struct holds another formation
+        Claimed,  ///< the chunk is the inference threads' to run on the offer's model
+        Wrapped,  ///< claimed, but of a later formation on another plan: completed as zeros
+    };
+
+    /**
+     * @brief An inference thread claims the chunk the offer at `entry` names, for the model
+     * whose instance its pick claimed
+     *
+     * One compare-and-swap of the struct's completion word from the formation's UNCLAIMED word
+     * (CompletionWord::claim_for_pool), whose acquire makes the formation's stamps the claimer's
+     * to read. The claim names the formation by its 24-bit sequence alone, which wraps: a chunk
+     * of a later formation whose plan's shared model is not `model` is not run on it. It is a
+     * dropped hop (ANIRA_ERROR_CAPACITY on the handler's latch) and completes as zeros at its
+     * stream position here, inside the pick, while `model` is still protected by the pick's read
+     * section of the run list. Inference thread, inside a pick.
+     *
+     * @param entry The struct's index in the pool
+     * @param sequence The formation's claim sequence the offer carries
+     * @param model The model whose shared instance the pick claimed for the offer
+     */
+    OfferClaim claim_offer(uint32_t entry, uint32_t sequence, const engine::Loaded* model) noexcept;
 
     /// The C handler the session is made for (its playing session, or the session an add builds
     /// for its variant), nullptr for a session built without one (a test's): what a control

@@ -354,10 +354,10 @@ struct StillRunning {
 // in flight (InferenceThread::get_num_in_flight(), an atomic the inference threads keep),
 // polling every millisecond, which touches nothing the loader lock guards, at most
 // k_wait_for_inferences. The loop exit is what makes the join of shutdown() safe: a pool thread
-// checks its stop flag and then dequeues, two steps, so a thread that passed the check just
-// before the hook told it to stop still takes one more job, which counts as in flight only from
-// its dequeue, possibly after the hook first looked; it leaves its loop only once that job is
-// done. Returns what is still running at the bound, nothing when the wait ended before it.
+// checks its stop flag and then picks, two steps, so a thread that passed the check just before
+// the hook told it to stop still takes one more chunk, which counts as in flight only from its
+// pick, possibly after the hook first looked; it leaves its loop only once that chunk is done.
+// Returns what is still running at the bound, nothing when the wait ended before it.
 StillRunning wait_for_inferences(const std::vector<const scheduler::InferenceThread*>& pool) {
     const auto deadline = std::chrono::steady_clock::now() + k_wait_for_inferences;
     const auto threads_in_loop = [&pool]() {
@@ -436,9 +436,9 @@ std::unique_ptr<LogDrainLoop> UnloadHook::take_log_drain() {
 }
 
 void UnloadHook::stop_at_exit() {
-    // Every pool thread is told to stop, so no new inference starts and a thread that holds an
-    // instance gives the jobs waiting for it up (they count as in flight until then); then the
-    // threads and the inferences in flight get the bounded wait. At exit no loader lock is held:
+    // Every pool thread is told to stop, so no new inference starts (a chunk waiting for an
+    // instance stays on its session's ring, not in flight); then the threads and the inferences
+    // in flight get the bounded wait. At exit no loader lock is held:
     // what still runs at the bound is the unload hook's join's, which waits for it whatever it
     // takes, as it always did. A user-managed thread is the host's: its inference in flight is
     // waited for all the same, and the thread itself is left alone.
@@ -1949,13 +1949,16 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
         }
         ++formed;
     }
-    if (units > 0) {
-        existing_state().m_realtime.wake(units);
-        scheduler::InferenceThread::notify_work();
-    }
+    wake_for(units);
     // Inline execution: every pre_process of the call ran above, and now its inferences run, in
     // the order the chunks were formed, on this thread, before the call collects anything.
     if (session->on_driver_thread()) { run_batch(session, formed, share, call_share, call_start); }
+}
+
+void Core::wake_for(uint32_t units) noexcept ANIRA_NONBLOCKING {
+    if (units == 0) { return; }
+    existing_state().m_realtime.wake(units);
+    scheduler::InferenceThread::notify_work();
 }
 
 int64_t Core::call_start_ns(std::chrono::steady_clock::time_point& call_start) noexcept
@@ -2031,11 +2034,8 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
         // that claims a shared instance is offered: the inference threads run an offer on an
         // instance they claimed, never on the session's own executor.
         const SessionElement::PlanSlot* const slot = chunk.m_slot;
-        if (!chunk.m_completion.unclaimed() || slot == nullptr || slot->m_prepared == nullptr ||
-            !slot->m_prepared->claims_instance()) {
-            continue;
-        }
-        engine::Loaded* const model = &slot->m_prepared->loaded();
+        engine::Loaded* const model = slot != nullptr ? slot->shared_model() : nullptr;
+        if (!chunk.m_completion.unclaimed() || model == nullptr) { continue; }
         // A ring without room: this chunk and every later one of the call stay this thread's.
         if (!actor.push(scheduler::ChunkRef{
                 .m_entry = chunk.m_entry,
@@ -2050,10 +2050,7 @@ void Core::push_offers(const std::shared_ptr<SessionElement>& session,
             run_list.add_units(1);
         }
     }
-    if (units > 0) {
-        run_list.wake(units);
-        scheduler::InferenceThread::notify_work();
-    }
+    wake_for(units);
 }
 
 void Core::run_on_own_executor(const std::shared_ptr<SessionElement>& session,
@@ -2340,10 +2337,8 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
     // the chunk (its slot is the chunk's): an inference thread claims one before it takes the
     // chunk. None for a session whose chunks run on its own executor.
     const SessionElement::PlanSlot* const slot = chunk->m_slot;
-    engine::Loaded* const model = !session->inference_threads_run_own_executor() &&
-                                          slot != nullptr && slot->m_prepared != nullptr &&
-                                          slot->m_prepared->claims_instance()
-                                      ? &slot->m_prepared->loaded()
+    engine::Loaded* const model = !session->inference_threads_run_own_executor() && slot != nullptr
+                                      ? slot->shared_model()
                                       : nullptr;
     scheduler::Actor& actor = session->m_actor;
     if (!actor.push(scheduler::ChunkRef{.m_entry = chunk->m_entry,
@@ -2355,7 +2350,7 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
         // one (silent) chunk will be produced. A dropped hop: the handler's rt_error says
         // ANIRA_ERROR_CAPACITY, as for a hop with no free struct.
         static_cast<void>(session->m_rt->record_drop());
-        ANIRA_LOG_RT_ERROR_ONCE(RtSite::EnqueueDropped,
+        ANIRA_LOG_RT_ERROR_ONCE(RtSite::RingFull,
                                 log_group::k_core,
                                 "A chunk found no room on its session's ring of the run list! "
                                 "Dropping the inference and zero-filling its output.");
@@ -2690,10 +2685,7 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count();
         push_chunk(session, chunk, now_ns, units);
-        if (units > 0) {
-            existing_state().m_realtime.wake(units);
-            scheduler::InferenceThread::notify_work();
-        }
+        wake_for(units);
     }
     // Its done signal, which every path of the chunk publishes exactly once (a drop at the push
     // completes it as zeros on this thread; a driver-thread session's run above completes it
@@ -2897,6 +2889,7 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
     scheduler::ChunkRef ref;
     while (actor.peek(head, ref)) {
         if (!actor.pop(head)) { continue; }
+        if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }
         if (!ref.offer() && ref.m_entry < session->m_struct_pool.size()) {
             session->complete_with_zeros(session->m_struct_pool[ref.m_entry]);
         }

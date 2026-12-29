@@ -807,6 +807,10 @@ public:
     static int64_t call_start_ns(std::chrono::steady_clock::time_point& call_start) noexcept
         ANIRA_NONBLOCKING;
 
+    /// The wake a driver thread owes for `units` it added to the run list's count in one call
+    /// (push_chunk, push_offers): one, for all of them, behind its loop; nothing for none.
+    static void wake_for(uint32_t units) noexcept ANIRA_NONBLOCKING;
+
     /// A deadline of a wait for a chunk: a point of steady_clock, or one of the two below.
     using Deadline = std::chrono::steady_clock::time_point;
     /// The deadline of a step that does not wait: the chunk's completion word is read once, and

@@ -140,9 +140,9 @@ public:
         return (m_word.load(std::memory_order::acquire) & (k_done | k_states)) == k_state_unclaimed;
     }
 
-    /// Whether the chunk is UNCLAIMED in the formation of claim sequence `sequence`: what a
-    /// ticket's inference thread looks at before it claims a slot for the chunk. One relaxed
-    /// load: it decides nothing on its own (claim_for_pool() does), so it reads none of the
+    /// Whether the chunk is UNCLAIMED in the formation of claim sequence `sequence`: what an
+    /// inference thread's pick looks at before it claims an instance for the offered chunk. One
+    /// relaxed load: it decides nothing on its own (claim_for_pool() does), so it reads none of the
     /// chunk's formation.
     [[nodiscard]] bool unclaimed(uint32_t sequence) const noexcept {
         return m_word.load(std::memory_order::relaxed) == unclaimed_word(sequence);

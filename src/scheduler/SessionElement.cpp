@@ -48,6 +48,7 @@ SessionElement::SessionElement(int new_session_id,
                                std::atomic<uint32_t>* selection)
     : m_current_plan(selection != nullptr ? *selection : m_current_plan_own)
     , m_session_id(new_session_id)
+    , m_priority(capi::k_auto_hard_priority)
     , m_handler(handler)
     , m_processor(processor)
     , m_internal_latency(std::move(internal_latency))
@@ -64,6 +65,22 @@ SessionElement::SessionElement(int new_session_id,
 }
 
 SessionElement::~SessionElement() = default;
+
+engine::Loaded* SessionElement::PlanSlot::shared_model() const noexcept {
+    return m_prepared != nullptr && m_prepared->claims_instance() ? &m_prepared->loaded() : nullptr;
+}
+
+SessionElement::OfferClaim SessionElement::claim_offer(uint32_t entry,
+                                                       uint32_t sequence,
+                                                       const engine::Loaded* model) noexcept {
+    const std::shared_ptr<ThreadSafeStruct>& chunk = m_struct_pool[entry];
+    if (!chunk->m_completion.claim_for_pool(sequence)) { return OfferClaim::Lost; }
+    const PlanSlot* const stamped = chunk->m_slot;
+    if (stamped != nullptr && stamped->shared_model() == model) { return OfferClaim::Claimed; }
+    static_cast<void>(m_rt->record_drop());
+    complete_with_zeros(chunk);
+    return OfferClaim::Wrapped;
+}
 
 bool SessionElement::select_plan(uint32_t plan) noexcept {
     if (plan >= m_num_published_plans.load(std::memory_order_acquire)) { return false; }

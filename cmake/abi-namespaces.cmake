@@ -1,10 +1,10 @@
 # ==============================================================================
 # cmake/abi-namespaces.cmake — the namespace gate anira_abi_namespaces.
 #
-# libanira carries two third-party codebases inside it, tanh-lib's core and concurrentqueue, and
-# keeps them apart from a host's own copies by name: tanh-lib's in its inline ABI namespace
-# thl::anira (anira_tanh_core, CMakeLists.txt), the queue's in anira_moodycamel (a compile
-# definition on anira_concurrentqueue). This file registers a CTest that reads the symbols of the
+# libanira carries tanh-lib's core inside it and keeps it apart from a host's own copy by name, in
+# its inline ABI namespace thl::anira (anira_tanh_core, CMakeLists.txt); concurrentqueue, which it
+# carried as anira_moodycamel until the run list replaced the core's job queue (#337), is gone,
+# and the gate keeps refusing its name. This file registers a CTest that reads the symbols of the
 # built library and fails on any thl symbol outside thl::anira and on any moodycamel symbol, the
 # templates and inline functions included, so neither name can reach a consumer's link:
 #

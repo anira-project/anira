@@ -352,7 +352,8 @@ public:
      * When the call waits (waits_by_ratio(): a resolved driver ratio above 0 and a Streamed
      * output requested) this is pop_data_wait() with ratio_budget(), the deadline counted from
      * the call's start, as the driver ratio's wait (Core::Waiter::DriverRatio), the outcome
-     * dropped; otherwise pop_data_nowait(), which reads no clock. The call's counts are loaded
+     * dropped; otherwise pop_data_nowait(), which never waits and reads the clock only to date
+     * a chunk it hands to the inference threads (begin_call()). The call's counts are loaded
      * once, at its top (load_call_counts()), for the wait decision and the stem's body
      * (pop_data_wait_loaded(), pop_data_nowait_loaded()) alike. The stem of
      * anira_handler_pop_data and anira_handler_pop_data_multi.
@@ -404,7 +405,8 @@ public:
      * call's block on the reference stream, the deadline counted from the call's start, as the
      * driver ratio's wait (Core::Waiter::DriverRatio: bounded by its deadline, whether an
      * inference thread is in its loop or not), the outcome dropped: the wait the latency was
-     * sized for. Otherwise it is process_nowait(), which reads no clock. The call's counts are
+     * sized for. Otherwise it is process_nowait(), which never waits and reads the clock only to
+     * date a chunk it hands to the inference threads (begin_call()). The call's counts are
      * loaded once, at its top (load_call_counts()), for the wait decision and the stem's body
      * (process_wait_loaded(), process_nowait_loaded()) alike. The stem of
      * anira_handler_process and anira_handler_process_multi; the tensors pass through as they

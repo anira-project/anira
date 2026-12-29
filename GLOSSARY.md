@@ -58,6 +58,11 @@ the chunks it handed them; an inference thread takes the chunk of the highest pr
 the one due first, then the sessions in turn.
 _Avoid_: job queue, inference queue, dispatch gate
 
+**Actor**:
+A session on the run list: its ring of the chunks it handed the inference threads, which its
+driver thread alone pushes, and its hold while its chunks run one at a time (`scheduler::Actor`).
+_Avoid_: queue, producer
+
 ## Latency
 
 **Pickup margin**:

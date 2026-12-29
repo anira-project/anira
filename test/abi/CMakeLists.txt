@@ -38,8 +38,8 @@
 #                         library's real export table (cmake/abi-symbols.cmake)
 #   anira_abi_namespaces  the private copies keep their names: every thl symbol of libanira
 #                         (archive members, a shared library's full symbol table, a DLL's
-#                         objects) lies in thl::anira, and none names moodycamel instead of
-#                         anira_moodycamel (cmake/abi-namespaces.cmake)
+#                         objects) lies in thl::anira, and none names moodycamel (the
+#                         queue is gone since #337; cmake/abi-namespaces.cmake)
 #
 # On desktop the compile gates are EXCLUDE_FROM_ALL objects driven by a CTest (a
 # regression shows up as a failed test with the compiler's error); on Android/iOS they

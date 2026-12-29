@@ -2,8 +2,6 @@
 
 #include <anira/abi/export.h>
 
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -21,28 +19,6 @@
 namespace anira::scheduler {
 
 namespace {
-
-/// The models a pick found every instance of busy, passed over for the rest of the pick: a
-/// thread giving one back looks at the list behind its release (RunList::any_startable).
-class BusyModels {
-public:
-    bool contains(const engine::Loaded* model) const noexcept {
-        return std::find(m_models.begin(), m_models.begin() + m_count, model) !=
-               m_models.begin() + m_count;
-    }
-    /// Whether it could note `model`: a pick that cannot note another model gives up (its unit
-    /// is dropped; the release of an instance of a model noted or not posts for what then may
-    /// start).
-    bool note(const engine::Loaded* model) noexcept {
-        if (m_count == m_models.size()) { return false; }
-        m_models[m_count++] = model;
-        return true;
-    }
-
-private:
-    std::array<const engine::Loaded*, 16> m_models{};
-    size_t m_count = 0;
-};
 
 /// Whether a session of `priority` whose next chunk is due at `deadline_ns` goes before the one
 /// chosen so far: the higher priority, then the earlier deadline; a tie keeps the one chosen.
@@ -96,24 +72,40 @@ void RunList::set_offer_claimed_seam(void (*seam)(void* context), void* context)
 }
 
 /// A read section on one reader's slot: its word odd from the constructor to the destructor.
-/// The opening store is sequentially consistent, ahead of every load of the table and its
-/// entries (the grace period's loads pair with it); the closing one a release, behind every
-/// access of the section.
+/// It opens with a compare-and-swap from the even word it read, sequentially consistent, ahead
+/// of every load of the table and its entries (the grace period's loads pair with it), and closes
+/// with a release store behind every access of the section. The slot has one user at a time; a
+/// second caller of one thread object at once (two host threads calling
+/// anira_inference_thread_execute on it, or one beside its own loop) finds the word odd, or loses
+/// the swap, and opens nothing: it reads nothing (open() false), so the grace period never misses
+/// a reader that a second user's close would have hidden.
 class RunList::Section {
 public:
-    Section(const RunList& list, Reader reader) noexcept
-        : m_reader(reader.m_slot)
-        , m_opened(m_reader->m_section.load(std::memory_order::relaxed) + 1) {
-        m_reader->m_section.store(m_opened, std::memory_order::seq_cst);
+    Section(const RunList& list, Reader reader) noexcept : m_reader(reader.m_slot) {
+        uint64_t closed = m_reader->m_section.load(std::memory_order::relaxed);
+        if ((closed & 1U) != 0 ||
+            !m_reader->m_section.compare_exchange_strong(closed,
+                                                         closed + 1,
+                                                         std::memory_order::seq_cst,
+                                                         std::memory_order::relaxed)) {
+            return;
+        }
+        m_opened = closed + 1;
         m_table = list.m_table.load(std::memory_order::seq_cst);
     }
-    ~Section() { m_reader->m_section.store(m_opened + 1, std::memory_order::release); }
+    ~Section() {
+        if (open()) { m_reader->m_section.store(m_opened + 1, std::memory_order::release); }
+    }
     Section(const Section&) = delete;
     Section& operator=(const Section&) = delete;
     Section(Section&&) = delete;
     Section& operator=(Section&&) = delete;
 
-    /// The table published when the section opened; null while the list never had a session.
+    /// Whether this caller opened the section (another user of the slot was not inside).
+    bool open() const noexcept { return m_opened != 0; }
+
+    /// The table published when the section opened; null while the list never had a session,
+    /// and when the section is not open.
     const Table* table() const noexcept { return m_table; }
 
     /// The session `entry` names, or null: read once per look.
@@ -123,7 +115,7 @@ public:
 
 private:
     ReaderSlot* m_reader;
-    uint64_t m_opened;
+    uint64_t m_opened = 0;  ///< the odd word this section opened, 0 while not open
     const Table* m_table = nullptr;
 };
 
@@ -219,19 +211,23 @@ void RunList::release_reader(Reader reader) noexcept {
 }
 
 bool RunList::take(Reader reader, Taken& out) noexcept {
-    // One read section per pick, on the caller's slot.
+    // One read section per pick, on the caller's slot. A second user of the slot at once takes
+    // nothing, and gives its unit back for the first.
     const Section section(*this, reader);
+    if (!section.open()) {
+        add_units(1);
+        return false;
+    }
     if (section.table() == nullptr) { return false; }
     const Table& table = *section.table();
     {
         const size_t count = table.m_entries.size();
         if (count == 0) { return false; }
         const size_t start = m_turn.fetch_add(1, std::memory_order::relaxed) % count;
-        BusyModels busy;
-        // Every attempt below that does not take a chunk either finds a model busy (noted, at
-        // most once per model), or lost a race to another thread, which took the chunk, or let
-        // a session go whose chunk another thread took, or dropped a stale offer: the bound only
-        // keeps a pick finite under a storm of them.
+        // Every attempt below that does not take a chunk lost a race to another thread: the
+        // last free instance of a model the scan read free, the chunk, or the hold of a session
+        // whose chunk another holder took; or it dropped a stale offer. The bound only keeps a
+        // pick finite under a storm of them.
         const size_t attempts = (2 * count) + 16;
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
             SessionElement* chosen = nullptr;
@@ -246,7 +242,9 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
                 uint64_t head = 0;
                 ChunkRef ref;
                 if (!actor.peek(head, ref)) { continue; }
-                if (ref.m_model != nullptr && busy.contains(ref.m_model)) { continue; }
+                // A chunk whose model has no free instance waits on its ring: passed over (the
+                // thread that gives one back looks at the list behind its release).
+                if (ref.m_model != nullptr && ref.m_model->free_instances() == 0) { continue; }
                 if (chosen == nullptr || goes_before(actor.priority(),
                                                      ref.m_deadline_ns,
                                                      chosen->m_actor.priority(),
@@ -263,7 +261,11 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
                 // head is the chunk to run (in order), and nobody runs another chunk of it.
                 if (!actor.try_hold()) { continue; }
                 if (!actor.peek(chosen_head, chosen_ref)) {
+                    // Another holder ran the chunk the scan saw. This let-go owes its look as a
+                    // taker's does: a push that found the session held meanwhile posted nothing,
+                    // and the scan below may take another session's chunk.
                     actor.let_go();
+                    if (!actor.empty()) { add_units(1); }
                     continue;
                 }
                 chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
@@ -281,7 +283,8 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             // one.
             uint32_t instance = 0;
             if (chosen_ref.m_model != nullptr && !chosen_ref.m_model->try_claim(instance)) {
-                if (!busy.note(chosen_ref.m_model)) { return false; }
+                // Another thread claimed the last free one since the scan: the next scan reads
+                // the model busy.
                 continue;
             }
             // In flight before the pop, inside this read section: a release that takes the
@@ -299,9 +302,13 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
 #endif
             if (taken && chosen_ref.offer()) {
                 // The chunk is the inference threads' from this claim on; the driver thread
-                // may have claimed it between the look above and the pop.
-                taken = chosen->m_struct_pool[chosen_ref.m_entry]->m_completion.claim_for_pool(
-                    chosen_ref.sequence());
+                // may have claimed it between the look above and the pop, or formed a later
+                // chunk of the same sequence on another plan in the struct, which the claim
+                // completes as zeros while this section still protects the offer's model.
+                taken =
+                    chosen->claim_offer(chosen_ref.m_entry,
+                                        chosen_ref.sequence(),
+                                        chosen_ref.m_model) == SessionElement::OfferClaim::Claimed;
                 if (!taken) { note_offer_dropped(); }
             }
             if (!taken) {
@@ -318,10 +325,10 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
                         .m_instance = instance};
             return true;
         }
-        // Out of attempts with a chunk perhaps startable: this pick's unit goes back to the
-        // count (no wake: the thread looks again at its next turn), so that a chunk whose post
-        // this pick consumed is not left without one; a let-go above, after which this pick's
-        // own look is its only one, needs it.
+        // Out of attempts with a chunk perhaps startable: this
+        // pick's unit goes back to the count (no wake: the thread looks again at its next turn,
+        // or wakes a sleeper when its loop ends), so that a chunk whose post this pick consumed
+        // is not left without one.
         add_units(1);
         return false;
     }
@@ -329,6 +336,9 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
 
 bool RunList::any_startable(Reader reader) const noexcept {
     const Section section(*this, reader);
+    // A second user of the slot at once cannot look: it answers as if a chunk may start (a
+    // spurious unit at worst, never a lost one).
+    if (!section.open()) { return true; }
     if (section.table() == nullptr) { return false; }
     const Table& table = *section.table();
     {

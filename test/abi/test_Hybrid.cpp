@@ -1730,10 +1730,11 @@ TEST(AbiHybrid, AServedOfferPostsForTheChunkWaitingForItsSlot) {
 // between the offer's pop and its claim, the call finishes (its driver thread runs both chunks),
 // the handler switches to the other variant, the session's claim sequence is set back, and the
 // next call forms the same structs in the same order under the other variant, its first chunk
-// held on the driver thread. The old offer's claim then takes the new chunk, which is completed
-// as zeros, never run on the slot of the offer's model: a dropped hop (ANIRA_ERROR_CAPACITY in
-// rt_error), the call delivers its silence at that hop and the driver thread's samples at the
-// other, and no shared call ran.
+// held on the driver thread. The old offer's claim then takes the new chunk, which the pick
+// completes as zeros inside its read section (the offer's model is still protected there), never
+// run on the slot of the offer's model: a dropped hop (ANIRA_ERROR_CAPACITY in rt_error), the call
+// delivers its silence at that hop and the driver thread's samples at the other, and no shared
+// call ran.
 TEST(AbiHybrid, AnOfferWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZeros) {
     constexpr uint32_t k_pair = 2 * k_block;
     const Context context(k_pool);
@@ -1767,11 +1768,13 @@ TEST(AbiHybrid, AnOfferWhoseSequenceWrappedOntoAnotherPlanCompletesItsChunkAsZer
     const int shared = engine.m_shared_calls.load();
     EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_OK);
     HostThread stepping;
-    EXPECT_TRUE(stepping.execute()) << "the first call's offer";
+    // The pick completes the wrapped chunk as zeros inside itself (SessionElement::claim_offer);
+    // the second call's own offer for the struct then finds it claimed: no chunk runs here.
+    EXPECT_FALSE(stepping.execute()) << "the first call's offer ran a chunk";
     EXPECT_EQ(seam.m_calls.load(), 1);
     EXPECT_EQ(first.m_status, ANIRA_OK);
     EXPECT_EQ(first.m_out, ramp_from(0, k_pair)) << "the driver thread ran both chunks";
-    EXPECT_EQ(RunList::num_offers_dropped() - dropped, 1U);
+    EXPECT_EQ(RunList::num_offers_dropped() - dropped, 2U) << "the wrapped offer and the next";
     EXPECT_EQ(engine.m_shared_calls.load(), shared) << "nothing ran on the first plan's slot";
     ASSERT_NE(next, nullptr);
     engine.m_own_open.store(true);

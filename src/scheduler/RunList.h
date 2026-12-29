@@ -111,11 +111,14 @@ class RunList {
 
 public:
     /// A reader slot of the table (acquire_reader()): a handle, cheap to copy; one user at a
-    /// time. Default-constructed it is empty.
+    /// time (a second user at once reads nothing: take() and any_startable()). Default-constructed
+    /// it is empty.
     class Reader {
     public:
         Reader() = default;
         [[nodiscard]] explicit operator bool() const noexcept { return m_slot != nullptr; }
+        /// Whether two handles name one slot.
+        [[nodiscard]] bool operator==(const Reader& other) const noexcept = default;
 
     private:
         friend class RunList;
@@ -159,7 +162,8 @@ public:
      * list keeps every slot it made until it is destroyed, and every grace period reads them
      * all, so the list recycles them). The slot's user passes it to every take() and
      * any_startable(), from one thread at a time, handed over through something that orders the
-     * two (a thread's start and join).
+     * two (a thread's start and join). A second caller on the slot while one is inside reads
+     * nothing: take() takes nothing and gives its unit back, any_startable() answers true.
      */
     Reader acquire_reader();
 
@@ -182,8 +186,9 @@ public:
     bool take(Reader reader, Taken& out) noexcept;
 
     /**
-     * @brief Whether a chunk may start now, and none of the threads awake is sure to find it:
-     * the look behind an instance's release (see the file's comment)
+     * @brief Whether a chunk may start now (a ring's head of a session not held, whose model
+     * has a free instance, an offer still open): the look behind an instance's release (see the
+     * file's comment)
      *
      * Inference thread, through its reader slot (acquire_reader()); never waits, claims
      * nothing.
@@ -284,6 +289,12 @@ private:
     /// under m_mutex, never inside a section).
     void grace_period() const noexcept;
 
+#if !defined(__EMSCRIPTEN__)
+    /// The units: every push adds to the count and idle threads poll it. First, with the table
+    /// the picks read; the cursor every pick moves sits behind the control side, more than a
+    /// cache line away (no alignment, which would pad the core's state).
+    detail::NativeSemaphore m_units{0};
+#endif
     /// The published table, read inside a section.
     std::atomic<const Table*> m_table{nullptr};
     /// The control side, under m_mutex: the table published, every entry and every reader slot
@@ -297,9 +308,6 @@ private:
     std::atomic<size_t> m_size{0};
     /// The cursor of the turn: the session a pick's scan starts at, moved on by every pick.
     mutable std::atomic<uint32_t> m_turn{0};
-#if !defined(__EMSCRIPTEN__)
-    detail::NativeSemaphore m_units{0};
-#endif
 };
 
 }  // namespace scheduler

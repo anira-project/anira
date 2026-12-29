@@ -378,7 +378,7 @@ private:
     /**
      * @brief The spin-with-backoff wait for work: runs one chunk, or returns at a stop.
      *
-     * Retries the pick (run_next_job()) with a detail::Backoff of the thread's schedule
+     * Retries the pick (run_next_chunk()) with a detail::Backoff of the thread's schedule
      * (m_backoff) between two empty looks, until a chunk ran or the thread is told to stop. On
      * WebAssembly the last phase parks on the wake word instead (notify_work()).
      */
@@ -387,7 +387,7 @@ private:
     /// execute()'s body, without its scope of the timer on Windows: natively takes a unit of
     /// the run list's semaphore if one is posted and then picks (run_taken()); on WebAssembly
     /// picks at once. Whether a chunk ran.
-    bool run_next_job();
+    bool run_next_chunk();
 
     /**
      * @brief The loop of a thread that takes no REALTIME work (takes_realtime_work() false: a
@@ -420,6 +420,10 @@ private:
      */
     bool wait_for_unit();
 #endif
+
+    /// The wake owed when the loop ends: a unit this thread added for itself without a wake (it
+    /// takes such a unit at its next look, which a stop may take away) goes to a sleeper.
+    void wake_behind_the_loop() noexcept;
 
     /**
      * @brief Picks a chunk (RunList::take) and runs it: whether one was taken

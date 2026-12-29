@@ -424,11 +424,13 @@ TEST(RunListSessions, AChunkItsRingHasNoRoomForIsADroppedHop) {
 
 // ---- the order on one thread --------------------------------------------------------------------
 
-// A hop-64 session's chunks go before a hop-4096 session's when they are due first, though the long
-// hop's chunk went onto its ring first: on the context's one realtime thread, at one priority, the
-// order is the deadline (when the driver thread will collect the chunk: the next call, 1.3 ms out
-// for the short hop, 85 ms for the long one). A third handler's chunk holds the thread inside its
-// engine while the two push, so that both are on the list when it looks.
+// A hop-64 session's chunks go before a hop-4096 session's when they are due first: on the
+// context's one realtime thread, at one priority, the order is the deadline (when the driver thread
+// will collect the chunk: the next call, 1.3 ms out for the short hop, 85 ms for the long one),
+// whichever went onto its ring first. Twice: the long hop's chunk pushed first (a first-in-first-
+// out pick would run it first), then last (so would a last-in-first-out one). A third handler's
+// chunk holds the thread inside its engine while the two push, so that both are on the list when
+// it looks.
 TEST(RunListSessions, ShortHopChunksDueFirstGoBeforeALongHopsChunk) {
     if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
     RunOrder order;
@@ -451,38 +453,64 @@ TEST(RunListSessions, ShortHopChunksDueFirstGoBeforeALongHopsChunk) {
     static_cast<void>(process_block(busy.m_handler, 64));
     ASSERT_TRUE(blocker.wait_inside(1));
     static_cast<void>(process_block(long_hop.m_handler, 4096));
-    const auto shorts = std::min<size_t>(4, anira_handler_num_entries(short_hop.m_handler));
+    // Half the short hop's pool per round: the first round's chunks are not collected yet when
+    // the second forms its own.
+    const auto shorts =
+        std::max<size_t>(1,
+                         std::min<size_t>(4, anira_handler_num_entries(short_hop.m_handler) / 2));
     for (size_t call = 0; call < shorts; ++call) {
         static_cast<void>(process_block(short_hop.m_handler, 64));
     }
     blocker.m_open.store(true);
     ASSERT_TRUE(order.wait_for(1 + shorts));
     EXPECT_EQ(order.tags(), std::string(shorts, 'S') + "L")
-        << "the long hop's chunk went before short-hop chunks due first";
+        << "the long hop's chunk, pushed first, went before short-hop chunks due first";
+
+    blocker.m_open.store(false);
+    static_cast<void>(process_block(busy.m_handler, 64));
+    ASSERT_TRUE(blocker.wait_inside(1));
+    for (size_t call = 0; call < shorts; ++call) {
+        static_cast<void>(process_block(short_hop.m_handler, 64));
+    }
+    static_cast<void>(process_block(long_hop.m_handler, 4096));
+    blocker.m_open.store(true);
+    ASSERT_TRUE(order.wait_for(2 * (1 + shorts))) << order.tags();
+    EXPECT_EQ(order.tags().substr(1 + shorts), std::string(shorts, 'S') + "L")
+        << "the long hop's chunk, pushed last, went before short-hop chunks due first";
     EXPECT_EQ(anira_handler_rt_error(short_hop.m_handler), ANIRA_OK);
     EXPECT_EQ(anira_handler_rt_error(long_hop.m_handler), ANIRA_OK);
 }
 
 // Under overload a higher-priority Hard handler goes first: on the context's one realtime thread,
 // held inside another handler's engine while both push, the chunks of the handler at priority 90
-// run before those of the handler at priority 30, though the latter's went onto its ring first and
-// are due first.
+// run before those of the handler at priority 30. Twice: the lower priority's chunks pushed first
+// and due first (a first-in-first-out or an earliest-deadline pick would run them first); then a
+// hop-4096 handler at 90 pushed first and due last, a hop-64 handler at 30 behind it (a
+// last-in-first-out or an earliest-deadline pick would run the latter first).
 TEST(RunListSessions, AHigherPriorityHardHandlerGoesFirstUnderOverload) {
     if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
     RunOrder order;
     InsideGate blocker;
     TaggedEngine high_engine(order, 'H');
     TaggedEngine low_engine(order, 'L');
+    TaggedEngine high_long_engine(order, 'h');
+    TaggedEngine low_short_engine(order, 'l');
     const anira_test::Context context(1);
     anira_test::Handler busy(context, hop_model(256, 1), {}, {}, blocker.engine());
     anira_test::Handler low(context, hop_model(256, 1), {}, {}, low_engine.engine());
     anira_test::Handler high(context, hop_model(256, 1), {}, {}, high_engine.engine());
+    anira_test::Handler high_long(context, hop_model(4096, 1), {}, {}, high_long_engine.engine());
+    anira_test::Handler low_short(context, hop_model(64, 1), {}, {}, low_short_engine.engine());
+    const anira_test::DestroyFirst destroy_low_short(low_short);
+    const anira_test::DestroyFirst destroy_high_long(high_long);
     const anira_test::DestroyFirst destroy_high(high);
     const anira_test::DestroyFirst destroy_low(low);
     const anira_test::DestroyFirst destroy_busy(busy, &blocker);
     ASSERT_EQ(busy.prepare(contract_at(256, 2.0)), ANIRA_OK) << busy.m_err.message;
     ASSERT_EQ(low.prepare(contract_at(256, 2.0, 30)), ANIRA_OK) << low.m_err.message;
     ASSERT_EQ(high.prepare(contract_at(256, 2.0, 90)), ANIRA_OK) << high.m_err.message;
+    ASSERT_EQ(high_long.prepare(contract_at(4096, 5.0, 90)), ANIRA_OK) << high_long.m_err.message;
+    ASSERT_EQ(low_short.prepare(contract_at(64, 0.5, 30)), ANIRA_OK) << low_short.m_err.message;
     ASSERT_EQ(anira_num_realtime_threads(), 1U);
     anira_scheduling policy = ANIRA_SCHEDULING_AUTO;
     int32_t value = 0;
@@ -504,7 +532,22 @@ TEST(RunListSessions, AHigherPriorityHardHandlerGoesFirstUnderOverload) {
     blocker.m_open.store(true);
     ASSERT_TRUE(order.wait_for(2 * calls));
     EXPECT_EQ(order.tags(), std::string(calls, 'H') + std::string(calls, 'L'))
-        << "the lower priority went first";
+        << "the lower priority, pushed first and due first, went first";
+
+    blocker.m_open.store(false);
+    static_cast<void>(process_block(busy.m_handler, 256));
+    ASSERT_TRUE(blocker.wait_inside(1));
+    static_cast<void>(process_block(high_long.m_handler, 4096));
+    const auto shorts = std::min<size_t>(3, anira_handler_num_entries(low_short.m_handler));
+    for (size_t call = 0; call < shorts; ++call) {
+        static_cast<void>(process_block(low_short.m_handler, 64));
+    }
+    blocker.m_open.store(true);
+    ASSERT_TRUE(order.wait_for(2 * calls + 1 + shorts));
+    EXPECT_EQ(order.tags().substr(2 * calls), "h" + std::string(shorts, 'l'))
+        << "the lower priority, pushed last and due first, went first";
+    EXPECT_EQ(anira_handler_rt_error(high_long.m_handler), ANIRA_OK);
+    EXPECT_EQ(anira_handler_rt_error(low_short.m_handler), ANIRA_OK);
     EXPECT_EQ(anira_handler_rt_error(low.m_handler), ANIRA_OK);
     EXPECT_EQ(anira_handler_rt_error(high.m_handler), ANIRA_OK);
 }

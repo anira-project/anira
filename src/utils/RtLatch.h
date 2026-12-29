@@ -163,7 +163,7 @@ private:
 /// The operational real-time sites of the scheduler, one process-wide latch each.
 enum class RtSite : uint8_t {
     NoFreeInferenceQueue,      // S1  Core: no free inference queue in the session
-    EnqueueDropped,            // S2  Core: the session's ring of the run list refused the chunk
+    RingFull,                  // S2  Core: the session's ring of the run list refused the chunk
     OutputNotConsumed,         // S4  InferenceManager: a receive buffer is full
     DeadlinePopWithoutRatio,   // S5  InferenceManager: a 2.x deadline pop without a ratio
     CatchUpMissingSamples,     // S6  InferenceManager: missing samples caught up

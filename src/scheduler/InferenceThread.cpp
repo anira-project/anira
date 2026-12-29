@@ -372,6 +372,7 @@ void InferenceThread::run_loop() {
 #ifndef __EMSCRIPTEN__
     if (m_wait_strategy == ANIRA_WAIT_BLOCKING) {
         run_loop_blocking();
+        wake_behind_the_loop();
         return;
     }
 #endif
@@ -397,12 +398,20 @@ void InferenceThread::run_loop() {
                                     "continues");
         }
     }
+    wake_behind_the_loop();
 #ifdef __EMSCRIPTEN__
     // This thread runs no further engine call: what its JavaScript engines built for the
     // models still loaded goes here, on its own thread, while the object still counts as
     // inside its loop (stop() waits for the Worker to leave and terminates it behind this).
     em::release_all_js_models();
 #endif
+}
+
+void InferenceThread::wake_behind_the_loop() noexcept {
+    // A unit this thread added for itself without a wake (its own post behind a chunk, a pick's
+    // give-back), which a stop left it no turn to take: one thread asleep on the run list takes
+    // it now rather than at the end of its slice. No system call while none sleeps there.
+    m_run_list.wake(1);
 }
 
 #ifndef __EMSCRIPTEN__
@@ -459,7 +468,7 @@ void InferenceThread::exponential_backoff() {
         // once instead of missing the chunk.
         const uint32_t seen = s_wake.load(std::memory_order::acquire);
 #endif
-        if (run_next_job()) { return; }
+        if (run_next_chunk()) { return; }
         count_wait(s_num_spin_waits, counted);
 #ifdef ANIRA_INFERENCE_WAKE_WORD
         // WebAssembly: the last phase parks on the wake word, bounded, instead of the Backoff's
@@ -489,7 +498,7 @@ bool InferenceThread::execute() {
     ChunkMark::prime_this_thread();
     // A thread that takes no REALTIME work runs nothing (wait_for_stop()).
     if (!takes_realtime_work()) { return false; }
-    return run_next_job();
+    return run_next_chunk();
 }
 
 void InferenceThread::wait_for_stop() {
@@ -509,7 +518,7 @@ void InferenceThread::wait_for_stop() {
     }
 }
 
-bool InferenceThread::run_next_job() {
+bool InferenceThread::run_next_chunk() {
 #ifdef __EMSCRIPTEN__
     // WebAssembly: a JavaScript engine's object of a loaded model lives in the realm of the
     // thread that runs its calls, so the model's unload cannot release it from the control
@@ -572,49 +581,37 @@ void InferenceThread::run_taken(const Taken& taken) noexcept {
         // This thread runs a chunk of the session from here: a control entry of the session's
         // handler called inside it is refused instead of waiting for the chunk (ChunkMark).
         const ChunkMark mark(session);
-        if (taken.m_offer) {
-            // An offer's claim named the chunk's formation by its 24-bit claim sequence alone,
-            // which wraps: a chunk of a later formation whose plan's model is not the one whose
-            // instance the pick claimed is not run on it. A dropped hop (ANIRA_ERROR_CAPACITY
-            // in the handler's rt_error): zeros at its stream position.
-            const SessionElement::PlanSlot* const stamped = chunk.m_slot;
-            if (stamped == nullptr || stamped->m_prepared == nullptr ||
-                !stamped->m_prepared->claims_instance() ||
-                &stamped->m_prepared->loaded() != taken.m_model) {
-                static_cast<void>(session.m_rt->record_drop());
-                session.complete_with_zeros(chunk_ptr);
-                signalled = true;
-            }
-        }
-        if (!signalled) {
-            slot = chunk.take_slot();
-            // A wait-free reset (Core::reset_session) bumped the generation: the chunk's result
-            // would be discarded, so no model runs, but the done signal is published as a run
-            // would publish it, so the driver thread's reclaim frees the struct.
-            const bool stale = chunk.m_dispatch_generation !=
-                               session.m_generation.load(std::memory_order::seq_cst);
-            if (stale || session.m_initialized.load(std::memory_order::seq_cst)) {
-                if (!stale) {
-                    // The executor the pick chose: the instance it claimed, the session's own
-                    // (its chunks run one at a time, or a session without a Hard stream's one
-                    // chunk), or the engine room's claim loop on the shared slots.
-                    const uint32_t executor = taken.m_model != nullptr ? taken.m_instance
-                                              : session.inference_threads_run_own_executor()
-                                                  ? Core::k_own
-                                                  : Core::k_unclaimed;
-                    Core::run_inference(session, chunk, slot, executor, stop);
-                    served = taken.m_offer;
+        // An offer taken here was claimed for its model by the pick (SessionElement::
+        // claim_offer, which completes one that wrapped onto another plan inside the pick).
+        slot = chunk.take_slot();
+        // A wait-free reset (Core::reset_session) bumped the generation: the chunk's result
+        // would be discarded, so no model runs, but the done signal is published as a run
+        // would publish it, so the driver thread's reclaim frees the struct.
+        const bool stale =
+            chunk.m_dispatch_generation != session.m_generation.load(std::memory_order::seq_cst);
+        if (stale || session.m_initialized.load(std::memory_order::seq_cst)) {
+            if (!stale) {
+                // The executor the pick chose: the instance it claimed, the session's own
+                // (its chunks run one at a time, or a session without a Hard stream's one
+                // chunk), or the engine room's claim loop on the shared slots.
+                uint32_t executor = Core::k_unclaimed;
+                if (taken.m_model != nullptr) {
+                    executor = taken.m_instance;
+                } else if (session.inference_threads_run_own_executor()) {
+                    executor = Core::k_own;
                 }
-                // The done signal: DONE in the chunk's completion word, and the semaphore's
-                // release only when the driver thread registered as its waiter.
-                chunk.m_completion.complete();
-            } else {
-                // The session is momentarily uninitialised (its prepare or its release empties
-                // its ring): silence, so the struct is not stranded without its done signal.
-                session.complete_with_zeros(chunk_ptr);
+                Core::run_inference(session, chunk, slot, executor, stop);
+                served = taken.m_offer;
             }
-            signalled = true;
+            // The done signal: DONE in the chunk's completion word, and the semaphore's
+            // release only when the driver thread registered as its waiter.
+            chunk.m_completion.complete();
+        } else {
+            // The session is momentarily uninitialised (its prepare or its release empties
+            // its ring): silence, so the struct is not stranded without its done signal.
+            session.complete_with_zeros(chunk_ptr);
         }
+        signalled = true;
     } catch (...) {
         // Last resort (Core::run_inference catches what the model throws): never a struct
         // stranded without its done signal, never one signalled twice.
