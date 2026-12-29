@@ -45,13 +45,21 @@ struct ChunkRef {
     engine::Loaded* m_model = nullptr;
     /// When the driver thread will collect the chunk (D15): nanoseconds of
     /// std::chrono::steady_clock (the forming call's start plus the chunk's deadline after it).
+    /// An Async job's: its deadline, INT64_MAX for a job without one (last in its priority).
     int64_t m_deadline_ns = 0;
 
     static constexpr uint32_t k_offer = 1U << 31;
     static constexpr uint32_t k_sequence_mask = (1U << 24) - 1;
+    /// An Async job (scheduler::JobTable): m_entry is its ticket's slot, not a struct of the pool,
+    /// and the low 16 bits of m_offer its generation. The pick claims a free chunk of the
+    /// session's pool for it before it takes it (SessionElement::claim_job_chunk).
+    static constexpr uint32_t k_job = 1U << 30;
+    static constexpr uint32_t k_generation_mask = 0xffffU;
 
     bool offer() const noexcept { return (m_offer & k_offer) != 0; }
     uint32_t sequence() const noexcept { return m_offer & k_sequence_mask; }
+    bool job() const noexcept { return (m_offer & k_job) != 0; }
+    uint32_t generation() const noexcept { return m_offer & k_generation_mask; }
 };
 
 /**
@@ -71,6 +79,13 @@ struct ChunkRef {
  * executor carries the model's state from one chunk to the next), is held by the thread that
  * takes its chunk (try_hold(), a compare-and-swap) until that chunk is done (let_go()); only the
  * holder pops. Its next chunk becomes claimable at the let-go: that thread posts its unit.
+ *
+ * An Async session's ring has several producers: every thread that submits a job pushes
+ * (push_shared(), from any thread at once). Each entry then carries a sequence word (Vyukov's
+ * bounded queue): a producer claims a position with a compare-and-swap of the tail, writes the
+ * entry and publishes it by its sequence; a consumer reads an entry only once its sequence says
+ * published, and the pop gives the entry back to the producers by its sequence. The tail and the
+ * head still only grow, and a pop is still one compare-and-swap of the head.
  */
 class Actor {
 public:
@@ -87,14 +102,27 @@ public:
      * Control thread, while no thread pushes or pops (the session is off the run list and its
      * ring empty): allocates. Every index starts over.
      *
-     * @param capacity The most chunk references the ring holds: the session's struct pool
+     * @param capacity The most chunk references the ring holds: the session's struct pool (an
+     * Async session's ticket table)
      * @param priority The session's priority on its list (anira_handler_get_scheduling's value)
      * @param one_at_a_time Whether the session's chunks run one at a time, in order
+     * @param multi_producer Whether several threads push at once (push_shared(): an Async
+     * session's submits); else one producer pushes (push())
      */
-    void prepare(size_t capacity, int32_t priority, bool one_at_a_time);
+    void prepare(size_t capacity,
+                 int32_t priority,
+                 bool one_at_a_time,
+                 bool multi_producer = false);
 
-    /// Producer: appends `ref`; false, and nothing appended, when the ring is full.
+    /// The single producer: appends `ref`; false, and nothing appended, when the ring is full.
     bool push(const ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
+
+    /// One of several producers (a ring prepared multi_producer): appends `ref`, from any thread
+    /// at once; false, and nothing appended, when the ring is full. Lock-free: a producer whose
+    /// claim of the tail loses to another one's claims the next position. The publication (the
+    /// entry's sequence) is sequentially consistent: the producer's look behind it pairs with a
+    /// release and its thread's look at the ring.
+    bool push_shared(const ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
 
     /// Consumer: the head's index and its entry; false when the ring is empty. The entry is
     /// valid only if pop(head) succeeds afterwards.
@@ -156,7 +184,15 @@ private:
         std::atomic<uint64_t> m_ref{0};  ///< m_entry | m_offer << 32
         std::atomic<engine::Loaded*> m_model{nullptr};
         std::atomic<int64_t> m_deadline_ns{0};
+        /// A multi-producer ring's sequence (the class's comment): position p's entry is free
+        /// for its producer at p, published at p + 1, free again for position p + capacity.
+        std::atomic<uint64_t> m_sequence{0};
     };
+
+    /// Writes `ref` into `slot` (relaxed: the publication orders it).
+    static void write(Slot& slot, const ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
+    /// Reads `slot` into `ref` (relaxed: valid only when the pop that follows succeeds).
+    static void read(const Slot& slot, ChunkRef& ref) noexcept ANIRA_NONBLOCKING;
 
     static_assert(std::atomic<uint64_t>::is_always_lock_free &&
                       std::atomic<int64_t>::is_always_lock_free &&
@@ -172,6 +208,7 @@ private:
     int32_t m_priority = 0;
     std::atomic<uint32_t> m_held{0};
     bool m_one_at_a_time = false;
+    bool m_multi_producer = false;
     /// The next entry to push: the producer's alone.
     alignas(k_false_sharing_span) std::atomic<uint64_t> m_tail{0};
 };
