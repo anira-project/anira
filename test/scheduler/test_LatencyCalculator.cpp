@@ -24,6 +24,22 @@
 
 using namespace anira;
 
+namespace {
+/// A uniform integer in [low, high] from the engine's raw output. std::mt19937's sequence is the
+/// standard's, while every std:: distribution is its library's own (libstdc++, libc++ and the MSVC
+/// STL draw differently from one engine), so the randomized cases of this file, and the counts that
+/// check what they cover, are the same on every platform.
+int64_t draw(std::mt19937& random, int64_t low, int64_t high) {
+    const auto span = static_cast<uint64_t>(high - low) + 1U;
+    return low + static_cast<int64_t>(static_cast<uint64_t>(random()) % span);
+}
+
+/// A uniform double in [0, 1) from the engine's raw output (draw()).
+double draw_unit(std::mt19937& random) {
+    return static_cast<double>(random()) / 4294967296.0;
+}
+}  // namespace
+
 // =============================================================================
 // Building blocks: Rath & Geier, "Minimum required delay for realtime block size
 // adaptation in digital audio signal processing", LAC 2026.
@@ -745,28 +761,23 @@ TEST(LatencyCalculatorSync, OneStreamedOutputKeepsItsFloorAndNoneReportsZero) {
 // figure, and the least such vector (least_coherent searches for it without a gcd).
 TEST(LatencyCalculatorSync, TheResultIsTheLeastCoherentFigure) {
     std::mt19937 random(235);
-    std::uniform_int_distribution<size_t> hop_of(1, 2048);
-    std::uniform_int_distribution<int> count_of(1, 4);
-    std::uniform_int_distribution<int> percent(0, 99);
-    std::uniform_int_distribution<int64_t> denominator_of(1, 600);
     size_t raised = 0;
     for (int trial = 0; trial < 2000; ++trial) {
         std::vector<size_t> hops;
-        int const count = count_of(random);
+        const int64_t count = draw(random, 1, 4);
         while (std::ranges::count_if(hops, [](size_t hop) { return hop > 0; }) < count) {
-            hops.push_back(percent(random) < 15 ? 0 : hop_of(random));
+            hops.push_back(draw(random, 0, 99) < 15 ? 0
+                                                    : static_cast<size_t>(draw(random, 1, 2048)));
         }
         // Even trials: one Lambda = numerator / denominator for every output, floor(P_i Lambda).
         // Odd trials: an arbitrary figure per output, up to four of its hops.
-        int64_t const denominator = denominator_of(random);
-        int64_t const numerator =
-            std::uniform_int_distribution<int64_t>(0, 4 * denominator)(random);
+        int64_t const denominator = draw(random, 1, 600);
+        int64_t const numerator = draw(random, 0, 4 * denominator);
         std::vector<unsigned int> latencies;
         for (size_t const hop : hops) {
             auto const p = static_cast<int64_t>(hop);
-            int64_t const figure = trial % 2 == 0
-                                       ? p * numerator / denominator
-                                       : std::uniform_int_distribution<int64_t>(0, 4 * p)(random);
+            int64_t const figure =
+                trial % 2 == 0 ? p * numerator / denominator : draw(random, 0, 4 * p);
             latencies.push_back(static_cast<unsigned int>(figure));
         }
         std::vector<unsigned int> const result = LatencyCalculator::sync_latencies(latencies, hops);
@@ -2161,7 +2172,7 @@ TEST(LatencyCalculatorQuantum, VaryingBlocksOnTheQuantumAreCoveredInline) {
     size_t checked = 0;
     for (const QuantumRange& range : ranges) {
         const std::vector<int64_t> blocks = range.blocks();
-        std::uniform_int_distribution<size_t> pick(0, blocks.size() - 1);
+        const auto last = static_cast<int64_t>(blocks.size()) - 1;
         for (const int64_t output_hop : {range.m_hop, int64_t{1}, 2 * range.m_hop, int64_t{5}}) {
             const capi::Derived derived = streams({range.m_hop}, {output_hop});
             const LatencyCalculator sized(derived, range.contract(48000.0, 0.0, 0.5), 1, 0.0, 0.0);
@@ -2169,7 +2180,9 @@ TEST(LatencyCalculatorQuantum, VaryingBlocksOnTheQuantumAreCoveredInline) {
             int64_t worst = 0;
             for (int trial = 0; trial < 20; ++trial) {
                 std::vector<int64_t> sequence(4000);
-                for (int64_t& block : sequence) { block = blocks[pick(random)]; }
+                for (int64_t& block : sequence) {
+                    block = blocks[static_cast<size_t>(draw(random, 0, last))];
+                }
                 const int64_t need = brute_inline_need(sequence, range.units_per_hop(), output_hop);
                 EXPECT_LE(need, static_cast<int64_t>(latency))
                     << range.describe() << ", output hop " << output_hop << ", trial " << trial;
@@ -2540,9 +2553,7 @@ LatencyCalculator varying_calculator(const VaryingCase& c,
 // to the pool's limit, pickups and driver ratios.
 TEST(LatencyCalculatorVarying, TheBoundCoversTheSimulatedWindows) {
     std::mt19937 random(20261223);
-    const auto pick = [&random](int64_t low, int64_t high) {
-        return std::uniform_int_distribution<int64_t>(low, high)(random);
-    };
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
     size_t checked = 0;
     for (int i = 0; i < 3000; ++i) {
         VaryingCase c;
@@ -3375,7 +3386,6 @@ int64_t largest_block_within(const std::vector<int64_t>& blocks, int64_t room) {
 /// window's end; a paced host's one each.
 Periods random_periods(const TimedCase& c, std::mt19937& random, size_t count, bool burst) {
     const std::vector<int64_t> blocks = c.blocks();
-    std::uniform_real_distribution<double> chance(0.0, 1.0);
     const int64_t window_units = c.m_hops.m_first * c.m_units;
     Periods periods;
     int64_t position = 0;
@@ -3388,8 +3398,9 @@ Periods random_periods(const TimedCase& c, std::mt19937& random, size_t count, b
                 if (block <= room) { fits.push_back(block); }
             }
             if (fits.empty()) { break; }
-            const double pick = chance(random);
-            int64_t block = fits[std::uniform_int_distribution<size_t>(0, fits.size() - 1)(random)];
+            const double pick = draw_unit(random);
+            int64_t block =
+                fits[static_cast<size_t>(draw(random, 0, static_cast<int64_t>(fits.size()) - 1))];
             if (pick < 0.3) {
                 block = fits.front();
             } else if (pick < 0.5) {
@@ -3406,7 +3417,7 @@ Periods random_periods(const TimedCase& c, std::mt19937& random, size_t count, b
             period.push_back(block);
             position += block;
             room -= block;
-            if (!burst || chance(random) < 0.35) { break; }
+            if (!burst || draw_unit(random) < 0.35) { break; }
         }
         periods.push_back(period);
     }
@@ -3651,9 +3662,7 @@ TEST(LatencyCalculatorSequences, TheIssuesPatternNeverMisses) {
 // it in some cases.
 TEST(LatencyCalculatorSequences, RandomAndWorstSequencesNeverMiss) {
     std::mt19937 random(330);
-    const auto pick = [&random](int64_t low, int64_t high) {
-        return std::uniform_int_distribution<int64_t>(low, high)(random);
-    };
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
     size_t checked = 0;
     size_t reached = 0;
     size_t raised = 0;
@@ -3879,9 +3888,7 @@ TEST(LatencyCalculatorSequences, InlineDeliversEveryBlockWithTheChunkingAlone) {
 // need in some cases.
 TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeverMisses) {
     std::mt19937 random(331);
-    const auto pick = [&random](int64_t low, int64_t high) {
-        return std::uniform_int_distribution<int64_t>(low, high)(random);
-    };
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
     size_t exact_grids = 0;
     size_t workers = 0;
     size_t waiting_grids = 0;
@@ -4087,9 +4094,7 @@ TEST(LatencyCalculatorSequences, AFirstCallCollectsItsWindowsBeforeALargeBlockFo
 // the slots, under a burst or a paced host.
 TEST(LatencyCalculatorSequences, RangesWhoseCallsCollectWhatTheyFormNeverMissNorOverrun) {
     std::mt19937 random(392);
-    const auto pick = [&random](int64_t low, int64_t high) {
-        return std::uniform_int_distribution<int64_t>(low, high)(random);
-    };
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
     size_t collecting = 0;
     size_t checked = 0;
     for (int i = 0; i < 800; ++i) {
