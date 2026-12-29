@@ -106,7 +106,7 @@ names the tensor and what each plan's engine lacks (:ref:`usage-flexible-windows
   execution, whose latency counts the calls an inference takes, or, where the host's blocks never
   get that small, declare its true ``host_block_min``.
 
-Up to 3.0.0-alpha.4 a flexible window ran one pinned length on any engine; such a model now needs
+Up to 3.0.0-alpha.5 a flexible window ran one pinned length on any engine; such a model now needs
 one of the above.
 
 Prepare fails with ``ANIRA_ERROR_INVALID_STATE`` about the warm-up

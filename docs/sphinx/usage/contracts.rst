@@ -138,10 +138,10 @@ add to it in two ways:
 **No added latency**, the classic plugin mode, holds only where both are nothing: inline execution,
 and every host block a legal window (a block above the largest splitting into legal windows with
 nothing left over). anira reports it where the smallest legal anchor hop is one element and the
-blocks are whole elements (a window from 1 without a window quantum above 1): every block is then
-legal, or splits with nothing left over. A larger smallest window reports what may wait, one less
-than its anchor hop, whatever the blocks, even where every block of the grid is itself a legal
-window. Inline, under blocks of 1 to 512 at 48 kHz, ``[1, 4096]`` reports 0 samples and
+blocks are whole elements (a window from 1, with no window quantum above 1 and no time ratio that
+makes the anchor hops coarser): every block is then legal, or splits with nothing left over. A
+larger smallest anchor hop reports what may wait, one less than it, whatever the blocks, even where
+every block of the grid is itself a legal window. Inline, under blocks of 1 to 512 at 48 kHz, ``[1, 4096]`` reports 0 samples and
 ``[64, 4096]`` 63 (a block of 37 waits for the next call); the example
 ``examples/minimal-inference/per-call-windows/`` runs the first (:ref:`examples-benchmarks`).
 
@@ -174,7 +174,7 @@ blocks (:doc:`../latency`). Declare one:
 - for a model that should run one length whatever the host's blocks.
 
 A dynamic Time axis without a declared window derives the flexible window ``[1, unbounded]``
-(:ref:`usage-windows`), so it needs per-call lengths too. Up to 3.0.0-alpha.4 prepare pinned a
+(:ref:`usage-windows`), so it needs per-call lengths too. Up to 3.0.0-alpha.5 prepare pinned a
 flexible window to one length from the host's largest block (the plan report's ``window``), on any
 engine; a model that relied on that declares that length as its fixed window:
 
