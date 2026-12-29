@@ -93,9 +93,10 @@ constexpr EngineTime k_erratic{.m_a = 0.2, .m_b = 0.0004, .m_erratic_window = 64
 /// Level: a large overhead and little per element (0.51 ms at the smallest window, 0.91 ms at the
 /// largest), above the convex engine at the small windows and far below it at the large ones.
 constexpr EngineTime k_level{.m_a = 0.5, .m_b = 0.0001};
-/// Its overhead heavier (0.91 ms at the smallest window, 0.95 ms at a window of 512): above the
-/// plugin engine at the small windows, below it at 512.
-constexpr EngineTime k_heavy_level{.m_a = 0.9, .m_b = 0.0001};
+/// Its overhead heavier (0.76 ms at the smallest window, 0.80 ms at a window of 512): above the
+/// plugin engine at the small windows, below it at 512 by a quarter, more than the 20 % spread a
+/// stable warm-up accepts.
+constexpr EngineTime k_heavy_level{.m_a = 0.75, .m_b = 0.0001};
 
 constexpr const char* k_linear_id = "test.estimate_linear";
 constexpr const char* k_sublinear_id = "test.estimate_sublinear";
@@ -718,7 +719,7 @@ TEST(AbiEstimate, AnAddedVariantSlowerAtSomeWindowsWarnsThoughItsPeakIsLower) {
 // A hybrid stream's batches read the estimates window by window too. On windows of 64 to 512 (a
 // call of 4096 runs eight) and host blocks from 64, a stream measured on the plugin engine (0.18 ms
 // at the smallest window, 1.07 ms at the largest) collects every batch in its own call. A variant
-// added on the heavy level engine (0.91 ms and 0.95 ms), whose peak is the lower, takes more than
+// added on the heavy level engine (0.76 ms and 0.80 ms), whose peak is the lower, takes more than
 // the driver's share of a block of 64 at the smallest window: its batches need a call more than
 // the stream's delay, and the add warns.
 TEST(AbiEstimate, AHybridAddReadsTheStreamsEstimateAtEachWindow) {
