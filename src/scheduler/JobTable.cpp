@@ -47,10 +47,16 @@ std::array<int64_t, ANIRA_MAX_RANK> strides_of(const anira_tensor& tensor) noexc
     std::array<int64_t, ANIRA_MAX_RANK> strides{};
     const uint32_t ndim = tensor.ndim < ANIRA_MAX_RANK ? tensor.ndim : ANIRA_MAX_RANK;
     const bool planar = tensor_run::is_planar(tensor);
+    // Under ANIRA_TENSOR_PLANAR strides[0] is ignored. An axis of one element is never stepped:
+    // its stride is 1, whatever the descriptor says (submit bounds the strides of the others).
     bool any = false;
-    for (uint32_t axis = 0; axis < ndim; ++axis) { any = any || tensor.strides[axis] != 0; }
+    for (uint32_t axis = planar ? 1U : 0U; axis < ndim; ++axis) {
+        any = any || tensor.strides[axis] != 0;
+    }
     if (any) {
-        for (uint32_t axis = 0; axis < ndim; ++axis) { strides.at(axis) = tensor.strides[axis]; }
+        for (uint32_t axis = 0; axis < ndim; ++axis) {
+            strides.at(axis) = tensor.shape[axis] > 1 ? tensor.strides[axis] : 1;
+        }
     } else {
         // Packed row-major over the shape, inside each plane under PLANAR.
         int64_t step = 1;

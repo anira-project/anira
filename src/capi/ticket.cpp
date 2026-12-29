@@ -108,7 +108,9 @@ anira_status refuse(anira_handler& handler,
 
 // What a host tensor's description is, against its slot's dtype and rank (not its extents): the
 // checks every non-empty tensor of a job passes, in the order domain, acquire, flags, rank,
-// dtype, memory and strides.
+// extents' signs, dtype, memory (a planar tensor's plane count and its planes), strides, the
+// reach of its offsets (every product over the descriptor within int64 and its bytes within
+// ptrdiff_t) and the alignment of its first element.
 anira_status host_tensor_status(const anira_tensor& tensor,
                                 const JobSlot& slot,
                                 bool output,
@@ -153,7 +155,12 @@ anira_status host_tensor_status(const anira_tensor& tensor,
         why = "the tensor names no memory";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
-    if (planar && tensor.ndim > 0) {
+    if (planar &&
+        (tensor.ndim == 0 || !std::cmp_equal(tensor.handle.planes.count, tensor.shape[0]))) {
+        why = "the tensor's plane count is not its shape[0]";
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    if (planar) {
         for (int64_t plane = 0; plane < tensor.shape[0]; ++plane) {
             if (tensor.handle.planes.ptrs[plane] == nullptr) {
                 why = "a plane of the tensor names no memory";
@@ -161,8 +168,9 @@ anira_status host_tensor_status(const anira_tensor& tensor,
             }
         }
     }
+    // Under ANIRA_TENSOR_PLANAR strides[0] is ignored: the rest decide whether it is packed.
     bool any_stride = false;
-    for (uint32_t axis = 0; axis < tensor.ndim; ++axis) {
+    for (uint32_t axis = planar ? 1U : 0U; axis < tensor.ndim; ++axis) {
         any_stride = any_stride || tensor.strides[axis] != 0;
     }
     if (any_stride) {
@@ -173,9 +181,11 @@ anira_status host_tensor_status(const anira_tensor& tensor,
             }
         }
     }
-    // Every product the conformance check and the copies form over the descriptor fits int64: the
-    // extents' (zero extents aside, as a packed stride steps over them) and the largest element
-    // offset, in bytes. A descriptor past it describes no memory a host has.
+    // Every product the conformance check and the copies form over the descriptor fits: the
+    // extents' within int64 (zero extents aside, as a packed stride steps over them) and the
+    // largest element offset within int64, in bytes within ptrdiff_t (a copy's steps; an axis of
+    // one element is never stepped, strides_of). A descriptor past it describes no memory a host
+    // has.
     const auto element_size = static_cast<int64_t>(anira::tensor_run::dtype_size(slot.m_dtype));
     int64_t product = 1;
     int64_t reach = 0;
@@ -192,7 +202,7 @@ anira_status host_tensor_status(const anira_tensor& tensor,
         reach += (extent - 1) * stride;
     }
     if (!any_stride) { reach = product - 1; }
-    if (element_size > 0 && reach > INT64_MAX / element_size) {
+    if (element_size > 0 && reach > static_cast<int64_t>(PTRDIFF_MAX) / element_size) {
         why = "the tensor's extents or strides address past int64";
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -255,7 +265,7 @@ anira_status follower_run_status(const JobSlot& slot,
                                  const char*& why) noexcept ANIRA_NONBLOCKING {
     run = follow(anchor.m_run, slot);
     if (run < 0) {
-        why = "the anchor's padded window is no whole count by the tensor's time ratio";
+        why = "the anchor's run window is no whole count by the tensor's time ratio";
         return ANIRA_ERROR_CONFIG;
     }
     if (!legal_window(slot, run)) {

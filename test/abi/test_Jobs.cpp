@@ -1831,6 +1831,86 @@ TEST(AbiJobs, ADescriptorAddressingPastInt64IsRefused) {
         ANIRA_ERROR_INVALID_ARGUMENT)
         << "2^62 elements of 4 bytes";
     EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+    // Strides whose sum passes int64 with few elements: [2, 3] at 2^62 on both axes.
+    const std::array<int64_t, 2> six{2, 3};
+    anira_tensor_init_host(&input, data.data(), ANIRA_DTYPE_F32, 2, six.data());
+    input.strides[0] = int64_t{1} << 62;
+    input.strides[1] = int64_t{1} << 62;
+    anira_tensor_init_host(&output, data.data(), ANIRA_DTYPE_F32, 2, six.data());
+    EXPECT_EQ(
+        anira_handler_submit(handler.get(), &input, 1, &output, 1, nullptr, -1.0, nullptr, &ticket),
+        ANIRA_ERROR_INVALID_ARGUMENT)
+        << "2^62 + 2 * 2^62 elements";
+    EXPECT_EQ(ticket, ANIRA_TICKET_INVALID);
+}
+
+// A planar tensor as tensor.h describes it: its plane count is its shape[0] (a count that differs
+// is refused before a plane is read), strides[0] is ignored (strides {k, 0} are packed planes),
+// and an axis of one element is never stepped, whatever its stride: the copy of such a job is
+// right and forms no product past int64.
+TEST(AbiJobs, APlanarTensorIsReadAsTensorHDescribesIt) {
+    const Context context;
+    const IdentityHandler handler(context, async_contract());
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    AlignedFloats source(16);
+    for (size_t i = 0; i < 16; ++i) { source[i] = static_cast<float>(i) + 1.0F; }
+    AlignedFloats made(16);
+    const std::array<const float*, 1> planes{source.data()};
+    const auto submit = [&](anira_tensor& in, int64_t n, anira_status& status) {
+        const anira_tensor out = row(made.data(), n);
+        anira_ticket ticket = ANIRA_TICKET_INVALID;
+        status =
+            anira_handler_submit(handler.get(), &in, 1, &out, 1, nullptr, -1.0, nullptr, &ticket);
+        return ticket;
+    };
+    anira_status status = ANIRA_OK;
+    {
+        const std::array<int64_t, 2> shape{1, 16};
+        anira_tensor in{};
+        anira_tensor_init_host_planar(&in,
+                                      static_cast<const void*>(planes.data()),
+                                      1,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      shape.data());
+        in.shape[0] = 2;
+        EXPECT_EQ(submit(in, 16, status), ANIRA_TICKET_INVALID);
+        EXPECT_EQ(status, ANIRA_ERROR_INVALID_ARGUMENT) << "two planes named, one given";
+    }
+    {
+        const std::array<int64_t, 2> shape{1, 16};
+        anira_tensor in{};
+        anira_tensor_init_host_planar(&in,
+                                      static_cast<const void*>(planes.data()),
+                                      1,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      shape.data());
+        in.strides[0] = 16;
+        in.strides[1] = 0;
+        std::ranges::fill(made.span(), -1.0F);
+        const anira_ticket ticket = submit(in, 16, status);
+        ASSERT_EQ(status, ANIRA_OK) << "strides {16, 0}: packed planes";
+        ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+        for (size_t i = 0; i < 16; ++i) { EXPECT_EQ(made[i], source[i]) << i; }
+    }
+    {
+        const std::array<int64_t, 2> shape{1, 1};
+        anira_tensor in{};
+        anira_tensor_init_host_planar(&in,
+                                      static_cast<const void*>(planes.data()),
+                                      1,
+                                      ANIRA_DTYPE_F32,
+                                      2,
+                                      shape.data());
+        in.strides[1] = int64_t{1} << 62;
+        std::ranges::fill(made.span(), -1.0F);
+        const anira_ticket ticket = submit(in, 1, status);
+        ASSERT_EQ(status, ANIRA_OK) << "an axis of one element is never stepped";
+        ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+        EXPECT_EQ(made[0], source[0]);
+        EXPECT_EQ(made[1], -1.0F);
+    }
 }
 
 // A padded job's window is counted without an addition past int64: a one-byte anchor of window
@@ -2457,6 +2537,8 @@ TEST(AbiJobs, ThePrepareRefusesWhatNoJobCouldRun) {
         EXPECT_NE(message.find("smallest window"), std::string::npos) << message;
         EXPECT_NE(message.find("window_min of the anchor"), std::string::npos)
             << "the advice that moves the smallest window: " << message;
+        EXPECT_EQ(message.find("denominator"), std::string::npos)
+            << "no rounding to a denominator of 1: " << message;
     }
     {
         // A follower whose first multiple of its quantum at or above its smallest window passes
