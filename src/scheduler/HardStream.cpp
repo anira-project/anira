@@ -101,6 +101,7 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
                                                m_pickup_margin_ms);
     m_block_hops = latency_calculator.get_block_hops();
     m_call_hops = capi::call_anchor_hops(session.m_derived, m_contract);
+    m_calls_collect_what_they_form = latency_calculator.calls_collect_what_they_form();
     m_input_driven = has_streamable_input();
     m_latency = latency_calculator.get_synced_output_latencies();
     // Twice the steady-state bound: a wait-free reset() leaves every in-flight

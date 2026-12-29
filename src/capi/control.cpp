@@ -2833,10 +2833,15 @@ void log_measurement([[maybe_unused]] const anira_handler& handler,
         latency +=
             (latency.empty() ? "" : ", ") + std::to_string(session.hard_stream().m_latency[i]);
     }
-    const std::string budget = measured ? "measured (the slowest of " +
-                                              std::to_string(report.m_plans.size()) +
-                                              (report.m_plans.size() == 1 ? " plan)" : " plans)")
-                                        : std::string("explicit");
+    // Under a measured budget the session runs the slowest plan's figure, or where the calls vary
+    // in length the peak of an estimate at or above every plan's at each window, which may lie
+    // above every plan's own.
+    const std::string plan_count =
+        std::to_string(report.m_plans.size()) + (report.m_plans.size() == 1 ? " plan" : " plans");
+    const std::string budget = !measured    ? std::string("explicit")
+                               : calls_vary ? "measured (the peak of an estimate covering " +
+                                                  plan_count + " at each window)"
+                                            : "measured (the slowest of " + plan_count + ")";
     // A hybrid session is sized as a worker's, for its k parallel inferences: its record is a
     // worker's, the execution, the resolved ratio and the largest delay of a call's batch first.
     // Both name the pickup margin beside the budget, the delay of a job's start they are sized for

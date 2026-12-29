@@ -145,23 +145,24 @@ inference times) and ``median_ms``, and the window lengths it measured with its 
 ``measured_low_window`` / ``measured_low_ms``, ``measured_mid_window`` / ``measured_mid_ms`` and
 ``measured_high_window`` / ``measured_high_ms``, the anchor's window in anchor elements. A fixed
 window reports its one window as both ends and no middle (0). A flexible window
-(:ref:`usage-flexible-windows`) runs a pass at the largest window a call runs, the smallest legal one
-and the legal one nearest their middle, and every window's time is estimated from the three points:
-the line through the two ends, or the parabola through all three where the middle lies above the
-line beyond the warm-up's tolerance. Its ``warmup_iterations`` count every pass, ``measured_ms``,
-``median_ms`` and, under a measured budget, ``budget_ms`` are the largest window's. Beside it the
-**real-time factor** ``rt_factor``: the inference time (``measured_ms``, or ``budget_ms`` without a
-measurement) over the anchor's hop period, the latency model's :math:`\kappa` (:doc:`../latency`);
-1.0 is an inference as long as the audio it produces. For a flexible window it is the worst
-window's, the largest estimated time of a legal window over the anchor elements it advances, usually
-the smallest window's, where an inference's overhead weighs most. ``rt_parallel`` is the plan's
-parallel inferences (1 for an exclusive handler and for an inline one, :math:`k` for a hybrid one,
-the driver thread beside the model's shared slots, :ref:`usage-hybrid`, else the model's
-``max_instances`` as the thread group resolves it, one value
-for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
-capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and takes the worse of
-that and the driver thread's share of a block against the driver ratio (:ref:`usage-hybrid`).
-``rt_verdict`` (``anira_rt_verdict``) applies anira's thresholds:
+(:ref:`usage-flexible-windows`) runs a pass at the largest window a call runs, the smallest legal
+one and the legal one nearest their middle, and every window's time is estimated from the three
+points: the line through the two ends, or the parabola through all three where the middle lies above
+the line beyond the warm-up's tolerance. Its ``warmup_iterations`` count every pass,
+``measured_ms``, ``median_ms`` and, under a measured budget, ``budget_ms`` are the largest window's.
+Beside it the **real-time factor** ``rt_factor``: the inference time (``measured_ms``, or
+``budget_ms`` without a measurement) over the anchor's hop period, the latency model's
+:math:`\kappa` (:doc:`../latency`); 1.0 is an inference as long as the audio it produces. For a
+flexible window it is the worst window's, the largest estimated time of a legal window over the
+anchor elements it advances, usually the smallest window's, where an inference's overhead weighs
+most. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler and for an
+inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared slots,
+:ref:`hybrid execution <usage-hybrid>`, else the model's ``max_instances`` as the thread group
+resolves it, one value for every variant of the stage), and the **load** ``rt_factor / rt_parallel``
+the share of that capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and
+takes the worse of that and the driver thread's share of a block against the driver ratio
+(:ref:`hybrid execution <usage-hybrid>`). ``rt_verdict`` (``anira_rt_verdict``) applies anira's
+thresholds:
 
 .. list-table::
    :header-rows: 1

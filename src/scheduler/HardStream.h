@@ -392,6 +392,10 @@ public:
                                                ///< prepare(): what a host block may carry on a
                                                ///< Streamed slot (LatencyCalculator::
                                                ///< block_samples)
+    /// Whether a call waits until the chunks it formed are collected, at most to its deadline, also
+    /// where its block is deliverable sooner (LatencyCalculator::calls_collect_what_they_form, set
+    /// by prepare(); InferenceManager::wait_for_block): the figures count on it
+    bool m_calls_collect_what_they_form = false;
     bool m_input_driven = true;  ///< True if any input tensor is streamable: inference is
                                  ///< triggered by arriving input samples. False for a generator
                                  ///< (no streamable input), whose inference is triggered by

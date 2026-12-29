@@ -796,16 +796,17 @@ typedef enum anira_execution {
      * model's shared slots, at most the inference threads) and the driver_ratio as its wait
      * share: inline's latency where a call's batch fits that share of the call, more by the
      * whole calls it needs otherwise, so a slow model costs latency, not misses. A call whose
-     * block is not deliverable after its own share waits for the oldest chunk in flight by the
-     * contract's driver_wait, until its start plus driver_ratio times its block's period
-     * (outside RealtimeSanitizer's scope, and it may read the clock); a chunk not done by then
-     * is a miss (on_miss, ANIRA_MISSED), which only contention makes. The verdict is the worse
-     * of a worker's of k parallel inferences and the driver thread's share of a block against
-     * the driver_ratio (anira_rt_verdict). A stateful handler, a host block range in which no
-     * call runs two inferences, and a context without inference threads of its own resolve to
-     * ANIRA_EXECUTION_INLINE with an Info record; a WebAssembly build refuses it at prepare
-     * (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own (ANIRA_EXECUTION_AUTO never
-     * resolves to it).
+     * block is not deliverable after its own share (over a range whose calls collect what they
+     * submit, also one whose block is, while a chunk is in flight) waits for the oldest chunk
+     * in flight by the contract's driver_wait, until its start plus driver_ratio times its
+     * block's period (outside RealtimeSanitizer's scope, and it may read the clock); a chunk
+     * not done by then is a miss (on_miss, ANIRA_MISSED), which only contention makes. The
+     * verdict is the worse of a worker's of k parallel inferences and the driver thread's share
+     * of a block against the driver_ratio (anira_rt_verdict). A stateful handler, a host block
+     * range in which no call runs two inferences, and a context without inference threads of
+     * its own resolve to ANIRA_EXECUTION_INLINE with an Info record; a WebAssembly build
+     * refuses it at prepare (ANIRA_ERROR_NOT_SUPPORTED). Never chosen by anira on its own
+     * (ANIRA_EXECUTION_AUTO never resolves to it).
      */
     ANIRA_EXECUTION_HYBRID = 3,
     ANIRA_EXECUTION_FORCE32 = 0x7fffffff
@@ -1520,24 +1521,30 @@ typedef enum anira_phase {
  * the plan is dropped under the default candidate set and refused as a named candidate,
  * and with no plan left anira_handler_prepare fails with ANIRA_ERROR_NOT_SUPPORTED
  * naming the engine and the tensor (declare a fixed window, window_min = window_max, for
- * an engine without it). With ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it the engine
- * promises no allocation for any legal length after the warm-up at prepare, which runs
- * the largest window a call runs first, priming the engine for it, then the smallest
- * legal window and the legal window nearest their middle
- * (anira_plan_info.measured_low_window and the five fields beside it; a plan whose
- * model's figure the core already holds, or a contract without a warm-up, runs no pass,
- * and a built-in engine's executor runs its own inferences at the template and the
- * smallest extents when it is made, whatever the warm-up): an inline or hybrid execution
- * (ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID: forced at prepare, or any at
- * anira_handler_add_variant), which runs lengths on the driver thread, needs both bits
- * for a flexible window, and worker execution this bit alone. Every built-in engine sets
- * it on the CPU path of a native build (not on another provider, nor under WebAssembly,
- * where no probe ran them): each call runs at the extents its tensors carry, bound in
- * place where the engine binds the slot in place. TensorFlow Lite and LiteRT plan the
- * call's shape again at every change of length (it allocates), and ExecuTorch runs at or
- * below the bound its export planned. A built-in engine refuses a template without a
- * bound at load (ANIRA_ERROR_NOT_SUPPORTED), and TensorFlow Lite a record whose calls
- * vary in length over a model with variable tensors, which it zeroes whenever it plans.
+ * an engine without it). What the bit promises in real time: alone, nothing; a call at a
+ * length the engine has not run yet may allocate (TensorFlow Lite and LiteRT do, below),
+ * which worker execution, on the inference threads, allows. With
+ * ANIRA_ENGINE_FLAG_REALTIME_SAFE beside it the engine promises that a call at any legal
+ * length allocates nothing, takes no lock and makes no system call after prepare. Where
+ * an engine needs a first call at a length to make room for it, prepare's warm-up pass
+ * makes those calls: it runs the largest window a call runs first, priming the engine
+ * for it, then the smallest legal window and the legal window nearest their middle
+ * (anira_plan_info.measured_low_window and the five fields beside it). Where no pass
+ * runs (a plan whose model's figure the core already holds, a contract without a
+ * warm-up) the engine makes that room itself at load or prepare, whose templates carry
+ * the largest window a call runs; a built-in engine's executor runs its own inferences
+ * at the template and the smallest extents when it is made, whatever the warm-up. An
+ * inline or hybrid execution (ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID: forced at
+ * prepare, or any at anira_handler_add_variant), which runs the lengths on the driver
+ * thread, needs both bits for a flexible window, and worker execution this bit alone.
+ * Every built-in engine sets it on the CPU path of a native build (not on another
+ * provider, nor under WebAssembly, where no probe ran them): each call runs at the
+ * extents its tensors carry, bound in place where the engine binds the slot in place.
+ * TensorFlow Lite and LiteRT plan the call's shape again at every change of length (it
+ * allocates), and ExecuTorch runs at or below the bound its export planned. A built-in
+ * engine refuses a template without a bound at load (ANIRA_ERROR_NOT_SUPPORTED), and
+ * TensorFlow Lite a record whose calls vary in length over a model with variable
+ * tensors, which it zeroes whenever it plans.
  */
 #define ANIRA_ENGINE_FLAG_DYNAMIC_TIME 4u
 

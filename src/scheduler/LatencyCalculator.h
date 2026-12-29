@@ -122,14 +122,18 @@ struct CallAnchorHops;
  * before returned; a paced host, each call one block's period after the one before, is the burst
  * host with one block per period. Measured in units of @f$1/U@f$ hops (@f$U = G@f$, or
  * @f$\mathrm{lcm}(G, R)@f$ where the calls vary in length), a window is formed by a call that
- * starts at most when its first element arrived plus the @f$U - 1@f$ before it that may wait, and
- * needed first by a call that starts no earlier than its own device period: from @f$X@f$ blocks
- * back, waiting @f$\beta b@f$ of its own block. When every call's windows, run from an idle pool,
- * end inside the call's own wait at every block of the grid (the share largest_windows_share() or
- * hybrid's driver share forms, at most @f$\beta@f$), every call collects what it formed and the
- * chunking's latency holds every sequence. Otherwise the latency is at least
+ * starts at most when its first element arrived plus the @f$W = U - 1@f$ before it that may wait
+ * (@f$W = 0@f$ where nothing ever waits, nothing_waits(): every block of the grid is consumed
+ * exactly by its call's windows, so each window is formed by the call that brings its first
+ * element), and needed first by a call that starts no earlier than its own device period: from
+ * @f$X@f$ blocks back, waiting @f$\beta b@f$ of its own block. When every call's windows, run from
+ * an idle pool, end inside the call's own wait at every block of the grid (the share
+ * largest_windows_share() or hybrid's driver share forms, at most @f$\beta@f$), every call collects
+ * what it formed, for it waits for that (calls_collect_what_they_form()), and the chunking's
+ * latency and slots hold every sequence. Otherwise the latency is at
+ * least @f$W + X@f$ where a later call of the window's own period may need it, and
  * @f[
- *   \Lambda U = U - 2 + \Omega + Q, \qquad \Omega = X - \beta M \;(2M \le X),\; (1 - \beta) X
+ *   \Lambda U = W - 1 + \Omega + Q, \qquad \Omega = X - \beta M \;(2M \le X),\; (1 - \beta) X
  *   \;\text{else},
  * @f]
  * where @f$Q@f$ is the first queue of windows ahead of the needed one whose end passes the smallest
@@ -314,7 +318,8 @@ public:
 
     /**
      * @brief The slots of every block of the grid held from call to call: the closed forms'
-     * figure, which get_num_structs() raises to the sequences' where they need more
+     * figure, which get_num_structs() raises to the sequences' where they need more, and a fixed
+     * contract's to the windows a call returning early can leave (size_for_early_returns())
      *
      * @return The slots over the grid's constant blocks
      */
@@ -343,6 +348,44 @@ public:
      * @return True if the configuration is feasible
      */
     bool is_feasible() const;
+
+    /**
+     * @brief Whether nothing ever waits between two calls, where the calls vary in length (D22's
+     * plugin case)
+     *
+     * True where every block of the contract's grid brings whole anchor elements and, from nothing
+     * waiting, the windows a call forms of them consume them exactly: by induction no call of any
+     * sequence of the grid's blocks leaves an element waiting, each window is formed by the call
+     * that brings its first element, and the latency counts no adaptation (an inline session then
+     * reports 0). False for a grid of more than 2^20 blocks, which is not walked, and where the
+     * calls do not vary in length (a fixed window, or a flexible one whose calls hold one legal
+     * window), whose adaptation is the closed forms' (0 where every block is a whole number of
+     * hops).
+     *
+     * @return True if no call of the session's grid leaves an element waiting
+     */
+    bool nothing_waits() const noexcept { return m_nothing_waits; }
+
+    /**
+     * @brief Whether the figures count on every call collecting the windows it formed before it
+     * returns
+     *
+     * True over a range where every call's windows, run from an idle pool, end inside the call's
+     * own wait at every block of the grid: the sequences then add nothing to the grid's latency and
+     * slots, because each call collects what it formed and the next call finds the pool idle. That
+     * holds only where a call waits for them: a call of such a session waits until the windows it
+     * formed are collected, at most to its deadline, even where its block is deliverable sooner
+     * (InferenceManager::wait_for_block). A call that waited only for its block would leave the
+     * rest in flight: the next call of a burst host's period could need them within its own,
+     * shorter wait (a miss at the reported latency), and more windows than the slots could be in
+     * flight. A pop waits for what the push before it formed; a call that requests no Streamed
+     * output still never waits in the ordinary entries (later calls collect its windows). False for
+     * a fixed contract and wherever the sequences' bound sizes the range
+     * (size_for_block_sequences()), whose calls wait for their block alone.
+     *
+     * @return True if a call of the session waits until the windows it formed are collected
+     */
+    bool calls_collect_what_they_form() const noexcept { return m_calls_collect_what_they_form; }
 
     /**
      * @brief An inference time in hop periods of the reference stream, @f$\kappa = T \cdot f_s /
@@ -903,7 +946,8 @@ private:
      * collected @f$D = \max(0, \lceil \delta - \beta \rceil)@f$ calls later (batch_delay()). By
      * then the host has popped @f$D@f$ blocks more than the call brought, and the call left fewer
      * than @f$R@f$ elements waiting, so a latency of @f$(U - 1)/U + D j / G@f$ hops covers it
-     * (@f$U@f$ the units of size_for_varying_windows()), and @f$\min((D + 1) r, \lceil (D + 1)
+     * (@f$U@f$ the units of size_for_varying_windows(), which drops the @f$(U - 1)/U@f$ where
+     * nothing ever waits, nothing_waits()), and @f$\min((D + 1) r, \lceil (D + 1)
      * j / G \rceil)@f$ chunks are formed and not collected at most. The search over @f$m@f$ is
      * finite while @f$\tau \min(r, j / G) < n@f$; a band beyond it is capped at one call's burst,
      * as burst_batches() caps a hop, and reported not feasible.
@@ -981,6 +1025,27 @@ private:
      */
     void size_for_one_hop(const BlockGrid& grid, double pickup);
 
+    /**
+     * @brief A fixed contract's slots where a call returns before the windows its block does not
+     * need are done
+     *
+     * The closed form @f$S@f$ collects a window at the end of the wait of the call that needs it.
+     * A call returns once its block is deliverable, and one that needs nothing returns at once (a
+     * fractional block that brings no sample), so a window can outlast the call the closed form
+     * collects it by. Every window held right after a call formed its own lies after the last one
+     * the call before needed: within @f$D + 1/P@f$ hops of that call's position (@f$D@f$ the
+     * synced latency of an output, @f$1/P@f$ one of its samples, which it pops whole) and the
+     * block of @f$\rho@f$ hops this call brought, each window a hop: fewer than
+     * @f$\rho + D + 1/P@f$, at most @f$\lceil \rho + D + 1/P \rceil - 1@f$ windows, the most over
+     * the Streamed outputs (a call that pops one of them alone waits for that one's block). That
+     * equals @f$S@f$ for one Streamed output with @f$P \ge q@f$ (every whole block) and is
+     * @f$S + 1@f$ at some fractional blocks, more where synchronizing several outputs raises their
+     * latencies (sync_latencies()); get_num_structs() takes it where it is more. Windows of one hop
+     * only (the calls do not vary, so each window is one hop); a fixed contract's flexible windows
+     * keep the closed form's count, and a range's sequences are size_for_block_sequences()'s.
+     */
+    void size_for_early_returns();
+
     std::vector<size_t> m_input_sizes;    ///< Preprocess input sizes (hops), 0 = non-streamable
     std::vector<size_t> m_output_sizes;   ///< Postprocess output sizes (hops), 0 = non-streamable
     std::vector<size_t> m_input_history;  ///< Past samples a receptive-field input peeks at
@@ -996,6 +1061,10 @@ private:
     /// Whether the calls vary in length (capi::CallAnchorHops::varies): the figures are the bound
     /// of size_for_varying_windows(), m_varying_numerator over m_varying_units hops
     bool m_calls_vary = false;
+    /// Where the calls vary in length: whether nothing ever waits between two calls
+    /// (nothing_waits()), so that the adaptation, what may wait, is 0 instead of @f$(U-1)/U@f$ in
+    /// size_for_varying_windows() and size_for_block_sequences()
+    bool m_nothing_waits = false;
     int64_t m_varying_units = 1;      ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
     int64_t m_varying_numerator = 0;  ///< Varying calls: @f$\Lambda = numerator / U@f$
     /// Sequences of a range's blocks (size_for_block_sequences()): @f$\Lambda = numerator /
@@ -1003,8 +1072,14 @@ private:
     /// no sequence needs more than a block held from call to call
     int64_t m_sequence_units = 0;
     int64_t m_sequence_numerator = 0;
-    size_t m_num_structs = 0;                 ///< Slots, max over fixed block and grid
-    size_t m_sequence_structs = 0;            ///< Slots over the sequences of a range's blocks
+    size_t m_num_structs = 0;       ///< Slots, max over fixed block and grid
+    size_t m_sequence_structs = 0;  ///< Slots over the sequences of a range's blocks
+    /// A fixed contract's slots where a call returns before the windows its block does not need
+    /// are done (size_for_early_returns()); 0 elsewhere
+    size_t m_early_return_structs = 0;
+    /// Whether the figures count on every call collecting the windows it formed
+    /// (calls_collect_what_they_form()): size_for_block_sequences() found nothing to add
+    bool m_calls_collect_what_they_form = false;
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };
 

@@ -266,17 +266,21 @@ std::atomic<bool> g_gate_open{true};
 /// The gated engine's calls waiting at the closed gate right now.
 std::atomic<size_t> g_gate_waiting{0};
 
+/// Waits in an engine's process while the gate is closed, counted in g_gate_waiting.
+void wait_at_gate() noexcept {
+    if (g_gate_open.load(std::memory_order_acquire)) { return; }
+    g_gate_waiting.fetch_add(1, std::memory_order_acq_rel);
+    while (!g_gate_open.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    g_gate_waiting.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 /// The gated engine: the pass-through, or the ones engine of a generator, behind g_gate_open.
 anira_status ANIRA_CALL gated_process(const anira_engine_ctx* ctx,
                                       void* /*prepared*/,
                                       void* user_data) noexcept {
-    if (!g_gate_open.load(std::memory_order_acquire)) {
-        g_gate_waiting.fetch_add(1, std::memory_order_acq_rel);
-        while (!g_gate_open.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
-        g_gate_waiting.fetch_sub(1, std::memory_order_acq_rel);
-    }
+    wait_at_gate();
     return user_data != nullptr ? ones_process(ctx, nullptr, nullptr)
                                 : anira_test::passthrough(*ctx);
 }
@@ -582,6 +586,36 @@ TEST(AbiCallWindows, InlineRunsEachCallsWindowsInsideTheCall) {
         }
         anira_custom_engine_destroy(engine);
     }
+}
+
+// D22's plugin case through a real inline handler: windows of 64 to 4096 under host blocks of 64 to
+// 512 on the quantum 64. Every block of the grid is a legal window, so each call runs one window of
+// exactly its block and nothing waits: the handler reports a latency of 0 and delivers every block
+// of a sequence of the grid's blocks in any order as the input itself, in the call that brings it.
+TEST(AbiCallWindows, InlineAddsNoLatencyWhereEveryBlockIsALegalWindow) {
+    const std::vector<size_t> blocks{512, 64, 128, 448, 64, 64, 320, 192, 512, 256, 384, 64};
+    const Legal legal{.m_first = 64, .m_step = 1, .m_last = 4096};
+    anira_custom_engine* engine = make_engine(Body::PassThrough);
+    {
+        Rig rig(custom_flexible_model(legal, 4096), custom_row(), engine);
+        anira::Hard hard{.host_block_min = 64.0,
+                         .host_block_max = 512.0,
+                         .host_block_quantum = 64.0,
+                         .host_rate = 1000.0,
+                         .budget = std::chrono::duration<double, std::milli>(0.001)};
+        hard.warmup = ANIRA_WARMUP_FIXED;
+        hard.warmup_iterations = 0;
+        hard.on_miss = ANIRA_MISS_ZEROS;
+        hard.execution = ANIRA_EXECUTION_INLINE;
+        ASSERT_NO_FATAL_FAILURE(rig.prepare(ContractHandle(hard)));
+        EXPECT_EQ(anira_handler_get_latency(rig.m_handler.m_handler, 0), 0U);
+        const std::vector<float> output = stream(rig.m_handler.m_handler, blocks, false);
+        EXPECT_EQ(rig.m_log.extents(), std::vector<int64_t>(blocks.begin(), blocks.end()))
+            << "every block its own window";
+        expect_delayed(output, 0, input_sample);
+        EXPECT_EQ(anira_handler_rt_error(rig.m_handler.m_handler), ANIRA_OK);
+    }
+    anira_custom_engine_destroy(engine);
 }
 
 // A generator (no Streamed input) runs the windows of its demand: the samples its pops ask for
@@ -1055,6 +1089,187 @@ TEST(AbiCallWindows, EveryCallReturnsAfterAResetInsidePreProcess) {
             }
             anira_custom_engine_destroy(engine);
         }
+    }
+}
+
+namespace {
+
+/// The slow engine: the pass-through after a busy wait of 7.5 ms and 0.15 ms per element of the
+/// window (D34's line; busy, so that no platform's timer tick lengthens it), behind the gated
+/// engines' gate (g_gate_open), worker only.
+anira_status ANIRA_CALL slow_process(const anira_engine_ctx* ctx,
+                                     void* /*prepared*/,
+                                     void* /*user_data*/) noexcept {
+    wait_at_gate();
+    const auto elements = static_cast<double>(anira_test::elements_of(ctx->inputs[0]));
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                           std::chrono::duration<double, std::milli>(7.5 + (0.15 * elements)));
+    while (std::chrono::steady_clock::now() < until) {}
+    return anira_test::passthrough(*ctx);
+}
+
+/// A new engine object under anira.v2.custom of the slow engine. The caller owns the handle.
+anira_custom_engine* make_slow_engine() {
+    anira_engine_desc desc = anira_test::passthrough_desc(ANIRA_ENGINE_FLAG_DYNAMIC_TIME);
+    desc.process = &slow_process;
+    anira_custom_engine* engine = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    EXPECT_EQ(anira_custom_engine_create(anira_test::k_custom, &desc, &engine, &err), ANIRA_OK)
+        << err.message;
+    return engine;
+}
+
+/// What prepare_burst() found: the reported latency, and whether the figures count on each call
+/// collecting what it formed (HardStream::m_calls_collect_what_they_form).
+struct Burst {
+    size_t m_latency = 0;
+    bool m_collects = false;
+};
+
+/// The burst cases' rig, prepared (#330): windows of 32 to 256 on the quantum 32 and host blocks of
+/// 128 to 384 on the quantum 32 at 1000 Hz, the slow engine (measured by the warm-up), one
+/// inference thread and a driver ratio of 1/4. At the engine's own times every call's windows, run
+/// from an idle pool, end inside the call's own wait, so the figures count on each call collecting
+/// what it formed, and the reported latency (352 samples) lets the stream's first block of 256 need
+/// nothing and its next of 128 need the first's window. A machine that runs the warm-up a fifth
+/// slower or more (a loaded sanitizer leg) measures the session out of that regime.
+Burst prepare_burst(Rig& rig) {
+    anira::Hard hard{.host_block_min = 128.0,
+                     .host_block_max = 384.0,
+                     .host_block_quantum = 32.0,
+                     .host_rate = 1000.0,
+                     .budget = anira::Budget::measured()};
+    hard.warmup = ANIRA_WARMUP_FIXED;
+    hard.warmup_iterations = 2;
+    hard.on_miss = ANIRA_MISS_ZEROS;
+    hard.execution = ANIRA_EXECUTION_WORKER;
+    hard.driver_ratio = 0.25;
+    rig.prepare(ContractHandle(hard));
+    return {.m_latency = anira_handler_get_latency(rig.m_handler.m_handler, 0),
+            .m_collects = anira_test::session_of(rig.m_handler.m_handler)
+                              ->hard_stream()
+                              .m_calls_collect_what_they_form};
+}
+
+/// How the burst period's blocks are called: the ordinary process, the process twin waiting at
+/// most the driver ratio's share of the block, or a push and a pop of the same block.
+enum class BurstCall { Process, ProcessWait, PushPop };
+
+/// Streams `blocks` of the input stream, a block per call as `how` says, each delivering its
+/// block. The output stream.
+std::vector<float> burst_stream(anira_handler* handler,
+                                const std::vector<size_t>& blocks,
+                                BurstCall how) {
+    if (how == BurstCall::Process) { return stream(handler, blocks, false); }
+    std::vector<float> output;
+    size_t position = 0;
+    for (const size_t block : blocks) {
+        std::vector<float> in(block);
+        for (size_t i = 0; i < block; ++i) { in[i] = input_sample(position + i); }
+        std::vector<float> out(block, -1.0F);
+        const std::array<int64_t, 2> extents{1, static_cast<int64_t>(block)};
+        const Tensor source = Tensor::from_host(in.data(), ANIRA_DTYPE_F32, extents);
+        const Tensor sink = Tensor::from_host(out.data(), ANIRA_DTYPE_F32, extents);
+        size_t delivered = 0;
+        if (how == BurstCall::PushPop) {
+            EXPECT_EQ(anira_handler_push_data(handler, &source, 0), ANIRA_OK)
+                << "the push at " << position;
+            EXPECT_EQ(anira_handler_pop_data(handler, &sink, 0, &delivered), ANIRA_OK)
+                << "the pop at " << position;
+        } else {
+            // The ratio's share of the block's period: a quarter of a millisecond per sample.
+            const double timeout_ms = static_cast<double>(block) / 4.0;
+            EXPECT_EQ(
+                anira_handler_process_wait(handler, &source, 0, &sink, 0, &delivered, timeout_ms),
+                ANIRA_OK)
+                << "the call at " << position;
+        }
+        EXPECT_EQ(delivered, block) << "the call at " << position;
+        output.insert(output.end(), out.begin(), out.end());
+        position += block;
+    }
+    return output;
+}
+
+/// The burst period of 256 and then 128 samples at once, as `how` calls them: the second needs the
+/// first's window of 256 (about 46 ms) within its own wait of 32 ms. Had the first returned at
+/// once, the second would miss; the first waits for its window instead, and the second delivers the
+/// input behind the latency. A warm-up measured out of that regime (prepare_burst()) skips.
+void expect_burst_delivered(BurstCall how) {
+    anira_custom_engine* engine = make_slow_engine();
+    Burst burst;
+    {
+        Rig rig(custom_flexible_model(Legal{.m_first = 32, .m_step = 1, .m_last = 256}, 256, 32),
+                custom_row(),
+                engine);
+        burst = prepare_burst(rig);
+        if (burst.m_collects && burst.m_latency >= 256 && burst.m_latency < 384) {
+            anira_handler* handler = rig.m_handler.m_handler;
+            expect_delayed(burst_stream(handler, {256, 128}, how), burst.m_latency, input_sample);
+            EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK);
+        }
+    }
+    anira_custom_engine_destroy(engine);
+    if (!burst.m_collects || burst.m_latency < 256 || burst.m_latency >= 384) {
+        GTEST_SKIP() << "the warm-up measured the session out of the regime (latency "
+                     << burst.m_latency << ", collects " << burst.m_collects << ")";
+    }
+}
+
+}  // namespace
+
+// A burst host's period of 256 and 128 samples at a stream's start through a real worker handler
+// (#330, expect_burst_delivered()): the first call needs nothing at the reported latency and waits
+// for its window, which the second needs within its shorter wait; the second delivers.
+TEST(AbiCallWindows, AFirstCallCollectsItsWindowBeforeTheNextCallOfItsPeriod) {
+    expect_burst_delivered(BurstCall::Process);
+}
+
+// The same period through the process twin with a finite timeout, the ratio's share of each block.
+TEST(AbiCallWindows, AWaitTwinCollectsItsWindowBeforeTheNextCallOfItsPeriod) {
+    expect_burst_delivered(BurstCall::ProcessWait);
+}
+
+// The same period through the ordinary push and pop: the pop after the first push forms nothing
+// and needs nothing, and waits for the window the push formed (a push never waits), so the pop
+// after the second push finds it collected.
+TEST(AbiCallWindows, APopCollectsWhatThePushBeforeItFormed) {
+    expect_burst_delivered(BurstCall::PushPop);
+}
+
+// A call that waits for its own window past its block (#330) and reaches its deadline first: its
+// block deliverable, the call is no miss. The first call of 256 samples needs nothing; its window
+// is held at the gate, so the call waits its whole share of the block (64 ms) and returns
+// ANIRA_OK with the latency's silence, and rt_error stays clear. A warm-up measured out of the
+// regime (the figures not counting on the call's wait, or its block needing the window) skips.
+TEST(AbiCallWindows, ADeadlineThatEndsTheWaitForACallsOwnWindowIsNoMiss) {
+    anira_custom_engine* engine = make_slow_engine();
+    Burst burst;
+    {
+        Rig rig(custom_flexible_model(Legal{.m_first = 32, .m_step = 1, .m_last = 256}, 256, 32),
+                custom_row(),
+                engine);
+        burst = prepare_burst(rig);
+        if (burst.m_collects && burst.m_latency >= 256) {
+            anira_handler* handler = rig.m_handler.m_handler;
+            std::vector<float> output;
+            std::chrono::steady_clock::duration waited{};
+            {
+                const GateHeld held;
+                const auto start = std::chrono::steady_clock::now();
+                output = stream(handler, {256}, false);
+                waited = std::chrono::steady_clock::now() - start;
+            }
+            EXPECT_GE(waited, std::chrono::milliseconds(60)) << "the call waited for its window";
+            expect_delayed(output, burst.m_latency, input_sample);
+            EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK);
+        }
+    }
+    anira_custom_engine_destroy(engine);
+    if (!burst.m_collects || burst.m_latency < 256) {
+        GTEST_SKIP() << "the warm-up measured the session out of the regime (latency "
+                     << burst.m_latency << ", collects " << burst.m_collects << ")";
     }
 }
 
