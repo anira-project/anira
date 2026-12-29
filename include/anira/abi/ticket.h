@@ -15,49 +15,50 @@
  * of each slot's spec deciding what the job does with its tensor. A Buffer input is the whole
  * tensor of the job's one inference (required; its Time extent, where the spec has a Time axis
  * the job sets, a legal window of the spec's window and window quantum, within the contract's
- * window_max); a Buffer output is its destination, or the empty tensor (shape[0] == 0 or ndim
- * 0), which discards it; a Static input is the job's value, or the empty tensor, which takes
- * the value the handler stores (anira_handler_set_static_input); a Static output receives the
- * job's value, or is the empty tensor; a State slot is the empty tensor (the declared state is
- * the handler's: a job starts it from zeros). In this pre-release a job without a Streamed slot
- * is one inference, and an Async contract over a model with a Streamed tensor is refused at
- * prepare (jobs that are cut into windows arrive later in M3). Every job carries its outputs:
- * there is no output anira allocates and hands back. submit returns a ticket, a value
- * (anira_ticket: the slot in the low 16 bits, the generation in the high 16) that names the job
- * until the host closes it (anira_handler_ticket_close). The handler holds at most max_tickets
- * open tickets (anira_contract_async_set_policy), from the submit to the close, and one closed
- * while its job is pending counts until the job ends: a submit with none free is
- * ANIRA_ERROR_CAPACITY, back-pressure, counted as refused and not recorded in
- * anira_handler_rt_error. A ticket's job is pending (ANIRA_TICKET_PENDING) until anira ends it:
- * its status is final (DONE, LATE, CANCELLED or FAILED), its outputs are written and anira no
- * longer touches the host's memory. A slot's generation skips 0, so no ticket ever equals
- * ANIRA_TICKET_INVALID; a ticket the host closed, whose slot a later job took, is stale: an
- * accessor that returns a status answers ANIRA_ERROR_TICKET_STALE, anira_handler_ticket_status
- * answers ANIRA_TICKET_FAILED. A ticket kept across 65535 reuses of its slot names the slot's
- * job again (the generation wraps). The tickets do not outlive the handler's session in this
- * pre-release: a prepare or a destroy cancels the queued jobs, waits for the running ones and
- * drops the table, and a ticket of it answers stale from then on (the next prepare's table
- * starts past every generation the dropped one handed out). The jobs run on the inference
- * threads, from the run list every prepared session is on: a REALTIME Async handler's jobs by
- * its priority, then by their deadlines (earliest first, a job without one last), a handler's
- * own jobs starting in submit order; at most parallel of them at once
- * (anira_contract_async_set_policy), each on a chunk of the handler's pool of parallel chunks
- * (anira_handler_num_entries) and an instance of the plan's model. In this pre-release a NORMAL
- * Async handler's jobs run on the realtime threads too, behind every REALTIME handler's, in
- * submit order (under NORMAL a deadline orders nothing). A tensor of a job is bound in place,
- * the chunk's descriptor pointing at the host's memory, where the plan binds the slot in place
- * (its slot row ANIRA_EDGE_ZERO_COPY, moved by nobody) and the tensor conforms: host memory,
- * packed (all-zero strides, or the packed strides), its data on the plan's buffer alignment (64
- * bytes for every built-in engine), not ANIRA_TENSOR_PLANAR. Every other tensor is staged,
- * copied by anira into the chunk's own storage (an input ahead of the inference, an output back
- * behind it) and counted (anira_ticket_info.input_copies, output_copies); under the contract's
- * edge cost ANIRA_EDGE_ZERO_COPY a tensor that would be staged is refused at submit. When the
- * pipeline's processor fills before_inference, which sees the model inputs and may write them,
- * every input of a job is staged: the host's memory is never handed to it. A tensor of a job is
- * borrowed: the host keeps its memory valid, and an input unchanged, until the job has ended,
- * and calls its release itself (anira_tensor_release_proc), never anira. The tensors of one job
- * do not overlap (an output over an input reads or writes what the other holds, in no order
- * anira states).
+ * window_max); a Buffer output is its destination, or the empty tensor (a rank of 1 or more
+ * with an extent of 0, as the _multi forms take it), which discards it; a Static input is the
+ * job's value, or the empty tensor, which takes the value the handler stores
+ * (anira_handler_set_static_input); a Static output receives the job's value, or is the empty
+ * tensor; a State slot is the empty tensor (the declared state is the handler's: a job starts
+ * it from zeros). In this pre-release a job without a Streamed slot is one inference, and an
+ * Async contract over a model with a Streamed tensor is refused at prepare (jobs that are cut
+ * into windows arrive later in M3). Every job carries its outputs: there is no output anira
+ * allocates and hands back. submit returns a ticket, a value (anira_ticket: the slot in the low
+ * 16 bits, the generation in the high 16) that names the job until the host closes it
+ * (anira_handler_ticket_close). The handler holds at most max_tickets open tickets
+ * (anira_contract_async_set_policy), from the submit to the close, and one closed while its job
+ * is pending counts until the job ends: a submit with none free is ANIRA_ERROR_CAPACITY,
+ * back-pressure, counted as refused and not recorded in anira_handler_rt_error. A ticket's job
+ * is pending (ANIRA_TICKET_PENDING) until anira ends it: its status is final (DONE, LATE,
+ * CANCELLED or FAILED), its outputs are written and anira no longer touches the host's memory.
+ * A slot's generation skips 0, so no ticket ever equals ANIRA_TICKET_INVALID; a ticket the host
+ * closed, whose slot a later job took, is stale: an accessor that returns a status answers
+ * ANIRA_ERROR_TICKET_STALE, anira_handler_ticket_status answers ANIRA_TICKET_FAILED. A ticket
+ * kept across 65535 reuses of its slot names the slot's job again (the generation wraps). The
+ * tickets do not outlive the handler's session in this pre-release: a prepare or a destroy
+ * cancels the queued jobs, waits for the running ones and drops the table, and a ticket of it
+ * answers stale from then on (the next prepare's table starts past every generation the dropped
+ * one handed out). The jobs run on the inference threads, from the run list every prepared
+ * session is on: a REALTIME Async handler's jobs by its priority, then by their deadlines
+ * (earliest first, a job without one last), a handler's own jobs starting in submit order; at
+ * most parallel of them at once (anira_contract_async_set_policy), each on a chunk of the
+ * handler's pool of parallel chunks (anira_handler_num_entries) and an instance of the plan's
+ * model. In this pre-release a NORMAL Async handler's jobs run on the realtime threads too,
+ * behind every REALTIME handler's, in submit order (under NORMAL a deadline orders nothing). A
+ * tensor of a job is bound in place, the chunk's descriptor pointing at the host's memory,
+ * where the plan binds the slot in place (its slot row ANIRA_EDGE_ZERO_COPY, moved by nobody)
+ * and the tensor conforms: host memory, packed (all-zero strides, or the packed strides), its
+ * data on the plan's buffer alignment (64 bytes for every built-in engine), not
+ * ANIRA_TENSOR_PLANAR. Every other tensor is staged, copied by anira into the chunk's own
+ * storage (an input ahead of the inference, an output back behind it) and counted
+ * (anira_ticket_info.input_copies, output_copies); under the contract's edge cost
+ * ANIRA_EDGE_ZERO_COPY a tensor that would be staged is refused at submit. When the pipeline's
+ * processor fills before_inference, which sees the model inputs and may write them, every input
+ * of a job is staged: the host's memory is never handed to it. A tensor of a job is borrowed:
+ * the host keeps its memory valid, and an input unchanged, until the job has ended, and calls
+ * its release itself (anira_tensor_release_proc), never anira. The tensors of one job do not
+ * overlap (an output over an input reads or writes what the other holds, in no order anira
+ * states).
  */
 
 #include <stddef.h>
@@ -196,7 +197,8 @@ typedef struct anira_job_counts {
  *        (all-zero strides being packed row-major), or ANIRA_TENSOR_PLANAR (one pointer
  *        per index of the first axis, the strides of the other axes applied inside
  *        each). The descriptors are copied; the memory is borrowed until the job has
- *        ended.
+ *        ended, and so is a planar tensor's array of plane pointers
+ *        (anira_tensor_init_host_planar).
  * @param num_inputs The length of inputs: the number of tensors of the model config's input
  *        list, State tensors included.
  * @param outputs One tensor per slot of the output list: a Buffer output's destination, its
@@ -464,10 +466,11 @@ ANIRA_API anira_status ANIRA_CALL anira_handler_job_counts(const anira_handler* 
 
 /**
  * @brief A tensor of anira's for one input slot, one that every plan of the handler binds in
- * place where it binds the slot in place: a job that carries it stages nothing of it.
- * The handler keeps it until anira_handler_free_tensor, the next prepare or the
- * handler's destroy, which free what is left (anira never calls a tensor's release: the
- * descriptor's is empty).
+ * place where it binds the slot in place: a job that carries it stages nothing of it
+ * (unless the processor fills before_inference, which stages every input). The handler
+ * keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy,
+ * which free what is left (anira never calls a tensor's release: the descriptor's is
+ * empty).
  * @param handler A handler prepared under an Async contract.
  * @param slot The input slot: a Buffer or a Static tensor.
  * @param domain Where the memory lives: ANIRA_DOMAIN_HOST in this pre-release.

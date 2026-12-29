@@ -1968,9 +1968,9 @@ export class AniraBindings {
    * effective maximum is cut into windows of at most that size; a Buffer job above it is
    * refused at submit. An unbounded effective maximum stages nothing of the job's size:
    * prepare refuses a slot that could need staging, naming this field. Read at
-   * anira_handler_prepare, which refuses a window_max below the anchor's window_min, or
-   * one that holds no legal window of it (ANIRA_ERROR_CONFIG). A refusal leaves the limit
-   * as it was.
+   * anira_handler_prepare, which refuses a window_max below the anchor's window_min, one
+   * that holds no legal window of it, and one at which a chunk's storage would not fit
+   * the address space (ANIRA_ERROR_CONFIG). A refusal leaves the limit as it was.
    *
    * @param contract An Async contract.
    * @param window_max The largest window one inference of a job takes, in Time-axis
@@ -6693,25 +6693,30 @@ export class AniraBindings {
    * share one), builds the plan report (every row's execution ANIRA_EXECUTION_WORKER),
    * builds the ticket table of max_tickets and the pool of parallel chunks, each with
    * storage for its slots at their effective maximum (none for a slot whose effective
-   * maximum is unbounded, for a data-dependent output and for a State slot), prepares the
+   * maximum is unbounded, for a data-dependent output, for a State slot, and for a Buffer
+   * input under the edge cost ANIRA_EDGE_ZERO_COPY, which no job can stage), prepares the
    * registered engines and the processor, and puts the handler's session on the run list
    * by its scheduling class; it runs no warm-up pass in this pre-release. It refuses
    * there: a Streamed tensor (jobs cut into windows arrive later in M3), a processor that
    * fills pre_process or post_process (its views of a job's tensors arrive later in M3),
    * a parallel above 1 for a stateful model (ANIRA_ERROR_NOT_SUPPORTED), a max_tickets
-   * above 65536, a window_max below the anchor's window_min, and under an unbounded
-   * effective window a slot that could need staging, a plan whose edge for it is not
-   * ANIRA_EDGE_ZERO_COPY (ANIRA_ERROR_CONFIG naming window_max). Refused in this
-   * pre-release: a MEASURED budget whose warm-up runs no inference (ANIRA_WARMUP_NONE,
-   * FIXED 0; ANIRA_ERROR_CONFIG naming the warm-up), ANIRA_MISS_BYPASS when the anchor is
-   * an output or when a streamed output's channel count or ring dtype differs from the
-   * anchored input's, ANIRA_MISS_CALLBACK without a function
-   * (anira_contract_hard_set_miss_fn), a ring dtype that names no Streamed tensor, or one
-   * that differs from its spec's dtype while the processor does not fill the phase that
-   * moves that ring (ANIRA_ERROR_CONFIG naming the field), and a processor with a filled
-   * pre_process, post_process or reset whose bit is missing from its realtime_phases,
-   * since under a Hard contract those three phases run on the driver thread
-   * (ANIRA_ERROR_CONFIG naming the phase and realtime_phases).
+   * above 65536, a window_max below the anchor's window_min, under an unbounded effective
+   * window a slot that could need staging (a plan whose edge for it is not
+   * ANIRA_EDGE_ZERO_COPY, or any input when the processor fills before_inference, which
+   * stages every input), a chunk whose storage at the effective maximum would not fit the
+   * address space (ANIRA_ERROR_CONFIG naming window_max), and a processor that fills
+   * before_inference under the edge cost ANIRA_EDGE_ZERO_COPY when the model has an input
+   * a job carries (ANIRA_ERROR_CONFIG). Refused in this pre-release: a MEASURED budget
+   * whose warm-up runs no inference (ANIRA_WARMUP_NONE, FIXED 0; ANIRA_ERROR_CONFIG
+   * naming the warm-up), ANIRA_MISS_BYPASS when the anchor is an output or when a
+   * streamed output's channel count or ring dtype differs from the anchored input's,
+   * ANIRA_MISS_CALLBACK without a function (anira_contract_hard_set_miss_fn), a ring
+   * dtype that names no Streamed tensor, or one that differs from its spec's dtype while
+   * the processor does not fill the phase that moves that ring (ANIRA_ERROR_CONFIG naming
+   * the field), and a processor with a filled pre_process, post_process or reset whose
+   * bit is missing from its realtime_phases, since under a Hard contract those three
+   * phases run on the driver thread (ANIRA_ERROR_CONFIG naming the phase and
+   * realtime_phases).
    *
    * @param handler The handler.
    * @param contract A Hard contract, copied; the handle may be destroyed when the call
@@ -8137,7 +8142,8 @@ export class AniraBindings {
    *   the spec's but a Time axis the job sets; read by its strides in elements (all-zero
    *   strides being packed row-major), or ANIRA_TENSOR_PLANAR (one pointer per index of the
    *   first axis, the strides of the other axes applied inside each). The descriptors are
-   *   copied; the memory is borrowed until the job has ended.
+   *   copied; the memory is borrowed until the job has ended, and so is a planar tensor's
+   *   array of plane pointers (anira_tensor_init_host_planar).
    * @param num_inputs The length of inputs: the number of tensors of the model config's
    *   input list, State tensors included.
    * @param outputs One tensor per slot of the output list: a Buffer output's destination,
@@ -8467,10 +8473,11 @@ export class AniraBindings {
 
   /**
    * A tensor of anira's for one input slot, one that every plan of the handler binds in
-   * place where it binds the slot in place: a job that carries it stages nothing of it.
-   * The handler keeps it until anira_handler_free_tensor, the next prepare or the
-   * handler's destroy, which free what is left (anira never calls a tensor's release: the
-   * descriptor's is empty).
+   * place where it binds the slot in place: a job that carries it stages nothing of it
+   * (unless the processor fills before_inference, which stages every input). The handler
+   * keeps it until anira_handler_free_tensor, the next prepare or the handler's destroy,
+   * which free what is left (anira never calls a tensor's release: the descriptor's is
+   * empty).
    *
    * @param handler A handler prepared under an Async contract.
    * @param slot The input slot: a Buffer or a Static tensor.

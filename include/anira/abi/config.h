@@ -1040,9 +1040,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_async_set_policy(anira_contract
  * effective maximum is cut into windows of at most that size; a Buffer job above it is
  * refused at submit. An unbounded effective maximum stages nothing of the job's size:
  * prepare refuses a slot that could need staging, naming this field. Read at
- * anira_handler_prepare, which refuses a window_max below the anchor's window_min, or
- * one that holds no legal window of it (ANIRA_ERROR_CONFIG). A refusal leaves the limit
- * as it was.
+ * anira_handler_prepare, which refuses a window_max below the anchor's window_min, one
+ * that holds no legal window of it, and one at which a chunk's storage would not fit the
+ * address space (ANIRA_ERROR_CONFIG). A refusal leaves the limit as it was.
  * @param contract An Async contract.
  * @param window_max The largest window one inference of a job takes, in Time-axis elements of
  *        the model's anchor tensor (anira_model_config_set_anchor), from 1 to

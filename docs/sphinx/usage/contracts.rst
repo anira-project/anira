@@ -781,7 +781,8 @@ ticket and queues the job on the run list; the ticket names the job until the ho
 ``_ticket_output_extent``), ``anira_handler_ticket_cancel`` and ``anira_handler_job_counts`` are
 nonblocking too. A ticket a host closed answers ``ANIRA_ERROR_TICKET_STALE``. A job's tensor is
 bound in place where the plan binds the slot in place (its slot row ``ANIRA_EDGE_ZERO_COPY``) and the
-tensor is packed host memory on the plan's alignment; any other is staged (copied into the chunk's
+tensor is packed host memory on the plan's alignment, and no processor's ``before_inference`` (which
+sees the inputs and may write them) stages every input; any other is staged (copied into the chunk's
 storage and counted in ``anira_ticket_info``), and ``anira_handler_allocate_input`` and
 ``_allocate_output`` hand out tensors that conform. The memory of a job is borrowed: the host keeps
 it valid until the job has ended, and a pending ticket whose job borrows host memory is not closed
