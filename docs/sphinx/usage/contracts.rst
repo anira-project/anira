@@ -686,8 +686,8 @@ Driver ratio, ring dtypes, latencies, variant state, host domains, edge cost, sc
   (:doc:`context`). A priority outside 1 to 99, a nice value outside -20 to 19 or a value other
   than 0 under AUTO is ``ANIRA_ERROR_INVALID_ARGUMENT`` (``ANIRA_ERROR_JSON`` in a file), and a
   refusal leaves the pair as it was. In this pre-release the pair is resolved, logged and answered,
-  and every chunk carries its deadline, but the inference threads still take Hard chunks in the
-  inference queue's order; the run list that orders by both is the next step of M3.
+  and every chunk carries its deadline, but nothing orders by them yet: the inference threads take
+  Hard chunks in the inference queue's order.
 
 .. _usage-async:
 

@@ -2020,9 +2020,8 @@ export class AniraBindings {
    * contract file the key is a top-level "scheduling": {"policy": "realtime", "priority":
    * 80}, {"policy": "normal", "nice": 0} or {"policy": "auto"}; without the key, AUTO. A
    * refusal leaves the pair as it was. In this pre-release the pair is resolved, logged
-   * and answered, and every chunk carries its deadline, but the inference threads still
-   * take Hard chunks in the inference queue's order: the run list that orders by both
-   * comes with M3-R (#337).
+   * and answered, and every chunk carries its deadline, but nothing orders by them yet:
+   * the inference threads take Hard chunks in the inference queue's order.
    *
    * @param contract Either contract kind.
    * @param policy ANIRA_SCHEDULING_AUTO (the default), ANIRA_SCHEDULING_REALTIME or
