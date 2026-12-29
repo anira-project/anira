@@ -203,6 +203,8 @@ Recording record(const Case& c) {
                        std::chrono::steady_clock::now() < until) {
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                 }
+                EXPECT_GE(engine.m_inside.load(), takers)
+                    << "call " << k << ": the threads did not take the spike's chunks";
             }
             // The spike ends between two calls: no inference completes while a call runs.
             if (k + 1 == c.m_spike_start + c.m_spike_calls) { engine.m_open.store(true); }
@@ -248,7 +250,7 @@ size_t expect_the_overload_contract(const Case& c, const Recording& r) {
         not_run += inferred.contains(start) ? 0 : 1;
     }
     EXPECT_EQ(r.m_rt_error, r.m_drop_events > 0 ? ANIRA_ERROR_CAPACITY : ANIRA_OK)
-        << "a dropped hop records ANIRA_ERROR_CAPACITY, a pass-over nothing";
+        << "rt_error is CAPACITY exactly when a hop was dropped";
     EXPECT_GE(not_run, r.m_drop_events) << "a call dropped hops that ran";
 
     // The call during which a hop was dropped: the one whose push completed it.

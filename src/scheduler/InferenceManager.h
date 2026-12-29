@@ -1003,7 +1003,7 @@ private:
      * output reaches the host from every chunk collected, and such a processor may carry a chunk
      * into the next. The driver thread's; reads no clock, allocates nothing, takes no lock.
      */
-    void mark_undeliverable();
+    void mark_undeliverable() ANIRA_NONBLOCKING;
 
     /// DroppedHops: consumes the hop every Streamed send ring holds at its read
     /// position and keeps its fill under the miss policy (ZEROS keeps none).

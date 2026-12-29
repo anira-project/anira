@@ -283,7 +283,8 @@ TEST(RunListSessions, SixtyFourSessionsTakeLittleVirtualMemory) {
 TEST(RunListSessions, AStatelessSessionFillsItsWholePoolWithoutADrop) {
     anira_test::RecordCollector collector;
     InsideGate engine;
-    const anira_test::Context context(0);
+    // Warnings too: the pass-over's site logs at Warning.
+    const anira_test::Context context(0, anira_test::k_default_wait, ANIRA_LOG_WARNING);
     {
         anira_test::Handler handler(context, hop_model(64, 1), {}, {}, engine.engine());
         const anira_test::DestroyFirst destroy_first(handler, &engine);
@@ -318,6 +319,9 @@ TEST(RunListSessions, AStatelessSessionFillsItsWholePoolWithoutADrop) {
     anira_drain_log();
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(anira_test::count_records(collector, "no room on its session's ring", "rt"), 0U);
+    EXPECT_EQ(anira_test::count_records(collector, "was passed over: its block was missed", "rt"),
+              1U)
+        << "the pass-over's site logs one Warning per prepare";
 #endif
 }
 

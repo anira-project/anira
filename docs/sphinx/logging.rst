@@ -138,8 +138,8 @@ slot is busy (the entry still returns its own status, the hop is filled under th
 position, and the site "no free inference slot" logs one Warning per prepare). The same status
 *returned* by an entry (no free ticket slot, a full ring) is back-pressure: the return value only.
 An inference passed over because its block was already missed (:doc:`latency`) records nothing on
-``rt_error``, since the miss was reported already; the site "inference passed over (its block already missed)" logs one Warning per
-prepare.
+``rt_error``, since the miss was reported already; the site "inference passed over (its block
+already missed)" logs one Warning per prepare.
 ``ANIRA_ERROR_CONCURRENT_CALL`` depends on who returns it: a driver-thread entry that overlapped
 another one (two threads drive one handler) records it and logs it as a violation, like every other
 refusal; a selection entry that met another one inside the handler (``set_plan``, ``set_variant``,
