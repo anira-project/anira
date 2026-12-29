@@ -5,6 +5,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 
 #include <anira/anira.hpp>
 #include <array>
@@ -57,7 +58,7 @@ TEST(UserManagedInferenceThread, ProcessesAudioWithoutAutoPool) {
                                                     .engine_id = anira_test::k_custom}};
     anira_test::Handler handler(context, anira_test::gain_with_custom(), candidates);
 
-    auto user_thread = Core::make_inference_thread();
+    auto user_thread = Core::make_inference_thread(ANIRA_THREAD_REALTIME);
     ASSERT_NE(user_thread, nullptr);
     user_thread->start();
 
@@ -360,8 +361,9 @@ TEST(InferenceThreadTiming, AWarmUpPassGivesTheHookTimesBesideTheWhole) {
 #if defined(__APPLE__)
 namespace {
 
-/// The time-constraint policy of the pool's threads on Apple platforms (InferenceThread.cpp,
-/// #255), in milliseconds: no period, 7.5 ms of computation within 15 ms.
+/// The time-constraint policy of the realtime threads on Apple platforms while the context
+/// leaves it AUTO (capi/thread_policy.cpp, #255), in milliseconds: no period, 7.5 ms of
+/// computation within 15 ms.
 constexpr double k_pool_period_ms = 0.0;
 constexpr double k_pool_computation_ms = 7.5;
 constexpr double k_pool_constraint_ms = 15.0;
@@ -371,20 +373,21 @@ constexpr double k_read_back_ms = 1e-3;
 
 /// Whether `state` is the pool's policy, in force: set with the pool's values, and the thread in
 /// the real-time band now (not demoted by the kernel's fail-safe).
-bool runs_the_pool_policy(const thl::core::RealtimeState& state) {
-    return state.m_policy_set && state.m_running_realtime &&
-           std::abs(state.m_period_ms - k_pool_period_ms) <= k_read_back_ms &&
-           std::abs(state.m_computation_ms - k_pool_computation_ms) <= k_read_back_ms &&
-           std::abs(state.m_constraint_ms - k_pool_constraint_ms) <= k_read_back_ms;
+bool runs_the_pool_policy(const thl::core::AppleThreadState& state) {
+    const thl::core::RealtimeConstraint& constraint = state.m_time_constraint;
+    return state.m_time_constraint_set && state.m_running_realtime &&
+           std::abs(constraint.m_period_ms - k_pool_period_ms) <= k_read_back_ms &&
+           std::abs(constraint.m_computation_ms - k_pool_computation_ms) <= k_read_back_ms &&
+           std::abs(constraint.m_constraint_ms - k_pool_constraint_ms) <= k_read_back_ms;
 }
 
 /// The pass-through that reads, on the thread of every call, what that thread is scheduled under
-/// (thl::core::Thread::current_realtime_state(): two Mach calls, no clock): the first call's
+/// (thl::core::Thread::current_state().m_apple: Mach calls, no clock): the first call's
 /// state, for the messages, and how many calls ran without the pool's policy.
 class RealtimeStateEngine final : public anira_test::GateEngine {
 public:
     anira_status run(const anira_engine_ctx& ctx) noexcept override {
-        const thl::core::RealtimeState state = thl::core::Thread::current_realtime_state();
+        const thl::core::AppleThreadState state = thl::core::Thread::current_state().m_apple;
         if (!m_first_taken.exchange(true)) {
             m_first = state;
             m_first_ready.store(true, std::memory_order::release);
@@ -395,7 +398,7 @@ public:
 
     std::atomic<bool> m_first_taken{false};
     std::atomic<bool> m_first_ready{false};
-    thl::core::RealtimeState m_first;  ///< written once, before m_first_ready
+    thl::core::AppleThreadState m_first;  ///< written once, before m_first_ready
     std::atomic<int> m_without_policy{0};
 };
 
@@ -404,12 +407,11 @@ public:
 bool system_grants_the_pool_policy() {
     bool granted = false;
     std::thread probe([&granted] {
-        thl::core::RealtimeConstraint realtime;
-        realtime.m_period_ms = k_pool_period_ms;
-        realtime.m_computation_ms = k_pool_computation_ms;
-        realtime.m_constraint_ms = k_pool_constraint_ms;
-        granted =
-            thl::core::Thread::set_current_priority(thl::core::ThreadPriority::RealTime, realtime);
+        thl::core::ThreadPolicy policy{.m_priority = thl::core::ThreadPriority::RealTime};
+        policy.m_apple.m_time_constraint = {.m_period_ms = k_pool_period_ms,
+                                            .m_computation_ms = k_pool_computation_ms,
+                                            .m_constraint_ms = k_pool_constraint_ms};
+        granted = thl::core::Thread::set_current_policy(policy);
     });
     probe.join();
     return granted;
@@ -438,12 +440,12 @@ TEST(InferenceThreadRealtime, APoolThreadRunsItsJobsUnderThePoolsTimeConstraint)
     ASSERT_NE(run_one_job(handler.m_handler, session), nullptr) << "no job completed";
     EXPECT_GE(engine.m_calls.load(), 2) << "the warm-up's job and the stream's";
     ASSERT_TRUE(engine.m_first_ready.load(std::memory_order::acquire));
-    const thl::core::RealtimeState& first = engine.m_first;
-    EXPECT_TRUE(first.m_policy_set);
+    const thl::core::AppleThreadState& first = engine.m_first;
+    EXPECT_TRUE(first.m_time_constraint_set);
     EXPECT_TRUE(first.m_running_realtime) << "the thread is out of the real-time band";
-    EXPECT_NEAR(first.m_period_ms, k_pool_period_ms, k_read_back_ms);
-    EXPECT_NEAR(first.m_computation_ms, k_pool_computation_ms, k_read_back_ms);
-    EXPECT_NEAR(first.m_constraint_ms, k_pool_constraint_ms, k_read_back_ms);
+    EXPECT_NEAR(first.m_time_constraint.m_period_ms, k_pool_period_ms, k_read_back_ms);
+    EXPECT_NEAR(first.m_time_constraint.m_computation_ms, k_pool_computation_ms, k_read_back_ms);
+    EXPECT_NEAR(first.m_time_constraint.m_constraint_ms, k_pool_constraint_ms, k_read_back_ms);
     EXPECT_EQ(engine.m_without_policy.load(), 0) << "a call ran without the pool's policy";
 #endif
 }
@@ -494,7 +496,8 @@ TEST(InferenceThreadTimer, AHostThreadRunsItsJobsWithTheTimerOfItsExecute) {
     engine.m_caller = std::this_thread::get_id();
     anira_test::Handler handler(context, anira_test::mono_stream_model(), {}, {}, engine.engine());
     ASSERT_EQ(handler.prepare(anira_test::explicit_contract()), ANIRA_OK) << handler.m_err.message;
-    const std::unique_ptr<scheduler::InferenceThread> lent = Core::make_inference_thread();
+    const std::unique_ptr<scheduler::InferenceThread> lent =
+        Core::make_inference_thread(ANIRA_THREAD_REALTIME);
     ASSERT_NE(lent, nullptr);
     const bool no_pool = scheduler::InferenceThread::get_num_active_threads() == 0;
 

@@ -16,7 +16,7 @@ no limit, every edge admitted. ``hardVariantState`` (the ``variantState`` field 
 ``ANIRA_VARIANT_STATE_KEEP`` hands it the state the stream holds (:ref:`usage-variant-state`).
 ``hardExecution`` (the ``execution`` field of ``ContractHandle.hard``'s options, the contract
 file's ``"execution"``) is where the handler's inferences run: ``ANIRA_EXECUTION_WORKER`` on the
-pool's Wasm Workers, ``ANIRA_EXECUTION_INLINE`` in the audio node's render callback in the audio
+inference Workers, ``ANIRA_EXECUTION_INLINE`` in the audio node's render callback in the audio
 worklet, without a Worker; left out, ``ANIRA_EXECUTION_AUTO``, which the prepare resolves. A
 forced inline over a JavaScript engine and ``ANIRA_EXECUTION_HYBRID`` are refused on the web
 (:ref:`web-inline`).

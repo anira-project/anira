@@ -67,8 +67,8 @@ static anira_context* context_of(uint32_t threads, anira_error* err) {
     anira_context_config* config = NULL;
     anira_context* context = NULL;
     check(anira_context_config_create(&config, err) == ANIRA_OK, "anira_context_config_create");
-    check(anira_context_config_set_threads(config, threads, ANIRA_WAIT_SPIN_BACKOFF) == ANIRA_OK,
-          "anira_context_config_set_threads");
+    check(anira_context_config_set_realtime_threads(config, threads) == ANIRA_OK,
+          "anira_context_config_set_realtime_threads");
     check(anira_context_create(config, &context, err) == ANIRA_OK, "anira_context_create");
     anira_context_config_destroy(config);
     return context;

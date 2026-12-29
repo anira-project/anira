@@ -90,9 +90,12 @@ C entry beside it (:doc:`../usage/models`, :doc:`../usage/contracts`).
    * - ``anira::InferenceConfig::num_parallel_processors``
      - ``cfg.max_instances(n)`` (``anira_model_config_set_max_instances``).
    * - ``anira::ContextConfig::m_num_threads`` / ``m_wait_strategy``
-     - ``context.threads(num_threads, wait)`` (``anira_context_config_set_threads``);
-       ``ANIRA_THREADS_AUTO`` is the 2.x default, ``0`` means the host brings its own threads. The
-       strategy is how an idle inference thread waits for work, as in 2.x.
+     - ``context.realtime_threads(num_threads).realtime_idle_wait(wait)``
+       (``anira_context_config_set_realtime_threads``, ``_set_realtime_idle_wait``): 2.x's one
+       pool is 3.x's realtime threads, which run every Hard handler's work
+       (:ref:`usage-thread-groups`). ``ANIRA_THREADS_AUTO`` is the 2.x default, ``0`` means the
+       host brings its own threads. The strategy is how an idle inference thread waits for work,
+       as in 2.x.
    * - ``anira::LogConfig`` (``level``, ``drain``, ``queue_capacity``, ``drain_interval_ms``)
      - ``context.log_level`` / ``log_drain`` / ``log_queue_capacity``
        (``anira_context_config_set_log_level`` / ``set_log_drain`` /
@@ -179,7 +182,7 @@ key path in ``anira_error::message``.
    * - 2.x key
      - 3.x
    * - ``context_config.num_threads``, ``wait_strategy``
-     - The context file's ``num_threads`` and ``wait_strategy``.
+     - The context file's ``realtime_threads`` and ``realtime_idle_wait``.
    * - ``context_config.log`` (or the pre-2.3 bare ``log_level``)
      - The context file's ``log`` block; the bare key is accepted on this path only.
    * - ``model_data[].model_path``, ``inference_backend``

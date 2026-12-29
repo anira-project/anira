@@ -84,9 +84,9 @@ int main(int argc, char** argv) {
     anira_handler* handler = NULL;
     anira_contract* contract = NULL;
     check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
-    check_status(anira_context_config_set_threads(config, POOL_THREADS, ANIRA_WAIT_SPIN_BACKOFF),
+    check_status(anira_context_config_set_realtime_threads(config, POOL_THREADS),
                  NULL,
-                 "anira_context_config_set_threads");
+                 "anira_context_config_set_realtime_threads");
     check_status(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
                  NULL,
                  "anira_context_config_set_log_drain");
@@ -128,8 +128,63 @@ int main(int argc, char** argv) {
                  NULL,
                  "anira_contract_hard_set_warmup");
     check_status(anira_handler_prepare(handler, contract, &err), &err, "anira_handler_prepare");
-    check(anira_num_inference_threads() == POOL_THREADS,
+    check(anira_num_realtime_threads() == POOL_THREADS,
           "the context's pool runs two inference threads");
+    /* The normal threads' ANIRA_THREADS_AUTO is SHARED on WebAssembly: no normal Worker starts,
+     * a realtime SHARED beside it is refused (no group would have threads of its own), and an
+     * idle wait set for it is accepted and without effect (one context file serves both
+     * targets). */
+    check(anira_num_normal_threads() == 0u, "the normal threads are SHARED on WebAssembly");
+    {
+        anira_context_config* shared = NULL;
+        anira_context* refused = NULL;
+        anira_error refusal = ANIRA_ERROR_INIT;
+        check_status(anira_context_config_create(&shared, &err),
+                     &err,
+                     "anira_context_config_create");
+        check_status(anira_context_config_set_realtime_threads(shared, ANIRA_THREADS_SHARED),
+                     NULL,
+                     "anira_context_config_set_realtime_threads");
+        check(anira_context_create(shared, &refused, &refusal) == ANIRA_ERROR_CONFIG &&
+                  refused == NULL,
+              "a realtime SHARED beside the normal threads' AUTO is both groups SHARED");
+        check(strstr(refusal.message, "on WebAssembly") != NULL, refusal.message);
+        /* The pool's own count, so that the context grows no group. */
+        check_status(anira_context_config_set_realtime_threads(shared, POOL_THREADS),
+                     NULL,
+                     "anira_context_config_set_realtime_threads");
+        check_status(anira_context_config_set_normal_idle_wait(shared, ANIRA_WAIT_SPIN_BACKOFF),
+                     NULL,
+                     "anira_context_config_set_normal_idle_wait");
+        /* A thread policy likewise: accepted and without effect where the normal threads are
+         * SHARED by their AUTO, and refused as natively where it cannot apply anywhere (a
+         * realtime level not above the normal level: a context file fails the same everywhere). */
+        anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+        policy.priority = ANIRA_THREAD_PRIORITY_LOW;
+        check_status(anira_context_config_set_normal_thread_policy(shared, &policy),
+                     NULL,
+                     "anira_context_config_set_normal_thread_policy");
+        anira_context* accepted = NULL;
+        check_status(anira_context_create(shared, &accepted, &err),
+                     &err,
+                     "anira_context_create with an idle wait and a policy for the normal "
+                     "threads' AUTO");
+        anira_context_destroy(accepted);
+        check_status(anira_context_config_set_normal_thread_policy(shared, NULL),
+                     NULL,
+                     "anira_context_config_set_normal_thread_policy");
+        check_status(anira_context_config_set_realtime_thread_policy(shared, &policy),
+                     NULL,
+                     "anira_context_config_set_realtime_thread_policy");
+        refusal = ANIRA_ERROR_INIT;
+        check(anira_context_create(shared, &refused, &refusal) == ANIRA_ERROR_CONFIG &&
+                  refused == NULL,
+              "a realtime level below the normal level is refused on WebAssembly too");
+        check(strstr(refusal.message, "is not above") != NULL, refusal.message);
+        anira_context_config_destroy(shared);
+        check(anira_num_realtime_threads() == POOL_THREADS && anira_num_normal_threads() == 0u,
+              "the accepted context grew no group");
+    }
 
     float in[POOL_BLOCK];
     float out[POOL_BLOCK];
@@ -199,11 +254,41 @@ int main(int argc, char** argv) {
     anira_model_config_destroy(model);
     anira_context_destroy(context);
     anira_context_config_destroy(config);
-    check(anira_num_inference_threads() == 0u, "the pool stopped with the last context");
+    check(anira_num_realtime_threads() == 0u, "the pool stopped with the last context");
     /* A Worker that left its loop by its own return, not one that died inside it: a thread that
      * never unwinds stays counted. */
     check(anira_em_inference_threads_in_loop() == 0u,
           "every Worker of the pool returned from its loop");
+
+    /* The next generation's shape is its first context's: under a realtime SHARED the normal
+     * threads run the Hard handlers' work, and on WebAssembly the context starts them. */
+    {
+        anira_context_config* shared = NULL;
+        anira_context* normal_only = NULL;
+        check_status(anira_context_config_create(&shared, &err),
+                     &err,
+                     "anira_context_config_create");
+        check_status(anira_context_config_set_realtime_threads(shared, ANIRA_THREADS_SHARED),
+                     NULL,
+                     "anira_context_config_set_realtime_threads");
+        check_status(anira_context_config_set_normal_threads(shared, 1u),
+                     NULL,
+                     "anira_context_config_set_normal_threads");
+        check_status(anira_context_config_set_log_drain(shared, ANIRA_LOG_DRAIN_MANUAL, 10),
+                     NULL,
+                     "anira_context_config_set_log_drain");
+        check_status(anira_em_context_config_set_worker_module(shared, url, &err),
+                     &err,
+                     "anira_em_context_config_set_worker_module");
+        check_status(anira_context_create(shared, &normal_only, &err),
+                     &err,
+                     "anira_context_create with the realtime threads SHARED");
+        check(anira_num_normal_threads() == 1u && anira_num_realtime_threads() == 0u,
+              "under a realtime SHARED the context starts a normal Worker and no realtime one");
+        anira_context_destroy(normal_only);
+        anira_context_config_destroy(shared);
+        check(anira_num_normal_threads() == 0u, "the normal threads stopped with the context");
+    }
     printf("%s: %d failed check(s)\n", s_failures == 0 ? "PASSED" : "FAILED", s_failures);
     return s_failures == 0 ? 0 : 1;
 }

@@ -176,7 +176,7 @@ from every scope: the status the call fails with cannot say why. A Promise from 
 ``init`` fails ``anira_handler_prepare``, whose message says only that the processor refused, so
 it is logged too: an exception to rule 1, beside ``ANIRA_ERROR_INTERNAL``. The registry's latch
 is per method and scope (the main thread, each inference Worker, the worklet) for the scope's life,
-with no counter and no re-arm: a pool of several Workers may log an engine's record once per
+with no counter and no re-arm: several inference Workers may log an engine's record once per
 Worker, and a later handler in a scope that logged already gets the C side's record of the failed
 phase alone (:ref:`web-registry`).
 
@@ -185,12 +185,12 @@ Levels
 
 The four levels are ``ANIRA_LOG_DEBUG`` (0) to ``ANIRA_LOG_ERROR`` (3). Every failure record is
 Error; Warning is a condition the call survived (a clamped value, a process-global setting a later
-context could not change, a slow plan); Info is lifecycle (the pool started, a session prepared);
-Debug additionally switches the engines' verbose output on. The context config's ``log_level``
-(default ``ANIRA_LOG_WARNING``; across contexts the most verbose wins) applies to anira's logger and is
-forwarded to the engines' runtimes that take one (ONNX Runtime, LiteRT, LibTorch's c10; TFLite and
-ExecuTorch expose none) at each engine's init, when its first model loads, with the level in effect
-then (:ref:`engines-lifecycle`).
+context could not change, a slow plan); Info is lifecycle (a thread group started, a session
+prepared); Debug additionally switches the engines' verbose output on. The context config's
+``log_level`` (default ``ANIRA_LOG_WARNING``; across contexts the most verbose wins) applies to
+anira's logger and is forwarded to the engines' runtimes that take one (ONNX Runtime, LiteRT,
+LibTorch's c10; TFLite and ExecuTorch expose none) at each engine's init, when its first model
+loads, with the level in effect then (:ref:`engines-lifecycle`).
 
 .. list-table::
    :header-rows: 1
@@ -238,8 +238,8 @@ Every successful prepare logs its measurement and then its plan report, in the g
 a worker plan's names the pickup margin its row carries beside its load, which the margin does not
 move), a Warning for a pass that did not settle and for an explicit budget below its measurement,
 one record for the session (its budget and the pickup margin it is sized for once per call,
-:ref:`usage-pickup-margin`; the worst verdict, the latency and the entries; a Warning when the pool
-cannot keep up), then the report at Info:
+:ref:`usage-pickup-margin`; the worst verdict, the latency and the entries; a Warning when the
+inference threads cannot keep up), then the report at Info:
 
 .. code-block:: text
 
@@ -253,7 +253,7 @@ cannot keep up), then the report at Info:
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; pickup margin 0.100 ms, counted once per call) from the explicit budget 5.000 ms: unmeasured
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13; pickup margin 0.100 ms, counted once per call): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
-    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), pickup margin 0.100 ms, counted once per call: not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
+    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), pickup margin 0.100 ms, counted once per call: not real-time; the inference threads cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
     anira_handler_prepare: budget 1.842 ms, measured (the slowest of 1 plan), pickup margin 0.100 ms, counted once per call: comfortable; latency 512 samples, 4 entries
     anira_handler_prepare: plan report: plans 1, input slots 1, output slots 1, selected plan 0
     anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, execution worker, budget 1.842 ms (measured), pickup margin 0.100 ms, memory unified
@@ -319,8 +319,8 @@ once per call, and the inline load, what the driver thread takes when no inferen
 its pass ran on the preparing thread. The session's record is a worker's with the execution, the
 ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes one Info record
 of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan needs more calls than
-the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of 2048, a pool of 3
-(``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
+the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of 2048, 3 realtime
+threads (``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
 
 .. code-block:: text
 
@@ -431,8 +431,14 @@ Windows, the browser console by level on WebAssembly (``console.debug`` … ``co
 own stderr sink, which the glue would print as ``console.error`` for every level, stays off there).
 ``ANIRA_LOG_FLAG_DISABLE_PLATFORM_SINK`` switches it off while that context lives (counted across
 contexts), for a host that shows its own log or a DAW that mirrors stderr; the JavaScript log hook
-(``anira.setLogSink()``, ``anira_em_set_log_hook``) takes the same hold while it is set, so a record
-reaches the console once, at its level.
+(``anira.setLogSink()``, ``anira_em_set_log_hook``) takes the same hold while it is set, on every
+thread, so a record reaches the console once, at its level. The hook hands a record to the registry
+of the scope that logs it: the page's sink on the main thread; on an inference Worker or the audio
+worklet that scope's ``scopeRegistry().logSink``, ``consoleLogSink`` unless the scope's module
+sets another (``null`` drops them), so a Worker's own records still reach its console. A scope
+without a registry (a Worker whose module defined nothing, or that has no module; the audio
+worklet without a JavaScript processor) has its records written to its console as the platform
+sink writes them, once, at their level.
 
 **The host sink.** ``log_sink(callback, user_data)`` (``anira_context_config_set_log_sink``, the
 ``callback`` of ``anira_log_desc``) receives **every** record the platform sink would, as an

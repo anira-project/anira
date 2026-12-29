@@ -376,9 +376,9 @@ static void check_pipeline(void) {
     anira_context* context = NULL;
     check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
     /* No pool: this test drives the queue itself (anira_inference_thread_execute). */
-    check_status(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
+    check_status(anira_context_config_set_realtime_threads(config, 0),
                  NULL,
-                 "anira_context_config_set_threads");
+                 "anira_context_config_set_realtime_threads");
     check_status(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10),
                  NULL,
                  "anira_context_config_set_log_drain");
@@ -490,7 +490,7 @@ static void check_pipeline(void) {
     check(smoke_count("prepare") == 1u, "the processor's prepare crossed once");
 
     anira_inference_thread* thread = NULL;
-    check_status(anira_inference_thread_create(context, &thread, &err),
+    check_status(anira_inference_thread_create(context, ANIRA_THREAD_REALTIME, &thread, &err),
                  &err,
                  "anira_inference_thread_create");
     const uint32_t latency = anira_handler_get_latency(handler, 0);
@@ -571,9 +571,9 @@ static void check_auto_inline_refuses_a_javascript_variant(void) {
     anira_context_config* config = NULL;
     anira_context* context = NULL;
     check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
-    check_status(anira_context_config_set_threads(config, 0, ANIRA_WAIT_SPIN_BACKOFF),
+    check_status(anira_context_config_set_realtime_threads(config, 0),
                  NULL,
-                 "anira_context_config_set_threads");
+                 "anira_context_config_set_realtime_threads");
     check_status(anira_context_config_set_log_level(config, ANIRA_LOG_WARNING),
                  NULL,
                  "anira_context_config_set_log_level");

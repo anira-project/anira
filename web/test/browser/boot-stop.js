@@ -74,7 +74,7 @@ const run = async () => {
 
   const started = performance.now()
   for (let cycle = 0; cycle < CYCLES; cycle++) {
-    const context = Context.create(anira, { threads: THREADS, workerModule })
+    const context = Context.create(anira, { realtimeThreads: THREADS, workerModule })
     const handler = prepared(anira, context, model)
     await delay(DELAYS_MS[cycle % DELAYS_MS.length])
     handler.destroy()
@@ -92,7 +92,7 @@ const run = async () => {
 
   // The cancelled Workers finish their boot and are reaped; then a context works as before.
   await delay(1000)
-  const context = Context.create(anira, { threads: THREADS, workerModule })
+  const context = Context.create(anira, { realtimeThreads: THREADS, workerModule })
   const handler = prepared(anira, context, model)
   await context.ready()
   check(
@@ -123,7 +123,7 @@ const run = async () => {
   audioNode.destroy()
   handler.destroy()
   context.destroy()
-  check(context.numInferenceThreads() === 0, 'and stop with the context')
+  check(context.numRealtimeThreads() === 0, 'and stop with the context')
   model.destroy()
   return { checks }
 }

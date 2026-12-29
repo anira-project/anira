@@ -5,14 +5,14 @@ Teardown and unloading
 
 Destroy in reverse order: the handlers, then the contexts (and every inference thread you created,
 ``anira_inference_thread_destroy``). Destroying the last handler of this copy of anira drains its
-in-flight inferences and joins the pool before it returns, so a host may unload a plugin that embeds
-anira as soon as the plugin's last handler and context are gone.
+in-flight inferences and joins the inference threads before it returns, so a host may unload a
+plugin that embeds anira as soon as the plugin's last handler and context are gone.
 
 .. code-block:: cpp
 
     // a plugin's module-exit entry point (CLAP deinit, VST3 ExitDll), after every instance is gone
     handler = nullptr;          // std::unique_ptr<anira::InferenceHandler>: drains its inferences;
-                                // the last handler also joins the pool
+                                // the last handler also joins the inference threads
     context = nullptr;          // std::unique_ptr<anira::Context>
     anira::shutdown();          // stops the core's threads; ANIRA_ERROR_INVALID_STATE while a
                                 // context or a handler lives
@@ -24,10 +24,10 @@ anira as soon as the plugin's last handler and context are gone.
   the loader lock (LibTorch's first inference on a thread registers thread-local destructors under
   it; a runtime's lazy ``dlopen`` too) can never finish there.
 
-On Linux and macOS a library-unload hook is the backstop for a host that unloads with a handler still
-alive. It joins an idle pool. With an inference in flight it tells every inference thread to stop and
-waits up to two seconds; one still running then can never finish during the unload, so the hook
-writes
+On Linux and macOS a library-unload hook is the backstop for a host that unloads with a handler
+still alive. It joins idle inference threads. With an inference in flight it tells every inference
+thread to stop and waits up to two seconds; one still running then can never finish during the
+unload, so the hook writes
 
 .. code-block:: text
 

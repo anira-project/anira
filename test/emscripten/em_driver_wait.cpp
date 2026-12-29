@@ -367,9 +367,9 @@ int main() {
     anira_context_config* config = nullptr;
     anira_context* context = nullptr;
     check_status(anira_context_config_create(&config, &err), &err, "anira_context_config_create");
-    check_status(anira_context_config_set_threads(config, k_threads, ANIRA_WAIT_SPIN_BACKOFF),
+    check_status(anira_context_config_set_realtime_threads(config, k_threads),
                  nullptr,
-                 "anira_context_config_set_threads");
+                 "anira_context_config_set_realtime_threads");
     check_status(anira_context_config_set_log_level(config, ANIRA_LOG_INFO),
                  nullptr,
                  "anira_context_config_set_log_level");

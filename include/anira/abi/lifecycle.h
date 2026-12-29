@@ -14,7 +14,7 @@
  * descriptors carry, init and prepare, receive the same records, declared here once.
  * anira_init_info is what the init slot receives, once per carrier (a processor's registration,
  * an engine object), at the first anira_handler_prepare that reaches it: the facts of the core
- * in effect then (the log level, the size of the inference-thread pool) and the context of that
+ * in effect then (the log level, the sizes of the two thread groups) and the context of that
  * handler. A refused init fails that prepare and leaves the carrier uninitialised, so the next
  * prepare calls init again; release fires whether or not init ever ran. anira_prepare_info is
  * what the prepare slot receives, once per handler (and, for an engine, per loaded model the
@@ -54,12 +54,20 @@ typedef struct anira_init_info {
      */
     uint32_t log_level;
     /**
-     * The size of the inference-thread pool this copy of anira runs, what
-     * anira_num_inference_threads answers; 0 when the context brought its own threads
-     * (anira_inference_thread_create) or on a target without threads.
+     * The realtime threads this copy of anira runs once the prepare that reached the carrier is
+     * done, what anira_num_realtime_threads then answers (in an engine's query, the count the
+     * context asks for); 0 when the realtime group is ANIRA_THREADS_SHARED or its threads are
+     * the host's (anira_inference_thread_create), and on a target without threads.
      */
-    uint32_t num_threads;
-    uint32_t reserved;  /**< 0. */
+    uint32_t realtime_threads;
+    /**
+     * The normal threads likewise, what anira_num_normal_threads answers once the prepare is
+     * done (in an engine's query, the count the context asks for): 0 until a handler whose work
+     * they run is prepared (NORMAL work, or REALTIME work under a realtime
+     * ANIRA_THREADS_SHARED), and when the group is ANIRA_THREADS_SHARED or its threads are the
+     * host's.
+     */
+    uint32_t normal_threads;
     /**
      * The context of the handler whose prepare reached the carrier first: its capabilities
      * (anira_context_capabilities) are legal to query; valid until the callback returns, never

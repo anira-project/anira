@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -502,8 +503,10 @@ TEST(AbiJsonContext, LoadsTheDocumentExampleAndRoundTrips) {
                                              &err),
               ANIRA_OK)
         << err.message;
-    EXPECT_EQ(context_config->m_num_threads, 0u) << "0 = bring your own threads";
-    EXPECT_EQ(context_config->m_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(context_config->m_realtime_threads, 0u) << "0 = bring your own threads";
+    EXPECT_EQ(context_config->m_realtime_idle_wait, ANIRA_WAIT_SPIN_BACKOFF);
+    EXPECT_EQ(context_config->m_normal_threads, ANIRA_THREADS_SHARED) << "the word \"shared\"";
+    EXPECT_FALSE(context_config->m_normal_idle_wait.has_value()) << "unset";
     EXPECT_EQ(context_config->m_log_level, ANIRA_LOG_WARNING);
     EXPECT_EQ(context_config->m_log_drain, ANIRA_LOG_DRAIN_THREAD);
     EXPECT_EQ(context_config->m_queue_capacity, 512u);
@@ -558,8 +561,12 @@ TEST(AbiJsonContext, Rejections) {
         {R"({"log_level": "warning"})", "version 2"},
         {R"({"log": {"colour": "blue"}})", "log.colour"},
         {R"({"cuda": {"foo": 1}})", "cuda.foo"},
-        {R"({"wait_strategy": "nap"})", "wait_strategy"},
-        {R"({"num_threads": -1})", "num_threads"},
+        {R"({"realtime_idle_wait": "nap"})", "realtime_idle_wait"},
+        {R"({"normal_idle_wait": "nap"})", "normal_idle_wait"},
+        {R"({"realtime_threads": -1})", "realtime_threads"},
+        {R"({"normal_threads": "all"})", "normal_threads"},
+        {R"({"num_threads": 2})", R"("num_threads" is now "realtime_threads")"},
+        {R"({"wait_strategy": "blocking"})", R"("wait_strategy" is now "realtime_idle_wait")"},
         {R"({"gl": {"threads": "many"}})", "gl.threads"},
     };
     for (const auto& [text, fragment] : cases) {
@@ -579,6 +586,210 @@ TEST(AbiJsonContext, Rejections) {
     EXPECT_NE(context_config->m_ext.find("npu"), nullptr)
         << "unknown keys are extensions that fail prepare by name";
     anira_context_config_destroy(context_config);
+}
+
+// The four keys of the two thread groups round-trip: a count, 0 or "shared" for a group, an idle
+// wait for a group that has threads; ANIRA_THREADS_AUTO and an idle wait never set are the keys
+// left out, so the text reads back as the config it came from.
+TEST(AbiJsonContext, TheThreadGroupsRoundTrip) {
+    for (const char* text : {
+             R"({"realtime_threads": 3, "realtime_idle_wait": "spin_backoff", "normal_threads": 2,
+                 "normal_idle_wait": "blocking"})",
+             R"({"realtime_threads": "shared", "normal_threads": 4,
+                 "normal_idle_wait": "spin_backoff"})",
+             R"({"realtime_threads": 0, "realtime_idle_wait": "blocking",
+                 "normal_threads": "shared"})",
+             R"({"normal_threads": 0})",
+             R"({})",
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+            << err.message;
+        const std::string once = context_text(config);
+        anira_context_config* again = nullptr;
+        ASSERT_EQ(anira_context_config_from_json(once.c_str(), once.size(), &again, &err), ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(context_text(again), once);
+        EXPECT_EQ(again->m_realtime_threads, config->m_realtime_threads);
+        EXPECT_EQ(again->m_normal_threads, config->m_normal_threads);
+        EXPECT_EQ(again->m_realtime_idle_wait, config->m_realtime_idle_wait);
+        EXPECT_EQ(again->m_normal_idle_wait, config->m_normal_idle_wait);
+        const bool shared = config->m_realtime_threads == ANIRA_THREADS_SHARED ||
+                            config->m_normal_threads == ANIRA_THREADS_SHARED;
+        EXPECT_EQ(once.find("\"shared\"") != std::string::npos, shared) << once;
+        EXPECT_EQ(once.find("realtime_threads") != std::string::npos,
+                  config->m_realtime_threads != ANIRA_THREADS_AUTO)
+            << once;
+        anira_context_config_destroy(again);
+        anira_context_config_destroy(config);
+    }
+    // The values themselves.
+    const char* text = R"({"realtime_threads": "shared", "normal_threads": 4,
+                           "normal_idle_wait": "spin_backoff"})";
+    anira_context_config* config = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+        << err.message;
+    EXPECT_EQ(anira_context_config_realtime_threads(config), ANIRA_THREADS_SHARED);
+    EXPECT_EQ(anira_context_config_normal_threads(config), 4U);
+    EXPECT_EQ(anira_context_config_normal_idle_wait(config), ANIRA_WAIT_SPIN_BACKOFF);
+    anira_context_config_destroy(config);
+}
+
+// The context file refuses what anira_context_create refuses, with ANIRA_ERROR_CONFIG naming the
+// settings: both groups "shared", and an idle wait beside a "shared" group.
+TEST(AbiJsonContext, TheThreadGroupsThatCannotRunAreRefused) {
+    for (const auto& [text, fragment] : std::vector<std::pair<const char*, const char*>>{
+             {R"({"realtime_threads": "shared", "normal_threads": "shared"})", "both"},
+             {R"({"realtime_threads": "shared", "realtime_idle_wait": "blocking"})",
+              "realtime_idle_wait is set"},
+             {R"({"normal_idle_wait": "spin_backoff", "normal_threads": "shared"})",
+              "normal_idle_wait is set"},
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err),
+                  ANIRA_ERROR_CONFIG);
+        EXPECT_EQ(config, nullptr);
+        EXPECT_NE(std::strstr(err.message, fragment), nullptr) << err.message;
+    }
+}
+
+// The two thread policies round-trip: "priority" by word, the "linux" and "apple" blocks, every
+// key left out AUTO; the writer writes what was set alone, so the text reads back as the config it
+// came from, and a policy left AUTO writes no key.
+TEST(AbiJsonContext, TheThreadPoliciesRoundTrip) {
+    for (const char* text : {
+             R"({"realtime_thread_policy": {"priority": "realtime", "linux": {"fifo_priority": 4,
+                 "nice": -10}, "apple": {"computation_ms": 2.5, "constraint_ms": 5,
+                 "period_ms": 10}}, "normal_thread_policy": {"priority": "low",
+                 "apple": {"relative_priority": -3}}})",
+             R"({"realtime_thread_policy": {"priority": "very_high"},
+                 "normal_thread_policy": {"priority": "background", "linux": {"nice": 19}}})",
+             R"({"realtime_thread_policy": {"priority": "high"}})",
+             R"({"normal_thread_policy": {"linux": {"nice": 0}}})",
+             R"({"realtime_thread_policy": {}})",
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+            << err.message;
+        const std::string once = context_text(config);
+        anira_context_config* again = nullptr;
+        ASSERT_EQ(anira_context_config_from_json(once.c_str(), once.size(), &again, &err), ANIRA_OK)
+            << err.message;
+        EXPECT_EQ(context_text(again), once);
+        for (const auto& [first_set, second_set] :
+             {std::pair{&config->m_realtime_thread_policy, &again->m_realtime_thread_policy},
+              std::pair{&config->m_normal_thread_policy, &again->m_normal_thread_policy}}) {
+            ASSERT_EQ(first_set->has_value(), second_set->has_value());
+            if (!first_set->has_value() || !second_set->has_value()) { continue; }
+            const anira_thread_policy* first = &**first_set;
+            const anira_thread_policy* second = &**second_set;
+            EXPECT_EQ(first->priority, second->priority);
+            EXPECT_EQ(first->linux_fifo_priority, second->linux_fifo_priority);
+            EXPECT_EQ(first->linux_nice, second->linux_nice);
+            EXPECT_EQ(first->apple_computation_ms, second->apple_computation_ms);
+            EXPECT_EQ(first->apple_constraint_ms, second->apple_constraint_ms);
+            EXPECT_EQ(first->apple_period_ms, second->apple_period_ms);
+            EXPECT_EQ(first->apple_relative_priority, second->apple_relative_priority);
+        }
+        anira_context_config_destroy(again);
+        anira_context_config_destroy(config);
+    }
+    // The values themselves, and the empty object as a policy set with every field AUTO (written
+    // back as one, as an idle wait set to its default is).
+    const char* text = R"({"realtime_thread_policy": {"priority": "realtime", "linux":
+                           {"fifo_priority": 9, "nice": -4}, "apple": {"computation_ms": 2.5,
+                           "constraint_ms": 5, "period_ms": 10}},
+                           "normal_thread_policy": {"priority": "low", "apple":
+                           {"relative_priority": -3}}})";
+    anira_context_config* config = nullptr;
+    anira_error err = ANIRA_ERROR_INIT;
+    ASSERT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), ANIRA_OK)
+        << err.message;
+    anira_thread_policy realtime = ANIRA_THREAD_POLICY_INIT;
+    ASSERT_EQ(anira_context_config_realtime_thread_policy(config, &realtime), ANIRA_OK);
+    EXPECT_EQ(realtime.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_REALTIME));
+    EXPECT_EQ(realtime.linux_fifo_priority, 9);
+    EXPECT_EQ(realtime.linux_nice, -4);
+    EXPECT_EQ(realtime.apple_computation_ms, 2.5);
+    EXPECT_EQ(realtime.apple_constraint_ms, 5.0);
+    EXPECT_EQ(realtime.apple_period_ms, 10.0);
+    EXPECT_EQ(realtime.apple_relative_priority, 0);
+    anira_thread_policy normal = ANIRA_THREAD_POLICY_INIT;
+    ASSERT_EQ(anira_context_config_normal_thread_policy(config, &normal), ANIRA_OK);
+    EXPECT_EQ(normal.priority, static_cast<uint32_t>(ANIRA_THREAD_PRIORITY_LOW));
+    EXPECT_EQ(normal.linux_nice, ANIRA_NICE_AUTO);
+    EXPECT_EQ(normal.apple_relative_priority, -3);
+    anira_context_config_destroy(config);
+    const char* empty = R"({"realtime_thread_policy": {}})";
+    ASSERT_EQ(anira_context_config_from_json(empty, std::strlen(empty), &config, &err), ANIRA_OK)
+        << err.message;
+    ASSERT_TRUE(config->m_realtime_thread_policy.has_value());
+    EXPECT_NE(context_text(config).find("realtime_thread_policy"), std::string::npos);
+    EXPECT_EQ(context_text(config).find("normal_thread_policy"), std::string::npos) << "never set";
+    anira_context_config_destroy(config);
+}
+
+// The context file refuses what anira_context_create refuses in a thread policy, with
+// ANIRA_ERROR_CONFIG naming the field (anira_context_create's own text), and a policy that is no
+// policy with ANIRA_ERROR_JSON naming the key.
+TEST(AbiJsonContext, TheThreadPoliciesThatCannotApplyAreRefused) {
+    for (const auto& [text, status, fragment] :
+         std::vector<std::tuple<const char*, anira_status, const char*>>{
+             {R"({"realtime_thread_policy": {"linux": {"fifo_priority": 100}}})",
+              ANIRA_ERROR_CONFIG,
+              "realtime_thread_policy.linux_fifo_priority 100 is outside 1 to 99"},
+             {R"({"normal_thread_policy": {"linux": {"fifo_priority": 2}}})",
+              ANIRA_ERROR_CONFIG,
+              "normal_thread_policy.linux_fifo_priority 2 is read by the realtime level only"},
+             {R"({"realtime_thread_policy": {"priority": "low"}})",
+              ANIRA_ERROR_CONFIG,
+              "realtime_thread_policy.priority low is not above normal_thread_policy.priority "
+              "normal"},
+             {R"({"realtime_threads": "shared", "realtime_thread_policy": {"priority": "low"}})",
+              ANIRA_ERROR_CONFIG,
+              "realtime_thread_policy is set for realtime_threads ANIRA_THREADS_SHARED"},
+             {R"({"normal_threads": "shared", "normal_thread_policy": {}})",
+              ANIRA_ERROR_CONFIG,
+              "normal_thread_policy is set for normal_threads ANIRA_THREADS_SHARED"},
+             {R"({"realtime_thread_policy": {"apple": {"constraint_ms": 5000}}})",
+              ANIRA_ERROR_CONFIG,
+              "apple_constraint_ms 5000 ms is above 4294 ms"},
+             {R"({"realtime_thread_policy": {"apple": {"computation_ms": 60}}})",
+              ANIRA_ERROR_CONFIG,
+              "apple_computation_ms 60 is outside 0.05 to 50 ms"},
+             {R"({"realtime_thread_policy": {"priority": "auto"}})",
+              ANIRA_ERROR_JSON,
+              R"("auto" is not one of)"},
+             {R"({"realtime_thread_policy": {"level": "low"}})",
+              ANIRA_ERROR_JSON,
+              "realtime_thread_policy.level: unknown thread policy key"},
+             {R"({"normal_thread_policy": {"linux": {"rtprio": 4}}})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy.linux.rtprio: unknown linux key"},
+             {R"({"normal_thread_policy": {"apple": {"qos": 1}}})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy.apple.qos: unknown apple key"},
+             {R"({"normal_thread_policy": {"linux": {"nice": 4294967296}}})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy.linux.nice: a 32-bit integer is required"},
+             {R"({"normal_thread_policy": "low"})",
+              ANIRA_ERROR_JSON,
+              "normal_thread_policy: an object is required"},
+         }) {
+        SCOPED_TRACE(text);
+        anira_context_config* config = nullptr;
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_context_config_from_json(text, std::strlen(text), &config, &err), status);
+        EXPECT_EQ(config, nullptr);
+        EXPECT_NE(std::strstr(err.message, fragment), nullptr) << err.message;
+    }
 }
 
 // ---- contract file ---------------------------------------------------------------------------

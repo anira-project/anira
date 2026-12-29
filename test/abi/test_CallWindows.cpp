@@ -43,6 +43,7 @@
 #include "scheduler/Core.h"
 #include "scheduler/InferenceManager.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/ThreadGroup.h"
 
 namespace {
 
@@ -808,7 +809,9 @@ TEST(AbiCallWindows, ADropAfterAResetOwesItsFillsToTheNewStream) {
             // Every inference thread inside the engine with a chunk of the old stream before the
             // reset: none is left to dequeue the rest, which would complete them as stale at once
             // and free their structs before the new stream's calls.
-            const size_t threads = std::min(anira::Core::get_thread_pool_size(), structs - 2);
+            const size_t threads =
+                std::min(anira::Core::get_group_size(anira::scheduler::ThreadGroup::Realtime),
+                         structs - 2);
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             while (g_gate_waiting.load(std::memory_order_acquire) < threads &&
                    std::chrono::steady_clock::now() < until) {

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "../scheduler/ThreadGroup.h"
 #include "../utils/Logger.h"
 #include "handles.h"
 #include "memory.h"
@@ -61,6 +62,10 @@ struct anira_context {
     anira::detail::LogSinkId m_sink = 0;  ///< the config's sink in the sink registry, or 0
     bool m_flags_applied = false;         ///< the config's ANIRA_LOG_FLAG_* switches are held
     bool m_registered = false;            ///< counted among the core's users
+    /// The two thread counts the core registered for the context (Core::register_context), which
+    /// its unregistration hands back: resolved again they could differ (ANIRA_THREADS_AUTO
+    /// follows the online CPU count).
+    anira::scheduler::GroupSizes m_thread_counts{};
     anira_capabilities m_capabilities;
 };
 

@@ -183,7 +183,7 @@ export class InferenceHandler {
 
   /**
    * Where the last prepare runs the handler's inferences (`anira_handler_get_execution`, as
-   * `anira::InferenceHandler::get_execution`): `ANIRA_EXECUTION_WORKER` on the pool's Wasm
+   * `anira::InferenceHandler::get_execution`): `ANIRA_EXECUTION_WORKER` on the inference
    * Workers or `ANIRA_EXECUTION_INLINE` in the process call on the driver thread (an audio
    * node's render callback), never `ANIRA_EXECUTION_AUTO` once prepared, which the prepare
    * resolved, and never `ANIRA_EXECUTION_HYBRID` on the web; what every row of the plan report
@@ -249,7 +249,7 @@ export class InferenceHandler {
    * prepare builds it. On a prepared handler the model is validated under the contract of the
    * last prepare, and its plans are built and measured beside the stream, in a session of their
    * own: the models load, and the contract's warm-up pass runs for every new plan without a
-   * stored figure, on the pool's Workers, which it shares with the stream meanwhile (a
+   * stored figure, on the inference Workers, which it shares with the stream meanwhile (a
    * JavaScript engine's `load` and `process` run there for the new model between the calls for
    * the playing one). The call blocks the main thread for all of it, as long as a prepare does
    * for those plans; a pass needs the Workers in their loops (`await context.ready()` first, as

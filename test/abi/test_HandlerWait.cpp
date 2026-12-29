@@ -424,7 +424,7 @@ TEST(AbiHandlerWait, AnExplicitTimeoutIsAMissNotARefusal) {
 
 TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
     const Context context(0);
-    EXPECT_EQ(anira_num_inference_threads(), 0U);
+    EXPECT_EQ(anira_num_realtime_threads(), 0U);
     const std::vector<anira_backend_id> none = none_only();
     SleepingParamFillEngine generator;
     Handler handler(context, generator_model(), none, {}, generator.engine());
@@ -481,7 +481,9 @@ TEST_P(AbiHandlerWaitRatio, InvalidStateWithoutAnActiveThread) {
     // catch-up discard realigns the stream.
     anira_inference_thread* thread = nullptr;
     anira_error err = ANIRA_ERROR_INIT;
-    ASSERT_EQ(anira_inference_thread_create(context.m_context, &thread, &err), ANIRA_OK)
+    ASSERT_EQ(
+        anira_inference_thread_create(context.m_context, ANIRA_THREAD_REALTIME, &thread, &err),
+        ANIRA_OK)
         << err.message;
     ASSERT_EQ(anira_inference_thread_start(thread, &err), ANIRA_OK) << err.message;
     const auto deadline =
@@ -843,7 +845,7 @@ TEST(AbiHandlerBlockRule, ALaterChunkDoneByTheBlocksReadinessIsCollectedByTheSam
     ParamRig rig;
     ASSERT_NE(rig.m_session, nullptr);
     ASSERT_EQ(anira_handler_get_latency(rig.h(), 0), k_block) << "the case needs one block";
-    ASSERT_GE(anira_num_inference_threads(), 2U) << "chunk 2 runs while chunk 1 is held";
+    ASSERT_GE(anira_num_realtime_threads(), 2U) << "chunk 2 runs while chunk 1 is held";
     const anira::SessionElement& session = *rig.m_session;
 
     ASSERT_EQ(rig.call(ramp(1), 1.0F, k_long_ms).m_status, ANIRA_OK) << "the priming block";

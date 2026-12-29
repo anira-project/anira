@@ -92,8 +92,10 @@ private:
 
     // GuitarLSTM (the model file and the contract file of extras/models) with the entry of the
     // bypass engine, on one handler; the plan report of the last activate, where the Backend
-    // choice is looked up.
-    anira::Context m_context{anira::ContextConfig{}};
+    // choice is looked up. The context's realtime threads run the plugin's Hard handler:
+    // ANIRA_THREADS_AUTO is half the hardware threads, the library's default. A plugin of Hard
+    // handlers never starts normal threads (they run the Async contract's background jobs).
+    anira::Context m_context{anira::ContextConfig{}.realtime_threads(ANIRA_THREADS_AUTO)};
     anira::ModelConfig m_model_config;
     anira::ContractHandle m_contract;
     anira::InferenceHandler m_inference_handler;

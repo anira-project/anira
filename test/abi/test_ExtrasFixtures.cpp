@@ -36,6 +36,7 @@
 #include "handler_support.h"
 #include "scheduler/Core.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 
 namespace {
 
@@ -325,18 +326,19 @@ TEST(ExtrasFixtures, ThePrepareResolvesTheFilesInstanceCount) {
     ASSERT_EQ(anira::Core::get_num_sessions(), 0) << "a previous test left a session";
     static constexpr uint32_t k_threads = 3;
     const anira_test::Context context(k_threads);
-    const auto resolved =
-        [&context](const char* model_json, const char* contract_json, uint32_t block) {
-            anira_test::Handler handler(context, anira::ModelConfig::from_file(model_json));
-            EXPECT_EQ(handler.prepare(anira_test::file_contract(contract_json, block)), ANIRA_OK)
-                << handler.m_err.message;
-            const std::shared_ptr<anira::SessionElement> session =
-                anira_test::session_of(handler.m_handler);
-            EXPECT_NE(session, nullptr) << model_json;
-            EXPECT_EQ(anira::Core::get_thread_pool_size(), k_threads);
-            return session == nullptr ? std::pair{false, 0U}
-                                      : std::pair{session->stateful(), session->m_num_instances};
-        };
+    const auto resolved = [&context](const char* model_json,
+                                     const char* contract_json,
+                                     uint32_t block) {
+        anira_test::Handler handler(context, anira::ModelConfig::from_file(model_json));
+        EXPECT_EQ(handler.prepare(anira_test::file_contract(contract_json, block)), ANIRA_OK)
+            << handler.m_err.message;
+        const std::shared_ptr<anira::SessionElement> session =
+            anira_test::session_of(handler.m_handler);
+        EXPECT_NE(session, nullptr) << model_json;
+        EXPECT_EQ(anira::Core::get_group_size(anira::scheduler::ThreadGroup::Realtime), k_threads);
+        return session == nullptr ? std::pair{false, 0U}
+                                  : std::pair{session->stateful(), session->m_num_instances};
+    };
     EXPECT_EQ(resolved(k_rnn_model_json, k_rnn_contract_json, 2048), std::pair(true, 1U))
         << "the stateful RNN: exclusive, one instance";
     EXPECT_EQ(resolved(k_gain_model_json, k_gain_contract_json, 512), std::pair(false, k_threads))

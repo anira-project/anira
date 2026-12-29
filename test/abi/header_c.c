@@ -227,6 +227,23 @@ int anira_header_c_probe(void) {
                                                                                                 : 0;
     }
     {
+        /* A thread group's policy from C11: every field AUTO, and the NULL answers. */
+        anira_thread_policy policy = ANIRA_THREAD_POLICY_INIT;
+        checks += policy.struct_size == sizeof(anira_thread_policy) &&
+                          policy.priority == (uint32_t)ANIRA_THREAD_PRIORITY_AUTO &&
+                          policy.linux_nice == ANIRA_NICE_AUTO && policy.reserved == 0u
+                      ? 1
+                      : 0;
+        checks += anira_context_config_set_realtime_thread_policy(NULL, &policy) ==
+                          ANIRA_ERROR_INVALID_ARGUMENT
+                      ? 1
+                      : 0;
+        checks +=
+            anira_context_config_normal_thread_policy(NULL, &policy) == ANIRA_ERROR_INVALID_ARGUMENT
+                ? 1
+                : 0;
+    }
+    {
         /* The context header's records and the entries a C host calls without a context:
            referenced so that the declarations compile; the object is never linked. */
         anira_backend_id backend = ANIRA_BACKEND_ID_INIT;
@@ -259,7 +276,7 @@ int anira_header_c_probe(void) {
             const anira_status status =
                 anira_enabled_engines((uint32_t)sizeof(anira_backend_id), &count, NULL);
             checks += now > 0.0 && ANIRA_SUCCEEDED(status) && count > 0u ? 1 : 0;
-            checks += anira_num_inference_threads() == 0u ? 1 : 0;
+            checks += anira_num_realtime_threads() == 0u ? 1 : 0;
             checks += anira_handler_rt_error(NULL) == ANIRA_OK ? 1 : 0;
             /* The Static entries: a slot and a whole tensor; a NULL handler is refused. */
             checks += anira_handler_set_static_input(NULL, 0u, NULL) == ANIRA_ERROR_INVALID_ARGUMENT
@@ -295,7 +312,6 @@ int anira_header_c_probe(void) {
         anira_dtype dtype = 0u;
         anira_miss_fn miss = NULL;
         void* miss_user_data = NULL;
-        anira_wait_strategy wait = ANIRA_WAIT_SPIN_BACKOFF;
         anira_log_desc log = ANIRA_LOG_DESC_INIT;
         anira_engine engine = ANIRA_ENGINE_FORCE32;
         anira_provider provider = ANIRA_PROVIDER_FORCE32;
@@ -361,10 +377,9 @@ int anira_header_c_probe(void) {
                               ANIRA_ERROR_INVALID_ARGUMENT
                           ? 1
                           : 0;
+            checks += anira_context_config_realtime_threads(NULL) == 0u ? 1 : 0;
             checks +=
-                anira_context_config_threads(NULL, &count, &wait) == ANIRA_ERROR_INVALID_ARGUMENT
-                    ? 1
-                    : 0;
+                anira_context_config_normal_idle_wait(NULL) == ANIRA_WAIT_STRATEGY_FORCE32 ? 1 : 0;
             checks += anira_context_config_log(NULL, &log) == ANIRA_ERROR_INVALID_ARGUMENT ? 1 : 0;
         }
     }
@@ -458,7 +473,7 @@ int anira_header_c_probe(void) {
                       ? 1
                       : 0;
         checks += init_info.struct_size == sizeof(anira_init_info) && init_info.context == NULL &&
-                          init_info.num_threads == 0u
+                          init_info.realtime_threads == 0u && init_info.normal_threads == 0u
                       ? 1
                       : 0;
         checks += ANIRA_PHASE_RESET == 7 && ANIRA_PHASE_UNPREPARE == 8 ? 1 : 0;

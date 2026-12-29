@@ -29,13 +29,13 @@ What it holds
      - 42 MiB
    * - every further Worker (its stack)
      - +4 MiB
-   * - the model-file example with the 16 Workers ``ANIRA_THREADS_AUTO`` makes on a machine of 32
-       hardware threads
+   * - the model-file example with the 16 Workers the realtime threads' ``ANIRA_THREADS_AUTO``
+       makes on a machine of 32 hardware threads
      - 103 MiB
 
 64 MiB, the least, holds the core with a first Worker and handler; 128 MiB, the default, holds the
-model-file example's 16 Workers with about a quarter to spare; a larger pool or model grows the
-memory from there. The core itself takes 0.2 MiB once the first context exists.
+model-file example's 16 Workers with about a quarter to spare; more Workers or a larger model grow
+the memory from there. The core itself takes 0.2 MiB once the first context exists.
 
 A handler takes what its prepare builds, which its getters tell
 (``anira_handler_num_entries`` and ``anira_handler_get_latency``; :js:meth:`InferenceHandler.numEntries`
