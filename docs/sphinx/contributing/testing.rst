@@ -256,7 +256,10 @@ writes CSV rows of p50, p99 and max:
 - ``pickup``: an idle inference thread's latency from a chunk's push to its done signal, after
   idle gaps of 0 to 1000 ms (the library's ``scheduler::InferenceThread`` on the shape, over a run
   list of the probe's own, taking the one chunk of a stand-in session that was never initialised,
-  so that it runs no model and completes the chunk as zeros);
+  so that it runs no model and completes the chunk as zeros); with ``--sessions N`` the run list
+  holds N - 1 more stand-in sessions, their rings empty, which every pick scans beside the measured
+  one (the condition ``gap_ms=G/sessions=N``): what the run list costs a pickup under many
+  sessions;
 - ``gap_cpu``: the inference thread's CPU over each of those idle gaps;
 - ``completion`` and ``driver_cpu``: a driver-thread wait's overshoot past a completion 0.002 to
   10 ms after its start (2 µs: within a blocking wait's spin; 10 µs: just past it), and the
