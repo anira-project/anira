@@ -53,6 +53,8 @@
 #include "../scheduler/FigureKey.h"
 #include "../scheduler/HardStream.h"
 #include "../scheduler/InferenceManager.h"
+#include "../scheduler/InferenceThread.h"
+#include "../scheduler/JobTable.h"
 #include "../scheduler/LatencyCalculator.h"
 #include "../scheduler/SessionElement.h"
 #include "../scheduler/ThreadGroup.h"
@@ -281,8 +283,14 @@ void unprepare(anira_handler& handler) noexcept {
         latency.store(0, std::memory_order_relaxed);
     }
     handler.m_manager.reset();
+    // An Async session: its release ends the queued jobs CANCELLED and waits for the running
+    // ones; the tickets of its table are gone with it.
+    handler.m_jobs.reset();
+    handler.m_async.store(false, std::memory_order_relaxed);
     handler.m_pp.reset();
     unprepare_processor(handler);
+    // The tensors anira_handler_allocate_input and _output made for the released session.
+    handler.m_allocated.clear();
     // The reports of the control entries since the prepare end here. The prepare's own object
     // stays, emptied, and the next prepare fills it again: its address is the handler's for
     // life, as the one report a handler had always was.
@@ -998,20 +1006,38 @@ void check_per_call_lengths(const anira_pipeline& pipeline,
     }
 }
 
+// What a record of a row's model takes from the contract a handler is prepared under: under a
+// Hard contract the anchor hops its calls run (a Time axis that follows them varies between
+// their two windows) and its execution (the shared slots), under an Async one the form of its
+// jobs (a Time axis the job sets runs every legal window up to the effective maximum) and worker
+// execution.
+struct RecordTemplate {
+    anira::capi::CallAnchorHops m_calls;
+    anira_execution m_execution = ANIRA_EXECUTION_WORKER;
+    const anira::scheduler::JobForm* m_jobs = nullptr;
+};
+
+RecordTemplate record_template_of(const anira::capi::Derived& derived,
+                                  const anira::capi::HardContract& hard) noexcept {
+    return RecordTemplate{.m_calls = anira::capi::call_anchor_hops(derived, hard),
+                          .m_execution = hard.m_execution};
+}
+
 // The record of one row's model for the engine room (anira::engine::Model): the row's path
 // or its bytes (kept alive through the row's carrier for the loaded model's life), the entry
 // of the row's "entry" extension, one TensorInfo per tensor of either side in slot order (the
 // canonical name; the export's name where the row's tensors record names the slot, else
 // empty, so that the load binds by the canonical name where its engine has one and by
 // position otherwise; the engine's extents under the row's layout; the spec's dtype), the
-// shared slots (none for a stateful handler or an inline one, `hard` the Hard half the handler
-// is prepared under). Everything copied: a pooled loaded model never aliases this handler's
-// configuration. The contract's warm-up is no part of it: it runs at prepare, through the
-// session, and every executor warms up once when it is made (ExecutorLoaded::k_creation_warm_up).
+// shared slots (none for a stateful handler or an inline one, `shape` what the contract the
+// handler is prepared under says, RecordTemplate). Everything copied: a pooled loaded model
+// never aliases this handler's configuration. The contract's warm-up is no part of it: it runs
+// at prepare, through the session, and every executor warms up once when it is made
+// (ExecutorLoaded::k_creation_warm_up).
 anira::engine::Model model_of_row(const anira_model_config& model,
                                   const anira::capi::ModelEntry& row,
                                   const anira::capi::Derived& derived,
-                                  const anira::capi::HardContract& hard) {
+                                  const RecordTemplate& shape) {
     anira::engine::Model record;
     record.m_engine = row.m_engine;
     record.m_engine_id = row.m_engine_id;
@@ -1028,9 +1054,10 @@ anira::engine::Model model_of_row(const anira_model_config& model,
     }
     // The anchor hops the session's calls can run (D22): a tensor whose dynamic Time extent
     // follows them varies in length between their two windows.
-    const anira::capi::CallAnchorHops calls = anira::capi::call_anchor_hops(derived, hard);
+    const anira::capi::CallAnchorHops& calls = shape.m_calls;
     const auto tensors_of = [&row, &calls](const std::vector<anira_tensor_spec>& specs,
-                                           const std::vector<anira::capi::DerivedSpec>& rows) {
+                                           const std::vector<anira::capi::DerivedSpec>& rows,
+                                           const std::vector<anira::scheduler::JobSlot>* jobs) {
         std::vector<anira::engine::TensorInfo> tensors;
         tensors.reserve(specs.size());
         for (size_t i = 0; i < specs.size(); ++i) {
@@ -1049,8 +1076,15 @@ anira::engine::Model model_of_row(const anira_model_config& model,
             // window between the two, the template at the largest a call can hold
             // (CallAnchorHops::varying_time_axis); else no call varies in length.
             if (const std::optional<size_t> time = anira::capi::engine_time_axis(rows[i], layout)) {
-                const int64_t smallest = info.m_dims[*time];
-                if (calls.varying_time_axis(rows[i]).has_value()) {
+                int64_t smallest = info.m_dims[*time];
+                if (jobs != nullptr && (*jobs)[i].m_time_axis.has_value()) {
+                    // An Async job's Time axis: every legal window up to the effective maximum
+                    // (D3), the template at that maximum (unbounded: dynamic, which an engine that
+                    // needs a bound refuses at load).
+                    const anira::scheduler::JobSlot& slot = (*jobs)[i];
+                    info.m_dims[*time] = slot.m_window_max;
+                    smallest = slot.m_window_min;
+                } else if (calls.varying_time_axis(rows[i]).has_value()) {
                     info.m_dims[*time] =
                         anira::capi::window_at_anchor_hop(rows[i], calls.m_largest);
                 }
@@ -1066,8 +1100,12 @@ anira::engine::Model model_of_row(const anira_model_config& model,
         }
         return tensors;
     };
-    record.m_inputs = tensors_of(model.m_inputs, derived.m_inputs);
-    record.m_outputs = tensors_of(model.m_outputs, derived.m_outputs);
+    record.m_inputs = tensors_of(model.m_inputs,
+                                 derived.m_inputs,
+                                 shape.m_jobs != nullptr ? &shape.m_jobs->m_inputs : nullptr);
+    record.m_outputs = tensors_of(model.m_outputs,
+                                  derived.m_outputs,
+                                  shape.m_jobs != nullptr ? &shape.m_jobs->m_outputs : nullptr);
     // A stateful handler runs one inference at a time on what its own prepare builds, so its
     // loaded model has no shared call slot whatever the model's max_instances: the built-in
     // engines size their shared executors from the count, and a registered engine's load record
@@ -1082,10 +1120,17 @@ anira::engine::Model model_of_row(const anira_model_config& model,
     // and a hybrid handler of one stateless model load it once. The shared slots are the
     // inference threads' (uses_inference_threads).
     record.m_instances =
-        derived.m_stateful || !anira::capi::uses_inference_threads(hard.m_execution)
+        derived.m_stateful || !anira::capi::uses_inference_threads(shape.m_execution)
             ? 0U
             : model.m_max_instances;
     return record;
+}
+
+anira::engine::Model model_of_row(const anira_model_config& model,
+                                  const anira::capi::ModelEntry& row,
+                                  const anira::capi::Derived& derived,
+                                  const anira::capi::HardContract& hard) {
+    return model_of_row(model, row, derived, record_template_of(derived, hard));
 }
 
 // The record of one plan's model as far as the plan decides it, before its request adds the
@@ -1097,9 +1142,9 @@ anira::engine::Model plan_record(const anira_handler& handler,
                                  const anira_model_config& model,
                                  const anira::capi::PlanKey& key,
                                  const anira::capi::Derived& derived,
-                                 const anira::capi::HardContract& hard) {
+                                 const RecordTemplate& shape) {
     const anira::capi::ModelEntry& row = model.m_models[key.m_row];
-    anira::engine::Model record = model_of_row(model, row, derived, hard);
+    anira::engine::Model record = model_of_row(model, row, derived, shape);
     // The provider is the plan's, part of the pool key: two providers of one row are two loaded
     // models, and so are two option sets of the context for one backend.
     record.m_provider = key.m_provider;
@@ -1114,6 +1159,14 @@ anira::engine::Model plan_record(const anira_handler& handler,
         }
     }
     return record;
+}
+
+anira::engine::Model plan_record(const anira_handler& handler,
+                                 const anira_model_config& model,
+                                 const anira::capi::PlanKey& key,
+                                 const anira::capi::Derived& derived,
+                                 const anira::capi::HardContract& hard) {
+    return plan_record(handler, model, key, derived, record_template_of(derived, hard));
 }
 
 // A variant as canonical JSON text (anira::capi::model_config_json): what the record of a
@@ -1140,7 +1193,7 @@ std::string variant_json_of(const anira_handler& handler, const anira_model_conf
 void append_plan_requests(const anira_handler& handler,
                           size_t variant_index,
                           const anira::capi::Derived& derived,
-                          const anira::capi::HardContract& hard,
+                          const RecordTemplate& shape,
                           std::vector<anira::engine::PlanRequest>& requests) {
     const anira_model_config& model = handler.m_pipeline.m_variants[variant_index];
     // The variant a registered engine's load reads (the load record names it, the plan's own
@@ -1153,7 +1206,9 @@ void append_plan_requests(const anira_handler& handler,
         const anira::capi::ModelEntry& row = model.m_models[row_index];
         anira::engine::PlanRequest request;
         request.m_variant = static_cast<uint32_t>(variant_index);
-        request.m_model = plan_record(handler, model, key, derived, hard);
+        request.m_model = plan_record(handler, model, key, derived, shape);
+        // An Async handler's plans load apart from a Hard handler's (D26).
+        request.m_async = shape.m_jobs != nullptr;
         // The memory the provider's device computes in, which its slots' classes follow (the
         // provider rule): the context's kept answer, or the device API's asked now, on this
         // control thread; nothing is asked for a provider that runs over host memory.
@@ -1197,6 +1252,18 @@ void append_plan_requests(const anira_handler& handler,
 // of every variant, in variant order and, within a variant, in the order of its derivation's
 // plans. The dense plan index is the position here, in the session's table and in the handler's
 // (build_plans walks the same derivations in the same order).
+void append_plan_requests(const anira_handler& handler,
+                          size_t variant_index,
+                          const anira::capi::Derived& derived,
+                          const anira::capi::HardContract& hard,
+                          std::vector<anira::engine::PlanRequest>& requests) {
+    append_plan_requests(handler,
+                         variant_index,
+                         derived,
+                         record_template_of(derived, hard),
+                         requests);
+}
+
 std::vector<anira::engine::PlanRequest> plan_requests(
     const anira_handler& handler,
     const std::vector<anira::capi::Derived>& variants,
@@ -1204,6 +1271,20 @@ std::vector<anira::engine::PlanRequest> plan_requests(
     std::vector<anira::engine::PlanRequest> requests;
     for (size_t variant = 0; variant < variants.size(); ++variant) {
         append_plan_requests(handler, variant, variants[variant], hard, requests);
+    }
+    return requests;
+}
+
+// The plan table of an Async handler as the core takes it: plan_requests under the jobs' form
+// (`jobs`), worker execution, every request an Async one (D26).
+std::vector<anira::engine::PlanRequest> job_plan_requests(
+    const anira_handler& handler,
+    const std::vector<anira::capi::Derived>& variants,
+    const anira::scheduler::JobForm& jobs) {
+    std::vector<anira::engine::PlanRequest> requests;
+    const RecordTemplate shape{.m_execution = ANIRA_EXECUTION_WORKER, .m_jobs = &jobs};
+    for (size_t variant = 0; variant < variants.size(); ++variant) {
+        append_plan_requests(handler, variant, variants[variant], shape, requests);
     }
     return requests;
 }
@@ -1233,19 +1314,22 @@ anira_memory_kind memory_kind_of(const anira::engine::Loaded* loaded) noexcept {
 // every row reports the flags of its engine as its loaded model answers them, the handler's
 // execution (`hard`, the Hard half the handler is prepared under) and the pickup margin
 // `session` is sized with.
+// What every plan row of a prepare says beside its plan: the budget, the execution and the
+// pickup margin the session is sized with.
+struct PlanRowFacts {
+    double m_budget_ms = 0.0;
+    anira_execution m_execution = ANIRA_EXECUTION_WORKER;
+    double m_pickup_margin_ms = 0.0;
+};
+
 void append_plans(anira_handler& handler,
                   size_t variant,
                   const anira::SessionElement& session,
                   size_t first,
-                  const anira::capi::HardContract& hard,
+                  const PlanRowFacts& facts,
                   std::vector<anira::capi::Plan>& plans) {
     const anira_model_config& model = handler.m_pipeline.m_variants[variant];
-    // The pickup margin of the session the rows are built for (HardStream::m_pickup_margin_ms,
-    // the one source; 0 for an inline session), the same in every row. At an add that is the
-    // build's, which equals the playing stream's the added plans run in: both sessions come from
-    // one core, whose pool keeps the wait strategy of its first user while the handler uses it, and
-    // both run the handler's execution.
-    const double pickup_margin_ms = session.hard_stream().m_pickup_margin_ms;
+    const double pickup_margin_ms = facts.m_pickup_margin_ms;
     size_t index = first;
     for (const anira::capi::PlanKey& key : handler.m_variant_derived[variant].m_plans) {
         const size_t row_index = key.m_row;
@@ -1262,7 +1346,7 @@ void append_plans(anira_handler& handler,
             handler.m_plan_strings.push_back(key.m_provider_id);
             plan.m_info.provider_id = handler.m_plan_strings.back().c_str();
         }
-        plan.m_info.budget_ms = hard.m_budget_ms;
+        plan.m_info.budget_ms = facts.m_budget_ms;
         const anira::engine::Loaded* const loaded = loaded_of(session, index++);
         plan.m_info.memory_kind = static_cast<uint32_t>(memory_kind_of(loaded));
         // The engine's promises as its loaded model answers them (engine::Loaded::flags): a
@@ -1270,7 +1354,7 @@ void append_plans(anira_handler& handler,
         // flags and of the plan slot's real-time promise (SessionElement::PlanSlot).
         plan.m_info.engine_flags = loaded != nullptr ? loaded->flags() : 0U;
         // The handler's execution, the same in every row.
-        plan.m_info.execution = static_cast<uint32_t>(hard.m_execution);
+        plan.m_info.execution = static_cast<uint32_t>(facts.m_execution);
         plan.m_info.pickup_margin_ms = pickup_margin_ms;
         if (row.is_custom()) {
             handler.m_plan_strings.push_back(row.m_engine_id);
@@ -1280,16 +1364,38 @@ void append_plans(anira_handler& handler,
     }
 }
 
+// append_plans for a Hard session: the contract's budget and execution, and the pickup margin
+// of the session the rows are built for (HardStream::m_pickup_margin_ms, the one source; 0 for an
+// inline session), the same in every row. At an add that is the build's, which equals the playing
+// stream's the added plans run in: both sessions come from one core, whose pool keeps the wait
+// strategy of its first user while the handler uses it, and both run the handler's execution.
+void append_plans(anira_handler& handler,
+                  size_t variant,
+                  const anira::SessionElement& session,
+                  size_t first,
+                  const anira::capi::HardContract& hard,
+                  std::vector<anira::capi::Plan>& plans) {
+    append_plans(handler,
+                 variant,
+                 session,
+                 first,
+                 PlanRowFacts{.m_budget_ms = hard.m_budget_ms,
+                              .m_execution = hard.m_execution,
+                              .m_pickup_margin_ms = session.hard_stream().m_pickup_margin_ms},
+                 plans);
+}
+
 // The plan table of a prepare: the plans of every variant (append_plans), in variant order, the
 // same order the session's table was built in from plan_requests (the dense index is the
 // position on both sides); the initial plan is the first variant's: the first of its default
 // engine's (of any engine without one) on its default provider, else the first of its default
 // engine's, else 0, selected on the fresh session before it is prepared: no chunk exists that
 // could be stamped with it.
-void build_plans(anira_handler& handler, const anira::capi::HardContract& hard) {
-    const anira::SessionElement& session = handler.m_manager->session();
+void build_plans(anira_handler& handler,
+                 anira::SessionElement& session,
+                 const PlanRowFacts& facts) {
     for (size_t variant = 0; variant < handler.m_variant_derived.size(); ++variant) {
-        append_plans(handler, variant, session, handler.m_plans.size(), hard, handler.m_plans);
+        append_plans(handler, variant, session, handler.m_plans.size(), facts, handler.m_plans);
     }
     // The plans of the first variant the handler has are the table's first ones, in its
     // derivation's order (a variant removed ahead of it has none): the defaults that decide
@@ -1315,11 +1421,20 @@ void build_plans(anira_handler& handler, const anira::capi::HardContract& hard) 
         (has_default_provider(model) && !on_provider.has_value())) {
         warn_default_fallback(model, first_plans[initial], initial);
     }
-    if (!handler.m_manager->set_plan(initial)) {
+    if (!session.select_plan(initial)) {
         throw StatusError(
             ANIRA_ERROR_INTERNAL,
             "handler: the session refused the initial plan " + std::to_string(initial));
     }
+}
+
+void build_plans(anira_handler& handler, const anira::capi::HardContract& hard) {
+    anira::SessionElement& session = handler.m_manager->session();
+    build_plans(handler,
+                session,
+                PlanRowFacts{.m_budget_ms = hard.m_budget_ms,
+                             .m_execution = hard.m_execution,
+                             .m_pickup_margin_ms = session.hard_stream().m_pickup_margin_ms});
 }
 
 // A slot row of the report: the declared host-end domain of the tensor (the contract's,
@@ -1497,24 +1612,25 @@ bool drop_plans_over_edge_cost(anira_handler& handler,
 // over and none loads twice; the first goes as soon as the second is made. `entry` names the
 // running entry in the records.
 template <class MakeSession>
-std::unique_ptr<anira::InferenceManager> make_session_within_edge_cost(
-    anira_handler& handler,
-    size_t first_variant,
-    size_t end_variant,
-    anira_edge_class worst_allowed,
-    const char* entry,
-    const MakeSession& make_session) {
-    std::unique_ptr<anira::InferenceManager> manager = make_session();
+auto make_session_within_edge_cost(anira_handler& handler,
+                                   size_t first_variant,
+                                   size_t end_variant,
+                                   anira_edge_class worst_allowed,
+                                   const char* entry,
+                                   const MakeSession& make_session) {
+    // The owner of the session: a Hard handler's anira::InferenceManager, an Async handler's
+    // anira::capi::JobSession; either answers session().
+    auto owner = make_session();
     if (drop_plans_over_edge_cost(handler,
-                                  manager->session(),
+                                  owner->session(),
                                   first_variant,
                                   end_variant,
                                   worst_allowed,
                                   entry)) {
-        const std::unique_ptr<anira::InferenceManager> over_cost = std::move(manager);
-        manager = make_session();
+        const auto over_cost = std::move(owner);
+        owner = make_session();
     }
-    return manager;
+    return owner;
 }
 
 // The rows of one plan, appended to a report: the plan's row, its slots (their edge and their
@@ -1598,11 +1714,11 @@ void append_report_rows(anira_plan_report& report,
 // (append_report_rows), each read off the plan's loaded model in the session, under the same
 // dense index.
 void build_report(anira_handler& handler,
+                  const anira::SessionElement& session,
                   anira_plan_report& report,
                   const anira_contract& snapshot,
                   const std::vector<anira::capi::ExtConsumer>& consumers,
                   const anira::capi::HostDomains& host_domains) {
-    const anira::SessionElement& session = handler.m_manager->session();
     for (size_t index = 0; index < handler.m_plans.size(); ++index) {
         append_report_rows(report,
                            handler,
@@ -1737,7 +1853,7 @@ void log_report([[maybe_unused]] const anira_handler& handler) {
                    num_plans,
                    handler.m_num_inputs,
                    handler.m_num_outputs,
-                   handler.m_manager->get_plan());
+                   handler.m_selected_plan.load(std::memory_order_relaxed));
     for (uint32_t i = 0; i < num_plans; ++i) {
         const anira_plan_info& info = report.m_plans[i];
         // The plan's own variant: its tensors' names and what the validator derived for it.
@@ -1761,7 +1877,9 @@ void log_report([[maybe_unused]] const anira_handler& handler) {
             provider.c_str(),
             anira::capi::execution_word(static_cast<anira_execution>(info.execution)),
             info.budget_ms,
-            handler.m_contract.hard()->m_budget == ANIRA_BUDGET_MEASURED ? "measured" : "explicit",
+            handler.m_contract.hard() == nullptr                           ? "none: Async"
+            : handler.m_contract.hard()->m_budget == ANIRA_BUDGET_MEASURED ? "measured"
+                                                                           : "explicit",
             info.pickup_margin_ms,
             anira::platform::memory_kind_word(static_cast<anira_memory_kind>(info.memory_kind)));
         log_slots(i, report.m_inputs[i], model.m_inputs, derived.m_inputs, "input");
@@ -3477,9 +3595,540 @@ BuildOutcome build_handler(anira_handler& handler,
                            const PrepareFacts& facts,
                            bool auto_inline);
 
+// ==== the Async prepare =======================================================================
+
+// The legal windows of [window_min, window_max] on `quantum`'s grid (0: every count): the
+// smallest and the largest, window_max ANIRA_UNBOUNDED staying unbounded; nothing when the range
+// holds none.
+struct LegalWindows {
+    int64_t m_min = 0;
+    int64_t m_max = 0;
+};
+
+std::optional<LegalWindows> legal_windows(int64_t window_min,
+                                          int64_t window_max,
+                                          int64_t quantum) noexcept {
+    if (quantum <= 1) {
+        if (window_max != ANIRA_UNBOUNDED && window_max < window_min) { return std::nullopt; }
+        return LegalWindows{.m_min = window_min, .m_max = window_max};
+    }
+    const int64_t smallest = ((window_min + quantum - 1) / quantum) * quantum;
+    if (window_max == ANIRA_UNBOUNDED) {
+        return LegalWindows{.m_min = smallest, .m_max = ANIRA_UNBOUNDED};
+    }
+    const int64_t largest = (window_max / quantum) * quantum;
+    if (largest < smallest) { return std::nullopt; }
+    return LegalWindows{.m_min = smallest, .m_max = largest};
+}
+
+// a * num / den of a window bound, ANIRA_UNBOUNDED staying unbounded; rounded down (a largest
+// window) or up (a smallest one).
+int64_t scaled_window(int64_t window, int64_t num, int64_t den, bool round_up) noexcept {
+    if (window == ANIRA_UNBOUNDED) { return ANIRA_UNBOUNDED; }
+    // In two parts, the whole multiples of den and the rest, so that no product passes int64
+    // before the check: a bound past it is no bound a job reaches.
+    const int64_t whole = window / den;
+    const int64_t rest = window % den;
+    if (whole != 0 && num > INT64_MAX / whole) { return ANIRA_UNBOUNDED; }
+    if (rest != 0 && num > INT64_MAX / rest) { return ANIRA_UNBOUNDED; }
+    const int64_t base = whole * num;
+    const int64_t extra = round_up ? ((rest * num) + den - 1) / den : (rest * num) / den;
+    return base > INT64_MAX - extra ? ANIRA_UNBOUNDED : base + extra;
+}
+
+// A slot as an Async refusal names it.
+std::string job_slot_text(bool is_input, size_t slot, const anira_tensor_spec& spec) {
+    return std::string(is_input ? "input" : "output") + " slot " + std::to_string(slot) + " '" +
+           spec.m_name + "'";
+}
+
+// The form of an Async handler's jobs (scheduler::JobForm), from the first variant and its
+// derivation under the snapshot (every variant has the form). The anchor, a Buffer input whose
+// Time axis the job sets, runs the legal windows of its spec's window on its quantum's grid, at
+// most the contract's window_max (D3: the effective maximum); a tensor that states a time ratio
+// follows it (an output whose Time axis the job sets follows it 1:1 without one); an input
+// without a ratio is a window of its own (an encoder's source beside a decoder's target), which
+// the contract's window_max, counted in the anchor's elements, does not cap. A slot's storage
+// is its extents with the Time axis at its effective maximum; none for an unbounded one, a
+// data-dependent output and a State slot. Throws ANIRA_ERROR_CONFIG for a window_max below the
+// anchor's window_min, a range without a legal window and an output that follows an anchor the
+// model does not have.
+anira::scheduler::JobForm job_form(const anira_model_config& model,
+                                   const anira::capi::Derived& derived,
+                                   const anira_contract& snapshot) {
+    const anira::capi::AsyncContract& contract = *snapshot.asynchronous();
+    anira::scheduler::JobForm form;
+    form.m_edge_cost = snapshot.m_edge_cost;
+    form.m_deadline_ms = contract.m_deadline_ms;
+    const bool anchored = derived.m_has_anchor && derived.m_anchor_is_input &&
+                          derived.m_anchor_index < model.m_inputs.size() &&
+                          model.m_inputs[derived.m_anchor_index].m_role == ANIRA_ROLE_BUFFER;
+    if (anchored) { form.m_anchor = derived.m_anchor_index; }
+
+    // The anchor's legal windows under the contract's cap.
+    LegalWindows anchor;
+    if (anchored) {
+        const size_t index = derived.m_anchor_index;
+        const anira_tensor_spec& spec = model.m_inputs[index];
+        const anira::capi::DerivedSpec& rows = derived.m_inputs[index];
+        int64_t largest = rows.m_window_max;
+        if (contract.m_window_max != ANIRA_UNBOUNDED) {
+            if (contract.m_window_max < rows.m_window_min) {
+                throw StatusError(ANIRA_ERROR_CONFIG,
+                                  "contract: window_max " + std::to_string(contract.m_window_max) +
+                                      " is below the window_min " +
+                                      std::to_string(rows.m_window_min) + " of the anchor, " +
+                                      job_slot_text(true, index, spec) +
+                                      ": no inference of a job could run");
+            }
+            largest = largest == ANIRA_UNBOUNDED ? contract.m_window_max
+                                                 : std::min(largest, contract.m_window_max);
+        }
+        const std::optional<LegalWindows> legal =
+            legal_windows(rows.m_window_min, largest, rows.m_window_quantum);
+        if (!legal.has_value()) {
+            throw StatusError(
+                ANIRA_ERROR_CONFIG,
+                "contract: window_max " + std::to_string(contract.m_window_max) +
+                    " leaves the anchor, " + job_slot_text(true, index, spec) +
+                    ", no legal window: none of its window [" + std::to_string(rows.m_window_min) +
+                    ", " + std::to_string(largest) + "] is a multiple of its window_quantum " +
+                    std::to_string(rows.m_window_quantum));
+        }
+        anchor = *legal;
+    }
+
+    const auto side = [&](bool is_input) {
+        const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
+        const std::vector<anira::capi::DerivedSpec>& rows =
+            is_input ? derived.m_inputs : derived.m_outputs;
+        std::vector<anira::scheduler::JobSlot> slots(specs.size());
+        for (size_t i = 0; i < specs.size(); ++i) {
+            const anira_tensor_spec& spec = specs[i];
+            const anira::capi::DerivedSpec& row = rows[i];
+            anira::scheduler::JobSlot& slot = slots[i];
+            slot.m_role = spec.m_role;
+            slot.m_dtype = spec.m_dtype;
+            slot.m_dims = row.m_dims;
+            for (size_t axis = 0; axis < slot.m_dims.size(); ++axis) {
+                if (slot.m_dims[axis] == ANIRA_DATA_DEPENDENT) {
+                    slot.m_data_dependent_axis = axis;
+                }
+            }
+            // A Time axis the job sets: a Buffer's with a window (check_spec gave one exactly to
+            // such a Buffer, whose minimum is at least 1).
+            const bool job_time = spec.m_role == ANIRA_ROLE_BUFFER && row.m_window_min > 0 &&
+                                  row.m_time_axis.has_value();
+            if (job_time) {
+                slot.m_time_axis = row.m_time_axis;
+                const bool is_anchor = is_input && anchored && i == derived.m_anchor_index;
+                const bool has_ratio = spec.m_ratio_num != 0 || spec.m_ratio_den != 0;
+                if (is_anchor) {
+                    slot.m_follows_anchor = true;
+                    slot.m_window_min = anchor.m_min;
+                    slot.m_window_max = anchor.m_max;
+                    slot.m_quantum = row.m_window_quantum;
+                } else if (has_ratio || !is_input) {
+                    if (!anchored) {
+                        throw StatusError(ANIRA_ERROR_CONFIG,
+                                          "model: " + job_slot_text(is_input, i, spec) +
+                                              " has a Time axis the job sets, which follows the "
+                                              "anchor, and the model has none: name a Buffer "
+                                              "input with a Time axis as the anchor");
+                    }
+                    slot.m_follows_anchor = true;
+                    slot.m_ratio_num = has_ratio ? spec.m_ratio_num : 1;
+                    slot.m_ratio_den =
+                        has_ratio ? (spec.m_ratio_den != 0 ? spec.m_ratio_den : 1) : 1;
+                    // Its extent is the anchor's by the ratio; its own window bounds it beside.
+                    const int64_t follower_min =
+                        scaled_window(anchor.m_min, slot.m_ratio_num, slot.m_ratio_den, true);
+                    const int64_t follower_max =
+                        scaled_window(anchor.m_max, slot.m_ratio_num, slot.m_ratio_den, false);
+                    slot.m_window_min = std::max(row.m_window_min, follower_min);
+                    slot.m_window_max = row.m_window_max == ANIRA_UNBOUNDED ? follower_max
+                                        : follower_max == ANIRA_UNBOUNDED
+                                            ? row.m_window_max
+                                            : std::min(row.m_window_max, follower_max);
+                    slot.m_quantum = row.m_window_quantum;
+                } else {
+                    // An input of its own window: its spec's legal windows.
+                    const std::optional<LegalWindows> own =
+                        legal_windows(row.m_window_min, row.m_window_max, row.m_window_quantum);
+                    slot.m_window_min = own.has_value() ? own->m_min : row.m_window_min;
+                    slot.m_window_max = own.has_value() ? own->m_max : row.m_window_max;
+                    slot.m_quantum = row.m_window_quantum;
+                }
+            }
+            // The chunk's storage of the slot: none for a State slot, a data-dependent output
+            // (its adapter writes the destination) and an unbounded Time axis.
+            const bool stored = spec.m_role != ANIRA_ROLE_STATE &&
+                                !slot.m_data_dependent_axis.has_value() && !slot.unbounded();
+            if (stored) {
+                slot.m_storage_dims = slot.m_dims;
+                if (slot.m_time_axis.has_value()) {
+                    slot.m_storage_dims[*slot.m_time_axis] = slot.m_window_max;
+                }
+            }
+        }
+        return slots;
+    };
+    form.m_inputs = side(true);
+    form.m_outputs = side(false);
+    return form;
+}
+
+// The Async contract's refusals in this pre-release, ahead of anything that loads: a Streamed
+// tensor (a job of one inference has none; jobs cut into windows come with the ViewChunker), a
+// processor that fills pre_process or post_process (a job's tensor is the host's memory, which
+// such a phase would read through the views anira_processor_input_view and _output_view that
+// come with it), a parallel above 1 for a stateful model (D7: one own executor) and a
+// max_tickets above the slots a ticket's 16 bits number.
+void check_async_contract(const anira_model_config& model,
+                          const anira::capi::ProcessorCarrier* processor,
+                          bool stateful,
+                          const anira::capi::AsyncContract& contract) {
+    for (const bool is_input : {true, false}) {
+        const std::vector<anira_tensor_spec>& specs = is_input ? model.m_inputs : model.m_outputs;
+        for (size_t i = 0; i < specs.size(); ++i) {
+            if (specs[i].m_role != ANIRA_ROLE_STREAMED) { continue; }
+            throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                              "contract: " + job_slot_text(is_input, i, specs[i]) +
+                                  " is Streamed; in this pre-release an Async job carries Buffer, "
+                                  "Static and State tensors (one inference per job), and a model "
+                                  "with a Streamed tensor runs under a Hard contract");
+        }
+    }
+    if (processor != nullptr &&
+        (processor->desc().pre_process != nullptr || processor->desc().post_process != nullptr)) {
+        throw StatusError(
+            ANIRA_ERROR_NOT_SUPPORTED,
+            std::string("contract: the processor fills ") +
+                (processor->desc().pre_process != nullptr ? "pre_process" : "post_process") +
+                "; in this pre-release an Async job's tensors are bound or staged "
+                "by anira alone (a processor's inference hooks run as under a Hard "
+                "contract)");
+    }
+    if (stateful && contract.m_parallel > 1) {
+        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                          "contract: parallel " + std::to_string(contract.m_parallel) +
+                              " for a stateful model, whose jobs run one at a time on the "
+                              "handler's own executor; set parallel to 1 or 0 (auto)");
+    }
+    if (contract.m_max_tickets > anira::scheduler::JobTable::k_max_tickets) {
+        throw StatusError(ANIRA_ERROR_CONFIG,
+                          "contract: max_tickets " + std::to_string(contract.m_max_tickets) +
+                              " is above 65536, the slots a ticket's 16 bits number");
+    }
+}
+
+// Per plan of an Async session, which slots its engine binds in place (D10's plan half) and the
+// boundary it needs (PlanSlot::m_in_place_inputs, m_buffer_alignment). Then two refusals that
+// need the loaded models: under an unbounded effective window a slot that a plan would stage
+// (D3: anira holds nothing of the job's size; ANIRA_ERROR_CONFIG naming window_max), and a
+// data-dependent output whose engine side has another rank or order than its spec (a layout:
+// the destination's description is the spec's, ANIRA_ERROR_NOT_SUPPORTED naming the plan).
+void bind_job_plans(const anira_handler& handler,
+                    anira::SessionElement& session,
+                    const anira::scheduler::JobForm& form) {
+    const anira_model_config& model =
+        handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()];
+    for (size_t index = 0; index < session.m_plans.size(); ++index) {
+        anira::SessionElement::PlanSlot* plan = session.m_plans[index].get();
+        if (plan == nullptr || plan->m_loaded == nullptr) { continue; }
+        const anira::engine::Loaded& loaded = *plan->m_loaded;
+        plan->m_buffer_alignment = loaded.buffer_alignment();
+        const auto side = [&](bool is_input) {
+            const std::vector<anira::scheduler::JobSlot>& slots =
+                is_input ? form.m_inputs : form.m_outputs;
+            std::vector<uint8_t> in_place(slots.size(), 0);
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const anira::engine::Loaded::SlotEdge edge =
+                    loaded.slot_edge(is_input, static_cast<uint32_t>(i));
+                in_place[i] = edge.m_class == ANIRA_EDGE_ZERO_COPY && edge.m_moved_by == 0U ? 1 : 0;
+                const anira_tensor_spec& spec = is_input ? model.m_inputs[i] : model.m_outputs[i];
+                if (slots[i].unbounded() && in_place[i] == 0) {
+                    throw StatusError(
+                        ANIRA_ERROR_CONFIG,
+                        "contract: window_max is unbounded (ANIRA_UNBOUNDED), and plan " +
+                            std::to_string(index) + " moves the bytes of " +
+                            job_slot_text(is_input, i, spec) + " (edge " +
+                            anira::capi::edge_class_word(edge.m_class) +
+                            "): under an unbounded effective window anira stages nothing of a "
+                            "job's size, so every slot binds in place; set a window_max");
+                }
+                const std::optional<size_t> marked = slots[i].m_data_dependent_axis;
+                if (!is_input && marked.has_value()) {
+                    const std::vector<anira::engine::TensorInfo>& engine_side =
+                        loaded.model().m_outputs;
+                    if (i >= engine_side.size() || engine_side[i].m_dims != slots[i].m_dims) {
+                        throw StatusError(ANIRA_ERROR_NOT_SUPPORTED,
+                                          "plan " + std::to_string(index) + ": " +
+                                              job_slot_text(false, i, spec) +
+                                              " is data-dependent and its engine side is laid "
+                                              "out apart from its spec; a data-dependent output "
+                                              "keeps its spec's axes in this pre-release");
+                    }
+                }
+            }
+            return in_place;
+        };
+        plan->m_in_place_inputs = side(true);
+        plan->m_in_place_outputs = side(false);
+    }
+}
+
+// What a plan's slot rows of an Async handler say of a slot with a Time axis the job sets: its
+// window is the effective maximum (D3), its hop 0 (one object, never advanced).
+void set_job_windows(anira_plan_report& report, const anira::scheduler::JobForm& form) {
+    for (size_t plan = 0; plan < report.m_plans.size(); ++plan) {
+        for (const bool is_input : {true, false}) {
+            std::vector<anira_plan_slot>& rows =
+                is_input ? report.m_inputs[plan] : report.m_outputs[plan];
+            const std::vector<anira::scheduler::JobSlot>& slots =
+                is_input ? form.m_inputs : form.m_outputs;
+            for (size_t i = 0; i < rows.size() && i < slots.size(); ++i) {
+                if (!slots[i].m_time_axis.has_value()) { continue; }
+                rows[i].window = slots[i].m_window_max;
+                rows[i].hop = 0;
+            }
+        }
+    }
+}
+
+// anira_handler_prepare under an Async contract (anira/abi/ticket.h): the validation, the
+// handler's own loads (D26), the ticket table, the pool of parallel chunks and the session on
+// the run list. Any throw leaves through the caller, which unprepares the handler.
+void prepare_async_handler(anira_handler& handler, const anira_contract& contract) {
+    anira_contract snapshot = contract;
+    const size_t first_variant = handler.m_pipeline.first_variant();
+    const anira_model_config& model = handler.m_pipeline.m_variants[first_variant];
+    const anira::capi::ProcessorCarrier* const processor = handler.m_pipeline.m_processor.get();
+    const anira::capi::ProcessorFacts processors = anira::capi::processor_facts(processor);
+    const anira::capi::EngineFacts engines =
+        anira::capi::engine_facts(handler.m_pipeline.m_engines);
+    std::vector<anira::capi::Derived> variants =
+        validate_variants(handler.m_pipeline, &snapshot, processors, engines);
+    const anira::capi::Derived& derived = variants[first_variant];
+    const anira::capi::AsyncContract& async = *snapshot.asynchronous();
+    check_async_contract(model, processor, derived.m_stateful, async);
+    // The scheduling class and value (D15), from the contract alone: AUTO is REALTIME 50 with a
+    // contract deadline, NORMAL 0 without.
+    const anira::capi::Scheduling asked_scheduling = snapshot.m_scheduling;
+    snapshot.m_scheduling = anira::capi::resolved_scheduling(snapshot);
+    log_scheduling(asked_scheduling, snapshot.m_scheduling);
+    // The plans' providers against what their engines serve, then a flexible Buffer window's
+    // promise (D31: a job's extent is the call's, which needs per-call lengths from every plan's
+    // engine, ANIRA_ENGINE_FLAG_DYNAMIC_TIME; the inference threads run it, worker execution).
+    for (size_t variant = 0; variant < variants.size(); ++variant) {
+        if (!handler.m_pipeline.has_variant(variant)) { continue; }
+        check_providers(*handler.m_context,
+                        handler.m_pipeline,
+                        variant,
+                        variants[variant],
+                        handler.m_query_answers,
+                        anira::capi::QueryUse::Reuse);
+        check_per_call_lengths(handler.m_pipeline,
+                               variant,
+                               variants[variant],
+                               ANIRA_EXECUTION_WORKER);
+    }
+    anira::scheduler::JobForm form = job_form(model, derived, snapshot);
+    const anira::VariantBounds bounds = variant_bounds(handler.m_pipeline);
+    // The processor's init, as a Hard prepare runs it.
+    if (processor != nullptr) {
+        const anira::scheduler::GroupSizes groups =
+            anira::Core::prospective_group_sizes(handler.m_context->m_config);
+        anira_init_info init = ANIRA_INIT_INFO_INIT;
+        init.log_level = static_cast<uint32_t>(anira::get_log_level());
+        init.realtime_threads = groups.m_realtime;
+        init.normal_threads = groups.m_normal;
+        init.context = handler.m_context;
+        const anira_status init_status = processor->ensure_init(init);
+        if (init_status != ANIRA_OK) {
+            throw StatusError(init_status,
+                              std::string("the processor refused ") +
+                                  anira::capi::phase_word(ANIRA_PHASE_INIT) + ": it returned " +
+                                  std::to_string(static_cast<int>(init_status)) + " (" +
+                                  anira_status_string(init_status) + ")");
+        }
+    }
+
+    // Quiescence: the previous session is released (its queued jobs end CANCELLED, its running
+    // ones are waited for) before the new one is built, and the declared state starts at zeros.
+    unprepare(handler);
+    zero_state_ports(handler);
+    check_stream_ports(derived, handler, "anira_handler_prepare");
+    handler.m_contract = std::move(snapshot);
+    handler.m_derived = anira::capi::form_of(derived);
+    handler.m_variant_derived = std::move(variants);
+    const anira_contract& prepared_contract = handler.m_contract;
+    const anira::capi::AsyncContract& prepared_async = *prepared_contract.asynchronous();
+    const anira::capi::Derived& prepared = handler.m_derived;
+    handler.m_pp = std::make_unique<anira::capi::ProcessorRunner>(processor,
+                                                                  handler.m_input_ports,
+                                                                  handler.m_output_ports);
+    // The session: no Hard stream, the handler's own loads (D26), over every variant's plans
+    // within the contract's edge cost.
+    const auto make_session = [&handler, &bounds, &prepared, &form] {
+        return std::make_unique<anira::capi::JobSession>(
+            anira::Core::create_session(&handler,
+                                        *handler.m_pp,
+                                        bounds,
+                                        prepared,
+                                        nullptr,
+                                        job_plan_requests(handler, handler.m_variant_derived, form),
+                                        handler.m_context->m_config,
+                                        &handler.m_rt,
+                                        &handler.m_selected_plan));
+    };
+    handler.m_jobs = make_session_within_edge_cost(handler,
+                                                   0,
+                                                   handler.m_variant_derived.size(),
+                                                   prepared_contract.m_edge_cost,
+                                                   "anira_handler_prepare",
+                                                   make_session);
+    anira::SessionElement& session = handler.m_jobs->session();
+    // The run list orders the handler's jobs by its class and value (D15): a REALTIME priority
+    // as it is; in this pre-release a NORMAL handler's jobs run on the realtime threads too,
+    // below every REALTIME priority (1 to 99).
+    session.m_priority = prepared_contract.m_scheduling.m_policy == ANIRA_SCHEDULING_REALTIME
+                             ? prepared_contract.m_scheduling.m_value
+                             : 0;
+    // The worst pickup of an idle realtime thread, which every row reports as for a worker plan.
+    const anira_wait_strategy idle_wait =
+        handler.m_context->m_config.m_realtime_idle_wait.value_or(anira::capi::k_default_wait);
+    const PlanRowFacts row_facts{
+        .m_budget_ms = 0.0,
+        .m_execution = ANIRA_EXECUTION_WORKER,
+        .m_pickup_margin_ms = anira::scheduler::InferenceThread::worst_pickup_ms(idle_wait)};
+    build_plans(handler, session, row_facts);
+    bind_job_plans(handler, session, form);
+
+    // parallel and max_tickets resolved (D7): parallel auto is the instances of the load the
+    // handler runs on (1 for a stateful model); max_tickets auto is parallel + 1 under a contract
+    // deadline, 64 without.
+    const uint32_t instances = std::max<uint32_t>(session.m_num_instances, 1);
+    const uint32_t parallel = derived.m_stateful               ? 1U
+                              : prepared_async.m_parallel == 0 ? instances
+                                                               : prepared_async.m_parallel;
+    constexpr uint32_t k_auto_max_tickets = 64;
+    const uint32_t max_tickets = prepared_async.m_max_tickets != 0 ? prepared_async.m_max_tickets
+                                 : prepared_async.m_deadline_ms >= 0.0 ? parallel + 1
+                                                                       : k_auto_max_tickets;
+    const uint16_t first_generation = handler.m_next_ticket_generation;
+    handler.m_next_ticket_generation =
+        static_cast<uint16_t>(anira::scheduler::JobTable::next_generation(first_generation));
+    session.install_jobs(std::make_unique<anira::scheduler::JobTable>(std::move(form),
+                                                                      parallel,
+                                                                      max_tickets,
+                                                                      first_generation));
+    const anira::scheduler::JobForm& jobs = session.jobs().form();
+
+    // The session's prepare: the pool of parallel chunks with storage at the effective maxima,
+    // the session on the run list, the threads of its group started.
+    anira::Core::prepare_session(handler.m_jobs->shared_session());
+    handler.m_pp->bind(session);
+    handler.m_num_entries.store(handler.m_pp->num_entries(), std::memory_order_relaxed);
+    // No Streamed slot: the signature's empty tensors over the static ports alone.
+    const auto spec_dtypes = [](const std::vector<anira_tensor_spec>& specs) {
+        std::vector<anira_dtype> dtypes;
+        dtypes.reserve(specs.size());
+        for (const anira_tensor_spec& spec : specs) { dtypes.push_back(spec.m_dtype); }
+        return dtypes;
+    };
+    handler.m_signature.m_inputs.m_empty =
+        empty_tensors(handler.m_input_ports, spec_dtypes(model.m_inputs));
+    handler.m_signature.m_outputs.m_empty =
+        empty_tensors(handler.m_output_ports, spec_dtypes(model.m_outputs));
+
+    const anira::capi::HostDomains host_domains =
+        anira::capi::host_domains_of(prepared_contract, model);
+    set_state_domains(handler.m_input_ports, host_domains);
+    // The rows: no measurement in this pre-release (an Async prepare runs no warm-up pass), the
+    // handler's parallel inferences.
+    for (anira::capi::Plan& plan : handler.m_plans) {
+        plan.m_info.rt_parallel = parallel;
+        plan.m_info.rt_factor = 0.0;
+        plan.m_info.rt_verdict = ANIRA_RT_UNMEASURED;
+    }
+    if (handler.m_reports.empty()) {
+        handler.m_reports.push_back(std::make_unique<anira_plan_report>());
+    }
+    anira_plan_report& report = *handler.m_reports.front();
+    build_report(handler,
+                 session,
+                 report,
+                 prepared_contract,
+                 anira::capi::pipeline_consumers(&processors, &engines),
+                 host_domains);
+    set_job_windows(report, jobs);
+    handler.m_execution.store(ANIRA_EXECUTION_WORKER, std::memory_order_relaxed);
+    handler.m_scheduling.store(prepared_contract.m_scheduling, std::memory_order_relaxed);
+    handler.m_async.store(true, std::memory_order_relaxed);
+    handler.m_published_report.store(&report, std::memory_order_release);
+    handler.m_prepared.store(true, std::memory_order_release);
+
+    // The user code of the prepare, as a Hard prepare runs it: every registered engine's
+    // prepare, then the processor's, with a record whose model-end templates carry each Time axis
+    // the job sets at its effective maximum (unbounded: ANIRA_DYNAMIC).
+    anira::capi::Derived templates = prepared;
+    for (const bool is_input : {true, false}) {
+        std::vector<anira::capi::DerivedSpec>& specs =
+            is_input ? templates.m_inputs : templates.m_outputs;
+        const std::vector<anira::scheduler::JobSlot>& slots =
+            is_input ? jobs.m_inputs : jobs.m_outputs;
+        for (size_t i = 0; i < specs.size() && i < slots.size(); ++i) {
+            if (const std::optional<size_t> time = slots[i].m_time_axis) {
+                specs[i].m_dims[*time] = slots[i].m_window_max;
+            }
+        }
+    }
+    const PrepareRecord record(handler, model, templates, session, host_domains, report, 0U);
+    const anira_prepare_info& info = record.m_info;
+    prepare_registered_plans(session, info);
+    if (processor != nullptr && processor->desc().prepare != nullptr) {
+        const anira_processor_desc& desc = processor->desc();
+        void* processor_prepared = nullptr;
+        const anira_status status = desc.prepare(&info, desc.user_data, &processor_prepared);
+        if (status != ANIRA_OK) {
+            throw StatusError(status,
+                              std::string("the processor refused ") +
+                                  anira::capi::phase_word(ANIRA_PHASE_PREPARE) + ": it returned " +
+                                  std::to_string(static_cast<int>(status)) + " (" +
+                                  anira_status_string(status) + ")");
+        }
+        handler.m_processor_prepared = processor_prepared;
+        handler.m_processor_unprepare_owed = true;
+        handler.m_pp->set_prepared(processor_prepared);
+    }
+
+    ANIRA_LOG_INFO(anira::log_group::k_capi,
+                   "anira_handler_prepare: Async: parallel %u, max_tickets %u, %u chunks, "
+                   "list priority %d",
+                   parallel,
+                   max_tickets,
+                   handler.m_num_entries.load(std::memory_order_relaxed),
+                   static_cast<int>(session.m_priority));
+    log_report(handler);
+    const uint32_t suppressed = handler.m_rt.rearm();
+    if (suppressed > 0) {
+        ANIRA_LOG_WARNING(anira::log_group::k_capi,
+                          "anira_handler_prepare: %u real-time failures were suppressed since "
+                          "the last prepare or reset",
+                          suppressed);
+    }
+    publish_plan_rows(handler);
+    handler.m_runnable.store(true, std::memory_order_release);
+}
+
 // anira_handler_prepare's body, step by step; any throw leaves through the caller, which
 // unprepares the handler.
 void prepare_handler(anira_handler& handler, const anira_contract& contract) {
+    if (!contract.is_hard()) {
+        prepare_async_handler(handler, contract);
+        return;
+    }
     // The snapshot: the handle may be destroyed when the call returns; the handler keeps it
     // (moved into handler.m_contract below, once the previous session is released).
     anira_contract snapshot = contract;
@@ -3839,6 +4488,7 @@ BuildOutcome build_handler(anira_handler& handler,
     }
     anira_plan_report& report = *handler.m_reports.front();
     build_report(handler,
+                 session,
                  report,
                  prepared_contract,
                  anira::capi::pipeline_consumers(&facts.m_processors, &facts.m_engines),
@@ -5691,6 +6341,13 @@ anira_status ANIRA_CALL anira_handler_add_variant(anira_handler* handler,
                        "handler: NULL variant");
     refuse_reentry(*handler, __func__);
     const ControlScope control(*handler);
+    // The variants of a prepared Async handler change with jobs in flight later in M3 (a removal
+    // cancels the variant's queued jobs): refused while one is prepared.
+    ANIRA_CAPI_REQUIRE(handler->m_jobs == nullptr,
+                       err,
+                       ANIRA_ERROR_NOT_SUPPORTED,
+                       "handler: prepared under an Async contract; in this pre-release its "
+                       "variants change while it is unprepared alone");
     // A session exists exactly while the handler is prepared (unprepare releases it).
     const size_t index = handler->m_manager != nullptr ? add_variant_live(*handler, *model)
                                                        : add_variant_unprepared(*handler, *model);
@@ -5707,6 +6364,13 @@ anira_status ANIRA_CALL anira_handler_remove_variant(anira_handler* handler,
                        "handler: NULL handler");
     refuse_reentry(*handler, __func__);
     const ControlScope control(*handler);
+    // The variants of a prepared Async handler change with jobs in flight later in M3 (a removal
+    // cancels the variant's queued jobs): refused while one is prepared.
+    ANIRA_CAPI_REQUIRE(handler->m_jobs == nullptr,
+                       err,
+                       ANIRA_ERROR_NOT_SUPPORTED,
+                       "handler: prepared under an Async contract; in this pre-release its "
+                       "variants change while it is unprepared alone");
     if (handler->m_manager != nullptr) {
         remove_variant_live(*handler, variant);
     } else {

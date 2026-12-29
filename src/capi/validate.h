@@ -315,10 +315,11 @@ struct CallAnchorHops {
 };
 CallAnchorHops call_anchor_hops(const Derived& derived, const HardContract& hard) noexcept;
 
-/// A Streamed tensor of a model whose window is flexible (window_min below window_max, declared
-/// or derived, on a dynamic Time axis): the promise that the model runs any legal length per
-/// call (D31). The first one, inputs before outputs, or none. The pointers point into the model
-/// and the derivation it was found in.
+/// A Streamed or a Buffer tensor of a model whose window is flexible (window_min below window_max,
+/// declared or derived, on a dynamic Time axis): the promise that the model runs any legal length
+/// per call (D31; a Buffer is an Async job's whole tensor, whose extent is the call's, D3). The
+/// first one, inputs before outputs, or none. The pointers point into the model and the
+/// derivation it was found in.
 struct FlexibleWindow {
     bool m_is_input = true;
     size_t m_slot = 0;

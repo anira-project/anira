@@ -2030,10 +2030,11 @@ TEST(AbiValidate, ContractRules) {
     outcome = derive(model, hold_last);
     EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 
+    // An Async contract derives: its own rules (a Streamed tensor refused in this pre-release,
+    // the effective window) are the prepare's.
     const ContractHandle async_contract{anira::Async{}};
     outcome = derive(model, async_contract);
-    EXPECT_EQ(outcome.m_status, ANIRA_ERROR_NOT_SUPPORTED);
-    expect_contains(outcome.m_message, "contract: an Async contract");
+    EXPECT_EQ(outcome.m_status, ANIRA_OK) << outcome.m_message;
 
     ContractHandle dtype(explicit_hard());
     dtype.hard_ring_dtype("in", ANIRA_DTYPE_I16);

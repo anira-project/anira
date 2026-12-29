@@ -74,6 +74,7 @@
 #include "words.h"
 
 using anira::capi::has_arguments;
+using anira::capi::is_hard;
 using anira::capi::is_prepared;
 using anira::capi::rt_refuse;
 
@@ -750,6 +751,7 @@ anira_status ANIRA_CALL anira_handler_process(anira_handler* handler,
     set_delivered(delivered, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler, both_slots(*handler, in, in_slot, out, out_slot), __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -778,6 +780,7 @@ anira_status ANIRA_CALL anira_handler_process_multi(anira_handler* handler,
     zero_delivered(delivered, num_outputs);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler,
                        slot_array(inputs, num_inputs, handler->m_num_inputs) &&
                            slot_array(outputs, num_outputs, handler->m_num_outputs),
@@ -802,6 +805,7 @@ anira_status ANIRA_CALL anira_handler_push_data(anira_handler* handler,
                                                 uint32_t slot) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler, input_slot(*handler, in, slot), __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -820,6 +824,7 @@ anira_status ANIRA_CALL anira_handler_push_data_multi(anira_handler* handler,
     ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler, slot_array(inputs, num_inputs, handler->m_num_inputs), __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -839,6 +844,7 @@ anira_status ANIRA_CALL anira_handler_pop_data(anira_handler* handler,
     set_delivered(delivered, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler, output_slot(*handler, out, slot), __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -860,6 +866,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi(anira_handler* handler,
     zero_delivered(delivered, num_outputs);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler,
                        slot_array(outputs, num_outputs, handler->m_num_outputs),
                        __func__)) {
@@ -999,6 +1006,7 @@ anira_status ANIRA_CALL anira_handler_get_available_samples(anira_handler* handl
     set_delivered(out, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler, out != nullptr && slot < handler->m_num_outputs, __func__)) {
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
@@ -1028,7 +1036,8 @@ anira_status ANIRA_CALL anira_handler_get_available_samples(anira_handler* handl
 
 void ANIRA_CALL anira_handler_reset(anira_handler* handler) ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
     if (handler == nullptr) { return; }
-    if (handler->m_runnable.load(std::memory_order_acquire)) {
+    if (handler->m_runnable.load(std::memory_order_acquire) &&
+        !handler->m_async.load(std::memory_order_relaxed)) {
         // The stream's reset, on the driver thread: under the read lease of that thread's
         // entries, so that a control thread which waits for the leases waits for a reset in
         // progress too. The reset reads no table and has no status to refuse with: when another
@@ -1067,6 +1076,7 @@ anira_status ANIRA_CALL anira_handler_process_wait(anira_handler* handler,
     set_delivered(delivered, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(
             *handler,
             both_slots(*handler, in, in_slot, out, out_slot) && accepted_timeout(timeout_ms),
@@ -1104,6 +1114,7 @@ anira_status ANIRA_CALL anira_handler_process_multi_wait(anira_handler* handler,
     zero_delivered(delivered, num_outputs);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler,
                        slot_array(inputs, num_inputs, handler->m_num_inputs) &&
                            slot_array(outputs, num_outputs, handler->m_num_outputs) &&
@@ -1138,6 +1149,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_wait(anira_handler* handler,
     set_delivered(delivered, 0);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler,
                        output_slot(*handler, out, slot) && accepted_timeout(timeout_ms),
                        __func__)) {
@@ -1167,6 +1179,7 @@ anira_status ANIRA_CALL anira_handler_pop_data_multi_wait(anira_handler* handler
     zero_delivered(delivered, num_outputs);
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!is_prepared(*handler, __func__)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!is_hard(*handler, __func__)) { return ANIRA_ERROR_WRONG_CONTRACT; }
     if (!has_arguments(*handler,
                        slot_array(outputs, num_outputs, handler->m_num_outputs) &&
                            accepted_timeout(timeout_ms),

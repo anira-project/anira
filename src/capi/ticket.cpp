@@ -1,6 +1,6 @@
-// The Async contract's ticket entries of anira/abi/ticket.h (see ticket.h). In this commit the
-// entries exist and answer for a handler that is not prepared under an Async contract, which is
-// every handler: anira_handler_prepare refuses an Async contract until the Async prepare lands.
+// The Async contract's ticket entries of anira/abi/ticket.h (see ticket.h). In this commit a
+// handler prepares under an Async contract, and the entries answer ANIRA_ERROR_NOT_SUPPORTED for
+// it until submit and the accessors land; the owner of an Async handler's session lives here.
 #include "ticket.h"
 
 #include <anira/abi/enums.h>
@@ -13,15 +13,28 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "../scheduler/Core.h"
 #include "capi_internal.h"
 #include "handler.h"
 
+namespace anira::capi {
+
+JobSession::~JobSession() {
+    // Off the run list, the queued jobs ended CANCELLED, the running ones waited for, the
+    // prepared handles given back, the loaded models released.
+    Core::release_session(m_session);
+}
+
+}  // namespace anira::capi
+
 namespace {
 
-// Why an entry of a ticket refuses the handler: unprepared, or prepared under a Hard contract.
+// Why an entry of a ticket refuses the handler: unprepared, prepared under a Hard contract, or
+// prepared under an Async one whose entries are not here yet.
 anira_status ticket_handler_status(const anira_handler* handler) noexcept ANIRA_NONBLOCKING {
     if (handler == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
     if (!handler->m_runnable.load(std::memory_order_acquire)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (handler->m_async.load(std::memory_order_relaxed)) { return ANIRA_ERROR_NOT_SUPPORTED; }
     return ANIRA_ERROR_WRONG_CONTRACT;
 }
 

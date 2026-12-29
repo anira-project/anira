@@ -344,15 +344,11 @@ void check_spec(const anira_tensor_spec& spec, bool is_input, DerivedSpec& out) 
     }
 }
 
-void check_contract(const anira_contract& contract,
-                    const anira_model_config& model,
-                    const ProcessorFacts* processors) {
-    const HardContract* hard = contract.hard();
-    if (hard == nullptr) {
-        not_supported(
-            "contract: an Async contract has no 2.x counterpart; it arrives with "
-            "the 3.x runtime");
-    }
+// The Hard half's rules (check_contract): the host blocks, the budget and its warm-up, the
+// driver ratio, the execution, the driver's wait, the ring dtypes and the declared latencies.
+void check_hard_half(const HardContract* hard,
+                     const anira_model_config& model,
+                     const ProcessorFacts* processors) {
     const std::string refusal =
         host_blocks_refusal(hard->m_host_block_min, hard->m_host_block_max, hard->m_host_rate);
     if (!refusal.empty()) { config_error("contract: " + refusal); }
@@ -441,6 +437,14 @@ void check_contract(const anira_contract& contract,
                          "; a stream cannot deliver before the model does");
         }
     }
+}
+
+void check_contract(const anira_contract& contract,
+                    const anira_model_config& model,
+                    const ProcessorFacts* processors) {
+    // The Hard half's own rules; an Async half's are the prepare's, which reads them against the
+    // derived windows (the effective window, parallel, max_tickets).
+    if (const HardContract* hard = contract.hard()) { check_hard_half(hard, model, processors); }
     // The host-end domain rules: every tensor of either side, whatever its role, has one
     // declared host-end domain (anira_contract_set_host_domain, absent = host memory), the
     // domain anira allocates the ring, the model tensor, the Static store and the state buffers
@@ -1368,9 +1372,13 @@ std::optional<FlexibleWindow> first_flexible_window(const anira_model_config& mo
         for (size_t slot = 0; slot < specs.size() && slot < side.size(); ++slot) {
             const anira_tensor_spec& spec = specs[slot];
             const std::optional<size_t> time = side[slot].m_time_axis;
-            if (spec.m_role == ANIRA_ROLE_STREAMED &&
-                side[slot].m_window_min != side[slot].m_window_max && time.has_value() &&
-                *time < spec.m_ndim && spec.m_axes[*time].m_extent == ANIRA_DYNAMIC) {
+            // A Streamed window, or a Buffer one (an Async job's whole tensor, D3): the job's
+            // extent is the call's.
+            const bool windowed =
+                spec.m_role == ANIRA_ROLE_STREAMED || spec.m_role == ANIRA_ROLE_BUFFER;
+            if (windowed && side[slot].m_window_min != side[slot].m_window_max &&
+                time.has_value() && *time < spec.m_ndim &&
+                spec.m_axes[*time].m_extent == ANIRA_DYNAMIC) {
                 return FlexibleWindow{.m_is_input = is_input,
                                       .m_slot = slot,
                                       .m_spec = &spec,
