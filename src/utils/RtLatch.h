@@ -170,6 +170,7 @@ enum class RtSite : uint8_t {
     MissingSamples,            // S7  InferenceManager: a block missed
     TensorDtypeMismatch,       // S10 InferenceManager: a host tensor's dtype is not its slot's
     InferenceThreadBodyThrew,  // the catch-all of the inference thread's loop body
+    ChunkPassedOver,           // InferenceThread: a chunk no call can deliver, passed over
     Count
 };
 
@@ -183,6 +184,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(RtSite::Count)> k_r
     "missing samples",
     "host tensor dtype mismatch",
     "inference thread body threw",
+    "inference passed over (its block already missed)",
 };
 
 }  // namespace anira

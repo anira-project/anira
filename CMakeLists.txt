@@ -237,7 +237,7 @@ FetchContent_Declare(
     URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
     SYSTEM
 )
-# Private and header-only, like the queue: as a subproject nlohmann_json installs nothing
+# Private and header-only: as a subproject nlohmann_json installs nothing
 # (JSON_Install defaults to OFF there), and only the objects link it.
 FetchContent_MakeAvailable(nlohmann_json)
 
@@ -276,7 +276,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 # ------------------------------------------------------------------------------
 # The objects and the library. anira_objects compiles every source of anira once, under the
 # symbol policy and with every build-time requirement (anira's include directories, the
-# engines, the USE_* switches, tanh-lib, the queue and the JSON library). libanira, shared or
+# engines, the USE_* switches, tanh-lib and the JSON library). libanira, shared or
 # static, is linked from those objects alone. The white-box test binaries (test/CMakeLists.txt)
 # link the objects themselves and reach the private classes; everything else (the black-box
 # suites, the gates, the install consumers, the examples) links anira::anira as a consumer does.
@@ -573,10 +573,10 @@ foreach(_anira_target anira_objects ${PROJECT_NAME})
 endforeach()
 unset(_anira_target)
 
-# tanh-lib, the queue and the JSON library: the objects' build-time requirements (include
-# directories, TANH_STATIC and the THL_* definitions), which reach the white-box binaries that
-# link the objects and nothing else; libanira carries tanh's objects (above) and links none of
-# the three. The one system library anira_tanh_core links, repeated for the absorbed objects.
+# tanh-lib and the JSON library: the objects' build-time requirements (include directories,
+# TANH_STATIC and the THL_* definitions), which reach the white-box binaries that link the
+# objects and nothing else; libanira carries tanh's objects (above) and links neither. The one
+# system library anira_tanh_core links, repeated for the absorbed objects.
 target_link_libraries(anira_objects PUBLIC nlohmann_json::nlohmann_json anira_tanh_core)
 if(TANH_OPERATING_SYSTEM STREQUAL "Android")
     target_link_libraries(${PROJECT_NAME} PRIVATE log)

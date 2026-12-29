@@ -12,11 +12,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
 #include <vector>
 
 #include "../capi/handles.h"
+#include "../capi/processor.h"
 #include "../engines/Adapters.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
@@ -88,6 +91,7 @@ void InferenceManager::prepare(const CustomLatencies& custom_latencies,
     const size_t num_outputs = m_session->num_outputs();
     m_missing_samples.clear();
     m_missing_samples.resize(num_outputs, 0);
+    m_undeliverable_ahead.assign(num_outputs, 0);
 
     // What the copy path knows about every slot: a streamed slot has its ring's element type
     // and the config's channel count; a non-streamable slot has no ring and is not the copy
@@ -999,7 +1003,73 @@ size_t* InferenceManager::process_output(const anira_tensor* outputs,
         }
         num_samples[i] = 0;  // Set num_samples to 0 if not enough samples are available
     }
+    mark_undeliverable();
     return num_samples;  // Return the updated num_samples
+}
+
+void InferenceManager::mark_undeliverable() {
+    // A stateless session under worker execution alone: a stateful session runs every chunk, in
+    // order, since its state carries from one to the next, and the chunks of a session on the
+    // driver thread are the call's own (an inference thread's offer is the call's, and the call
+    // takes back what it did not claim).
+    if (m_session->stateful() || m_session->execution() != ANIRA_EXECUTION_WORKER) { return; }
+    // Every output streamed: a chunk's Static output reaches the host whenever it is collected,
+    // late or not (the handler's store keeps the latest), so a session with one delivers part of
+    // every chunk. Below, every output has a ring.
+    for (size_t i = 0; i < m_session->num_outputs(); ++i) {
+        if (m_session->output_hop(i) == 0) { return; }
+    }
+    // A processor that sees a chunk after its pre_process (before_inference, after_inference,
+    // post_process) may carry what it saw into the next chunk (an overlap buffer, a filter's
+    // history): a chunk passed over unrun would change samples the host is delivered.
+    if (m_session->m_processor.fills_a_phase_after_pre_process()) { return; }
+    // The receive rings take the stream in order (the catch-up's premise above): what a ring
+    // holds, then the fills owed ahead of the oldest chunk in flight, then each chunk in flight
+    // in collection order with the fills of the hops dropped behind it. The oldest
+    // m_missing_samples[i] of those samples are the late ones of the missed blocks, which the
+    // catch-up discards as they arrive, whatever they hold. A chunk all of whose samples, on
+    // every output, lie among them is undeliverable: no call delivers a sample of it,
+    // whatever the host does next (a later or longer call, a call later than its period) and
+    // whatever the contract (a range, a driver ratio), since the missed blocks are what fixed
+    // them. One sample beyond them on any output, or an output whose samples the missed blocks
+    // did not stand for, and the chunk runs. A fill's length is taken at its longest, the
+    // smallest anchor hop's output hop or the output's own (HardStream::place_pending_fills): a
+    // longer guess places the chunks later and passes fewer over, never one too many.
+    HardStream& stream = m_stream;
+    const size_t num_outputs = m_session->num_outputs();
+    const auto fill_hop = [this, &stream](size_t slot) {
+        return std::max(m_session->output_hop(slot),
+                        m_session->output_hop_at(slot, stream.m_call_hops.m_smallest));
+    };
+    for (size_t i = 0; i < num_outputs; ++i) {
+        m_undeliverable_ahead[i] =
+            stream.receive_ring(i).available(0) + (stream.m_pending_fills * fill_hop(i));
+    }
+    const uint64_t generation = m_session->m_generation.load(std::memory_order::relaxed);
+    for (const unsigned long stamp : std::views::reverse(stream.m_time_stamps)) {
+        SessionElement::ThreadSafeStruct* chunk = nullptr;
+        for (const std::shared_ptr<SessionElement::ThreadSafeStruct>& candidate :
+             m_session->m_struct_pool) {
+            if (candidate->m_time_stamp == stamp &&
+                candidate->m_dispatch_generation == generation) {
+                chunk = candidate.get();
+                break;
+            }
+        }
+        // A stale stamp (a wait-free reset's): the order of what follows is not known here.
+        if (chunk == nullptr) { return; }
+        for (size_t i = 0; i < num_outputs; ++i) {
+            const size_t end =
+                m_undeliverable_ahead[i] + m_session->output_hop_at(i, chunk->m_anchor_hop);
+            if (end > m_missing_samples[i]) { return; }
+        }
+        // Behind a release: the struct is in flight, so its clear (pre_process) is older.
+        chunk->m_undeliverable.store(true, std::memory_order::release);
+        for (size_t i = 0; i < num_outputs; ++i) {
+            m_undeliverable_ahead[i] += m_session->output_hop_at(i, chunk->m_anchor_hop) +
+                                        (chunk->m_fills_after * fill_hop(i));
+        }
+    }
 }
 
 void InferenceManager::hold_output(const anira_tensor& output,

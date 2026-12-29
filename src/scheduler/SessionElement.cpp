@@ -464,10 +464,10 @@ void SessionElement::clear() {
 
 void SessionElement::complete_with_zeros(
     const std::shared_ptr<ThreadSafeStruct>& thread_safe_struct) noexcept {
-    // The chunk is not run (its ring had no room, its session is not running, or an offer's
-    // sequence wrapped onto another plan). Completing it with zeroed output keeps the stream
-    // time-aligned: the output side consumes it at its correct position like any other and frees
-    // the struct, it just yields silence for this chunk.
+    // The chunk is not run (its ring had no room, its session is not running, an offer's
+    // sequence wrapped onto another plan, or its block was already missed: a pass-over). Completing
+    // it with zeroed output keeps the stream time-aligned: the output side consumes it at its
+    // correct position like any other and frees the struct, it just yields silence for this chunk.
     // noexcept: a memset, plain stores, and the done signal (the completion word's fetch_or,
     // and the semaphore's release for a registered waiter, see anira::Semaphore). What the
     // caller gives back behind a drop (an instance, a session's hold) therefore always goes back.

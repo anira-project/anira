@@ -991,6 +991,20 @@ private:
      */
     bool rings_hold_block(const anira_tensor* outputs, const size_t* num_samples) const;
 
+    /**
+     * @brief Marks the chunks in flight that no call can deliver any more (#338)
+     *
+     * Behind a missed block (process_output()'s starvation path): the oldest chunks in flight
+     * whose samples, on every streamed output, all lie among the late ones the catch-up discards
+     * (m_missing_samples) are undeliverable (SessionElement::ThreadSafeStruct::m_undeliverable),
+     * and an inference thread that takes one passes it over instead of running it. A stateless
+     * session under worker execution whose outputs all stream, without a processor that sees a
+     * chunk after its pre_process, alone: a stateful session runs every chunk in order, a Static
+     * output reaches the host from every chunk collected, and such a processor may carry a chunk
+     * into the next. The driver thread's; reads no clock, allocates nothing, takes no lock.
+     */
+    void mark_undeliverable() ANIRA_NONBLOCKING;
+
     /// DroppedHops: consumes the hop every Streamed send ring holds at its read
     /// position and keeps its fill under the miss policy (ZEROS keeps none).
     void drop() ANIRA_NONBLOCKING override;
@@ -1072,6 +1086,9 @@ private:
     /// contract, so it has one; it lives as long as m_session.
     HardStream& m_stream;
 
+    /// Per streamed output, the samples ahead of the chunk mark_undeliverable() looks at:
+    /// sized by prepare(), so that the driver thread's look allocates nothing.
+    std::vector<size_t> m_undeliverable_ahead;
     std::vector<size_t> m_missing_samples;  ///< Track missing samples for latency compensation and
                                             ///< buffering
 

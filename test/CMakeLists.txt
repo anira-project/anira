@@ -192,6 +192,15 @@ if(NOT TANH_OPERATING_SYSTEM MATCHES "^(Android|iOS|Emscripten)$")
     if (TARGET anira_test_runtime_dlls)
         add_dependencies(anira_backoff_probe anira_test_runtime_dlls)
     endif ()
+    # The real-time harness (scheduler/realtime_harness.cpp): how many blocks a host paced at its
+    # device period misses, and how long its calls take, through the public API alone (it builds
+    # against 3.0.0-alpha.5 too, for #338's comparison). A measurement as the probe is, no ctest
+    # entry: contributing/testing.rst says how to run it.
+    add_executable(anira_realtime_harness scheduler/realtime_harness.cpp)
+    target_link_libraries(anira_realtime_harness anira::anira)
+    if (TARGET anira_test_runtime_dlls)
+        add_dependencies(anira_realtime_harness anira_test_runtime_dlls)
+    endif ()
 endif()
 
 anira_add_test_binary(test_platform WHITE_BOX

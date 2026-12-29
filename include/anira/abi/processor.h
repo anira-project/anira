@@ -96,21 +96,24 @@
  * delivers zeros at its stream position (a failed pre_process is not submitted to an engine; a
  * failed before_inference or after_inference skips the rest and zeroes the model outputs; after
  * a failed post_process anira tops every Streamed output ring up to the chunk's hop with zeros,
- * because a ring cannot take a push back). The real-time promise is the descriptor's
- * realtime_phases, per phase, not an attribute of the callback type: the bit of a phase
- * (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of pre_process, post_process, before_inference,
- * after_inference or reset) says that phase allocates nothing, locks nothing and blocks on
- * nothing. anira_handler_prepare checks the promise against the placement: every filled phase
- * the contract runs on the driver thread must carry its bit, else ANIRA_ERROR_CONFIG naming the
- * phase. Under a Hard contract those are pre_process, post_process and reset, and under inline
- * execution (ANIRA_EXECUTION_INLINE) before_inference and after_inference too; under an Async
- * contract none. A promised phase that is not filled is no error. anira's own side is real-time
- * whatever the bits say: the ring accessors, the eight context accessors and the two default
- * bodies are ANIRA_NONBLOCKING, so a real-time processor body is composed of nonblocking calls,
- * and an author who wants the compiler's check declares the callback [[clang::nonblocking]]
- * (ANIRA_NONBLOCKING) themselves. In this pre-release the contract is Hard, so ticket is
- * ANIRA_TICKET_INVALID. variant is the variant of the chunk's plan: its index in the inference
- * stage's list.
+ * because a ring cannot take a push back). In a stateless session whose processor fills
+ * pre_process alone, a chunk whose block a call already missed may complete as zeros without
+ * its inference (it is passed over, since no call can deliver its samples); a processor that
+ * fills before_inference, after_inference or post_process exempts its session, so those phases
+ * see every chunk run. The real-time promise is the descriptor's realtime_phases, per phase,
+ * not an attribute of the callback type: the bit of a phase (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of
+ * pre_process, post_process, before_inference, after_inference or reset) says that phase
+ * allocates nothing, locks nothing and blocks on nothing. anira_handler_prepare checks the
+ * promise against the placement: every filled phase the contract runs on the driver thread must
+ * carry its bit, else ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are
+ * pre_process, post_process and reset, and under inline execution (ANIRA_EXECUTION_INLINE)
+ * before_inference and after_inference too; under an Async contract none. A promised phase that
+ * is not filled is no error. anira's own side is real-time whatever the bits say: the ring
+ * accessors, the eight context accessors and the two default bodies are ANIRA_NONBLOCKING, so a
+ * real-time processor body is composed of nonblocking calls, and an author who wants the
+ * compiler's check declares the callback [[clang::nonblocking]] (ANIRA_NONBLOCKING) themselves.
+ * In this pre-release the contract is Hard, so ticket is ANIRA_TICKET_INVALID. variant is the
+ * variant of the chunk's plan: its index in the inference stage's list.
  */
 
 #include <stddef.h>

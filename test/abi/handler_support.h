@@ -17,6 +17,7 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
+#include <anira/abi/thread.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -177,6 +178,35 @@ struct Context {
     anira_context_config* m_config = nullptr;
     anira_context* m_context = nullptr;
     anira_error m_err = ANIRA_ERROR_INIT;
+};
+
+/// A realtime thread of the host's own on `context` (one without threads of its own, typically)
+/// that the test steps by hand.
+struct HostThread {
+    explicit HostThread(const Context& context) {
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_inference_thread_create(context.m_context,
+                                                ANIRA_THREAD_REALTIME,
+                                                &m_thread,
+                                                &err),
+                  ANIRA_OK)
+            << err.message;
+    }
+    ~HostThread() { anira_inference_thread_destroy(m_thread); }
+    HostThread(const HostThread&) = delete;
+    HostThread& operator=(const HostThread&) = delete;
+    HostThread(HostThread&&) = delete;
+    HostThread& operator=(HostThread&&) = delete;
+
+    /// Takes every chunk the run list lets it start, on the calling thread: runs it, or passes it
+    /// over (its block already missed). Returns how many it took.
+    size_t take_all() const {
+        size_t taken = 0;
+        while (anira_inference_thread_execute(m_thread) != 0U) { ++taken; }
+        return taken;
+    }
+
+    anira_inference_thread* m_thread = nullptr;
 };
 
 /// The bundled gain model plus the custom row, which a Handler runs on its pass-through (an

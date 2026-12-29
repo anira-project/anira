@@ -2262,6 +2262,7 @@ SessionElement::ThreadSafeStruct* Core::pre_process(
             // later from the next call on.
             session->stamp_selected_plan(*session->m_struct_pool[i], plans);
             session->m_struct_pool[i]->m_completed_as_zeros = false;
+            session->m_struct_pool[i]->m_undeliverable.store(false, std::memory_order::relaxed);
             session->m_struct_pool[i]->m_fills_after = 0;
             // A stream's chunk is never timed (a warm-up pass may have used the struct): its
             // inference reads no clock (run_inference).
@@ -2656,6 +2657,7 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
     session->shape_chunk(*chunk, anchor_hop);
     session->stamp_plan(*chunk, plan);
     chunk->m_completed_as_zeros = false;
+    chunk->m_undeliverable.store(false, std::memory_order::relaxed);
     chunk->m_fills_after = 0;
     // No call collects it: due at once, as a chunk its own call needs.
     chunk->m_deadline_after_call = std::chrono::nanoseconds{0};

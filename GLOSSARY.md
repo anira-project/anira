@@ -55,7 +55,9 @@ _Avoid_: ticket (the Async contract's handle of a submitted job), shared chunk
 **Run list**:
 The core's list of the sessions whose inferences run on the inference threads, each with a ring of
 the chunks it handed them; an inference thread takes the chunk of the highest priority first, then
-the one due first, then the sessions in turn.
+the one due first, then the sessions in turn. A chunk whose block was already missed, of a stateless
+session under worker execution whose outputs all stream and whose processor fills no phase after
+pre_process, is passed over: zeros, unrun.
 _Avoid_: job queue, inference queue, dispatch gate
 
 **Actor**:

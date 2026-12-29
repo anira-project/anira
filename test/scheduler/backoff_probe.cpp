@@ -25,7 +25,10 @@
  *               schedule, taking the one chunk of a stand-in session (a chunk of no tensors of a
  *               session never initialised: the thread runs no model and completes it as zeros,
  *               a memset of nothing and the done signal); the probe's thread pushes the chunk
- *               with a unit and watches its completion word, spinning.
+ *               with a unit and watches its completion word, spinning. With --sessions N the run
+ *               list holds N - 1 more stand-in sessions, their rings empty, which every pick scans
+ *               beside the measured one (condition gap_ms=G/sessions=N): what the run list costs
+ *               a pickup under many sessions.
  *   gap_cpu     the inference thread's CPU time over each of those idle gaps and pickups, per
  *               wall time: what an idle period between two jobs costs (the process's CPU
  *               clock less the probe thread's own; nothing else runs).
@@ -572,12 +575,26 @@ struct Budget {
     }
 };
 
+/// The pickup's condition: its gap, and the sessions on the run list where they are more than one.
+std::string pickup_condition(double gap_ms, unsigned int sessions) {
+    std::string text = condition("gap_ms", gap_ms);
+    if (sessions > 1) { text += "/sessions=" + std::to_string(sessions); }
+    return text;
+}
+
 void measure_pickup(Samples& samples,
                     const Shape& shape,
                     const std::vector<double>& gaps_ms,
+                    unsigned int sessions,
                     const Budget& budget) {
     Jitter jitter;
     RunList run_list;
+    // The idle sessions first, then the measured one: a pick scans every entry of the table
+    // whatever its order, for the highest priority and the earliest deadline.
+    std::vector<std::unique_ptr<StandInSession>> idle;
+    for (unsigned int i = 1; i < sessions; ++i) {
+        idle.push_back(std::make_unique<StandInSession>(run_list));
+    }
     StandInSession session(run_list);
     anira::scheduler::InferenceThread thread(run_list,
                                              strategy_of(shape),
@@ -619,8 +636,8 @@ void measure_pickup(Samples& samples,
             }
             last = taken;
         }
-        samples.add(shape, "pickup", condition("gap_ms", gap_ms), "us", pickup_us);
-        samples.add(shape, "gap_cpu", condition("gap_ms", gap_ms), "%core", cpu_percent);
+        samples.add(shape, "pickup", pickup_condition(gap_ms, sessions), "us", pickup_us);
+        samples.add(shape, "gap_cpu", pickup_condition(gap_ms, sessions), "%core", cpu_percent);
     }
     thread.stop();
 }
@@ -938,6 +955,8 @@ void usage() {
         "                     default: library and blocking\n"
         "  --metrics LIST     of pickup,completion,deadline,idle (default all)\n"
         "  --gaps MS,...      pickup's idle gaps (default 0,0.1,1,10,100,1000)\n"
+        "  --sessions N,...   pickup's sessions on the run list: the measured one and N - 1\n"
+        "                     idle ones, which every pick scans (default 1)\n"
         "  --after MS,...     completion's delays (default 0.002,0.01,0.1,1,10)\n"
         "  --deadlines MS,... deadline's timeouts (default 1,10)\n"
         "  --idle-threads N,..  idle_cpu's thread counts, 0 = the library's default (default "
@@ -960,6 +979,7 @@ struct Options {
     bool m_deadline = true;
     bool m_idle = true;
     std::vector<double> m_gaps{0.0, 0.1, 1.0, 10.0, 100.0, 1000.0};
+    std::vector<unsigned int> m_sessions{1};
     std::vector<double> m_after{0.002, 0.01, 0.1, 1.0, 10.0};
     std::vector<double> m_deadlines{1.0, 10.0};
     std::vector<unsigned int> m_idle_threads{1, 4, 0};
@@ -995,7 +1015,7 @@ std::optional<Options> parse(const std::vector<std::string>& args) {
                 }
             }
         } else if (arg == "--gaps" || arg == "--after" || arg == "--deadlines" ||
-                   arg == "--idle-threads") {
+                   arg == "--idle-threads" || arg == "--sessions") {
             std::optional<std::vector<double>> list = parse_list(value);
             if (!list) { return std::nullopt; }
             if (arg == "--gaps") {
@@ -1004,6 +1024,12 @@ std::optional<Options> parse(const std::vector<std::string>& args) {
                 options.m_after = *list;
             } else if (arg == "--deadlines") {
                 options.m_deadlines = *list;
+            } else if (arg == "--sessions") {
+                options.m_sessions.clear();
+                for (const double count : *list) {
+                    if (count < 1.0) { return std::nullopt; }
+                    options.m_sessions.push_back(static_cast<unsigned int>(count));
+                }
             } else {
                 options.m_idle_threads.clear();
                 for (const double count : *list) {
@@ -1085,7 +1111,9 @@ int run(const Options& options) {
                          shape.m_name.c_str());
             // The std shape is a driver-thread wait alone: no inference thread waits on it.
             if (options.m_pickup && !shape.m_std) {
-                measure_pickup(samples, shape, options.m_gaps, budget);
+                for (const unsigned int sessions : options.m_sessions) {
+                    measure_pickup(samples, shape, options.m_gaps, sessions, budget);
+                }
             }
             if (options.m_completion) {
                 measure_completion(samples, shape, options.m_after, budget);
