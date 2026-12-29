@@ -79,7 +79,9 @@ instance stays on its session's ring while the thread takes another session's ch
 that gives an instance back wakes a thread for it.
 
 The priorities order the handlers of one process, every context included: the core, one per
-process for every handler of this copy of anira, keeps one run list per scheduling class.
+process for every handler of this copy of anira, keeps the run list. It is built for one list per
+scheduling class; so far there is one, the ``REALTIME`` class's, which both thread groups take
+from.
 
 What the order costs was measured on the run list (#338, Linux x86_64, the threads in the normal
 class):
@@ -167,14 +169,13 @@ the deadline order has a known weakness, **earliest-deadline-first's domino effe
 the threads run the oldest chunks first. Under an overload that lasts, each of them finishes too
 late for its block, so equal sessions miss every block, all of them, until the load drops.
 
-anira breaks this, for the sessions listed below, by **passing over** a chunk whose block was
-already missed.
-When a call misses a block (``ANIRA_MISSED``), the chunks in flight whose every output sample the
-catch-up will discard are marked. A thread that takes a marked chunk completes it as zeros without
-running it, and goes on to chunks that can still make their blocks. The driver thread reads no
-clock for the mark. The host sees a missed block as it always did: ``ANIRA_MISSED``, the miss
-policy's fill, the catch-up (:ref:`usage-miss-policy`). The site "inference passed over (its block
-already missed)" logs one Warning per prepare (:doc:`logging`). The rule is in :doc:`latency`,
+anira breaks this, for the sessions named below, by **passing over** a chunk whose block was already
+missed. When a call misses a block (``ANIRA_MISSED``), the chunks in flight whose every output
+sample the catch-up will discard are marked. A thread that takes a marked chunk completes it as
+zeros without running it, and goes on to chunks that can still make their blocks. The driver thread
+reads no clock for the mark. The host sees a missed block as it always did: ``ANIRA_MISSED``, the
+miss policy's fill, the catch-up (:ref:`usage-miss-policy`). The site "inference passed over (its
+block already missed)" logs one Warning per prepare (:doc:`logging`). The rule is in :doc:`latency`,
 *When the inference does not keep up*.
 
 On the real-time harness (#338, a machine without real-time rights), eight equal sessions at 104 %
@@ -208,8 +209,8 @@ The figures on this page come from a machine that grants no real-time rights: no
 ``RLIMIT_NICE``, every thread in the normal class at nice 5. There the OS preempts the inference
 threads and the host's thread alike. In #338's measurements a heavy load (eight sessions at 80 % of
 two threads, under ``ANIRA_WAIT_SPIN_BACKOFF``; the first command below) missed 0.02 % of its
-blocks. Each burst of misses
-began with an inference thread that started nothing for 2.4 to 3.7 ms, taken off its CPU.
+blocks. Each burst of misses began with an inference thread that started nothing for 2.4 to 3.7 ms,
+taken off its CPU.
 
 Under ``SCHED_FIFO`` those preemptions should go. That is not yet measured. Measuring it needs a
 Linux machine whose user has ``rtprio`` rights (:ref:`troubleshooting-thread-order` shows how to
