@@ -547,8 +547,8 @@ LatencyCalculator::WindowsWorstCase LatencyCalculator::windows_worst_case(
     // A window's chunk is done at most delay blocks after its call: the window m n before it, on
     // its lane, started a pickup after its own call, and the m + 1 windows of the lane since then
     // took tau each (every window's time the session's budget, under a MEASURED budget the largest
-    // the estimate gives any window, D34). An infeasible band is capped at one call's burst, as
-    // burst_batches().
+    // the estimate gives a window the band's calls can hold, D34). An infeasible band is capped at
+    // one call's burst, as burst_batches().
     const int64_t cap = result.m_feasible ? 0 : std::max<int64_t>(ceil_div(windows, n), 1);
     double delay = std::numeric_limits<double>::lowest();
     for (int64_t m = 0; m < k_max_batches; ++m) {
@@ -1103,7 +1103,7 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
     double delay = std::numeric_limits<double>::infinity();
     // One model of the pool, evaluated against the wait of a call of the window's own period and of
     // a later one: the latency it needs and the delay it bounds, where it keeps up.
-    const auto take = [&](const auto& model) {
+    const auto bound_by = [&](const auto& model) {
         const QueueBound own = model(own_wait);
         if (!own.m_keeps_up) { return; }
         double needed = unit - 1.0;
@@ -1126,7 +1126,7 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
     };
     if (!m_calls_vary) {
         const double time = m_kappa * unit;
-        take([&](double wait) { return lanes_of_equal_windows(host, wait, time, unit); });
+        bound_by([&](double wait) { return lanes_of_equal_windows(host, wait, time, unit); });
     } else {
         const int64_t hop = calls.m_smallest;
         const auto fewest = static_cast<int64_t>(
@@ -1151,11 +1151,14 @@ void LatencyCalculator::size_for_block_sequences(const capi::CallAnchorHops& cal
             unit / host.m_parallel *
             periods.largest_above(formed, overlap, host.m_parallel / static_cast<double>(hop));
         const double share = largest_windows_share(calls, grid, 1, periods, derived, 0.0).m_share;
-        take([&](double wait) { return lanes_of_equal_windows(host, wait, peak, shortest); });
-        take([&](double wait) { return windows_in_order(host, wait, peak, ratio, excess); });
-        take([&](double wait) { return calls_in_order(host, wait, peak, share); });
+        bound_by([&](double wait) { return lanes_of_equal_windows(host, wait, peak, shortest); });
+        bound_by([&](double wait) { return windows_in_order(host, wait, peak, ratio, excess); });
+        bound_by([&](double wait) { return calls_in_order(host, wait, peak, share); });
     }
-    // No model keeps up: the closed forms sized one block's burst; the session is flagged.
+    // No model keeps up: the pool falls behind the blocks themselves, which the closed forms flag
+    // (a call's windows at their sum keep up wherever their batches on n lanes do, calls_in_order),
+    // and the burst they sized stands. The flag is set again for a session that reaches this
+    // alone; an unbounded latency must not reach the refusal below.
     if (std::isinf(latency)) {
         m_feasible = false;
         return;

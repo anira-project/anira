@@ -299,11 +299,6 @@ TEST(TimeEstimate, TheLargestExcessOverATimePerElementIsTheBruteForcesOverTheLeg
                                               0,
                                               0.01),
         2.0 - 0.64);
-    // Estimates measured over other windows are not judged to cover each other.
-    const TimeEstimate other = TimeEstimate::through(
-        {.m_low = {.m_window = 32, .m_ms = 5.0}, .m_high = {.m_window = 128, .m_ms = 6.0}});
-    EXPECT_FALSE(other.covers(TimeEstimate::through(measured(linear))))
-        << "above it everywhere both are defined, but over other windows";
 }
 
 // Scaled into another unit (hop periods) the estimate keeps its shape: every figure times the
@@ -363,6 +358,19 @@ TEST(TimeEstimate, TheCoveringEstimateLiesAboveEveryPlansAtEveryWindow) {
     const TimeEstimate apart = TimeEstimate::covering(other, plans[0]);
     EXPECT_EQ(apart.at(1), plans[0].peak());
     EXPECT_FALSE(apart.spans_windows());
+    // Estimates measured over other windows are not judged to cover each other.
+    const TimeEstimate above = TimeEstimate::through(
+        {.m_low = {.m_window = 32, .m_ms = 5.0}, .m_high = {.m_window = 128, .m_ms = 6.0}});
+    EXPECT_FALSE(above.covers(plans[0]))
+        << "above it everywhere both are defined, but over other windows";
+    // The covering states its middle against its own line, as through() does.
+    EXPECT_DOUBLE_EQ(
+        covering.middle_above_line(),
+        covering.points().m_mid.m_ms -
+            (covering.points().m_low.m_ms +
+             ((covering.points().m_high.m_ms - covering.points().m_low.m_ms) *
+              static_cast<double>(k_mid - k_low) / static_cast<double>(k_high - k_low))));
+    EXPECT_GT(covering.middle_above_line(), 0.0) << "the sublinear plan's middle lifts it";
 }
 
 // The covering estimate covers each plan whatever the figures' last bits: three plans near a

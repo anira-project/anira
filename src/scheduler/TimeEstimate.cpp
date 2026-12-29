@@ -191,7 +191,14 @@ TimeEstimate TimeEstimate::covering(const TimeEstimate& first,
     covered.m_slope = (points.m_high.m_ms - points.m_low.m_ms) /
                       static_cast<double>(points.m_high.m_window - points.m_low.m_window);
     covered.m_bow = std::max(first.m_bow, second.m_bow);
-    covered.m_middle_above_line = 0.0;
+    // The middle point (the larger estimate there) against the covering line, as through() states
+    // it; 0 without a middle.
+    covered.m_middle_above_line =
+        points.m_mid.m_window != 0
+            ? points.m_mid.m_ms - (points.m_low.m_ms +
+                                   (covered.m_slope * static_cast<double>(points.m_mid.m_window -
+                                                                          points.m_low.m_window)))
+            : 0.0;
     return covered;
 }
 
