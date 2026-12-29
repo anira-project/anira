@@ -804,17 +804,24 @@ public:
      * per full hop. Where no struct is free every hop of the smallest anchor hop the call made
      * ready is dropped and filled under the miss policy. A session on the driver thread (inline
      * or hybrid execution) runs the inferences of the chunks it formed behind the formation loop,
-     * on this thread, before the call collects (run_batch).
+     * on this thread, before the call collects (run_batch). Every chunk the inference threads may
+     * run carries its deadline after the call's start (HardStream::m_deadline_rule, D15): under
+     * worker execution the rule at the reference stream's elements waiting as the chunk forms
+     * (HardStream::waiting_anchor_elements) and the call's block, under hybrid execution the
+     * call's own share.
      *
      * @param session Shared pointer to the session that has new data available
      * @param plans The published plan table every chunk of this call is stamped from: the
      * version of the read lease the caller holds (SessionElement::claim_plans)
      * @param share Whether the call shares its chunks with the inference threads, as its entry
      * decided once for the whole call (InferenceManager::shares_call): run_batch's tickets
+     * @param call_block The whole elements the call carries on the reference stream, its block
+     * (InferenceManager::reference_block_of_call)
      */
     static void new_data_submitted(const std::shared_ptr<SessionElement>& session,
                                    const SessionElement::PlanTable& plans,
-                                   bool share);
+                                   bool share,
+                                   double call_block);
 
     /// A deadline of a wait for a chunk: a point of steady_clock, or one of the two below.
     using Deadline = std::chrono::steady_clock::time_point;

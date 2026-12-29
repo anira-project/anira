@@ -35,6 +35,7 @@
 #include "../utils/RealtimeSanitizer.h"
 #include "../utils/RtLatch.h"
 #include "../utils/ThreadIdentity.h"
+#include "ChunkDeadline.h"
 #include "CompletionWord.h"
 #include "FigureKey.h"
 #include "InferenceThread.h"
@@ -1871,7 +1872,8 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
 
 void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
                               const SessionElement::PlanTable& plans,
-                              bool share) {
+                              bool share,
+                              double call_block) {
     HardStream& stream = session->hard_stream();
     // Return any structs orphaned by a prior wait-free reset to the free pool before
     // trying to claim one below. Cheap (O(num_structs)) and a no-op when no reset is
@@ -1888,14 +1890,16 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
     // one (drop_hop).
     const auto smallest = static_cast<size_t>(stream.m_call_hops.m_smallest);
     // The deadline of every chunk the inference threads may run (D15, ChunkDeadline): from the
-    // call's block, what came in since the last call that submitted left its leftover, and per
-    // chunk from the elements waiting as it forms; under hybrid execution the call's own share,
-    // which its offered chunks carry. An inline session's chunks are its call's to run: nothing is
-    // read or stamped for them.
+    // call's block and, under worker execution, per chunk from the reference stream's elements
+    // waiting as it forms; under hybrid execution the call's own share, which its offered chunks
+    // carry, the same for every chunk of the call. An inline session's chunks are its call's to
+    // run: nothing is read or stamped for them.
     const bool stamps_deadlines = session->uses_inference_threads();
     const bool offers = session->on_driver_thread();
-    const double brought =
-        stamps_deadlines ? stream.waiting_anchor_elements() - stream.m_waiting_after_call : 0.0;
+    const ChunkDeadline& rule = stream.m_deadline_rule;
+    const std::chrono::nanoseconds call_share = stamps_deadlines && offers
+                                                    ? rule.call_share_of_elements(call_block)
+                                                    : std::chrono::nanoseconds{0};
     while (true) {
         // The call's next window (D22): the largest legal one its anchor elements allow, an
         // input-driven session's in its send rings, a generator's in its demand; none once fewer
@@ -1903,12 +1907,10 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
         const int64_t anchor_hop = stream.next_anchor_hop();
         if (anchor_hop == 0) { break; }
         // Read before the window is taken: its own first element is among those waiting.
-        std::chrono::nanoseconds deadline_after_call{0};
-        if (stamps_deadlines) {
+        std::chrono::nanoseconds deadline_after_call = call_share;
+        if (stamps_deadlines && !offers) {
             deadline_after_call =
-                offers ? stream.m_deadline.call_share_of_elements(brought)
-                       : stream.m_deadline.after_call_of_elements(stream.waiting_anchor_elements(),
-                                                                  brought);
+                rule.after_call_of_elements(stream.waiting_anchor_elements(), call_block);
         }
         // A generator's chunk covers that much of the demand, taken before the attempt: the
         // chunk's pre_process may reset the stream (a processor that calls anira_handler_reset),
@@ -1970,9 +1972,6 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session,
         }
         ++formed;
     }
-    // What the call leaves waiting, after its windows and its drops: the next call's block is what
-    // it finds beyond it.
-    if (stamps_deadlines) { stream.m_waiting_after_call = stream.waiting_anchor_elements(); }
     if (unwoken > 0) { existing_state().m_next_inference.wake(unwoken); }
     // Inline execution: every pre_process of the call ran above, and now its inferences run, in
     // the order the chunks were formed, on this thread, before the call collects anything.
@@ -2706,6 +2705,8 @@ InferenceTimes Core::warm_up_inference(const std::shared_ptr<SessionElement>& se
     session->stamp_plan(*chunk, plan);
     chunk->m_completed_as_zeros = false;
     chunk->m_fills_after = 0;
+    // No call collects it: due at once, as a chunk its own call needs.
+    chunk->m_deadline_after_call = std::chrono::nanoseconds{0};
     // The pass's chunk is the one that is timed (run_inference). The three times the job writes
     // (a hook the processor does not fill writes none, and a job that fails ahead of its
     // after_inference leaves that one as it was).

@@ -11,14 +11,17 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "../abi/float_face.h"
@@ -26,6 +29,7 @@
 #include "gtest/gtest.h"
 #include "scheduler/ChunkDeadline.h"
 #include "scheduler/HardStream.h"
+#include "scheduler/InferenceManager.h"
 #include "scheduler/SessionElement.h"
 
 namespace {
@@ -128,27 +132,77 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     // No host rate, no time.
     EXPECT_EQ(ChunkDeadline{}.after_call(4.0, 2.0), 0.0);
     EXPECT_EQ(ChunkDeadline{}.call_share_of_elements(2.0), std::chrono::nanoseconds{0});
+    // A stamp holds a year at most: a lead of 2^48 elements at one element a second would pass the
+    // range of nanoseconds.
+    const ChunkDeadline slow(ChunkDeadline::Facts{.m_lead = 0x1p48,
+                                                  .m_smallest_block = 1.0,
+                                                  .m_largest_block = 1.0,
+                                                  .m_lattice = 1.0,
+                                                  .m_host_rate = 1.0});
+    EXPECT_EQ(slow.after_call_of_elements(1.0, 1.0),
+              std::chrono::nanoseconds(static_cast<int64_t>(365.0 * 24.0 * 3600.0 * 1e9)));
 }
 
 namespace {
 
-// A handler over the mono pass-through of `hop` behind a gate (the gate declared first, so that it
-// outlives the handler).
+// A handler over `model` (by default the mono pass-through of `hop`) behind a gate whose engine
+// declares `engine_flags` (the gate declared first, so that it outlives the handler).
 struct Rig {
-    Rig(uint32_t threads, int64_t hop)
+    Rig(uint32_t threads, int64_t hop) : Rig(threads, anira_test::mono_stream_model(hop, 2)) {}
+    Rig(uint32_t threads, anira::ModelConfig model, uint32_t engine_flags = 0)
         : m_context(threads)
-        , m_model(anira_test::mono_stream_model(hop, 2))
+        , m_model(std::move(model))
         , m_handler(m_context,
                     m_model,
                     std::span<const anira_backend_id>{},
                     std::span<const anira_processor_desc>{},
-                    m_engine.engine()) {}
+                    (m_engine.m_flags = engine_flags, m_engine.engine())) {}
 
     anira_test::Context m_context;
     anira::ModelConfig m_model;
     anira_test::GateEngine m_engine;
     anira_test::Handler m_handler;
 };
+
+// The deadlines of the chunks of the session's current generation still in flight, in the order
+// they formed (the k-th formed carries the time stamp k), `count` of them; -1 ns where none is.
+std::vector<std::chrono::nanoseconds> stamps_in_flight(const anira::SessionElement& session,
+                                                       size_t count) {
+    std::vector<std::chrono::nanoseconds> stamped(count, std::chrono::nanoseconds{-1});
+    const uint64_t generation = session.m_generation.load();
+    for (const auto& chunk : session.m_struct_pool) {
+        if (chunk->m_free.load() || chunk->m_dispatch_generation != generation ||
+            chunk->m_time_stamp >= count) {
+            continue;
+        }
+        stamped[chunk->m_time_stamp] = chunk->m_deadline_after_call;
+    }
+    return stamped;
+}
+
+// One call of `block` samples through the handler's process entry (input and output slot 0).
+void process_block(anira_handler* handler, std::vector<float>& buffer, int64_t block) {
+    const std::array<float*, 1> channels{buffer.data()};
+    const anira_tensor io = anira_test::planar_f32(channels.data(), 1, static_cast<size_t>(block));
+    size_t delivered = 0;
+    static_cast<void>(anira_handler_process(handler, &io, 0, &io, 0, &delivered));
+}
+
+// One pop of `block` samples from output slot 0.
+void pop_block(anira_handler* handler, std::vector<float>& buffer, int64_t block) {
+    const std::array<float*, 1> channels{buffer.data()};
+    const anira_tensor out = anira_test::planar_f32(channels.data(), 1, static_cast<size_t>(block));
+    size_t delivered = 0;
+    static_cast<void>(anira_handler_pop_data(handler, &out, 0, &delivered));
+}
+
+// A mono Streamed tensor whose Time axis is dynamic, with the flexible window [low, high].
+anira::TensorSpec flexible_tensor(const char* name, int64_t low, int64_t high) {
+    anira::TensorSpec spec(name, ANIRA_DTYPE_F32, ANIRA_ROLE_STREAMED);
+    spec.axis(0, ANIRA_AXIS_CHANNEL, 1).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+    spec.window(low, high, 0);
+    return spec;
+}
 
 // The contract of a rig: blocks of `block_min` to `block_max` at 48 kHz, an explicit budget of 1
 // ms, no warm-up.
@@ -166,6 +220,14 @@ anira::ContractHandle contract_of(double block_min,
     hard.execution = execution;
     hard.driver_ratio = driver_ratio;
     return anira::ContractHandle(hard);
+}
+
+// A generator's contract: pops of 1 to 2048 samples of its output, a miss filled with zeros
+// (BYPASS needs an anchored input).
+anira::ContractHandle generator_contract() {
+    anira::ContractHandle contract = contract_of(1, 2048);
+    contract.hard_on_miss(ANIRA_MISS_ZEROS);
+    return contract;
 }
 
 }  // namespace
@@ -195,7 +257,7 @@ TEST(ChunkDeadline, ThePreparedSessionDerivesItsFactsFromItsLatencyAndGrid) {
         const std::shared_ptr<anira::SessionElement> session =
             anira_test::session_of(rig.m_handler.m_handler);
         ASSERT_NE(session, nullptr);
-        const ChunkDeadline::Facts& facts = session->hard_stream().m_deadline.facts();
+        const ChunkDeadline::Facts& facts = session->hard_stream().m_deadline_rule.facts();
         const auto latency =
             static_cast<double>(anira_handler_get_latency(rig.m_handler.m_handler, 0));
         EXPECT_DOUBLE_EQ(facts.m_lead, latency + 1.0) << c.m_min << " to " << c.m_max;
@@ -220,7 +282,7 @@ TEST(ChunkDeadline, EveryChunkOfAWorkerCallCarriesItsDeadline) {
     anira_handler* handler = rig.m_handler.m_handler;
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
     ASSERT_NE(session, nullptr);
-    const ChunkDeadline& rule = session->hard_stream().m_deadline;
+    const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
     rig.m_engine.m_open.store(false);
 
     // The windows the test expects, in the order the calls form them.
@@ -286,4 +348,234 @@ TEST(ChunkDeadline, AHybridCallsChunksCarryItsShareAndAnInlineCallsNone) {
             EXPECT_TRUE(stamps.empty()) << "an inline chunk carries none";
         }
     }
+}
+
+// A generator's chunks are formed from the demand its pops make: each carries the rule at the
+// demand no chunk covered yet as it forms (its window's first sample among it) and the pop's
+// request, the call's block of the anchor, the output.
+TEST(ChunkDeadline, AGeneratorsChunksCarryTheirDeadlineFromTheDemand) {
+    constexpr int64_t k_hop = 2048;
+    Rig rig(1, anira_test::generator_model());
+    const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
+    ASSERT_EQ(rig.m_handler.prepare(generator_contract()), ANIRA_OK) << rig.m_handler.m_err.message;
+    anira_handler* handler = rig.m_handler.m_handler;
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+    ASSERT_NE(session, nullptr);
+    const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
+    rig.m_engine.m_open.store(false);
+
+    std::vector<std::chrono::nanoseconds> expected;
+    std::vector<float> buffer(2048, 0.0F);
+    int64_t demand = 0;
+    const size_t pool = session->m_struct_pool.size();
+    for (const int64_t request : {500, 1700, 100, 2048, 900, 1500, 2048}) {
+        if (expected.size() + static_cast<size_t>((demand + request) / k_hop) > pool) { break; }
+        pop_block(handler, buffer, request);
+        demand += request;
+        for (; demand >= k_hop; demand -= k_hop) {
+            expected.push_back(rule.after_call_of_elements(static_cast<double>(demand),
+                                                           static_cast<double>(request)));
+        }
+    }
+    ASSERT_GE(expected.size(), 3U);
+    EXPECT_EQ(stamps_in_flight(*session, expected.size()), expected);
+}
+
+// A sink (no Streamed output, no ring to pop) takes its latency in anchor elements plus one, the
+// figure its slots are sized for: its pass-through twin under the same contract reports that
+// latency rounded down to whole samples, so the sink's lead lies within one sample above the
+// twin's.
+TEST(ChunkDeadline, ASinksLeadIsItsLatencyInElementsPlusOne) {
+    const auto sink = [] {
+        anira::ModelConfig model = anira_test::custom_model(2);
+        model.input(anira_test::stream_tensor("in", 1, 512, 512));
+        model.output(anira_test::static_tensor("level", {1, 4}));
+        return model;
+    };
+    for (const double block_min : {512.0, 1.0}) {
+        Rig sink_rig(2, sink());
+        Rig stream_rig(2, 512);
+        ASSERT_EQ(sink_rig.m_handler.prepare(contract_of(block_min, 512)), ANIRA_OK)
+            << sink_rig.m_handler.m_err.message;
+        ASSERT_EQ(stream_rig.m_handler.prepare(contract_of(block_min, 512)), ANIRA_OK)
+            << stream_rig.m_handler.m_err.message;
+        const std::shared_ptr<anira::SessionElement> sink_session =
+            anira_test::session_of(sink_rig.m_handler.m_handler);
+        const std::shared_ptr<anira::SessionElement> stream_session =
+            anira_test::session_of(stream_rig.m_handler.m_handler);
+        ASSERT_NE(sink_session, nullptr);
+        ASSERT_NE(stream_session, nullptr);
+        const double sink_lead = sink_session->hard_stream().m_deadline_rule.facts().m_lead;
+        const double stream_lead = stream_session->hard_stream().m_deadline_rule.facts().m_lead;
+        EXPECT_GE(sink_lead, stream_lead) << "blocks from " << block_min;
+        EXPECT_LT(sink_lead, stream_lead + 1.0) << "blocks from " << block_min;
+        EXPECT_GT(sink_lead, 1.0) << "a latency of more than nothing";
+    }
+}
+
+// The lead is the least over the Streamed outputs, each output's primed zeros plus one sample over
+// its samples per anchor element: an output at half the anchor's rate counts its samples twice. The
+// synchronised latencies leave the full-rate output deciding; a declared latency that holds it
+// longer leaves the half-rate one.
+TEST(ChunkDeadline, TheLeadIsTheLeastOverTheStreamedOutputs) {
+    const auto model = [] {
+        anira::ModelConfig two_rates = anira_test::custom_model(2);
+        two_rates.input(anira_test::stream_tensor("in", 1, 512, 512));
+        two_rates.output(anira_test::stream_tensor("full", 1, 512, 512));
+        two_rates.output(anira_test::stream_tensor("half", 1, 256, 256));
+        return two_rates;
+    };
+    for (const bool declared : {false, true}) {
+        Rig rig(2, model());
+        anira::ContractHandle contract = contract_of(1, 512);
+        if (declared) { contract.hard_latency("full", 8192); }
+        ASSERT_EQ(rig.m_handler.prepare(contract), ANIRA_OK) << rig.m_handler.m_err.message;
+        anira_handler* handler = rig.m_handler.m_handler;
+        const auto full = static_cast<double>(anira_handler_get_latency(handler, 0));
+        const auto half = static_cast<double>(anira_handler_get_latency(handler, 1));
+        const double expected = std::min(full + 1.0, (half + 1.0) * 2.0);
+        const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+        ASSERT_NE(session, nullptr);
+        EXPECT_DOUBLE_EQ(session->hard_stream().m_deadline_rule.facts().m_lead, expected)
+            << (declared ? "declared" : "computed") << ": full " << full << ", half " << half;
+        if (declared) {
+            EXPECT_DOUBLE_EQ(expected, (half + 1.0) * 2.0) << "the half-rate output decides";
+        } else {
+            EXPECT_DOUBLE_EQ(expected, full + 1.0) << "the full-rate output decides";
+        }
+    }
+}
+
+// The rule reads the reference stream alone: a second input the host feeds at its own rate (a
+// control slot of one value per 64 samples of the anchor, its count floored on each call) holds
+// fewer anchor elements than the reference on some calls and catches up on others, and moves no
+// chunk's deadline. Each carries the rule at the reference's waiting elements and the call's
+// reference block, which the test tracks beside it; the slot's own count would place several
+// chunks elsewhere.
+TEST(ChunkDeadline, ASlotFedAtItsOwnRateMovesNoDeadline) {
+    constexpr int64_t k_hop = 128;
+    anira::ModelConfig model = anira_test::custom_model(2);
+    model.input(anira_test::stream_tensor("audio", 1, k_hop, k_hop));
+    model.input(anira_test::stream_tensor("control", 1, 2, 2));
+    model.output(anira_test::stream_tensor("out", 1, k_hop, k_hop));
+    Rig rig(1, std::move(model));
+    const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
+    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512)), ANIRA_OK) << rig.m_handler.m_err.message;
+    anira_handler* handler = rig.m_handler.m_handler;
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+    ASSERT_NE(session, nullptr);
+    const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
+    rig.m_engine.m_open.store(false);
+
+    std::vector<std::chrono::nanoseconds> expected;
+    size_t placed_elsewhere = 0;
+    std::vector<float> audio(512, 0.0F);
+    std::vector<float> control(16, 0.0F);
+    std::vector<float> out(512, 0.0F);
+    int64_t pushed = 0;
+    int64_t waiting = 0;
+    int64_t control_waiting = 0;
+    const size_t pool = session->m_struct_pool.size();
+    for (const int64_t block : {100, 300, 7, 450, 1, 250, 100, 200}) {
+        if (expected.size() + static_cast<size_t>((waiting + block) / k_hop) > pool) { break; }
+        const int64_t controls = ((pushed + block) / 64) - (pushed / 64);
+        const std::array<float*, 1> audio_channels{audio.data()};
+        const std::array<float*, 1> control_channels{control.data()};
+        const std::array<float*, 1> out_channels{out.data()};
+        const std::array<anira_tensor, 2> inputs{
+            anira_test::planar_f32(audio_channels.data(), 1, static_cast<size_t>(block)),
+            anira_test::planar_f32(control_channels.data(), 1, static_cast<size_t>(controls))};
+        const anira_tensor output =
+            anira_test::planar_f32(out_channels.data(), 1, static_cast<size_t>(block));
+        std::array<size_t, 1> delivered{};
+        static_cast<void>(
+            anira_handler_process_multi(handler, inputs.data(), 2, &output, 1, delivered.data()));
+        pushed += block;
+        waiting += block;
+        control_waiting += controls;
+        for (; waiting >= k_hop; waiting -= k_hop, control_waiting -= 2) {
+            const std::chrono::nanoseconds due =
+                rule.after_call_of_elements(static_cast<double>(waiting),
+                                            static_cast<double>(block));
+            expected.push_back(due);
+            // Where the slot holds fewer anchor elements than the reference (64 per value).
+            const std::chrono::nanoseconds by_slot =
+                rule.after_call_of_elements(static_cast<double>(control_waiting * 64),
+                                            static_cast<double>(controls * 64));
+            if (by_slot != due) { ++placed_elsewhere; }
+        }
+    }
+    ASSERT_GE(expected.size(), 6U);
+    EXPECT_GT(placed_elsewhere, 0U) << "the slot's own count would move some deadline";
+    EXPECT_EQ(stamps_in_flight(*session, expected.size()), expected);
+}
+
+// Where the calls vary in length (D22) each window is placed by the elements waiting as it forms:
+// a flexible window of 64 to 256 runs each call's largest legal windows, and every chunk carries
+// the rule at its own waiting elements and its call's block.
+TEST(ChunkDeadline, EveryWindowOfAFlexibleSessionIsPlacedByItsOwnWaitingElements) {
+    anira::ModelConfig model = anira_test::custom_model(2);
+    model.input(flexible_tensor("in", 64, 256));
+    model.output(flexible_tensor("out", 64, 256));
+    Rig rig(1, std::move(model), ANIRA_ENGINE_FLAG_DYNAMIC_TIME);
+    const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
+    ASSERT_EQ(rig.m_handler.prepare(contract_of(1, 512)), ANIRA_OK) << rig.m_handler.m_err.message;
+    anira_handler* handler = rig.m_handler.m_handler;
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+    ASSERT_NE(session, nullptr);
+    const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
+    rig.m_engine.m_open.store(false);
+
+    std::vector<std::chrono::nanoseconds> expected;
+    std::set<int64_t> windows;
+    std::vector<float> buffer(512, 0.0F);
+    int64_t waiting = 0;
+    const size_t pool = session->m_struct_pool.size();
+    for (const int64_t block : {100, 300, 7, 512, 1, 250, 64, 200, 31}) {
+        // The windows this call forms: the largest legal one at a time, while 64 wait.
+        std::vector<std::chrono::nanoseconds> formed;
+        int64_t left = waiting + block;
+        for (; left >= 64; left -= std::min<int64_t>(left, 256)) {
+            formed.push_back(
+                rule.after_call_of_elements(static_cast<double>(left), static_cast<double>(block)));
+            windows.insert(std::min<int64_t>(left, 256));
+        }
+        if (expected.size() + formed.size() > pool) { break; }
+        process_block(handler, buffer, block);
+        expected.insert(expected.end(), formed.begin(), formed.end());
+        waiting = left;
+    }
+    ASSERT_GE(expected.size(), 4U);
+    EXPECT_GE(windows.size(), 3U) << "windows of several extents";
+    EXPECT_EQ(stamps_in_flight(*session, expected.size()), expected);
+}
+
+// A call whose submission is skipped (the plan table's reader slot held: nothing is stamped, and
+// what it brought stays waiting) changes nothing of the next call's block: the next call's chunk
+// carries the rule at its own request, not at both calls' together.
+TEST(ChunkDeadline, ACallThatSkipsItsSubmissionLeavesTheNextCallItsOwnBlock) {
+    Rig rig(1, anira_test::generator_model());
+    const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
+    ASSERT_EQ(rig.m_handler.prepare(generator_contract()), ANIRA_OK) << rig.m_handler.m_err.message;
+    anira_handler* handler = rig.m_handler.m_handler;
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+    ASSERT_NE(session, nullptr);
+    rig.m_engine.m_open.store(false);
+    std::vector<float> buffer(2048, 0.0F);
+    {
+        // The manager's own pop without a lease of its caller's, while the test holds the reader
+        // slot: the request joins the demand, and nothing is submitted.
+        const std::optional<anira::SessionElement::PlanLease> lease = session->claim_plans();
+        ASSERT_TRUE(lease.has_value());
+        const std::array<float*, 1> channels{buffer.data()};
+        const anira_tensor out = anira_test::planar_f32(channels.data(), 1, 1500);
+        static_cast<void>(handler->m_manager->pop_data(&out));
+    }
+    EXPECT_DOUBLE_EQ(session->hard_stream().waiting_anchor_elements(), 1500.0)
+        << "the skipped call's demand waits";
+    pop_block(handler, buffer, 1000);
+    const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
+    const std::chrono::nanoseconds expected = rule.after_call_of_elements(2500.0, 1000.0);
+    ASSERT_NE(expected, rule.after_call_of_elements(2500.0, 2500.0)) << "the test tells them apart";
+    EXPECT_EQ(stamps_in_flight(*session, 1), std::vector<std::chrono::nanoseconds>{expected});
 }

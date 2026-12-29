@@ -87,7 +87,6 @@ void HardStream::clear() {
     m_current_queue = 0;
     m_pending_pull_samples = 0;
     m_pending_fills = 0;
-    m_waiting_after_call = 0.0;
 
     // Re-seed the latency zero-padding (matches prepare()'s seed). Only a streamable
     // output has a ring to seed.
@@ -366,9 +365,8 @@ size_t HardStream::prepare(const CustomLatencies& custom_latencies, const RingDt
 
     // When the driver thread will collect a chunk (D15): from the latency the receive rings are
     // primed with, final from here on, and the contract's grid.
-    m_deadline =
+    m_deadline_rule =
         ChunkDeadline::of(session.m_derived, m_contract, deadline_lead(latency_calculator));
-    m_waiting_after_call = 0.0;
 
     // Send rings: one host block plus the adaptation leftover (LatencyCalculator).
     // Receive rings: every inference slot's result plus the latency priming, a result at the
@@ -474,24 +472,24 @@ double HardStream::deadline_lead(const LatencyCalculator& calculator) const {
     return lead;
 }
 
-double HardStream::waiting_anchor_elements() const noexcept {
+double HardStream::waiting_anchor_elements() const {
     if (!m_input_driven) { return static_cast<double>(m_pending_pull_samples); }
     const SessionElement& session = m_session;
+    // The reference stream is the anchor: its elements are anchor elements.
+    if (session.reference_is_input()) {
+        return static_cast<double>(send_ring(session.reference_slot()).available(0));
+    }
+    // An output reference: the most any Streamed input holds, in anchor elements.
     const int64_t smallest = m_call_hops.m_smallest;
-    double waiting = std::numeric_limits<double>::infinity();
+    double waiting = 0.0;
     for (size_t slot = 0; slot < session.num_inputs(); ++slot) {
         const size_t hop = session.input_hop_at(slot, smallest);
         if (session.input_hop(slot) == 0 || hop == 0) { continue; }
-        size_t fewest = SIZE_MAX;
-        for (size_t channel = 0; channel < session.input_channels(slot); ++channel) {
-            fewest = std::min(fewest, send_ring(slot).available(channel));
-        }
-        // The slot's elements over its elements per anchor element.
-        waiting = std::min(
-            waiting,
-            static_cast<double>(fewest) * static_cast<double>(smallest) / static_cast<double>(hop));
+        waiting = std::max(waiting,
+                           static_cast<double>(send_ring(slot).available(0)) *
+                               static_cast<double>(smallest) / static_cast<double>(hop));
     }
-    return std::isinf(waiting) ? 0.0 : waiting;
+    return waiting;
 }
 
 void HardStream::drop_hop() {

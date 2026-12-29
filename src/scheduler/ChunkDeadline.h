@@ -50,8 +50,16 @@ struct HardContract;
  * blocks, exact where its lattice reaches the positions the bound names and the calls before the
  * needing one return at once; for every other host later. Where the calls vary in length (D22,
  * per-call windows) each window is placed by its own @f$A@f$, so windows of different extents
- * follow the same rule. Under the latency's model every chunk completed by its deadline is
- * collected in time; the run list (#337) serves the earliest first within one priority.
+ * follow the same rule. All of it holds in the latency's model, which the host's timing meets
+ * when no call starts later than its block's position in the stream: a call that starts late
+ * (callback jitter, other work ahead of it in the same device callback) moves its chunks'
+ * deadlines later by as much. Under that model every chunk completed by its deadline is collected
+ * in time; the run list (#337) serves the earliest first within one priority.
+ *
+ * @f$A@f$ and @f$b@f$ are the reference stream's (HardStream::waiting_anchor_elements,
+ * InferenceManager::reference_block_of_call), so a slot the host feeds at another rate or on
+ * another call moves neither; a host that passes a block outside its contract's range moves the
+ * deadline as it moves the latency.
  */
 class ChunkDeadline {
 public:
@@ -99,33 +107,35 @@ public:
     double after_call(double waiting, double block) const noexcept ANIRA_NONBLOCKING;
 
     /**
-     * @brief after_call() from what the driver thread sees: whole elements in the rings
+     * @brief after_call() from what the driver thread sees: whole elements of the reference
+     * stream
      *
      * Where the grid's blocks are fractional elements the host's position holds up to
-     * Facts::m_fraction of an element more than the rings show, and a call that carries @p carried
-     * whole elements brought at least that less the fraction (and at least @f$M@f$, at most
-     * @f$X@f$): the rule takes the earliest, @p waiting plus the fraction and the smallest such
-     * block. Exact where every block is whole elements.
+     * Facts::m_fraction of an element more than the rings show, and a call that carries
+     * @p call_block whole elements brought at least that less the fraction (and at least
+     * @f$M@f$, at most @f$X@f$): the rule takes the earliest, @p waiting plus the fraction and the
+     * smallest such block. Exact where every block is whole elements.
      *
      * @param waiting The whole elements waiting when the window forms, its own first among them
-     * @param carried The whole elements the call brought
-     * @return The deadline after the call's start, saturated at a year
+     * @param call_block The whole elements the call carries
+     * @return The deadline after the call's start, from 0 to a year
      */
-    std::chrono::nanoseconds after_call_of_elements(double waiting, double carried) const noexcept
-        ANIRA_NONBLOCKING;
+    std::chrono::nanoseconds after_call_of_elements(double waiting, double call_block)
+        const noexcept ANIRA_NONBLOCKING;
 
     /**
      * @brief The forming call's own deadline: @f$\beta b@f$, what a hybrid call's offered chunks
      * carry (D15), from the call's whole elements as after_call_of_elements() reads them
      */
-    std::chrono::nanoseconds call_share_of_elements(double carried) const noexcept
+    std::chrono::nanoseconds call_share_of_elements(double call_block) const noexcept
         ANIRA_NONBLOCKING;
 
+    /// The figures of the rule (what prepare derived).
     const Facts& facts() const noexcept { return m_facts; }
 
 private:
     /// The call's block from its whole elements: at least @f$M@f$, at most @f$X@f$.
-    double block_of(double carried) const noexcept ANIRA_NONBLOCKING;
+    double block_of(double call_block) const noexcept ANIRA_NONBLOCKING;
 
     Facts m_facts;
 };

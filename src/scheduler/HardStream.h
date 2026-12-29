@@ -165,19 +165,21 @@ public:
     void drop_hop();
 
     /**
-     * @brief The anchor elements waiting for the next chunks, the next window's first among them:
-     * ChunkDeadline's @f$A@f$
+     * @brief The anchor elements of the reference stream waiting for the next chunks, the next
+     * window's first among them: ChunkDeadline's @f$A@f$
      *
-     * An input-driven stream's in its send rings: of each Streamed input slot the elements of its
-     * emptiest channel over the slot's elements per anchor element at the smallest legal anchor hop
-     * (SessionElement::input_hop_at), the fewest over the slots; a generator's the demand no chunk
-     * covers yet (m_pending_pull_samples). Whole elements of each slot, so a fraction of an anchor
-     * element where a slot's hop is not a multiple of the anchor's. No allocation, no lock: the
-     * driver thread's.
+     * The reference stream's own count, so that a slot the host feeds at another rate or on
+     * another call moves nothing: an input reference's send ring (its first channel; every channel
+     * of a slot moves by the same count), a generator's demand no chunk covers yet
+     * (m_pending_pull_samples). An input-driven stream whose reference is an output takes the most
+     * any Streamed input holds in anchor elements (its first channel over the slot's elements per
+     * anchor element at the smallest legal anchor hop, SessionElement::input_hop_at): the most
+     * gives the earliest deadline. No allocation, no lock: the driver thread's, as
+     * ready_anchor_elements().
      *
      * @return The anchor elements, 0 without a Streamed input
      */
-    double waiting_anchor_elements() const noexcept;
+    double waiting_anchor_elements() const;
 
     /// Whether every Streamed send ring holds one hop of its slot (SessionElement::input_hop) in
     /// every channel: the per-hop rule where the calls run one anchor hop, and what a drop
@@ -286,16 +288,12 @@ public:
     /// stream and no feasibility. Control thread only, as m_budget.
     double m_pickup_margin_ms = 0.0;
 
-    /// When the driver thread will collect each chunk of the stream, counted from the start of the
-    /// call that forms it (ChunkDeadline, D15): derived by prepare() from the latency the receive
-    /// rings are primed with and the contract's grid, read on the driver thread when a call forms a
-    /// chunk for the inference threads (Core::new_data_submitted), which stamps it on the chunk
-    /// (ThreadSafeStruct::m_deadline_after_call).
-    ChunkDeadline m_deadline;
-    /// The anchor elements waiting when the last call that submitted had formed its chunks
-    /// (waiting_anchor_elements()): what the next one's count less it says that call brought, its
-    /// block. Driver thread only; prepare() and clear() start it at 0.
-    double m_waiting_after_call = 0.0;
+    /// The rule of when the driver thread will collect each chunk of the stream, counted from the
+    /// start of the call that forms it (ChunkDeadline, D15): derived by prepare() from the latency
+    /// the receive rings are primed with and the contract's grid, read on the driver thread when a
+    /// call forms a chunk for the inference threads (Core::new_data_submitted), which stamps the
+    /// chunk's deadline (ThreadSafeStruct::m_deadline_after_call).
+    ChunkDeadline m_deadline_rule;
 
     unsigned long m_current_queue = 0;         ///< The time stamp of the next submitted chunk
     std::vector<unsigned long> m_time_stamps;  ///< Vector of timestamps for performance monitoring

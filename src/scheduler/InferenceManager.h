@@ -1009,6 +1009,18 @@ private:
      */
     void submit(const SessionElement::PlanTable* plans, bool share);
 
+    /**
+     * @brief The whole elements the call carries on the reference stream, its block: what the
+     * deadlines of the chunks it forms count from (ChunkDeadline)
+     *
+     * From the call's loaded counts: a generator's request on its reference output, an input
+     * reference's count; an input-driven session whose reference is an output takes the fewest
+     * anchor elements a Streamed input carries (each count over the slot's elements per anchor
+     * element at the smallest legal anchor hop): the fewest gives the earliest deadline. 0 where
+     * the call carries none. A plain read, the driver thread's.
+     */
+    double reference_block_of_call() const noexcept;
+
 private:
     std::shared_ptr<SessionElement> m_session;  ///< Shared pointer to the current inference session
     /// The session's Hard stream: what the stems drive (the rings, the time stamps, the

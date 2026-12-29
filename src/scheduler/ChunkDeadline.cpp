@@ -1,9 +1,12 @@
 #include "ChunkDeadline.h"
 
+#include <anira/abi/export.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 
 #include "../capi/handles.h"
 #include "../capi/validate.h"
@@ -19,32 +22,27 @@ ChunkDeadline ChunkDeadline::of(const capi::Derived& derived,
     const LatencyCalculator::BlockGrid grid = LatencyCalculator::block_grid(derived, hard);
     const capi::DerivedSpec* anchor = capi::anchor_spec(derived);
     const int64_t hop = anchor != nullptr ? anchor->m_hop : 1;
-    const int64_t step = grid.has_multiples() ? grid.m_quantum : grid.m_last;
-    const int64_t lattice_units = LatencyCalculator::greatest_common_divisor(
-        LatencyCalculator::greatest_common_divisor(grid.m_first, step),
-        grid.m_last);
+    const int64_t lattice = grid.lattice();
     const auto elements = [&grid, hop](int64_t units) {
         return static_cast<double>(units) * static_cast<double>(hop) /
                static_cast<double>(grid.m_hop);
     };
-    // The lattice in elements, lattice_units * hop / G, reduced: its denominator d is what a
-    // position may hold of an element beyond the whole ones, at most 1 - 1/d.
-    const int64_t over_hop =
-        grid.m_hop / LatencyCalculator::greatest_common_divisor(grid.m_hop, hop);
-    const int64_t denominator =
-        over_hop / LatencyCalculator::greatest_common_divisor(over_hop, lattice_units);
+    // The lattice in elements, lattice * hop / G, reduced: its denominator d is what a position
+    // may hold of an element beyond the whole ones, at most 1 - 1/d.
+    const int64_t over_hop = grid.m_hop / std::gcd(grid.m_hop, hop);
+    const int64_t denominator = over_hop / std::gcd(over_hop, lattice);
     return ChunkDeadline(Facts{
         .m_lead = lead,
         .m_smallest_block = elements(grid.m_first),
         .m_largest_block = elements(grid.m_last),
-        .m_lattice = elements(lattice_units),
+        .m_lattice = elements(lattice),
         .m_fraction = denominator > 1 ? 1.0 - (1.0 / static_cast<double>(denominator)) : 0.0,
         .m_driver_ratio = hard.m_driver_ratio > 0.0 ? hard.m_driver_ratio : 0.0,
         .m_host_rate = hard.m_host_rate,
     });
 }
 
-double ChunkDeadline::after_call(double waiting, double block) const noexcept {
+double ChunkDeadline::after_call(double waiting, double block) const noexcept ANIRA_NONBLOCKING {
     const Facts& facts = m_facts;
     if (!(facts.m_host_rate > 0.0)) { return 0.0; }
     const double beta = facts.m_driver_ratio;
@@ -74,31 +72,32 @@ double ChunkDeadline::after_call(double waiting, double block) const noexcept {
     return elements / facts.m_host_rate;
 }
 
-double ChunkDeadline::block_of(double carried) const noexcept {
+double ChunkDeadline::block_of(double call_block) const noexcept ANIRA_NONBLOCKING {
     return std::min(m_facts.m_largest_block,
-                    std::max(m_facts.m_smallest_block, carried - m_facts.m_fraction));
+                    std::max(m_facts.m_smallest_block, call_block - m_facts.m_fraction));
 }
 
 namespace {
 
-// Seconds as a duration, saturated at a year: a lead of 2^48 elements at a rate of one element a
-// second would pass nanoseconds' range.
-std::chrono::nanoseconds saturated(double seconds) noexcept {
+// Seconds as a duration from 0 to a year: a lead of 2^48 elements at a rate of one element a
+// second would pass nanoseconds' range, and NaN (no figure a validated contract gives) is 0.
+std::chrono::nanoseconds saturated(double seconds) noexcept ANIRA_NONBLOCKING {
     constexpr double k_year = 365.0 * 24.0 * 3600.0;
-    const double bounded = std::clamp(seconds, 0.0, k_year);
-    return std::chrono::nanoseconds(static_cast<int64_t>(bounded * 1e9));
+    if (!(seconds > 0.0)) { return std::chrono::nanoseconds{0}; }
+    return std::chrono::nanoseconds(static_cast<int64_t>(std::min(seconds, k_year) * 1e9));
 }
 
 }  // namespace
 
-std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(double waiting,
-                                                               double carried) const noexcept {
-    return saturated(after_call(waiting + m_facts.m_fraction, block_of(carried)));
+std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(double waiting, double call_block)
+    const noexcept ANIRA_NONBLOCKING {
+    return saturated(after_call(waiting + m_facts.m_fraction, block_of(call_block)));
 }
 
-std::chrono::nanoseconds ChunkDeadline::call_share_of_elements(double carried) const noexcept {
+std::chrono::nanoseconds ChunkDeadline::call_share_of_elements(double call_block) const noexcept
+    ANIRA_NONBLOCKING {
     if (!(m_facts.m_host_rate > 0.0)) { return std::chrono::nanoseconds{0}; }
-    return saturated(m_facts.m_driver_ratio * block_of(carried) / m_facts.m_host_rate);
+    return saturated(m_facts.m_driver_ratio * block_of(call_block) / m_facts.m_host_rate);
 }
 
 }  // namespace anira
