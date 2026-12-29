@@ -4,7 +4,7 @@ import { anira_tensor } from './abi/layout'
 import { AniraError } from './AniraError'
 import { createAudioNode, type AniraAudioNode, type AudioNodeOptions } from './AudioNode'
 import type { Context } from './Context'
-import type { ContractHandle } from './ContractHandle'
+import type { ContractHandle, Scheduling } from './ContractHandle'
 import type { ModelConfig } from './ModelConfig'
 import type { Pipeline } from './Pipeline'
 import {
@@ -192,6 +192,17 @@ export class InferenceHandler {
    */
   getExecution(): number {
     return this.abi.anira_handler_get_execution(this.handler)
+  }
+
+  /**
+   * The scheduling class and value the last prepare resolved from its contract
+   * (`anira_handler_get_scheduling`, as `anira::InferenceHandler::get_scheduling`):
+   * `HardContractOptions.scheduling`, or what `AUTO` resolved to (a Hard handler:
+   * `ANIRA_SCHEDULING_REALTIME`, priority 80), never `AUTO` once prepared; `AUTO` and 0, nothing
+   * resolved, while unprepared, as `getExecution` answers `ANIRA_EXECUTION_AUTO`.
+   */
+  getScheduling(): Scheduling {
+    return this.abi.anira_handler_get_scheduling(this.handler)
   }
 
   /**

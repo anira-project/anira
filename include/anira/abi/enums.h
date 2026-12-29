@@ -822,6 +822,48 @@ typedef enum anira_late_policy {
 } anira_late_policy;
 
 /**
+ * @brief A handler's scheduling class (anira_contract_set_scheduling; the contract file's
+ * "scheduling"), with its value: the order in which the inference threads take the
+ * chunks of the handlers of a process, never an OS priority. The numbers order anira's
+ * own run list only: neither reaches the kernel, and anira never interrupts a running
+ * chunk. The threads' OS priority is the context's thread policy per group
+ * (anira_context_config_set_realtime_thread_policy). Every chunk of a handler runs in
+ * its one class, on the thread group of that class.
+ */
+#ifdef __cplusplus
+typedef enum anira_scheduling : int32_t {
+#else
+typedef enum anira_scheduling {
+#endif
+    /**
+     * The default, its value 0: resolved once, at anira_handler_prepare, from the contract
+     * alone: a Hard contract to ANIRA_SCHEDULING_REALTIME at priority 80; an Async contract
+     * with a deadline (anira_contract_async_set_deadline) to ANIRA_SCHEDULING_REALTIME at
+     * priority 50, one without to ANIRA_SCHEDULING_NORMAL at nice 0. anira_contract_scheduling
+     * reads AUTO back as stored; anira_handler_get_scheduling answers the resolved pair once
+     * the handler is prepared.
+     */
+    ANIRA_SCHEDULING_AUTO = 0,
+    /**
+     * On the realtime threads, its value a priority from 1 to 99 (the range of sched(7), the
+     * higher first): the handler with the highest priority goes first; within one priority the
+     * chunk whose deadline comes first (a Hard chunk's is when the driver thread will collect
+     * it: docs/sphinx/latency.rst, "A chunk's deadline"), then the handlers in turn. Two
+     * differences from SCHED_FIFO: anira never interrupts a running chunk, and within one
+     * priority the earliest deadline goes first where the kernel serves arrival order. A Hard
+     * contract is always REALTIME.
+     */
+    ANIRA_SCHEDULING_REALTIME = 1,
+    /**
+     * On the normal threads, its value a nice value from -20 to 19: a weighted fair share as
+     * the kernel's fair class weighs nice (nice 0 weighs 1024, each step about 1.25 times
+     * less). An Async contract's only; a Hard contract refuses it (ANIRA_ERROR_CONFIG).
+     */
+    ANIRA_SCHEDULING_NORMAL = 2,
+    ANIRA_SCHEDULING_FORCE32 = 0x7fffffff
+} anira_scheduling;
+
+/**
  * @brief timeout_ms sentinel of the _wait twins: wait without limit, and for every inference in
  * flight, the call's own included (the v2 set_non_realtime behaviour).
  */

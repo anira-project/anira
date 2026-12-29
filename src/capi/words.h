@@ -261,6 +261,22 @@ inline constexpr const char* execution_word(anira_execution execution) noexcept 
     return "unnamed";
 }
 
+/// anira_scheduling, as the contract file spells it (the "policy" of "scheduling") and the
+/// prepare's record prints it (a prepared handler's is never "auto": its prepare resolved it).
+inline constexpr std::array<std::pair<const char*, anira_scheduling>, 3> k_scheduling_words{{
+    {"realtime", ANIRA_SCHEDULING_REALTIME},
+    {"normal", ANIRA_SCHEDULING_NORMAL},
+    {"auto", ANIRA_SCHEDULING_AUTO},
+}};
+
+/// The word of a scheduling class in a log line; "unnamed" for a value the enum does not name.
+inline constexpr const char* scheduling_word(anira_scheduling policy) noexcept {
+    for (const auto& [name, value] : k_scheduling_words) {
+        if (value == policy) { return name; }
+    }
+    return "unnamed";
+}
+
 /// Who moves an edge's bytes, an OR of anira_mover_flags bits, as the plan report's log lines and
 /// the messages about a dropped plan say it ("moved by the engine"); "unknown" for a bit
 /// anira_mover_flags does not name.

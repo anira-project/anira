@@ -324,6 +324,37 @@ std::string thread_groups_refusal(const anira_context_config& config);
 /// may not block (a BLOCKING there is always one the host set: the prepare logs it as Info).
 anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept;
 
+/// A handler's scheduling class and its value (anira_scheduling, anira_contract_set_scheduling):
+/// the priority under REALTIME, the nice value under NORMAL, 0 under AUTO. Eight bytes, so that a
+/// prepared handler publishes its resolved pair as one atomic word (anira_handler::m_scheduling).
+struct Scheduling {
+    anira_scheduling m_policy = ANIRA_SCHEDULING_AUTO;
+    int32_t m_value = 0;
+};
+
+/// The priority AUTO resolves a Hard handler to (D15): REALTIME 80, above an Async handler with a
+/// deadline (k_auto_async_deadline_priority), so that a host leaves room on either side.
+inline constexpr int32_t k_auto_hard_priority = 80;
+/// The priority AUTO resolves an Async handler with a deadline to: REALTIME 50 (D15).
+inline constexpr int32_t k_auto_async_deadline_priority = 50;
+
+/// Why a scheduling class and value are refused for a contract of the kind `hard` (true: a Hard
+/// contract), the rule of anira_contract_set_scheduling, shared by the C setter and the contract
+/// file's parser: the status (ANIRA_ERROR_CONFIG for NORMAL on a Hard contract, which is always
+/// REALTIME; ANIRA_ERROR_INVALID_ARGUMENT for a policy anira_scheduling does not name or a value
+/// outside the policy's range) and a message naming the value, or ANIRA_OK and an empty message.
+struct SchedulingRefusal {
+    anira_status m_status = ANIRA_OK;
+    std::string m_why;
+};
+SchedulingRefusal scheduling_refusal(bool hard, Scheduling scheduling);
+
+/// What a prepare resolves a contract's scheduling to (D15), from the contract alone: a set pair as
+/// it is; AUTO to REALTIME 80 for a Hard contract, to REALTIME 50 for an Async one with a deadline
+/// (AsyncContract::m_deadline_ms not negative) and to NORMAL 0 for one without. What the handler's
+/// snapshot holds, its prepare's Info record names and anira_handler_get_scheduling answers.
+Scheduling resolved_scheduling(const anira_contract& contract) noexcept;
+
 /// The Async half of a contract (anira_contract_async_set_deadline and
 /// anira_contract_async_set_policy, the contract file's "async" object); read back as stored.
 struct AsyncContract {
@@ -375,6 +406,11 @@ struct anira_contract {
     /// key "edge_cost"), common to both kinds; prepare drops a plan above it. The default,
     /// ANIRA_EDGE_UNKNOWN, is no limit: every edge, an unknown one included.
     anira_edge_class m_edge_cost = ANIRA_EDGE_UNKNOWN;
+    /// The handler's scheduling class and value (anira_contract_set_scheduling, the JSON key
+    /// "scheduling"), common to both kinds: AUTO and 0, the default, or a pair the rule
+    /// (scheduling_refusal) admits for the kind. The handler's snapshot holds it resolved
+    /// (resolved_scheduling), which anira_handler_get_scheduling answers.
+    anira::capi::Scheduling m_scheduling;
     /// The declared host-end domain per tensor, by canonical name, common to both kinds
     /// (anira_contract_set_host_domain, the JSON key "host_domains"): the domain the ring, the
     /// model tensor, the Static store and the state buffers of the slot live in and every processor

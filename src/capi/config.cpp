@@ -284,6 +284,48 @@ anira_wait_strategy resolved_driver_wait(anira_wait_strategy wait) noexcept {
 #endif
 }
 
+SchedulingRefusal scheduling_refusal(bool hard, Scheduling scheduling) {
+    const std::string value = std::to_string(scheduling.m_value);
+    switch (scheduling.m_policy) {
+        case ANIRA_SCHEDULING_AUTO:
+            if (scheduling.m_value == 0) { return {}; }
+            return {.m_status = ANIRA_ERROR_INVALID_ARGUMENT,
+                    .m_why = "scheduling auto takes the value 0, got " + value};
+        case ANIRA_SCHEDULING_REALTIME:
+            if (scheduling.m_value >= 1 && scheduling.m_value <= 99) { return {}; }
+            return {.m_status = ANIRA_ERROR_INVALID_ARGUMENT,
+                    .m_why = "scheduling realtime takes a priority from 1 to 99, got " + value};
+        case ANIRA_SCHEDULING_NORMAL:
+            // A Hard handler is always REALTIME (D15): every chunk of a handler runs in one class,
+            // and Hard's in the realtime threads' order.
+            if (hard) {
+                return {.m_status = ANIRA_ERROR_CONFIG,
+                        .m_why =
+                            "scheduling normal is refused for a Hard contract: a Hard handler "
+                            "is always realtime (ANIRA_SCHEDULING_REALTIME, priority 1 to 99)"};
+            }
+            if (scheduling.m_value >= -20 && scheduling.m_value <= 19) { return {}; }
+            return {.m_status = ANIRA_ERROR_INVALID_ARGUMENT,
+                    .m_why = "scheduling normal takes a nice value from -20 to 19, got " + value};
+        case ANIRA_SCHEDULING_FORCE32: break;
+    }
+    return {.m_status = ANIRA_ERROR_INVALID_ARGUMENT,
+            .m_why = "scheduling " + std::to_string(static_cast<int64_t>(scheduling.m_policy)) +
+                     " is no anira_scheduling value"};
+}
+
+Scheduling resolved_scheduling(const anira_contract& contract) noexcept {
+    if (contract.m_scheduling.m_policy != ANIRA_SCHEDULING_AUTO) { return contract.m_scheduling; }
+    if (contract.is_hard()) {
+        return {.m_policy = ANIRA_SCHEDULING_REALTIME, .m_value = k_auto_hard_priority};
+    }
+    const AsyncContract* async_part = contract.asynchronous();
+    if (async_part != nullptr && async_part->m_deadline_ms >= 0.0) {
+        return {.m_policy = ANIRA_SCHEDULING_REALTIME, .m_value = k_auto_async_deadline_priority};
+    }
+    return {.m_policy = ANIRA_SCHEDULING_NORMAL, .m_value = 0};
+}
+
 }  // namespace anira::capi
 
 // ==== registry ==============================================================================
@@ -662,6 +704,24 @@ anira_status ANIRA_CALL anira_contract_set_edge_cost(anira_contract* contract,
         return ANIRA_ERROR_INVALID_ARGUMENT;
     }
     contract->m_edge_cost = worst_allowed;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+// Common to both kinds, like the edge cost; the kind decides whether NORMAL is legal.
+anira_status ANIRA_CALL anira_contract_set_scheduling(anira_contract* contract,
+                                                      anira_scheduling policy,
+                                                      int32_t value) ANIRA_NOEXCEPT try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    const anira::capi::Scheduling scheduling{.m_policy = policy, .m_value = value};
+    // No anira_error to fill: the message reaches the boundary trace only.
+    const anira::capi::SchedulingRefusal refusal =
+        anira::capi::scheduling_refusal(contract->is_hard(), scheduling);
+    ANIRA_CAPI_REQUIRE(refusal.m_status == ANIRA_OK,
+                       nullptr,
+                       refusal.m_status,
+                       "contract: %s",
+                       refusal.m_why.c_str());
+    contract->m_scheduling = scheduling;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
@@ -1811,6 +1871,17 @@ anira_edge_class ANIRA_CALL anira_contract_edge_cost(const anira_contract* contr
     ANIRA_NOEXCEPT {
     return contract == nullptr ? ANIRA_EDGE_UNKNOWN : contract->m_edge_cost;
 }
+
+anira_status ANIRA_CALL anira_contract_scheduling(const anira_contract* contract,
+                                                  anira_scheduling* policy,
+                                                  int32_t* value) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || policy == nullptr || value == nullptr) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    *policy = contract->m_scheduling.m_policy;
+    *value = contract->m_scheduling.m_value;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
 
 // ---- context config ----
 

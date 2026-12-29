@@ -940,6 +940,23 @@ anira_execution ANIRA_CALL anira_handler_get_execution(const anira_handler* hand
     return handler->m_execution.load(std::memory_order_relaxed);
 }
 
+anira_status ANIRA_CALL anira_handler_get_scheduling(const anira_handler* handler,
+                                                     anira_scheduling* policy,
+                                                     int32_t* value)
+    ANIRA_NOEXCEPT ANIRA_NONBLOCKING {
+    if (policy == nullptr || value == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    // Nothing resolved: AUTO, as the execution's getter answers.
+    anira::capi::Scheduling scheduling;
+    if (handler != nullptr && handler->m_prepared.load(std::memory_order_acquire)) {
+        // The handler's own word, stored by prepare from its resolved snapshot, as the
+        // execution's: the class and its value never tear.
+        scheduling = handler->m_scheduling.load(std::memory_order_relaxed);
+    }
+    *policy = scheduling.m_policy;
+    *value = scheduling.m_value;
+    return ANIRA_OK;
+}
+
 // ==== latencies, the ring state, reset, rt_error =============================================
 // The latency accessors are not Hard entries: nothing is recorded. They load the handler's own
 // figures, which prepare stores at every sizing of the session (publish_latencies), and never
