@@ -184,7 +184,7 @@ public:
     /// Whether the processor fills a phase that sees a chunk after its pre_process
     /// (before_inference, after_inference, post_process): what such a phase keeps of one chunk
     /// (an overlap buffer, a filter's history) reaches the next, so every chunk of its session
-    /// runs (InferenceManager::pass_over_undeliverable).
+    /// runs (InferenceManager::mark_undeliverable).
     bool fills_a_phase_after_pre_process() const noexcept {
         return m_fills_before || m_fills_after || m_fills_post;
     }

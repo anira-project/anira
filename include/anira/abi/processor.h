@@ -96,21 +96,24 @@
  * delivers zeros at its stream position (a failed pre_process is not submitted to an engine; a
  * failed before_inference or after_inference skips the rest and zeroes the model outputs; after
  * a failed post_process anira tops every Streamed output ring up to the chunk's hop with zeros,
- * because a ring cannot take a push back). The real-time promise is the descriptor's
- * realtime_phases, per phase, not an attribute of the callback type: the bit of a phase
- * (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of pre_process, post_process, before_inference,
- * after_inference or reset) says that phase allocates nothing, locks nothing and blocks on
- * nothing. anira_handler_prepare checks the promise against the placement: every filled phase
- * the contract runs on the driver thread must carry its bit, else ANIRA_ERROR_CONFIG naming the
- * phase. Under a Hard contract those are pre_process, post_process and reset, and under inline
- * execution (ANIRA_EXECUTION_INLINE) before_inference and after_inference too; under an Async
- * contract none. A promised phase that is not filled is no error. anira's own side is real-time
- * whatever the bits say: the ring accessors, the eight context accessors and the two default
- * bodies are ANIRA_NONBLOCKING, so a real-time processor body is composed of nonblocking calls,
- * and an author who wants the compiler's check declares the callback [[clang::nonblocking]]
- * (ANIRA_NONBLOCKING) themselves. In this pre-release the contract is Hard, so ticket is
- * ANIRA_TICKET_INVALID. variant is the variant of the chunk's plan: its index in the inference
- * stage's list.
+ * because a ring cannot take a push back). In a stateless session whose processor fills
+ * pre_process alone, a chunk whose block a call already missed may complete as zeros without
+ * its inference (it is passed over, since no call can deliver its samples); a processor that
+ * fills before_inference, after_inference or post_process exempts its session, so those phases
+ * see every chunk run. The real-time promise is the descriptor's realtime_phases, per phase,
+ * not an attribute of the callback type: the bit of a phase (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of
+ * pre_process, post_process, before_inference, after_inference or reset) says that phase
+ * allocates nothing, locks nothing and blocks on nothing. anira_handler_prepare checks the
+ * promise against the placement: every filled phase the contract runs on the driver thread must
+ * carry its bit, else ANIRA_ERROR_CONFIG naming the phase. Under a Hard contract those are
+ * pre_process, post_process and reset, and under inline execution (ANIRA_EXECUTION_INLINE)
+ * before_inference and after_inference too; under an Async contract none. A promised phase that
+ * is not filled is no error. anira's own side is real-time whatever the bits say: the ring
+ * accessors, the eight context accessors and the two default bodies are ANIRA_NONBLOCKING, so a
+ * real-time processor body is composed of nonblocking calls, and an author who wants the
+ * compiler's check declares the callback [[clang::nonblocking]] (ANIRA_NONBLOCKING) themselves.
+ * In this pre-release the contract is Hard, so ticket is ANIRA_TICKET_INVALID. variant is the
+ * variant of the chunk's plan: its index in the inference stage's list.
  */
 
 #include <stddef.h>
@@ -532,10 +535,9 @@ ANIRA_API anira_status ANIRA_CALL anira_processor_input_tensor(const anira_proce
  * is fed), and in ANIRA_PHASE_POST_PROCESS for a Streamed and a Static output (a State
  * output was captured ahead of post_process and has no host end). Asking in pre_process
  * or before_inference, or for a State output in post_process, is the processor's bug. A
- * chunk that completed without an inference (dropped, failed, or passed over because its
- * block was already missed, which only a session whose processor fills no phase after
- * pre_process sees) reads as zeros. The descriptor is built by this call and is not kept
- * across calls, as for anira_processor_input_tensor.
+ * chunk that completed without an inference (dropped, failed) reads as zeros. The
+ * descriptor is built by this call and is not kept across calls, as for
+ * anira_processor_input_tensor.
  * @param ctx The context the phase callback received.
  * @param slot The tensor's position in the model config's output list, below num_outputs.
  * @param out The caller's record, filled with a borrowed descriptor (release NULL); an all-zero

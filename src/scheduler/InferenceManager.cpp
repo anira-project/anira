@@ -1003,11 +1003,11 @@ size_t* InferenceManager::process_output(const anira_tensor* outputs,
         }
         num_samples[i] = 0;  // Set num_samples to 0 if not enough samples are available
     }
-    pass_over_undeliverable();
+    mark_undeliverable();
     return num_samples;  // Return the updated num_samples
 }
 
-void InferenceManager::pass_over_undeliverable() {
+void InferenceManager::mark_undeliverable() {
     // A stateless session under worker execution alone: a stateful session runs every chunk, in
     // order, since its state carries from one to the next, and the chunks of a session on the
     // driver thread are the call's own (an inference thread's offer is the call's, and the call

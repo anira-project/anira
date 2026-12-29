@@ -461,15 +461,16 @@ public:
         bool m_state_alias = false;
         // Whether no call can deliver the chunk's samples any more: a call missed the block they
         // stand for, and the stream's catch-up discards each of them as it arrives
-        // (InferenceManager::pass_over_undeliverable, on the driver thread, for a stateless
-        // session under worker execution alone). An inference thread that takes the chunk after
-        // the store passes it over: zeros, unrun, its hop dropped (InferenceThread::run_taken);
-        // one that took it before runs it, and the catch-up discards its result as before.
+        // (InferenceManager::mark_undeliverable, on the driver thread, for the sessions it names).
+        // An inference thread that takes the chunk after the store passes it over: zeros, unrun,
+        // nothing recorded beyond the miss (InferenceThread::run_taken); one that took it before
+        // runs it, and the catch-up discards its result as before.
         // Core::pre_process clears it ahead of the chunk's push, which carries the clear to the
         // thread that pops the chunk.
         std::atomic<bool> m_undeliverable{false};
         // Whether the chunk completed as zeros: dropped (SessionElement::complete_with_zeros:
-        // a full ring, a failed pre_process, a stale or wrapped chunk) or failed on the
+        // a full ring, a failed pre_process, a stale or wrapped chunk), passed over (its block
+        // already missed, m_undeliverable) or failed on the
         // inference thread (a throw, a failed before_inference or after_inference), its output
         // buffers zeroed. Core::pre_process resets it. The processor runner reads it in
         // post_process: such a chunk does not overwrite the handler's Static output store.
@@ -977,8 +978,9 @@ public:
 
     /** @brief Complete a task without running inference: zero its output tensors and signal
      * completion. Used when a chunk is dropped (its ring had no room, its session is being
-     * released, a reset made it stale), so the dropped inference still yields (silent) output at
-     * its correct stream position and the struct is freed normally.
+     * released, a reset made it stale) or passed over (ThreadSafeStruct::m_undeliverable: its
+     * block already missed), so the chunk still yields (silent) output at its correct stream
+     * position and the struct is freed normally.
      * The chunk stops counting on its plan slot ahead of the signal
      * (ThreadSafeStruct::leave_slot), unless an inference thread's job took the slot off it
      * before (a session momentarily uninitialized, the last resort): that job gives the count

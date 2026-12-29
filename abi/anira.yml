@@ -3852,7 +3852,7 @@ headers:
       delivers zeros at its stream position (a failed pre_process is not submitted to an
       engine; a failed before_inference or after_inference skips the rest and zeroes the
       model outputs; after a failed post_process anira tops every Streamed output ring up to
-      the chunk's hop with zeros, because a ring cannot take a push back).
+      the chunk's hop with zeros, because a ring cannot take a push back). In a stateless session whose processor fills pre_process alone, a chunk whose block a call already missed may complete as zeros without its inference (it is passed over, since no call can deliver its samples); a processor that fills before_inference, after_inference or post_process exempts its session, so those phases see every chunk run.
 
       The real-time promise is the descriptor's realtime_phases, per phase, not an attribute of
       the callback type: the bit of a phase (ANIRA_PHASE_BIT(ANIRA_PHASE_*) of pre_process,
@@ -4132,7 +4132,7 @@ headers:
         nonblocking: true
         status: promised
         since: "0.2"
-        doc: "Fills out with the model end of an output slot: the tensor the engine wrote, in the spec's shape, memory owned by anira in the slot's host domain. Available in ANIRA_PHASE_AFTER_INFERENCE for a tensor of every role, State included (there a State output is not yet captured: what the processor leaves in it is what the next inference is fed), and in ANIRA_PHASE_POST_PROCESS for a Streamed and a Static output (a State output was captured ahead of post_process and has no host end). Asking in pre_process or before_inference, or for a State output in post_process, is the processor's bug. A chunk that completed without an inference (dropped, failed, or passed over because its block was already missed, which only a session whose processor fills no phase after pre_process sees) reads as zeros. The descriptor is built by this call and is not kept across calls, as for anira_processor_input_tensor."
+        doc: "Fills out with the model end of an output slot: the tensor the engine wrote, in the spec's shape, memory owned by anira in the slot's host domain. Available in ANIRA_PHASE_AFTER_INFERENCE for a tensor of every role, State included (there a State output is not yet captured: what the processor leaves in it is what the next inference is fed), and in ANIRA_PHASE_POST_PROCESS for a Streamed and a Static output (a State output was captured ahead of post_process and has no host end). Asking in pre_process or before_inference, or for a State output in post_process, is the processor's bug. A chunk that completed without an inference (dropped, failed) reads as zeros. The descriptor is built by this call and is not kept across calls, as for anira_processor_input_tensor."
         return_doc: "ANIRA_OK; ANIRA_ERROR_INVALID_STATE, recorded, in a phase that does not expose the model's outputs (pre_process, before_inference, reset) and for a State output in post_process; ANIRA_ERROR_INVALID_ARGUMENT under the refusals of anira_processor_input_tensor, against num_outputs."
       - kind: function
         name: anira_processor_engine

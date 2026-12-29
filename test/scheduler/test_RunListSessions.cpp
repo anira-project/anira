@@ -141,33 +141,6 @@ anira_status process_block(anira_handler* handler, size_t block) {
     return anira_handler_process(handler, &io, 0, &io, 0, &delivered);
 }
 
-/// A thread of the host's own (the context has no threads of its own) that the test steps by hand:
-/// runs every chunk the run list lets it start, on the calling thread, and returns how many it ran.
-struct HostThread {
-    explicit HostThread(const anira_test::Context& context) {
-        anira_error err = ANIRA_ERROR_INIT;
-        EXPECT_EQ(anira_inference_thread_create(context.m_context,
-                                                ANIRA_THREAD_REALTIME,
-                                                &m_thread,
-                                                &err),
-                  ANIRA_OK)
-            << err.message;
-    }
-    ~HostThread() { anira_inference_thread_destroy(m_thread); }
-    HostThread(const HostThread&) = delete;
-    HostThread& operator=(const HostThread&) = delete;
-    HostThread(HostThread&&) = delete;
-    HostThread& operator=(HostThread&&) = delete;
-
-    size_t run_all() const {
-        size_t ran = 0;
-        while (anira_inference_thread_execute(m_thread) != 0U) { ++ran; }
-        return ran;
-    }
-
-    anira_inference_thread* m_thread = nullptr;
-};
-
 /// A gate engine that counts the inferences inside its process at once.
 class InsideGate : public anira_test::GateEngine {
 public:
@@ -331,8 +304,8 @@ TEST(RunListSessions, AStatelessSessionFillsItsWholePoolWithoutADrop) {
         }
         EXPECT_EQ(engine.m_calls.load(), 0) << "nothing consumes before the host's thread runs";
         const anira::RtLatch& passed_over = anira::detail::rt_site(anira::RtSite::ChunkPassedOver);
-        const HostThread host(context);
-        EXPECT_EQ(host.run_all(), static_cast<size_t>(calls) * hops_per_call)
+        const anira_test::HostThread host(context);
+        EXPECT_EQ(host.take_all(), static_cast<size_t>(calls) * hops_per_call)
             << "a chunk was dropped instead of pushed (pool " << pool << ")";
         const auto skipped = static_cast<int>(passed_over.m_latched.load() != 0) +
                              static_cast<int>(passed_over.m_suppressed.load());
@@ -621,7 +594,7 @@ TEST(RunListSessions, AnOverloadedSetOfEqualSessionsKeepsSomeOnTime) {
     for (anira_test::Handler* handler : sessions) {
         ASSERT_EQ(handler->prepare(contract_at(64, 0.5)), ANIRA_OK) << handler->m_err.message;
     }
-    const HostThread host(context);
+    const anira_test::HostThread host(context);
     std::array<int, k_periods> on_time{};
     for (size_t period = 0; period < k_periods; ++period) {
         for (anira_test::Handler* handler : sessions) {

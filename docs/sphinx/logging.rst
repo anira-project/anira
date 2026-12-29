@@ -135,11 +135,11 @@ Two statuses reach ``rt_error`` from elsewhere, each logged by its own latched r
 as a violation: ``ANIRA_ERROR_ENGINE`` from the inference thread (a failed inference, whose output is
 zeros), and ``ANIRA_ERROR_CAPACITY`` from the scheduler, for a hop it drops because every inference
 slot is busy (the entry still returns its own status, the hop is filled under the miss policy at its
-position, and the site "no free inference slot" logs one Warning per prepare). An inference
-passed over because its block was already missed (:doc:`latency`) records nothing on ``rt_error``,
-since the miss was reported already; the site "inference passed over" logs one Warning per prepare.
-The same status
+position, and the site "no free inference slot" logs one Warning per prepare). The same status
 *returned* by an entry (no free ticket slot, a full ring) is back-pressure: the return value only.
+An inference passed over because its block was already missed (:doc:`latency`) records nothing on
+``rt_error``, since the miss was reported already; the site "inference passed over (its block already missed)" logs one Warning per
+prepare.
 ``ANIRA_ERROR_CONCURRENT_CALL`` depends on who returns it: a driver-thread entry that overlapped
 another one (two threads drive one handler) records it and logs it as a violation, like every other
 refusal; a selection entry that met another one inside the handler (``set_plan``, ``set_variant``,
@@ -157,7 +157,8 @@ condition) without re-arming anything, and the re-arm (``prepare`` and ``reset``
 ``prepare`` for the operational sites) logs the final count; the summary runs on the drain thread, or
 in ``anira_drain_log`` under ``ANIRA_LOG_DRAIN_MANUAL`` and on WebAssembly. The same latch, per site,
 covers the operational conditions that would otherwise fire on every block: missing samples, an output
-stream nobody pops, an engine without a model, an inference dropped for a full ring, a host tensor
+stream nobody pops, an engine without a model, an inference dropped for a full ring, an inference
+passed over (its block already missed), a host tensor
 whose dtype is not its slot's (the input is not pushed, the output is zero-filled and reports 0), a
 failed inference. A failed inference (an engine exception, or an engine call that returns a
 failure) zero-fills its output, never the previous job's data, sets ``ANIRA_ERROR_ENGINE`` and is one

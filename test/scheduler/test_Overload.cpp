@@ -5,7 +5,6 @@
 #include <anira/abi/processor.h>
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
-#include <anira/abi/thread.h>
 
 #include <algorithm>
 #include <anira/anira.hpp>
@@ -16,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -173,9 +173,13 @@ Recording record(const Case& c) {
         if (session == nullptr) { return result; }
         std::vector<float> buffer(c.m_host_block_max);
         int64_t pushed = 0;
+        int64_t pushed_at_spike = 0;
         for (size_t k = 0; k < c.m_calls; ++k) {
             const uint32_t block = c.m_blocks[k % c.m_blocks.size()];
-            if (k == c.m_spike_start) { engine.m_open.store(false); }
+            if (k == c.m_spike_start) {
+                engine.m_open.store(false);
+                pushed_at_spike = pushed;
+            }
             for (uint32_t i = 0; i < block; ++i) { buffer[i] = static_cast<float>(pushed + i); }
             const std::array<float*, 1> channels{buffer.data()};
             const anira_tensor io = anira_test::planar_f32(channels.data(), 1, block);
@@ -184,15 +188,18 @@ Recording record(const Case& c) {
             call.m_out.assign(buffer.begin(), buffer.begin() + block);
             result.m_calls.push_back(std::move(call));
             pushed += block;
-            // In the spike, the threads take the chunks they can before the next call: every
-            // one is inside the gate, or no chunk waits for them. The next call's miss then
-            // marks chunks no thread can pass over before the spike ends, so the spike fills the
-            // pool and drops hops whenever the threads took the spike's first chunks.
+            // In the spike, the threads take the chunks they can before the next call: as many
+            // are inside the gate as there are threads to take them (two, one at a time for a
+            // stateful model) or chunks formed since the spike began. m_inside counts a chunk
+            // only once its thread is past the pass-over check, so the next call's miss marks
+            // chunks no thread can pass over before the spike ends, and the spike fills the pool
+            // and drops hops.
             if (!engine.m_open.load()) {
-                // Two threads take chunks, one at a time for a stateful model.
-                const int takers = c.m_stateful ? 1 : 2;
+                const int64_t formed = (pushed / c.m_hop) - (pushed_at_spike / c.m_hop);
+                const auto takers =
+                    static_cast<int>(std::min<int64_t>(c.m_stateful ? 1 : 2, formed));
                 const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-                while (engine.m_inside.load() < takers && !session->m_actor.empty() &&
+                while (engine.m_inside.load() < takers &&
                        std::chrono::steady_clock::now() < until) {
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                 }
@@ -410,31 +417,6 @@ TEST(Overload, AStatefulModelRunsItsWindowsInOrderAcrossADrop) {
 
 namespace {
 
-/// A thread of the host's own on a context without threads: runs what the run list lets it start.
-struct PumpThread {
-    explicit PumpThread(const anira_test::Context& context) {
-        anira_error err = ANIRA_ERROR_INIT;
-        EXPECT_EQ(anira_inference_thread_create(context.m_context,
-                                                ANIRA_THREAD_REALTIME,
-                                                &m_thread,
-                                                &err),
-                  ANIRA_OK)
-            << err.message;
-    }
-    ~PumpThread() { anira_inference_thread_destroy(m_thread); }
-    PumpThread(const PumpThread&) = delete;
-    PumpThread& operator=(const PumpThread&) = delete;
-    PumpThread(PumpThread&&) = delete;
-    PumpThread& operator=(PumpThread&&) = delete;
-
-    /// Takes every chunk the run list lets it start (runs it, or passes it over).
-    void run_all() const {
-        while (anira_inference_thread_execute(m_thread) != 0U) {}
-    }
-
-    anira_inference_thread* m_thread = nullptr;
-};
-
 /// The model of the pass-over cases: one mono stream of `hop` on either side, stateful when asked,
 /// with a Static output beside it when asked.
 anira::ModelConfig pass_over_model(int64_t hop, bool stateful, bool static_output) {
@@ -478,8 +460,16 @@ struct PassOverCase {
     size_t m_held = 3;
     bool m_stateful = false;
     bool m_static_output = false;
-    bool m_post_processor = false;  ///< a processor that fills post_process (the default body)
+    /// The one phase a processor of the session fills, none when empty.
+    std::optional<anira_phase> m_processor_phase{};
 };
+
+/// A pre_process of the processor's own: the default body (one hop per Streamed input).
+anira_status ANIRA_CALL own_pre_process(const anira_processor_ctx* ctx,
+                                        void* /*prepared*/,
+                                        void* /*user_data*/) {
+    return anira_processor_default_pre_process(ctx);
+}
 
 /// A post_process of the processor's own: the default body (one hop per Streamed output), the
 /// shape of a processor that keeps something of each chunk (an overlap buffer, a filter's history).
@@ -487,6 +477,27 @@ anira_status ANIRA_CALL own_post_process(const anira_processor_ctx* ctx,
                                          void* /*prepared*/,
                                          void* /*user_data*/) {
     return anira_processor_default_post_process(ctx);
+}
+
+/// An inference hook of the processor's own that does nothing.
+anira_status ANIRA_CALL own_hook(const anira_processor_ctx* /*ctx*/,
+                                 void* /*prepared*/,
+                                 void* /*user_data*/) {
+    return ANIRA_OK;
+}
+
+/// A processor that fills `phase` alone, with the bodies above.
+anira_processor_desc processor_filling(anira_phase phase) {
+    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+    switch (phase) {
+        case ANIRA_PHASE_PRE_PROCESS: processor.pre_process = &own_pre_process; break;
+        case ANIRA_PHASE_POST_PROCESS: processor.post_process = &own_post_process; break;
+        case ANIRA_PHASE_BEFORE_INFERENCE: processor.before_inference = &own_hook; break;
+        case ANIRA_PHASE_AFTER_INFERENCE: processor.after_inference = &own_hook; break;
+        default: ADD_FAILURE() << "no processor phase " << phase; break;
+    }
+    processor.realtime_phases = ANIRA_PHASE_BIT(phase);
+    return processor;
 }
 
 /// What the host and the test saw of a case.
@@ -503,12 +514,11 @@ PassOverRun run_pass_over(const PassOverCase& c) {
     PassOverRun run;
     DoublingGate engine;
     const anira_test::Context context(0);
-    anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
-    processor.post_process = &own_post_process;
-    processor.realtime_phases = ANIRA_PHASE_BIT(ANIRA_PHASE_POST_PROCESS);
+    const anira_processor_desc processor =
+        processor_filling(c.m_processor_phase.value_or(ANIRA_PHASE_PRE_PROCESS));
     const std::span<const anira_processor_desc> processors =
-        c.m_post_processor ? std::span<const anira_processor_desc>(&processor, 1)
-                           : std::span<const anira_processor_desc>{};
+        c.m_processor_phase.has_value() ? std::span<const anira_processor_desc>(&processor, 1)
+                                        : std::span<const anira_processor_desc>{};
     anira_test::Handler handler(context,
                                 pass_over_model(c.m_hop, c.m_stateful, c.m_static_output),
                                 {},
@@ -526,7 +536,7 @@ PassOverRun run_pass_over(const PassOverCase& c) {
     run.m_latency = static_cast<int64_t>(anira_handler_get_latency(h, 0));
     const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(h);
     if (session == nullptr) { return run; }
-    const PumpThread pump(context);
+    const anira_test::HostThread host(context);
     int64_t pushed = 0;
     size_t misses = 0;
     for (size_t k = 0; k < c.m_held; ++k) {
@@ -541,11 +551,11 @@ PassOverRun run_pass_over(const PassOverCase& c) {
             run.m_misses_until_first_mark = misses;
         }
     }
-    pump.run_all();
+    static_cast<void>(host.take_all());
     for (size_t k = 0; k < 12; ++k) {
         run.m_calls.push_back(call_block(h, c.m_block, pushed));
         pushed += c.m_block;
-        pump.run_all();
+        static_cast<void>(host.take_all());
     }
     run.m_rt_error = anira_handler_rt_error(h);
     run.m_positions = engine.positions();
@@ -627,14 +637,24 @@ TEST(Overload, ASessionWithAStaticOutputPassesNothingOver) {
         << "the missed block's window ran";
 }
 
-// A session whose processor fills post_process (or before_inference, after_inference) may carry
-// what it saw of a chunk into the next one: none of its chunks is ever passed over, and the host
-// sees its misses as before.
-TEST(Overload, ASessionWhoseProcessorSeesItsChunksPassesNothingOver) {
-    const PassOverRun run = run_pass_over(PassOverCase{.m_post_processor = true});
-    ASSERT_FALSE(run.m_marks_after_first_miss.empty()) << "no call missed";
-    EXPECT_EQ(run.m_misses_until_first_mark, 0U) << "a chunk was marked";
-    EXPECT_TRUE(std::ranges::find(run.m_positions, 0) != run.m_positions.end())
-        << "the missed block's window ran";
-    expect_the_misses_as_before(run);
+// A session whose processor fills a phase after pre_process (before_inference, after_inference,
+// post_process) may carry what it saw of a chunk into the next one: none of its chunks is ever
+// passed over, and the host sees its misses as before. A processor that fills pre_process alone
+// saw the chunk as it formed, before any mark: its session passes the chunk over.
+TEST(Overload, ASessionWhoseProcessorFillsAPhaseAfterPreProcessPassesNothingOver) {
+    for (const anira_phase phase :
+         {ANIRA_PHASE_BEFORE_INFERENCE, ANIRA_PHASE_AFTER_INFERENCE, ANIRA_PHASE_POST_PROCESS}) {
+        const PassOverRun run = run_pass_over(PassOverCase{.m_processor_phase = phase});
+        ASSERT_FALSE(run.m_marks_after_first_miss.empty()) << "phase " << phase << ": no miss";
+        EXPECT_EQ(run.m_misses_until_first_mark, 0U) << "phase " << phase << ": a chunk marked";
+        EXPECT_TRUE(std::ranges::find(run.m_positions, 0) != run.m_positions.end())
+            << "phase " << phase << ": the missed block's window did not run";
+        expect_the_misses_as_before(run);
+    }
+    const PassOverRun pre =
+        run_pass_over(PassOverCase{.m_processor_phase = ANIRA_PHASE_PRE_PROCESS});
+    EXPECT_EQ(pre.m_misses_until_first_mark, 1U) << "pre_process alone: the first miss marked none";
+    EXPECT_FALSE(std::ranges::find(pre.m_positions, 0) != pre.m_positions.end())
+        << "pre_process alone: the missed block's window ran";
+    expect_the_misses_as_before(pre);
 }

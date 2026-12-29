@@ -150,8 +150,9 @@ chunk is due first (:ref:`latency-deadline`), then the sessions in turn; a sessi
 start in the order it formed them. So under overload a higher-priority handler goes first, and a
 hop-64 session's chunks that are due first are taken before a hop-4096 session's chunk even if
 that one was pushed earlier. anira never interrupts a running chunk. A chunk whose block its call
-already missed, of a stateless session whose outputs all stream and whose processor fills no
-phase after ``pre_process``, is passed over when a thread takes it: it completes as zeros without running, since the catch-up discards its samples anyway
+already missed, of a stateless session under worker execution whose outputs all stream and whose
+processor fills no phase after ``pre_process``, is passed over when a thread takes it: it
+completes as zeros without running, since the catch-up discards its samples anyway
 (:doc:`latency`, *When the inference does not keep up*).
 
 A stateless model runs on the *instances* of its loaded model, one inference at a time on each,

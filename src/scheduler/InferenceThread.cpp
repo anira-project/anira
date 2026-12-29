@@ -629,7 +629,7 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
         // ANIRA_MISSED and the miss policy's fill; the handler's rt_error stays as a missed block
         // leaves it, and the site logs one Warning per prepare and counts the rest. Only a
         // stateless worker session's chunk is ever marked, never an offer
-        // (InferenceManager::pass_over_undeliverable).
+        // (InferenceManager::mark_undeliverable).
         if (!stale && chunk.m_undeliverable.load(std::memory_order::acquire)) {
             ANIRA_LOG_RT_WARNING_ONCE(RtSite::ChunkPassedOver,
                                       log_group::k_scheduler,

@@ -1003,7 +1003,7 @@ private:
      * output reaches the host from every chunk collected, and such a processor may carry a chunk
      * into the next. The driver thread's; reads no clock, allocates nothing, takes no lock.
      */
-    void pass_over_undeliverable();
+    void mark_undeliverable();
 
     /// DroppedHops: consumes the hop every Streamed send ring holds at its read
     /// position and keeps its fill under the miss policy (ZEROS keeps none).
@@ -1086,7 +1086,7 @@ private:
     /// contract, so it has one; it lives as long as m_session.
     HardStream& m_stream;
 
-    /// Per streamed output, the samples ahead of the chunk pass_over_undeliverable() looks at:
+    /// Per streamed output, the samples ahead of the chunk mark_undeliverable() looks at:
     /// sized by prepare(), so that the driver thread's look allocates nothing.
     std::vector<size_t> m_undeliverable_ahead;
     std::vector<size_t> m_missing_samples;  ///< Track missing samples for latency compensation and
