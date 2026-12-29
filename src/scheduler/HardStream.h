@@ -173,57 +173,48 @@ public:
      * The reference stream's own count, so that a slot the host feeds at another rate or on
      * another call moves nothing: an input reference's send ring (its first channel; every channel
      * of a slot moves by the same count), a generator's demand no chunk covers yet
-     * (m_pending_pull_samples), each one figure. An input-driven stream whose reference is an
-     * output has no ring of its own: the range its Streamed inputs' send rings allow
-     * (inputs_anchor_range(), their first channels, held counts). No allocation, no lock: the
-     * driver thread's, as ready_anchor_elements().
+     * (m_pending_pull_samples), each within the fraction of an element a position on a fractional
+     * grid may hold either way (ChunkDeadline::floor_shortfall). An input-driven stream whose
+     * reference is an output has no ring of its own: the range its Streamed inputs' send rings
+     * allow (inputs_anchor_range(), their first channels). No allocation, no lock: the driver
+     * thread's, as ready_anchor_elements().
      *
      * @return The anchor elements, {0, 0} without a Streamed input
      */
     ElementRange waiting_anchor_elements() const;
 
-    /// What a count of an input stands for (input_anchor_range()).
-    enum class InputCount : uint8_t {
-        Held,     ///< What its send ring holds: a floored position less whole windows
-        Carried,  ///< What one call carries: the difference of two floored positions
-    };
-
     /**
      * @brief `elements` of input `slot` as the anchor elements they allow, at the smallest legal
      * anchor hop
      *
-     * In the latency's model of the host (every Streamed input at the call's position, each
-     * count the floor of that position's: docs/sphinx/latency.rst), a count shows the position
-     * up to ChunkDeadline::unseen_through() short: @f$x = @f$ elements * anchor hop / the slot's
-     * hop at it (SessionElement::input_hop_at), and the position @f$[x, x + u]@f$ for a held
-     * count, @f$[x - u, x + u]@f$ for a carried one. @f$u = 0@f$ where the lattice's positions
+     * @f$x = @f$ elements * anchor hop / the slot's hop at it (SessionElement::input_hop_at),
+     * within ChunkDeadline::floor_shortfall() either way: one figure where the lattice's positions
      * are whole elements of the slot. Nothing for a slot without a ring.
      */
-    std::optional<ElementRange> input_anchor_range(size_t slot,
-                                                   double elements,
-                                                   InputCount count) const noexcept;
+    std::optional<ElementRange> input_anchor_range(size_t slot, double elements) const noexcept;
 
     /**
      * @brief The anchor elements every Streamed input's `elements_of(slot)` allows: the reading of
      * a reference stream that is an output (waiting_anchor_elements(), InferenceManager::
      * reference_block_of_call())
      *
-     * Each slot's range (input_anchor_range()), intersected over the slots: an input that moves
-     * with the anchor pins it. Where they do not meet, the host has fed some slot ahead of or
-     * behind the call's position, outside the latency's model: every position any of them allows
-     * (the least of their least, the most of their most), whose earliest is no later than any
-     * one slot's reading. {0, 0} without a Streamed input. `elements_of` is called for a slot
-     * with a ring only.
+     * Each slot's range (input_anchor_range()), intersected over the slots, as the latency's model
+     * of the host has every Streamed input at the call's position: an input whose count shows
+     * every position pins it. Where they do not meet, the host has fed some slot ahead of or
+     * behind the others, outside that model: every position any of them allows (the least of
+     * their least, the most of their most), whose earliest is no later than any one slot's
+     * reading. {0, 0} without a Streamed input. `elements_of` is called for a slot with a ring
+     * only.
      */
     template <typename ElementsOf>
-    ElementRange inputs_anchor_range(ElementsOf elements_of, InputCount count) const {
+    ElementRange inputs_anchor_range(ElementsOf elements_of) const {
         bool any = false;
         ElementRange common;
         ElementRange every;
         for (size_t slot = 0; slot < m_session.num_inputs(); ++slot) {
             if (m_session.input_hop(slot) == 0) { continue; }
             const std::optional<ElementRange> range =
-                input_anchor_range(slot, static_cast<double>(elements_of(slot)), count);
+                input_anchor_range(slot, static_cast<double>(elements_of(slot)));
             if (!range.has_value()) { continue; }
             if (!any) {
                 common = *range;

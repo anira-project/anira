@@ -66,20 +66,20 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     const ChunkDeadline fixed(ChunkDeadline::Facts{.m_lead = 65.0,
                                                    .m_smallest_block = 64.0,
                                                    .m_largest_block = 64.0,
-                                                   .m_lattice = 64.0,
+                                                   .m_lattice_numerator = 64,
                                                    .m_host_rate = k_rate});
     EXPECT_DOUBLE_EQ(fixed.after_call(64.0, 64.0), seconds(64.0));
     const ChunkDeadline two_calls(ChunkDeadline::Facts{.m_lead = 129.0,
                                                        .m_smallest_block = 64.0,
                                                        .m_largest_block = 64.0,
-                                                       .m_lattice = 64.0,
+                                                       .m_lattice_numerator = 64,
                                                        .m_host_rate = k_rate});
     EXPECT_DOUBLE_EQ(two_calls.after_call(64.0, 64.0), seconds(128.0));
     // The digest's hop-4096 session: due one block's period, 85.3 ms, after its call.
     const ChunkDeadline long_hop(ChunkDeadline::Facts{.m_lead = 4097.0,
                                                       .m_smallest_block = 4096.0,
                                                       .m_largest_block = 4096.0,
-                                                      .m_lattice = 4096.0,
+                                                      .m_lattice_numerator = 4096,
                                                       .m_host_rate = k_rate});
     EXPECT_NEAR(long_hop.after_call(4096.0, 4096.0), 0.08533, 1e-5);
 
@@ -87,7 +87,7 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     const ChunkDeadline range(ChunkDeadline::Facts{.m_lead = 200.0,
                                                    .m_smallest_block = 1.0,
                                                    .m_largest_block = 512.0,
-                                                   .m_lattice = 1.0,
+                                                   .m_lattice_numerator = 1,
                                                    .m_driver_ratio = 0.5,
                                                    .m_host_rate = k_rate});
     // The forming call needs its own window (lead 200 behind 300 waiting): its own collection, at
@@ -118,7 +118,7 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     const ChunkDeadline far(ChunkDeadline::Facts{.m_lead = 2000.0,
                                                  .m_smallest_block = 1.0,
                                                  .m_largest_block = 512.0,
-                                                 .m_lattice = 1.0,
+                                                 .m_lattice_numerator = 1,
                                                  .m_driver_ratio = 0.5,
                                                  .m_host_rate = k_rate});
     EXPECT_DOUBLE_EQ(far.after_call(1.0, 64.0), seconds(64.0 + 1487.0 + 0.5));
@@ -126,41 +126,46 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     const ChunkDeadline lattice(ChunkDeadline::Facts{.m_lead = 2000.0,
                                                      .m_smallest_block = 64.0,
                                                      .m_largest_block = 512.0,
-                                                     .m_lattice = 64.0,
+                                                     .m_lattice_numerator = 64,
                                                      .m_host_rate = k_rate});
     EXPECT_DOUBLE_EQ(lattice.after_call(1.0, 64.0), seconds(64.0 + 1536.0));
 
-    // The driver thread's whole elements: where a position may hold half an element more than the
-    // rings show, the window is taken half an element further behind and the block half an element
-    // smaller (at least the smallest, at most the largest); a call's own share likewise.
+    // The rule takes the reading as given: on a grid of half elements a ring's whole count of 4
+    // reads [3.5, 4.5] and a call's whole 2 the least 1.5 (HardStream, InferenceManager), and the
+    // rule adds nothing to either; the block is held to the grid's ends.
     const ChunkDeadline halves(ChunkDeadline::Facts{.m_lead = 10.0,
                                                     .m_smallest_block = 0.5,
                                                     .m_largest_block = 2.0,
-                                                    .m_lattice = 0.5,
-                                                    .m_fraction = 0.5,
+                                                    .m_lattice_numerator = 1,
+                                                    .m_lattice_denominator = 2,
                                                     .m_driver_ratio = 1.0,
                                                     .m_host_rate = k_rate});
     EXPECT_EQ(halves.after_call_of_elements(ElementRange::exactly(4.0), 2.0),
+              as_stamp(halves.after_call(4.0, 2.0)));
+    EXPECT_EQ(halves.after_call_of_elements(ElementRange{.m_least = 3.5, .m_most = 4.5}, 1.5),
               as_stamp(halves.after_call(4.5, 1.5)));
     EXPECT_EQ(halves.after_call_of_elements(ElementRange::exactly(4.0), 0.0),
-              as_stamp(halves.after_call(4.5, 0.5)));
+              as_stamp(halves.after_call(4.0, 0.5)));
     EXPECT_EQ(halves.after_call_of_elements(ElementRange::exactly(4.0), 9.0),
-              as_stamp(halves.after_call(4.5, 2.0)));
+              as_stamp(halves.after_call(4.0, 2.0)));
     // Gap 5.5 after a block of 1.5 leaves no room in a period of 2: the next one.
     EXPECT_DOUBLE_EQ(halves.after_call(4.5, 1.5), seconds(1.5 + 3.5 + 0.5));
-    EXPECT_EQ(halves.call_share_of_elements(2.0), stamp_of(1.5));
-    // The fraction can straddle the lead as well: 9 whole elements waiting may be 9.5, either side
-    // of a lead of 9.25. The forming call's own collection at the most is a block of 1.5; a later
-    // call of its period may need the window at once, the smallest block of 0.5: the earliest.
+    EXPECT_EQ(halves.call_share_of_elements(1.5), stamp_of(1.5));
+    EXPECT_EQ(halves.call_share_of_elements(0.0), stamp_of(0.5));
+    // The fraction can straddle the lead as well: 9 whole elements waiting read [8.5, 9.5], either
+    // side of a lead of 9.25. The forming call's own collection at the most is a block of 1.5; a
+    // later call of its period may need the window at once, the smallest block of 0.5: the
+    // earliest.
     const ChunkDeadline straddled(ChunkDeadline::Facts{.m_lead = 9.25,
                                                        .m_smallest_block = 0.5,
                                                        .m_largest_block = 2.0,
-                                                       .m_lattice = 0.5,
-                                                       .m_fraction = 0.5,
+                                                       .m_lattice_numerator = 1,
+                                                       .m_lattice_denominator = 2,
                                                        .m_driver_ratio = 1.0,
                                                        .m_host_rate = k_rate});
     EXPECT_DOUBLE_EQ(straddled.after_call(9.5, 1.5), seconds(1.5));
-    EXPECT_EQ(straddled.after_call_of_elements(ElementRange::exactly(9.0), 2.0), stamp_of(0.5));
+    EXPECT_EQ(straddled.after_call_of_elements(ElementRange{.m_least = 8.5, .m_most = 9.5}, 1.5),
+              stamp_of(0.5));
     // No host rate, no time.
     EXPECT_EQ(ChunkDeadline{}.after_call(4.0, 2.0), 0.0);
     EXPECT_EQ(ChunkDeadline{}.call_share_of_elements(2.0), std::chrono::nanoseconds{0});
@@ -169,7 +174,7 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     const ChunkDeadline slow(ChunkDeadline::Facts{.m_lead = 0x1p48,
                                                   .m_smallest_block = 1.0,
                                                   .m_largest_block = 1.0,
-                                                  .m_lattice = 1.0,
+                                                  .m_lattice_numerator = 1,
                                                   .m_host_rate = 1.0});
     EXPECT_EQ(slow.after_call_of_elements(ElementRange::exactly(1.0), 1.0),
               std::chrono::nanoseconds(static_cast<int64_t>(365.0 * 24.0 * 3600.0 * 1e9)));
@@ -178,7 +183,7 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     const ChunkDeadline unknown(ChunkDeadline::Facts{.m_lead = 1.0,
                                                      .m_smallest_block = 4.0,
                                                      .m_largest_block = 4.0,
-                                                     .m_lattice = 4.0,
+                                                     .m_lattice_numerator = 4,
                                                      .m_driver_ratio = std::nan(""),
                                                      .m_host_rate = 48000.0});
     EXPECT_TRUE(std::isnan(unknown.after_call(2.0, 4.0)));
@@ -187,25 +192,39 @@ TEST(ChunkDeadline, TheThreeCasesByHand) {
     EXPECT_EQ(unknown.call_share_of_elements(4.0), std::chrono::nanoseconds{0});
 }
 
-// How far a position on the lattice may lie beyond what a floored count of a slot shows: a control
-// slot of one value per 64 anchor elements on a lattice of 1 shows a position up to 63 elements
-// short; on a lattice of 512, whose positions are whole values of it, none; the reference stream
-// itself on a lattice of half an element, half of one (the fraction).
-TEST(ChunkDeadline, WhatAFlooredCountLeavesUnseen) {
-    const ChunkDeadline ones(ChunkDeadline::Facts{.m_lattice = 1.0});
-    EXPECT_DOUBLE_EQ(ones.unseen_through(2, 128), 63.0);
-    EXPECT_DOUBLE_EQ(ones.unseen_through(128, 128), 0.0);
-    EXPECT_DOUBLE_EQ(ones.unseen_through(256, 128), 0.0) << "two per anchor element";
-    // Three per two anchor elements: a whole position holds a whole or a half slot element, up to
-    // half of 2/3 of an anchor element unseen.
-    EXPECT_DOUBLE_EQ(ones.unseen_through(3, 2), (2.0 / 3.0) * 0.5);
-    const ChunkDeadline blocks(ChunkDeadline::Facts{.m_lattice = 512.0});
-    EXPECT_DOUBLE_EQ(blocks.unseen_through(2, 128), 0.0);
-    const ChunkDeadline halves(ChunkDeadline::Facts{.m_lattice = 0.5, .m_fraction = 0.5});
-    EXPECT_DOUBLE_EQ(halves.unseen_through(1, 1), 0.5);
-    EXPECT_DOUBLE_EQ(halves.unseen_through(2, 1), 0.0) << "two per element: half a one is one";
-    // No lattice: anywhere within one element of the slot.
-    EXPECT_DOUBLE_EQ(ChunkDeadline{}.unseen_through(2, 128), 64.0);
+// How far a position on the lattice may lie from what a floored count of a stream shows: a control
+// stream of one value per 64 anchor elements on a lattice of 1, up to 63 elements; on a lattice of
+// 512, whose positions are whole values of it, none; the reference stream itself on a lattice of
+// half an element, half of one.
+TEST(ChunkDeadline, WhatAFlooredCountFallsShort) {
+    const ChunkDeadline ones(ChunkDeadline::Facts{.m_lattice_numerator = 1});
+    EXPECT_DOUBLE_EQ(ones.floor_shortfall(2, 128), 63.0);
+    EXPECT_DOUBLE_EQ(ones.floor_shortfall(128, 128), 0.0);
+    EXPECT_DOUBLE_EQ(ones.floor_shortfall(256, 128), 0.0) << "two per anchor element";
+    // Three per two anchor elements: a whole position holds a whole or a half element of the
+    // stream, up to half of 2/3 of an anchor element short.
+    EXPECT_DOUBLE_EQ(ones.floor_shortfall(3, 2), (2.0 / 3.0) * 0.5);
+    const ChunkDeadline blocks(ChunkDeadline::Facts{.m_lattice_numerator = 512});
+    EXPECT_DOUBLE_EQ(blocks.floor_shortfall(2, 128), 0.0);
+    const ChunkDeadline halves(
+        ChunkDeadline::Facts{.m_lattice_numerator = 1, .m_lattice_denominator = 2});
+    EXPECT_DOUBLE_EQ(halves.floor_shortfall(1, 1), 0.5);
+    EXPECT_DOUBLE_EQ(halves.floor_shortfall(2, 1), 0.0) << "two per element: half a one is one";
+    // A lattice of 2^62 / 3 elements: the product passes int64, and the shortfall is one element
+    // of the stream, as with no lattice.
+    const ChunkDeadline huge(
+        ChunkDeadline::Facts{.m_lattice_numerator = int64_t{1} << 62, .m_lattice_denominator = 3});
+    EXPECT_DOUBLE_EQ(huge.floor_shortfall(4, 2), 0.5);
+    EXPECT_DOUBLE_EQ(ChunkDeadline{}.floor_shortfall(2, 128), 64.0);
+    // A reading within a shortfall: either way of the count, widened by the rounding of the
+    // conversion; one figure where there is none.
+    const ElementRange around = ElementRange::around(256.0, 63.0);
+    EXPECT_LT(around.m_least, 193.0);
+    EXPECT_GT(around.m_least, 193.0 - 1e-6);
+    EXPECT_GT(around.m_most, 319.0);
+    EXPECT_LT(around.m_most, 319.0 + 1e-6);
+    EXPECT_DOUBLE_EQ(ElementRange::around(256.0, 0.0).m_least, 256.0);
+    EXPECT_DOUBLE_EQ(ElementRange::around(256.0, 0.0).m_most, 256.0);
 }
 
 namespace {
@@ -312,15 +331,15 @@ TEST(ChunkDeadline, ThePreparedSessionDerivesItsFactsFromItsLatencyAndGrid) {
         double m_max;
         double m_quantum;
         double m_ratio;
-        double m_lattice;
-        double m_fraction;
+        int64_t m_numerator;
+        int64_t m_denominator = 1;
     };
     for (const Case& c :
-         {Case{.m_min = 512, .m_max = 512, .m_lattice = 512},
-          Case{.m_min = 100, .m_max = 512, .m_lattice = 1},
-          Case{.m_min = 64, .m_max = 512, .m_quantum = 64, .m_lattice = 64},
-          Case{.m_min = 96, .m_max = 512, .m_quantum = 64, .m_lattice = 32},
-          Case{.m_min = 0.5, .m_max = 2, .m_ratio = 0.25, .m_lattice = 0.5, .m_fraction = 0.5}}) {
+         {Case{.m_min = 512, .m_max = 512, .m_numerator = 512},
+          Case{.m_min = 100, .m_max = 512, .m_numerator = 1},
+          Case{.m_min = 64, .m_max = 512, .m_quantum = 64, .m_numerator = 64},
+          Case{.m_min = 96, .m_max = 512, .m_quantum = 64, .m_numerator = 32},
+          Case{.m_min = 0.5, .m_max = 2, .m_ratio = 0.25, .m_numerator = 1, .m_denominator = 2}}) {
         Rig rig(2, 512);
         ASSERT_EQ(rig.m_handler.prepare(contract_of(c.m_min, c.m_max, c.m_quantum, c.m_ratio)),
                   ANIRA_OK)
@@ -334,8 +353,8 @@ TEST(ChunkDeadline, ThePreparedSessionDerivesItsFactsFromItsLatencyAndGrid) {
         EXPECT_DOUBLE_EQ(facts.m_lead, latency + 1.0) << c.m_min << " to " << c.m_max;
         EXPECT_DOUBLE_EQ(facts.m_smallest_block, c.m_min);
         EXPECT_DOUBLE_EQ(facts.m_largest_block, c.m_max);
-        EXPECT_DOUBLE_EQ(facts.m_lattice, c.m_lattice);
-        EXPECT_DOUBLE_EQ(facts.m_fraction, c.m_fraction);
+        EXPECT_EQ(facts.m_lattice_numerator, c.m_numerator) << c.m_min << " to " << c.m_max;
+        EXPECT_EQ(facts.m_lattice_denominator, c.m_denominator) << c.m_min << " to " << c.m_max;
         EXPECT_DOUBLE_EQ(facts.m_driver_ratio, c.m_ratio);
         EXPECT_DOUBLE_EQ(facts.m_host_rate, k_rate);
     }
@@ -774,11 +793,81 @@ TEST(ChunkDeadline, AnOutputReferenceIsNeverLaterThanItsTruePosition) {
     }
 }
 
+// On a grid of half elements (blocks of 0.5 to 8 on a lattice of 0.5) the host moves the floor of
+// its position on every stream, so a ring's whole count shows a position within half an element
+// either way and a call's whole count a block at least half an element smaller. Every chunk is
+// stamped no later than the rule at its true position and block, and exactly the earliest over that
+// reading, counted once: for an input reference and for an output reference read through an input
+// at its rate.
+TEST(ChunkDeadline, AFractionalGridReadsHalfAnElementEitherWayOnce) {
+    constexpr int64_t k_hop = 4;
+    for (const bool output_reference : {false, true}) {
+        SCOPED_TRACE(output_reference ? "output reference" : "input reference");
+        anira::ModelConfig model = anira_test::custom_model(2);
+        model.input(anira_test::stream_tensor("in", 1, k_hop, k_hop));
+        model.output(anira_test::stream_tensor("out", 1, k_hop, k_hop));
+        if (output_reference) { model.anchor("out"); }
+        Rig rig(1, std::move(model));
+        const anira_test::DestroyFirst guard(rig.m_handler, &rig.m_engine);
+        anira::ContractHandle contract = contract_of(0.5, 8.0, 0.5, 0.5);
+        contract.hard_on_miss(ANIRA_MISS_ZEROS);
+        ASSERT_EQ(rig.m_handler.prepare(contract), ANIRA_OK) << rig.m_handler.m_err.message;
+        anira_handler* handler = rig.m_handler.m_handler;
+        const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(handler);
+        ASSERT_NE(session, nullptr);
+        ASSERT_EQ(session->reference_is_input(), !output_reference);
+        const ChunkDeadline& rule = session->hard_stream().m_deadline_rule;
+        ASSERT_EQ(rule.facts().m_lattice_denominator, 2);
+        rig.m_engine.m_open.store(false);
+
+        std::vector<std::chrono::nanoseconds> read;
+        std::vector<std::chrono::nanoseconds> truth;
+        std::vector<float> buffer(16, 0.0F);
+        double position = 0.0;  // the host's position, in elements of the anchor
+        int64_t covered = 0;    // the elements the windows formed so far cover
+        int64_t held = 0;       // the input ring's count
+        const size_t pool = session->m_struct_pool.size();
+        for (const double block : {2.5, 1.5, 4.0, 0.5, 3.5, 6.0, 1.0, 2.5, 7.5, 3.0}) {
+            const double end = position + block;
+            const auto count =
+                static_cast<int64_t>(std::floor(end)) - static_cast<int64_t>(std::floor(position));
+            const double least_block =
+                ElementRange::around(static_cast<double>(count), 0.5).m_least;
+            std::vector<std::chrono::nanoseconds> formed_read;
+            std::vector<std::chrono::nanoseconds> formed_truth;
+            int64_t left = held + count;
+            int64_t start = covered;
+            for (; left >= k_hop; left -= k_hop, start += k_hop) {
+                formed_read.push_back(rule.after_call_of_elements(
+                    ElementRange::around(static_cast<double>(left), 0.5),
+                    least_block));
+                formed_truth.push_back(rule.after_call_of_elements(
+                    ElementRange::exactly(end - static_cast<double>(start)),
+                    block));
+            }
+            if (read.size() + formed_read.size() > pool) { break; }
+            process_block(handler, buffer, count);
+            position = end;
+            covered = start;
+            held = left;
+            read.insert(read.end(), formed_read.begin(), formed_read.end());
+            truth.insert(truth.end(), formed_truth.begin(), formed_truth.end());
+        }
+        ASSERT_GE(read.size(), 4U);
+        const std::vector<std::chrono::nanoseconds> stamped =
+            stamps_in_flight(*session, read.size());
+        EXPECT_EQ(stamped, read);
+        for (size_t chunk = 0; chunk < truth.size(); ++chunk) {
+            EXPECT_LE(stamped[chunk], truth[chunk]) << "chunk " << chunk;
+        }
+    }
+}
+
 // The inputs of an output reference agree in the latency's model (every one at the call's
 // position): their ranges meet, and an input at the anchor's rate pins the reading. Where they do
 // not meet, the host has fed one ahead of the others, and the reading is every position any of them
-// allows. A held count of the control (one value per 64 anchor elements on a lattice of 1) shows
-// up to 63 elements beyond it; a carried one up to 63 either way.
+// allows. A count of the control (one value per 64 anchor elements on a lattice of 1) shows the
+// position within 63 elements either way.
 TEST(ChunkDeadline, TheInputsOfAnOutputReferenceMeetOrSpanTheirRanges) {
     anira::ModelConfig model = anira_test::custom_model(2);
     model.input(anira_test::stream_tensor("audio", 1, 128, 128));
@@ -793,30 +882,25 @@ TEST(ChunkDeadline, TheInputsOfAnOutputReferenceMeetOrSpanTheirRanges) {
         anira_test::session_of(rig.m_handler.m_handler);
     ASSERT_NE(session, nullptr);
     const anira::HardStream& stream = session->hard_stream();
-    using Count = anira::HardStream::InputCount;
-    const auto read = [&stream](size_t audio, size_t controls, Count count) {
+    const auto read = [&stream](size_t audio, size_t controls) {
         return stream.inputs_anchor_range(
-            [audio, controls](size_t slot) { return slot == 0 ? audio : controls; },
-            count);
+            [audio, controls](size_t slot) { return slot == 0 ? audio : controls; });
     };
-    // The audio pins the control's range.
-    const ElementRange met = read(300, 4, Count::Held);
-    EXPECT_DOUBLE_EQ(met.m_least, 300.0);
-    EXPECT_DOUBLE_EQ(met.m_most, 300.0);
-    // The audio at the least the control allows, and a carried count within one value either way.
-    const ElementRange at_least = read(256, 4, Count::Held);
-    EXPECT_DOUBLE_EQ(at_least.m_least, 256.0);
-    EXPECT_DOUBLE_EQ(at_least.m_most, 256.0);
-    const ElementRange carried = read(200, 3, Count::Carried);
-    EXPECT_DOUBLE_EQ(carried.m_least, 200.0);
-    EXPECT_DOUBLE_EQ(carried.m_most, 200.0);
+    constexpr double k_rounding = 1e-6;
+    // The audio pins the control's range, within it or at its edge.
+    for (const size_t audio : {size_t{300}, size_t{256}, size_t{194}}) {
+        const ElementRange met = read(audio, 4);
+        EXPECT_DOUBLE_EQ(met.m_least, static_cast<double>(audio));
+        EXPECT_DOUBLE_EQ(met.m_most, static_cast<double>(audio));
+    }
+    // The control alone of the two shows a position within 63 of 4 values' 256.
+    const ElementRange control = stream.input_anchor_range(1, 4.0).value_or(ElementRange{});
+    EXPECT_NEAR(control.m_least, 193.0, k_rounding);
+    EXPECT_NEAR(control.m_most, 319.0, k_rounding);
     // The audio fed ahead of the control: the ranges do not meet, and the reading spans both.
-    const ElementRange spanned = read(300, 1, Count::Held);
-    EXPECT_DOUBLE_EQ(spanned.m_least, 64.0);
+    const ElementRange spanned = read(300, 1);
+    EXPECT_NEAR(spanned.m_least, 1.0, k_rounding);
     EXPECT_DOUBLE_EQ(spanned.m_most, 300.0);
-    const ElementRange spanned_carried = read(300, 1, Count::Carried);
-    EXPECT_DOUBLE_EQ(spanned_carried.m_least, 1.0);
-    EXPECT_DOUBLE_EQ(spanned_carried.m_most, 300.0);
 }
 
 // A warm-up pass's chunk is collected by no call: it is due at once, whatever deadline its struct

@@ -3,7 +3,9 @@
 
 #include <anira/abi/export.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 
 namespace anira {
@@ -16,14 +18,23 @@ struct HardContract;
 }  // namespace capi
 
 /// Anchor elements of the reference stream as the driver thread reads them: one figure
-/// (exactly()) where it reads the stream itself, a range where it reads it through inputs that do
-/// not show every element (HardStream::waiting_anchor_elements).
+/// (exactly()) where a count shows every position, a range where it does not
+/// (HardStream::waiting_anchor_elements, ChunkDeadline::floor_shortfall).
 struct ElementRange {
     double m_least = 0.0;
     double m_most = 0.0;
 
     static ElementRange exactly(double elements) noexcept {
         return ElementRange{.m_least = elements, .m_most = elements};
+    }
+
+    /// @p elements within @p shortfall either way; a range that is one also takes the rounding of
+    /// the conversion that gave @p elements (a relative 1e-9) on either side, so that no figure
+    /// rounded inwards narrows it.
+    static ElementRange around(double elements, double shortfall) noexcept {
+        if (!(shortfall > 0.0)) { return exactly(elements); }
+        const double reach = shortfall + (1e-9 * std::max(1.0, std::abs(elements)));
+        return ElementRange{.m_least = elements - reach, .m_most = elements + reach};
     }
 };
 
@@ -73,14 +84,15 @@ struct ElementRange {
  * InferenceManager::reference_block_of_call): an input reference's ring and count, a generator's
  * demand and request, so a slot the host feeds at another rate or on another call moves neither.
  * An output reference (an input-driven session whose anchor is an output) has no ring of its own
- * to read: in the latency's model of the host (every Streamed input at the call's position, each
- * count the floor of that position's), its @f$A@f$ is the range every Streamed input's ring allows
- * (up to unseen_through() beyond what the slot's count shows: 0 where the lattice's positions are
- * whole elements of the slot), and its @f$b@f$ the call's request on it, or, for a call that
- * carries none (a push), the least the inputs' counts allow. Where the reading is a range the rule
- * takes the earliest over it (after_call_of_elements()). A host that feeds a slot ahead of the
- * call's position, like one that passes a block outside its contract's range, is outside that
- * model and moves the deadline as it moves the latency.
+ * to read: its @f$A@f$ is the range every Streamed input's ring allows, and its @f$b@f$ the call's
+ * request on it, or, for a call that carries none (a push), the least the inputs' counts allow. A
+ * count the host floors shows the position within floor_shortfall() either way (0 where the
+ * lattice's positions are whole elements of the stream counted; either way, whatever phase the
+ * host's rounding keeps across a reset), the reference stream's own on a fractional grid as well;
+ * where the reading is a range the rule takes the earliest over it (after_call_of_elements()). It
+ * assumes every Streamed input at the call's position, as the latency's model does: a host that
+ * feeds a slot ahead of it, like one that passes a block outside its contract's range, moves the
+ * deadline as it moves the latency.
  */
 class ChunkDeadline {
 public:
@@ -90,13 +102,11 @@ public:
         double m_lead = 0.0;
         double m_smallest_block = 0.0;  ///< @f$M@f$, host_block_min of a range, else @f$X@f$
         double m_largest_block = 0.0;   ///< @f$X@f$, host_block_max
-        /// @f$q@f$: every stream position is a multiple of it, the greatest common divisor of the
-        /// grid's blocks (a fixed contract's block itself).
-        double m_lattice = 0.0;
-        /// The most of an element a position may hold beyond the whole elements the rings show,
-        /// @f$1 - 1/d@f$ where @f$d@f$ is the denominator of @f$q@f$ in elements (0 where every
-        /// block is whole elements): what after_call_of_elements() takes as unknown.
-        double m_fraction = 0.0;
+        /// @f$q@f$ in elements as a reduced fraction: every stream position is a multiple of it,
+        /// the greatest common divisor of the grid's blocks (a fixed contract's block itself). A
+        /// numerator of 0: no lattice.
+        int64_t m_lattice_numerator = 0;
+        int64_t m_lattice_denominator = 1;
         double m_driver_ratio = 0.0;  ///< @f$\beta@f$, as the prepare resolved it
         double m_host_rate = 0.0;     ///< @f$f_s@f$, anchor elements per second
     };
@@ -128,20 +138,18 @@ public:
     double after_call(double waiting, double block) const noexcept ANIRA_NONBLOCKING;
 
     /**
-     * @brief after_call() from what the driver thread sees: elements of the reference stream, a
-     * range where it cannot see every one
+     * @brief after_call() from what the driver thread reads: the elements waiting as a range, the
+     * call's block as the least it may be
      *
-     * @f$A@f$ may be anywhere in @p waiting, and where the grid's blocks are fractional elements
-     * up to Facts::m_fraction of an element more than its most; a call that carries
-     * @p call_block whole elements brought at least that less the fraction (and at least
-     * @f$M@f$, at most @f$X@f$). The rule takes the earliest over all of them: the smallest such
-     * block and, as the rule falls from the forming call's own collection (@f$g \le 0@f$,
-     * @f$\beta b@f$) to a later call's of its period (@f$g@f$ just past 0, @f$\beta M@f$) and
-     * rises with @f$g@f$ from there, the most @f$A@f$, or a later call's where the range holds
-     * both. Exact where @p waiting is one figure and every block is whole elements.
+     * @f$A@f$ may be anywhere in @p waiting. The rule takes the earliest over it: as the rule
+     * falls from the forming call's own collection (@f$g \le 0@f$, @f$\beta b@f$) to a later
+     * call's of its period (@f$g@f$ just past 0, @f$\beta M@f$) and rises with @f$g@f$ from
+     * there, at the most @f$A@f$, or a later call's where the range holds both. The block, which
+     * the rule does not fall with, is the least the call may carry, at least @f$M@f$ and at most
+     * @f$X@f$. Exact where @p waiting is one figure.
      *
      * @param waiting The elements waiting when the window forms, its own first among them
-     * @param call_block The whole elements the call carries
+     * @param call_block The least elements the call may carry
      * @return The deadline after the call's start, from 0 to a year
      */
     std::chrono::nanoseconds after_call_of_elements(const ElementRange& waiting, double call_block)
@@ -149,23 +157,25 @@ public:
 
     /**
      * @brief The forming call's own deadline: @f$\beta b@f$, what a hybrid call's offered chunks
-     * carry (D15), from the call's whole elements as after_call_of_elements() reads them
+     * carry (D15), from the call's block as after_call_of_elements() reads it
      */
     std::chrono::nanoseconds call_share_of_elements(double call_block) const noexcept
         ANIRA_NONBLOCKING;
 
     /**
-     * @brief How far a stream's position may lie beyond what a floored count of another stream
-     * shows, in anchor elements
+     * @brief How far a position may lie from what a floored count of a stream shows, in anchor
+     * elements
      *
-     * A stream of @p elements elements per @p anchor_elements anchor elements counts a position on
-     * the lattice @f$q@f$ as the floor of @f$P r@f$, @f$r@f$ its elements per anchor element: the
-     * position lies up to @f$p (1 - 1/d)@f$ beyond @f$p@f$ times the count, @f$p = 1/r@f$ and
-     * @f$d@f$ the denominator of @f$q r@f$ (0 where @f$q r@f$ is whole). Of the reference stream
-     * itself (@f$r = 1@f$) that is Facts::m_fraction.
+     * A stream of @p elements elements per @p anchor_elements anchor elements (@f$r@f$ per anchor
+     * element, @f$p = 1/r@f$) counts a position @f$P@f$ on the lattice @f$q@f$ as the floor of
+     * @f$P r@f$; @f$P r@f$ is a multiple of @f$q r@f$, so it lies up to @f$1 - 1/d@f$ beyond its
+     * floor, @f$d@f$ the denominator of @f$q r@f$, and the position up to @f$p (1 - 1/d)@f$ beyond
+     * @f$p@f$ times the count: 0 where @f$q r@f$ is whole (@f$d = 1@f$). One element of the stream,
+     * @f$p@f$, where the product overflows or there is no lattice. Of the reference stream itself
+     * (@f$r = 1@f$): the fraction of an element a position on a fractional grid may hold.
      */
-    double unseen_through(int64_t elements,
-                          int64_t anchor_elements) const noexcept ANIRA_NONBLOCKING;
+    double floor_shortfall(int64_t elements,
+                           int64_t anchor_elements) const noexcept ANIRA_NONBLOCKING;
 
     /// The figures of the rule (what prepare derived).
     const Facts& facts() const noexcept { return m_facts; }
@@ -174,7 +184,7 @@ private:
     /// The rule at the gap @f$g@f$ (seconds; after_call() at @f$g = \Lambda^+ - A@f$).
     double after_gap(double gap, double block) const noexcept ANIRA_NONBLOCKING;
 
-    /// The call's block from its whole elements: at least @f$M@f$, at most @f$X@f$.
+    /// The call's block: at least @f$M@f$, at most @f$X@f$.
     double block_of(double call_block) const noexcept ANIRA_NONBLOCKING;
 
     Facts m_facts;

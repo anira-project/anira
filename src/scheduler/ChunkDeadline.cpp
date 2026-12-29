@@ -28,16 +28,19 @@ ChunkDeadline ChunkDeadline::of(const capi::Derived& derived,
         return static_cast<double>(units) * static_cast<double>(hop) /
                static_cast<double>(grid.m_hop);
     };
-    // The lattice in elements, lattice * hop / G, reduced: its denominator d is what a position
-    // may hold of an element beyond the whole ones, at most 1 - 1/d.
-    const int64_t over_hop = grid.m_hop / std::gcd(grid.m_hop, hop);
-    const int64_t denominator = over_hop / std::gcd(over_hop, lattice);
+    // The lattice in elements, lattice * hop / G, reduced (hop / gcd(G, hop) shares no factor with
+    // G / gcd(G, hop), and the lattice's own common factor with the latter is taken out).
+    const int64_t common_hop = std::gcd(grid.m_hop, hop);
+    const int64_t over_hop = grid.m_hop / common_hop;
+    const int64_t common_lattice = std::gcd(over_hop, lattice);
+    const int64_t lattice_numerator = (lattice / common_lattice) * (hop / common_hop);
+    const int64_t denominator = over_hop / common_lattice;
     return ChunkDeadline(Facts{
         .m_lead = lead,
         .m_smallest_block = elements(grid.m_first),
         .m_largest_block = elements(grid.m_last),
-        .m_lattice = elements(lattice),
-        .m_fraction = denominator > 1 ? 1.0 - (1.0 / static_cast<double>(denominator)) : 0.0,
+        .m_lattice_numerator = lattice_numerator,
+        .m_lattice_denominator = denominator,
         .m_driver_ratio = hard.m_driver_ratio > 0.0 ? hard.m_driver_ratio : 0.0,
         .m_host_rate = hard.m_host_rate,
     });
@@ -67,9 +70,13 @@ double ChunkDeadline::after_gap(double gap, double block) const noexcept ANIRA_N
         // after a relative tolerance, so that rounding noise above a whole multiple never adds a
         // lattice step (which would make the deadline late).
         double later = 0.0;
-        if (gap > largest && facts.m_lattice > 0.0) {
-            const double steps = (gap - largest) / facts.m_lattice;
-            later = std::ceil(steps - (1e-9 * std::max(1.0, steps))) * facts.m_lattice;
+        const double lattice = facts.m_lattice_numerator > 0 && facts.m_lattice_denominator > 0
+                                   ? static_cast<double>(facts.m_lattice_numerator) /
+                                         static_cast<double>(facts.m_lattice_denominator)
+                                   : 0.0;
+        if (gap > largest && lattice > 0.0) {
+            const double steps = (gap - largest) / lattice;
+            later = std::ceil(steps - (1e-9 * std::max(1.0, steps))) * lattice;
         }
         elements = block + later + (beta * smallest);
     }
@@ -77,8 +84,7 @@ double ChunkDeadline::after_gap(double gap, double block) const noexcept ANIRA_N
 }
 
 double ChunkDeadline::block_of(double call_block) const noexcept ANIRA_NONBLOCKING {
-    return std::min(m_facts.m_largest_block,
-                    std::max(m_facts.m_smallest_block, call_block - m_facts.m_fraction));
+    return std::min(m_facts.m_largest_block, std::max(m_facts.m_smallest_block, call_block));
 }
 
 namespace {
@@ -102,7 +108,7 @@ std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(const ElementRang
     ANIRA_NONBLOCKING {
     const double block = block_of(call_block);
     // The gaps the range allows: the least at its most elements (and the fraction beyond).
-    const double least_gap = m_facts.m_lead - (waiting.m_most + m_facts.m_fraction);
+    const double least_gap = m_facts.m_lead - waiting.m_most;
     const double most_gap = m_facts.m_lead - waiting.m_least;
     double seconds = after_gap(least_gap, block);
     // The rule falls from the forming call's own collection at g <= 0 to a later call's of its
@@ -114,21 +120,22 @@ std::chrono::nanoseconds ChunkDeadline::after_call_of_elements(const ElementRang
     return saturated(seconds);
 }
 
-double ChunkDeadline::unseen_through(int64_t elements,
-                                     int64_t anchor_elements) const noexcept ANIRA_NONBLOCKING {
+double ChunkDeadline::floor_shortfall(int64_t elements,
+                                      int64_t anchor_elements) const noexcept ANIRA_NONBLOCKING {
     if (elements <= 0 || anchor_elements <= 0) { return 0.0; }
     const double per_element = static_cast<double>(anchor_elements) / static_cast<double>(elements);
-    // q as a reduced fraction: its denominator is what a position may hold of an element beyond
-    // the whole ones (m_fraction = 1 - 1/denominator).
-    const auto lattice_denominator = std::llround(1.0 / (1.0 - m_facts.m_fraction));
-    const auto lattice_numerator =
-        std::llround(m_facts.m_lattice * static_cast<double>(lattice_denominator));
+    const int64_t lattice_numerator = m_facts.m_lattice_numerator;
+    const int64_t lattice_denominator = m_facts.m_lattice_denominator;
     // No lattice: a position may lie anywhere within one element of the stream.
     if (lattice_numerator <= 0 || lattice_denominator <= 0) { return per_element; }
-    // q r, reduced: the fractions of an element of the stream a position on the lattice holds
-    // are multiples of 1/d, at most 1 - 1/d.
-    const int64_t numerator = static_cast<int64_t>(lattice_numerator) * elements;
-    const int64_t denominator = static_cast<int64_t>(lattice_denominator) * anchor_elements;
+    // q r = (q's numerator * elements) / (q's denominator * anchor_elements), reduced; a product
+    // past int64 gives the one element no lattice gives either.
+    if (lattice_numerator > INT64_MAX / elements ||
+        lattice_denominator > INT64_MAX / anchor_elements) {
+        return per_element;
+    }
+    const int64_t numerator = lattice_numerator * elements;
+    const int64_t denominator = lattice_denominator * anchor_elements;
     const int64_t reduced = denominator / std::gcd(numerator, denominator);
     return reduced > 1 ? per_element * (1.0 - (1.0 / static_cast<double>(reduced))) : 0.0;
 }

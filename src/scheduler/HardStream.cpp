@@ -474,32 +474,32 @@ double HardStream::deadline_lead(const LatencyCalculator& calculator) const {
 }
 
 ElementRange HardStream::waiting_anchor_elements() const {
+    // The fraction of an element a position on the grid may hold either way of a whole count of
+    // the reference stream itself.
+    const double fraction = m_deadline_rule.floor_shortfall(1, 1);
     if (!m_input_driven) {
-        return ElementRange::exactly(static_cast<double>(m_pending_pull_samples));
+        return ElementRange::around(static_cast<double>(m_pending_pull_samples), fraction);
     }
     const SessionElement& session = m_session;
     // The reference stream is the anchor: its elements are anchor elements.
     if (session.reference_is_input()) {
-        return ElementRange::exactly(
-            static_cast<double>(send_ring(session.reference_slot()).available(0)));
+        return ElementRange::around(
+            static_cast<double>(send_ring(session.reference_slot()).available(0)),
+            fraction);
     }
     // An output reference: what the Streamed inputs' rings allow.
-    return inputs_anchor_range([this](size_t slot) { return send_ring(slot).available(0); },
-                               InputCount::Held);
+    return inputs_anchor_range([this](size_t slot) { return send_ring(slot).available(0); });
 }
 
 std::optional<ElementRange> HardStream::input_anchor_range(size_t slot,
-                                                           double elements,
-                                                           InputCount count) const noexcept {
+                                                           double elements) const noexcept {
     const SessionElement& session = m_session;
     const int64_t smallest = m_call_hops.m_smallest;
     const size_t hop = session.input_hop_at(slot, smallest);
     if (session.input_hop(slot) == 0 || hop == 0 || smallest <= 0) { return std::nullopt; }
-    const double anchor_elements =
-        elements * static_cast<double>(smallest) / static_cast<double>(hop);
-    const double unseen = m_deadline_rule.unseen_through(static_cast<int64_t>(hop), smallest);
-    const double least = count == InputCount::Held ? anchor_elements : anchor_elements - unseen;
-    return ElementRange{.m_least = least, .m_most = anchor_elements + unseen};
+    return ElementRange::around(
+        elements * static_cast<double>(smallest) / static_cast<double>(hop),
+        m_deadline_rule.floor_shortfall(static_cast<int64_t>(hop), smallest));
 }
 
 void HardStream::drop_hop() {
