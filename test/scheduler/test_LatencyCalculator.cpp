@@ -445,6 +445,13 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForFixedBlocks) {
         // oracle, ConstantBlocksStillEqualTheClosedForms).
         EXPECT_EQ(calculator.get_num_structs_over_grid(), oracle.m_num_structs) << describe(c);
         EXPECT_GE(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+        // Where every Streamed output has at least q samples per hop (a whole block: q = 1) a call
+        // returning early leaves no more than S counts.
+        const auto q = static_cast<size_t>(calculator.get_block_hops().m_denominator);
+        if (std::ranges::all_of(c.m_output_sizes,
+                                [q](size_t size) { return size == 0 || size >= q; })) {
+            EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+        }
         if (c.m_pickup_samples > 0) {
             OracleCase without = c;
             without.m_pickup_samples = 0;

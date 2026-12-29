@@ -1036,32 +1036,34 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
 }
 
 void LatencyCalculator::size_for_early_returns() {
-    // A latency no ring can count is refused where the stream sizes its rings
-    // (get_synced_output_latencies()); nothing to add before that.
-    const double hops = get_latency_hops_over_sequences();
-    for (const size_t size : m_output_sizes) {
-        if (hops * static_cast<double>(size) > 4.0e9) { return; }
+    std::vector<unsigned int> latencies;
+    try {
+        latencies = get_synced_output_latencies();
+    } catch (const std::invalid_argument&) {
+        // A latency no ring counts: the stream refuses it where it sizes its rings
+        // (HardStream::prepare), with this error; nothing to size before that.
+        return;
     }
     // ceil(p / q + (s + 1) / P) - 1 in whole numbers: the whole hops of each term, then the two
-    // remainders, r / q + t / P, which add 0 (both 0), 1 (at most one hop) or 2 (more).
-    const std::vector<unsigned int> latencies = get_synced_output_latencies();
+    // remainders, r / q + t / P, which add 0 (both 0), 1 (at most one hop) or 2 (more). The most
+    // over the Streamed outputs: a call that pops one of them alone (a multi form) waits for its
+    // block alone.
     const int64_t p = m_rho.m_numerator;
     const int64_t q = m_rho.m_denominator;
-    int64_t least = std::numeric_limits<int64_t>::max();
+    int64_t most = 0;
     for (size_t i = 0; i < m_output_sizes.size(); ++i) {
         const auto size = static_cast<int64_t>(m_output_sizes[i]);
-        // A size whose remainders' sum may not fit (twice its product with q) is no bound: the
-        // closed form's S stands.
+        // A size whose remainders' sum may not fit (twice its product with q) is left out: no hop
+        // holds that many samples.
         if (size <= 0 || size > std::numeric_limits<int64_t>::max() / (2 * q)) { continue; }
         const int64_t past = static_cast<int64_t>(latencies[i]) + 1;
         const int64_t r = p % q;
         const int64_t t = past % size;
         int64_t remainders = 0;
         if (r != 0 || t != 0) { remainders = (r * size) + (t * q) > q * size ? 2 : 1; }
-        least = std::min(least, (p / q) + (past / size) + remainders - 1);
+        most = std::max(most, (p / q) + (past / size) + remainders - 1);
     }
-    if (least == std::numeric_limits<int64_t>::max()) { return; }
-    m_early_return_structs = static_cast<size_t>(std::max<int64_t>(least, 1));
+    m_early_return_structs = static_cast<size_t>(most);
 }
 
 void LatencyCalculator::size_for_one_hop(const BlockGrid& grid, double pickup) {

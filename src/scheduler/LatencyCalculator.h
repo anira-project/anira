@@ -1025,10 +1025,12 @@ private:
      * the call before needed: within @f$D + 1/P@f$ hops of that call's position (@f$D@f$ the
      * synced latency of an output, @f$1/P@f$ one of its samples, which it pops whole) and the
      * block of @f$\rho@f$ hops this call brought, each window a hop: fewer than
-     * @f$\rho + D + 1/P@f$, at most @f$\lceil \rho + D + 1/P \rceil - 1@f$ windows, the least over
-     * the Streamed outputs. That equals @f$S@f$ wherever @f$P \ge q@f$ and is @f$S + 1@f$ at some
+     * @f$\rho + D + 1/P@f$, at most @f$\lceil \rho + D + 1/P \rceil - 1@f$ windows, the most over
+     * the Streamed outputs (a call that pops one of them alone waits for that one's block). That
+     * equals @f$S@f$ wherever every such output has @f$P \ge q@f$ and is @f$S + 1@f$ at some
      * fractional blocks; get_num_structs() takes it where it is more. Windows of one hop only (the
-     * calls do not vary); a range's sequences are size_for_block_sequences()'s.
+     * calls do not vary, so each window is one hop); a fixed contract's flexible windows keep the
+     * closed form's count, and a range's sequences are size_for_block_sequences()'s.
      */
     void size_for_early_returns();
 
