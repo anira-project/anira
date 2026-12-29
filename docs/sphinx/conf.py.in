@@ -337,6 +337,83 @@ def _patch_sphinx_js_render_overloads():
 _patch_sphinx_js_render_overloads()
 
 
+def _patch_sphinx_js_static_instance_twins():
+    """Index only the static member where a class has a static and an instance member of one name.
+
+    The JavaScript domain names an object by its dotted path alone, so a static member and an
+    instance member of one name (``ContractHandle.async(anira, options)``, which builds an Async
+    contract, and a handle's ``async()``, which reads it back) both register
+    ``ContractHandle.async``, and the second is a duplicate description. The instance member
+    renders with ``:no-index:``: both stay on the class's page, and the name's cross-reference
+    target is the static member.
+    """
+    import json
+    from pathlib import Path
+
+    typedoc_json = Path('@CMAKE_CURRENT_BINARY_DIR@/typedoc/typedoc.json')
+    if not typedoc_json.exists():
+        return
+
+    try:
+        data = json.loads(typedoc_json.read_text())
+    except Exception:
+        return
+
+    # "ClassName.memberName" for every name a class carries both as a static and as an instance
+    # member.
+    twins: set[str] = set()
+
+    def walk(node):
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get('kind') == 128:  # Class
+            static_flags: dict[str, set[bool]] = {}
+            for child in node.get('children') or []:
+                is_static = bool((child.get('flags') or {}).get('isStatic'))
+                static_flags.setdefault(child.get('name'), set()).add(is_static)
+            twins.update(f"{node.get('name')}.{name}"
+                         for name, flags in static_flags.items() if len(flags) == 2)
+        walk(node.get('children') or [])
+
+    walk(data)
+
+    if not twins:
+        return
+
+    from sphinx_js import renderers
+    from sphinx_js.ir import Function
+
+    _orig_rst = renderers.JsRenderer.rst
+
+    def rst(self, partial_path, obj, use_short_name=False):
+        result = _orig_rst(self, partial_path, obj, use_short_name)
+        if not isinstance(obj, Function) or obj.is_static:
+            return result
+
+        path = getattr(obj, 'path', None)
+        segments = list(getattr(path, 'segments', None) or [])
+        clean = [s.rstrip('.#') for s in segments if s.rstrip('.#')]
+        if len(clean) < 2 or f'{clean[-2]}.{clean[-1]}' not in twins:
+            return result
+
+        # The option goes right below the first directive line; the overload blocks the patch
+        # above appends after it carry their own directive lines.
+        lines = result.split('\n')
+        for i, line in enumerate(lines):
+            if line.startswith('.. js:function::'):
+                lines.insert(i + 1, '   :no-index:')
+                break
+        return '\n'.join(lines)
+
+    renderers.JsRenderer.rst = rst
+
+_patch_sphinx_js_static_instance_twins()
+
+
 templates_path = ['@SPHINX_SOURCE_DIR@/_templates']
 exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store', 'venv']
 
