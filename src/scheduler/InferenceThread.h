@@ -457,6 +457,19 @@ private:
      */
     void run_taken(const Taken& taken, bool looping) noexcept;
 
+    /**
+     * @brief Runs an Async job the pick took (Taken::m_job), then gives back what it took
+     *
+     * Inside the session's chunk mark (ChunkMark), the job runs on the chunk the pick claimed for
+     * it (scheduler::JobTable::run: the job's tensors bound or staged, the inference, the outputs,
+     * the job's end), on the instance the pick claimed, the session's own executor (its jobs run
+     * one at a time) or the claim loop. Behind the job's end, the chunk goes back to the session's
+     * pool and the instance to its model, then one look at the list (release-then-look,
+     * RunList::any_startable), then the session's hold (a unit when its ring is not empty), and
+     * last the session's in-flight count. No struct's done signal: nobody collects a job's chunk.
+     */
+    void run_job(const Taken& taken, bool looping) noexcept;
+
     /// A unit the thread owes the run list (a pick's Taken::m_owed, the post behind a
     /// release or a let-go): added alone when the thread's own next look comes at once
     /// (`next_look_now`, and not told to stop), posted with a wake of a sleeper otherwise.

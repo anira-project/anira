@@ -28,6 +28,7 @@
 #include "../utils/RtLatch.h"
 #include "ChunkStorage.h"
 #include "HardStream.h"  // IWYU pragma: keep (the complete Hard stream of m_hard_stream)
+#include "JobTable.h"    // IWYU pragma: keep (the complete job table of m_jobs)
 #include "TensorRun.h"
 
 namespace anira {
@@ -425,7 +426,48 @@ bool SessionElement::inference_threads_run_own_executor() const noexcept {
 }
 
 bool SessionElement::one_chunk_at_a_time() const noexcept {
-    return m_hard_stream != nullptr && inference_threads_run_own_executor();
+    return (m_hard_stream != nullptr || m_jobs != nullptr) && inference_threads_run_own_executor();
+}
+
+void SessionElement::install_jobs(std::unique_ptr<scheduler::JobTable> jobs) {
+    assert(m_hard_stream == nullptr && "an Async session has no Hard stream");
+    jobs->add_plan_readers(m_plan_table);
+    m_jobs = std::move(jobs);
+}
+
+bool SessionElement::claim_job_chunk(uint32_t& entry) noexcept ANIRA_NONBLOCKING {
+    // The count first: a claim within it finds a free chunk in the pool below, whichever thread
+    // freed which one.
+    uint32_t free = m_free_job_chunks.load(std::memory_order::seq_cst);
+    do {
+        if (free == 0) { return false; }
+    } while (!m_free_job_chunks.compare_exchange_weak(free,
+                                                      free - 1,
+                                                      std::memory_order::seq_cst,
+                                                      std::memory_order::seq_cst));
+    for (;;) {
+        for (const std::shared_ptr<ThreadSafeStruct>& chunk : m_struct_pool) {
+            bool was_free = true;
+            if (chunk->m_free.compare_exchange_strong(was_free,
+                                                      false,
+                                                      std::memory_order::acquire,
+                                                      std::memory_order::relaxed)) {
+                entry = chunk->m_entry;
+                return true;
+            }
+        }
+        // The count said one is free: a releaser stores its chunk free before it counts it,
+        // so the scan finds one; another claimer that took the chunk this scan saw took it
+        // within its own count. Never reached with the counts as they are.
+    }
+}
+
+void SessionElement::release_job_chunk(uint32_t entry) noexcept ANIRA_NONBLOCKING {
+    // The chunk free before it counts (claim_job_chunk's scan relies on it), the count
+    // sequentially consistent: the look that follows (the run list's any_startable) and a
+    // submit's look behind its push see one another.
+    m_struct_pool[entry]->m_free.store(true, std::memory_order::release);
+    m_free_job_chunks.fetch_add(1, std::memory_order::seq_cst);
 }
 
 bool SessionElement::own_executor() const noexcept {
@@ -498,10 +540,15 @@ void SessionElement::prepare() {
 void SessionElement::prepare(const CustomLatencies& custom_latencies,
                              const RingDtypes& ring_dtypes) {
     // The Hard stream first: its latency sizes the pool (twice the steady-state bound) and its
-    // rings. A session without one
+    // rings. An Async session runs its table's parallel chunks. A session with neither part
     // runs one chunk per instance, the parallel inferences it is sized for.
-    m_num_structs = m_hard_stream != nullptr ? m_hard_stream->prepare(custom_latencies, ring_dtypes)
-                                             : m_num_instances;
+    if (m_hard_stream != nullptr) {
+        m_num_structs = m_hard_stream->prepare(custom_latencies, ring_dtypes);
+    } else if (m_jobs != nullptr) {
+        m_num_structs = m_jobs->parallel();
+    } else {
+        m_num_structs = m_num_instances;
+    }
 
     // Create the session's struct pool, each struct with its storage and the
     // descriptors of its tensors over it, and its position in the pool, the chunk's entry. A
@@ -542,6 +589,20 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
             }
         }
     }
+    // An Async session's chunk holds every slot at its effective maximum (a Time axis the job
+    // sets), and nothing of a slot without storage (an unbounded Time axis, a data-dependent
+    // output): one axis of extent 0. Every job shapes the descriptors it runs with.
+    if (m_jobs != nullptr) {
+        const auto storage_of = [](const std::vector<scheduler::JobSlot>& slots,
+                                   std::vector<capi::DerivedSpec>& specs) {
+            for (size_t slot = 0; slot < specs.size() && slot < slots.size(); ++slot) {
+                specs[slot].m_dims = slots[slot].has_storage() ? slots[slot].m_storage_dims
+                                                               : std::vector<int64_t>{0};
+            }
+        };
+        storage_of(m_jobs->form().m_inputs, inputs);
+        storage_of(m_jobs->form().m_outputs, outputs);
+    }
     for (size_t i = 0; i < m_num_structs; ++i) {
         m_struct_pool.emplace_back(std::make_shared<ThreadSafeStruct>(inputs,
                                                                       outputs,
@@ -552,6 +613,9 @@ void SessionElement::prepare(const CustomLatencies& custom_latencies,
         m_struct_pool.back()->m_entry = static_cast<uint32_t>(i);
         m_struct_pool.back()->m_anchor_hop = calls.m_largest;
     }
+    // Every chunk of an Async session's pool is free (claim_job_chunk).
+    m_free_job_chunks.store(m_jobs != nullptr ? static_cast<uint32_t>(m_num_structs) : 0U,
+                            std::memory_order::seq_cst);
 
     // The first inference of the new session is the first of a new stream: the engine of each
     // stateful plan resets before its own first one. The state epoch starts over with

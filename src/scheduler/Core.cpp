@@ -40,6 +40,7 @@
 #include "CompletionWord.h"
 #include "FigureKey.h"
 #include "InferenceThread.h"
+#include "JobTable.h"
 #include "RunList.h"
 #include "SessionElement.h"
 #include "ThreadGroup.h"
@@ -245,6 +246,9 @@ struct Core::State {
     struct PoolEntry {
         engine::Model m_model;
         const void* m_carrier = nullptr;
+        /// The contract kind of the handlers the load serves (engine::PlanRequest::m_async, D26):
+        /// part of the key, so an Async handler of a model a Hard handler loaded loads its own.
+        bool m_async = false;
         std::shared_ptr<engine::Loaded> m_loaded;
     };
     std::vector<PoolEntry> m_loaded_models;  ///< The pool of loaded models
@@ -1530,10 +1534,13 @@ void Core::acquire_loaded_locked(State& state,
                                  const engine::PlanRequest& request,
                                  const scheduler::GroupSizes& group_sizes,
                                  SessionElement::PlanSlot& slot) {
-    // Shared: the entry whose record equals the request's on the same carrier.
+    // Shared: the entry whose record equals the request's on the same carrier, for handlers of
+    // the request's contract kind (D26: an offline job never holds an instance a Hard latency
+    // was sized for).
     const void* const carrier = request.m_carrier.get();
     for (const State::PoolEntry& entry : state.m_loaded_models) {
-        if (entry.m_carrier == carrier && entry.m_model == request.m_model) {
+        if (entry.m_carrier == carrier && entry.m_async == request.m_async &&
+            entry.m_model == request.m_model) {
             slot.m_loaded = entry.m_loaded;
             return;
         }
@@ -1571,8 +1578,10 @@ void Core::acquire_loaded_locked(State& state,
     init.context = request.m_context;
     loaded->init(init);
     loaded->load(request.m_model);
-    state.m_loaded_models.push_back(
-        State::PoolEntry{.m_model = request.m_model, .m_carrier = carrier, .m_loaded = loaded});
+    state.m_loaded_models.push_back(State::PoolEntry{.m_model = request.m_model,
+                                                     .m_carrier = carrier,
+                                                     .m_async = request.m_async,
+                                                     .m_loaded = loaded});
     slot.m_loaded = std::move(loaded);
 }
 
@@ -1832,9 +1841,13 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
         // most its chunks, and pops what is left of them before it returns), its priority, and
         // whether its chunks run one at a time. Then on the list: its ring is empty, and nothing
         // of it is pushed before the session is initialised below.
-        session->m_actor.prepare(session->m_struct_pool.size(),
-                                 session->m_priority,
-                                 session->one_chunk_at_a_time());
+        // An Async session's ring holds a job reference per open ticket, pushed by every thread
+        // that submits (scheduler::Actor::push_shared).
+        session->m_actor.prepare(
+            session->has_jobs() ? session->jobs().max_tickets() : session->m_struct_pool.size(),
+            session->m_priority,
+            session->one_chunk_at_a_time(),
+            /*multi_producer=*/session->has_jobs());
         state.m_realtime.add(*session);
 
         // Only the groups' start touches the core's shared state under its lock; the quiesce
@@ -2376,6 +2389,28 @@ bool Core::push_chunk(const std::shared_ptr<SessionElement>& session,
     return true;
 }
 
+bool Core::push_job(SessionElement& session,
+                    const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING {
+    scheduler::Actor& actor = session.m_actor;
+    if (!actor.push_shared(ref)) { return false; }
+    // Behind the push (sequentially consistent, Actor::push_shared), the push's own look whether
+    // the job may start now: a thread that lets the session go, gives a chunk of its pool back or
+    // an instance of its model after this look sees the job in its own look and posts for it
+    // (scheduler::RunList.h). A job behind an earlier one of a session whose jobs run one at a
+    // time posts too while the session is not held: with several producers the earlier one's
+    // look may have come before this push, so the unit is never left to it (a spurious unit at
+    // worst, which its taker drops).
+    bool may_start = !(actor.one_at_a_time() && actor.held()) && session.free_job_chunks() > 0;
+    if (may_start && ref.m_model != nullptr) { may_start = ref.m_model->free_instances() > 0; }
+    if (may_start) {
+        scheduler::RunList& list = existing_state().m_realtime;
+        list.add_units(1);
+        list.wake(1);
+        scheduler::InferenceThread::notify_work();
+    }
+    return true;
+}
+
 void Core::post_process(
     const std::shared_ptr<SessionElement>& session,
     const std::shared_ptr<SessionElement::ThreadSafeStruct>& thread_safe_struct) {
@@ -2416,11 +2451,11 @@ void fail_on_throw(const SessionElement& session,
 
 }  // namespace
 
-void Core::run_inference(SessionElement& session,
-                         SessionElement::ThreadSafeStruct& chunk,
-                         SessionElement::PlanSlot* slot,
-                         uint32_t instance,
-                         engine::StopSignal stop) noexcept {
+InferenceOutcome Core::run_inference(SessionElement& session,
+                                     SessionElement::ThreadSafeStruct& chunk,
+                                     SessionElement::PlanSlot* slot,
+                                     uint32_t instance,
+                                     engine::StopSignal stop) noexcept {
     // The plan the chunk was submitted under (the index stamped in pre_process, and the slot
     // stamped with it), never the session's atomic or its table: the hooks and the engine call
     // below agree with each other and with the chunk's pre_process and post_process, whatever
@@ -2438,16 +2473,20 @@ void Core::run_inference(SessionElement& session,
     const bool timed = chunk.m_timed;
     const std::chrono::steady_clock::time_point started =
         timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    InferenceOutcome outcome;
     try {
         // The processor runner feeds the declared state inside before_inference, ahead of the
         // processor's own hook, and captures it inside after_inference, behind the processor's
         // hook (capi/processor.h): the session knows nothing of it. A failed hook (it recorded
         // itself) skips the rest, and the chunk delivers zeros.
         anira_status status = session.m_processor.before_inference(chunk);
+        outcome.m_phase = ANIRA_PHASE_BEFORE_INFERENCE;
         if (status == ANIRA_OK) {
             const anira_status engine = call_engine(session, slot, chunk, instance, stop);
+            outcome.m_phase = ANIRA_PHASE_INFERENCE;
             if (engine == ANIRA_OK) {
                 status = session.m_processor.after_inference(chunk);
+                outcome.m_phase = ANIRA_PHASE_AFTER_INFERENCE;
             } else {
                 // The engine failed the chunk: zeros at its stream position (below), no
                 // after_inference (the rule of a failed hook), ENGINE on the latch with the
@@ -2479,14 +2518,23 @@ void Core::run_inference(SessionElement& session,
         }
         // A failed hook or engine call: the chunk delivers zeros.
         if (status != ANIRA_OK) { fail_as_zeros(chunk); }
-    } catch (const std::exception& e) { fail_on_throw(session, chunk, e.what()); } catch (...) {
+        outcome.m_status = status;
+    } catch (const std::exception& e) {
+        fail_on_throw(session, chunk, e.what());
+        outcome =
+            InferenceOutcome{.m_status = ANIRA_ERROR_ENGINE, .m_phase = ANIRA_PHASE_INFERENCE};
+    } catch (...) {
         fail_on_throw(session, chunk, "non-std exception");
+        outcome =
+            InferenceOutcome{.m_status = ANIRA_ERROR_ENGINE, .m_phase = ANIRA_PHASE_INFERENCE};
     }
     if (timed) {
         chunk.m_inference_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now() - started)
                                    .count();
     }
+    if (outcome.m_status == ANIRA_OK) { outcome.m_phase = ANIRA_PHASE_INFERENCE; }
+    return outcome;
 }
 
 anira_status Core::call_engine(const SessionElement& session,
@@ -2504,14 +2552,15 @@ anira_status Core::call_engine(const SessionElement& session,
 
     // The engine context of the chunk, on this stack for the duration of the call: the
     // struct's descriptor arrays in slot order (State tensors included), the chunk's entry,
-    // no ticket under the Hard contract, no per-call flags; the prepared handle writes the
-    // loaded pointer, the claimed slot and the own-executor bit into its own copy.
+    // its ticket (an Async job's; none under the Hard contract), no per-call flags; the prepared
+    // handle writes the loaded pointer, the claimed slot and the own-executor bit into its own
+    // copy.
     anira_engine_ctx ctx{};
     ctx.instance = 0;
     ctx.entry = chunk.m_entry;
     ctx.num_inputs = static_cast<uint32_t>(chunk.m_input_tensors.size());
     ctx.num_outputs = static_cast<uint32_t>(chunk.m_output_tensors.size());
-    ctx.ticket = ANIRA_TICKET_INVALID;
+    ctx.ticket = chunk.m_ticket;
     ctx.flags = 0;
     ctx.inputs = chunk.m_input_tensors.data();
     ctx.outputs = chunk.m_output_tensors.data();
@@ -2891,6 +2940,12 @@ void Core::quiesce_session(const std::shared_ptr<SessionElement>& session) {
     scheduler::ChunkRef ref;
     while (actor.peek(head, ref)) {
         if (!actor.pop(head)) { continue; }
+        if (ref.job()) {
+            // An Async job nobody started: it ends CANCELLED (the handler is prepared again or
+            // destroyed), its plan slot's count given back.
+            session->jobs().end_unstarted(ref.m_entry, ref.generation());
+            continue;
+        }
         if (ref.offer()) { scheduler::RunList::note_offer_dropped(); }
         if (!ref.offer() && ref.m_entry < session->m_struct_pool.size()) {
             session->complete_with_zeros(session->m_struct_pool[ref.m_entry]);

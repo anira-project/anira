@@ -31,7 +31,9 @@
  * the first). A session's own chunks start in the order it formed them (its ring).
  *
  * What may start. Within the session's `parallel`: a session whose chunks run one at a time is
- * held by the thread that runs its chunk (Actor::try_hold) and passed over while held. With an
+ * held by the thread that runs its chunk (Actor::try_hold) and passed over while held; an Async
+ * session's job needs a free chunk of the session's pool of parallel chunks, claimed
+ * (SessionElement::claim_job_chunk) before the instance. With an
  * instance of the chunk's model: claimed (engine::Loaded::try_claim) before the chunk is taken,
  * so no chunk ever waits for one in a thread's hand. A hybrid call's offer only while the
  * driver thread has not claimed its chunk: a taken offer claims it for the inference threads
@@ -49,7 +51,10 @@
  *   release since): a session not held, and a free instance of the chunk's model;
  * - by a thread that lets a held session go, when its ring is not empty;
  * - by a thread that gives an instance back, when a chunk may start now that it finds behind
- *   the release (release-then-look).
+ *   the release (release-then-look), and likewise one that gives an Async session's chunk back
+ *   behind the job it ran;
+ * - by a submit, for its job, when the job may start as the look behind its push reads it
+ *   (Core::push_job: the session not held, a free chunk of its pool, a free instance).
  * One release or let-go makes one chunk startable at most, so its thread posts one unit, which a
  * thread inside its loop takes itself at its next look: it adds the unit and wakes nobody; a
  * thread outside its loop (a host's execute()) wakes one. A pick owes a unit too where it gave
@@ -107,10 +112,16 @@ struct Taken {
     /// The session: alive until the taker gives the session's in-flight count back, which the
     /// pick took inside its read section (SessionElement::m_active_inferences).
     SessionElement* m_session = nullptr;
-    /// The chunk's struct (its index in the session's pool).
+    /// The chunk's struct (its index in the session's pool); for an Async job the chunk the pick
+    /// claimed for it (SessionElement::claim_job_chunk), which the taker gives back.
     uint32_t m_entry = 0;
     /// A hybrid call's offer: the chunk is claimed for the inference threads (claim_for_pool).
     bool m_offer = false;
+    /// An Async job (ChunkRef::job): its ticket's slot and generation in the session's job
+    /// table (scheduler::JobTable), which the taker runs on the chunk m_entry.
+    bool m_job = false;
+    uint32_t m_ticket_slot = 0;
+    uint32_t m_job_generation = 0;
     /// The model whose instance the pick claimed (null: none claimed) and the instance.
     engine::Loaded* m_model = nullptr;
     uint32_t m_instance = 0;

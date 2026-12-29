@@ -58,6 +58,10 @@ struct PlanRequest {
     /// Registered only: the context of the handler asking, what the engine's init record names
     /// (anira_init_info.context) when the object is initialised by this request.
     const anira_context* m_context = nullptr;
+    /// The plan is an Async handler's (D26): the pool keeps the loads of Async handlers apart
+    /// from those of Hard handlers, so a Hard and an Async handler of one model hold two loads,
+    /// and Async handlers of one model share one whatever their class.
+    bool m_async = false;
 };
 
 /// The engine object of a built-in engine of this build (BuiltinEngine, uninitialised): what

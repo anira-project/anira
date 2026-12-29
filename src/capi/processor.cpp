@@ -671,7 +671,8 @@ anira_processor_ctx ProcessorRunner::make_ctx(anira_phase phase,
     ctx.variant = chunk.m_variant;
     ctx.num_inputs = static_cast<uint32_t>(m_input_ports.size());
     ctx.num_outputs = static_cast<uint32_t>(m_output_ports.size());
-    ctx.ticket = ANIRA_TICKET_INVALID;
+    // An Async job's ticket; ANIRA_TICKET_INVALID for a Hard stream's chunk.
+    ctx.ticket = chunk.m_ticket;
     ctx.entry = chunk.m_entry;
     ctx.frame = &frame;
     return ctx;

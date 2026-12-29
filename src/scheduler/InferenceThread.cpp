@@ -21,6 +21,7 @@
 #include "../utils/RtLatch.h"
 #include "ChunkMark.h"
 #include "Core.h"
+#include "JobTable.h"
 #include "RunList.h"
 #include "SessionElement.h"
 #include "ThreadGroup.h"
@@ -575,7 +576,60 @@ void InferenceThread::owe_unit(bool next_look_now) noexcept {
     notify_work();
 }
 
+void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
+    s_num_in_flight.fetch_add(1, std::memory_order::acq_rel);
+    struct InFlight {
+        InFlight() = default;
+        ~InFlight() { s_num_in_flight.fetch_sub(1, std::memory_order::acq_rel); }
+        InFlight(const InFlight&) = delete;
+        InFlight& operator=(const InFlight&) = delete;
+        InFlight(InFlight&&) = delete;
+        InFlight& operator=(InFlight&&) = delete;
+    } const in_flight;
+    // The session lives while its in-flight count holds this job (the pick took it).
+    SessionElement& session = *taken.m_session;
+    std::atomic<int>& active = *session.m_active_inferences;
+    SessionElement::ThreadSafeStruct& chunk = *session.m_struct_pool[taken.m_entry];
+    const engine::StopSignal stop{
+        .m_stopping =
+            [](const void* thread) noexcept {
+                return static_cast<const InferenceThread*>(thread)->should_exit();
+            },
+        .m_context = this};
+    uint32_t executor = Core::k_unclaimed;
+    if (taken.m_model != nullptr) {
+        executor = taken.m_instance;
+    } else if (session.inference_threads_run_own_executor()) {
+        executor = Core::k_own;
+    }
+    {
+        // This thread runs a chunk of the session from here: a control entry of the session's
+        // handler called inside it (a processor's hook, an engine's process) is refused instead
+        // of waiting for the job (ChunkMark).
+        const ChunkMark mark(session);
+        session.jobs()
+            .run(session, taken.m_ticket_slot, taken.m_job_generation, chunk, executor, stop);
+    }
+    // Behind the job's end, what the pick took goes back, then one look (RunList.h: the posts):
+    // the chunk first, so that the next holder of a session whose jobs run one at a time finds
+    // one free.
+    session.release_job_chunk(taken.m_entry);
+    if (taken.m_model != nullptr) { taken.m_model->release(taken.m_instance); }
+    bool posts = m_run_list.any_startable(m_reader);
+    if (taken.m_held) {
+        session.m_actor.let_go();
+        posts = posts || !session.m_actor.empty();
+    }
+    if (posts) { owe_unit(looping); }
+    // Last: behind it the session may be released and freed.
+    active.fetch_sub(1, std::memory_order::release);
+}
+
 void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
+    if (taken.m_job) {
+        run_job(taken, looping);
+        return;
+    }
     // In flight from the pick until this thread is done with the chunk (declared first: it ends
     // last).
     s_num_in_flight.fetch_add(1, std::memory_order::acq_rel);

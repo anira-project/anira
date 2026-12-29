@@ -34,6 +34,12 @@ namespace anira {
 /// defined where it is complete).
 class HardStream;
 
+namespace scheduler {
+/// The Async contract's part of a session (src/scheduler/JobTable.h): the form of its jobs and
+/// the ticket table. Held like the Hard stream.
+class JobTable;
+}  // namespace scheduler
+
 namespace engine {
 /// The engine room's interface (src/engines/Adapter.h): the loaded model a plan of the session
 /// runs on and the session's prepared handle over it. Held through smart pointers, which need
@@ -220,6 +226,49 @@ public:
     }
 
     /**
+     * @brief Makes the session an Async one: its job table (the form of its jobs, the ticket
+     * table), installed by the C handler's Async prepare before the session's prepare
+     *
+     * The session's prepare then builds the table's parallel chunks, each with storage for the
+     * slots the form gives storage, and its ring of the run list holds a job reference per ticket,
+     * pushed by any thread at once (scheduler::Actor::push_shared). The table gets the reader slots
+     * of the plan table a submit claims (scheduler::JobTable::with_plans). A session without a Hard
+     * stream alone; control thread, while the session is off the run list.
+     */
+    void install_jobs(std::unique_ptr<scheduler::JobTable> jobs);
+    /// Whether the session is an Async one (install_jobs()).
+    bool has_jobs() const noexcept { return m_jobs != nullptr; }
+    /// The session's job table: the caller knows the session has one (has_jobs()).
+    scheduler::JobTable& jobs() noexcept ANIRA_NONBLOCKING {
+        assert(m_jobs != nullptr && "the job table of a session without one");
+        return *m_jobs;
+    }
+    const scheduler::JobTable& jobs() const noexcept ANIRA_NONBLOCKING {
+        assert(m_jobs != nullptr && "the job table of a session without one");
+        return *m_jobs;
+    }
+
+    /**
+     * @name The chunk pool of an Async session (has_jobs())
+     *
+     * The pool holds the table's parallel chunks; a job runs on one, claimed by the run list's
+     * pick before it takes the job (scheduler::RunList::take), so that no job is taken without
+     * one, and given back by the thread that ran it, behind the job's end, before it looks at the
+     * list again. The count is what the pick reads first (sequentially consistent: a submit's look
+     * and a release's look pair as the run list's posts do).
+     * @{
+     */
+    /// Claims a free chunk: its entry, or false when every chunk runs a job.
+    bool claim_job_chunk(uint32_t& entry) noexcept ANIRA_NONBLOCKING;
+    /// Gives a chunk claim_job_chunk() handed out back.
+    void release_job_chunk(uint32_t entry) noexcept ANIRA_NONBLOCKING;
+    /// How many chunks are free now.
+    uint32_t free_job_chunks() const noexcept ANIRA_NONBLOCKING {
+        return m_free_job_chunks.load(std::memory_order::seq_cst);
+    }
+    /** @} */
+
+    /**
      * @name The facts of the configuration the core reads
      *
      * Read from what the validator derived for the handler's variants (the form they share)
@@ -291,12 +340,13 @@ public:
     /// (Core::k_own) instead of the claim loop on the shared slots: a stateful session under
     /// worker execution, stateful() && !on_driver_thread(), whatever its contract. Its chunks run
     /// one at a time and in order: its actor on the run list is held by the thread that runs one
-    /// (one_chunk_at_a_time); a session without a Hard stream holds one chunk in its pool (one
+    /// (one_chunk_at_a_time); a session with neither part holds one chunk in its pool (one
     /// instance).
     bool inference_threads_run_own_executor() const noexcept;
     /// Whether the run list runs the session's chunks one at a time, in order: a session with a
-    /// Hard stream whose chunks the inference threads run on its own executor,
-    /// has_hard_stream() && inference_threads_run_own_executor() (scheduler::Actor::try_hold).
+    /// Hard stream or a job table whose chunks the inference threads run on its own executor
+    /// (scheduler::Actor::try_hold): a stateful Async session's jobs run one at a time in submit
+    /// order (D12).
     bool one_chunk_at_a_time() const noexcept;
     /// Whether the session runs on an executor of its own beside the shared slots of its plans'
     /// loaded models (engine::PrepareRequest::m_own_executor, ANIRA_PREPARE_OWN_EXECUTOR at the
@@ -369,6 +419,15 @@ public:
 
         /// The boundary every slot's buffer of this chunk starts on, in bytes.
         size_t alignment() const noexcept { return m_block.alignment(); }
+
+        /// A slot's buffer in the chunk's storage: empty for a State slot, and for a slot an
+        /// Async session gives no storage (scheduler::JobSlot::has_storage).
+        std::span<std::byte> input_storage(size_t slot) const noexcept {
+            return slot < m_input_bytes.size() ? m_input_bytes[slot] : std::span<std::byte>{};
+        }
+        std::span<std::byte> output_storage(size_t slot) const noexcept {
+            return slot < m_output_bytes.size() ? m_output_bytes[slot] : std::span<std::byte>{};
+        }
 
         /// Takes the chunk's plan slot off the chunk (m_slot is NULL afterwards): the caller
         /// holds the chunk, uses the slot for the rest of the chunk's worker side and gives the
@@ -512,6 +571,11 @@ public:
         // The struct's position in SessionElement::m_struct_pool: the chunk's entry
         // (anira_engine_ctx::entry, anira_processor_ctx::entry), set by prepare with the pool.
         uint32_t m_entry{0};
+        // The ticket of the job the chunk runs (anira_engine_ctx::ticket,
+        // anira_processor_ctx::ticket): an Async job's, set by its run (scheduler::JobTable);
+        // ANIRA_TICKET_INVALID for a Hard stream's chunk. Plain field of the thread that holds
+        // the chunk.
+        anira_ticket m_ticket{ANIRA_TICKET_INVALID};
         // The anchor hop the chunk runs (D22): the anchor elements its inference advances the
         // stream by, a legal anchor hop (capi::CallAnchorHops); every Streamed slot's hop and
         // window in the chunk follow from it (SessionElement::input_hop_at, shape_chunk). Set where
@@ -628,6 +692,15 @@ public:
         /// RealtimeSanitizer's scope (the exemption Core::call_engine opens). Set by
         /// Core::create_session.
         bool m_realtime_safe = false;
+        /// An Async session's plan (scheduler::JobTable), per slot of either side: whether the
+        /// plan's engine binds the slot's memory in place (its edge ANIRA_EDGE_ZERO_COPY, moved by
+        /// nobody), the plan's half of D10's rule under which a job's conforming tensor is bound
+        /// in place; and the boundary its engine needs a bound buffer on
+        /// (engine::Loaded::buffer_alignment). Set by the C handler's Async prepare before the
+        /// session is on the run list, read by a submit through the plan table.
+        std::vector<uint8_t> m_in_place_inputs;
+        std::vector<uint8_t> m_in_place_outputs;
+        size_t m_buffer_alignment = 0;
         /**
          * @brief The dispatch stamp this plan's engine last ran under: the plan's reset boundary
          *
@@ -1082,6 +1155,8 @@ private:
     /// The entries of the table published last (its indices, the empty ones included): what
     /// select_plan checks an index against, from any thread. Stored by publish_plans().
     std::atomic<uint32_t> m_num_published_plans{0};
+    /// The free chunks of an Async session's pool (claim_job_chunk()).
+    std::atomic<uint32_t> m_free_job_chunks{0};
 
     /// The stamp itself: the index and, for a slot, the count and the copies of what the slot
     /// reports; no slot, variant 0 and no backend for NULL. The caller holds the chunk.
@@ -1093,6 +1168,9 @@ private:
     /// half, null for a session built without one. Owned here; the stream refers back to the
     /// session.
     std::unique_ptr<HardStream> m_hard_stream;
+    /// The session's job table (install_jobs()), null for a session that is no Async one.
+    /// Declared behind the plan table, whose reader slots for submits it holds.
+    std::unique_ptr<scheduler::JobTable> m_jobs;
 
 #if DOXYGEN
     // Since Doxygen does not find classes structures nested in std::shared_ptr
