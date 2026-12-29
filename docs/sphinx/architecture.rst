@@ -99,14 +99,13 @@ Threads
   every Hard handler's work, the normal threads (``anira-normal``) the Async contract's background
   jobs. A group is sized by the live contexts (``ANIRA_THREADS_AUTO``: half the hardware threads, at
   least one; a later context's prepare grows it, nothing shrinks it while it runs), started with the
-  first handler whose work it runs (its threads start at the first prepare) and joined when the
-  last handler is destroyed. A host may bring its own (``anira_inference_thread_create``, declaring
-  the classes each serves) instead. Natively the realtime threads run at real-time priority where
-  the system grants it, on macOS and iOS under the Mach time-constraint policy
-  (:ref:`usage-thread-scheduling`). That OS priority is the group's thread policy alone: a
-  handler's scheduling priority orders the run list and never reaches the kernel
-  (:doc:`scheduling`). On the web the inference threads are Wasm Workers
-  (:doc:`web-api/architecture`).
+  first handler whose work it runs (its threads start at the first prepare) and joined when the last
+  handler is destroyed. A host may bring its own (``anira_inference_thread_create``, declaring the
+  classes each serves) instead. Natively the realtime threads run at real-time priority where the
+  system grants it, on macOS and iOS under the Mach time-constraint policy
+  (:ref:`usage-thread-scheduling`). That OS priority is the group's thread policy alone: a handler's
+  scheduling priority orders the run list and never reaches the kernel (:doc:`scheduling`). On the
+  web the inference threads are Wasm Workers (:doc:`web-api/architecture`).
 - **The log drain thread** (``anira-log``, low priority) delivers the real-time log records,
   natively by default; under ``ANIRA_LOG_DRAIN_MANUAL`` and on the web the host pumps
   ``anira_drain_log`` instead (:doc:`logging`).

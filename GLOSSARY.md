@@ -76,7 +76,8 @@ _Avoid_: queue, producer
 
 **Deadline**:
 When a Hard chunk is due: the start of the first call that pops one of its samples, plus that call's
-wait share under its driver ratio. Within one priority the run list takes the chunk due first.
+wait share under its driver ratio, for the earliest any host of its contract's grid of blocks may
+need it. Within one priority the run list takes the chunk due first.
 _Avoid_: due time, expiry
 
 **Pickup margin**:

@@ -25,7 +25,8 @@ A handler's contract carries a scheduling class and a value (``contract.scheduli
 .. code-block:: cpp
 
     anira::Hard meter{/* ... */};
-    meter.scheduling = {.policy = ANIRA_SCHEDULING_REALTIME, .value = 60};  // after the main effect's 80
+    // after a main effect at the default 80
+    meter.scheduling = {.policy = ANIRA_SCHEDULING_REALTIME, .value = 60};
 
 .. code-block:: c
 
@@ -77,11 +78,11 @@ time: the run list holds the session while one of its chunks runs. A chunk whose
 instance stays on its session's ring while the thread takes another session's chunk, and the thread
 that gives an instance back wakes a thread for it.
 
-The priorities order the handlers of one process, every context included: the run list is the
-core's, one per process for every handler of this copy of anira.
+The priorities order the handlers of one process, every context included: the core, one per
+process for every handler of this copy of anira, keeps one run list per scheduling class.
 
-What the order costs was measured on the run list's first release (#338, Linux x86_64, the threads
-in the normal class):
+What the order costs was measured on the run list (#338, Linux x86_64, the threads in the normal
+class):
 
 - an idle thread's p99 pickup under ``ANIRA_WAIT_BLOCKING`` is 3.0 µs after 0.1 ms idle and 5.1 µs
   after 1 ms, and under ``ANIRA_WAIT_SPIN_BACKOFF`` 80.7 and 100.1 µs; the pickup margin a latency
@@ -90,6 +91,8 @@ in the normal class):
   1 to 4 ns a session;
 - each session's ring holds a reference to every chunk of its pool, 24 bytes a chunk, allocated at
   prepare.
+
+.. _scheduling-sched-fifo:
 
 The two differences from ``SCHED_FIFO``
 ---------------------------------------
@@ -101,11 +104,17 @@ priority. They differ in two:
 - **anira never preempts a running chunk.** Under ``SCHED_FIFO`` a thread of a higher priority that
   becomes runnable takes the CPU at once. On the run list a chunk of a higher priority waits until
   a thread is free: when every thread runs a chunk of a lower priority, until the first of them
-  ends. Its wait is at most the longest of those inferences. A handler's latency counts its own
-  inferences on the group's threads (:doc:`latency`), not other handlers' chunks that hold them.
+  ends. Chunks of its priority or above that come before it in the order, and a model with no free
+  instance, add to that wait. A handler's latency counts its own inferences on its model's
+  instances (:doc:`latency`), not other handlers' chunks that hold the threads, so waiting behind
+  them can make it miss a block.
 - **Within one priority the earliest deadline runs first.** ``SCHED_FIFO`` runs the threads of one
   priority in the order they became runnable. The run list takes the chunk due first, whatever was
-  pushed earlier, and only sessions equal in priority and deadline go in turn.
+  pushed earlier, and only sessions equal in priority and deadline go in turn. Under an overload
+  that lasts, this order has a weakness of its own, which the pass-over breaks for some sessions
+  (:ref:`scheduling-overload`).
+
+.. _scheduling-os-priority:
 
 A handler's priority is not a thread's
 --------------------------------------
@@ -140,8 +149,8 @@ the inference threads reads the monotonic clock once for it.
   period;
 - a handler of hop and block 4096 forms a chunk due 85.3 ms after its call.
 
-A thread that comes free takes the hop-64 chunk first, even when the hop-4096 chunk was pushed
-before it.
+A thread that comes free takes whichever is due first: a hop-64 chunk formed up to 84 ms after a
+hop-4096 chunk still goes before it.
 
 The rule for block ranges, fractional blocks and several streams is in :ref:`latency-deadline`.
 A call that starts late moves the deadlines of the chunks it forms later by as much: the deadline
@@ -158,7 +167,8 @@ the deadline order has a known weakness, **earliest-deadline-first's domino effe
 the threads run the oldest chunks first. Under an overload that lasts, each of them finishes too
 late for its block, so equal sessions miss every block, all of them, until the load drops.
 
-anira breaks this for most sessions by **passing over** a chunk whose block was already missed.
+anira breaks this, for the sessions listed below, by **passing over** a chunk whose block was
+already missed.
 When a call misses a block (``ANIRA_MISSED``), the chunks in flight whose every output sample the
 catch-up will discard are marked. A thread that takes a marked chunk completes it as zeros without
 running it, and goes on to chunks that can still make their blocks. The driver thread reads no
@@ -183,8 +193,8 @@ execution, without a processor that fills ``before_inference``, ``after_inferenc
 
 **A stateful session under a sustained overload can miss every block.** Each of its chunks runs
 after the one before, late, and each is then discarded. What helps is what helps any overload: less
-load on its threads, a lighter model, or a priority above the handlers it shares the threads with,
-so that its chunks go first.
+load on its threads or a lighter model; where other handlers' load is what overloads it, a priority
+above theirs, so that its chunks go first.
 
 A hop that finds every inference slot of its session busy is dropped either way. It costs one hop of
 the miss policy's fill, and ``rt_error`` reports ``ANIRA_ERROR_CAPACITY`` (:doc:`latency`).
@@ -197,7 +207,8 @@ What needs a machine with real-time rights
 The figures on this page come from a machine that grants no real-time rights: no ``rtprio`` and no
 ``RLIMIT_NICE``, every thread in the normal class at nice 5. There the OS preempts the inference
 threads and the host's thread alike. In #338's measurements a heavy load (eight sessions at 80 % of
-two threads, under ``ANIRA_WAIT_SPIN_BACKOFF``) missed 0.02 % of its blocks. Each burst of misses
+two threads, under ``ANIRA_WAIT_SPIN_BACKOFF``; the first command below) missed 0.02 % of its
+blocks. Each burst of misses
 began with an inference thread that started nothing for 2.4 to 3.7 ms, taken off its CPU.
 
 Under ``SCHED_FIFO`` those preemptions should go. That is not yet measured. Measuring it needs a
@@ -213,7 +224,7 @@ grant and check them):
   .. code-block:: bash
 
       taskset -c 8-15 build/probe/test/anira_realtime_harness --sessions 8 --load 0.2 --threads 2 \
-            --seconds 20 --label heavy --out harness.csv
+            --wait spin --seconds 20 --label heavy-spin --out harness.csv
       taskset -c 8-15 build/probe/test/anira_realtime_harness --sessions 8 --load 0.2 --threads 2 \
             --spike-every 250 --spike-factor 8 --seconds 20 --label spike --out harness.csv
       taskset -c 8-15 build/probe/test/anira_realtime_harness --sessions 8 --load 0.26 --threads 2 \
@@ -224,8 +235,8 @@ grant and check them):
 
 - **The backoff probe** (``anira_backoff_probe``, :ref:`contributing-backoff-probe`): an idle
   thread's pickup after an idle gap, under each idle wait, and with ``--sessions`` beside idle
-  sessions on the run list. On CI each Linux image runs it a second time under ``sudo`` (the
-  ``-rt`` leg), where its threads get ``SCHED_FIFO``.
+  sessions on the run list. On a dispatch of ``build_benchmark`` each Linux image runs it a second
+  time under ``sudo`` (the ``-rt`` leg), where its threads get ``SCHED_FIFO``.
 
   .. code-block:: bash
 
