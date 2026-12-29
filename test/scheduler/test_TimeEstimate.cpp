@@ -5,9 +5,11 @@
 // measures (the smallest legal window, the largest a call runs, the legal window nearest their
 // middle). Plain arithmetic over dyadic times, which every step represents exactly.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -361,4 +363,36 @@ TEST(TimeEstimate, TheCoveringEstimateLiesAboveEveryPlansAtEveryWindow) {
     const TimeEstimate apart = TimeEstimate::covering(other, plans[0]);
     EXPECT_EQ(apart.at(1), plans[0].peak());
     EXPECT_FALSE(apart.spans_windows());
+}
+
+// The covering estimate covers each plan whatever the figures' last bits: three plans near a
+// measured session's (a line slowest at the smallest window, a curve slowest at the largest, a
+// line just below it there), each figure within 2 % of its value, 20000 times. Read through the
+// line, low + slope (high - low) can round an ulp below high, which refused about 3.5 % of these.
+TEST(TimeEstimate, TheCoveringEstimateCoversEachPlanToTheLastBit) {
+    std::mt19937 generator(7);
+    std::uniform_real_distribution<double> within(0.98, 1.02);
+    const auto points = [&](double low, double mid, double high) {
+        return MeasuredPoints{.m_low = {.m_window = k_low, .m_ms = low * within(generator)},
+                              .m_mid = {.m_window = k_mid, .m_ms = mid * within(generator)},
+                              .m_high = {.m_window = k_high, .m_ms = high * within(generator)}};
+    };
+    size_t refused = 0;
+    for (int run = 0; run < 20000; ++run) {
+        const std::array<TimeEstimate, 3> plans{TimeEstimate::through(points(0.226, 1.033, 1.855)),
+                                                TimeEstimate::through(points(0.126, 1.74, 1.879)),
+                                                TimeEstimate::through(points(0.107, 0.655, 1.878))};
+        TimeEstimate covering;
+        for (const TimeEstimate& plan : plans) {
+            covering = TimeEstimate::covering(covering, plan);
+        }
+        for (const TimeEstimate& plan : plans) {
+            if (!covering.covers(plan)) { ++refused; }
+        }
+        if (!covering.covers(
+                TimeEstimate::flat(std::min(plans[2].at(k_low), plans[2].at(k_high))))) {
+            ++refused;
+        }
+    }
+    EXPECT_EQ(refused, 0U);
 }

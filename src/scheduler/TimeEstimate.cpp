@@ -176,13 +176,17 @@ TimeEstimate TimeEstimate::covering(const TimeEstimate& first,
     }
     // The windows of the one that spans them (both, where both do): the larger figure at each end,
     // the line through them, and the larger bow. A flat estimate's figure is its value at both
-    // ends and its bow 0.
+    // ends and its bow 0. The ends are the measured points themselves, not the line read there:
+    // low + slope (high - low) can round an ulp below high, and the covering would not cover.
+    const auto end = [](const TimeEstimate& estimate, bool high) {
+        if (!estimate.spans_windows()) { return estimate.m_points.m_high.m_ms; }
+        return high ? estimate.m_points.m_high.m_ms : estimate.m_points.m_low.m_ms;
+    };
     const TimeEstimate& spanning = first_spans ? first : second;
     TimeEstimate covered = spanning;
     MeasuredPoints& points = covered.m_points;
-    points.m_low.m_ms = std::max(first.at(points.m_low.m_window), second.at(points.m_low.m_window));
-    points.m_high.m_ms =
-        std::max(first.at(points.m_high.m_window), second.at(points.m_high.m_window));
+    points.m_low.m_ms = std::max(end(first, false), end(second, false));
+    points.m_high.m_ms = std::max(end(first, true), end(second, true));
     points.m_mid.m_ms = std::max(first.at(points.m_mid.m_window), second.at(points.m_mid.m_window));
     covered.m_slope = (points.m_high.m_ms - points.m_low.m_ms) /
                       static_cast<double>(points.m_high.m_window - points.m_low.m_window);
@@ -192,9 +196,12 @@ TimeEstimate TimeEstimate::covering(const TimeEstimate& first,
 }
 
 bool TimeEstimate::covers(const TimeEstimate& other) const noexcept {
+    // A flat figure: at or below this estimate's least, an end (the bow is never below 0), read
+    // from the measured points as covering() takes them.
     if (!other.spans_windows()) {
-        return other.m_points.m_high.m_ms <=
-               std::min(at(m_points.m_low.m_window), at(m_points.m_high.m_window));
+        const double least = spans_windows() ? std::min(m_points.m_low.m_ms, m_points.m_high.m_ms)
+                                             : m_points.m_high.m_ms;
+        return other.m_points.m_high.m_ms <= least;
     }
     if (!spans_windows()) { return other.peak() <= m_points.m_high.m_ms; }
     if (other.m_points.m_low.m_window != m_points.m_low.m_window ||

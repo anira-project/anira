@@ -319,9 +319,9 @@ TEST(AbiEstimate, EachShapeGetsItsEstimateAndTheRowReportsItsPoints) {
     const anira::TimeEstimate& session_budget =
         anira_test::session_of(rig.m_handler)->hard_stream().m_budget;
     double slowest_ms = 0.0;
-    for (const anira_plan_info& row : rows) {
-        slowest_ms = std::max(slowest_ms, estimate_of(row).peak());
-        EXPECT_TRUE(session_budget.covers(estimate_of(row))) << "plan " << row.variant;
+    for (size_t plan = 0; plan < rows.size(); ++plan) {
+        slowest_ms = std::max(slowest_ms, estimate_of(rows[plan]).peak());
+        EXPECT_TRUE(session_budget.covers(estimate_of(rows[plan]))) << k_shapes[plan];
     }
     EXPECT_GE(session_budget.peak(), slowest_ms);
     EXPECT_FALSE(estimate_of(rows[0]).is_curve()) << "linear: the line";
