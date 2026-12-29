@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <ratio>
 #include <span>
 #include <string>
@@ -35,6 +36,7 @@
 #include "capi/validate.h"  // IWYU pragma: keep (capi::CallAnchorHops, which largest_per_hop takes)
 #include "handler_support.h"
 #include "scheduler/HardStream.h"
+#include "scheduler/LatencyCalculator.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/TimeEstimate.h"
 
@@ -787,6 +789,21 @@ TEST(AbiEstimate, AHybridAddReadsTheStreamsEstimateAtEachWindow) {
     const anira::TimeEstimate added = estimate_of(rows[1]);
     EXPECT_LT(added.peak(), stream.peak()) << "the added plan's peak is the lower";
     EXPECT_GT(added.at(k_low), stream.at(k_low) * 2.0) << "its smallest window takes longer";
+    // The two delays the add compares, each window at its estimate: the stream collects every
+    // batch in its own call, the added plan a call later at a block of 64. Compared by their peaks
+    // alone (one time for every window) the stream's delay would be a call too, and no add warns.
+    const std::shared_ptr<anira::SessionElement> session = anira_test::session_of(rig.m_handler);
+    ASSERT_NE(session, nullptr);
+    const auto delay = [&](const anira::TimeEstimate& times) {
+        return anira::LatencyCalculator::hybrid_delay(session->m_derived,
+                                                      session->hard_stream().m_contract,
+                                                      session->m_num_instances,
+                                                      times,
+                                                      session->hard_stream().m_pickup_margin_ms);
+    };
+    EXPECT_EQ(delay(stream), 0) << "the stream's batches";
+    EXPECT_EQ(delay(added), 1) << "the added plan's batches";
+    EXPECT_EQ(delay(anira::TimeEstimate::flat(stream.peak())), 1) << "the stream's peak alone";
 #ifdef ENABLE_LOGGING
     EXPECT_EQ(anira_test::count_records(collector, "the hybrid stream is sized for", "native"), 1U);
 #endif
