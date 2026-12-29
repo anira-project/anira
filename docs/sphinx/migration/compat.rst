@@ -107,7 +107,8 @@ single forms carry one slot per side; a block above the ``HostConfig`` buffer si
 ``pop_data`` with a deadline also waits on a handler without a blocking ratio, and every
 wait sleeps on the inference's semaphore (the contract's ``driver_wait``, :ref:`usage-driver-wait`);
 ``process`` under a blocking ratio and ``pop_data`` with a deadline wait for their own
-block alone, timed from the start of the call;
+block alone (over a range whose calls collect what they submit, also for the inferences in
+flight, :ref:`usage-wait`), timed from the start of the call;
 ``set_non_realtime`` is never refused (a waiting call without an inference loop fails instead);
 ``set_inference_backend`` of a backend without a plan logs and keeps the selection;
 ``get_num_inference_threads`` is the pool size, 3.x's realtime threads, 0 until the first
@@ -294,14 +295,18 @@ What differs from 2.x:
   push larger than its ring. Prepare with the largest block the host passes, with
   ``m_allow_smaller_buffers`` for the smaller ones: the Hard contract's range then starts at one
   sample of the finest stream, which is also its quantum (``host_block_min`` and
-  ``host_block_quantum``), so the latency counts every smaller block 2.x counted.
+  ``host_block_quantum``), so the latency counts every smaller block 2.x counted, and every
+  sequence of them besides, which 2.x did not (:ref:`latency-sequences`): where an inference does
+  not fit the smallest block's wait, the figure holds at least one hop and a whole buffer, more
+  than 2.x reported for the same configuration.
 - **Waits:** ``push_data`` never waits (2.x waited under ``set_non_realtime``); ``pop_data`` with
   a deadline also waits on a handler without a blocking ratio (2.x neither waited nor
   collected), and every wait sleeps on the inference's semaphore as 2.x's blocking wait did
   (the contract's ``driver_wait``, ``ANIRA_WAIT_BLOCKING`` by default, :ref:`usage-driver-wait`);
   ``process`` under a blocking ratio and ``pop_data`` with a deadline wait for their own block
-  alone, at most to the deadline, which counts from the start of the call: 2.x waited for
-  every inference in flight, timed from after the call's submit. An inference the block does
+  alone (over a range whose calls collect what they submit, also for the inferences in flight,
+  :ref:`usage-wait`), at most to the deadline, which counts from the start of the call: 2.x
+  waited for every inference in flight, timed from after the call's submit. An inference the block does
   not need is collected by a later call, and a Static output it captures arrives there,
   unless it is done by the time the block is (the call collects it then);
   ``set_non_realtime(true)`` is never refused, and without an inference loop each waiting call

@@ -249,6 +249,7 @@ inference threads cannot keep up), then the report at Info:
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the model's figure from an earlier prepare (6 inferences, stable, 21 s ago): 4.849 ms (median 4.708 ms; before_inference 2.004 ms, after_inference 1.003 ms); real-time factor 0.45 of 4 parallel inferences (load 0.11; pickup margin 0.100 ms, counted once per call): comfortable (89 % headroom)
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 9.100 ms (median 8.870 ms) on the inference threads; real-time factor 0.85 of 1 parallel inference (load 0.85; pickup margin 0.100 ms, counted once per call): marginal (15 % headroom); the stream may miss blocks under load
     anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 32 inferences (the last four 1.701-2.380 ms); the budget is their maximum, 2.380 ms
+    anira_handler_prepare: plan 0 (onnxruntime, cpu): the warm-up did not settle in 40 inferences (over the measured window lengths; the largest window's: the last four 1.812-1.890 ms); the budget is their maximum, 1.890 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): measured 1.842 ms per inference, above the explicit budget 1.500 ms; the latency is sized for 1.500 ms
     anira_handler_prepare: plan 0 (onnxruntime, cpu): no warm-up; real-time factor 0.47 of 4 parallel inferences (load 0.12; pickup margin 0.100 ms, counted once per call) from the explicit budget 5.000 ms: unmeasured
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13; pickup margin 0.100 ms, counted once per call): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
@@ -261,6 +262,23 @@ These lines come from different prepares; one prepare writes one measurement rec
 its Warnings, the session record and the report. The plan line names the handler's execution
 (:ref:`usage-execution`) and the pickup margin the row carries (``pickup_margin_ms``,
 :ref:`usage-pickup-margin`; 0.000 ms for an inline plan).
+
+**A flexible window's estimate.** Where the calls vary in length (a flexible window,
+:ref:`usage-flexible-windows`) each plan's measurement record is followed by one Info record naming
+the estimate of a window's time its figures read and why: the line through the two measured ends,
+with where the middle point lay; the curve through the three points, with how far the middle lay
+above the line; or, without a measurement, the explicit budget for every window. Its measurement
+record counts every pass's inferences and names the largest window's figure. Under a measured
+budget the session's record names the peak of the estimate the session is sized for, at or above
+every plan's at each window (:ref:`latency-window-time`), which may lie above every plan's own
+figure:
+
+.. code-block:: text
+
+    anira_handler_prepare: plan 0 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.226 and 1.858 ms), the middle point (window 2080, 1.037 ms) 0.001 ms above it, within the warm-up's tolerance of 0.207 ms
+    anira_handler_prepare: plan 1 (my.engine, cpu): estimate: curve, the middle point lay 0.471 ms above the line, beyond the warm-up's tolerance of 0.304 ms: the parabola through the windows 64, 2080 and 4128 (0.111, 1.522 and 2.005 ms), only between the two ends
+    anira_handler_prepare: plan 2 (my.engine, cpu): estimate: line through the windows 64 and 4128 (0.109 and 1.881 ms), the middle point (window 2080, 0.655 ms) on or below it
+    anira_handler_prepare: budget 2.025 ms, measured (the peak of an estimate covering 3 plans at each window), pickup margin 0.100 ms, counted once per call: comfortable; latency 4260 samples, 272 entries
 
 **A range counted in steps of its smallest block.** A Hard block range without
 ``host_block_quantum`` whose ``host_block_min`` is below one anchor element (a control-rate model's
@@ -293,22 +311,22 @@ ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``), and so does an
 entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
-**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`usage-hybrid`) a plan's record reads
-the two loads its verdict takes the worse of: the load of its ``k`` parallel inferences, as a
-worker plan's, and the driver thread's share of a block against the driver ratio. Beside them it
-prints the largest delay of a call's batch in calls, with the pickup margin it counts once per
-call, and the inline load, what the driver thread takes when no inference
-thread is free; its pass ran on the preparing thread. The session's record is a worker's with the
-execution, the ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes
-one Info record of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan
-needs more calls than the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of
-2048, 3 realtime threads (``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
+**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`its contract option <usage-hybrid>`) a
+plan's record reads the two loads its verdict takes the worse of: the load of its ``k`` parallel
+inferences, as a worker plan's, and the driver thread's share of a block against the driver ratio.
+Beside them it prints the largest delay of a call's batch in calls, with the pickup margin it counts
+once per call, and the inline load, what the driver thread takes when no inference thread is free;
+its pass ran on the preparing thread. The session's record is a worker's with the execution, the
+ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes one Info record
+of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan needs more calls than
+the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of 2048, 3 realtime
+threads (``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
 
 .. code-block:: text
 
     anira_handler_prepare: plan 0 (anira.v2.custom, cpu): no warm-up; real-time factor 2.81 of 4 parallel inferences, execution hybrid (load 0.70; the driver thread's share 0.71 against the driver ratio 0.50; a call's batch collected up to 1 calls later, pickup margin 0.100 ms, counted once per call; inline load 2.81, the driver thread alone) from the explicit budget 30.000 ms: unmeasured
     anira_handler_prepare: execution hybrid, driver ratio 0.50, 4 parallel inferences, a call's batch collected up to 1 calls later, budget 30.000 ms, explicit, pickup margin 0.100 ms, counted once per call: unmeasured; latency 2048 samples, 16 entries
-    anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range completes two hops (host_block_max 512 samples of the anchor: 1 at most)
+    anira_handler_prepare: execution hybrid resolves to inline: no call of the host block range runs two inferences (host_block_max 512 samples of the anchor: 1 at most)
 
 **What auto chose.** Under ``ANIRA_EXECUTION_AUTO`` the prepare writes one Info record of the
 execution it resolved and why, ahead of the build's records: inline, where every promise is there

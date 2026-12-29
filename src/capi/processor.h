@@ -260,6 +260,11 @@ private:
     /// Whether the chunk's plan keeps its own aliasing of the State pairs (the chunk's copy of
     /// its plan slot's flag, taken at the stamp).
     bool aliases_state(const Chunk& chunk) const noexcept ANIRA_NONBLOCKING;
+    /// Gives every ring of one side the chunk's hop of its slot (anira_ring::set_hop), ahead of
+    /// the phase that moves it: the slot's hop under the chunk's anchor hop (D22,
+    /// SessionElement::input_hop_at, output_hop_at), what the default bodies move and the count
+    /// check expects.
+    void set_hops(Ports& ports, bool input, const Chunk& chunk) noexcept ANIRA_NONBLOCKING;
     /// The count check around the two ring-moving phases, over the stream ports of one side:
     /// snapshot() reads available() of every channel ahead of the phase; the check behind it
     /// repairs a shortfall (an input ring discards to its hop, an output ring is topped up with

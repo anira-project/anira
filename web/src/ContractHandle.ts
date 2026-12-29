@@ -47,7 +47,8 @@ export type HardContractOptions = {
    * The inference budget in milliseconds (`ANIRA_BUDGET_EXPLICIT`, `anira::Hard::budget` from a
    * duration): how long an inference may take before its block is late, a reproducible latency.
    * Left out (the default), the budget the warm-up pass measures (`ANIRA_BUDGET_MEASURED`): the
-   * slowest plan's figure, a latency that depends on the machine. The warm-up pass also measures
+   * slowest plan's figure (where the calls vary in length, an estimate at or above every plan's at
+   * each window), a latency that depends on the machine. The warm-up pass also measures
    * the inference time; a measured budget is the maximum of its last four inferences; under an
    * explicit budget the timings are only reported.
    */
@@ -86,7 +87,8 @@ export type HardContractOptions = {
    * The share of each host block's period the driver thread may spend on inference, running it
    * or waiting for it (`anira::Hard::driver_ratio`, `anira_contract_hard_set_driver_ratio`): a
    * share from 0 to 1. Under worker execution a process call that requests a Streamed block
-   * waits for it up to that share of the call's block, and the latency is sized for that wait;
+   * waits for it (over a range whose calls collect what they submit, for the inferences in flight
+   * too) up to that share of the call's block, and the latency is sized for that wait;
    * under inline execution nothing waits, and a plan is comfortable while its inferences take
    * less than that share of a block's period (`PlanInfo.rtVerdict`). Left out (the default):
    * `ANIRA_DRIVER_RATIO_AUTO`, and no setter is called; the prepare resolves it with the

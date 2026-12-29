@@ -196,8 +196,9 @@ node's buffers to ``anira_handler_process`` as tensors and applies the miss rule
 (:doc:`audio_nodes`). Connect ``audioNode.node`` into the graph. ``params`` serves float32 Static scalars as AudioParams of the node;
 ``staticInputs`` serves Static inputs of any shape through ``audioNode.setStaticInput``. For an
 ``OfflineAudioContext`` render that waits for its inferences, pass ``waitMs``: every quantum
-then waits for its own block, at most ``waitMs`` (the Workers are running already: the
-prepare awaited ``context.ready()``).
+then waits for its own block (over a range whose calls collect what they submit, for the
+inferences in flight too, :ref:`usage-wait`), at most ``waitMs`` (the Workers are running
+already: the prepare awaited ``context.ready()``).
 
 6. Teardown
 -----------

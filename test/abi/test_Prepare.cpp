@@ -1312,8 +1312,9 @@ TEST(AbiPrepare, ThePlanReportIsLoggedAtInfo) {
 
 // The window a slot runs at, in the plan report's rows and the prepare log's slot lines, the same
 // in every plan: a window derived from the Time extent ("in"), one derived on a dynamic Time
-// axis and pinned to the anchor hop ("out"), a declared flexible one pinned likewise ("env"),
-// and no window on a Static slot ("gain").
+// axis, which follows the anchor hop ("out"), a declared flexible one likewise ("env"), at the
+// smallest anchor hop (the anchor's fixed window here, the only one), and no window on a Static
+// slot ("gain"). A flexible window needs an engine with per-call lengths (D31).
 TEST(AbiPrepare, ThePlanReportShowsTheWindowInUseAndWhetherItWasDerived) {
     const Context context(2, ANIRA_WAIT_SPIN_BACKOFF, ANIRA_LOG_INFO);
     RecordCollector collector;
@@ -1329,7 +1330,9 @@ TEST(AbiPrepare, ThePlanReportShowsTheWindowInUseAndWhetherItWasDerived) {
     model.output(stream("out", ANIRA_DYNAMIC));
     model.output(stream("env", ANIRA_DYNAMIC).window(1, ANIRA_UNBOUNDED, 0));
     const std::vector<anira_backend_id> candidates = custom_candidates();
-    Handler handler(context, model, candidates);
+    anira_test::GateEngine per_call;  // a pass-through with per-call lengths
+    per_call.m_flags = ANIRA_ENGINE_FLAG_DYNAMIC_TIME;
+    Handler handler(context, model, candidates, {}, per_call.engine());
     ASSERT_EQ(handler.prepare(explicit_contract()), ANIRA_OK) << handler.m_err.message;
     const anira_plan_report* report = anira_handler_plan_report(handler.m_handler);
     const uint32_t num_plans = anira_plan_report_num_plans(report);
@@ -1352,11 +1355,11 @@ TEST(AbiPrepare, ThePlanReportShowsTheWindowInUseAndWhetherItWasDerived) {
         {{.m_name = "out",
           .m_derived = 1U,
           .m_window = k_block_size,
-          .m_log = ", window 512 (derived, flexible, pinned to the anchor hop), hop 512, bound"},
+          .m_log = ", window 512 (derived, flexible: the smallest a call runs), hop 512, bound"},
          {.m_name = "env",
           .m_derived = 0U,
           .m_window = k_block_size,
-          .m_log = ", window 512 (flexible, pinned to the anchor hop), hop 512, bound"}}};
+          .m_log = ", window 512 (flexible: the smallest a call runs), hop 512, bound"}}};
     for (uint32_t plan = 0; plan < num_plans; ++plan) {
         for (const bool is_input : {true, false}) {
             std::array<anira_plan_slot, 2> rows{};
@@ -1815,7 +1818,7 @@ TEST(AbiWarmup, TheSessionRunsTheSlowestPlansFigure) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, slowest);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), slowest);
     EXPECT_GE(engine.m_calls.load(), 4) << "UNTIL_STABLE runs four at least";
 }
 
@@ -1854,7 +1857,7 @@ TEST(AbiWarmup, AModelTooSlowForTheStreamStillPrepares) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, plan_row(handler).budget_ms);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), plan_row(handler).budget_ms);
     std::vector<float> block(k_block, 0.5F);
     const std::array<float*, 1> ptrs{block.data()};
     const anira_tensor io = anira_test::planar_f32(ptrs.data(), 1, k_block);
@@ -1878,7 +1881,7 @@ TEST(AbiWarmup, AnExplicitBudgetIsNotReplacedByTheMeasurement) {
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
-    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget_ms, 1.0);
+    EXPECT_DOUBLE_EQ(session->hard_stream().m_budget.peak(), 1.0);
     // The factor and the verdict are the measurement's, not the declared budget's.
     EXPECT_GE(plan_row(handler).measured_ms, 30.0);
     EXPECT_GE(plan_row(handler).rt_factor, 2.8);
@@ -1997,7 +2000,7 @@ TEST(AbiWarmup, AnEntryCountThatMovesPreparesTheUserCodeAgain) {
     const anira::LatencyCalculator at_figure(handler.m_handler->m_derived,
                                              hard,
                                              session->m_num_instances,
-                                             session->hard_stream().m_budget_ms,
+                                             session->hard_stream().m_budget,
                                              session->hard_stream().m_pickup_margin_ms);
     ASSERT_NE(at_pass.get_num_structs(), at_figure.get_num_structs())
         << "the geometry no longer moves the entry count";

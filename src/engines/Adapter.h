@@ -62,10 +62,10 @@ namespace anira::engine {
 /// One tensor of a loaded model as its engine is handed it: the canonical name, the export's
 /// name where the entry's tensors record names the slot (empty otherwise: the slot then binds
 /// by its canonical name where the engine's side has one, else by its position), the engine's
-/// extents (the entry's layout applied to the spec's) at
-/// the pinned window, the spec's dtype and the element count as the record's builder states it
-/// (the product of the extents; a call's extents and the warm-up's scratch count with
-/// template_elements, from the extents themselves).
+/// extents (the entry's layout applied to the spec's) at the largest window a call runs, the
+/// spec's dtype and the element count as the record's builder states it (the product of the
+/// extents; a call's extents and the warm-up's scratch count with template_elements, from the
+/// extents themselves).
 struct TensorInfo {
     /// The Time axis of the engine's tensor: its index among the engine's extents (the layout
     /// applied) and the smallest Time extent a call carries on it; the template's extent there
@@ -311,14 +311,21 @@ struct Model {
     bool output_is_data_dependent(size_t slot) const noexcept;
 };
 
+/// The tensors of a record whose calls vary in length (TensorInfo::time_varies), as a refusal
+/// names them: "input slot 0 'in' (Time axis 2, 1 to 512)", in slot order, inputs first.
+std::string varying_time_axes_text(const Model& model);
+
 /// The warm-up of a built-in adapter's executor over scratch of its own (warm_up_scratch: zeros
 /// in, the results discarded), one context over every slot of `model`: `at_template` calls at
 /// the template's extents, then, for a record whose calls vary in length (Model::time_varies),
 /// `at_smallest` calls at the smallest extents, so that from the executor's first call on no
 /// length a call carries asks the runtime for more than a steady one (#322), and so that a
 /// model that cannot run the smallest extents fails here, at load: a StatusError of that pass
-/// is thrown again with that said. `call(ctx, first)` runs one inference over the context;
-/// `first` is true for the first call at the template.
+/// is thrown again with that said, and an ANIRA_ERROR_ENGINE as ANIRA_ERROR_CONFIG naming the
+/// tensors whose length varies: the template ran, so the model runs one length alone (a graph
+/// of a fixed Time extent), which a record of varying calls, a flexible window, does not admit
+/// (D31). `call(ctx, first)` runs one inference over the context; `first` is true for the first
+/// call at the template.
 template <typename Call>
 void warm_up_over_scratch(const Model& model,
                           uint32_t at_template,
@@ -350,11 +357,18 @@ void warm_up_over_scratch(const Model& model,
         try {
             call(std::as_const(ctx), false);
         } catch (const StatusError& error) {
-            throw StatusError(error.status(),
-                              std::string(error.what()) +
-                                  " (the warm-up at the smallest extents a call of this record "
-                                  "carries: a record whose calls vary in length needs a model "
-                                  "that runs them)");
+            const bool fixed_length = error.status() == ANIRA_ERROR_ENGINE;
+            throw StatusError(
+                fixed_length ? ANIRA_ERROR_CONFIG : error.status(),
+                std::string(error.what()) +
+                    " (the warm-up at the smallest extents a call of this record carries: a "
+                    "record whose calls vary in length needs a model that runs them" +
+                    (fixed_length ? "; the model ran the template's extents and not these, along " +
+                                        varying_time_axes_text(model) +
+                                        ": a flexible window promises every legal length per "
+                                        "call; declare a fixed window (window_min = window_max) "
+                                        "for a model of one length)"
+                                  : std::string(")")));
         }
     }
 }

@@ -272,12 +272,12 @@ resolves to under worker execution, the block entries never wait and read no clo
 inference is not done is a miss. An inline handler (``ANIRA_EXECUTION_INLINE``,
 :ref:`usage-execution`) never waits whatever its ratio: its call runs the inferences it completes
 itself, before it collects, so its block is never late, and its ``_wait`` twins wait for nothing
-either. A hybrid handler (``ANIRA_EXECUTION_HYBRID``, :ref:`usage-hybrid`) waits by the same rule
-for the chunks the inference threads took, and only when a wait can come (a chunk of an earlier
-call is in flight, or the call shared its chunks): a call that runs everything itself reads no
-clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a worker handler's
-``process`` and ``pop_data`` (both forms) wait for the call's block when the call requests a
-Streamed output:
+either. A hybrid handler (``ANIRA_EXECUTION_HYBRID``, :ref:`its contract option <usage-hybrid>`)
+waits by the same rule for the chunks the inference threads took, and only when a wait can come (a
+chunk of an earlier call is in flight, or the call shared its chunks): a call that runs everything
+itself reads no clock; its ``_wait`` twins wait by their timeout instead of the ratio. Above 0, a
+worker handler's ``process`` and ``pop_data`` (both forms) wait for the call's block when the call
+requests a Streamed output:
 
 - the deadline counts from the call's start: the ratio times the period of the call's own block, the
   ``shape[1]`` of the anchored tensor at ``host_rate``; a call that does not carry the anchored slot
@@ -285,8 +285,9 @@ Streamed output:
   that carried it moved, capped at ``host_block_max``. A host of 64-sample callbacks under a range up
   to 1024 waits a share of 64 samples, as the latency counts it;
 - the wait ends as soon as the block is deliverable, by the rule of a ``_wait`` twin with a finite
-  timeout (:ref:`usage-wait`); a block not done at the deadline is ``ANIRA_MISSED``, not recorded,
-  and the next call discards its late samples;
+  timeout (:ref:`usage-wait`), and over a range whose calls collect what they submit (below) once
+  the call's own inferences are collected too; a block not done at the deadline is
+  ``ANIRA_MISSED``, not recorded, and the next call discards its late samples;
 - the latency is sized for that wait (:doc:`../latency`), so a block the inference completes within
   it is delivered, where at 0 the latency holds a block more;
 - a call that requests no Streamed output (a push, a sink's ``process``, a ``_multi`` form that pops
@@ -337,6 +338,16 @@ What a twin waits for depends on its timeout:
   for later inferences in flight: one done by the time the block is ready is collected by this
   call, one not done yet by a later call, and a Static output it captures arrives with the call
   that collects it.
+- **A range whose calls collect what they submit**: where every call's inferences, run from idle
+  inference threads, end inside the call's own wait at every block of the range, the latency and
+  the inference slots count on each call collecting the inferences it submitted
+  (:ref:`latency-sequences`). There a call with a finite timeout, and the ordinary entries under a
+  driver ratio, also wait until those are collected, at most to the same deadline; a block
+  deliverable when it passes is no miss; a pop after a push waits for what the push submitted. One
+  that returned with its block would leave them to the next call, which under a burst host can
+  start at once and need them within its own, shorter wait. Such a call spends some of its share on
+  every call, not only on a late block. A call that requests no Streamed output still never waits
+  in the ordinary entries.
 - **A call that requests no Streamed output** (a sink's ``process``, a ``_multi`` form that pops
   nothing) has no block: with a finite timeout its twin waits until the inferences the call itself
   submitted are collected, so their Static outputs arrive with it. The ordinary entries never wait
@@ -385,8 +396,9 @@ twins, the 2.x class's ``set_non_realtime`` and deadline ``pop_data``, and the w
 
 A call that does not wait (a driver ratio of 0, a push, a call that requests no Streamed output)
 reads the completion words alone and touches no semaphore, under either. ``driver_wait`` and the
-context's strategy are independent: the context's (``threads(n, wait)``, :doc:`context`) is how an
-idle inference thread waits for work, and nothing else, so all four combinations work. Each slot
+context's idle waits are independent: a thread group's idle wait (``realtime_idle_wait(wait)``,
+``normal_idle_wait(wait)``, :ref:`usage-thread-groups`) is how an idle inference thread waits for
+work, and nothing else, so all four combinations work. Each slot
 row of the plan report (``wait_strategy``, the plan line's ``wait``) says the handler's
 ``driver_wait`` as the prepare resolved it.
 

@@ -1,5 +1,5 @@
 // Hybrid execution (#260): ANIRA_EXECUTION_HYBRID runs a handler's inferences on the driver thread
-// as inline does, and shares a call that completes several hops with the inference threads: every
+// as inline does, and shares a call that runs several inferences with the inference threads: every
 // chunk but the first is offered to them, and an inference thread serves the offer on a shared slot
 // of the plan's pooled model when one is free at once, and the driver thread runs, on the
 // handler's own executor, every chunk no inference thread took. The latency is sized as a
@@ -9,7 +9,7 @@
 // of its block's period, and a chunk not done by then is a miss.
 //
 // What is checked: the surface and the resolution (a stateful model, a range in which no call
-// completes two hops, a context without a pool: inline, with an Info record); the pooled model
+// runs two inferences, a context without a pool: inline, with an Info record); the pooled model
 // and the own executor; the stream (worker's and inline's samples), the latency against the
 // calculator's worker term at n = k (one batch and several, the pickup margin once per call);
 // parallel calls by order (the driver thread's on its own executor, the helpers' on shared
@@ -627,7 +627,7 @@ TEST(AbiHybrid, TheContractCarriesHybrid) {
 }
 
 // A forced hybrid that can gain nothing over inline resolves to inline, with one Info record that
-// says why: a stateful model, a host block range in which no call completes two hops, a context
+// says why: a stateful model, a host block range in which no call runs two inferences, a context
 // without a pool. Where it gains something it stays hybrid and writes no such record.
 TEST(AbiHybrid, AHybridThatCanGainNothingResolvesToInline) {
     struct Case {
@@ -650,7 +650,7 @@ TEST(AbiHybrid, AHybridThatCanGainNothingResolvesToInline) {
          .m_stateful = false,
          .m_block = k_block,
          .m_resolved = ANIRA_EXECUTION_INLINE,
-         .m_why = "two hops"},
+         .m_why = "two inferences"},
         {.m_name = "no pool",
          .m_threads = 0,
          .m_stateful = false,
@@ -918,10 +918,12 @@ TEST(AbiHybrid, TheWaitFollowsTheBlock) {
 // A varying block sequence (#228's kind): hop 512, blocks up to 4096, an explicit budget of 3.5
 // hop periods, the ratio 0.5, k = 4. A call of 1024 samples forms two chunks whose batch the
 // calculator collects two calls later (d = 2 for that block), but a call of 4096 right after it
-// needs the second of them at once. In the 1024 call the driver thread's chunk waits until a helper
-// took the second, which is held until the driver thread waits; the 4096 call waits for it in its
-// own call and delivers its block without a miss. The preconditions come from the handler and the
-// calculator at run time.
+// needs the second of them at once. The latency over sequences of blocks covers that (#330); the
+// contract declares three blocks of 512 instead (between the short call's own chunks and the long
+// call's need), so that the wait happens. In the 1024 call the driver thread's chunk waits until a
+// helper took the second, which is held until the driver thread waits; the 4096 call waits for it
+// in its own call and delivers its block without a miss. The preconditions come from the handler
+// and the calculator at run time.
 TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
     const Context context(k_pool);
     HybridEngine engine;
@@ -929,11 +931,10 @@ TEST(AbiHybrid, ALongerCallWaitsForAnEarlierCallsHelperChunk) {
     constexpr double k_hop_period_ms = 1000.0 * k_block / k_slow_rate;
     constexpr uint32_t k_short = 2 * k_block;
     constexpr uint32_t k_long = 8 * k_block;
-    ASSERT_EQ(
-        handler.prepare(
-            contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 3.5 * k_hop_period_ms, k_long, 1)),
-        ANIRA_OK)
-        << handler.m_err.message;
+    anira::ContractHandle contract =
+        contract_of(ANIRA_EXECUTION_HYBRID, k_slow_rate, 3.5 * k_hop_period_ms, k_long, 1);
+    contract.hard_latency("out", 3 * k_block);
+    ASSERT_EQ(handler.prepare(contract), ANIRA_OK) << handler.m_err.message;
     const std::shared_ptr<anira::SessionElement> session =
         anira_test::session_of(handler.m_handler);
     ASSERT_NE(session, nullptr);
@@ -1580,7 +1581,7 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     const anira::LatencyCalculator calculator(session->m_derived,
                                               session->hard_stream().m_contract,
                                               k_parallel,
-                                              session->hard_stream().m_budget_ms,
+                                              session->hard_stream().m_budget,
                                               session->hard_stream().m_pickup_margin_ms);
     EXPECT_EQ(anira_handler_get_latency(handler.m_handler, 0),
               calculator.get_synced_output_latencies()[0]);
@@ -1589,14 +1590,14 @@ TEST(AbiHybrid, TheLatencyOfACallOfSeveralBatchesIsTheCalculators) {
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->hard_stream().m_contract,
                                                      k_parallel,
-                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_budget,
                                                      session->hard_stream().m_pickup_margin_ms),
               1)
         << "the second batch";
     EXPECT_EQ(anira::LatencyCalculator::hybrid_delay(session->m_derived,
                                                      session->hard_stream().m_contract,
                                                      8,
-                                                     session->hard_stream().m_budget_ms,
+                                                     session->hard_stream().m_budget,
                                                      session->hard_stream().m_pickup_margin_ms),
               0)
         << "one batch would fit the ratio's half";
@@ -2057,10 +2058,11 @@ TEST(AbiHybrid, AHybridTwinWithoutAnInferenceThreadRunsInlinesWork) {
     EXPECT_EQ(engine.m_shared_calls.load(), 0);
 }
 
-// A generator shares a call by its demand (InferenceManager::hops_formable's generator branch): a
-// pop of four hops forms four chunks from the demand and shares them (its first chunk held until
-// a helper's has started), and the call takes the ratio's wait, which a call that cannot share
-// does not; a pop of one hop forms one chunk and takes none. Every pop delivers its block.
+// A generator shares a call by its demand (InferenceManager::forms_several_chunks's generator
+// branch): a pop of four hops forms four chunks from the demand and shares them (its first chunk
+// held until a helper's has started), and the call takes the ratio's wait, which a call that
+// cannot share does not; a pop of one hop forms one chunk and takes none. Every pop delivers its
+// block.
 TEST(AbiHybrid, AGeneratorSharesACallByItsDemand) {
     const Context context(k_pool);
     HybridEngine engine;

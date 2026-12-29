@@ -31,13 +31,13 @@
 #include <string.h>
 
 /* The wasm32 layout of the plan row that web/src/PlanReport.ts reads by offset (PLAN_INFO,
-   PLAN_INFO_TAIL), the execution and the pickup margin among them: a Tier-2 row has no layout
-   that holds on every target (its pointers are 4 bytes here, 8 on a 64-bit target), so
-   abi/layout-0.txt does not list it, and a field that moves fails this build instead of the
-   package's rows. */
+   PLAN_INFO_TAIL), the execution, the pickup margin and the measured points among them: a Tier-2
+   row has no layout that holds on every target (its pointers are 4 bytes here, 8 on a 64-bit
+   target), so abi/layout-0.txt does not list it, and a field that moves fails this build instead
+   of the package's rows. */
 #define INLINE_PLAN_FIELD(field, offset) \
     _Static_assert(offsetof(anira_plan_info, field) == (offset), "PlanReport.ts reads " #field)
-_Static_assert(sizeof(anira_plan_info) == 136u, "PlanReport.ts strides 136 bytes");
+_Static_assert(sizeof(anira_plan_info) == 184u, "PlanReport.ts strides 184 bytes");
 INLINE_PLAN_FIELD(variant, 4u);
 INLINE_PLAN_FIELD(engine, 8u);
 INLINE_PLAN_FIELD(provider, 12u);
@@ -59,6 +59,12 @@ INLINE_PLAN_FIELD(after_inference_ms, 112u);
 INLINE_PLAN_FIELD(hook_source, 120u);
 INLINE_PLAN_FIELD(execution, 124u);
 INLINE_PLAN_FIELD(pickup_margin_ms, 128u);
+INLINE_PLAN_FIELD(measured_low_window, 136u);
+INLINE_PLAN_FIELD(measured_mid_window, 144u);
+INLINE_PLAN_FIELD(measured_high_window, 152u);
+INLINE_PLAN_FIELD(measured_low_ms, 160u);
+INLINE_PLAN_FIELD(measured_mid_ms, 168u);
+INLINE_PLAN_FIELD(measured_high_ms, 176u);
 
 #define INLINE_BLOCK 128u
 #define INLINE_HOP 512u

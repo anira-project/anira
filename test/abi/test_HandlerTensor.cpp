@@ -1871,12 +1871,14 @@ size_t moved_by_call(double block, size_t k) {
 }
 
 /// A mono pass-through on a control-rate stream (hop 1) under the host blocks 0.25, 0.25 at
-/// 100 Hz, on the pass-through engine of the pipeline (no gate: the calls settle by waiting).
+/// 100 Hz, on a pass-through engine (a GateEngine left open: the calls settle by waiting).
 /// `flexible` gives both tensors the window [1, unbounded] over a dynamic Time extent instead
-/// of the fixed window 1.
+/// of the fixed window 1, and the engine the per-call lengths a flexible window needs
+/// (ANIRA_ENGINE_FLAG_DYNAMIC_TIME; the pass-through copies by element count).
 struct FractionalRig {
     explicit FractionalRig(bool flexible = false)
-        : m_context(2), m_handler(m_context, model(flexible), m_candidates) {
+        : m_context(2)
+        , m_handler(m_context, model(flexible), m_candidates, {}, engine_of(m_engine, flexible)) {
         anira::ContractHandle contract =
             anira_test::explicit_contract(1, k_control_rate, ANIRA_MISS_ZEROS, 0.0, 1.0);
         contract.hard_host_blocks(k_fraction, k_fraction, k_control_rate);
@@ -1924,7 +1926,14 @@ struct FractionalRig {
     static constexpr double k_control_rate = 100.0;  // 1 ms of budget is a tenth of a hop
 
 private:
+    /// The engine object of `gate`, with the flags of the window's kind.
+    static const anira_custom_engine* engine_of(anira_test::GateEngine& gate, bool flexible) {
+        gate.m_flags = flexible ? ANIRA_ENGINE_FLAG_DYNAMIC_TIME : 0U;
+        return gate.engine();
+    }
+
     anira_test::Context m_context;
+    anira_test::GateEngine m_engine;  // before the handler, which dies first
     std::vector<anira_backend_id> m_candidates{{.struct_size = sizeof(anira_backend_id),
                                                 .engine = ANIRA_ENGINE_CUSTOM,
                                                 .provider = ANIRA_PROVIDER_CPU,
@@ -1968,16 +1977,42 @@ TEST(AbiHandlerTensor, AFractionalBlockMovesASampleOnceAWholeOneHasAccumulated) 
     expect_whole_stream(rig);
 }
 
-// A flexible window under the fractional block, which no window can follow (a quarter of a
-// sample per call), is pinned from the anchor hop instead: the smallest, 1, one inference every
-// fourth call. The handler prepares, reports the latency of the fixed window and moves the
-// stream whole.
+// A flexible window under the fractional block (a quarter of a sample per call) runs at the
+// smallest anchor hop, 1, one inference every fourth call: no call holds more. The handler
+// prepares, reports the latency of the fixed window and moves the stream whole.
 TEST(AbiHandlerTensor, AFlexibleWindowUnderAFractionalBlockRunsAtTheAnchorHop) {
     const FractionalRig fixed;
     FractionalRig rig(true);
     ASSERT_NE(rig.get(), nullptr);
     EXPECT_EQ(anira_handler_get_latency(rig.get(), 0), anira_handler_get_latency(fixed.get(), 0));
     expect_whole_stream(rig);
+}
+
+// The same flexible window on the pipeline's pass-through, whose descriptor promises no per-call
+// lengths (flags 0), is refused at prepare (D31), naming the engine and the tensor, although this
+// block never runs a second length: the window is the model's promise.
+TEST(AbiHandlerTensor, AFlexibleWindowOnAnEngineWithoutPerCallLengthsIsRefused) {
+    const anira_test::Context context(2);
+    const std::vector<anira_backend_id> candidates{{.struct_size = sizeof(anira_backend_id),
+                                                    .engine = ANIRA_ENGINE_CUSTOM,
+                                                    .provider = ANIRA_PROVIDER_CPU,
+                                                    .engine_id = anira_test::k_custom}};
+    anira_test::Handler handler(context, FractionalRig::model(true), candidates);
+    ASSERT_NE(handler.m_handler, nullptr) << handler.m_err.message;
+    anira::ContractHandle contract =
+        anira_test::explicit_contract(1, FractionalRig::k_control_rate, ANIRA_MISS_ZEROS, 0.0, 1.0);
+    contract.hard_host_blocks(FractionalRig::k_fraction,
+                              FractionalRig::k_fraction,
+                              FractionalRig::k_control_rate);
+    EXPECT_EQ(handler.prepare(contract), ANIRA_ERROR_NOT_SUPPORTED);
+    const std::string message = handler.m_err.message;
+    EXPECT_NE(message.find("input slot 0 'latent_in' declares the flexible window [1, unbounded]"),
+              std::string::npos)
+        << message;
+    EXPECT_NE(message.find("models[0] on anira.v2.custom runs on an engine without per-call "
+                           "lengths (ANIRA_ENGINE_FLAG_DYNAMIC_TIME)"),
+              std::string::npos)
+        << message;
 }
 
 // A host that pops more than has accumulated -- a whole sample on every call under the block

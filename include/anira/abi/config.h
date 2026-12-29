@@ -329,16 +329,27 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_axis(anira_tensor_spec* 
  * tensor. Optional: a Streamed spec, or a Buffer spec with a Time axis, without a window
  * (this setter never called, or called with (0, 0)) has one derived at validation, the
  * fixed window of its Time extent, or, on a dynamic Time axis, the flexible window [1,
- * ANIRA_UNBOUNDED], which for a Streamed spec under a Hard contract the anchor hop pins
- * like any flexible window; the overlap is 0 then. A declared window always wins. A
- * Static or State spec, a Buffer spec without a Time axis and a data-dependent Time axis
- * (ANIRA_DATA_DEPENDENT) have no window: a declared one is ANIRA_ERROR_CONFIG, naming
- * the tensor. The derivation never writes into the spec: anira_tensor_spec_window reads
- * (0, 0, 0), anira_model_config_to_json writes no window back, and the window in use is
- * the plan report's (anira_plan_slot.window, window_derived). An overlap without a
- * window is not derived: ANIRA_ERROR_CONFIG, naming the tensor. Defaults 0, 0, 0.
- * Cross-field legality (overlap < window_min, window_max >= window_min) is checked at
- * prepare.
+ * ANIRA_UNBOUNDED], which for a Streamed spec follows the anchor hops like any flexible
+ * window; the overlap is 0 then. A flexible window on the dynamic Time axis of a
+ * Streamed spec (a flexible window on a fixed Time extent is ANIRA_ERROR_CONFIG, naming
+ * the tensor) is a promise that the model runs any legal length per call (no host block
+ * pins one): every plan's engine sets ANIRA_ENGINE_FLAG_DYNAMIC_TIME, else
+ * anira_handler_prepare drops or refuses the plan; a model of one length declares a
+ * fixed window. Every inference of the tensor runs a legal window: the anchor hops a
+ * Hard session's calls run are the joint grid of the time ratios and the window quanta
+ * within every window, and each call runs the largest legal windows its elements allow
+ * (they accumulate until the window at the smallest anchor hop, a small host block
+ * waiting for the next, and every window is then the largest legal one at or below what
+ * has accumulated, up to the largest a call can hold, so a large block runs as several
+ * inferences, each at its own Time extent, the overlap retained). A declared window
+ * always wins. A Static or State spec, a Buffer spec without a Time axis and a
+ * data-dependent Time axis (ANIRA_DATA_DEPENDENT) have no window: a declared one is
+ * ANIRA_ERROR_CONFIG, naming the tensor. The derivation never writes into the spec:
+ * anira_tensor_spec_window reads (0, 0, 0), anira_model_config_to_json writes no window
+ * back, and the window in use is the plan report's (anira_plan_slot.window,
+ * window_derived). An overlap without a window is not derived: ANIRA_ERROR_CONFIG,
+ * naming the tensor. Defaults 0, 0, 0. Cross-field legality (overlap < window_min,
+ * window_max >= window_min) is checked at prepare.
  * @param spec The spec.
  * @param window_min The model's smallest legal Time extent, in elements; 0 with a window_max of
  *        0: no window.
@@ -372,11 +383,11 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window(anira_tensor_spec
  * it, and a quantum above 1 on a spec without a window (Static, State, a Buffer without
  * a Time axis, a data-dependent Time axis). Under an Async contract a job whose extent
  * is off the grid is refused or padded by the job's pad option
- * (anira_job_options_set_pad). A Hard contract pins one window per flexible Streamed
- * tensor at prepare in this pre-release, and refuses a pinned window that is not a
- * multiple of the quantum (ANIRA_ERROR_CONFIG naming the tensor, the window and the
- * quantum): declare host blocks whose anchor hop lands on the grid, or a fixed window on
- * it. A second call replaces the quantum.
+ * (anira_job_options_set_pad). Under a Hard contract the quantum is part of the anchor
+ * hops of a Streamed tensor (the hops its window, the hop plus the overlap, is a
+ * multiple at), so every inference runs a legal window; quanta and time ratios that
+ * leave no anchor hop are ANIRA_ERROR_CONFIG naming the tensor. A second call replaces
+ * the quantum.
  * @param spec The spec.
  * @param quantum The quantum in elements along the Time axis, >= 0; 0 (the default) declares
  *        none, and 1 means the same.
@@ -391,14 +402,13 @@ ANIRA_API anira_status ANIRA_CALL anira_tensor_spec_set_window_quantum(anira_ten
 /**
  * @brief The tensor's Time advance relative to the anchor tensor
  * (anira_model_config_set_anchor), on a Streamed spec or a Buffer spec with a Time axis:
- * a Buffer output's Time extent follows the anchor's by it. A flexible window is pinned
- * at prepare under a Hard contract from the anchor hop, the anchor elements one
- * inference consumes, chosen once for the whole model: the tensor's hop is the anchor
- * hop times this ratio, so the anchor hop is a multiple of den (the ratio reduced); a
- * ratio of 0 is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec
- * without a Time axis and an output with an ANIRA_DATA_DEPENDENT axis have no time
- * ratio, and neither has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG,
- * naming the tensor.
+ * a Buffer output's Time extent follows the anchor's by it. A flexible window follows
+ * the anchor hop, the anchor elements one inference consumes, one for every tensor of an
+ * inference: the tensor's hop is the anchor hop times this ratio, so every legal anchor
+ * hop is a multiple of den (the ratio reduced), and no host block pins one; a ratio of 0
+ * is ANIRA_ERROR_CONFIG at prepare. A Static or State spec, a Buffer spec without a Time
+ * axis and an output with an ANIRA_DATA_DEPENDENT axis have no time ratio, and neither
+ * has any tensor of a model without an anchor: ANIRA_ERROR_CONFIG, naming the tensor.
  * @param spec The spec.
  * @param num This tensor advances num elements ...
  * @param den ... per den anchor elements; (0, 0) = derive (default): a fixed window's ratio
@@ -606,22 +616,23 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_host_blocks(anira_cont
  * the audio rate are the range 1/2048 to 512/2048 with the quantum 1/2048 (a range from
  * 64 samples has the smallest block 1/32, and 65/2048 occurs). The host moves a stream's
  * elements by the accumulation rule, floor(b_1 + ... + b_k) by its k-th call, whatever
- * block each call carries (anira_contract_create_hard). With a quantum or without, under
- * worker execution the latency covers each block of the range held from call to call,
- * and a sequence that varies the block can need more (issue #228); inline, a varying
- * sequence never misses. 0, the default, declares none: the quantum is then one anchor
- * element, or host_block_min where that is smaller (the blocks of a range from 1/2048
- * are its multiples), counted from host_block_min on every figure; a range whose
- * host_block_min is below one anchor element logs one Warning at anira_handler_prepare
- * naming that step and this field. Known limit: a host whose blocks are finer than such
- * a minimum (a 64-sample host's range from 1/32 of a control-rate frame, where 65/2048
- * occurs) is under-counted, which anira cannot detect: it declares its quantum. A fixed
- * contract (host_block_min == host_block_max), and two ends a relative 1e-6 apart, have
- * one block whatever the quantum. Read at prepare, which refuses blocks and a quantum,
- * declared or the default, that share no common denominator of at most 2^31 per hop with
- * the anchor's hop, a block or quantum too small to represent (below about 1e-6 of a
- * hop), and a range whose largest block is too large to count on that grid
- * (ANIRA_ERROR_CONFIG). The contract file's "host_block_quantum".
+ * block each call carries (anira_contract_create_hard). With a quantum or without, the
+ * latency covers every sequence of the range's blocks, those of a burst host included,
+ * which calls the blocks of one device period back to back (issue #228; under inline
+ * execution the adaptation alone). 0, the default, declares none: the quantum is then
+ * one anchor element, or host_block_min where that is smaller (the blocks of a range
+ * from 1/2048 are its multiples), counted from host_block_min on every figure; a range
+ * whose host_block_min is below one anchor element logs one Warning at
+ * anira_handler_prepare naming that step and this field. Known limit: a host whose
+ * blocks are finer than such a minimum (a 64-sample host's range from 1/32 of a
+ * control-rate frame, where 65/2048 occurs) is under-counted, which anira cannot detect:
+ * it declares its quantum. A fixed contract (host_block_min == host_block_max), and two
+ * ends a relative 1e-6 apart, have one block whatever the quantum. Read at prepare,
+ * which refuses blocks and a quantum, declared or the default, that share no common
+ * denominator of at most 2^31 per hop with the anchor's hop, a block or quantum too
+ * small to represent (below about 1e-6 of a hop), and a range whose largest block is too
+ * large to count on that grid (ANIRA_ERROR_CONFIG). The contract file's
+ * "host_block_quantum".
  * @param contract A Hard contract.
  * @param host_block_quantum The quantum of the host block range, in Time-axis elements of the
  *        anchor tensor, finite and > 0; 0 (the default) declares none.
@@ -772,7 +783,8 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * @brief The share of each host block's period the driver thread may spend on inference,
  * running it or waiting for it: under worker execution the ordinary Hard entries that
  * request a Streamed output (anira_handler_process, anira_handler_pop_data and their
- * multi forms) wait for their block up to that share of the call's own block (one that
+ * multi forms) wait for their block (over a range whose calls collect what they submit,
+ * for the inferences in flight too) up to that share of the call's own block (one that
  * does not carry the anchored slot, a pop of an input-driven model among them: the block
  * the last call that carried it moved, at most host_block_max), and the latency is sized
  * for that wait; a call that requests no Streamed output never waits in an ordinary
@@ -781,8 +793,9 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_miss_fn(anira_contract
  * inferences take stays below the ratio (anira_rt_verdict), and ANIRA_EXECUTION_AUTO
  * chooses inline only while every plan's share does. Under hybrid execution a call whose
  * block is not deliverable after its own share waits for the chunks the inference
- * threads took up to that share of its own block, and the latency is sized with it as a
- * worker's wait (at 0 it never waits, and a batch is collected a call later or more).
+ * threads took (over a range whose calls collect what they submit, also once its block
+ * is) up to that share of its own block, and the latency is sized with it as a worker's
+ * wait (at 0 it never waits, and a batch is collected a call later or more).
  * ANIRA_DRIVER_RATIO_AUTO (the default) resolves when the handler is prepared: 0, no
  * wait, under worker execution, 0.5 under inline and hybrid execution; an explicit value
  * from 0 to 1 applies to either as it is; anira_handler_get_driver_ratio answers the
@@ -931,23 +944,23 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_variant_state(anira_co
  * JavaScript engine (anira_em_pipeline_add_js_engine), which runs on the inference
  * threads alone: a forced INLINE over one is ANIRA_ERROR_NOT_SUPPORTED at prepare,
  * naming the plan and the engine, and so is anira_handler_add_variant of such a variant
- * beside an inline stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that
- * completes several hops sharing its inferences with the inference threads, its latency
- * sized as a worker's with the driver thread as one more parallel inference (natively
- * only: a WebAssembly build refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a
- * stateful handler, a host block range in which no call completes two hops and a context
- * without inference threads of its own resolve it to INLINE with an Info record). A
- * processor that fills before_inference or after_inference must promise them in
- * realtime_phases under INLINE and HYBRID, since they run on the driver thread then
- * (ANIRA_ERROR_CONFIG at prepare otherwise; under HYBRID they run on an inference thread
- * too, at once with the driver thread's); an engine that does not set
- * ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a Warning, outside RealtimeSanitizer's
- * scope. AUTO, the default: the prepare chooses inline where every plan's engine and
- * every filled inference hook promise real-time safety and every plan's inline load is
- * below the driver_ratio, worker otherwise, with an Info record (ANIRA_EXECUTION_AUTO);
- * it never chooses HYBRID. Read at anira_handler_prepare with the rest of the contract;
- * the handler's, for every plan of its table (anira_handler_get_execution,
- * anira_plan_info.execution).
+ * beside an inline stream, forced or chosen by AUTO. HYBRID: as INLINE, a call that runs
+ * several inferences (several hops, or where the calls vary in length several windows)
+ * sharing them with the inference threads, its latency sized as a worker's with the
+ * driver thread as one more parallel inference (natively only: a WebAssembly build
+ * refuses it at prepare with ANIRA_ERROR_NOT_SUPPORTED; a stateful handler, a host block
+ * range in which no call runs two inferences and a context without inference threads of
+ * its own resolve it to INLINE with an Info record). A processor that fills
+ * before_inference or after_inference must promise them in realtime_phases under INLINE
+ * and HYBRID, since they run on the driver thread then (ANIRA_ERROR_CONFIG at prepare
+ * otherwise; under HYBRID they run on an inference thread too, at once with the driver
+ * thread's); an engine that does not set ANIRA_ENGINE_FLAG_REALTIME_SAFE runs with a
+ * Warning, outside RealtimeSanitizer's scope. AUTO, the default: the prepare chooses
+ * inline where every plan's engine and every filled inference hook promise real-time
+ * safety and every plan's inline load is below the driver_ratio, worker otherwise, with
+ * an Info record (ANIRA_EXECUTION_AUTO); it never chooses HYBRID. Read at
+ * anira_handler_prepare with the rest of the contract; the handler's, for every plan of
+ * its table (anira_handler_get_execution, anira_plan_info.execution).
  * @param contract A Hard contract.
  * @param execution ANIRA_EXECUTION_WORKER, ANIRA_EXECUTION_INLINE, ANIRA_EXECUTION_HYBRID or
  *        ANIRA_EXECUTION_AUTO (default).

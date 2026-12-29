@@ -25,7 +25,7 @@ namespace anira::engine {
 namespace {
 
 // The engine-side template of every slot of one side: the spec's dtype and the engine's
-// extents of the record (the entry's layout applied) at the pinned window, all-zero strides,
+// extents of the record (the entry's layout applied) at the largest window, all-zero strides,
 // ANIRA_DOMAIN_HOST, no memory. What process will be handed, minus the data.
 std::vector<anira_tensor> templates_of(const std::vector<TensorInfo>& slots) {
     std::vector<anira_tensor> templates(slots.size());

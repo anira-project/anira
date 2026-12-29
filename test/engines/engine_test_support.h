@@ -469,8 +469,10 @@ inline void expect_an_unbounded_template_is_refused_at_load(anira_engine engine,
 /// extent is fixed (audio [1, 1, 1024] in, the latent [1, 2, 8] out, the stream's state
 /// [1, 7136] on both sides), under a record whose audio and latent Time axes vary per call (down
 /// to 512 and 4): the executor's warm-up at the smallest extents is a call the export cannot
-/// run, so the load fails (ANIRA_ERROR_ENGINE) rather than the first short call, the message
-/// naming `refusal` (the engine's own refusal of the shorter call) and the warm-up's pass.
+/// run, so the load fails rather than the first short call, as the configuration's error
+/// (ANIRA_ERROR_CONFIG: the template ran, so the model runs one length alone, which a flexible
+/// window does not admit, D31), the message naming `refusal` (the engine's own refusal of the
+/// shorter call), the warm-up's pass, the Time axes that vary and the remedy.
 inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine engine,
                                                                     const char* extension,
                                                                     const char* refusal) {
@@ -489,9 +491,16 @@ inline void expect_a_static_export_refuses_a_varying_record_at_load(anira_engine
         ADD_FAILURE() << "a varying record over a static export loaded";
     } catch (const anira::StatusError& error) {
         const std::string message = error.what();
-        EXPECT_EQ(error.status(), ANIRA_ERROR_ENGINE) << message;
+        EXPECT_EQ(error.status(), ANIRA_ERROR_CONFIG) << message;
         EXPECT_NE(message.find(refusal), std::string::npos) << message;
         EXPECT_NE(message.find("the warm-up at the smallest extents"), std::string::npos)
+            << message;
+        EXPECT_NE(message.find("input slot 0 '' (Time axis 2, 512 to 1024), output slot 0 '' "
+                               "(Time axis 2, 4 to 8)"),
+                  std::string::npos)
+            << message;
+        EXPECT_NE(message.find("declare a fixed window (window_min = window_max)"),
+                  std::string::npos)
             << message;
     }
 }

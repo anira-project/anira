@@ -67,8 +67,8 @@ bool InferenceManager::set_plan_if(uint32_t& expected, uint32_t plan) noexcept A
     return m_session->select_plan_if(expected, plan);
 }
 
-void InferenceManager::set_budget(double budget_ms) noexcept {
-    m_stream.m_budget_ms = budget_ms;
+void InferenceManager::set_budget(const TimeEstimate& budget) noexcept {
+    m_stream.m_budget = budget;
 }
 
 WarmupFigure InferenceManager::warm_up_plan(uint32_t plan) {
@@ -576,9 +576,9 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
             // one of this call's an inference thread takes (Core::run_batch shares a call of two
             // chunks or more when the call shares). Anything else runs on this thread and reads no
             // clock.
-            if (!m_stream.m_time_stamps.empty()) { return true; }
+            if (!nothing_in_flight()) { return true; }
             if (!share) { return false; }
-            return hops_formable(inputs) >= 2;
+            return forms_several_chunks(inputs);
         case ANIRA_EXECUTION_WORKER: return requests_wait();
         case ANIRA_EXECUTION_AUTO:
         case ANIRA_EXECUTION_FORCE32: break;
@@ -587,24 +587,42 @@ bool InferenceManager::waits_by_ratio(const anira_tensor* inputs,
     return requests_wait();
 }
 
-size_t InferenceManager::hops_formable(const anira_tensor* inputs) const {
+bool InferenceManager::forms_several_chunks(const anira_tensor* inputs) const {
+    const capi::CallAnchorHops& calls = m_stream.m_call_hops;
+    const auto in_anchor_elements = [](size_t elements) {
+        return static_cast<int64_t>(std::min<size_t>(elements, static_cast<size_t>(INT64_MAX)));
+    };
     if (!m_stream.m_input_driven) {
-        // A generator: the demand and this call's request on the reference output.
+        // A generator: the demand and this call's request on the reference output, the anchor.
         const size_t slot = m_session->reference_slot();
-        const size_t hop = m_session->output_hop(slot);
-        if (hop == 0) { return 0; }
-        return (m_stream.m_pending_pull_samples + m_output_counts[slot]) / hop;
+        if (m_session->output_hop(slot) == 0) { return false; }
+        const size_t held = m_stream.m_pending_pull_samples + m_output_counts[slot];
+        return calls.windows_over(in_anchor_elements(held), 2) >= 2;
     }
     // A pop of an input-driven session pushes nothing and forms nothing.
-    if (inputs == nullptr) { return 0; }
-    size_t hops = SIZE_MAX;
-    for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
-        const size_t hop = m_session->input_hop(slot);
-        if (hop == 0) { continue; }
-        const size_t held = m_stream.send_ring(slot).available(0) + m_input_counts[slot];
-        hops = std::min(hops, held / hop);
+    if (inputs == nullptr) { return false; }
+    // One legal anchor hop: whole hops of every slot, the fewest over the inputs.
+    if (!calls.varies()) {
+        size_t hops = SIZE_MAX;
+        for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
+            const size_t hop = m_session->input_hop(slot);
+            if (hop == 0) { continue; }
+            hops = std::min(hops,
+                            (m_stream.send_ring(slot).available(0) + m_input_counts[slot]) / hop);
+        }
+        return hops != SIZE_MAX && hops >= 2;
     }
-    return hops == SIZE_MAX ? 0 : hops;
+    // Where the calls vary every Streamed input follows the anchor hop (capi::check_own_hops):
+    // the anchor elements each holds, the fewest over the inputs.
+    int64_t anchor_elements = INT64_MAX;
+    for (size_t slot = 0; slot < m_input_slots.size(); ++slot) {
+        if (m_session->input_hop(slot) == 0) { continue; }
+        const size_t held = m_stream.send_ring(slot).available(0) + m_input_counts[slot];
+        anchor_elements =
+            std::min(anchor_elements,
+                     m_session->input_anchor_elements(slot, held).value_or(INT64_MAX));
+    }
+    return calls.windows_over(anchor_elements, 2) >= 2;
 }
 
 std::chrono::steady_clock::duration InferenceManager::ratio_budget(
@@ -630,16 +648,26 @@ Core::WaitOutcome InferenceManager::wait_for_block(const anira_tensor* outputs,
                                                    Core::Deadline deadline,
                                                    size_t formed,
                                                    Core::Waiter waiter) {
-    // One collection step after another: each waits until the deadline while the call's block
-    // is not deliverable, and only collects what is done once it is. The step that collects
+    // One collection step after another: each waits until the deadline while the call waits on
+    // (waits_on()), and only collects what is done once it does not. The step that collects
     // nothing ends the loop: the block is deliverable then, or it is a miss (a chunk it needs
     // not done at the deadline, no inference thread for an Explicit wait, nothing left in
-    // flight, a full ring).
+    // flight, a full ring). A deadline that ends the wait for the chunks a call formed, its block
+    // deliverable, is no miss.
     const Core::Collect last = Core::collect_while(
         m_session,
-        [&] { return block_deliverable(outputs, formed) ? Core::k_no_wait : deadline; },
+        [&] { return waits_on(outputs, formed) ? deadline : Core::k_no_wait; },
         waiter);
     return block_deliverable(outputs, formed) ? Core::WaitOutcome::Done : Core::outcome_of(last);
+}
+
+bool InferenceManager::waits_on(const anira_tensor* outputs, size_t formed) const {
+    // Until the block is deliverable, and in a session whose figures count on every call
+    // collecting what it formed (LatencyCalculator::calls_collect_what_they_form) until nothing is
+    // in flight: the chunks the call formed, and those of a push before a pop, which forms nothing
+    // and never waits. Earlier calls collected theirs.
+    if (!block_deliverable(outputs, formed)) { return true; }
+    return m_stream.m_calls_collect_what_they_form && !nothing_in_flight();
 }
 
 bool InferenceManager::block_deliverable(const anira_tensor* outputs, size_t formed) const {
@@ -647,9 +675,13 @@ bool InferenceManager::block_deliverable(const anira_tensor* outputs, size_t for
     // has no block: its wait ends once the chunks it formed are collected. Samples come out in
     // order and nothing is formed while it waits, so that is when nothing is in flight any more.
     if (!requests_stream(outputs, m_output_counts.data())) {
-        return formed == 0 || m_stream.m_time_stamps.empty();
+        return formed == 0 || nothing_in_flight();
     }
     return rings_hold_block(outputs, m_output_counts.data());
+}
+
+bool InferenceManager::nothing_in_flight() const noexcept {
+    return m_stream.m_time_stamps.empty();
 }
 
 bool InferenceManager::delivers(const anira_tensor* outputs,

@@ -159,9 +159,15 @@ public:
         m_owner = owner;
     }
 
+    /// Sets the hop of the chunk whose phase moves this ring next: the processor runner, ahead of
+    /// each pre_process (input rings) and post_process (output rings), the slot's hop under the
+    /// chunk's anchor hop (D22, SessionElement::input_hop_at). Driver thread only.
+    void set_hop(size_t hop) noexcept { m_hop = hop; }
+
     /// Elements per channel one inference moves through this ring: what the default processor
-    /// bodies pop or push, and what the processor runner's count check expects. 0 outside a
-    /// session.
+    /// bodies pop or push, and what the processor runner's count check expects; the hop of the
+    /// chunk whose phase moves the ring (set_hop), the one prepare set until a chunk's. 0 outside
+    /// a session.
     [[nodiscard]] size_t hop() const noexcept { return m_hop; }
 
     /// The owning session's RingOwner, nullptr outside a session.

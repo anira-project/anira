@@ -1,9 +1,11 @@
 #include <anira/abi/enums.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -17,8 +19,26 @@
 #include "capi/validate.h"
 #include "gtest/gtest.h"
 #include "scheduler/LatencyCalculator.h"
+#include "scheduler/TimeEstimate.h"
+#include "scheduler/Warmup.h"
 
 using namespace anira;
+
+namespace {
+/// A uniform integer in [low, high] from the engine's raw output. std::mt19937's sequence is the
+/// standard's, while every std:: distribution is its library's own (libstdc++, libc++ and the MSVC
+/// STL draw differently from one engine), so the randomized cases of this file, and the counts that
+/// check what they cover, are the same on every platform.
+int64_t draw(std::mt19937& random, int64_t low, int64_t high) {
+    const auto span = static_cast<uint64_t>(high - low) + 1U;
+    return low + static_cast<int64_t>(static_cast<uint64_t>(random()) % span);
+}
+
+/// A uniform double in [0, 1) from the engine's raw output (draw()).
+double draw_unit(std::mt19937& random) {
+    return static_cast<double>(random()) / 4294967296.0;
+}
+}  // namespace
 
 // =============================================================================
 // Building blocks: Rath & Geier, "Minimum required delay for realtime block size
@@ -127,6 +147,48 @@ capi::HardContract hard_contract(double block,
     return hard;
 }
 }  // namespace
+
+// An output's latency in its samples, floor(P n / d): reduced by gcd(P, d) first, so that a hop of
+// 2^32 over 2^32 units forms no product past int64; exact in int64 where the reduced product fits,
+// else rounded up in long double (at most one long: (2^33 + 1) 2^31 / (2^33 + 3) is just below
+// 2^31 - 1/2); refused past 2^32 - 1 samples, in either branch. A latency that synchronising raises
+// past that is refused too: outputs of hops 1 and 2^20 at 0 and 2^32 - 1 samples share a delay of
+// 4096 hops of the first, 2^32 samples of the second.
+TEST(LatencyCalculatorArithmetic, ALatencyInSamplesReducesBeforeItMultiplies) {
+    EXPECT_EQ(LatencyCalculator::latency_samples(int64_t{1} << 32, 4095, int64_t{1} << 32), 4095U);
+    EXPECT_EQ(LatencyCalculator::latency_samples(512, 3, 4), 384U);
+    EXPECT_EQ(LatencyCalculator::latency_samples(7, 10, 4), 17U) << "the floor of 70 / 4";
+    const unsigned int rounded = LatencyCalculator::latency_samples((int64_t{1} << 33) + 1,
+                                                                    int64_t{1} << 31,
+                                                                    (int64_t{1} << 33) + 3);
+    EXPECT_GE(rounded, (1U << 31) - 1U);
+    EXPECT_LE(rounded, 1U << 31);
+    EXPECT_EQ(LatencyCalculator::latency_samples(std::numeric_limits<unsigned int>::max(), 1, 1),
+              std::numeric_limits<unsigned int>::max());
+    EXPECT_THROW(static_cast<void>(LatencyCalculator::latency_samples(int64_t{1} << 32, 1, 1)),
+                 std::invalid_argument);
+    EXPECT_THROW(
+        static_cast<void>(
+            LatencyCalculator::latency_samples((int64_t{1} << 40) + 1, int64_t{1} << 40, 3)),
+        std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(LatencyCalculator::sync_latencies(
+                     {0U, std::numeric_limits<unsigned int>::max()},
+                     {1, size_t{1} << 20})),
+                 std::invalid_argument);
+    // Refused before the product forms: 2^32 - 1 steps of hops 1 and 2^40 would pass int64.
+    if constexpr (sizeof(size_t) > 4) {
+        EXPECT_THROW(static_cast<void>(LatencyCalculator::sync_latencies(
+                         {std::numeric_limits<unsigned int>::max(), 0U},
+                         {1, static_cast<size_t>(uint64_t{1} << 40)})),
+                     std::invalid_argument);
+    }
+    // The largest a ring counts is still taken, alone and as a product: hops 3 and 1 at 2^32 - 1
+    // and 0 samples meet at (2^32 - 1) / 3 steps, 2^32 - 1 samples of the first.
+    constexpr unsigned int k_most = std::numeric_limits<unsigned int>::max();
+    EXPECT_EQ(LatencyCalculator::sync_latencies({k_most}, {1}), std::vector<unsigned int>{k_most});
+    EXPECT_EQ(LatencyCalculator::sync_latencies({k_most, 0U}, {3, 1}),
+              (std::vector<unsigned int>{k_most, k_most / 3}));
+}
 
 TEST(LatencyCalculatorArithmetic, RationalizeRecoversSmallDenominators) {
     auto const tenth = LatencyCalculator::rationalize(static_cast<double>(0.1f));
@@ -395,7 +457,17 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForFixedBlocks) {
             << describe(c);
         OracleResult const oracle = simulate(c);
         EXPECT_EQ(calculator.get_synced_output_latencies(), oracle.m_latency) << describe(c);
-        EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+        // The closed form's S; the slots also count a call that returns early (the time-based
+        // oracle, ConstantBlocksStillEqualTheClosedForms).
+        EXPECT_EQ(calculator.get_num_structs_over_grid(), oracle.m_num_structs) << describe(c);
+        EXPECT_GE(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+        // Where every Streamed output has at least q samples per hop (a whole block: q = 1) a call
+        // returning early leaves no more than S counts.
+        const auto q = static_cast<size_t>(calculator.get_block_hops().m_denominator);
+        if (std::ranges::all_of(c.m_output_sizes,
+                                [q](size_t size) { return size == 0 || size >= q; })) {
+            EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+        }
         if (c.m_pickup_samples > 0) {
             OracleCase without = c;
             without.m_pickup_samples = 0;
@@ -415,6 +487,7 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForSeveralStreamedOutp
     size_t checked = 0;
     size_t raised = 0;
     size_t off_whole_hops = 0;
+    size_t more_slots = 0;
     for (OracleCase const& timing : oracle_timings()) {
         for (std::vector<size_t> const& outputs : several_streamed_outputs(timing.m_reference)) {
             OracleCase c = timing;
@@ -434,12 +507,22 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForSeveralStreamedOutp
             }
             if (synced != oracle.m_latency) { ++raised; }
             if (!whole_hops) { ++off_whole_hops; }
+            // Where the synchronization raised no latency and every output has at least q samples
+            // per hop, a call returning early leaves no more than S counts; a raised latency lets
+            // it leave more.
+            const auto q = static_cast<size_t>(calculator.get_block_hops().m_denominator);
+            if (synced == oracle.m_latency &&
+                std::ranges::all_of(outputs, [q](size_t size) { return size == 0 || size >= q; })) {
+                EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+            }
+            if (calculator.get_num_structs() > oracle.m_num_structs) { ++more_slots; }
             ++checked;
         }
     }
     EXPECT_GT(checked, 1000u);
     EXPECT_GT(raised, 100u) << "the cases must include outputs the synchronization raises";
     EXPECT_GT(off_whole_hops, 100u) << "and coherent figures below a whole number of hops";
+    EXPECT_GT(more_slots, 0u) << "and slots a call returning early raises";
 }
 
 TEST(LatencyCalculatorClosedForm, InfeasibleConfigIsFlagged) {
@@ -496,7 +579,7 @@ GridWorstCase brute_force_grid(const capi::Derived& derived,
         worst.m_inference_numerator =
             std::max(worst.m_inference_numerator,
                      (numerator - (rho.m_denominator - 1)) * (grid_hop / rho.m_denominator));
-        worst.m_num_structs = std::max(worst.m_num_structs, fixed.get_num_structs());
+        worst.m_num_structs = std::max(worst.m_num_structs, fixed.get_num_structs_over_grid());
     }
     return worst;
 }
@@ -508,6 +591,7 @@ GridWorstCase brute_force_grid(const capi::Derived& derived,
 // hops up to the anchor's: the grid is the anchor's samples whatever the outputs' hops.
 TEST(LatencyCalculatorClosedForm, ARangeEqualsTheMaximumOverEveryBlockOfItsGrid) {
     size_t checked = 0;
+    size_t raised = 0;
     for (OracleCase const& c : oracle_cases()) {
         if (c.m_reference != 64 || c.m_output_sizes[0] > 64) { continue; }
         // The brute force sweeps whole samples of the anchor, so the largest host block, and
@@ -522,14 +606,25 @@ TEST(LatencyCalculatorClosedForm, ARangeEqualsTheMaximumOverEveryBlockOfItsGrid)
         int64_t const expected_numerator = (grid_hop - 1) + worst.m_inference_numerator;
         auto const size = static_cast<int64_t>(c.m_output_sizes[0]);
         auto const expected = static_cast<unsigned int>(size * expected_numerator / grid_hop);
-        EXPECT_EQ(range.get_synced_output_latencies()[0], expected) << describe(c);
-        EXPECT_EQ(range.get_num_structs(), worst.m_num_structs) << describe(c);
+        EXPECT_EQ(range.get_num_structs_over_grid(), worst.m_num_structs) << describe(c);
         EXPECT_NEAR(range.get_latency_hops_over_grid(),
                     static_cast<double>(expected_numerator) / static_cast<double>(grid_hop),
                     1e-9);
+        // What the session reports: the grid's figures, raised where a sequence of its blocks
+        // needs more (#228; on the grid's units, 1/64 hops).
+        const int64_t reported_numerator =
+            std::llround(range.get_latency_hops_over_sequences() * static_cast<double>(grid_hop));
+        EXPECT_GE(reported_numerator, expected_numerator) << describe(c);
+        EXPECT_EQ(range.get_synced_output_latencies()[0],
+                  static_cast<unsigned int>(size * reported_numerator / grid_hop))
+            << describe(c);
+        EXPECT_GE(range.get_synced_output_latencies()[0], expected) << describe(c);
+        EXPECT_GE(range.get_num_structs(), worst.m_num_structs) << describe(c);
+        if (reported_numerator > expected_numerator) { ++raised; }
         ++checked;
     }
     EXPECT_GT(checked, 100u);
+    EXPECT_GT(raised, 10u) << "the cases must include ranges a sequence of blocks raises";
 }
 
 // Several Streamed outputs over a range: every output's own figure is the larger of the fixed
@@ -557,10 +652,18 @@ TEST(LatencyCalculatorClosedForm, ARangeSynchronizesSeveralStreamedOutputs) {
             int64_t const grid_numerator =
                 (grid_hop - 1) +
                 brute_force_grid(derived, c, grid_hop, c.m_p * 32 / c.m_q).m_inference_numerator;
+            // A sequence of the grid's blocks may need more than every block held (#228): its
+            // figure on the grid's units where it does.
+            int64_t sequence_numerator = 0;
+            if (range.get_latency_hops_over_sequences() > range.get_latency_hops_over_grid()) {
+                sequence_numerator = std::llround(range.get_latency_hops_over_sequences() *
+                                                  static_cast<double>(grid_hop));
+            }
             std::vector<unsigned int> floors = floors_of(fixed, outputs);
             for (size_t i = 0; i < outputs.size(); ++i) {
-                auto const grid_floor = static_cast<unsigned int>(static_cast<int64_t>(outputs[i]) *
-                                                                  grid_numerator / grid_hop);
+                auto const grid_floor = static_cast<unsigned int>(
+                    static_cast<int64_t>(outputs[i]) *
+                    std::max(grid_numerator, sequence_numerator) / grid_hop);
                 floors[i] = std::max(floors[i], grid_floor);
             }
             EXPECT_EQ(range.get_synced_output_latencies(), least_coherent(floors, outputs))
@@ -658,28 +761,23 @@ TEST(LatencyCalculatorSync, OneStreamedOutputKeepsItsFloorAndNoneReportsZero) {
 // figure, and the least such vector (least_coherent searches for it without a gcd).
 TEST(LatencyCalculatorSync, TheResultIsTheLeastCoherentFigure) {
     std::mt19937 random(235);
-    std::uniform_int_distribution<size_t> hop_of(1, 2048);
-    std::uniform_int_distribution<int> count_of(1, 4);
-    std::uniform_int_distribution<int> percent(0, 99);
-    std::uniform_int_distribution<int64_t> denominator_of(1, 600);
     size_t raised = 0;
     for (int trial = 0; trial < 2000; ++trial) {
         std::vector<size_t> hops;
-        int const count = count_of(random);
+        const int64_t count = draw(random, 1, 4);
         while (std::ranges::count_if(hops, [](size_t hop) { return hop > 0; }) < count) {
-            hops.push_back(percent(random) < 15 ? 0 : hop_of(random));
+            hops.push_back(draw(random, 0, 99) < 15 ? 0
+                                                    : static_cast<size_t>(draw(random, 1, 2048)));
         }
         // Even trials: one Lambda = numerator / denominator for every output, floor(P_i Lambda).
         // Odd trials: an arbitrary figure per output, up to four of its hops.
-        int64_t const denominator = denominator_of(random);
-        int64_t const numerator =
-            std::uniform_int_distribution<int64_t>(0, 4 * denominator)(random);
+        int64_t const denominator = draw(random, 1, 600);
+        int64_t const numerator = draw(random, 0, 4 * denominator);
         std::vector<unsigned int> latencies;
         for (size_t const hop : hops) {
             auto const p = static_cast<int64_t>(hop);
-            int64_t const figure = trial % 2 == 0
-                                       ? p * numerator / denominator
-                                       : std::uniform_int_distribution<int64_t>(0, 4 * p)(random);
+            int64_t const figure =
+                trial % 2 == 0 ? p * numerator / denominator : draw(random, 0, 4 * p);
             latencies.push_back(static_cast<unsigned int>(figure));
         }
         std::vector<unsigned int> const result = LatencyCalculator::sync_latencies(latencies, hops);
@@ -900,6 +998,45 @@ TEST(LatencyCalculatorInline, ARangesBlocksAreTheDefaultQuantumsMultiples) {
     range.m_host_block_min = 400.0;
     EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(reference_finest, range), 1024.0 / 513.0)
         << "one sample of the anchor past one hop";
+}
+
+// The block the inline load factor is reached at (worst_inline_block, which a refusal of an
+// inline call names): the factor is inline_load_factor's, the block in samples of the anchor, and
+// the hops a call of it completes. A range of an anchor of hop 512 from 400 to 1024 samples peaks
+// one sample past the hop edge (513, two hops); a fractional range on the audio sample's quantum
+// at 2049/2048 of a latent sample; a fixed block is its own; no host block is no block.
+TEST(LatencyCalculatorInline, TheWorstInlineBlockIsTheOneTheFactorIsReachedAt) {
+    const capi::Derived reference = streams({512}, {256});
+    capi::HardContract range = hard_contract(1024.0, 48000.0, 5.0, 0.5);
+    range.m_host_block_min = 400.0;
+    LatencyCalculator::InlineBlock worst = LatencyCalculator::worst_inline_block(reference, range);
+    EXPECT_DOUBLE_EQ(worst.m_load, LatencyCalculator::inline_load_factor(reference, range));
+    EXPECT_DOUBLE_EQ(worst.m_load, 1024.0 / 513.0);
+    EXPECT_DOUBLE_EQ(worst.m_block, 513.0);
+    EXPECT_EQ(worst.m_inferences, 2);
+
+    const capi::Derived latent = streams({1}, {2048});
+    capi::HardContract fractional = hard_contract(1.5, 48000.0 / 2048.0, 5.0, 0.5);
+    fractional.m_host_block_min = 0.75;
+    fractional.m_host_block_quantum = 1.0 / 2048.0;
+    worst = LatencyCalculator::worst_inline_block(latent, fractional);
+    EXPECT_DOUBLE_EQ(worst.m_load, 4096.0 / 2049.0);
+    EXPECT_DOUBLE_EQ(worst.m_block, 2049.0 / 2048.0);
+    EXPECT_EQ(worst.m_inferences, 2);
+
+    capi::HardContract fixed = hard_contract(128.0, 48000.0, 5.0, 0.5);
+    fixed.m_host_block_min = 128.0;
+    worst = LatencyCalculator::worst_inline_block(reference, fixed);
+    EXPECT_DOUBLE_EQ(worst.m_load, 4.0) << "a quarter of a hop completes a whole one";
+    EXPECT_DOUBLE_EQ(worst.m_block, 128.0);
+    EXPECT_EQ(worst.m_inferences, 1);
+
+    capi::HardContract none = hard_contract(128.0, 48000.0, 5.0, 0.5);
+    none.m_host_block_max = 0.0;
+    worst = LatencyCalculator::worst_inline_block(reference, none);
+    EXPECT_DOUBLE_EQ(worst.m_load, 1.0);
+    EXPECT_DOUBLE_EQ(worst.m_block, 0.0);
+    EXPECT_EQ(worst.m_inferences, 0);
 }
 
 namespace {
@@ -1323,7 +1460,7 @@ TEST(LatencyCalculatorQuantum, TheWorkerCountsEveryBlockOfTheQuantum) {
                         inference = std::max(inference,
                                              (numerator - (rho.m_denominator - 1)) *
                                                  (units_per_hop / rho.m_denominator));
-                        structs = std::max(structs, fixed.get_num_structs());
+                        structs = std::max(structs, fixed.get_num_structs_over_grid());
                     }
                     const int64_t latency_numerator = (units_per_hop - finest) + inference;
                     capi::HardContract unset = range.contract(8000.0, budget_ms, beta);
@@ -1342,16 +1479,29 @@ TEST(LatencyCalculatorQuantum, TheWorkerCountsEveryBlockOfTheQuantum) {
                         // Without the quantum the range counts the multiples of the default,
                         // short where a block of the declared quantum needs more.
                         if (LatencyCalculator(derived, unset, n, budget_ms, pickup_ms)
-                                .get_synced_output_latencies()[0] < expected) {
+                                .get_latency_hops_over_grid() <
+                            (static_cast<double>(latency_numerator) /
+                             static_cast<double>(units_per_hop)) -
+                                1e-9) {
                             ++short_without_quantum;
                         }
-                        EXPECT_EQ(on_quantum.get_synced_output_latencies()[0], expected)
+                        // The session reports the grid's figure, raised where a sequence of its
+                        // blocks needs more (#228), on the grid's units.
+                        const int64_t reported =
+                            std::llround(on_quantum.get_latency_hops_over_sequences() *
+                                         static_cast<double>(units_per_hop));
+                        EXPECT_GE(reported, latency_numerator) << range.describe();
+                        EXPECT_EQ(on_quantum.get_synced_output_latencies()[0],
+                                  static_cast<unsigned int>(output_hop * reported / units_per_hop))
                             << range.describe() << ", kappa " << sixteenths << "/16, pickup "
                             << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n
                             << ", output hop " << output_hop;
-                        EXPECT_EQ(on_quantum.get_num_structs(), structs)
+                        EXPECT_GE(on_quantum.get_synced_output_latencies()[0], expected)
+                            << range.describe();
+                        EXPECT_EQ(on_quantum.get_num_structs_over_grid(), structs)
                             << range.describe() << ", kappa " << sixteenths << "/16, pickup "
                             << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n;
+                        EXPECT_GE(on_quantum.get_num_structs(), structs) << range.describe();
                         EXPECT_NEAR(on_quantum.get_latency_hops_over_grid(),
                                     static_cast<double>(latency_numerator) /
                                         static_cast<double>(units_per_hop),
@@ -2022,7 +2172,7 @@ TEST(LatencyCalculatorQuantum, VaryingBlocksOnTheQuantumAreCoveredInline) {
     size_t checked = 0;
     for (const QuantumRange& range : ranges) {
         const std::vector<int64_t> blocks = range.blocks();
-        std::uniform_int_distribution<size_t> pick(0, blocks.size() - 1);
+        const auto last = static_cast<int64_t>(blocks.size()) - 1;
         for (const int64_t output_hop : {range.m_hop, int64_t{1}, 2 * range.m_hop, int64_t{5}}) {
             const capi::Derived derived = streams({range.m_hop}, {output_hop});
             const LatencyCalculator sized(derived, range.contract(48000.0, 0.0, 0.5), 1, 0.0, 0.0);
@@ -2030,7 +2180,9 @@ TEST(LatencyCalculatorQuantum, VaryingBlocksOnTheQuantumAreCoveredInline) {
             int64_t worst = 0;
             for (int trial = 0; trial < 20; ++trial) {
                 std::vector<int64_t> sequence(4000);
-                for (int64_t& block : sequence) { block = blocks[pick(random)]; }
+                for (int64_t& block : sequence) {
+                    block = blocks[static_cast<size_t>(draw(random, 0, last))];
+                }
                 const int64_t need = brute_inline_need(sequence, range.units_per_hop(), output_hop);
                 EXPECT_LE(need, static_cast<int64_t>(latency))
                     << range.describe() << ", output hop " << output_hop << ", trial " << trial;
@@ -2228,21 +2380,1792 @@ TEST(LatencyCalculatorGrid, EveryFigureCountsExactlyTheGridsBlocks) {
                         inference = std::max(
                             inference,
                             (numerator - (rho.m_denominator - 1)) * (units / rho.m_denominator));
-                        structs = std::max(structs, fixed.get_num_structs());
+                        structs = std::max(structs, fixed.get_num_structs_over_grid());
                     }
                     const LatencyCalculator calculator(derived, hard, n, budget_ms, pickup_ms);
                     ASSERT_TRUE(calculator.is_feasible());
                     const int64_t latency_numerator = (units - 1) + inference;
-                    EXPECT_EQ(calculator.get_synced_output_latencies()[0],
-                              static_cast<unsigned int>(c.m_output * latency_numerator / units))
+                    EXPECT_NEAR(calculator.get_latency_hops_over_grid(),
+                                static_cast<double>(latency_numerator) / static_cast<double>(units),
+                                1e-9)
                         << c.describe() << ", kappa " << sixteenths << "/16, pickup "
                         << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n;
-                    EXPECT_EQ(calculator.get_num_structs(), structs)
+                    EXPECT_EQ(calculator.get_num_structs_over_grid(), structs)
                         << c.describe() << ", kappa " << sixteenths << "/16, n " << n;
+                    // The session's figures: the grid's, raised where a sequence of its blocks
+                    // needs more (#228), on the grid's units; a fixed contract is its one block.
+                    const int64_t reported = std::llround(
+                        calculator.get_latency_hops_over_sequences() * static_cast<double>(units));
+                    EXPECT_GE(reported, latency_numerator) << c.describe();
+                    if (blocks.size() == 1) { EXPECT_EQ(reported, latency_numerator); }
+                    EXPECT_EQ(calculator.get_synced_output_latencies()[0],
+                              static_cast<unsigned int>(c.m_output * reported / units))
+                        << c.describe() << ", kappa " << sixteenths << "/16, pickup "
+                        << pickup_sixteenths << "/16, beta " << beta_quarters << "/4, n " << n;
+                    EXPECT_GE(calculator.get_num_structs(), structs) << c.describe();
                     ++checked;
                 }
             }
         }
     }
     EXPECT_GT(checked, 100u);
+}
+
+// =============================================================================
+// Calls that vary in length (D22): each runs the largest legal windows its elements allow
+// =============================================================================
+
+namespace {
+
+/// The legal anchor hops of a case: `m_first` + i `m_step` up to `m_last` (0: unbounded).
+struct LegalHops {
+    int64_t m_first = 1;
+    int64_t m_step = 1;
+    int64_t m_last = 0;
+
+    /// The largest legal hop at or below `available`, found by walking down (independent of
+    /// capi::CallAnchorHops); 0 below the smallest.
+    int64_t largest_at_or_below(int64_t available) const {
+        const int64_t top = m_last > 0 ? std::min(available, m_last) : available;
+        for (int64_t hop = top; hop >= m_first; --hop) {
+            if ((hop - m_first) % m_step == 0) { return hop; }
+        }
+        return 0;
+    }
+};
+
+/// A model of one mono Streamed input and output, both following the anchor hop 1/1 with a
+/// flexible window over `hops` (no overlap), as the validator derives it: the hop and the window
+/// the smallest legal ones, the anchor hops `hops`.
+capi::Derived varying_streams(const LegalHops& hops) {
+    const auto spec = [&hops] {
+        capi::DerivedSpec derived;
+        derived.m_dims = {1, hops.m_first};
+        derived.m_window_min = hops.m_first;
+        derived.m_window_max = hops.m_last > 0 ? hops.m_last : ANIRA_UNBOUNDED;
+        derived.m_window_used = hops.m_first;
+        derived.m_hop = hops.m_first;
+        derived.m_follow_num = 1;
+        derived.m_follow_den = 1;
+        derived.m_time_axis = 1;
+        return derived;
+    };
+    capi::Derived derived;
+    derived.m_inputs.push_back(spec());
+    derived.m_outputs.push_back(spec());
+    derived.m_anchor_hops = capi::AnchorHops{.m_first = hops.m_first,
+                                             .m_step = hops.m_step,
+                                             .m_last = hops.m_last > 0 ? hops.m_last : INT64_MAX};
+    return derived;
+}
+
+/// One varying case of the oracle in whole samples at 8000 Hz: constant blocks of `m_block`,
+/// the inference `m_inference` samples long whatever its window (the session's budget for every
+/// window), an idle lane's pickup `m_pickup` samples, the driver ratio a quarter multiple.
+struct VaryingCase {
+    LegalHops m_hops;
+    int64_t m_block = 1;
+    int64_t m_inference = 0;
+    int64_t m_pickup = 0;
+    int64_t m_beta_quarters = 0;
+    int64_t m_n = 1;
+
+    std::string describe() const {
+        std::ostringstream text;
+        text << "hops " << m_hops.m_first << " + i " << m_hops.m_step << " to " << m_hops.m_last
+             << ", block " << m_block << ", inference " << m_inference << ", pickup " << m_pickup
+             << ", beta " << m_beta_quarters << "/4, n " << m_n;
+        return text.str();
+    }
+};
+
+struct VaryingResult {
+    int64_t m_latency = 0;           // the largest deficit of the output, in samples
+    size_t m_num_structs = 0;        // the most windows formed and not yet collected
+    std::vector<int64_t> m_windows;  // every window formed, in order (the first calls')
+};
+
+/// The exact event simulation of a session whose calls vary in length, in quarter samples: each
+/// call brings a block, forms the largest legal windows the elements waiting allow, one after the
+/// other, each a job on the lane of n it falls to (a pickup after its call when the lane is idle,
+/// the lane's previous end otherwise, the case's inference long); the call collects in order what
+/// is done by its driver ratio's share of the block, and the host pops a block. The latency is
+/// the most the pops ran ahead of what was collected.
+VaryingResult simulate_varying(const VaryingCase& c, int64_t calls) {
+    const int64_t block = 4 * c.m_block;
+    const int64_t inference = 4 * c.m_inference;
+    const int64_t pickup = 4 * c.m_pickup;
+    const int64_t wait = c.m_beta_quarters * c.m_block;
+    VaryingResult result;
+    std::vector<int64_t> ends;
+    std::vector<int64_t> windows;
+    int64_t waiting = 0;
+    size_t collected = 0;
+    int64_t delivered = 0;
+    for (int64_t k = 0; k < calls; ++k) {
+        waiting += c.m_block;
+        while (true) {
+            const int64_t hop = c.m_hops.largest_at_or_below(waiting);
+            if (hop == 0) { break; }
+            waiting -= hop;
+            const size_t j = ends.size();
+            int64_t start = (k * block) + pickup;
+            if (std::cmp_greater_equal(j, c.m_n)) {
+                start = std::max(start, ends[j - static_cast<size_t>(c.m_n)]);
+            }
+            ends.push_back(start + inference);
+            windows.push_back(hop);
+        }
+        result.m_num_structs = std::max(result.m_num_structs, ends.size() - collected);
+        while (collected < ends.size() && ends[collected] <= (k * block) + wait) {
+            delivered += windows[collected];
+            ++collected;
+        }
+        result.m_latency = std::max(result.m_latency, ((k + 1) * c.m_block) - delivered);
+    }
+    result.m_windows = windows;
+    return result;
+}
+
+/// The calculator of a varying case under a fixed contract of its block (or a range [1, `max`]).
+LatencyCalculator varying_calculator(const VaryingCase& c,
+                                     double host_block_min = 0.0,
+                                     double host_block_max = 0.0) {
+    capi::HardContract hard =
+        hard_contract(host_block_max > 0.0 ? host_block_max : static_cast<double>(c.m_block),
+                      8000.0,
+                      static_cast<double>(c.m_inference) / 8.0,
+                      static_cast<double>(c.m_beta_quarters) / 4.0);
+    if (host_block_min > 0.0) { hard.m_host_block_min = host_block_min; }
+    return {varying_streams(c.m_hops),
+            hard,
+            static_cast<uint32_t>(c.m_n),
+            hard.m_budget_ms,
+            static_cast<double>(c.m_pickup) / 8.0};
+}
+
+}  // namespace
+
+// The calculator's bound for calls that vary in length covers the exact event simulation of the
+// greedy windows: for every case that keeps up, the synced latency of the output is at least the
+// simulation's largest deficit and the slot count at least the most windows in flight, over
+// constant blocks, legal hops with and without a step and an upper end, every inference time up
+// to the pool's limit, pickups and driver ratios.
+TEST(LatencyCalculatorVarying, TheBoundCoversTheSimulatedWindows) {
+    std::mt19937 random(20261223);
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
+    size_t checked = 0;
+    for (int i = 0; i < 3000; ++i) {
+        VaryingCase c;
+        c.m_hops.m_first = pick(1, 96);
+        constexpr std::array<int64_t, 7> k_steps{1, 1, 2, 3, 7, 16, 97};
+        constexpr std::array<int64_t, 4> k_pickups{0, 0, 1, 27};
+        c.m_hops.m_step = k_steps.at(static_cast<size_t>(pick(0, 6)));
+        c.m_hops.m_last = pick(0, 3) == 0 ? 0 : c.m_hops.m_first + (c.m_hops.m_step * pick(1, 20));
+        c.m_block = pick(1, 600);
+        c.m_n = pick(1, 3);
+        c.m_inference = pick(0, 4) == 0 ? 0 : pick(0, 1200);
+        c.m_pickup = k_pickups.at(static_cast<size_t>(pick(0, 3)));
+        c.m_beta_quarters = pick(0, 4);
+        const LatencyCalculator calculator = varying_calculator(c);
+        if (!calculator.is_feasible()) { continue; }
+        const int64_t calls =
+            200 + (4 * c.m_hops.m_first / c.m_block) + (8 * c.m_inference / c.m_block) + 8;
+        const VaryingResult simulated = simulate_varying(c, calls);
+        EXPECT_GE(static_cast<int64_t>(calculator.get_synced_output_latencies()[0]),
+                  simulated.m_latency)
+            << c.describe();
+        EXPECT_GE(calculator.get_num_structs(), simulated.m_num_structs) << c.describe();
+        ++checked;
+    }
+    EXPECT_GT(checked, 1000u);
+}
+
+// Over a range the bound covers every block of its grid, each simulated as a constant block.
+TEST(LatencyCalculatorVarying, TheBoundOfARangeCoversEachOfItsBlocks) {
+    // The smallest block of each range: the plugin-like one from 4, where a block of 3 would run
+    // windows of 3 samples faster than an inference of 3 can keep up with.
+    for (const auto& [base, smallest] :
+         {std::pair{
+              VaryingCase{.m_hops = {.m_first = 64, .m_step = 1, .m_last = 256}, .m_inference = 40},
+              int64_t{1}},
+          std::pair{VaryingCase{.m_hops = {.m_first = 16, .m_step = 8, .m_last = 0},
+                                .m_inference = 25,
+                                .m_pickup = 1,
+                                .m_n = 2},
+                    int64_t{1}},
+          std::pair{VaryingCase{.m_hops = {.m_first = 1, .m_step = 1, .m_last = 4096},
+                                .m_inference = 3,
+                                .m_beta_quarters = 2},
+                    int64_t{4}}}) {
+        const LatencyCalculator range =
+            varying_calculator(base, static_cast<double>(smallest), 300.0);
+        ASSERT_TRUE(range.is_feasible()) << base.describe();
+        for (int64_t block = smallest; block <= 300; ++block) {
+            VaryingCase c = base;
+            c.m_block = block;
+            const VaryingResult simulated = simulate_varying(
+                c,
+                300 + (8 * c.m_inference / block) + (4 * c.m_hops.m_first / block));
+            EXPECT_GE(static_cast<int64_t>(range.get_synced_output_latencies()[0]),
+                      simulated.m_latency)
+                << c.describe();
+            EXPECT_GE(range.get_num_structs(), simulated.m_num_structs) << c.describe();
+        }
+    }
+}
+
+// A range of more multiples than one band per block (4096) is walked in bands of less than one
+// part in 4096, each bounded by its largest block's elements and its smallest block's time: the
+// bound still covers each block, sampled across the range.
+TEST(LatencyCalculatorVarying, TheBandsOfAWideRangeCoverEachOfTheirBlocks) {
+    const VaryingCase base{.m_hops = {.m_first = 64, .m_step = 1, .m_last = 4096},
+                           .m_inference = 30,
+                           .m_pickup = 1};
+    const LatencyCalculator range = varying_calculator(base, 1.0, 100000.0);
+    ASSERT_TRUE(range.is_feasible());
+    for (int64_t block = 1; block <= 100000; block += 997) {
+        VaryingCase c = base;
+        c.m_block = block;
+        const VaryingResult simulated = simulate_varying(c, 300);
+        EXPECT_GE(static_cast<int64_t>(range.get_synced_output_latencies()[0]), simulated.m_latency)
+            << c.describe();
+        EXPECT_GE(range.get_num_structs(), simulated.m_num_structs) << c.describe();
+    }
+}
+
+// A range whose small blocks do not keep up (a block of 1 runs a window of 1, which an inference of
+// 5000 samples outlasts) is not feasible, and its bound still covers every block that keeps up: a
+// band that does not keep up is split until such a block is a band of its own (from 5001 on, past
+// the 4096th multiple, where the bands hold several blocks), and only the blocks that do not keep
+// up are sized for a call's burst.
+TEST(LatencyCalculatorVarying, ARangeThatDoesNotKeepUpEverywhereCoversTheBlocksThatDo) {
+    const VaryingCase base{.m_hops = {.m_first = 1, .m_step = 1, .m_last = 0}, .m_inference = 5000};
+    const LatencyCalculator range = varying_calculator(base, 1.0, 200000.0);
+    EXPECT_FALSE(range.is_feasible()) << "a window of 1 sample per call outlasted 5000 times";
+    for (int64_t block = 5001; block <= 200000; block += 4999) {
+        VaryingCase c = base;
+        c.m_block = block;
+        const VaryingResult simulated = simulate_varying(c, 200);
+        EXPECT_GE(static_cast<int64_t>(range.get_synced_output_latencies()[0]), simulated.m_latency)
+            << c.describe();
+        EXPECT_GE(range.get_num_structs(), simulated.m_num_structs) << c.describe();
+    }
+}
+
+// A smallest anchor hop above 2^31 counts a block's elements in long double (a block of 2^20 on a
+// hop of 2^32: 4096 calls accumulate one window), and the bound covers it.
+TEST(LatencyCalculatorVarying, AHopAbove2To31CountsItsElements) {
+    const VaryingCase c{.m_hops = {.m_first = int64_t{1} << 32, .m_step = 1, .m_last = 0},
+                        .m_block = int64_t{1} << 20};
+    const LatencyCalculator calculator = varying_calculator(c);
+    ASSERT_TRUE(calculator.is_feasible());
+    const VaryingResult simulated = simulate_varying(c, 5000);
+    ASSERT_EQ(simulated.m_windows.size(), 1U) << "the 4096th call runs the first window";
+    EXPECT_GE(static_cast<int64_t>(calculator.get_synced_output_latencies()[0]),
+              simulated.m_latency);
+    EXPECT_EQ(calculator.get_synced_output_latencies()[0], (uint64_t{1} << 32) - 1)
+        << "fewer than the smallest anchor hop wait, and nothing more";
+}
+
+// The units that count whole elements (U = lcm(G, R)) past 2^48 per hop, and a latency past them,
+// are refused: blocks of 2^29 + 1 elements over a smallest anchor hop of that times the prime
+// 1048573 (G = 1048573, U above 2^48), and an inference of 2^49 samples over blocks of 4.
+TEST(LatencyCalculatorVarying, UnitsOrALatencyItCannotRepresentAreRefused) {
+    constexpr int64_t k_block = (int64_t{1} << 29) + 1;
+    const VaryingCase units{.m_hops = {.m_first = k_block * 1048573, .m_step = 1, .m_last = 0},
+                            .m_block = k_block};
+    EXPECT_THROW(static_cast<void>(varying_calculator(units)), std::invalid_argument);
+    const VaryingCase late{.m_hops = {.m_first = 1, .m_step = 1, .m_last = 4},
+                           .m_block = 4,
+                           .m_inference = int64_t{1} << 49};
+    EXPECT_THROW(static_cast<void>(varying_calculator(late)), std::invalid_argument);
+}
+
+// Inline (a session sized at an inference time of 0): the latency is the elements a call may
+// leave waiting, fewer than the smallest anchor hop; with every block a legal window, as from a
+// smallest anchor hop of 1, none at all.
+TEST(LatencyCalculatorVarying, InlineWaitsOnlyForTheSmallestWindow) {
+    const VaryingCase plugin{.m_hops = {.m_first = 1, .m_step = 1, .m_last = 0}};
+    EXPECT_EQ(varying_calculator(plugin, 1.0, 512.0).get_synced_output_latencies()[0], 0U);
+    const VaryingCase accumulating{.m_hops = {.m_first = 64, .m_step = 1, .m_last = 256}};
+    EXPECT_EQ(varying_calculator(accumulating, 1.0, 512.0).get_synced_output_latencies()[0], 63U);
+    // A call forms at most two windows (512 with up to 63 waiting: 256 and 256): two slots.
+    EXPECT_EQ(varying_calculator(accumulating, 1.0, 512.0).get_num_structs(), 2U);
+}
+
+// D22's plugin case above a smallest anchor hop of 1: where every block of the grid is consumed
+// exactly by its call's windows, nothing ever waits and an inline session adds no latency. Windows
+// from 64 under blocks of 64 to 512 on the quantum 64: every block is a legal window (the event
+// simulation of each block held leaves nothing waiting), and the inline latency is 0. Windows of 64
+// to 256 split the larger blocks exactly (512 into two of 256, 320 into 256 and 64), still 0.
+// Where one block of the grid is not consumed exactly the adaptation stays, one less than the
+// smallest anchor hop: blocks from 32 (a block of 32 waits), and windows of 64 to 200 (256 runs
+// 200 and leaves 56).
+TEST(LatencyCalculatorVarying, NothingWaitsWhereEveryBlockOfTheGridIsConsumedExactly) {
+    const auto inline_latency = [](const LegalHops& hops, double smallest) {
+        capi::HardContract hard = hard_contract(512.0, 8000.0, 0.0, 0.0);
+        hard.m_host_block_min = smallest;
+        hard.m_host_block_quantum = 64.0;
+        const LatencyCalculator calculator(varying_streams(hops), hard, 1, 0.0, 0.0);
+        return std::pair{calculator.nothing_waits(), calculator.get_synced_output_latencies()[0]};
+    };
+    const LegalHops open{.m_first = 64, .m_step = 1, .m_last = 4096};
+    for (int64_t block = 64; block <= 512; block += 64) {
+        EXPECT_EQ(simulate_varying({.m_hops = open, .m_block = block}, 64).m_latency, 0)
+            << "a block of " << block << " leaves nothing waiting";
+    }
+    EXPECT_EQ(inline_latency(open, 64.0), std::pair(true, 0U));
+    EXPECT_EQ(inline_latency({.m_first = 64, .m_step = 1, .m_last = 256}, 64.0),
+              std::pair(true, 0U));
+    EXPECT_EQ(inline_latency(open, 32.0), std::pair(false, 63U)) << "a block of 32 waits";
+    EXPECT_EQ(inline_latency({.m_first = 64, .m_step = 1, .m_last = 200}, 64.0),
+              std::pair(false, 63U))
+        << "256 runs 200 and leaves 56";
+    // A step of 64 smallest windows: hops 2, 130, 258, ... under blocks of 128 and 256 elements.
+    // A block of 128 runs 64 windows of 2 and 256 runs 130 and 63 of 2: nothing waits (1 sample
+    // without the rule).
+    capi::HardContract wide = hard_contract(256.0, 8000.0, 0.0, 0.0);
+    wide.m_host_block_min = 128.0;
+    wide.m_host_block_quantum = 128.0;
+    const LatencyCalculator stepped(varying_streams({.m_first = 2, .m_step = 128, .m_last = 1026}),
+                                    wide,
+                                    1,
+                                    0.0,
+                                    0.0);
+    EXPECT_TRUE(stepped.nothing_waits());
+    EXPECT_EQ(stepped.get_synced_output_latencies()[0], 0U);
+    // A grid of more than 2^20 multiples is not walked and keeps the adaptation, though every
+    // block of it (2 to 2^22 elements on the quantum 2, every even length a legal window) would
+    // be consumed exactly.
+    capi::HardContract long_range = hard_contract(std::ldexp(1.0, 22), 8000.0, 0.0, 0.0);
+    long_range.m_host_block_min = 2.0;
+    long_range.m_host_block_quantum = 2.0;
+    const LatencyCalculator unwalked(varying_streams({.m_first = 2, .m_step = 2, .m_last = 0}),
+                                     long_range,
+                                     1,
+                                     0.0,
+                                     0.0);
+    EXPECT_FALSE(unwalked.nothing_waits());
+    EXPECT_EQ(unwalked.get_synced_output_latencies()[0], 1U);
+    // Fractional blocks: half an element never runs as a window of its own.
+    capi::HardContract half = hard_contract(512.0, 8000.0, 0.0, 0.0);
+    half.m_host_block_min = 64.0;
+    half.m_host_block_quantum = 0.5;
+    EXPECT_FALSE(LatencyCalculator(varying_streams(open), half, 1, 0.0, 0.0).nothing_waits());
+    // A fixed window keeps the closed forms' adaptation (0 where every block is a whole number of
+    // hops), the flag is the varying calls' alone.
+    capi::HardContract whole = hard_contract(512.0, 8000.0, 0.0, 0.0);
+    whole.m_host_block_min = 64.0;
+    whole.m_host_block_quantum = 64.0;
+    const LatencyCalculator fixed(streams({64}, {64}), whole, 1, 0.0, 0.0);
+    EXPECT_FALSE(fixed.nothing_waits());
+    EXPECT_EQ(fixed.get_synced_output_latencies()[0], 0U);
+}
+
+namespace {
+
+/// The most windows a call of `block` elements forms by the rule over every leftover an earlier
+/// call may leave (fewer than the smallest anchor hop), walked independently.
+int64_t most_windows_walked(const LegalHops& hops, int64_t block) {
+    int64_t most = 0;
+    for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
+        int64_t waiting = leftover + block;
+        int64_t windows = 0;
+        for (int64_t hop = hops.largest_at_or_below(waiting); hop > 0;
+             hop = hops.largest_at_or_below(waiting)) {
+            waiting -= hop;
+            ++windows;
+        }
+        most = std::max(most, windows);
+    }
+    return most;
+}
+
+/// The legal hops of the load cases: accumulating and splitting, every block a window, mostly
+/// splitting, a step, a step above the smallest (a tail of small windows).
+constexpr std::array<LegalHops, 5> k_load_hops{{{.m_first = 64, .m_step = 1, .m_last = 256},
+                                                {.m_first = 1, .m_step = 1, .m_last = 4096},
+                                                {.m_first = 16, .m_step = 1, .m_last = 64},
+                                                {.m_first = 16, .m_step = 8, .m_last = 0},
+                                                {.m_first = 5, .m_step = 7, .m_last = 40}}};
+
+/// The host ranges of the load cases, in samples at 8000 Hz.
+constexpr std::array<std::pair<int64_t, int64_t>, 3> k_load_ranges{
+    {{1, 300}, {50, 300}, {128, 128}}};
+
+}  // namespace
+
+// The inline load where the calls vary in length counts a call's windows (D22): over every block of
+// a range the factor covers the most windows a call of it forms over any leftover, as a share of
+// its period (r R / b, which may be below 1: a call of many hops runs few windows); with a step of
+// 1 it is that share exactly. The block it names reaches it with its windows, and the most
+// inferences one call runs (what resolves a forced hybrid) is the most windows of host_block_max.
+TEST(LatencyCalculatorVarying, TheInlineLoadCountsEachBlocksWindows) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                         std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last) +
+                         ", blocks " + std::to_string(block_min) + " to " +
+                         std::to_string(block_max));
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 1.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            double brute = 0.0;
+            for (int64_t block = block_min; block <= block_max; ++block) {
+                brute =
+                    std::max(brute,
+                             static_cast<double>(most_windows_walked(hops, block) * hops.m_first) /
+                                 static_cast<double>(block));
+            }
+            const LatencyCalculator::InlineBlock worst =
+                LatencyCalculator::worst_inline_block(derived, hard);
+            EXPECT_GE(worst.m_load, brute * (1.0 - 1e-12));
+            if (hops.m_step == 1) { EXPECT_NEAR(worst.m_load, brute, brute * 1e-12); }
+            EXPECT_DOUBLE_EQ(LatencyCalculator::inline_load_factor(derived, hard), worst.m_load);
+            EXPECT_NEAR(worst.m_load,
+                        static_cast<double>(worst.m_inferences * hops.m_first) / worst.m_block,
+                        worst.m_load * 1e-12);
+            const int64_t most = LatencyCalculator::most_inferences_per_call(derived, hard);
+            EXPECT_GE(most, most_windows_walked(hops, block_max));
+            if (hops.m_step == 1) { EXPECT_EQ(most, most_windows_walked(hops, block_max)); }
+        }
+    }
+}
+
+// Hybrid's driver share where the calls vary in length counts a call's windows as well: they run
+// in ceil(r / k) batches of the inference time, one pickup after the call, a share of its period.
+// A block of 512 under a window [1, 256] at 48 kHz, k = 2, 1 ms per window: two windows of 256,
+// one batch, 48 / 512 of the period and no delay (not 512 hops in 256 batches); at 20 ms per
+// window 1.875 periods, collected two calls later under a driver ratio of 0.5. Over every block of
+// a range the share covers the windows walked, and with a step of 1 it is their share exactly.
+TEST(LatencyCalculatorVarying, HybridsShareCountsEachBlocksWindows) {
+    const capi::Derived split = varying_streams({.m_first = 1, .m_step = 1, .m_last = 256});
+    const capi::HardContract fixed = hard_contract(512.0, 48000.0, 1.0, 0.5);
+    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(split, fixed, 2, 1.0, 0.0),
+                     48.0 / 512.0);
+    EXPECT_EQ(LatencyCalculator::hybrid_delay(split, fixed, 2, 1.0, 0.0), 0);
+    EXPECT_DOUBLE_EQ(LatencyCalculator::hybrid_driver_share(split, fixed, 2, 20.0, 0.0),
+                     960.0 / 512.0);
+    EXPECT_EQ(LatencyCalculator::hybrid_delay(split, fixed, 2, 20.0, 0.0), 2);
+
+    // 2 ms per window and a pickup of 0.25 ms at 8000 Hz: 16 and 2 samples.
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 2.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            for (const int64_t k : {1, 2, 3}) {
+                SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                             std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last) +
+                             ", blocks " + std::to_string(block_min) + " to " +
+                             std::to_string(block_max) + ", k " + std::to_string(k));
+                double brute = 0.0;
+                for (int64_t block = block_min; block <= block_max; ++block) {
+                    const int64_t batches = (most_windows_walked(hops, block) + k - 1) / k;
+                    brute = std::max(
+                        brute,
+                        static_cast<double>((batches * 16) + 2) / static_cast<double>(block));
+                }
+                const double share =
+                    LatencyCalculator::hybrid_driver_share(derived,
+                                                           hard,
+                                                           static_cast<uint32_t>(k),
+                                                           2.0,
+                                                           0.25);
+                EXPECT_GE(share, brute * (1.0 - 1e-12));
+                if (hops.m_step == 1) { EXPECT_NEAR(share, brute, brute * 1e-12); }
+            }
+        }
+    }
+}
+
+// Over a range of more multiples than one band per block (4096), the inline load and hybrid's
+// share walk bands of several blocks, each bounded by its largest block's windows over its
+// smallest block: both still cover every block's windows walked, each block of ranges from the
+// 4097th multiple on, where a band holds up to several blocks and a call's windows step up inside
+// one.
+TEST(LatencyCalculatorVarying, TheBandsOfTheLoadsCoverEachOfTheirBlocks) {
+    for (const auto& [hops, largest_block] :
+         {std::pair{LegalHops{.m_first = 64, .m_step = 1, .m_last = 4096}, int64_t{40000}},
+          std::pair{LegalHops{.m_first = 64, .m_step = 1, .m_last = 300}, int64_t{12000}},
+          std::pair{LegalHops{.m_first = 16, .m_step = 8, .m_last = 1000}, int64_t{12000}}}) {
+        SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                     std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last));
+        const capi::Derived derived = varying_streams(hops);
+        capi::HardContract hard =
+            hard_contract(static_cast<double>(largest_block), 8000.0, 2.0, 0.5);
+        hard.m_host_block_min = 4097.0;
+        double load = 0.0;
+        double share = 0.0;
+        for (int64_t block = 4097; block <= largest_block; ++block) {
+            const int64_t windows = most_windows_walked(hops, block);
+            load =
+                std::max(load,
+                         static_cast<double>(windows * hops.m_first) / static_cast<double>(block));
+            // 2 ms and a pickup of 0.25 ms at 8000 Hz: 16 and 2 samples, k = 2.
+            const int64_t batches = (windows + 1) / 2;
+            share = std::max(share,
+                             static_cast<double>((batches * 16) + 2) / static_cast<double>(block));
+        }
+        EXPECT_GE(LatencyCalculator::inline_load_factor(derived, hard), load * (1.0 - 1e-12));
+        EXPECT_GE(LatencyCalculator::hybrid_driver_share(derived, hard, 2, 2.0, 0.25),
+                  share * (1.0 - 1e-12));
+    }
+}
+
+namespace {
+
+/// D34's estimate of a load case over the windows a call of `hard` runs (the anchor's window is
+/// its hop here: no overlap): the line 0.25 ms + 0.002 ms per element through the smallest and the
+/// largest, its middle on it; or with `curve` the middle at twice the line, the curve.
+TimeEstimate load_estimate(const capi::Derived& derived,
+                           const capi::HardContract& hard,
+                           bool curve) {
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    const auto line = [](int64_t window) { return 0.25 + (0.002 * static_cast<double>(window)); };
+    MeasuredPoints points{.m_low = {.m_window = calls.m_smallest, .m_ms = line(calls.m_smallest)},
+                          .m_high = {.m_window = calls.m_largest, .m_ms = line(calls.m_largest)}};
+    if (const int64_t middle = calls.middle_hop(); middle != 0) {
+        points.m_mid = {.m_window = middle, .m_ms = line(middle) * (curve ? 2.0 : 1.0)};
+    }
+    return TimeEstimate::through(points);
+}
+
+/// The most the windows of a call of `block` elements take by the rule, each at its window's
+/// estimate, over every leftover an earlier call may leave (fewer than the smallest anchor hop),
+/// walked independently.
+double most_call_time_walked(const LegalHops& hops, int64_t block, const TimeEstimate& times) {
+    double most = 0.0;
+    for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
+        int64_t waiting = leftover + block;
+        double time = 0.0;
+        for (int64_t hop = hops.largest_at_or_below(waiting); hop > 0;
+             hop = hops.largest_at_or_below(waiting)) {
+            waiting -= hop;
+            time += times.at(hop);
+        }
+        most = std::max(most, time);
+    }
+    return most;
+}
+
+}  // namespace
+
+// The inline load where the calls vary in length sums each window's estimate (D34): over every
+// block of a range the load covers the most a call of it takes, its windows at their own lengths'
+// times over any leftover, as a share of its period; with a step of 1 and an estimate that rises
+// (the line) it is that share exactly. It never passes the load of the largest window's time for
+// every window, and the block it names reaches it.
+TEST(LatencyCalculatorVarying, TheInlineLoadSumsEachWindowsEstimate) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 1.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            for (const bool curve : {false, true}) {
+                SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                             std::to_string(hops.m_step) + " to " + std::to_string(hops.m_last) +
+                             ", blocks " + std::to_string(block_min) + " to " +
+                             std::to_string(block_max) + (curve ? ", the curve" : ", the line"));
+                const TimeEstimate times = load_estimate(derived, hard, curve);
+                double brute = 0.0;
+                for (int64_t block = block_min; block <= block_max; ++block) {
+                    // A block of b samples at 8000 Hz lasts b / 8 ms.
+                    brute = std::max(brute,
+                                     most_call_time_walked(hops, block, times) * 8.0 /
+                                         static_cast<double>(block));
+                }
+                const LatencyCalculator::InlineBlock worst =
+                    LatencyCalculator::worst_inline_block(derived, hard, times);
+                EXPECT_GE(worst.m_load, brute * (1.0 - 1e-12));
+                if (hops.m_step == 1 && !curve) { EXPECT_NEAR(worst.m_load, brute, brute * 1e-12); }
+                EXPECT_LE(worst.m_load,
+                          LatencyCalculator::worst_inline_block(derived,
+                                                                hard,
+                                                                TimeEstimate::flat(times.peak()))
+                                  .m_load *
+                              (1.0 + 1e-12))
+                    << "no more than the slowest window's time for every window";
+                EXPECT_GE(worst.m_block, static_cast<double>(block_min));
+                EXPECT_LE(worst.m_block, static_cast<double>(block_max));
+                EXPECT_GE(worst.m_inferences, 1);
+            }
+        }
+    }
+}
+
+// The plugin case D34 is for: host blocks of 32 to 512 samples at 48 kHz on a window [32,
+// unbounded], an inference of 0.05 ms and 0.002 ms per element. A call of a block of 32 runs one
+// window of at most 63 elements (0.176 ms of its 0.667 ms); the largest window a call runs, 543
+// elements (1.136 ms), counted for every window would not fit that block's period.
+TEST(LatencyCalculatorVarying, ShortCallsFitWhereTheLargestWindowsTimeWouldNot) {
+    const capi::Derived derived = varying_streams({.m_first = 32, .m_step = 1, .m_last = 0});
+    capi::HardContract hard = hard_contract(512.0, 48000.0, 1.0, 0.5);
+    hard.m_host_block_min = 32.0;
+    const auto time = [](int64_t window) { return 0.05 + (0.002 * static_cast<double>(window)); };
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    ASSERT_EQ(calls.m_largest, 543);
+    const TimeEstimate times = TimeEstimate::through(
+        {.m_low = {.m_window = 32, .m_ms = time(32)},
+         .m_mid = {.m_window = calls.middle_hop(), .m_ms = time(calls.middle_hop())},
+         .m_high = {.m_window = 543, .m_ms = time(543)}});
+    const LatencyCalculator::InlineBlock worst =
+        LatencyCalculator::worst_inline_block(derived, hard, times);
+    EXPECT_NEAR(worst.m_load, time(63) / (32.0 / 48.0), 1e-12) << "a block of 32, one window of 63";
+    EXPECT_DOUBLE_EQ(worst.m_block, 32.0);
+    EXPECT_EQ(worst.m_inferences, 1);
+    EXPECT_GT(
+        LatencyCalculator::worst_inline_block(derived, hard, TimeEstimate::flat(time(543))).m_load,
+        1.0);
+}
+
+// The real-time factor where the calls vary in length is the worst window's: the largest time
+// per anchor element over the legal anchor hops a call runs, in hop periods (an overhead weighs
+// most in the smallest window); where the calls run one window, that window's hop periods.
+TEST(LatencyCalculatorVarying, TheRealTimeFactorIsTheWorstWindows) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        capi::HardContract hard = hard_contract(300.0, 8000.0, 1.0, 0.5);
+        hard.m_host_block_min = 1.0;
+        const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+        for (const bool curve : {false, true}) {
+            const TimeEstimate times = load_estimate(derived, hard, curve);
+            double brute = 0.0;
+            for (int64_t hop = calls.m_smallest; hop <= calls.m_largest; hop += calls.m_step) {
+                brute =
+                    std::max(brute, times.at(hop) * 8000.0 / (1000.0 * static_cast<double>(hop)));
+            }
+            EXPECT_NEAR(LatencyCalculator::real_time_factor(derived, hard, times),
+                        brute,
+                        brute * 1e-12)
+                << "hops " << hops.m_first << " + i " << hops.m_step << (curve ? ", curve" : "");
+        }
+    }
+    const capi::Derived fixed = streams({512}, {512});
+    const capi::HardContract hard = hard_contract(512.0, 48000.0, 1.0, 0.5);
+    EXPECT_EQ(LatencyCalculator::real_time_factor(fixed, hard, TimeEstimate::flat(5.0)),
+              LatencyCalculator::hop_periods(fixed, hard, 5.0));
+}
+
+// Hybrid's driver share reads each window's estimate (D34): the driver thread runs one window of
+// each of a call's ceil(r / k) batches, which one unknown, so the share covers the ceil(r / k)
+// slowest of the call's windows at their estimates over any leftover (walked independently, over
+// every block of a range); at k = 1, the driver thread running every window, it is the inline
+// load.
+TEST(LatencyCalculatorVarying, HybridsShareReadsEachWindowsEstimate) {
+    for (const LegalHops& hops : k_load_hops) {
+        const capi::Derived derived = varying_streams(hops);
+        for (const auto& [block_min, block_max] : k_load_ranges) {
+            capi::HardContract hard =
+                hard_contract(static_cast<double>(block_max), 8000.0, 2.0, 0.5);
+            hard.m_host_block_min = static_cast<double>(block_min);
+            for (const bool curve : {false, true}) {
+                const TimeEstimate times = load_estimate(derived, hard, curve);
+                for (const int64_t k : {1, 2, 3}) {
+                    SCOPED_TRACE("hops " + std::to_string(hops.m_first) + " + i " +
+                                 std::to_string(hops.m_step) + ", blocks " +
+                                 std::to_string(block_min) + " to " + std::to_string(block_max) +
+                                 (curve ? ", the curve" : ", the line") + ", k " +
+                                 std::to_string(k));
+                    double brute = 0.0;
+                    // From above: ceil(r / k) windows of the slowest a call of the block runs, r
+                    // the most windows of any leftover.
+                    double bound = 0.0;
+                    for (int64_t block = block_min; block <= block_max; ++block) {
+                        size_t most_windows = 0;
+                        double slowest = 0.0;
+                        for (int64_t leftover = 0; leftover < hops.m_first; ++leftover) {
+                            int64_t waiting = leftover + block;
+                            std::vector<double> windows;
+                            for (int64_t hop = hops.largest_at_or_below(waiting); hop > 0;
+                                 hop = hops.largest_at_or_below(waiting)) {
+                                waiting -= hop;
+                                windows.push_back(times.at(hop));
+                            }
+                            std::ranges::sort(windows, std::greater<>());
+                            most_windows = std::max(most_windows, windows.size());
+                            if (!windows.empty()) { slowest = std::max(slowest, windows.front()); }
+                            const auto batches = static_cast<size_t>(
+                                (static_cast<int64_t>(windows.size()) + k - 1) / k);
+                            double driver = 0.0;
+                            for (size_t window = 0; window < batches; ++window) {
+                                driver += windows[window];
+                            }
+                            // A block of b samples at 8000 Hz lasts b / 8 ms.
+                            brute = std::max(brute, driver * 8.0 / static_cast<double>(block));
+                        }
+                        // The batches, ceil(r / k), counted in integers.
+                        const int64_t batches = (static_cast<int64_t>(most_windows) + k - 1) / k;
+                        bound = std::max(bound,
+                                         static_cast<double>(batches) * slowest * 8.0 /
+                                             static_cast<double>(block));
+                    }
+                    const double share =
+                        LatencyCalculator::hybrid_driver_share(derived,
+                                                               hard,
+                                                               static_cast<uint32_t>(k),
+                                                               times,
+                                                               0.0);
+                    EXPECT_GE(share, brute * (1.0 - 1e-12));
+                    // With a step of 1 and an estimate that rises, the most windows and the slowest
+                    // one each come with the largest leftover: the share is that bound exactly.
+                    if (k > 1 && hops.m_step == 1 && !curve) {
+                        EXPECT_NEAR(share, bound, bound * 1e-12);
+                    }
+                }
+                EXPECT_DOUBLE_EQ(
+                    LatencyCalculator::hybrid_driver_share(derived, hard, 1, times, 0.0),
+                    LatencyCalculator::worst_inline_block(derived, hard, times).m_load);
+            }
+        }
+    }
+}
+
+// The worker's latency where the calls vary in length reads each window's estimate (D34, #330):
+// a band of blocks is sized for the peak over the windows its calls hold, not the largest window's
+// time for every one. Windows of 64 to 4096 at 48 kHz on the line from 0.4 ms (64) to 40 ms
+// (4096), blocks of 64 to 4096: every window keeps up, and so does the session sized per window;
+// at the largest window's 40 ms for every window a call of 64 samples (one window of at most 127)
+// would not.
+TEST(LatencyCalculatorVarying, EachBandReadsTheWindowsItsCallsHold) {
+    const capi::Derived derived = varying_streams({.m_first = 64, .m_step = 1, .m_last = 4096});
+    capi::HardContract hard = hard_contract(4096.0, 48000.0, 1.0, 0.0);
+    hard.m_host_block_min = 64.0;
+    const capi::CallAnchorHops calls = capi::call_anchor_hops(derived, hard);
+    ASSERT_EQ(calls.m_largest, 4096);
+    const auto line = [](int64_t window) {
+        return 0.4 + (39.6 * static_cast<double>(window - 64) / 4032.0);
+    };
+    const TimeEstimate times = TimeEstimate::through(
+        {.m_low = {.m_window = calls.m_smallest, .m_ms = line(calls.m_smallest)},
+         .m_high = {.m_window = calls.m_largest, .m_ms = line(calls.m_largest)}});
+    const LatencyCalculator per_window(derived, hard, 1, times, 0.0);
+    const LatencyCalculator at_peak(derived, hard, 1, times.peak(), 0.0);
+    EXPECT_TRUE(per_window.is_feasible());
+    EXPECT_FALSE(at_peak.is_feasible()) << "a window of 64 at the largest window's 40 ms";
+    // (An infeasible session's figures are one block's burst, no bound to compare with.)
+    // A flat estimate is its one figure for every window, as the figure itself.
+    const LatencyCalculator flat(derived, hard, 1, TimeEstimate::flat(1.0), 0.0);
+    const LatencyCalculator figure(derived, hard, 1, 1.0, 0.0);
+    EXPECT_EQ(flat.get_synced_output_latencies(), figure.get_synced_output_latencies());
+    EXPECT_EQ(flat.get_num_structs(), figure.get_num_structs());
+}
+
+// =============================================================================
+// Sequences of host blocks (#228): a time-based event simulation of a burst and a paced host
+// =============================================================================
+
+namespace {
+
+/// One session of the time-based oracle, in exact integers. Positions in units of 1/`m_units`
+/// anchor elements (blocks of `m_first`, `m_last` and every multiple of `m_quantum` between them),
+/// times in `m_time_scale` units per position unit (a block's period is its units times that). The
+/// windows are the legal anchor hops `m_hops` (a fixed window: one hop), and an inference of w
+/// elements takes `m_overhead` + `m_per_element` w time units (D34's line), plus `m_bow` (w - lo)
+/// (hi - w) between the smallest and the largest window a call runs (D34's curve, its parabola
+/// through the three points exact); an idle inference thread picks a job up `m_pickup` time units
+/// after its call; n parallel inferences; the driver ratio `m_beta_num` /
+/// `m_beta_den` (m_time_scale a multiple of the denominator: every wait whole). The output follows
+/// the anchor, one sample per element.
+struct TimedCase {
+    LegalHops m_hops;
+    bool m_varying = false;
+    int64_t m_units = 1;
+    int64_t m_first = 1;
+    int64_t m_quantum = 1;
+    int64_t m_last = 1;
+    int64_t m_time_scale = 4;
+    int64_t m_overhead = 0;
+    int64_t m_per_element = 0;
+    int64_t m_pickup = 0;
+    int64_t m_n = 1;
+    int64_t m_beta_num = 0;
+    int64_t m_beta_den = 4;
+    double m_host_rate = 8000.0;
+    int64_t m_bow = 0;
+    int64_t m_curve_high = 0;  // the largest window a call runs, where m_bow is above 0
+
+    int64_t time_of(int64_t window) const {
+        const int64_t bow =
+            m_bow > 0 ? m_bow * (window - m_hops.m_first) * (m_curve_high - window) : 0;
+        return m_overhead + (m_per_element * window) + bow;
+    }
+    /// A time in ms at the host rate.
+    double ms(int64_t time) const {
+        return static_cast<double>(time) / static_cast<double>(m_time_scale * m_units) /
+               m_host_rate * 1000.0;
+    }
+    capi::Derived derived() const {
+        return m_varying ? varying_streams(m_hops) : streams({m_hops.m_first}, {m_hops.m_first});
+    }
+    capi::HardContract contract() const {
+        const auto samples = [this](int64_t units) {
+            return static_cast<double>(units) / static_cast<double>(m_units);
+        };
+        return quantum_contract(samples(m_first),
+                                samples(m_last),
+                                samples(m_quantum),
+                                m_host_rate,
+                                ms(time_of(m_hops.m_first)),
+                                static_cast<double>(m_beta_num) / static_cast<double>(m_beta_den));
+    }
+    /// D34's estimate of the session: through the smallest and the largest window a call runs (and
+    /// the middle one, which the curve's bow lifts), or the one window's figure.
+    TimeEstimate estimate() const {
+        if (!m_varying) { return TimeEstimate::flat(ms(time_of(m_hops.m_first))); }
+        const capi::CallAnchorHops calls = capi::call_anchor_hops(derived(), contract());
+        MeasuredPoints points{
+            .m_low = {.m_window = calls.m_smallest, .m_ms = ms(time_of(calls.m_smallest))},
+            .m_high = {.m_window = calls.m_largest, .m_ms = ms(time_of(calls.m_largest))}};
+        if (const int64_t middle = calls.middle_hop(); middle != 0) {
+            points.m_mid = {.m_window = middle, .m_ms = ms(time_of(middle))};
+        }
+        return TimeEstimate::through(points);
+    }
+    LatencyCalculator calculator() const {
+        return {derived(), contract(), static_cast<uint32_t>(m_n), estimate(), ms(m_pickup)};
+    }
+    /// The blocks, in units: the two ends and every multiple of the quantum between them.
+    std::vector<int64_t> blocks() const {
+        std::vector<int64_t> blocks{m_first};
+        for (int64_t block = (m_first / m_quantum + 1) * m_quantum; block < m_last;
+             block += m_quantum) {
+            blocks.push_back(block);
+        }
+        if (m_last != m_first) { blocks.push_back(m_last); }
+        return blocks;
+    }
+    std::string describe() const {
+        std::ostringstream text;
+        text << (m_varying ? "windows " : "window ") << m_hops.m_first;
+        if (m_varying) { text << " + i " << m_hops.m_step << " to " << m_hops.m_last; }
+        text << ", blocks " << m_first << " to " << m_last << " by " << m_quantum << " of 1/"
+             << m_units << ", inference " << m_overhead << " + " << m_per_element << " w + "
+             << m_bow << " (w - lo)(" << m_curve_high << " - w), pickup " << m_pickup
+             << " (units of 1/" << m_time_scale << "), n " << m_n << ", beta " << m_beta_num << "/"
+             << m_beta_den;
+        return text.str();
+    }
+};
+
+/// The device periods of a host, each the blocks it calls in one period, in units.
+using Periods = std::vector<std::vector<int64_t>>;
+
+struct TimedRun {
+    bool m_missed = false;   // a block was not deliverable at its deadline
+    size_t m_in_flight = 0;  // the most windows formed and not yet collected at a call
+};
+
+/// What a call waits for (InferenceManager::wait_for_block): its block alone, or, where the
+/// calculator counts on every call collecting what it formed
+/// (LatencyCalculator::calls_collect_what_they_form), also every window in flight, the call's own
+/// among them.
+enum class CallWait { Block, Formed };
+
+/// The wait of a session's calls: the calculator's.
+CallWait call_wait_of(const LatencyCalculator& calculator) {
+    return calculator.calls_collect_what_they_form() ? CallWait::Formed : CallWait::Block;
+}
+
+/// The exact time-based event simulation of a session under a host whose device periods are
+/// `periods`. A burst host calls the blocks of a period at the period's start, each when the one
+/// before returned; a paced host (`burst` false) each block at its own start. A call brings its
+/// block (the host moves whole elements), forms the largest legal windows its waiting elements
+/// allow, each a job on the first of n executors to be free (a pickup after the call where one is
+/// idle; at once on the driver thread under `inline_execution`), and waits up to its block's share
+/// of the driver ratio for the outputs it pops at `latency` samples: it returns once the jobs
+/// those need are done (under CallWait::Formed once every window in flight is done, at most at
+/// the deadline), collecting in order what is done then; a block not deliverable at that deadline
+/// is a miss.
+TimedRun simulate_timed(const TimedCase& c,
+                        const Periods& periods,
+                        int64_t latency,
+                        bool burst,
+                        bool inline_execution = false,
+                        CallWait wait = CallWait::Block) {
+    TimedRun run;
+    int64_t position = 0;
+    int64_t formed = 0;
+    std::vector<int64_t> windows;
+    std::vector<int64_t> ends;
+    std::vector<int64_t> free(static_cast<size_t>(c.m_n), std::numeric_limits<int64_t>::min());
+    size_t collected = 0;
+    int64_t delivered = 0;
+    for (const std::vector<int64_t>& period : periods) {
+        int64_t time = position * c.m_time_scale;
+        for (const int64_t block : period) {
+            if (!burst) { time = position * c.m_time_scale; }
+            position += block;
+            const int64_t elements = position / c.m_units;
+            for (int64_t hop = c.m_hops.largest_at_or_below(elements - formed); hop > 0;
+                 hop = c.m_hops.largest_at_or_below(elements - formed)) {
+                int64_t end = time;
+                if (!inline_execution) {
+                    auto lane = std::ranges::min_element(free);
+                    end = std::max(time + c.m_pickup, *lane) + c.time_of(hop);
+                    *lane = end;
+                }
+                windows.push_back(hop);
+                ends.push_back(end);
+                formed += hop;
+            }
+            run.m_in_flight = std::max(run.m_in_flight, windows.size() - collected);
+            const int64_t deadline = time + (block * c.m_time_scale * c.m_beta_num / c.m_beta_den);
+            size_t needed = collected;
+            int64_t covered = delivered;
+            int64_t done = time;
+            bool deliverable = true;
+            while (covered < elements - latency) {
+                if (needed == windows.size()) {
+                    deliverable = false;
+                    break;
+                }
+                done = std::max(done, ends[needed]);
+                covered += windows[needed];
+                ++needed;
+            }
+            int64_t returned = deadline;
+            if (deliverable && done <= deadline) {
+                returned = std::max(time, done);
+                // Samples come out in order: the windows a call formed are collected once every
+                // window in flight is done.
+                if (wait == CallWait::Formed) {
+                    for (size_t j = collected; j < windows.size(); ++j) {
+                        returned = std::max(returned, std::min(deadline, ends[j]));
+                    }
+                }
+            } else {
+                run.m_missed = true;
+            }
+            while (collected < windows.size() && ends[collected] <= returned) {
+                delivered += windows[collected];
+                ++collected;
+            }
+            if (burst) { time = returned; }
+        }
+    }
+    return run;
+}
+
+/// The least latency at which `periods` never miss under a paced host, by bisection. A miss is
+/// monotone in the latency there: each call starts at its own block's start whenever the one
+/// before returned, so no return moves a job, and a larger latency needs a prefix of the same
+/// jobs. (Under a burst host it is not in general: where a call returns once its block is
+/// deliverable, a larger latency lets it return sooner, and the next call of the period starts,
+/// and must be done, sooner; the sequences' checks probe latencies one by one instead.)
+int64_t least_paced_latency(const TimedCase& c, const Periods& periods) {
+    int64_t high = 1;
+    while (simulate_timed(c, periods, high, false).m_missed) { high *= 2; }
+    int64_t low = 0;
+    while (low < high) {
+        const int64_t middle = (low + high) / 2;
+        if (simulate_timed(c, periods, middle, false).m_missed) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+/// The largest of `blocks` at or below `room`, 0 for none.
+int64_t largest_block_within(const std::vector<int64_t>& blocks, int64_t room) {
+    int64_t found = 0;
+    for (const int64_t block : blocks) {
+        if (block <= room) { found = std::max(found, block); }
+    }
+    return found;
+}
+
+/// Random periods of the case's blocks: a burst host's periods hold one block or several (up to
+/// the largest block in all), mostly the smallest, the largest, or the block that reaches the next
+/// window's end; a paced host's one each.
+Periods random_periods(const TimedCase& c, std::mt19937& random, size_t count, bool burst) {
+    const std::vector<int64_t> blocks = c.blocks();
+    const int64_t window_units = c.m_hops.m_first * c.m_units;
+    Periods periods;
+    int64_t position = 0;
+    for (size_t i = 0; i < count; ++i) {
+        std::vector<int64_t> period;
+        int64_t room = c.m_last;
+        while (true) {
+            std::vector<int64_t> fits;
+            for (const int64_t block : blocks) {
+                if (block <= room) { fits.push_back(block); }
+            }
+            if (fits.empty()) { break; }
+            const double pick = draw_unit(random);
+            int64_t block =
+                fits[static_cast<size_t>(draw(random, 0, static_cast<int64_t>(fits.size()) - 1))];
+            if (pick < 0.3) {
+                block = fits.front();
+            } else if (pick < 0.5) {
+                block = fits.back();
+            } else if (pick < 0.7) {
+                const int64_t to_end = (window_units - (position % window_units)) % window_units;
+                for (const int64_t fit : fits) {
+                    if (fit >= to_end) {
+                        block = fit;
+                        break;
+                    }
+                }
+            }
+            period.push_back(block);
+            position += block;
+            room -= block;
+            if (!burst || draw_unit(random) < 0.35) { break; }
+        }
+        periods.push_back(period);
+    }
+    return periods;
+}
+
+/// A host's worst pattern, `rounds` times: up to the smallest block before the next window ends
+/// (the elements that wait reach the smallest legal window, tracked as the session forms its
+/// windows), then a period of the smallest block alone that ends it, `tiny` periods of the smallest
+/// block, and a full period (a burst host: the largest blocks that fit, closed by the smallest; a
+/// paced one: the largest block).
+Periods adversarial_periods(const TimedCase& c, int64_t tiny, bool burst, size_t rounds) {
+    const std::vector<int64_t> blocks = c.blocks();
+    Periods periods;
+    int64_t position = 0;
+    int64_t formed = 0;
+    // A block brought as a call brings it: the windows its elements allow are formed, greedily.
+    const auto bring = [&](int64_t block) {
+        position += block;
+        const int64_t elements = position / c.m_units;
+        for (int64_t hop = c.m_hops.largest_at_or_below(elements - formed); hop > 0;
+             hop = c.m_hops.largest_at_or_below(elements - formed)) {
+            formed += hop;
+        }
+    };
+    for (size_t round = 0; round < rounds; ++round) {
+        const int64_t target = (formed + c.m_hops.m_first) * c.m_units;
+        while (target - position > c.m_first) {
+            const int64_t block =
+                std::max(largest_block_within(blocks, target - c.m_first - position), c.m_first);
+            periods.push_back({block});
+            bring(block);
+        }
+        for (int64_t i = 0; i <= tiny; ++i) {
+            periods.push_back({c.m_first});
+            bring(c.m_first);
+        }
+        std::vector<int64_t> full;
+        if (burst && 2 * c.m_first <= c.m_last) {
+            for (int64_t room = c.m_last - c.m_first; room >= c.m_first;) {
+                const int64_t block = largest_block_within(blocks, room);
+                full.push_back(block);
+                room -= block;
+            }
+            full.push_back(c.m_first);
+        } else {
+            full.push_back(c.m_last);
+        }
+        for (const int64_t block : full) { bring(block); }
+        periods.push_back(full);
+    }
+    return periods;
+}
+
+/// What the oracle found over a case's sequences: whether one misses one sample below the reported
+/// latency (the figure is reached), whether one misses at the grid's figure, every block held from
+/// call to call (the sequences need more), and the most windows any held in flight (each run's
+/// no-miss and slot checks are expectations of its own). Each latency is probed itself: under a
+/// burst host a miss is not monotone in the latency where a call returns once its block is
+/// deliverable (least_paced_latency()).
+struct SequenceCheck {
+    bool m_reached = false;
+    bool m_needs_more_than_grid = false;
+    size_t m_in_flight = 0;
+};
+
+/// Runs `periods` at the case's reported latency under the host, every call waiting as the
+/// session's calls do (call_wait_of()): no miss and no more windows in flight than the slots; and
+/// one sample below it and at the grid's figure.
+void expect_covered(const TimedCase& c,
+                    const LatencyCalculator& calculator,
+                    const Periods& periods,
+                    bool burst,
+                    SequenceCheck& check,
+                    const std::string& what) {
+    const auto reported = static_cast<int64_t>(calculator.get_synced_output_latencies()[0]);
+    const CallWait wait = call_wait_of(calculator);
+    const TimedRun run = simulate_timed(c, periods, reported, burst, false, wait);
+    EXPECT_FALSE(run.m_missed) << c.describe() << ", " << what << (burst ? ", burst" : ", paced")
+                               << ", latency " << reported;
+    EXPECT_LE(run.m_in_flight, calculator.get_num_structs())
+        << c.describe() << ", " << what << (burst ? ", burst" : ", paced") << ": "
+        << run.m_in_flight << " windows in flight";
+    check.m_in_flight = std::max(check.m_in_flight, run.m_in_flight);
+    if (reported > 0 && simulate_timed(c, periods, reported - 1, burst, false, wait).m_missed) {
+        check.m_reached = true;
+    }
+    const auto grid = static_cast<int64_t>(std::floor(calculator.get_latency_hops_over_grid() *
+                                                      static_cast<double>(c.m_hops.m_first)));
+    if (grid < reported && simulate_timed(c, periods, grid, burst, false, wait).m_missed) {
+        check.m_needs_more_than_grid = true;
+    }
+}
+
+/// The sequences of the oracle under both hosts: random ones and the worst pattern with up to
+/// `most_tiny` periods of the smallest block before the full one.
+SequenceCheck check_sequences(const TimedCase& c, std::mt19937& random, int64_t most_tiny) {
+    const LatencyCalculator calculator = c.calculator();
+    SequenceCheck check;
+    for (const bool burst : {true, false}) {
+        for (int trial = 0; trial < 4; ++trial) {
+            expect_covered(c,
+                           calculator,
+                           random_periods(c, random, 120, burst),
+                           burst,
+                           check,
+                           "random");
+        }
+        for (int64_t tiny = 0; tiny <= most_tiny; ++tiny) {
+            expect_covered(c,
+                           calculator,
+                           adversarial_periods(c, tiny, burst, 6),
+                           burst,
+                           check,
+                           "worst pattern, " + std::to_string(tiny) + " small periods");
+        }
+        // The full period starting as the window ends (its pickup and inference after the call
+        // that completed it, tiny + 1 smallest blocks), where a later period's call needs it
+        // latest: the later-period term at its worst.
+        const int64_t lead =
+            (c.m_pickup + c.time_of(c.m_hops.m_first)) / (c.m_time_scale * c.m_first);
+        for (const int64_t tiny : {lead - 2, lead - 1, lead}) {
+            if (tiny <= most_tiny || tiny > 4096) { continue; }
+            expect_covered(c,
+                           calculator,
+                           adversarial_periods(c, tiny, burst, 6),
+                           burst,
+                           check,
+                           "worst pattern, the full period as the window ends, " +
+                               std::to_string(tiny) + " small periods");
+        }
+    }
+    return check;
+}
+
+}  // namespace
+
+// #294's control-rate case under worker execution: an anchor of one frame per 2048 audio samples,
+// audio blocks of 1 to 512 samples (anchor blocks of 1/2048 to 1/4 on a quantum of 1/2048), an
+// inference of 0.85 hop periods, two parallel inferences and a driver ratio of 0.25. Every block
+// held from call to call needs 1 sample, and the grid's figure says 1; a sequence of blocks needs
+// 2, which the latency over sequences reports, and no random or worst-pattern sequence under a
+// burst or a paced host misses at it.
+TEST(LatencyCalculatorSequences, TheControlRateCaseNeedsTwoSamples) {
+    const TimedCase c{.m_hops = {.m_first = 1, .m_step = 1, .m_last = 1},
+                      .m_units = 2048,
+                      .m_first = 1,
+                      .m_quantum = 1,
+                      .m_last = 512,
+                      .m_time_scale = 20,
+                      .m_overhead = 34816,  // 0.85 of one frame's 20 * 2048 units
+                      .m_n = 2,
+                      .m_beta_num = 1,
+                      .m_beta_den = 4,
+                      .m_host_rate = 48000.0 / 2048.0};
+    const LatencyCalculator calculator = c.calculator();
+    ASSERT_TRUE(calculator.is_feasible());
+    EXPECT_EQ(calculator.get_synced_output_latencies()[0], 2U);
+    EXPECT_EQ(std::floor(calculator.get_latency_hops_over_grid()), 1.0)
+        << "every block held from call to call: 1 sample";
+    std::mt19937 random(294);
+    EXPECT_TRUE(check_sequences(c, random, 2).m_reached) << "a sequence misses at 1 sample";
+}
+
+// #228's pattern: blocks of 512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3 at 48 kHz under a
+// range of 1 to 512 samples, called by a paced host and by a burst host that packs them into
+// periods of at most 512 samples, over a fixed window of 512 (the issue's SimpleGainNetwork), of
+// 128 and of 1, and a flexible window of 64 to 1024: none misses at the reported latency under
+// worker execution, without and with a driver ratio, and one inference or two in parallel. Where
+// a call's inference does not fit its smallest block's wait the reported latency is above every
+// block held from call to call, which the pattern's worst order needs.
+TEST(LatencyCalculatorSequences, TheIssuesPatternNeverMisses) {
+    const std::vector<int64_t> pattern{512, 37, 1, 512, 256, 1, 1, 511, 64, 32, 512, 3};
+    Periods paced;
+    Periods burst;
+    for (int repeat = 0; repeat < 40; ++repeat) {
+        for (const int64_t block : pattern) {
+            paced.push_back({block});
+            int64_t held = 0;
+            for (const int64_t earlier : burst.empty() ? std::vector<int64_t>{} : burst.back()) {
+                held += earlier;
+            }
+            if (burst.empty() || held + block > 512) {
+                burst.push_back({block});
+            } else {
+                burst.back().push_back(block);
+            }
+        }
+    }
+    size_t raised = 0;
+    size_t checked = 0;
+    for (const auto& [hops, varying] :
+         {std::pair{LegalHops{.m_first = 512, .m_last = 512}, false},
+          std::pair{LegalHops{.m_first = 128, .m_last = 128}, false},
+          std::pair{LegalHops{.m_first = 1, .m_last = 1}, false},
+          std::pair{LegalHops{.m_first = 64, .m_last = 1024}, true}}) {
+        // Times in sixteenths of a sample at 48 kHz: an eighth of the smallest window, and an
+        // eighth of every window beside it; a pickup of 0.1 ms (4.8 samples).
+        const int64_t eighth = 2 * hops.m_first;
+        for (const auto [overhead, per_element] :
+             {std::pair<int64_t, int64_t>{eighth, 0}, {eighth, 2}}) {
+            for (const int64_t beta_quarters : {0, 2}) {
+                for (const int64_t n : {1, 2}) {
+                    const TimedCase c{.m_hops = hops,
+                                      .m_varying = varying,
+                                      .m_units = 1,
+                                      .m_first = 1,
+                                      .m_quantum = 1,
+                                      .m_last = 512,
+                                      .m_time_scale = 16,
+                                      .m_overhead = overhead,
+                                      .m_per_element = per_element,
+                                      .m_pickup = 77,
+                                      .m_n = n,
+                                      .m_beta_num = beta_quarters,
+                                      .m_beta_den = 4,
+                                      .m_host_rate = 48000.0};
+                    const LatencyCalculator calculator = c.calculator();
+                    ASSERT_TRUE(calculator.is_feasible()) << c.describe();
+                    SequenceCheck check;
+                    expect_covered(c, calculator, paced, false, check, "the pattern");
+                    expect_covered(c, calculator, burst, true, check, "the pattern");
+                    if (calculator.get_latency_hops_over_sequences() >
+                        calculator.get_latency_hops_over_grid()) {
+                        ++raised;
+                    }
+                    ++checked;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(checked, 32U);
+    EXPECT_GT(raised, 16U) << "the pattern's ranges report more than every block held";
+}
+
+// Random and worst-pattern sequences on random grids never miss at the reported latency under a
+// burst or a paced host, and never hold more windows in flight than the reported slots: fixed
+// windows and flexible ones (accumulating below the smallest legal window and splitting above the
+// largest), with steps, whole and fractional blocks, quanta, driver ratios, pickups, one to three
+// parallel inferences and D34's line from a pure overhead to a cost per element. The latency over
+// sequences is at least every block held from call to call, and the worst sequences found reach
+// it in some cases.
+TEST(LatencyCalculatorSequences, RandomAndWorstSequencesNeverMiss) {
+    std::mt19937 random(330);
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
+    size_t checked = 0;
+    size_t reached = 0;
+    size_t raised = 0;
+    size_t raised_reached = 0;
+    size_t raised_needed = 0;
+    size_t curves = 0;
+    for (int i = 0; i < 160; ++i) {
+        TimedCase c;
+        c.m_varying = pick(0, 1) == 1;
+        if (c.m_varying) {
+            c.m_hops.m_first = std::array<int64_t, 5>{1, 2, 3, 8, 16}.at(pick(0, 4));
+            c.m_hops.m_step = std::array<int64_t, 4>{1, 1, 2, 5}.at(pick(0, 3));
+            c.m_hops.m_last = c.m_hops.m_first + (c.m_hops.m_step * pick(1, 8));
+        } else {
+            c.m_hops.m_first = std::array<int64_t, 4>{1, 4, 16, 64}.at(pick(0, 3));
+            c.m_hops.m_last = c.m_hops.m_first;
+        }
+        c.m_units = std::array<int64_t, 3>{1, 2, 4}.at(pick(0, 2));
+        const int64_t window_units = c.m_hops.m_first * c.m_units;
+        c.m_first = pick(1, 2 * window_units);
+        c.m_last = c.m_first + pick(1, 4 * window_units);
+        c.m_quantum = pick(1, std::max<int64_t>(window_units, 1));
+        c.m_n = pick(1, 3);
+        c.m_beta_num = pick(0, 4);
+        c.m_time_scale = 4;
+        c.m_pickup = std::array<int64_t, 3>{0, 2, 12}.at(pick(0, 2));
+        // The line per element of anchor time (4 units per unit, m_units units per element): an
+        // overhead up to two smallest windows' time and a slope below one element's time.
+        c.m_overhead = pick(0, 8 * window_units);
+        c.m_per_element = pick(0, 3) * c.m_units;
+        // A third of the flexible windows on D34's curve: a bow that lifts the middle well above
+        // the line, beyond the warm-up's tolerance (20 % of the middle's figure).
+        if (c.m_varying && pick(0, 2) == 0) {
+            const capi::CallAnchorHops calls = capi::call_anchor_hops(c.derived(), c.contract());
+            const int64_t middle = calls.middle_hop();
+            if (middle != 0) {
+                c.m_curve_high = calls.m_largest;
+                const int64_t span = (middle - c.m_hops.m_first) * (calls.m_largest - middle);
+                c.m_bow = std::max<int64_t>(1, c.time_of(middle) / std::max<int64_t>(span, 1));
+                if (!c.estimate().is_curve()) { c.m_bow = 0; }
+            }
+        }
+        // Keep up at every legal window with a margin: below 0.9 n of the window's time.
+        bool keeps_up = true;
+        const int64_t largest_run =
+            c.m_varying ? capi::call_anchor_hops(c.derived(), c.contract()).m_largest
+                        : c.m_hops.m_first;
+        for (int64_t hop = c.m_hops.m_first; hop <= std::min(c.m_hops.m_last, largest_run);
+             hop += c.m_hops.m_step) {
+            if (10 * c.time_of(hop) >= 9 * c.m_n * hop * 4 * c.m_units) { keeps_up = false; }
+            if (!c.m_varying) { break; }
+        }
+        if (!keeps_up) { continue; }
+        const LatencyCalculator calculator = c.calculator();
+        if (!calculator.is_feasible()) { continue; }
+        // The calculator's grid is the case's blocks.
+        const LatencyCalculator::BlockGrid grid =
+            LatencyCalculator::block_grid(c.derived(), c.contract());
+        const std::vector<int64_t> grid_units = grid_blocks(grid);
+        const std::vector<int64_t> blocks = c.blocks();
+        ASSERT_EQ(grid_units.size(), blocks.size()) << c.describe();
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            EXPECT_EQ(grid_units[b] * c.m_hops.m_first * c.m_units, blocks[b] * grid.m_hop)
+                << c.describe();
+        }
+        const SequenceCheck check = check_sequences(c, random, 3);
+        EXPECT_GE(calculator.get_latency_hops_over_sequences(),
+                  calculator.get_latency_hops_over_grid() - 1e-12);
+        const bool sequence_raises = calculator.get_latency_hops_over_sequences() >
+                                     calculator.get_latency_hops_over_grid() + 1e-12;
+        if (check.m_reached) { ++reached; }
+        if (sequence_raises) {
+            ++raised;
+            // How close the worst sequences found come to the figure the bound raised it to.
+            if (check.m_reached) { ++raised_reached; }
+            if (check.m_needs_more_than_grid) { ++raised_needed; }
+        }
+        if (c.m_bow > 0) { ++curves; }
+        ++checked;
+    }
+    EXPECT_GT(checked, 80U);
+    EXPECT_GT(raised, 10U) << "the cases must include ranges whose sequences need more";
+    EXPECT_GT(reached, 10U) << "the worst sequences found reach the reported latency in some cases";
+    EXPECT_GT(raised_needed, raised / 2)
+        << "where the bound raises the figure, the worst sequences mostly need more than every "
+           "block held";
+    EXPECT_GT(raised_reached, 3U) << "and some reach the raised figure exactly";
+    EXPECT_GT(curves, 5U) << "the cases must include D34's curve";
+}
+
+// The closed forms for constant blocks equal the time-based simulation: a fixed contract's one
+// block, called by a paced host, needs exactly the latency it reports (the oracle timings of the
+// closed forms, whole and fractional blocks, positions in units of 1/q elements), and holds no
+// more windows in flight than its slots. A fractional block holds one more than the closed form's
+// S where an inference takes one hop's period (R of 1, an inference of one sample): at blocks of
+// half a sample, two parallel inferences and a driver ratio of 1, the window a call forms ends two
+// calls later, the call between needs nothing and returns at once, and the next forms its window
+// before it collects the one before; S counts that window collected by the call between, whose
+// deadline its end meets. The slots count the windows a call returning early can leave
+// (size_for_early_returns()).
+TEST(LatencyCalculatorSequences, ConstantBlocksStillEqualTheClosedForms) {
+    size_t checked = 0;
+    for (const OracleCase& o : oracle_timings()) {
+        if (o.m_reference == 512 || o.m_q > 32) { continue; }
+        // A block of p R / q elements: p R units of 1/q elements.
+        const int64_t block = o.m_p * o.m_reference;
+        const TimedCase c{.m_hops = {.m_first = o.m_reference, .m_last = o.m_reference},
+                          .m_units = o.m_q,
+                          .m_first = block,
+                          .m_quantum = block,
+                          .m_last = block,
+                          .m_time_scale = 4,
+                          .m_overhead = 4 * o.m_q * o.m_inference_samples,
+                          .m_pickup = 4 * o.m_q * o.m_pickup_samples,
+                          .m_n = o.m_n,
+                          .m_beta_num = o.m_beta_quarters,
+                          .m_beta_den = 4};
+        const LatencyCalculator calculator = c.calculator();
+        if (!calculator.is_feasible()) { continue; }
+        const Periods constant(static_cast<size_t>(60 * o.m_q) +
+                                   static_cast<size_t>(8 * o.m_q * o.m_inference_samples / block) +
+                                   200,
+                               std::vector<int64_t>{block});
+        EXPECT_EQ(least_paced_latency(c, constant),
+                  static_cast<int64_t>(calculator.get_synced_output_latencies()[0]))
+            << c.describe();
+        EXPECT_LE(simulate_timed(c, constant, calculator.get_synced_output_latencies()[0], false)
+                      .m_in_flight,
+                  calculator.get_num_structs())
+            << c.describe();
+        ++checked;
+    }
+    EXPECT_GT(checked, 400U);
+}
+
+// #330's fractional case: a fixed contract of half a sample per block, a window of one sample, an
+// inference of one sample's period, two inferences at a time and a driver ratio of 1. The window a
+// call forms ends two calls later; the call between brings no sample, needs nothing and returns at
+// once, so the next call forms its window before the one before is collected: two in flight, where
+// the closed form's S, which collects that window by the call between, is one. The slots are two.
+TEST(LatencyCalculatorSequences, AHalfSampleBlockHoldsTheWindowTheCallBetweenLeft) {
+    const TimedCase c{.m_hops = {.m_first = 1, .m_last = 1},
+                      .m_units = 2,
+                      .m_first = 1,
+                      .m_quantum = 1,
+                      .m_last = 1,
+                      .m_time_scale = 4,
+                      .m_overhead = 8,
+                      .m_n = 2,
+                      .m_beta_num = 4,
+                      .m_beta_den = 4};
+    const LatencyCalculator calculator = c.calculator();
+    ASSERT_TRUE(calculator.is_feasible());
+    EXPECT_EQ(calculator.get_num_structs_over_grid(), 1U) << "the closed form's S";
+    EXPECT_EQ(calculator.get_num_structs(), 2U);
+    const Periods constant(64, std::vector<int64_t>{1});
+    EXPECT_EQ(
+        simulate_timed(c, constant, calculator.get_synced_output_latencies()[0], false).m_in_flight,
+        2U);
+}
+
+// The windows a call returning early leaves are counted per Streamed output, and a call may pop one
+// output alone (a multi form), so the slots are the most over them. Half a sample per block, an
+// inference of one sample at 1000 Hz, two at a time and a driver ratio of 1: an output of one
+// sample per hop needs two slots, one of four samples per hop one (the closed form's S), and both
+// outputs together two.
+TEST(LatencyCalculatorSequences, TheEarlyReturnSlotsAreTheMostOverTheOutputs) {
+    const auto slots = [](const std::vector<int64_t>& outputs) {
+        const LatencyCalculator calculator(streams({1}, outputs),
+                                           hard_contract(0.5, 1000.0, 1.0, 1.0),
+                                           2,
+                                           1.0,
+                                           0.0);
+        EXPECT_EQ(calculator.get_num_structs_over_grid(), 1U) << "the closed form's S";
+        return calculator.get_num_structs();
+    };
+    EXPECT_EQ(slots({1}), 2U);
+    EXPECT_EQ(slots({4}), 1U);
+    EXPECT_EQ(slots({1, 4}), 2U);
+}
+
+// Inline execution, sized for no inference time: with every host block a legal window (a flexible
+// window from one sample) every block is delivered with the latency of the chunking alone, none,
+// under any sequence of blocks; a smallest window of 64 waits for at most 63 samples, which the
+// worst sequence needs.
+TEST(LatencyCalculatorSequences, InlineDeliversEveryBlockWithTheChunkingAlone) {
+    std::mt19937 random(271);
+    for (const auto& [hops, chunking] :
+         {std::pair{LegalHops{.m_first = 1, .m_step = 1, .m_last = 4096}, int64_t{0}},
+          std::pair{LegalHops{.m_first = 64, .m_step = 1, .m_last = 4096}, int64_t{63}}}) {
+        const TimedCase c{.m_hops = hops,
+                          .m_varying = true,
+                          .m_first = 1,
+                          .m_quantum = 1,
+                          .m_last = 512,
+                          .m_beta_num = 2,
+                          .m_host_rate = 48000.0};
+        const LatencyCalculator calculator(c.derived(), c.contract(), 1, 0.0, 0.0);
+        EXPECT_EQ(calculator.get_synced_output_latencies()[0], static_cast<unsigned int>(chunking));
+        int64_t needed = 0;
+        for (const bool burst : {true, false}) {
+            for (int trial = 0; trial < 6; ++trial) {
+                const Periods periods = random_periods(c, random, 400, burst);
+                EXPECT_FALSE(simulate_timed(c, periods, chunking, burst, true).m_missed);
+                if (chunking > 0) {
+                    needed = std::max(needed,
+                                      simulate_timed(c, periods, chunking - 1, burst, true).m_missed
+                                          ? chunking
+                                          : 0);
+                }
+            }
+        }
+        if (chunking > 0) { EXPECT_EQ(needed, chunking) << "the chunking needs all of it"; }
+    }
+}
+
+// D22's plugin case under sequences of blocks: on random grids, nothing waits (the calculator's
+// flag) exactly where an independent walk of the case's legal hops consumes every block of the grid
+// whole from nothing waiting. There an inline session reports 0 and no random sequence misses at
+// it under a burst or a paced host, and worker execution, sized without the adaptation, never
+// misses at the lowered figure under random and worst-pattern sequences, nor holds more windows in
+// flight than its slots. Grids where some block waits keep the adaptation, which inline sequences
+// need in some cases.
+TEST(LatencyCalculatorSequences, WhereNothingWaitsInlineAddsNothingAndWorkerNeverMisses) {
+    std::mt19937 random(331);
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
+    size_t exact_grids = 0;
+    size_t workers = 0;
+    size_t waiting_grids = 0;
+    size_t waiting_needed = 0;
+    size_t raised = 0;
+    size_t raised_reached = 0;
+    size_t wide_steps = 0;
+    for (int i = 0; i < 400; ++i) {
+        TimedCase c;
+        c.m_varying = true;
+        c.m_hops.m_first = std::array<int64_t, 5>{2, 3, 8, 16, 64}.at(pick(0, 4));
+        // A step of 160 leaves room for more than 64 windows of a smallest of 2 in some cases.
+        c.m_hops.m_step = std::array<int64_t, 5>{1, 1, 2, 4, 160}.at(pick(0, 4));
+        c.m_hops.m_last = c.m_hops.m_first + (c.m_hops.m_step * pick(1, 16));
+        c.m_units = std::array<int64_t, 3>{1, 1, 2}.at(pick(0, 2));
+        // Grids that are often, not always, consumed exactly: a quantum of whole elements on the
+        // smallest window or the step, blocks from one or two of it.
+        const int64_t element = c.m_units;
+        const int64_t base = pick(0, 1) == 0 ? c.m_hops.m_first : c.m_hops.m_step;
+        c.m_quantum = element * base * pick(1, 2);
+        c.m_first = c.m_quantum * pick(1, 2) + (pick(0, 5) == 0 ? element : 0);
+        c.m_last = c.m_first + (c.m_quantum * pick(1, 8));
+        // The independent walk: every block whole elements, its windows leaving nothing.
+        bool exact = true;
+        for (const int64_t block : c.blocks()) {
+            if (block % c.m_units != 0) {
+                exact = false;
+                break;
+            }
+            int64_t left = block / c.m_units;
+            for (int64_t hop = c.m_hops.largest_at_or_below(left); hop > 0;
+                 hop = c.m_hops.largest_at_or_below(left)) {
+                left -= hop;
+            }
+            if (left != 0) {
+                exact = false;
+                break;
+            }
+        }
+        const LatencyCalculator inline_sized(c.derived(), c.contract(), 1, 0.0, 0.0);
+        // Where the calls hold one legal window only (a step past the largest block), they do not
+        // vary, and the closed forms' adaptation decides (0 where every block is whole hops).
+        const bool varies = capi::call_anchor_hops(c.derived(), c.contract()).varies();
+        ASSERT_EQ(inline_sized.nothing_waits(), varies && exact) << c.describe();
+        const auto inline_latency =
+            static_cast<int64_t>(inline_sized.get_synced_output_latencies()[0]);
+        if (!exact) {
+            EXPECT_GT(inline_latency, 0) << c.describe() << ": an element may wait";
+            // The worst of a few random sequences needs some of the adaptation in some cases.
+            for (const bool burst : {true, false}) {
+                const Periods periods = random_periods(c, random, 200, burst);
+                EXPECT_FALSE(simulate_timed(c, periods, inline_latency, burst, true).m_missed)
+                    << c.describe();
+                if (simulate_timed(c, periods, 0, burst, true).m_missed) { ++waiting_needed; }
+            }
+            ++waiting_grids;
+            continue;
+        }
+        EXPECT_EQ(inline_latency, 0) << c.describe();
+        for (const bool burst : {true, false}) {
+            for (int trial = 0; trial < 3; ++trial) {
+                EXPECT_FALSE(
+                    simulate_timed(c, random_periods(c, random, 200, burst), 0, burst, true)
+                        .m_missed)
+                    << c.describe() << (burst ? ", burst" : ", paced");
+            }
+            for (int64_t tiny = 0; tiny <= 2; ++tiny) {
+                EXPECT_FALSE(
+                    simulate_timed(c, adversarial_periods(c, tiny, burst, 6), 0, burst, true)
+                        .m_missed)
+                    << c.describe() << (burst ? ", burst" : ", paced") << ", worst pattern";
+            }
+        }
+        if (varies && c.m_hops.m_step > 64 * c.m_hops.m_first) { ++wide_steps; }
+        ++exact_grids;
+        // Worker execution: a line that keeps up at every legal window with a margin (below 0.9 n
+        // of the window's time), a pickup and a driver ratio.
+        c.m_n = pick(1, 3);
+        c.m_beta_num = pick(0, 4);
+        c.m_pickup = std::array<int64_t, 3>{0, 2, 12}.at(pick(0, 2));
+        c.m_overhead = pick(0, 8 * c.m_hops.m_first * c.m_units);
+        c.m_per_element = pick(0, 3) * c.m_units;
+        bool keeps_up = true;
+        const int64_t largest_run = capi::call_anchor_hops(c.derived(), c.contract()).m_largest;
+        for (int64_t hop = c.m_hops.m_first; hop <= std::min(c.m_hops.m_last, largest_run);
+             hop += c.m_hops.m_step) {
+            if (10 * c.time_of(hop) >= 9 * c.m_n * hop * 4 * c.m_units) { keeps_up = false; }
+        }
+        if (!keeps_up || !c.calculator().is_feasible()) { continue; }
+        const LatencyCalculator worker = c.calculator();
+        ASSERT_EQ(worker.nothing_waits(), varies) << c.describe();
+        const SequenceCheck check = check_sequences(c, random, 3);
+        // The sequences' bound, without the adaptation, raises the figure above every block held.
+        if (worker.get_latency_hops_over_sequences() >
+            worker.get_latency_hops_over_grid() + 1e-12) {
+            ++raised;
+            if (check.m_reached) { ++raised_reached; }
+        }
+        ++workers;
+    }
+    EXPECT_GT(exact_grids, 40U) << "the grids must include many consumed exactly";
+    EXPECT_GT(wide_steps, 2U) << "some with more than 64 windows of the smallest in a block";
+    EXPECT_GT(workers, 25U);
+    EXPECT_GT(raised, 5U) << "the sequences' bound must be at work on such grids";
+    EXPECT_GT(raised_reached, 0U) << "and the worst sequences found reach it in some cases";
+    EXPECT_GT(waiting_grids, 40U) << "and many where an element may wait";
+    EXPECT_GT(waiting_needed, 5U) << "whose sequences need some of the adaptation";
+}
+
+namespace {
+
+/// A range whose calls' windows, from an idle pool, end inside each call's own wait: the
+/// calculator counts on every call collecting what it formed. On `periods` under a burst host a
+/// call that waited for its block alone (CallWait::Block) misses at the reported latency
+/// (`old_misses`) or holds more windows than the slots; one that also waits for the windows it
+/// formed (CallWait::Formed, the session's) does neither, nor does any random or worst-pattern
+/// sequence under a burst or a paced host.
+void expect_collecting_covers(const TimedCase& c, const Periods& periods, bool old_misses) {
+    const LatencyCalculator calculator = c.calculator();
+    ASSERT_TRUE(calculator.is_feasible()) << c.describe();
+    ASSERT_TRUE(calculator.calls_collect_what_they_form()) << c.describe();
+    const auto reported = static_cast<int64_t>(calculator.get_synced_output_latencies()[0]);
+    const TimedRun old_wait = simulate_timed(c, periods, reported, true, false, CallWait::Block);
+    if (old_misses) {
+        EXPECT_TRUE(old_wait.m_missed) << c.describe() << ": the old wait misses";
+    } else {
+        EXPECT_GT(old_wait.m_in_flight, calculator.get_num_structs())
+            << c.describe() << ": the old wait holds more windows than the slots";
+    }
+    const TimedRun wait = simulate_timed(c, periods, reported, true, false, CallWait::Formed);
+    EXPECT_FALSE(wait.m_missed) << c.describe();
+    EXPECT_LE(wait.m_in_flight, calculator.get_num_structs()) << c.describe();
+    std::mt19937 random(330);
+    static_cast<void>(check_sequences(c, random, 3));
+}
+
+}  // namespace
+
+// A burst host's period of 80 and 48 samples at the start of a stream, under windows of 8 + 3 i up
+// to 38, blocks of 48 to 128 on the quantum 16, an inference of 3 + w / 4 sample periods (a pickup
+// of 3), one inference at a time and a driver ratio of 1/2: the reported latency (87 samples) lets
+// the first call need nothing. Had it returned at once, the second call, at once after it, would
+// need the first call's two windows by its own wait of 24 sample periods, and they end at 28: a
+// miss (at 4 samples, where the first call needs them, it would not miss). The first call waits for
+// its windows instead.
+TEST(LatencyCalculatorSequences, AFirstCallCollectsItsWindowsBeforeTheNextCallOfItsPeriod) {
+    TimedCase c;
+    c.m_varying = true;
+    c.m_hops = {.m_first = 8, .m_step = 3, .m_last = 38};
+    c.m_first = 48;
+    c.m_quantum = 16;
+    c.m_last = 128;
+    c.m_overhead = 12;
+    c.m_per_element = 1;
+    c.m_pickup = 12;
+    c.m_beta_num = 2;
+    expect_collecting_covers(c, {{80, 48}}, true);
+    EXPECT_FALSE(simulate_timed(c, {{80, 48}}, 4, true, false, CallWait::Block).m_missed)
+        << "a larger latency missed where a smaller one did not";
+}
+
+// The same with windows of 4 + 4 i, no largest, blocks of 12 to 52 on the quantum 4, an inference
+// of w / 4 sample periods (a pickup of 3), one inference at a time and a driver ratio of 1/2: a
+// period of 12 and 16 samples at the start of a stream, the first call needing nothing at the
+// reported 12 samples.
+TEST(LatencyCalculatorSequences, AFirstCallCollectsItsWindowEvenWhereItsBlockNeedsNone) {
+    TimedCase c;
+    c.m_varying = true;
+    c.m_hops = {.m_first = 4, .m_step = 4, .m_last = 0};
+    c.m_first = 12;
+    c.m_quantum = 4;
+    c.m_last = 52;
+    c.m_per_element = 1;
+    c.m_pickup = 12;
+    c.m_beta_num = 2;
+    expect_collecting_covers(c, {{12, 16}}, true);
+}
+
+// Windows of 32 + 8 i up to 120, blocks of 160 to 960 on the quantum 80, an inference of
+// (11 + 2 w) / 4 sample periods, one at a time and a driver ratio of 3/4: 8 slots, the windows of a
+// call of 960 samples (8 of 120). A call of 160 samples (120 and 40) at the start needs nothing at
+// the reported 160 samples; had it returned at once, its two windows would still hold their slots
+// when the next period's call of 960 formed its 8: 10 in flight. It collects them instead.
+TEST(LatencyCalculatorSequences, AFirstCallCollectsItsWindowsBeforeALargeBlockFormsItsOwn) {
+    TimedCase c;
+    c.m_varying = true;
+    c.m_hops = {.m_first = 32, .m_step = 8, .m_last = 120};
+    c.m_first = 160;
+    c.m_quantum = 80;
+    c.m_last = 960;
+    c.m_overhead = 11;
+    c.m_per_element = 2;
+    c.m_beta_num = 3;
+    expect_collecting_covers(c, {{160}, {960}}, false);
+    EXPECT_EQ(c.calculator().get_num_structs(), 8U);
+}
+
+// Random grids whose calls' windows often end inside each call's own wait (the calculator then
+// counts on every call collecting what it formed): flexible windows from 1 to 64 elements on steps
+// of 1 to 8, some without a largest, quanta on the windows or the step, blocks up to 4096 elements,
+// driver ratios, pickups, one to three inferences in parallel and a line that keeps up. Under the
+// session's wait no random or worst-pattern sequence misses or holds more windows in flight than
+// the slots, under a burst or a paced host.
+TEST(LatencyCalculatorSequences, RangesWhoseCallsCollectWhatTheyFormNeverMissNorOverrun) {
+    std::mt19937 random(392);
+    const auto pick = [&random](int64_t low, int64_t high) { return draw(random, low, high); };
+    size_t collecting = 0;
+    size_t checked = 0;
+    for (int i = 0; i < 800; ++i) {
+        TimedCase c;
+        c.m_varying = true;
+        c.m_hops.m_first = std::array<int64_t, 9>{1, 2, 3, 4, 5, 8, 16, 32, 64}.at(pick(0, 8));
+        c.m_hops.m_step = std::array<int64_t, 6>{1, 1, 2, 3, 4, 8}.at(pick(0, 5));
+        c.m_hops.m_last = pick(0, 3) == 0 ? 0 : c.m_hops.m_first + (c.m_hops.m_step * pick(1, 16));
+        c.m_units = std::array<int64_t, 4>{1, 1, 2, 3}.at(pick(0, 3));
+        const std::array<int64_t, 3> bases{c.m_hops.m_first,
+                                           c.m_hops.m_step,
+                                           c.m_hops.m_first + c.m_hops.m_step};
+        c.m_quantum = c.m_units * bases.at(pick(0, 2)) * pick(1, 2);
+        c.m_first = c.m_quantum * pick(1, 3);
+        c.m_last = c.m_first + (c.m_quantum * pick(1, 10));
+        if (c.m_last > 4096 || !capi::call_anchor_hops(c.derived(), c.contract()).varies()) {
+            continue;
+        }
+        c.m_n = pick(1, 3);
+        c.m_beta_num = pick(0, 4);
+        c.m_pickup = std::array<int64_t, 4>{0, 2, 12, 30}.at(pick(0, 3));
+        c.m_overhead = pick(0, 10 * c.m_hops.m_first * c.m_units);
+        c.m_per_element = pick(0, 3) * c.m_units;
+        // Keep up at every legal window a call runs with a margin: below 0.97 n of its time.
+        bool keeps_up = true;
+        const int64_t largest_run = capi::call_anchor_hops(c.derived(), c.contract()).m_largest;
+        const int64_t top =
+            c.m_hops.m_last > 0 ? std::min(c.m_hops.m_last, largest_run) : largest_run;
+        for (int64_t hop = c.m_hops.m_first; hop <= top; hop += c.m_hops.m_step) {
+            if (100 * c.time_of(hop) >= 97 * c.m_n * hop * 4 * c.m_units) { keeps_up = false; }
+        }
+        if (!keeps_up) { continue; }
+        const LatencyCalculator calculator = c.calculator();
+        if (!calculator.is_feasible()) { continue; }
+        static_cast<void>(check_sequences(c, random, 3));
+        if (calculator.calls_collect_what_they_form()) { ++collecting; }
+        ++checked;
+    }
+    EXPECT_GT(checked, 300U);
+    EXPECT_GT(collecting, 80U) << "many of the grids must count on it";
+}
+
+// The paths where no sequence bound stands: a range whose windows keep up neither one by one nor
+// call by call (windows of 64 to 4096, 100 ms each at 8000 Hz) stays flagged and sized for the
+// closed forms' burst, its sequences adding nothing and refusing nothing (an unbounded latency); a
+// range whose sequences need a latency past what the units count (2^48: a pickup margin of 2^48 - 1
+// ms on blocks of 1 and 2 samples at 1000 Hz) is refused, where 1 ms less, or the one block of 1
+// sample (no sequences), is sized.
+TEST(LatencyCalculatorSequences, ARangeNoPoolKeepsUpWithIsFlaggedAndOnePastTheUnitsRefused) {
+    const capi::Derived flexible = varying_streams({.m_first = 64, .m_step = 1, .m_last = 4096});
+    capi::HardContract slow = hard_contract(4096.0, 8000.0, 100.0, 0.0);
+    slow.m_host_block_min = 64.0;
+    const LatencyCalculator flagged(flexible, slow, 2, 100.0, 0.0);
+    EXPECT_FALSE(flagged.is_feasible());
+    EXPECT_EQ(flagged.get_latency_hops_over_sequences(), flagged.get_latency_hops_over_grid());
+    EXPECT_EQ(flagged.get_num_structs(), flagged.get_num_structs_over_grid());
+    EXPECT_NO_THROW(static_cast<void>(flagged.get_synced_output_latencies()));
+
+    const double past = std::ldexp(1.0, 48) - 1.0;
+    capi::HardContract range = hard_contract(2.0, 1000.0, 0.5, 0.0);
+    range.m_host_block_min = 1.0;
+    const LatencyCalculator sized(streams({1}, {1}), range, 1, 0.5, past - 1.0);
+    EXPECT_DOUBLE_EQ(sized.get_latency_hops_over_sequences(), std::ldexp(1.0, 48));
+    try {
+        const LatencyCalculator refused(streams({1}, {1}), range, 1, 0.5, past);
+        ADD_FAILURE() << "a range whose sequences need 2^48 units and more is refused";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string(error.what()).find("too large to represent"), std::string::npos)
+            << error.what();
+    }
+    EXPECT_NO_THROW(static_cast<void>(
+        LatencyCalculator(streams({1}, {1}), hard_contract(1.0, 1000.0, 0.5, 0.0), 1, 0.5, past)))
+        << "the one block has no sequences to refuse";
 }

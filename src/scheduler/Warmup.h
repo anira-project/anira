@@ -43,11 +43,32 @@ struct InferenceTimes {
     int64_t m_after_inference_ns = 0;
 };
 
-/// What one plan's warm-up pass measured.
+/// One window length a plan's warm-up measured (D34): the anchor's window there and the figure
+/// of the pass at it.
+struct MeasuredPoint {
+    int64_t m_window = 0;  ///< the anchor's window, in anchor elements; 0: no such point
+    double m_ms = 0.0;     ///< the pass's figure there (its WarmupFigure::m_measured_ms), in ms
+};
+
+/// The window lengths a plan's warm-up measured (D34), what anira_plan_info's six tail fields
+/// report. Where the calls of the session vary in length (capi::CallAnchorHops::varies): the
+/// smallest legal window (m_low), the largest a call runs (m_high) and the legal window nearest
+/// their middle (m_mid; none where no legal window lies between the two). A session whose calls
+/// run one window: that window as both m_low and m_high, no middle. Nothing without a pass.
+struct MeasuredPoints {
+    MeasuredPoint m_low;
+    MeasuredPoint m_mid;
+    MeasuredPoint m_high;
+};
+
+/// What one plan's warm-up measured: one pass, or where the calls vary in length one pass per
+/// window length of m_points (Core::warm_up_plan), the times of the pass at the largest window.
 struct WarmupFigure {
-    uint32_t m_iterations = 0;  ///< the inferences the pass ran
+    /// The inferences the pass ran; every pass's together where it ran several.
+    uint32_t m_iterations = 0;
     /// How it ended: ANIRA_WARMUP_OUTCOME_FIXED, _STABLE or _CAPPED (a pass never ends NONE or
-    /// REUSED, which are the plan row's words for no pass at all).
+    /// REUSED, which are the plan row's words for no pass at all); of several passes CAPPED where
+    /// one of them did not settle.
     anira_warmup_outcome m_outcome = ANIRA_WARMUP_OUTCOME_FIXED;
     double m_measured_ms = 0.0;  ///< the maximum of the last min(4, m_iterations) times, in ms
     double m_median_ms = 0.0;    ///< their median, in ms
@@ -59,14 +80,20 @@ struct WarmupFigure {
     /// the two, and not always their sum.
     double m_before_inference_ms = 0.0;
     double m_after_inference_ms = 0.0;
+    /// The window lengths measured (D34): set by Core::warm_up_plan, never by the estimator,
+    /// whose figure is one pass's at one length.
+    MeasuredPoints m_points;
 };
 
-/// A model's figure: what a warm-up pass measured for one key of the core's figure index
+/// A model's figure: what a warm-up measured for one key of the core's figure index
 /// (FigureKey), kept while the core lives.
 struct ModelFigure {
-    WarmupFigure m_figure;                                 ///< the pass's figure and outcome
+    WarmupFigure m_figure;                                 ///< the passes' figure and outcome
     anira_warmup_mode m_mode = ANIRA_WARMUP_UNTIL_STABLE;  ///< the warm-up that measured it
-    std::chrono::steady_clock::time_point m_when;          ///< when (for the log)
+    /// FIXED's count of that warm-up, the inferences each of its passes ran (a figure of several
+    /// passes ran more in all); not read for UNTIL_STABLE.
+    uint32_t m_fixed_iterations = 0;
+    std::chrono::steady_clock::time_point m_when;  ///< when (for the log)
 };
 
 /**

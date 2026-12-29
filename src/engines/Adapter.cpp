@@ -106,6 +106,24 @@ bool TensorInfo::time_varies() const noexcept {
            std::max<int64_t>(m_time->m_min, 1) < m_dims[m_time->m_index];
 }
 
+std::string varying_time_axes_text(const Model& model) {
+    std::string text;
+    for (const bool is_input : {true, false}) {
+        const std::vector<TensorInfo>& side = is_input ? model.m_inputs : model.m_outputs;
+        for (size_t slot = 0; slot < side.size(); ++slot) {
+            const TensorInfo& tensor = side[slot];
+            if (!tensor.m_time.has_value() || !tensor.time_varies()) { continue; }
+            const TensorInfo::TimeAxis& time = *tensor.m_time;
+            text += (text.empty() ? "" : ", ") + std::string(is_input ? "input" : "output") +
+                    " slot " + std::to_string(slot) + " '" + tensor.m_name + "' (Time axis " +
+                    std::to_string(time.m_index) + ", " +
+                    std::to_string(std::max<int64_t>(time.m_min, 1)) + " to " +
+                    std::to_string(tensor.m_dims[time.m_index]) + ")";
+        }
+    }
+    return text;
+}
+
 size_t call_extents(const TensorInfo& slot,
                     const anira_tensor& call,
                     std::span<int64_t> dims) noexcept {

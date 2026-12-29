@@ -141,11 +141,13 @@ configure_file(${SPHINX_SOURCE_DIR}/conf.py.in ${SPHINX_BUILD_DIR}/conf.py @ONLY
 file(GLOB_RECURSE SPHINX_SOURCE_FILES CONFIGURE_DEPENDS "${SPHINX_SOURCE_DIR}/*")
 
 # sphinx-js shells out to `typedoc`, so the locally-installed binary in the
-# docs/typedoc node_modules must be on PATH when sphinx-build runs.
+# docs/typedoc node_modules must be on PATH when sphinx-build runs. The warnings also go to
+# sphinx/warnings.log, which the docs workflow checks.
 add_custom_target(sphinx-docs
     COMMAND ${CMAKE_COMMAND} -E env
             "PATH=${TYPEDOC_DIR}/node_modules/.bin:$ENV{PATH}"
             ${DOCS_VENV_DIR}/bin/sphinx-build -b html
+            -w ${SPHINX_BUILD_DIR}/warnings.log
             -c ${SPHINX_BUILD_DIR}
             ${SPHINX_SOURCE_DIR}
             ${SPHINX_BUILD_DIR}/html

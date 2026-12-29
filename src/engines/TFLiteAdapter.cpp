@@ -243,7 +243,7 @@ public:
     std::vector<std::string> output_names() const;
 
     /// Resizes every input the record's engine dims differ from (a dynamic extent of the file
-    /// takes the pinned window's), allocates the tensors, checks every tensor's allocated dims
+    /// takes the template's), allocates the tensors, checks every tensor's allocated dims
     /// and type against the record (the check of the binding rule:
     /// StatusError(ANIRA_ERROR_CONFIG) naming both shapes; a quantised tensor is
     /// ANIRA_ERROR_NOT_SUPPORTED), and keeps per slot the tensor, its index among the
@@ -480,7 +480,7 @@ void Instance::bind(const Model& model,
     const std::vector<std::string> in_names = input_names();
     const std::vector<std::string> out_names = output_names();
     // Every input the record's engine dims differ from is resized to them (a dynamic extent
-    // of the file takes the pinned window's; a static one that differs is refused by the
+    // of the file takes the template's; a static one that differs is refused by the
     // runtime, and the check below says so with both shapes); then the tensors are allocated.
     for (size_t slot = 0; slot < inputs.size(); ++slot) {
         const std::string& name = in_names[inputs[slot].m_index];

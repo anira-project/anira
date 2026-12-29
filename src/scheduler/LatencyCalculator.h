@@ -7,12 +7,15 @@
 
 namespace anira {
 
+class TimeEstimate;
+
 namespace capi {
 /// What the validator derives for a model config and the Hard half of a contract
 /// (src/capi/validate.h and src/capi/handles.h, private): the constructor reads both by
 /// reference, and no public header includes their definitions.
 struct Derived;
 struct HardContract;
+struct CallAnchorHops;
 }  // namespace capi
 
 /**
@@ -112,6 +115,37 @@ struct HardContract;
  * the worker's latency and slots here, the inline load (inline_load_factor()) and hybrid
  * execution's share and delay (hybrid_driver_share(), hybrid_delay()).
  *
+ * @par Sequences of blocks (#228)
+ * Over a range the host may also pass its blocks in any order, and a burst host calls the blocks of
+ * one device period (at most host_block_max in all) at the period's start, each when the one
+ * before returned; a paced host, each call one block's period after the one before, is the burst
+ * host with one block per period. Measured in units of @f$1/U@f$ hops (@f$U = G@f$, or
+ * @f$\mathrm{lcm}(G, R)@f$ where the calls vary in length), a window is formed by a call that
+ * starts at most when its first element arrived plus the @f$W = U - 1@f$ before it that may wait
+ * (@f$W = 0@f$ where nothing ever waits, nothing_waits(): every block of the grid is consumed
+ * exactly by its call's windows, so each window is formed by the call that brings its first
+ * element), and needed first by a call that starts no earlier than its own device period: from
+ * @f$X@f$ blocks back, waiting @f$\beta b@f$ of its own block. When every call's windows, run from
+ * an idle pool, end inside the call's own wait at every block of the grid (the share
+ * largest_windows_share() or hybrid's driver share forms, at most @f$\beta@f$), every call collects
+ * what it formed, for it waits for that (calls_collect_what_they_form()), and the chunking's
+ * latency and slots hold every sequence. Otherwise the latency is at
+ * least @f$W + X@f$ where a later call of the window's own period may need it, and
+ * @f[
+ *   \Lambda U = W - 1 + \Omega + Q, \qquad \Omega = X - \beta M \;(2M \le X),\; (1 - \beta) X
+ *   \;\text{else},
+ * @f]
+ * where @f$Q@f$ is the first queue of windows ahead of the needed one whose end passes the smallest
+ * block's wait @f$\beta M@f$: the needed window's own time (the estimate's peak over the windows a
+ * call runs, D34) and the pickup @f$\mu@f$ once, then each window ahead adding its time over
+ * @f$n@f$ less the stream's time of its elements (for one window per hop the lane of @f$n@f$ it
+ * falls to: @f$(m + 1)\kappa U - m n U@f$). Every later queue adds less while the pool keeps up, so
+ * the first decides, and none counts where it ends within one period of the needed window's start
+ * (@f$Q \le \beta M - X + 1@f$). The slots then cover every window formed after the first not yet
+ * done at the last collection: at most @f$(2X + \delta + U - 1)/U@f$ windows, @f$\delta@f$ the
+ * longest a window takes from its submission to its end (size_for_block_sequences()). A fixed
+ * contract's one block is its only sequence.
+ *
  * All of this is computed once, in the constructor; the getters are trivial. The class
  * is public so that the formulas can be unit-tested against a brute-force simulation.
  */
@@ -183,6 +217,26 @@ public:
                       double pickup_ms);
 
     /**
+     * @brief The same at each window's own inference time: what a session whose calls vary in
+     * length (D22) is sized for
+     *
+     * @p times is the session's estimate of an inference at each window in ms (D34: under a
+     * MEASURED budget the covering estimate of its plans, TimeEstimate::covering; one figure for
+     * every window otherwise, which the other constructor takes). Where the calls run one window
+     * its value there is @f$T@f$; where they vary every figure reads each window's estimate: a band
+     * of blocks the peak over the windows its calls hold, a block sequence the windows' own times.
+     *
+     * @param times The inference time at each window in ms
+     * @see LatencyCalculator(const capi::Derived&, const capi::HardContract&, uint32_t, double,
+     * double) for the other parameters and the exceptions
+     */
+    LatencyCalculator(const capi::Derived& derived,
+                      const capi::HardContract& hard,
+                      uint32_t num_instances,
+                      const TimeEstimate& times,
+                      double pickup_ms);
+
+    /**
      * @brief The worst-case latency in hops, @f$\Lambda@f$ (fixed host block)
      *
      * @return Latency in hops, as a floating-point number
@@ -190,20 +244,33 @@ public:
     double get_latency_hops() const;
 
     /**
-     * @brief The worst-case latency in hops over every block of the contract's grid
+     * @brief The worst-case latency in hops over every block of the contract's grid, each held
+     * from call to call
      *
-     * Equal to get_latency_hops() for a fixed contract, whose grid is its one block.
+     * Equal to get_latency_hops() for a fixed contract, whose grid is its one block, and where the
+     * calls vary in length, whose bound covers every block of the grid already.
      *
      * @return Latency in hops, as a floating-point number
      */
     double get_latency_hops_over_grid() const;
 
     /**
+     * @brief The worst-case latency in hops over every sequence of the grid's blocks under a burst
+     * host, which bounds a paced one (#228): the latency the session reports
+     *
+     * At least get_latency_hops_over_grid() (a block held from call to call is one sequence);
+     * equal to it for a fixed contract and wherever every call's windows end inside its own wait.
+     *
+     * @return Latency in hops, as a floating-point number
+     */
+    double get_latency_hops_over_sequences() const;
+
+    /**
      * @brief Per-output float latency in samples of that output
      *
      * @f$P_i \Lambda@f$ for every streamable output tensor @f$i@f$, 0 for a non-streamable
-     * one, over every block of the contract's grid (get_latency_hops_over_grid()).
-     * Index-aligned with the output tensor list.
+     * one, over every sequence of the blocks of the contract's grid
+     * (get_latency_hops_over_sequences()). Index-aligned with the output tensor list.
      *
      * @return Latency values in samples, one per output tensor
      */
@@ -215,8 +282,8 @@ public:
      * @f$\lfloor P_i \Lambda \rfloor@f$ per streamable output; with more than one streamed
      * output the latencies are then raised to the least common delay on the grid of
      * @f$1/g@f$ hops, @f$g@f$ the gcd of their hops (see sync_latencies()). Over a range, the
-     * largest block and the range's grid are each synchronized and the larger of the two is taken
-     * per output, which stays coherent. Non-streamable outputs
+     * largest block, the range's grid and the sequences of its blocks are each synchronized and the
+     * largest is taken per output, which stays coherent. Non-streamable outputs
      * (Static values, the output half of a State pair) report 0 and never trigger that
      * rounding. This is what SessionElement primes its receive rings with, before the internal
      * model latency and any custom latency are applied.
@@ -228,7 +295,8 @@ public:
     /**
      * @brief The steady-state number of inference slots, @f$S@f$
      *
-     * The maximum number of inferences submitted but not yet collected at any callback.
+     * The maximum number of inferences submitted but not yet collected at any callback, over
+     * every sequence of the contract's blocks (get_latency_hops_over_sequences()).
      * SessionElement allocates twice this many ThreadSafeStructs: a wait-free reset
      * leaves the in-flight inferences in their slots until the workers finish, while
      * the fresh schedule needs @f$S@f$ slots of its own.
@@ -236,6 +304,15 @@ public:
      * @return Maximum number of inferences in flight at any callback, @f$S@f$
      */
     size_t get_num_structs() const;
+
+    /**
+     * @brief The slots of every block of the grid held from call to call: the closed forms'
+     * figure, which get_num_structs() raises to the sequences' where they need more, and a fixed
+     * contract's to the windows a call returning early can leave (size_for_early_returns())
+     *
+     * @return The slots over the grid's constant blocks
+     */
+    size_t get_num_structs_over_grid() const;
 
     /**
      * @brief Send ring sizes per input tensor
@@ -260,6 +337,44 @@ public:
      * @return True if the configuration is feasible
      */
     bool is_feasible() const;
+
+    /**
+     * @brief Whether nothing ever waits between two calls, where the calls vary in length (D22's
+     * plugin case)
+     *
+     * True where every block of the contract's grid brings whole anchor elements and, from nothing
+     * waiting, the windows a call forms of them consume them exactly: by induction no call of any
+     * sequence of the grid's blocks leaves an element waiting, each window is formed by the call
+     * that brings its first element, and the latency counts no adaptation (an inline session then
+     * reports 0). False for a grid of more than 2^20 blocks, which is not walked, and where the
+     * calls do not vary in length (a fixed window, or a flexible one whose calls hold one legal
+     * window), whose adaptation is the closed forms' (0 where every block is a whole number of
+     * hops).
+     *
+     * @return True if no call of the session's grid leaves an element waiting
+     */
+    bool nothing_waits() const noexcept { return m_nothing_waits; }
+
+    /**
+     * @brief Whether the figures count on every call collecting the windows it formed before it
+     * returns
+     *
+     * True over a range where every call's windows, run from an idle pool, end inside the call's
+     * own wait at every block of the grid: the sequences then add nothing to the grid's latency and
+     * slots, because each call collects what it formed and the next call finds the pool idle. That
+     * holds only where a call waits for them: a call of such a session waits until the windows it
+     * formed are collected, at most to its deadline, even where its block is deliverable sooner
+     * (InferenceManager::wait_for_block). A call that waited only for its block would leave the
+     * rest in flight: the next call of a burst host's period could need them within its own,
+     * shorter wait (a miss at the reported latency), and more windows than the slots could be in
+     * flight. A pop waits for what the push before it formed; a call that requests no Streamed
+     * output still never waits in the ordinary entries (later calls collect its windows). False for
+     * a fixed contract and wherever the sequences' bound sizes the range
+     * (size_for_block_sequences()), whose calls wait for their block alone.
+     *
+     * @return True if a call of the session waits until the windows it formed are collected
+     */
+    bool calls_collect_what_they_form() const noexcept { return m_calls_collect_what_they_form; }
 
     /**
      * @brief An inference time in hop periods of the reference stream, @f$\kappa = T \cdot f_s /
@@ -354,11 +469,16 @@ public:
      * contract's one block, or a range's two ends and the multiples of its quantum between them.
      * A fixed block and the two ends of a range count as the blocks they are, a fractional one
      * included (@f$\lceil \rho \rceil / \rho@f$, @f$\rho@f$ the block in hops as rationalize()
-     * recovers it).
+     * recovers it). Where the calls vary in length (D22) a call runs its windows instead, each
+     * counted here as one inference of one hop period: the most windows a call of a block forms
+     * over its elements and the fewer than @f$R@f$ that may wait, @f$\max_b r(b) R / b@f$, below 1
+     * where a call's one window spans several hops of @f$R@f$. A plan's inline load, each window at
+     * its own length's estimate, is worst_inline_block()'s with the plan's TimeEstimate.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and quantum)
-     * @return The factor, at least 1; 1 for an anchor without a stream
+     * @return The factor, at least 1 where the calls run one anchor hop; 1 for an anchor without a
+     * stream
      */
     static double inline_load_factor(const capi::Derived& derived, const capi::HardContract& hard);
 
@@ -386,19 +506,93 @@ public:
     static double inline_load_factor(const BlockGrid& grid);
 
     /**
-     * @brief The most hops one call of the contract completes: @f$\lceil \lceil b_{max} \rceil /
-     * R \rceil@f$
+     * @brief The block whose call's inferences take the largest share of its period, and that
+     * share
+     */
+    struct InlineBlock {
+        /// The share: the inline load of the estimate given, inline_load_factor() at one hop
+        /// period per inference
+        double m_load = 1.0;
+        double m_block = 0.0;  ///< the block, in samples of the reference stream (the anchor)
+        /// The inferences a call of it runs at most: the hops it completes, or where the calls
+        /// vary in length (D22) the windows of the call whose estimated times take the share
+        int64_t m_inferences = 0;
+    };
+
+    /**
+     * @brief A plan's inline load with the block that has it (InlineBlock), what a refusal names:
+     * the largest share of a host block's period the inferences of its call take, over every block
+     * of the contract's grid, each inference at its window's estimate
+     *
+     * Where the calls run one anchor hop, the estimate's one figure in hop periods times
+     * inline_load_factor(). Where the calls vary in length (D22, D34), a call of a block of
+     * @f$b@f$ samples runs the largest legal windows over its elements and the fewer than the
+     * smallest anchor hop that may wait, at most @f$h = R - 1 + \lceil b \rceil@f$ anchor
+     * elements: the share is the largest sum of @p times over the windows the calls form from at
+     * most @f$h@f$ elements (capi::CallAnchorHops::next_hop one after the other), over the block's
+     * period. That sum is exact where the step between two legal windows is at most the smallest,
+     * and else bounds a call's short windows of a remainder below the step by their most; between
+     * two legal windows the estimate's peak bounds the windows of one length. The blocks are
+     * walked in the bands of hybrid's share, each bounded by its largest block's elements over its
+     * smallest block's period.
+     *
+     * @param derived What the validator derived (the anchor and its hop)
+     * @param hard The contract's Hard half (its host blocks, quantum and host rate)
+     * @param times The plan's estimate of an inference at each window, in ms (TimeEstimate: the
+     * measured points, or one figure for every window)
+     * @return The load, the block and its inferences; the estimate's peak in hop periods and no
+     * block (0) without a host block, nothing for an anchor without a stream
+     */
+    static InlineBlock worst_inline_block(const capi::Derived& derived,
+                                          const capi::HardContract& hard,
+                                          const TimeEstimate& times);
+
+    /**
+     * @brief worst_inline_block() at one hop period per inference: inline_load_factor() with the
+     * block that has it
+     *
+     * @return The factor, the block and its inferences; the factor 1 and no block (0) for an
+     * anchor without a stream or no host block
+     */
+    static InlineBlock worst_inline_block(const capi::Derived& derived,
+                                          const capi::HardContract& hard);
+
+    /**
+     * @brief The real-time factor of a plan: the largest inference time per hop period over the
+     * windows the calls run, @f$\max_h \kappa(h)@f$
+     *
+     * Where the calls run one anchor hop, hop_periods() of the estimate's one figure. Where they
+     * vary in length (D34), @f$\max_h T(h) f_s / (1000 h)@f$ over the legal anchor hops @f$h@f$ a
+     * call runs, @f$T(h)@f$ the estimate at the anchor's window there
+     * (TimeEstimate::largest_per_hop): usually at the smallest, where an inference's overhead
+     * weighs most. The pool keeps up with a stream of any of those windows while it stays below
+     * the parallel inferences.
+     *
+     * @param derived What the validator derived (the anchor and its hop)
+     * @param hard The contract's Hard half (its host blocks and host rate)
+     * @param times The plan's estimate, in ms
+     * @return The factor; 0 for an anchor without a stream
+     */
+    static double real_time_factor(const capi::Derived& derived,
+                                   const capi::HardContract& hard,
+                                   const TimeEstimate& times);
+
+    /**
+     * @brief The most inferences one call of the contract runs: the hops it completes,
+     * @f$\lceil \lceil b_{max} \rceil / R \rceil@f$, or its windows
      *
      * A call carries at most @f$\lceil b_{max} \rceil@f$ samples of the reference stream (hop
      * @f$R@f$) on top of a leftover of at most @f$R - 1@f$, so it completes at most that many
-     * hops. Below 2, no call shares anything under hybrid execution: prepare resolves a forced
-     * hybrid to inline.
+     * hops. Where the calls vary in length (D22) it runs its windows instead, at most
+     * capi::CallAnchorHops::most_windows of @f$\lceil b_{max} \rceil@f$. Below 2, no call shares
+     * anything under hybrid execution: prepare resolves a forced hybrid to inline.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host_block_max)
-     * @return The hops; 0 for an anchor without a stream or no host block
+     * @return The inferences; 0 for an anchor without a stream or no host block
      */
-    static int64_t most_hops_per_call(const capi::Derived& derived, const capi::HardContract& hard);
+    static int64_t most_inferences_per_call(const capi::Derived& derived,
+                                            const capi::HardContract& hard);
 
     /**
      * @brief The driver thread's share of a block under hybrid execution, the worst over the
@@ -421,17 +615,32 @@ public:
      * fixed @f$\lceil c/k \rceil@f$, so between the ends only the first multiple past a multiple
      * of @f$k@f$ hops can decide, the one the walk of inline_load_factor() finds over stretches of
      * @f$k@f$ hops, each stretch @f$\kappa@f$ and every block @f$\kappa_\mu@f$ more, in a few
-     * steps rather than one per block; a fixed contract is its one block.
+     * steps rather than one per block; a fixed contract is its one block. Where the calls vary in
+     * length (D22) @f$c@f$ is a call's windows instead, at most capi::CallAnchorHops::most_windows
+     * of the elements a block brings, @f$R@f$ the smallest anchor hop, each window at most the
+     * largest the estimate gives a length from the smallest window to the largest the call can hold
+     * (D34: the driver thread runs one window
+     * of each batch, which one unknown); at @f$k = 1@f$, the driver thread running every window,
+     * the call's windows at their own lengths' estimates, as worst_inline_block() sums them. The
+     * blocks walked in the bands worst_inline_block() walks, each bounded by its largest block's
+     * windows over its smallest block.
      *
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks and host rate)
      * @param parallel k, the hybrid session's parallel inferences
-     * @param time_ms The inference time @f$T@f$ in ms: the plan's figure (a verdict), or the
-     * budget the session is sized for (HardStream::m_budget_ms)
+     * @param times The estimate of an inference at each window in ms: the plan's (a verdict), or
+     * the budget the session is sized for (HardStream::m_budget_ms) for every window
      * @param pickup_ms The pickup @f$\mu@f$ in ms (HardStream::m_pickup_margin_ms), 0 for
      * none
      * @return The share; 0 for an anchor without a stream
      */
+    static double hybrid_driver_share(const capi::Derived& derived,
+                                      const capi::HardContract& hard,
+                                      uint32_t parallel,
+                                      const TimeEstimate& times,
+                                      double pickup_ms);
+
+    /// hybrid_driver_share() of one inference time @p time_ms for every window.
     static double hybrid_driver_share(const capi::Derived& derived,
                                       const capi::HardContract& hard,
                                       uint32_t parallel,
@@ -461,10 +670,17 @@ public:
      * @param derived What the validator derived (the anchor and its hop)
      * @param hard The contract's Hard half (its host blocks, host rate and resolved driver ratio)
      * @param parallel k, the hybrid session's parallel inferences
-     * @param time_ms The inference time @f$T@f$ in ms
+     * @param times The estimate of an inference at each window in ms (hybrid_driver_share())
      * @param pickup_ms The pickup @f$\mu@f$ in ms, 0 for none
      * @return The calls; 0 for an anchor without a stream
      */
+    static int64_t hybrid_delay(const capi::Derived& derived,
+                                const capi::HardContract& hard,
+                                uint32_t parallel,
+                                const TimeEstimate& times,
+                                double pickup_ms);
+
+    /// hybrid_delay() of one inference time @p time_ms for every window.
     static int64_t hybrid_delay(const capi::Derived& derived,
                                 const capi::HardContract& hard,
                                 uint32_t parallel,
@@ -585,9 +801,27 @@ public:
      * @param latencies Integer latencies in samples, one per output tensor
      * @param output_sizes Postprocess output sizes (hops), one per output tensor
      * @return Synchronized latencies in samples, one per output tensor
+     * @throws std::invalid_argument for a synchronized latency past what an unsigned int holds
      */
     static std::vector<unsigned int> sync_latencies(const std::vector<unsigned int>& latencies,
                                                     const std::vector<size_t>& output_sizes);
+
+    /**
+     * @brief An output's latency in its samples: @f$\lfloor P \cdot n / d \rfloor@f$ for an
+     * output of hop @f$P@f$ at a latency of @f$n / d@f$ hops
+     *
+     * Reduced by @f$\gcd(P, d)@f$ first, so that a large hop over units that share it (a hop of
+     * @f$2^{32}@f$ samples over @f$U = 2^{32}@f$ units) forms no product past int64; exact in int64
+     * where the reduced product fits, else rounded up in long double, so that a latency only errs
+     * long. What get_synced_output_latencies() takes per output before it synchronises them.
+     *
+     * @param size The output's hop, @f$P \ge 0@f$
+     * @param numerator The latency's numerator, @f$n \ge 0@f$
+     * @param denominator Its units per hop, @f$d \ge 1@f$ (0 for none answers 0)
+     * @return The latency in samples
+     * @throws std::invalid_argument past what an unsigned int holds (@f$2^{32} - 1@f$ samples)
+     */
+    static unsigned int latency_samples(int64_t size, int64_t numerator, int64_t denominator);
 
 private:
     /**
@@ -673,6 +907,134 @@ private:
                                 int64_t& latency_numerator,
                                 int64_t& structs);
 
+    /**
+     * @brief The worst case of a band of blocks where the calls vary in length (D22)
+     */
+    struct WindowsWorstCase {
+        int64_t m_delay = 0;     ///< @f$\max D_j j@f$: the late calls times the block, in units
+        int64_t m_structs = 0;   ///< the most chunks formed and not yet collected
+        bool m_feasible = true;  ///< the pool keeps up with every block
+    };
+
+    /**
+     * @brief The bound over the blocks @f$j \in [low, high]@f$ (units of @f$1/G@f$ hops of the
+     * smallest anchor hop @f$R@f$) of a session whose calls vary in length
+     *
+     * Each call runs the largest legal windows its elements allow (capi::CallAnchorHops), so its
+     * windows are of different lengths and their count per call is not a hop count. The bound
+     * counts windows instead: a call of a block of the band forms at most @f$r@f$ of them
+     * (capi::CallAnchorHops::most_windows of the elements the band's largest block brings),
+     * @f$w@f$ calls at most @f$\min(w r, \lceil w j / G \rceil)@f$ (each at least @f$R@f$), so the
+     * @f$x@f$ windows from one to another span at least @f$g(x) = \max(\lceil x / r \rceil,
+     * \lfloor (x - 1) G / j \rfloor + 1) - 1@f$ calls. With every window's time @f$\tau@f$ the
+     * largest the session's estimate gives a window a call of the band holds (in blocks of the
+     * band's smallest; D34: a safe bound for each window's own, the time of a queue of equal
+     * windows bounding one of shorter ones) and the scheduler's model (n lanes, a pickup per lane
+     * start), a window is done at
+     * most @f$\delta = \max_m [(m + 1)\tau + \tau_\mu - g(mn + 1)]@f$ blocks after its call and
+     * collected @f$D = \max(0, \lceil \delta - \beta \rceil)@f$ calls later (batch_delay()). By
+     * then the host has popped @f$D@f$ blocks more than the call brought, and the call left fewer
+     * than @f$R@f$ elements waiting, so a latency of @f$(U - 1)/U + D j / G@f$ hops covers it
+     * (@f$U@f$ the units of size_for_varying_windows(), which drops the @f$(U - 1)/U@f$ where
+     * nothing ever waits, nothing_waits()), and @f$\min((D + 1) r, \lceil (D + 1)
+     * j / G \rceil)@f$ chunks are formed and not collected at most. The search over @f$m@f$ is
+     * finite while @f$\tau \min(r, j / G) < n@f$; a band beyond it is capped at one call's burst,
+     * as burst_batches() caps a hop, and reported not feasible.
+     *
+     * @return The band's worst case
+     */
+    static WindowsWorstCase windows_worst_case(const capi::CallAnchorHops& calls,
+                                               int64_t low,
+                                               int64_t high,
+                                               int64_t grid_hop,
+                                               double kappa,
+                                               double pickup,
+                                               double beta,
+                                               int64_t n);
+
+    /**
+     * @brief windows_worst_case() over a band of the grid's blocks into `worst`, a band that does
+     * not keep up split in two until every block that keeps up is its own band's; each band's
+     * window time the peak of `periods` over the windows its largest block's call holds
+     */
+    void windows_over_band(const capi::CallAnchorHops& calls,
+                           const BlockGrid& grid,
+                           int64_t low,
+                           int64_t high,
+                           const TimeEstimate& periods,
+                           const capi::Derived& derived,
+                           double pickup,
+                           WindowsWorstCase& worst) const;
+
+    /**
+     * @brief The latency, the slots and the feasibility of a session whose calls vary in length
+     * (D22): windows_worst_case() over every block of the grid, its two ends each the block it is
+     * and its multiples in bands of less than one part in 4096 (one block each up to the 4096th),
+     * the bound of a band its largest block's elements and its smallest block's time
+     *
+     * @param calls The anchor hops the calls run
+     * @param grid The contract's blocks (block_grid())
+     * @param periods The session's estimate in hop periods (D34)
+     * @param derived What the validator derived (the anchor's window at each hop)
+     * @param pickup The pickup in hop periods, @f$\kappa_\mu@f$
+     * @throws std::invalid_argument when the units @f$U = \mathrm{lcm}(G, R)@f$ or the latency
+     * would pass @f$2^{48}@f$ per hop
+     */
+    void size_for_varying_windows(const capi::CallAnchorHops& calls,
+                                  const BlockGrid& grid,
+                                  const TimeEstimate& periods,
+                                  const capi::Derived& derived,
+                                  double pickup);
+
+    /**
+     * @brief The latency and the slots over every sequence of a range's blocks under a burst host
+     * (#228), into m_sequence_numerator and m_sequence_structs (the class comment's "Sequences of
+     * blocks"); nothing where every call's windows end inside its own wait, and nothing for a
+     * session that does not keep up, which is flagged
+     *
+     * @param calls The anchor hops the calls run
+     * @param grid The contract's blocks (block_grid())
+     * @param periods The session's estimate in hop periods (D34)
+     * @param derived What the validator derived (the anchor's window at each hop)
+     * @param pickup The pickup in hop periods, @f$\kappa_\mu@f$
+     * @throws std::invalid_argument when the latency would pass @f$2^{48}@f$ units
+     */
+    void size_for_block_sequences(const capi::CallAnchorHops& calls,
+                                  const BlockGrid& grid,
+                                  const TimeEstimate& periods,
+                                  const capi::Derived& derived,
+                                  double pickup);
+
+    /**
+     * @brief The closed forms of a session whose calls run one anchor hop: the fixed block's
+     * timing and, over a range, the grid's worst case (grid_worst_case())
+     *
+     * @param grid The contract's blocks (block_grid())
+     * @param pickup The pickup in hop periods, @f$\kappa_\mu@f$
+     */
+    void size_for_one_hop(const BlockGrid& grid, double pickup);
+
+    /**
+     * @brief A fixed contract's slots where a call returns before the windows its block does not
+     * need are done
+     *
+     * The closed form @f$S@f$ collects a window at the end of the wait of the call that needs it.
+     * A call returns once its block is deliverable, and one that needs nothing returns at once (a
+     * fractional block that brings no sample), so a window can outlast the call the closed form
+     * collects it by. Every window held right after a call formed its own lies after the last one
+     * the call before needed: within @f$D + 1/P@f$ hops of that call's position (@f$D@f$ the
+     * synced latency of an output, @f$1/P@f$ one of its samples, which it pops whole) and the
+     * block of @f$\rho@f$ hops this call brought, each window a hop: fewer than
+     * @f$\rho + D + 1/P@f$, at most @f$\lceil \rho + D + 1/P \rceil - 1@f$ windows, the most over
+     * the Streamed outputs (a call that pops one of them alone waits for that one's block). That
+     * equals @f$S@f$ for one Streamed output with @f$P \ge q@f$ (every whole block) and is
+     * @f$S + 1@f$ at some fractional blocks, more where synchronizing several outputs raises their
+     * latencies (sync_latencies()); get_num_structs() takes it where it is more. Windows of one hop
+     * only (the calls do not vary, so each window is one hop); a fixed contract's flexible windows
+     * keep the closed form's count, and a range's sequences are size_for_block_sequences()'s.
+     */
+    void size_for_early_returns();
+
     std::vector<size_t> m_input_sizes;    ///< Preprocess input sizes (hops), 0 = non-streamable
     std::vector<size_t> m_output_sizes;   ///< Postprocess output sizes (hops), 0 = non-streamable
     std::vector<size_t> m_input_history;  ///< Past samples a receptive-field input peeks at
@@ -685,7 +1047,28 @@ private:
     bool m_is_range = false;          ///< Whether the grid holds more blocks than host_block_max
     int64_t m_latency_numerator = 0;  ///< Fixed block: @f$\Lambda = numerator / q@f$
     int64_t m_grid_numerator = 0;     ///< Grid: @f$\Lambda' = numerator / m\_grid\_hop@f$
-    size_t m_num_structs = 0;         ///< Slots, max over fixed block and grid
+    /// Whether the calls vary in length (capi::CallAnchorHops::varies): the figures are the bound
+    /// of size_for_varying_windows(), m_varying_numerator over m_varying_units hops
+    bool m_calls_vary = false;
+    /// Where the calls vary in length: whether nothing ever waits between two calls
+    /// (nothing_waits()), so that the adaptation, what may wait, is 0 instead of @f$(U-1)/U@f$ in
+    /// size_for_varying_windows() and size_for_block_sequences()
+    bool m_nothing_waits = false;
+    int64_t m_varying_units = 1;      ///< @f$U = \mathrm{lcm}(G, R)@f$ units per hop
+    int64_t m_varying_numerator = 0;  ///< Varying calls: @f$\Lambda = numerator / U@f$
+    /// Sequences of a range's blocks (size_for_block_sequences()): @f$\Lambda = numerator /
+    /// units@f$, the units those of the grid (one window per hop) or m_varying_units; 0 units where
+    /// no sequence needs more than a block held from call to call
+    int64_t m_sequence_units = 0;
+    int64_t m_sequence_numerator = 0;
+    size_t m_num_structs = 0;       ///< Slots, max over fixed block and grid
+    size_t m_sequence_structs = 0;  ///< Slots over the sequences of a range's blocks
+    /// A fixed contract's slots where a call returns before the windows its block does not need
+    /// are done (size_for_early_returns()); 0 elsewhere
+    size_t m_early_return_structs = 0;
+    /// Whether the figures count on every call collecting the windows it formed
+    /// (calls_collect_what_they_form()): size_for_block_sequences() found nothing to add
+    bool m_calls_collect_what_they_form = false;
     std::vector<size_t> m_send_buffer_sizes;  ///< Send ring sizes per input tensor
 };
 
