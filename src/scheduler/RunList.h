@@ -107,6 +107,10 @@ struct Taken {
     /// caller adds the unit, and wakes a sleeper for it unless its own next look comes at once
     /// (InferenceThread::pick_and_run).
     bool m_owes_unit = false;
+    /// The caller's reader slot had another user inside a section (a host's execute() beside a
+    /// loop that is starting): the caller's own next look would be refused as well, so its owed
+    /// unit goes to a sleeper with a wake.
+    bool m_slot_busy = false;
 };
 
 /**
@@ -173,7 +177,7 @@ public:
      * all, so the list recycles them). The slot's user passes it to every take() and
      * any_startable(), from one thread at a time, handed over through something that orders the
      * two (a thread's start and join). A second caller on the slot while one is inside reads
-     * nothing: take() takes nothing and gives its unit back, any_startable() answers true.
+     * nothing: take() takes nothing and owes its unit back, any_startable() answers true.
      */
     Reader acquire_reader();
 
@@ -281,23 +285,24 @@ public:
      */
     static void set_offer_claimed_seam(void (*seam)(void* context), void* context) noexcept;
 
-    /// Where take()'s hold seam is called (set_hold_seam()).
-    enum class HoldSeamPoint : uint8_t {
+    /// Where take()'s pick seam is called (set_pick_seam()).
+    enum class PickSeamPoint : uint8_t {
         Held,        ///< the pick took the hold of a session its scan found a chunk on
         FoundEmpty,  ///< ... and then found its ring empty, before it lets go
+        Claimed,     ///< the pick claimed an instance of the chunk's model, before its pop
     };
 
     /**
      * @brief A test seam of take(): `seam(context, point)` is called on the picking thread at the
-     * points of HoldSeamPoint while it holds a session whose chunks run one at a time; nullptr
-     * removes it
+     * points of PickSeamPoint; nullptr removes it
      *
-     * The white-box test of the let-go's look empties the ring at Held, as another holder would
-     * have, and pushes at FoundEmpty, as a driver thread that finds the session held would. The
-     * seam runs inside the pick's read section. Only a build with tests (ANIRA_TEST_SEAMS) calls
-     * it. Set and removed while no thread picks.
+     * The white-box tests of what a pick owes act as the threads it races: at Held they empty
+     * the held ring, as another holder would have, and at FoundEmpty push on it, as a driver
+     * thread that finds the session held would; at Claimed they pop the chunk, as the winner of
+     * a race for it would. The seam runs inside the pick's read section. Only a build with tests
+     * (ANIRA_TEST_SEAMS) calls it. Set and removed while no thread picks.
      */
-    static void set_hold_seam(void (*seam)(void* context, HoldSeamPoint point),
+    static void set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
                               void* context) noexcept;
 
 private:

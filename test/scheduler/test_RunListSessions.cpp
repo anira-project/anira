@@ -27,6 +27,7 @@
 #include "run_list_support.h"
 #include "scheduler/Actor.h"
 #include "scheduler/Core.h"
+#include "scheduler/InferenceThread.h"
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 #include "scheduler/ThreadGroup.h"
@@ -574,6 +575,45 @@ TEST(RunListSessions, AHigherPriorityHardHandlerGoesFirstUnderOverload) {
     EXPECT_EQ(anira_handler_rt_error(low.m_handler), ANIRA_OK);
     EXPECT_EQ(anira_handler_rt_error(high.m_handler), ANIRA_OK);
 }
+
+#if !defined(__EMSCRIPTEN__)
+// A session whose chunks run one at a time posts a unit for its head chunk only: a call of four
+// chunks wakes one of the three threads asleep, which runs them in turn on the units its let-gos
+// add; the other two sleep on, so the call costs one new wait (the woken thread's, after its last
+// chunk). A unit per chunk would wake all three, two of them to find the session held.
+TEST(RunListSessions, AOneAtATimeSessionWakesOneThreadForACallOfSeveralChunks) {
+    if (!fresh_core()) { GTEST_SKIP() << "the core is held by another test's objects"; }
+    anira_test::GateEngine engine;
+    const anira_test::Context context(3, ANIRA_WAIT_BLOCKING);
+    anira_test::Handler handler(context,
+                                hop_model(64, 1, /*stateful=*/true),
+                                {},
+                                {},
+                                engine.engine());
+    const anira_test::DestroyFirst destroy_first(handler, &engine);
+    ASSERT_EQ(handler.prepare(contract_at(256, 2.0)), ANIRA_OK) << handler.m_err.message;
+    ASSERT_EQ(anira_num_realtime_threads(), 3U);
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(session->one_chunk_at_a_time());
+    const auto until = [](const auto& condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!condition()) {
+            if (std::chrono::steady_clock::now() > deadline) { return false; }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        return true;
+    };
+    ASSERT_TRUE(until([] { return Core::num_realtime_sleepers() == 3; }));
+    const int calls = engine.m_calls.load();
+    const uint64_t waits = scheduler::InferenceThread::num_blocking_waits();
+    static_cast<void>(process_block(handler.m_handler, 256));
+    ASSERT_TRUE(until([&engine, calls] { return engine.m_calls.load() == calls + 4; }));
+    ASSERT_TRUE(until([] { return Core::num_realtime_sleepers() == 3; }));
+    EXPECT_LE(scheduler::InferenceThread::num_blocking_waits() - waits, 1U)
+        << "more than the one thread woke for the session's head";
+}
+#endif
 
 // ---- many sessions at once
 // ------------------------------------------------------------------------

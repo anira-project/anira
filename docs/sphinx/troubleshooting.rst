@@ -198,8 +198,9 @@ under the policy ...``.
   ``rtprio 4`` suffices for anira's default; a higher ``linux_fifo_priority`` needs as much.
 - **The process is killed with SIGXCPU or SIGKILL** where ``RLIMIT_RTTIME`` is set (RTKit asks its
   clients for it; systemd's ``LimitRTTIME``): a ``SCHED_FIFO`` thread that runs past it without
-  blocking is signalled. The realtime threads block whenever their queue runs dry, but under
-  sustained overload, a queue that never empties, they may not: lower the load, or raise the limit.
+  blocking is signalled. The realtime threads block whenever no chunk on the run list may start,
+  but under sustained overload, a run list that never runs dry, they may not: lower the load, or
+  raise the limit.
 
 A host thread anira starts (``anira_inference_thread_start``) carries the name of the classes it
 declared (``anira-realtime`` for one that serves REALTIME work) and the policy of the group that

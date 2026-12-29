@@ -30,8 +30,8 @@ namespace anira {
 
 /// The status kinds anira_handler_rt_error latches: one bit each. ANIRA_ERROR_CAPACITY as an
 /// entry's return is back-pressure and never latches; a hop the scheduler dropped for want of a
-/// free inference slot, or of room in a queue of the core, latches it under its own kind
-/// (RtLatch::record_drop). ANIRA_ERROR_CONCURRENT_CALL has a kind, and who records it decides:
+/// free inference slot, or of room on its session's ring of the run list, latches it under its own
+/// kind (RtLatch::record_drop). ANIRA_ERROR_CONCURRENT_CALL has a kind, and who records it decides:
 /// a driver-thread entry that overlapped another one does (two threads drive one handler, a
 /// contract violation), a selection entry that overlapped another one does not, and neither does
 /// a store of a Static input that met another store of the slot (legal overlaps: the caller

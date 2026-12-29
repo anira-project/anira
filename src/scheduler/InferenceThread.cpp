@@ -539,21 +539,24 @@ bool InferenceThread::run_next_chunk(bool looping) {
 bool InferenceThread::pick_and_run(bool looping) {
     Taken taken;
     const bool took = m_run_list.take(m_reader, taken);
-    if (taken.m_owes_unit) {
-        // A unit the pick gave back, or one for a chunk it made startable and did not take. A
-        // thread in its loop that took nothing looks again at once and takes it itself; one that
-        // runs a chunk now, one outside its loop (a host's execute()) and one told to stop wake
-        // a sleeper for it.
-        if (!took && looping && !should_exit()) {
-            m_run_list.add_units(1);
-        } else {
-            m_run_list.post(1);
-        }
-        notify_work();
-    }
+    // A unit the pick gave back, or one for a chunk it made startable and did not take: the
+    // thread's own next look comes at once only when it took nothing inside its loop.
+    if (taken.m_owes_unit) { owe_unit(!took && looping && !taken.m_slot_busy); }
     if (!took) { return false; }
     run_taken(taken, looping);
     return true;
+}
+
+void InferenceThread::owe_unit(bool next_look_now) noexcept {
+    // A thread whose own next look comes at once takes the unit itself: it adds it and wakes
+    // nobody (no system call). Any other (one that runs a chunk now, a host's execute(), one told
+    // to stop) wakes a thread asleep on the run list for it.
+    if (next_look_now && !should_exit()) {
+        m_run_list.add_units(1);
+    } else {
+        m_run_list.post(1);
+    }
+    notify_work();
 }
 
 void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
@@ -650,18 +653,9 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
         session.m_actor.let_go();
         posts = posts || !session.m_actor.empty();
     }
-    if (posts) {
-        // One chunk at most may start behind this thread's release or let-go. A thread in its
-        // loop takes that unit itself at its next look, so it adds it and wakes nobody (no
-        // system call); a thread outside its loop (a host's execute()) or told to stop wakes
-        // one that sleeps.
-        if (looping && !should_exit()) {
-            m_run_list.add_units(1);
-        } else {
-            m_run_list.post(1);
-        }
-        notify_work();
-    }
+    // One chunk at most may start behind this thread's release or let-go; a thread in its loop
+    // looks again at once.
+    if (posts) { owe_unit(looping); }
     if (slot != nullptr) { slot->release_chunk(); }
     if (taken.m_offer) {
         if (served) {

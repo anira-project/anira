@@ -300,7 +300,7 @@ void inside_the_pick(void* context) {
     auto& inside = *static_cast<InsideThePick*>(context);
     Taken nested;
     inside.m_second_took = inside.m_list->take(inside.m_reader, nested);
-    inside.m_second_owes = nested.m_owes_unit;
+    inside.m_second_owes = nested.m_owes_unit && nested.m_slot_busy;
     inside.m_second_looked = inside.m_list->any_startable(inside.m_reader);
     inside.m_remover = std::thread([&inside] {
         inside.m_list->remove(*inside.m_removed);
@@ -364,10 +364,11 @@ struct AtTheHold {
     int m_points = 0;
 };
 
-void at_the_hold(void* context, RunList::HoldSeamPoint point) {
+void at_the_hold(void* context, RunList::PickSeamPoint point) {
     auto& at = *static_cast<AtTheHold*>(context);
+    if (point == RunList::PickSeamPoint::Claimed) { return; }
     ++at.m_points;
-    if (point == RunList::HoldSeamPoint::Held) {
+    if (point == RunList::PickSeamPoint::Held) {
         uint64_t head = 0;
         ChunkRef ref;
         ASSERT_TRUE(at.m_held->actor().peek(head, ref));
@@ -392,10 +393,10 @@ TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
     list.add(higher.session());
     ASSERT_TRUE(held.push(0, 100));
     AtTheHold at{.m_held = &held, .m_higher = &higher};
-    RunList::set_hold_seam(&at_the_hold, &at);
+    RunList::set_pick_seam(&at_the_hold, &at);
     Taken taken;
     const bool took = list.take(reader, taken);
-    RunList::set_hold_seam(nullptr, nullptr);
+    RunList::set_pick_seam(nullptr, nullptr);
     EXPECT_EQ(at.m_points, 2);
     ASSERT_TRUE(took);
     EXPECT_EQ(taken.m_session, &higher.session());
@@ -405,6 +406,67 @@ TEST(RunList, ALetGoInsideAPickOwesAUnitForTheChunkBehindIt) {
     give_back(taken);
     list.remove(held.session());
     list.remove(higher.session());
+}
+
+namespace {
+
+/// What the pick seam of the tests below does at an instance's claim, once: it pops the chunk, as
+/// the winner of the race for it would, and leaves `m_then` at the head of the list (a session of
+/// a higher priority with a chunk of its own, which the pick's scan takes next).
+struct AtTheClaim {
+    const StandIn* m_raced = nullptr;
+    const StandIn* m_then = nullptr;
+    anira::engine::Loaded* m_then_model = nullptr;
+    bool m_done = false;
+};
+
+void at_the_claim(void* context, RunList::PickSeamPoint point) {
+    auto& at = *static_cast<AtTheClaim*>(context);
+    if (point != RunList::PickSeamPoint::Claimed || at.m_done) { return; }
+    at.m_done = true;
+    uint64_t head = 0;
+    ChunkRef ref;
+    ASSERT_TRUE(at.m_raced->actor().peek(head, ref));
+    ASSERT_TRUE(at.m_raced->actor().pop(head));
+    ASSERT_TRUE(at.m_then->push(0, 50, at.m_then_model));
+}
+
+}  // namespace
+
+// A pick that loses the race for a chunk gives the instance it claimed back: it owes a unit when
+// it then takes a chunk of another model or of a session whose chunks run one at a time (a chunk
+// of the raced model may start on the instance given back), and nothing when the chunk it takes
+// is of the same model (it runs on that instance).
+TEST(RunList, ALostRaceOwesAUnitOnlyBehindAnotherModelsChunk) {
+    enum class Then : uint8_t { AnotherModel, SameModel, Held };
+    for (const Then then_kind : {Then::AnotherModel, Then::SameModel, Then::Held}) {
+        const bool same_model = then_kind == Then::SameModel;
+        SCOPED_TRACE(static_cast<int>(then_kind));
+        auto raced_model = slots_only(2);
+        auto other_model = slots_only(1);
+        const StandIn raced(80, 1);
+        const StandIn then(90, 1, /*one_at_a_time=*/then_kind == Then::Held);
+        RunList list;
+        const RunList::Reader reader = list.acquire_reader();
+        list.add(raced.session());
+        list.add(then.session());
+        ASSERT_TRUE(raced.push(0, 100, raced_model.get()));
+        anira::engine::Loaded* then_model = other_model.get();
+        if (then_kind == Then::SameModel) { then_model = raced_model.get(); }
+        if (then_kind == Then::Held) { then_model = nullptr; }
+        AtTheClaim at{.m_raced = &raced, .m_then = &then, .m_then_model = then_model};
+        RunList::set_pick_seam(&at_the_claim, &at);
+        Taken taken;
+        const bool took = list.take(reader, taken);
+        RunList::set_pick_seam(nullptr, nullptr);
+        ASSERT_TRUE(took);
+        EXPECT_EQ(taken.m_session, &then.session());
+        EXPECT_EQ(taken.m_owes_unit, !same_model);
+        give_back(taken);
+        EXPECT_EQ(raced_model->free_instances(), 2U);
+        list.remove(raced.session());
+        list.remove(then.session());
+    }
 }
 #endif
 

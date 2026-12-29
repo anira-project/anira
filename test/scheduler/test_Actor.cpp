@@ -127,3 +127,20 @@ TEST(Actor, EveryReferenceIsPoppedOnceUnderSeveralPoppers) {
         return count.load() == 1;
     })) << "a reference lost or taken twice";
 }
+
+// Whether nothing is ahead of the newest reference: true on an empty ring and with one reference,
+// false with two, and true again once the first is popped.
+TEST(Actor, HoldsOneAtMostSaysWhetherAnythingIsAheadOfTheNewest) {
+    Actor actor;
+    actor.prepare(4, 80, true);
+    EXPECT_TRUE(actor.holds_one_at_most());
+    ASSERT_TRUE(actor.push(ChunkRef{.m_entry = 0}));
+    EXPECT_TRUE(actor.holds_one_at_most());
+    ASSERT_TRUE(actor.push(ChunkRef{.m_entry = 1}));
+    EXPECT_FALSE(actor.holds_one_at_most());
+    uint64_t head = 0;
+    ChunkRef ref;
+    ASSERT_TRUE(actor.peek(head, ref));
+    ASSERT_TRUE(actor.pop(head));
+    EXPECT_TRUE(actor.holds_one_at_most());
+}

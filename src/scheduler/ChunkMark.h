@@ -13,7 +13,7 @@
  * anira_handler_add_variant, anira_handler_remove_variant, anira_handler_destroy) asks
  * runs_chunk_of() before it takes the handler's control lock: called on an inference thread
  * inside a chunk of the handler's session, it could wait for that very chunk (a removal of the
- * chunk's variant for its plan slot, a prepare or a destroy for the session's drain, any of them
+ * chunk's variant for its plan slot, a prepare or a destroy for the session's quiesce, any of them
  * behind a control entry of another thread that waits for the chunk), so it is refused instead,
  * whatever it names (#307). The driver thread is not marked here: a driver-thread entry marks
  * the handler itself (DriverEntry, src/capi/hard.cpp), and a chunk it runs inline runs inside

@@ -4075,7 +4075,7 @@ private:
 //   holds, and a prepare or a destroy would tear down what the entry runs on;
 // - on an inference thread while it runs a chunk of a session of the same handler (a
 //   processor's inference hook, an engine's call), where a removal of the chunk's variant would
-//   wait for the chunk's count on its plan slot, a prepare for the session's drain, and any of
+//   wait for the chunk's count on its plan slot, a prepare for the session's quiesce, and any of
 //   them for a control entry of another thread that waits for the chunk (#307).
 void refuse_reentry(const anira_handler& handler, const char* entry) {
     if (inside_driver_entry(handler)) {
@@ -5559,7 +5559,7 @@ void ANIRA_CALL anira_handler_destroy(anira_handler* handler) ANIRA_NOEXCEPT try
     // entry of this handler, or from inside one of its driver-thread entries (a processor's
     // phase or hook, the miss callback), would free the handler under that entry, and one on an
     // inference thread inside a chunk of the handler's session would wait for that chunk in the
-    // session's drain: it does nothing, and says so (the entry has no status to return).
+    // session's quiesce: it does nothing, and says so (the entry has no status to return).
     if (holds_control(*handler)) {
         ANIRA_LOG_ERROR(anira::log_group::k_capi,
                         "anira_handler_destroy: called from inside a callback of a control entry "

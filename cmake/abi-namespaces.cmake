@@ -8,8 +8,8 @@
 # built library and fails on any thl symbol outside thl::anira and on any moodycamel symbol, the
 # templates and inline functions included, so neither name can reach a consumer's link:
 #
-#   Itanium (ELF, Mach-O)   every "3thl" source name is followed by "5anira"; no "10moodycamel"
-#   MSVC (PE)               every "@thl@@" scope is "@anira@thl@@"; no "@moodycamel@@"
+#   Itanium (ELF, Mach-O)   every "3thl" source name is followed by "5anira"; no "moodycamel"
+#   MSVC (PE)               every "@thl@@" scope is "@anira@thl@@"; no "moodycamel@@"
 #
 # It reads every symbol, defined and undefined, the local ones included: a static library's
 # archive members (the prelinked object on ELF), a shared library's full symbol table on ELF and
@@ -155,33 +155,24 @@ list(LENGTH _names _count)
 list(FILTER _names INCLUDE REGEX "thl|moodycamel")
 
 set(_thl 0)
-set(_queue 0)
 set(_foreign "")
 foreach(_name IN LISTS _names)
     if(FORMAT STREQUAL "PE")
         if(_name MATCHES "@anira@thl@@")
             math(EXPR _thl "${_thl} + 1")
         endif()
-        if(_name MATCHES "@anira_moodycamel@@")
-            math(EXPR _queue "${_queue} + 1")
-        endif()
         string(REPLACE "@anira@thl@@" "" _rest "${_name}")
-        string(REPLACE "@anira_moodycamel@@" "" _rest "${_rest}")
-        if(_rest MATCHES "@thl@@" OR _rest MATCHES "@moodycamel@@")
+        if(_rest MATCHES "@thl@@" OR _name MATCHES "moodycamel@@")
             list(APPEND _foreign "${_name}")
         endif()
     else()
         string(REPLACE "3thl5anira" "" _rest "${_name}")
-        string(REPLACE "16anira_moodycamel" "" _rest "${_rest}")
         if(_name MATCHES "3thl5anira")
             math(EXPR _thl "${_thl} + 1")
         endif()
-        if(_name MATCHES "16anira_moodycamel")
-            math(EXPR _queue "${_queue} + 1")
-        endif()
         # A source name of length 3 spelling "thl" (not the tail of a longer length, "13thl…"),
-        # or the queue's own namespace name.
-        if(_rest MATCHES "(^|[^0-9])3thl" OR _rest MATCHES "(^|[^0-9])10moodycamel")
+        # or a name that spells the queue's namespace, its own or anira's renamed copy.
+        if(_rest MATCHES "(^|[^0-9])3thl" OR _name MATCHES "moodycamel")
             list(APPEND _foreign "${_name}")
         endif()
     endif()
@@ -193,12 +184,12 @@ if(_bad GREATER 0)
     string(REPLACE ";" "\n  " _shown "${_shown}")
     message(FATAL_ERROR
         "abi-namespaces: ${_bad} of ${_count} symbols name thl outside thl::anira or name "
-        "moodycamel (anira's copies must be thl::anira and anira_moodycamel):\n  ${_shown}")
+        "moodycamel (anira's copy of tanh-lib must be thl::anira; the queue is gone):\n  ${_shown}")
 endif()
 if(_thl EQUAL 0)
     message(FATAL_ERROR
         "abi-namespaces: none of ${_count} symbols lies in thl::anira; the check read nothing "
         "of tanh-lib (a stripped library, or the wrong file)")
 endif()
-message(STATUS "[abi-namespaces] ${_count} symbols: ${_thl} in thl::anira, ${_queue} in "
-               "anira_moodycamel, none in another thl namespace or in moodycamel — OK")
+message(STATUS "[abi-namespaces] ${_count} symbols: ${_thl} in thl::anira, none in another thl "
+               "namespace or in moodycamel — OK")

@@ -456,6 +456,11 @@ private:
      */
     void run_taken(const Taken& taken, bool looping) noexcept;
 
+    /// A unit the thread owes the run list (a pick's Taken::m_owes_unit, the post behind a
+    /// release or a let-go): added alone when the thread's own next look comes at once
+    /// (`next_look_now`, and not told to stop), posted with a wake of a sleeper otherwise.
+    void owe_unit(bool next_look_now) noexcept;
+
 private:
     RunList& m_run_list;                  ///< The run list whose chunks the thread takes
     RunList::Reader m_reader;             ///< Its reader slot of the list, for this object's life

@@ -635,6 +635,32 @@ TEST(InferenceThreadUnits, AHostsExecuteWakesASleeperForTheChunkBehindIt) {
     list.remove(session.session());
 }
 
+// A host's pick that owes a unit posts it with a wake: it looks no more. Its pick takes a chunk
+// without a model and leaves a head on a model with a free instance behind it (a unit owed, its
+// push's having gone to the pick); the thread asleep in its loop is woken, one system call, and
+// runs it.
+TEST(InferenceThreadUnits, AHostsPickThatOwesAUnitWakesASleeper) {
+    auto model = anira_test::slots_only(1);
+    const anira_test::StandIn session(80, 2);
+    scheduler::RunList list;
+    list.add(session.session());
+    {
+        scheduler::InferenceThread host(list, ANIRA_WAIT_BLOCKING);
+        scheduler::InferenceThread looping(list, ANIRA_WAIT_BLOCKING);
+        ASSERT_TRUE(looping.start());
+        ASSERT_TRUE(eventually([&list] { return list.sleepers() == 1; }));
+        ASSERT_TRUE(session.push(0, 100));
+        ASSERT_TRUE(session.push(1, 200, model.get()));
+        list.add_units(1);
+        const uint32_t wakes = list.wake_calls();
+        EXPECT_TRUE(host.execute()) << "the chunk without a model";
+        EXPECT_EQ(list.wake_calls() - wakes, 1U) << "the owed unit woke nobody";
+        EXPECT_TRUE(eventually(
+            [&session] { return session.session().m_struct_pool[1]->m_completion.done(); }));
+    }
+    list.remove(session.session());
+}
+
 // An object whose own loop runs serves no execute() beside it: its loop is the one user of its
 // reader slot. The call takes nothing and returns false, though a chunk may start.
 TEST(InferenceThreadUnits, ExecuteBesideTheObjectsOwnLoopTakesNothing) {

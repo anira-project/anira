@@ -48,14 +48,14 @@ bool head_may_start(const SessionElement& session, uint64_t& head, ChunkRef& ref
 }
 
 #ifdef ANIRA_TEST_SEAMS
-std::atomic<void (*)(void*, RunList::HoldSeamPoint)> s_hold_seam{nullptr};
-std::atomic<void*> s_hold_context{nullptr};
+std::atomic<void (*)(void*, RunList::PickSeamPoint)> s_pick_seam{nullptr};
+std::atomic<void*> s_pick_context{nullptr};
 
-void hold_seam(RunList::HoldSeamPoint point) noexcept {
-    if (void (*const seam)(void*, RunList::HoldSeamPoint) =
-            s_hold_seam.load(std::memory_order::acquire);
+void pick_seam(RunList::PickSeamPoint point) noexcept {
+    if (void (*const seam)(void*, RunList::PickSeamPoint) =
+            s_pick_seam.load(std::memory_order::acquire);
         seam != nullptr) {
-        seam(s_hold_context.load(std::memory_order::acquire), point);
+        seam(s_pick_context.load(std::memory_order::acquire), point);
     }
 }
 #endif
@@ -90,11 +90,11 @@ void RunList::note_offer_dropped() noexcept {
 #endif
 }
 
-void RunList::set_hold_seam(void (*seam)(void* context, HoldSeamPoint point),
+void RunList::set_pick_seam(void (*seam)(void* context, PickSeamPoint point),
                             void* context) noexcept {
 #ifdef ANIRA_TEST_SEAMS
-    s_hold_context.store(context, std::memory_order::release);
-    s_hold_seam.store(seam, std::memory_order::release);
+    s_pick_context.store(context, std::memory_order::release);
+    s_pick_seam.store(seam, std::memory_order::release);
 #else
     static_cast<void>(seam);
     static_cast<void>(context);
@@ -252,6 +252,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
     const Section section(*this, reader);
     if (!section.open()) {
         out.m_owes_unit = true;
+        out.m_slot_busy = true;
         return false;
     }
     if (section.table() == nullptr) { return false; }
@@ -302,13 +303,13 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             // is the chunk to run (in order), and nobody runs another chunk of it.
             if (!actor.try_hold()) { continue; }
 #ifdef ANIRA_TEST_SEAMS
-            hold_seam(HoldSeamPoint::Held);
+            pick_seam(PickSeamPoint::Held);
 #endif
             if (!actor.peek(chosen_head, chosen_ref)) {
                 // Another holder ran the chunk the scan saw. This let-go owes its look as a
                 // taker's does: a push that found the session held meanwhile posted nothing.
 #ifdef ANIRA_TEST_SEAMS
-                hold_seam(HoldSeamPoint::FoundEmpty);
+                pick_seam(PickSeamPoint::FoundEmpty);
 #endif
                 actor.let_go();
                 owes = owes || !actor.empty();
@@ -316,10 +317,11 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             }
             chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
             static_cast<void>(actor.pop(chosen_head));
+            // A held chunk claims no model: an instance given back after a lost race is owed for.
             out = Taken{.m_session = chosen,
                         .m_entry = chosen_ref.m_entry,
                         .m_held = true,
-                        .m_owes_unit = owes};
+                        .m_owes_unit = owes || released != nullptr};
             return true;
         }
         // A stale offer (its chunk claimed by the driver thread, or its session not running) is
@@ -335,6 +337,9 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             // model busy.
             continue;
         }
+#ifdef ANIRA_TEST_SEAMS
+        if (chosen_ref.m_model != nullptr) { pick_seam(PickSeamPoint::Claimed); }
+#endif
         // In flight before the pop, inside this read section: a release that takes the session
         // out of the list waits for the section, then for the count.
         chosen->m_active_inferences->fetch_add(1, std::memory_order::seq_cst);
@@ -362,6 +367,8 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             // An instance given back inside this pick: its look is the scan below.
             if (chosen_ref.m_model != nullptr) {
                 chosen_ref.m_model->release(instance);
+                // A second lost race on another model: the first one's is owed for now.
+                owes = owes || (released != nullptr && released != chosen_ref.m_model);
                 released = chosen_ref.m_model;
             }
             continue;
