@@ -958,17 +958,16 @@ private:
      *
      * rings_hold_block() over the call's requests, the test process_output() delivers by. A call
      * that requests no Streamed output (requests_stream()) has no block: true once the chunks it
-     * formed are collected (formed_collected()).
+     * formed are collected (nothing_in_flight(): samples come out in order, and nothing is formed
+     * while a call waits), and at once when it formed none.
      *
      * @param outputs The call's output tensors
      * @param formed The chunks this call formed
      */
     bool block_deliverable(const anira_tensor* outputs, size_t formed) const;
 
-    /// Whether the `formed` chunks the running call formed are collected: nothing is in flight any
-    /// more (samples come out in order, and nothing is formed while a call waits), or it formed
-    /// none.
-    bool formed_collected(size_t formed) const noexcept;
+    /// Whether no chunk of the stream is in flight: every chunk submitted is collected.
+    bool nothing_in_flight() const noexcept;
 
     /// Whether output `slot` is a block the call delivers: a Streamed slot, requested, in its
     /// ring dtype (process_output() zero-fills one in another dtype and delivers nothing of it).
