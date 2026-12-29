@@ -125,6 +125,32 @@ def _patch_sphinx_js_drop_exported_from():
 _patch_sphinx_js_drop_exported_from()
 
 
+def _typedoc_data() -> object | None:
+    """The TypeDoc JSON the typedoc-json target writes, or None where it is missing or unreadable.
+
+    The sphinx-js patches below read it beside sphinx-js's own IR; without it they leave
+    sphinx-js's rendering as it is.
+    """
+    import json
+    from pathlib import Path
+
+    typedoc_json = Path('@CMAKE_CURRENT_BINARY_DIR@/typedoc/typedoc.json')
+    try:
+        return json.loads(typedoc_json.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _member_path(obj: object) -> list[str]:
+    """The segments of a sphinx-js IR object's path without their separators.
+
+    A method's path ends in its class's name and its own (``['ContractHandle', 'async']``).
+    """
+    path = getattr(obj, 'path', None)
+    segments = list(getattr(path, 'segments', None) or [])
+    return [s.rstrip('.#') for s in segments if s.rstrip('.#')]
+
+
 def _patch_sphinx_js_render_overloads():
     """Render TypeScript overload signatures in the docs.
 
@@ -140,16 +166,8 @@ def _patch_sphinx_js_render_overloads():
     ``:type X:`` / ``:returns:`` field list, so every overload shows its own
     Arguments / Returns sections in the rendered HTML.
     """
-    import json
-    from pathlib import Path
-
-    typedoc_json = Path('@CMAKE_CURRENT_BINARY_DIR@/typedoc/typedoc.json')
-    if not typedoc_json.exists():
-        return
-
-    try:
-        data = json.loads(typedoc_json.read_text())
-    except Exception:
+    data = _typedoc_data()
+    if data is None:
         return
 
     # ---- Type rendering helpers ----
@@ -309,9 +327,7 @@ def _patch_sphinx_js_render_overloads():
         if not isinstance(obj, Function):
             return result
 
-        path = getattr(obj, 'path', None)
-        segments = list(getattr(path, 'segments', None) or [])
-        clean = [s.rstrip('.#') for s in segments if s.rstrip('.#')]
+        clean = _member_path(obj)
         candidates = []
         if len(clean) >= 2:
             candidates.append(f'{clean[-2]}.{clean[-1]}')
@@ -337,33 +353,26 @@ def _patch_sphinx_js_render_overloads():
 _patch_sphinx_js_render_overloads()
 
 
-def _patch_sphinx_js_static_instance_twins():
+def _patch_sphinx_js_no_index_instance_twins():
     """Index only the static member where a class has a static and an instance member of one name.
 
     The JavaScript domain names an object by its dotted path alone, so a static member and an
     instance member of one name (``ContractHandle.async(anira, options)``, which builds an Async
     contract, and a handle's ``async()``, which reads it back) both register
     ``ContractHandle.async``, and the second is a duplicate description. The instance member
-    renders with ``:no-index:``: both stay on the class's page, and the name's cross-reference
-    target is the static member.
+    renders with ``:no-index:``, its overload blocks too: both stay on the class's page, and the
+    name's cross-reference target is the static member. Methods only: no class pairs a static
+    method with an instance property of one name.
     """
-    import json
-    from pathlib import Path
-
-    typedoc_json = Path('@CMAKE_CURRENT_BINARY_DIR@/typedoc/typedoc.json')
-    if not typedoc_json.exists():
-        return
-
-    try:
-        data = json.loads(typedoc_json.read_text())
-    except Exception:
+    data = _typedoc_data()
+    if data is None:
         return
 
     # "ClassName.memberName" for every name a class carries both as a static and as an instance
     # member.
     twins: set[str] = set()
 
-    def walk(node):
+    def walk(node: object) -> None:
         if isinstance(node, list):
             for child in node:
                 walk(child)
@@ -389,29 +398,27 @@ def _patch_sphinx_js_static_instance_twins():
 
     _orig_rst = renderers.JsRenderer.rst
 
-    def rst(self, partial_path, obj, use_short_name=False):
+    def rst(self: object, partial_path: list[str], obj: object, use_short_name: bool = False) -> str:
         result = _orig_rst(self, partial_path, obj, use_short_name)
         if not isinstance(obj, Function) or obj.is_static:
             return result
 
-        path = getattr(obj, 'path', None)
-        segments = list(getattr(path, 'segments', None) or [])
-        clean = [s.rstrip('.#') for s in segments if s.rstrip('.#')]
+        clean = _member_path(obj)
         if len(clean) < 2 or f'{clean[-2]}.{clean[-1]}' not in twins:
             return result
 
-        # The option goes right below the first directive line; the overload blocks the patch
-        # above appends after it carry their own directive lines.
-        lines = result.split('\n')
-        for i, line in enumerate(lines):
+        # The option goes right below each directive line: the member's own and those of the
+        # overload blocks the patch above appends.
+        lines: list[str] = []
+        for line in result.split('\n'):
+            lines.append(line)
             if line.startswith('.. js:function::'):
-                lines.insert(i + 1, '   :no-index:')
-                break
+                lines.append('   :no-index:')
         return '\n'.join(lines)
 
     renderers.JsRenderer.rst = rst
 
-_patch_sphinx_js_static_instance_twins()
+_patch_sphinx_js_no_index_instance_twins()
 
 
 templates_path = ['@SPHINX_SOURCE_DIR@/_templates']
@@ -422,7 +429,7 @@ exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store', 'venv']
 # does, at ``##`` or ``###``, and its sections land under the including page's section, which is
 # the nesting the pages want; MyST's check that a document's headings start at H1 does not fit a
 # piece. The check has one type for that and for a skipped heading level, so the suppression also
-# mutes a skipped level in README.md and CHANGELOG.md, the only Markdown the docs read.
+# mutes a skipped level in every Markdown source the docs read (README.md and CHANGELOG.md today).
 suppress_warnings = ['myst.header']
 
 # -- Options for HTML output -------------------------------------------------
