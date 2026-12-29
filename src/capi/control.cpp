@@ -286,7 +286,11 @@ void unprepare(anira_handler& handler) noexcept {
     // An Async session: its release ends the queued jobs CANCELLED and waits for the running
     // ones; the tickets of its table are gone with it, and the next table's generations start
     // past every one it handed out.
-    if (handler.m_jobs != nullptr) { handler.m_next_ticket_generation = handler.m_jobs->release(); }
+    if (handler.m_jobs != nullptr) {
+        if (const std::optional<uint16_t> next = handler.m_jobs->release()) {
+            handler.m_next_ticket_generation = *next;
+        }
+    }
     handler.m_jobs.reset();
     handler.m_async.store(false, std::memory_order_relaxed);
     handler.m_pp.reset();
@@ -3825,6 +3829,18 @@ anira::scheduler::JobForm job_form(const anira_model_config& model,
                 if (slot.m_time_axis.has_value()) {
                     slot.m_storage_dims[*slot.m_time_axis] = slot.m_window_max;
                 }
+                // The chunk holds the slot at its effective maximum: a size past the address
+                // space (a window_max of that order) is refused before anything allocates.
+                if (!anira::scheduler::job_tensor::bytes_of(slot.m_storage_dims, slot.m_dtype)
+                         .has_value()) {
+                    throw StatusError(
+                        ANIRA_ERROR_CONFIG,
+                        "contract: window_max " + std::to_string(contract.m_window_max) +
+                            " makes " + job_slot_text(is_input, i, spec) +
+                            " larger than this address space holds at its effective "
+                            "maximum window " +
+                            std::to_string(slot.m_window_max) + ": set a smaller window_max");
+                }
             }
         }
         return slots;
@@ -3884,11 +3900,15 @@ void check_async_contract(const anira_model_config& model,
 // (D3: anira holds nothing of the job's size; ANIRA_ERROR_CONFIG naming window_max), and a
 // data-dependent output whose engine side has another rank or order than its spec (a layout:
 // the destination's description is the spec's, ANIRA_ERROR_NOT_SUPPORTED naming the plan).
+// Last, a Buffer input that no job can stage keeps no storage in the chunks (the spec's "a slot
+// bound in place gets no chunk storage"): under the edge cost ANIRA_EDGE_ZERO_COPY, where every
+// plan binds it in place and no processor's before_inference stages it.
 void bind_job_plans(const anira_handler& handler,
                     anira::SessionElement& session,
-                    const anira::scheduler::JobForm& form) {
+                    anira::scheduler::JobForm& form) {
     const anira_model_config& model =
         handler.m_pipeline.m_variants[handler.m_pipeline.first_variant()];
+    std::vector<uint8_t> every_plan_binds(form.m_inputs.size(), 1);
     for (size_t index = 0; index < session.m_plans.size(); ++index) {
         anira::SessionElement::PlanSlot* plan = session.m_plans[index].get();
         if (plan == nullptr || plan->m_loaded == nullptr) { continue; }
@@ -3940,6 +3960,15 @@ void bind_job_plans(const anira_handler& handler,
         };
         plan->m_in_place_inputs = side(true);
         plan->m_in_place_outputs = side(false);
+        for (size_t i = 0; i < every_plan_binds.size(); ++i) {
+            every_plan_binds[i] = every_plan_binds[i] != 0 && plan->m_in_place_inputs[i] != 0;
+        }
+    }
+    if (form.m_edge_cost != ANIRA_EDGE_ZERO_COPY || form.m_stage_inputs) { return; }
+    for (size_t i = 0; i < form.m_inputs.size(); ++i) {
+        if (form.m_inputs[i].m_role == ANIRA_ROLE_BUFFER && every_plan_binds[i] != 0) {
+            form.m_inputs[i].m_storage_dims.clear();
+        }
     }
 }
 

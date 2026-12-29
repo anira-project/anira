@@ -735,8 +735,9 @@ public:
      * may, one unit and the wake of one thread asleep on the run list (one system call while one
      * sleeps, outside RealtimeSanitizer's scope for that call alone). No allocation, no lock.
      *
-     * @return Whether the ring took the job (it holds a reference per ticket, so a refusal is
-     * anira's own bug)
+     * @return Whether the ring took the job: a refusal means a position a pop preempted between
+     * its two steps holds back (the ring is twice the ticket table, so this is rare), and the
+     * submit takes the job back and answers ANIRA_ERROR_CAPACITY (scheduler::JobTable::unpublish)
      */
     static bool push_job(SessionElement& session,
                          const scheduler::ChunkRef& ref) noexcept ANIRA_NONBLOCKING;

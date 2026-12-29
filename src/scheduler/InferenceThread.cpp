@@ -576,32 +576,48 @@ void InferenceThread::owe_unit(bool next_look_now) noexcept {
     notify_work();
 }
 
+namespace {
+
+/// An inference in flight on this thread (InferenceThread::get_num_in_flight): from the pick of its
+/// chunk to the thread's last touch of it. Declared first in a taker, so it ends last.
+class InFlight {
+public:
+    InFlight() noexcept { s_num_in_flight.fetch_add(1, std::memory_order::acq_rel); }
+    ~InFlight() { s_num_in_flight.fetch_sub(1, std::memory_order::acq_rel); }
+    InFlight(const InFlight&) = delete;
+    InFlight& operator=(const InFlight&) = delete;
+    InFlight(InFlight&&) = delete;
+    InFlight& operator=(InFlight&&) = delete;
+};
+
+/// What an engine call's claim loop asks: whether `thread` was told to stop.
+engine::StopSignal stop_signal_of(const InferenceThread* thread) noexcept {
+    return engine::StopSignal{
+        .m_stopping =
+            [](const void* context) noexcept {
+                return static_cast<const InferenceThread*>(context)->should_exit();
+            },
+        .m_context = thread};
+}
+
+/// The executor the pick chose for a taken chunk: the instance it claimed, the session's own
+/// (its chunks run one at a time, or a session without a Hard stream's one chunk), or the engine
+/// room's claim loop on the shared slots.
+uint32_t executor_of(const Taken& taken, const SessionElement& session) noexcept {
+    if (taken.m_model != nullptr) { return taken.m_instance; }
+    return session.inference_threads_run_own_executor() ? Core::k_own : Core::k_unclaimed;
+}
+
+}  // namespace
+
 void InferenceThread::run_job(const Taken& taken, bool looping) noexcept {
-    s_num_in_flight.fetch_add(1, std::memory_order::acq_rel);
-    struct InFlight {
-        InFlight() = default;
-        ~InFlight() { s_num_in_flight.fetch_sub(1, std::memory_order::acq_rel); }
-        InFlight(const InFlight&) = delete;
-        InFlight& operator=(const InFlight&) = delete;
-        InFlight(InFlight&&) = delete;
-        InFlight& operator=(InFlight&&) = delete;
-    } const in_flight;
+    const InFlight in_flight;
     // The session lives while its in-flight count holds this job (the pick took it).
     SessionElement& session = *taken.m_session;
     std::atomic<int>& active = *session.m_active_inferences;
     SessionElement::ThreadSafeStruct& chunk = *session.m_struct_pool[taken.m_entry];
-    const engine::StopSignal stop{
-        .m_stopping =
-            [](const void* thread) noexcept {
-                return static_cast<const InferenceThread*>(thread)->should_exit();
-            },
-        .m_context = this};
-    uint32_t executor = Core::k_unclaimed;
-    if (taken.m_model != nullptr) {
-        executor = taken.m_instance;
-    } else if (session.inference_threads_run_own_executor()) {
-        executor = Core::k_own;
-    }
+    const engine::StopSignal stop = stop_signal_of(this);
+    const uint32_t executor = executor_of(taken, session);
     SessionElement::PlanSlot* counted = nullptr;
     {
         // This thread runs a chunk of the session from here: a control entry of the session's
@@ -648,15 +664,7 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
     }
     // In flight from the pick until this thread is done with the chunk (declared first: it ends
     // last).
-    s_num_in_flight.fetch_add(1, std::memory_order::acq_rel);
-    struct InFlight {
-        InFlight() = default;
-        ~InFlight() { s_num_in_flight.fetch_sub(1, std::memory_order::acq_rel); }
-        InFlight(const InFlight&) = delete;
-        InFlight& operator=(const InFlight&) = delete;
-        InFlight(InFlight&&) = delete;
-        InFlight& operator=(InFlight&&) = delete;
-    } const in_flight;
+    const InFlight in_flight;
     // The session lives while its in-flight count holds this chunk (the pick took it): the count
     // goes back last, below, and nothing of the session is touched behind it (its release waits
     // for the count and frees it on the control thread).
@@ -666,12 +674,7 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
         session.m_struct_pool[taken.m_entry];
     SessionElement::ThreadSafeStruct& chunk = *chunk_ptr;
     // What the engine call's claim loop asks: whether this thread was told to stop.
-    const engine::StopSignal stop{
-        .m_stopping =
-            [](const void* thread) noexcept {
-                return static_cast<const InferenceThread*>(thread)->should_exit();
-            },
-        .m_context = this};
+    const engine::StopSignal stop = stop_signal_of(this);
     // Whether the struct's done signal was published: exactly once, on every path.
     bool signalled = false;
     // Whether an offer's chunk ran here (RunList::num_offers_served); every other offer taken
@@ -709,16 +712,8 @@ void InferenceThread::run_taken(const Taken& taken, bool looping) noexcept {
             session.complete_with_zeros(chunk_ptr);
         } else if (stale || session.m_initialized.load(std::memory_order::seq_cst)) {
             if (!stale) {
-                // The executor the pick chose: the instance it claimed, the session's own
-                // (its chunks run one at a time, or a session without a Hard stream's one
-                // chunk), or the engine room's claim loop on the shared slots.
-                uint32_t executor = Core::k_unclaimed;
-                if (taken.m_model != nullptr) {
-                    executor = taken.m_instance;
-                } else if (session.inference_threads_run_own_executor()) {
-                    executor = Core::k_own;
-                }
-                Core::run_inference(session, chunk, slot, executor, stop);
+                // The executor the pick chose (executor_of).
+                Core::run_inference(session, chunk, slot, executor_of(taken, session), stop);
                 served = taken.m_offer;
             }
             // The done signal: DONE in the chunk's completion word, and the semaphore's

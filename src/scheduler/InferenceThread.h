@@ -463,10 +463,14 @@ private:
      * Inside the session's chunk mark (ChunkMark), the job runs on the chunk the pick claimed for
      * it (scheduler::JobTable::run: the job's tensors bound or staged, the inference, the outputs,
      * the job's end), on the instance the pick claimed, the session's own executor (its jobs run
-     * one at a time) or the claim loop. Behind the job's end, the chunk goes back to the session's
-     * pool and the instance to its model, then one look at the list (release-then-look,
-     * RunList::any_startable), then the session's hold (a unit when its ring is not empty), and
-     * last the session's in-flight count. No struct's done signal: nobody collects a job's chunk.
+     * one at a time) or the claim loop. Behind the job's end, each release is followed by its look
+     * (release-then-look, RunList::any_startable): the chunk back to the session's pool, a look,
+     * and the session's hold (both concern this session's next job: one unit between them, also
+     * when its ring is not empty); then the instance back to its model and a look (another
+     * handler's job may start on it: a unit of its own, posted with a wake when it is the second).
+     * Then the job's count on its plan slot (behind the instance, which the slot keeps loaded),
+     * and last the session's in-flight count. No struct's done signal: nobody collects a job's
+     * chunk.
      */
     void run_job(const Taken& taken, bool looping) noexcept;
 

@@ -83,6 +83,11 @@ bool conforms(const anira_tensor& tensor, size_t alignment) noexcept ANIRA_NONBL
 /// The first element of a host tensor that is not planar: its memory plus byte_offset.
 void* first_element(const anira_tensor& tensor) noexcept ANIRA_NONBLOCKING;
 
+/// The bytes of a packed tensor of these extents (a negative one counts 0) and dtype; nothing when
+/// the count does not fit in size_t (a window_max of the address space's size or more).
+std::optional<size_t> bytes_of(const std::vector<int64_t>& extents,
+                               anira_dtype dtype) noexcept ANIRA_NONBLOCKING;
+
 /// Copies the box `extents` (one extent per axis of the two tensors' rank, at most each one's
 /// shape) from `from` to `to`, both host tensors of one dtype described in any of the three ways
 /// (packed, strided, planar), element by element where the strides differ. No allocation.

@@ -540,7 +540,8 @@ TEST(AbiJobs, TheEntriesOfTheOtherContractAreRefused) {
     EXPECT_EQ(anira_handler_process(handler.get(), &io, 0, &io, 0, nullptr),
               ANIRA_ERROR_WRONG_CONTRACT);
     EXPECT_EQ(anira_handler_rt_error(handler.get()), ANIRA_ERROR_WRONG_CONTRACT);
-    anira_handler_reset(handler.get());  // a no-op on an Async handler
+    anira_handler_reset(handler.get());  // no stream to reset: it re-arms the latch alone
+    EXPECT_EQ(anira_handler_rt_error(handler.get()), ANIRA_OK);
 
     Handler hard(context, anira_test::mono_stream_model());
     ASSERT_EQ(hard.prepare(anira_test::explicit_contract()), ANIRA_OK) << hard.m_err.message;
@@ -995,6 +996,11 @@ TEST(AbiJobs, UnderTheEdgeCostZeroCopyAStagedTensorIsRefused) {
     async.edge_cost = ANIRA_EDGE_ZERO_COPY;
     const IdentityHandler handler(context, ContractHandle(async));
     ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    // A Buffer input every plan binds in place can never be staged under the cost: its chunks keep
+    // no storage of it (an output keeps its: a discarded one lands there).
+    const anira::scheduler::JobForm& form = handler.get()->m_jobs->session().jobs().form();
+    EXPECT_FALSE(form.m_inputs[0].has_storage());
+    EXPECT_TRUE(form.m_outputs[0].has_storage());
     AlignedFloats in(64);
     AlignedFloats out(64);
     anira_status status = ANIRA_OK;
@@ -1004,7 +1010,7 @@ TEST(AbiJobs, UnderTheEdgeCostZeroCopyAStagedTensorIsRefused) {
     EXPECT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
     EXPECT_EQ(submit_row(handler.get(), row(in.data() + 1, 32), row(out.data(), 32), &status),
               ANIRA_TICKET_INVALID);
-    EXPECT_EQ(status, ANIRA_ERROR_CONFIG);
+    EXPECT_EQ(status, ANIRA_ERROR_CONFIG) << "a misaligned input would be staged";
 }
 
 // ============================================================================================
@@ -1784,6 +1790,154 @@ TEST(AbiJobs, ATicketOfAnEarlierPrepareIsStale) {
         EXPECT_EQ(anira_handler_ticket_close(handler.get(), kept), ANIRA_ERROR_TICKET_STALE);
         ASSERT_EQ(anira_handler_ticket_close(handler.get(), next), ANIRA_OK);
     }
+}
+
+// ============================================================================================
+// The reviews' round 2: refusals that leave no table, the ring's back-pressure, the plan
+// ============================================================================================
+
+// A prepare that refuses after it made the session, before the session had its table (a
+// processor's before_inference under an unbounded window), answers the refusal and leaves the
+// handler unprepared; the next prepare runs. A chunk's storage past the address space (a large
+// window_max) is refused at prepare, and a tensor of anira's past it at its allocation.
+TEST(AbiJobs, RefusalsAroundTheTableAnswerTheirStatus) {
+    const Context context;
+    {
+        anira_processor_desc processor = ANIRA_PROCESSOR_DESC_INIT;
+        processor.before_inference = quiet_hook;
+        const std::array<anira_processor_desc, 1> processors{processor};
+        ModelConfig model = custom_model();
+        model.input(buffer_tensor("in", k_window_max, /*window=*/false));
+        model.output(buffer_tensor("out", k_window_max, /*window=*/false));
+        IdentityHandler handler(context, async_contract(), std::move(model), processors);
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("before_inference"),
+                  std::string::npos)
+            << handler.m_handler.m_err.message;
+        EXPECT_EQ(handler.get()->m_jobs, nullptr);
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(handler.m_handler.prepare(async_contract(0, 0, 50, 1024), &err), ANIRA_OK)
+            << err.message;
+    }
+    {
+        ModelConfig model = custom_model();
+        TensorSpec wide("in", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        wide.axis(0, ANIRA_AXIS_ANY, 1024).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        model.input(wide);
+        TensorSpec out("out", ANIRA_DTYPE_F32, ANIRA_ROLE_BUFFER);
+        out.axis(0, ANIRA_AXIS_ANY, 1024).axis(1, ANIRA_AXIS_TIME, ANIRA_DYNAMIC);
+        model.output(out);
+        const IdentityHandler handler(context,
+                                      async_contract(0, 0, 50, int64_t{1} << 52),
+                                      std::move(model));
+        EXPECT_EQ(handler.m_status, ANIRA_ERROR_CONFIG);
+        EXPECT_NE(std::string(handler.m_handler.m_err.message).find("window_max"),
+                  std::string::npos)
+            << handler.m_handler.m_err.message;
+    }
+    {
+        ModelConfig model = custom_model();
+        model.input(buffer_tensor("in", k_window_max, /*window=*/false));
+        model.output(buffer_tensor("out", k_window_max, /*window=*/false));
+        const IdentityHandler handler(context, async_contract(), std::move(model));
+        ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+        const std::array<int64_t, 2> huge{1, int64_t{1} << 62};
+        anira_tensor tensor{};
+        anira_error err = ANIRA_ERROR_INIT;
+        EXPECT_EQ(anira_handler_allocate_input(handler.get(),
+                                               0,
+                                               ANIRA_DOMAIN_HOST,
+                                               2,
+                                               huge.data(),
+                                               &tensor,
+                                               &err),
+                  ANIRA_ERROR_OUT_OF_MEMORY)
+            << err.message;
+    }
+}
+
+// The session's ring holds twice max_tickets. A push that finds no free position (a pop
+// preempted between its two steps holds one back) takes the job back: the submit answers
+// ANIRA_ERROR_CAPACITY, counted refused, and the ticket's slot is free again. The ring is filled
+// by hand here, on a context whose threads never pop it.
+TEST(AbiJobs, APushWithoutAFreePositionAnswersCapacity) {
+    const Context context(0);
+    const IdentityHandler handler(context, async_contract(1, 2));
+    ASSERT_EQ(handler.m_status, ANIRA_OK) << handler.m_handler.m_err.message;
+    anira::scheduler::Actor& ring = handler.get()->m_jobs->session().m_actor;
+    EXPECT_EQ(ring.capacity(), 4U);
+    // References to no job (generation 0 is never a ticket's): a quiesce passes them over.
+    for (uint32_t i = 0; i < 4; ++i) {
+        ASSERT_TRUE(ring.push_shared(
+            anira::scheduler::ChunkRef{.m_entry = 0,
+                                       .m_offer = anira::scheduler::ChunkRef::k_job,
+                                       .m_deadline_ns = INT64_MAX}));
+    }
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    anira_status status = ANIRA_OK;
+    EXPECT_EQ(submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16), &status),
+              ANIRA_TICKET_INVALID);
+    EXPECT_EQ(status, ANIRA_ERROR_CAPACITY);
+    const anira_job_counts counts = counts_of(handler.get());
+    EXPECT_EQ(counts.submitted, 0U);
+    EXPECT_EQ(counts.refused, 1U);
+    EXPECT_EQ(counts.open, 0U);
+    EXPECT_EQ(counts.pending, 0U);
+    EXPECT_EQ(anira_handler_rt_error(handler.get()), ANIRA_OK) << "back-pressure, not recorded";
+}
+
+// A deadline past the clock's range (about 292 years) orders as none on the run list; the ticket
+// keeps it.
+TEST(AbiJobs, ADeadlinePastTheClocksRangeOrdersAsNone) {
+    const Context context;
+    IdentityHandler handler(context, async_contract(1));
+    ASSERT_EQ(handler.m_status, ANIRA_OK);
+    EnteringGate& engine = handler.m_rig.m_engine;
+    engine.m_open.store(false);
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    AlignedFloats later(16);
+    const anira_ticket running = submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
+    ASSERT_TRUE(engine.wait_entered(1));
+    const anira_ticket queued = submit_row(handler.get(),
+                                           row(in.data(), 16),
+                                           row(later.data(), 16),
+                                           nullptr,
+                                           nullptr,
+                                           1e13);
+    ASSERT_NE(queued, ANIRA_TICKET_INVALID);
+    uint64_t head = 0;
+    anira::scheduler::ChunkRef ref;
+    ASSERT_TRUE(handler.get()->m_jobs->session().m_actor.peek(head, ref));
+    EXPECT_EQ(ref.m_deadline_ns, INT64_MAX);
+    EXPECT_EQ(info_of(handler.get(), queued).deadline_ms, 1e13);
+    engine.m_open.store(true);
+    EXPECT_EQ(wait_ended(handler.get(), running), ANIRA_TICKET_DONE);
+    EXPECT_EQ(wait_ended(handler.get(), queued), ANIRA_TICKET_DONE);
+}
+
+// The selection entries work on an Async handler: its plan is the one a job is stamped with
+// (anira_ticket_info.plan); an index out of range and a backend without a plan are refused, the
+// selection unchanged.
+TEST(AbiJobs, TheSelectionPicksTheJobsPlan) {
+    const Context context;
+    const IdentityHandler handler(context, async_contract());
+    ASSERT_EQ(handler.m_status, ANIRA_OK);
+    EXPECT_EQ(anira_handler_get_plan(handler.get()), 0U);
+    EXPECT_EQ(anira_handler_set_plan(handler.get(), 0), ANIRA_OK);
+    EXPECT_EQ(anira_handler_set_plan(handler.get(), 5), ANIRA_ERROR_CONFIG);
+    const anira_backend_id elsewhere{.struct_size = sizeof(anira_backend_id),
+                                     .engine = ANIRA_ENGINE_ONNXRUNTIME,
+                                     .provider = ANIRA_PROVIDER_NONE,
+                                     .engine_id = nullptr};
+    EXPECT_EQ(anira_handler_set_backend(handler.get(), &elsewhere), ANIRA_ERROR_NOT_FOUND);
+    EXPECT_EQ(anira_handler_get_plan(handler.get()), 0U);
+    AlignedFloats in(16);
+    AlignedFloats out(16);
+    const anira_ticket ticket = submit_row(handler.get(), row(in.data(), 16), row(out.data(), 16));
+    ASSERT_EQ(wait_ended(handler.get(), ticket), ANIRA_TICKET_DONE);
+    EXPECT_EQ(info_of(handler.get(), ticket).plan, 0U);
 }
 
 // ============================================================================================

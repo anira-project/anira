@@ -143,8 +143,9 @@ public:
 
     /// Releases the session once (Core::release_session: off the run list, the queued jobs
     /// ended CANCELLED, the running ones waited for); the generation the handler's next table
-    /// starts at (scheduler::JobTable::first_generation_after). Control thread.
-    uint16_t release() noexcept;
+    /// starts at (scheduler::JobTable::first_generation_after), nothing for a session without a
+    /// table (a prepare refused before it installed one). Control thread.
+    std::optional<uint16_t> release() noexcept;
 
 private:
     std::shared_ptr<anira::SessionElement> m_session;

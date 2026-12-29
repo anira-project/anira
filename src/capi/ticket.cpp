@@ -49,13 +49,15 @@ JobSession::~JobSession() {
     static_cast<void>(release());
 }
 
-uint16_t JobSession::release() noexcept {
+std::optional<uint16_t> JobSession::release() noexcept {
     if (!m_released) {
         // Off the run list, the queued jobs ended CANCELLED, the running ones waited for, the
         // prepared handles given back, the loaded models released.
         Core::release_session(m_session);
         m_released = true;
     }
+    // A session a refused prepare dropped before its table was installed handed out nothing.
+    if (!m_session->has_jobs()) { return std::nullopt; }
     return m_session->jobs().first_generation_after();
 }
 
@@ -477,16 +479,6 @@ anira_status bind_side(anira_handler& handler,
             bindings[i] = JobBinding::InPlace;
             continue;
         }
-        if (!slot.has_storage()) {
-            return refuse(
-                handler,
-                ANIRA_ERROR_CONFIG,
-                input,
-                i,
-                "the tensor would be staged (strided, misaligned or planar), and under an "
-                "unbounded effective window (contract window_max) anira stages nothing "
-                "of a job's size");
-        }
         if (form.m_edge_cost == ANIRA_EDGE_ZERO_COPY) {
             return refuse(handler,
                           ANIRA_ERROR_CONFIG,
@@ -499,6 +491,16 @@ anira_status bind_side(anira_handler& handler,
                                     "padded), and the contract's edge cost is ANIRA_EDGE_ZERO_COPY"
                                   : "the plan copies the slot, and the contract's edge cost is "
                                     "ANIRA_EDGE_ZERO_COPY");
+        }
+        if (!slot.has_storage()) {
+            return refuse(
+                handler,
+                ANIRA_ERROR_CONFIG,
+                input,
+                i,
+                "the tensor would be staged (strided, misaligned or planar), and under an "
+                "unbounded effective window (contract window_max) anira stages nothing "
+                "of a job's size");
         }
         bindings[i] = JobBinding::Staged;
     }
@@ -736,13 +738,19 @@ anira_status ANIRA_CALL anira_handler_ticket_info(const anira_handler* handler,
                                          : static_cast<uint32_t>(ANIRA_TICKET_PENDING);
         info.plan = record.m_plan_index.load(std::memory_order::relaxed);
         info.chunks = 1;
-        info.chunks_done = record.m_chunks_done.load(std::memory_order::relaxed);
+        info.chunks_done =
+            ended(open.m_word) ? record.m_chunks_done.load(std::memory_order::relaxed) : 0U;
         info.chunks_in_order = info.chunks_done;
         info.input_copies = record.m_input_copies.load(std::memory_order::relaxed);
         info.output_copies = record.m_output_copies.load(std::memory_order::relaxed);
+        // The times by the state the first look read: a time written ahead of the state's change
+        // (the end's, the start's) is not reported before it.
+        const uint32_t state = JobTable::state_of(open.m_word);
         info.submit_ms = record.m_submit_ms.load(std::memory_order::relaxed);
-        info.start_ms = record.m_start_ms.load(std::memory_order::relaxed);
-        info.end_ms = record.m_end_ms.load(std::memory_order::relaxed);
+        info.start_ms = state == static_cast<uint32_t>(JobState::Queued)
+                            ? -1.0
+                            : record.m_start_ms.load(std::memory_order::relaxed);
+        info.end_ms = ended(open.m_word) ? record.m_end_ms.load(std::memory_order::relaxed) : -1.0;
         info.deadline_ms = record.m_deadline_ms.load(std::memory_order::relaxed);
         std::atomic_thread_fence(std::memory_order::acquire);
         const uint32_t again = record.m_word.load(std::memory_order::relaxed);
@@ -1047,15 +1055,19 @@ anira_status allocate_tensor(anira_handler* handler,
             dims[axis] = shape[axis];
         }
     }
-    size_t elements = 1;
-    for (const int64_t extent : dims) { elements *= static_cast<size_t>(extent); }
+    const std::optional<size_t> bytes = anira::scheduler::job_tensor::bytes_of(dims, spec.m_dtype);
+    ANIRA_CAPI_REQUIRE_AT(entry,
+                          bytes.has_value(),
+                          err,
+                          ANIRA_ERROR_OUT_OF_MEMORY,
+                          "the tensor's bytes do not fit in this address space");
     // The largest boundary any plan's engine binds a buffer on.
     size_t alignment = anira::engine::Loaded::k_default_buffer_alignment;
     for (const std::shared_ptr<anira::SessionElement::PlanSlot>& plan : jobs.m_session->m_plans) {
         if (plan != nullptr) { alignment = std::max(alignment, plan->m_buffer_alignment); }
     }
-    const size_t bytes = elements * anira::tensor_run::dtype_size(spec.m_dtype);
-    auto block = std::make_unique<anira::ChunkBlock>(anira::host_chunk_storage(), bytes, alignment);
+    auto block =
+        std::make_unique<anira::ChunkBlock>(anira::host_chunk_storage(), *bytes, alignment);
     *out = anira_tensor{};
     anira_tensor_init_host(out,
                            block->data(),

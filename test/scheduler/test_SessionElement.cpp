@@ -7,6 +7,7 @@
 
 #include "capi/context.h"  // IWYU pragma: keep (the complete anira_context of m_config)
 #include "capi/handler.h"
+#include "capi/port.h"
 #include "capi/validate.h"
 #include "engines/Adapter.h"
 #include "engines/Adapters.h"
@@ -18,6 +19,7 @@
 #include "scheduler/Core.h"
 #include "scheduler/HardStream.h"
 #include "scheduler/InferenceThread.h"
+#include "scheduler/JobTable.h"
 #include "scheduler/RunList.h"
 #include "scheduler/SessionElement.h"
 
@@ -25,6 +27,7 @@
 #include <sanitizer/lsan_interface.h>
 #endif
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
 #include <atomic>
@@ -1040,6 +1043,68 @@ TEST(SessionWithoutHardStream, IsBuiltAndPreparedWithoutAHardContract) {
 
     Core::release_session(session);
     EXPECT_EQ(Core::get_num_sessions(), 1);
+}
+
+// An Async session (#341): install_jobs gives it its job table and prepare() builds the table's
+// parallel chunks, every one free; a claim takes a free chunk within the count and a release gives
+// it back; a chunk stamped with a slot its job already counts on copies the plan's facts and takes
+// no count of its own.
+TEST(SessionWithJobs, ItsPoolIsTheTablesParallelChunks) {
+    capi::Ports inputs{0};
+    capi::Ports outputs{0};
+    capi::ProcessorRunner runner{nullptr, inputs, outputs};
+    const capi::Derived derived;
+    auto session = std::make_shared<SessionElement>(0,
+                                                    nullptr,
+                                                    runner,
+                                                    std::vector<size_t>{},
+                                                    derived,
+                                                    nullptr,
+                                                    1);
+    EXPECT_FALSE(session->has_jobs());
+    session->install_jobs(std::make_unique<scheduler::JobTable>(scheduler::JobForm{}, 3, 4, 1));
+    ASSERT_TRUE(session->has_jobs());
+    EXPECT_EQ(session->jobs().parallel(), 3U);
+    EXPECT_EQ(session->jobs().max_tickets(), 4U);
+    session->prepare();
+    EXPECT_EQ(session->m_num_structs, 3U);
+    ASSERT_EQ(session->m_struct_pool.size(), 3U);
+    EXPECT_EQ(session->free_job_chunks(), 3U);
+
+    std::vector<uint32_t> entries;
+    for (int i = 0; i < 3; ++i) {
+        uint32_t entry = 99;
+        ASSERT_TRUE(session->claim_job_chunk(entry));
+        EXPECT_FALSE(session->m_struct_pool[entry]->m_free.load());
+        entries.push_back(entry);
+    }
+    std::ranges::sort(entries);
+    EXPECT_EQ(entries, (std::vector<uint32_t>{0, 1, 2})) << "three chunks, each once";
+    uint32_t none = 99;
+    EXPECT_FALSE(session->claim_job_chunk(none)) << "every chunk runs a job";
+    EXPECT_EQ(none, 99U);
+    EXPECT_EQ(session->free_job_chunks(), 0U);
+    session->release_job_chunk(1);
+    EXPECT_EQ(session->free_job_chunks(), 1U);
+    uint32_t again = 99;
+    ASSERT_TRUE(session->claim_job_chunk(again));
+    EXPECT_EQ(again, 1U);
+    for (const uint32_t entry : entries) { session->release_job_chunk(entry); }
+    EXPECT_EQ(session->free_job_chunks(), 3U);
+
+    SessionElement::PlanSlot slot;
+    slot.m_variant = 2;
+    slot.m_engine = ANIRA_ENGINE_ONNXRUNTIME;
+    SessionElement::ThreadSafeStruct& chunk = *session->m_struct_pool.front();
+    SessionElement::stamp_counted_slot(chunk, 7, &slot);
+    EXPECT_EQ(chunk.m_plan, 7U);
+    EXPECT_EQ(chunk.m_slot, &slot);
+    EXPECT_EQ(chunk.m_variant, 2U);
+    EXPECT_EQ(chunk.m_engine, ANIRA_ENGINE_ONNXRUNTIME);
+    EXPECT_EQ(slot.active_chunks(), 0U) << "the job's submit holds the count";
+    SessionElement::stamp_counted_slot(chunk, 0, nullptr);
+    EXPECT_EQ(chunk.m_slot, nullptr);
+    EXPECT_EQ(chunk.m_engine, ANIRA_ENGINE_NONE);
 }
 
 // The executors of a session without a Hard half (#315): the inference threads run a stateful

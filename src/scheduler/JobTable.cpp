@@ -19,6 +19,7 @@
 #include <span>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "../capi/port.h"
 #include "../capi/processor.h"
@@ -148,6 +149,17 @@ void copy_box(const anira_tensor& from,
             index.at(axis) = 0;
         }
     }
+}
+
+std::optional<size_t> bytes_of(const std::vector<int64_t>& extents,
+                               anira_dtype dtype) noexcept ANIRA_NONBLOCKING {
+    size_t bytes = tensor_run::dtype_size(dtype);
+    for (const int64_t extent : extents) {
+        const size_t count = extent > 0 ? static_cast<size_t>(extent) : 0U;
+        if (count != 0 && bytes > SIZE_MAX / count) { return std::nullopt; }
+        bytes *= count;
+    }
+    return bytes;
 }
 
 }  // namespace job_tensor
@@ -404,7 +416,15 @@ anira_status JobTable::close(anira_ticket ticket) noexcept ANIRA_NONBLOCKING {
             continue;
         }
         // Pending: the job may still read or write the host's memory (D29), unless it has none.
-        if (record.m_borrows.load(std::memory_order::relaxed)) { return ANIRA_ERROR_INVALID_STATE; }
+        // The flag is read again behind a second look at the word: a close and a new submit may
+        // have reused the record since the first, and its flag is then another job's.
+        if (record.m_borrows.load(std::memory_order::relaxed)) {
+            std::atomic_thread_fence(std::memory_order::acquire);
+            if (!still_open(ticket, record.m_word.load(std::memory_order::relaxed))) {
+                return ANIRA_ERROR_TICKET_STALE;
+            }
+            return ANIRA_ERROR_INVALID_STATE;
+        }
         if (record.m_word.compare_exchange_weak(word,
                                                 word | k_closed,
                                                 std::memory_order::acq_rel,
@@ -450,6 +470,14 @@ JobTable::StoreClaim::~StoreClaim() {
 
 namespace {
 
+/// Whether a descriptor over a slot's storage stays inside it (a debug check of submit's).
+[[maybe_unused]] bool fits_storage(const anira_tensor& model_end,
+                                   std::span<std::byte> storage,
+                                   size_t element_size) noexcept {
+    return static_cast<size_t>(anira_tensor_num_elements(&model_end)) * element_size <=
+           storage.size();
+}
+
 /// The Time extent a recorded output reports (anira_handler_ticket_output_extent): its Time axis
 /// the job set, else its first axis; 1 for a rank-0 tensor.
 int64_t reported_extent(const JobSlot& form, const anira_tensor& tensor) noexcept {
@@ -492,14 +520,17 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
     JobRecord& record = m_records[slot];
     switch (start(slot, generation)) {
         case Start::Gone: return nullptr;
-        case Start::Cancelled:
+        case Start::Cancelled: {
             // Cancelled before it started: its next chunk boundary is here, ahead of its one
-            // inference. The count on its plan slot goes back with the caller's instance.
+            // inference. The count on its plan slot goes back with the caller's instance: read
+            // before end(), behind which a close and a new submit may reuse the record.
+            SessionElement::PlanSlot* const counted = record.m_plan_slot;
             record.m_error_status.store(ANIRA_OK, std::memory_order::relaxed);
             record.m_error.store(static_cast<uint32_t>(JobError::Cancelled),
                                  std::memory_order::relaxed);
             end(slot, ANIRA_TICKET_CANCELLED);
-            return record.m_plan_slot;
+            return counted;
+        }
         case Start::Run: break;
     }
     // The chunk takes the job's plan: the count the submit took on the plan slot is the chunk's
@@ -517,11 +548,7 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
 
     // Every slot's descriptor: the job's memory, the chunk's storage or the destination. A staged
     // tensor's run extents fit the slot's storage (submit's checks hold each run in its slot's
-    // legal windows, whose largest sized the storage).
-    const auto fits = [](const anira_tensor& model_end, std::span<std::byte> storage, size_t size) {
-        return static_cast<size_t>(anira_tensor_num_elements(&model_end)) * size <= storage.size();
-    };
-    static_cast<void>(fits);
+    // legal windows, whose largest sized the storage: fits_storage).
     capi::Ports& input_ports = session.m_processor.input_ports();
     for (size_t i = 0; i < m_form.m_inputs.size(); ++i) {
         const JobSlot& form = m_form.m_inputs[i];
@@ -551,7 +578,8 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
                                        host.ndim,
                                        run.data());
                 const size_t element_size = tensor_run::dtype_size(form.m_dtype);
-                assert(fits(model_end, storage, element_size) && "a staged input past its storage");
+                assert(fits_storage(model_end, storage, element_size) &&
+                       "a staged input past its storage");
                 if (form.m_time_axis.has_value() &&
                     record.m_input_run[i] != host.shape[*form.m_time_axis]) {
                     // ANIRA_PAD_ZEROS: the job's elements at the front, zeros behind them.
@@ -568,7 +596,7 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
                 break;
             }
             case JobBinding::Empty:
-            case JobBinding::Delivered: {
+            case JobBinding::Delivered: {  // an output's binding alone: no input is Delivered
                 // A Static input that takes the handler's store, whole, in the spec's shape.
                 anira_tensor_init_host(&model_end,
                                        storage.data(),
@@ -611,7 +639,7 @@ SessionElement::PlanSlot* JobTable::run(SessionElement& session,
             case JobBinding::Staged:
             case JobBinding::Empty:
                 anira_tensor_init_host(&model_end, storage.data(), form.m_dtype, ndim, run.data());
-                assert(fits(model_end, storage, tensor_run::dtype_size(form.m_dtype)) &&
+                assert(fits_storage(model_end, storage, tensor_run::dtype_size(form.m_dtype)) &&
                        "a staged output past its storage");
                 break;
         }
