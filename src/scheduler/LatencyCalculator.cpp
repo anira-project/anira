@@ -975,6 +975,8 @@ LatencyCalculator::LatencyCalculator(const capi::Derived& derived,
     // Over a range, every sequence of its blocks as well (#228): a block of the grid may follow
     // any other, and a burst host calls the blocks of one device period at once.
     if (m_is_range) { size_for_block_sequences(calls, grid, periods, derived, pickup); }
+    // A fixed contract's calls that return before the windows they do not need are done.
+    if (!m_is_range && !m_calls_vary && m_feasible) { size_for_early_returns(); }
 
     // Send rings: one host block plus the largest leftover the adaptation can leave: fewer than
     // one hop of the smallest anchor hop where the calls vary, whatever the block.
@@ -1031,6 +1033,35 @@ void LatencyCalculator::size_for_varying_windows(const capi::CallAnchorHops& cal
     m_varying_numerator = (m_nothing_waits ? 0 : m_varying_units - 1) + (worst.m_delay * factor);
     m_num_structs = static_cast<size_t>(std::max<int64_t>(worst.m_structs, 1));
     m_feasible = worst.m_feasible;
+}
+
+void LatencyCalculator::size_for_early_returns() {
+    // A latency no ring can count is refused where the stream sizes its rings
+    // (get_synced_output_latencies()); nothing to add before that.
+    const double hops = get_latency_hops_over_sequences();
+    for (const size_t size : m_output_sizes) {
+        if (hops * static_cast<double>(size) > 4.0e9) { return; }
+    }
+    // ceil(p / q + (s + 1) / P) - 1 in whole numbers: the whole hops of each term, then the two
+    // remainders, r / q + t / P, which add 0 (both 0), 1 (at most one hop) or 2 (more).
+    const std::vector<unsigned int> latencies = get_synced_output_latencies();
+    const int64_t p = m_rho.m_numerator;
+    const int64_t q = m_rho.m_denominator;
+    int64_t least = std::numeric_limits<int64_t>::max();
+    for (size_t i = 0; i < m_output_sizes.size(); ++i) {
+        const auto size = static_cast<int64_t>(m_output_sizes[i]);
+        // A size whose remainders' sum may not fit (twice its product with q) is no bound: the
+        // closed form's S stands.
+        if (size <= 0 || size > std::numeric_limits<int64_t>::max() / (2 * q)) { continue; }
+        const int64_t past = static_cast<int64_t>(latencies[i]) + 1;
+        const int64_t r = p % q;
+        const int64_t t = past % size;
+        int64_t remainders = 0;
+        if (r != 0 || t != 0) { remainders = (r * size) + (t * q) > q * size ? 2 : 1; }
+        least = std::min(least, (p / q) + (past / size) + remainders - 1);
+    }
+    if (least == std::numeric_limits<int64_t>::max()) { return; }
+    m_early_return_structs = static_cast<size_t>(std::max<int64_t>(least, 1));
 }
 
 void LatencyCalculator::size_for_one_hop(const BlockGrid& grid, double pickup) {
@@ -1331,7 +1362,7 @@ std::vector<unsigned int> LatencyCalculator::get_synced_output_latencies() const
 }
 
 size_t LatencyCalculator::get_num_structs() const {
-    return std::max(m_num_structs, m_sequence_structs);
+    return std::max({m_num_structs, m_sequence_structs, m_early_return_structs});
 }
 
 size_t LatencyCalculator::get_num_structs_over_grid() const {

@@ -441,7 +441,10 @@ TEST(LatencyCalculatorClosedForm, EqualsTheEventSimulationForFixedBlocks) {
             << describe(c);
         OracleResult const oracle = simulate(c);
         EXPECT_EQ(calculator.get_synced_output_latencies(), oracle.m_latency) << describe(c);
-        EXPECT_EQ(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
+        // The closed form's S; the slots also count a call that returns early (the time-based
+        // oracle, ConstantBlocksStillEqualTheClosedForms).
+        EXPECT_EQ(calculator.get_num_structs_over_grid(), oracle.m_num_structs) << describe(c);
+        EXPECT_GE(calculator.get_num_structs(), oracle.m_num_structs) << describe(c);
         if (c.m_pickup_samples > 0) {
             OracleCase without = c;
             without.m_pickup_samples = 0;
@@ -542,7 +545,7 @@ GridWorstCase brute_force_grid(const capi::Derived& derived,
         worst.m_inference_numerator =
             std::max(worst.m_inference_numerator,
                      (numerator - (rho.m_denominator - 1)) * (grid_hop / rho.m_denominator));
-        worst.m_num_structs = std::max(worst.m_num_structs, fixed.get_num_structs());
+        worst.m_num_structs = std::max(worst.m_num_structs, fixed.get_num_structs_over_grid());
     }
     return worst;
 }
@@ -1428,7 +1431,7 @@ TEST(LatencyCalculatorQuantum, TheWorkerCountsEveryBlockOfTheQuantum) {
                         inference = std::max(inference,
                                              (numerator - (rho.m_denominator - 1)) *
                                                  (units_per_hop / rho.m_denominator));
-                        structs = std::max(structs, fixed.get_num_structs());
+                        structs = std::max(structs, fixed.get_num_structs_over_grid());
                     }
                     const int64_t latency_numerator = (units_per_hop - finest) + inference;
                     capi::HardContract unset = range.contract(8000.0, budget_ms, beta);
@@ -2346,7 +2349,7 @@ TEST(LatencyCalculatorGrid, EveryFigureCountsExactlyTheGridsBlocks) {
                         inference = std::max(
                             inference,
                             (numerator - (rho.m_denominator - 1)) * (units / rho.m_denominator));
-                        structs = std::max(structs, fixed.get_num_structs());
+                        structs = std::max(structs, fixed.get_num_structs_over_grid());
                     }
                     const LatencyCalculator calculator(derived, hard, n, budget_ms, pickup_ms);
                     ASSERT_TRUE(calculator.is_feasible());
@@ -3725,13 +3728,14 @@ TEST(LatencyCalculatorSequences, RandomAndWorstSequencesNeverMiss) {
 
 // The closed forms for constant blocks equal the time-based simulation: a fixed contract's one
 // block, called by a paced host, needs exactly the latency it reports (the oracle timings of the
-// closed forms, whole and fractional blocks, positions in units of 1/q elements), and a whole
-// block holds no more than its slots in flight. A fractional block can hold one more where an
-// inference takes one hop's period (R of 1, an inference of one sample): at blocks of half a
-// sample, two parallel inferences and a driver ratio of 1, the window a call forms ends two calls
-// later, the call between needs nothing and returns at once, and the next forms its window before
-// it collects the one before; the closed form's S counts that window collected by the call between,
-// whose deadline its end meets. That count predates #330 and is a follow-up of its own.
+// closed forms, whole and fractional blocks, positions in units of 1/q elements), and holds no
+// more windows in flight than its slots. A fractional block holds one more than the closed form's
+// S where an inference takes one hop's period (R of 1, an inference of one sample): at blocks of
+// half a sample, two parallel inferences and a driver ratio of 1, the window a call forms ends two
+// calls later, the call between needs nothing and returns at once, and the next forms its window
+// before it collects the one before; S counts that window collected by the call between, whose
+// deadline its end meets. The slots count the windows a call returning early can leave
+// (size_for_early_returns()).
 TEST(LatencyCalculatorSequences, ConstantBlocksStillEqualTheClosedForms) {
     size_t checked = 0;
     for (const OracleCase& o : oracle_timings()) {
@@ -3760,11 +3764,37 @@ TEST(LatencyCalculatorSequences, ConstantBlocksStillEqualTheClosedForms) {
             << c.describe();
         EXPECT_LE(simulate_timed(c, constant, calculator.get_synced_output_latencies()[0], false)
                       .m_in_flight,
-                  calculator.get_num_structs() + (o.m_q == 1 ? 0 : 1))
+                  calculator.get_num_structs())
             << c.describe();
         ++checked;
     }
     EXPECT_GT(checked, 400U);
+}
+
+// #330's fractional case: a fixed contract of half a sample per block, a window of one sample, an
+// inference of one sample's period, two inferences at a time and a driver ratio of 1. The window a
+// call forms ends two calls later; the call between brings no sample, needs nothing and returns at
+// once, so the next call forms its window before the one before is collected: two in flight, where
+// the closed form's S, which collects that window by the call between, is one. The slots are two.
+TEST(LatencyCalculatorSequences, AHalfSampleBlockHoldsTheWindowTheCallBetweenLeft) {
+    const TimedCase c{.m_hops = {.m_first = 1, .m_last = 1},
+                      .m_units = 2,
+                      .m_first = 1,
+                      .m_quantum = 1,
+                      .m_last = 1,
+                      .m_time_scale = 4,
+                      .m_overhead = 8,
+                      .m_n = 2,
+                      .m_beta_num = 4,
+                      .m_beta_den = 4};
+    const LatencyCalculator calculator = c.calculator();
+    ASSERT_TRUE(calculator.is_feasible());
+    EXPECT_EQ(calculator.get_num_structs_over_grid(), 1U) << "the closed form's S";
+    EXPECT_EQ(calculator.get_num_structs(), 2U);
+    const Periods constant(64, std::vector<int64_t>{1});
+    EXPECT_EQ(
+        simulate_timed(c, constant, calculator.get_synced_output_latencies()[0], false).m_in_flight,
+        2U);
 }
 
 // Inline execution, sized for no inference time: with every host block a legal window (a flexible

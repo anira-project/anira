@@ -307,7 +307,8 @@ public:
 
     /**
      * @brief The slots of every block of the grid held from call to call: the closed forms'
-     * figure, which get_num_structs() raises to the sequences' where they need more
+     * figure, which get_num_structs() raises to the sequences' where they need more, and a fixed
+     * contract's to the windows a call returning early can leave (size_for_early_returns())
      *
      * @return The slots over the grid's constant blocks
      */
@@ -1013,6 +1014,24 @@ private:
      */
     void size_for_one_hop(const BlockGrid& grid, double pickup);
 
+    /**
+     * @brief A fixed contract's slots where a call returns before the windows its block does not
+     * need are done
+     *
+     * The closed form @f$S@f$ collects a window at the end of the wait of the call that needs it.
+     * A call returns once its block is deliverable, and one that needs nothing returns at once (a
+     * fractional block that brings no sample), so a window can outlast the call the closed form
+     * collects it by. Every window held right after a call formed its own lies after the last one
+     * the call before needed: within @f$D + 1/P@f$ hops of that call's position (@f$D@f$ the
+     * synced latency of an output, @f$1/P@f$ one of its samples, which it pops whole) and the
+     * block of @f$\rho@f$ hops this call brought, each window a hop: fewer than
+     * @f$\rho + D + 1/P@f$, at most @f$\lceil \rho + D + 1/P \rceil - 1@f$ windows, the least over
+     * the Streamed outputs. That equals @f$S@f$ wherever @f$P \ge q@f$ and is @f$S + 1@f$ at some
+     * fractional blocks; get_num_structs() takes it where it is more. Windows of one hop only (the
+     * calls do not vary); a range's sequences are size_for_block_sequences()'s.
+     */
+    void size_for_early_returns();
+
     std::vector<size_t> m_input_sizes;    ///< Preprocess input sizes (hops), 0 = non-streamable
     std::vector<size_t> m_output_sizes;   ///< Postprocess output sizes (hops), 0 = non-streamable
     std::vector<size_t> m_input_history;  ///< Past samples a receptive-field input peeks at
@@ -1041,6 +1060,9 @@ private:
     int64_t m_sequence_numerator = 0;
     size_t m_num_structs = 0;       ///< Slots, max over fixed block and grid
     size_t m_sequence_structs = 0;  ///< Slots over the sequences of a range's blocks
+    /// A fixed contract's slots where a call returns before the windows its block does not need
+    /// are done (size_for_early_returns()); 0 elsewhere
+    size_t m_early_return_structs = 0;
     /// Whether the figures count on every call collecting the windows it formed
     /// (calls_collect_what_they_form()): size_for_block_sequences() found nothing to add
     bool m_calls_collect_what_they_form = false;
