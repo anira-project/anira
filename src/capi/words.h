@@ -277,6 +277,19 @@ inline constexpr const char* scheduling_word(anira_scheduling policy) noexcept {
     return "unnamed";
 }
 
+/// The word of a scheduling class's value, the key of the contract file's "scheduling" that
+/// carries it and the word a log line prints it under: "priority" under REALTIME, "nice" under
+/// NORMAL; NULL under AUTO, which takes none, and for a value the enum does not name.
+inline constexpr const char* scheduling_value_word(anira_scheduling policy) noexcept {
+    switch (policy) {
+        case ANIRA_SCHEDULING_REALTIME: return "priority";
+        case ANIRA_SCHEDULING_NORMAL: return "nice";
+        case ANIRA_SCHEDULING_AUTO:
+        case ANIRA_SCHEDULING_FORCE32: break;
+    }
+    return nullptr;
+}
+
 /// Who moves an edge's bytes, an OR of anira_mover_flags bits, as the plan report's log lines and
 /// the messages about a dropped plan say it ("moved by the engine"); "unknown" for a bit
 /// anira_mover_flags does not name.

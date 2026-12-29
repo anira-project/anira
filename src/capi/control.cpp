@@ -3138,10 +3138,13 @@ struct ExecutionChoice {
 // naming the pair the handler runs with and whether the contract set it or AUTO resolved it.
 void log_scheduling([[maybe_unused]] anira::capi::Scheduling asked,
                     [[maybe_unused]] anira::capi::Scheduling resolved) {
+    // A resolved class is never AUTO, so its value has a word.
+    [[maybe_unused]] const char* const value_word =
+        anira::capi::scheduling_value_word(resolved.m_policy);
     ANIRA_LOG_INFO(anira::log_group::k_capi,
                    "anira_handler_prepare: scheduling %s, %s %d (%s)",
                    anira::capi::scheduling_word(resolved.m_policy),
-                   resolved.m_policy == ANIRA_SCHEDULING_NORMAL ? "nice" : "priority",
+                   value_word != nullptr ? value_word : "value",
                    static_cast<int>(resolved.m_value),
                    asked.m_policy == ANIRA_SCHEDULING_AUTO ? "auto resolves the contract to it"
                                                            : "as the contract sets it");

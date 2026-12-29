@@ -998,7 +998,7 @@ void load_async_v3(const Json& node,
 
 // A contract file's "scheduling" (anira_contract_set_scheduling): {"policy": "realtime",
 // "priority": n}, {"policy": "normal", "nice": n} or {"policy": "auto"}, the policy's one value key
-// and no other; the setter's ranges. Whether the kind admits the policy is the caller's check.
+// (scheduling_value_word) and no other. The setter's rule is the caller's, once the kind is known.
 anira::capi::Scheduling load_scheduling(const Json& node, const std::string& path) {
     constexpr const char* k_scheduling_rule =
         R"(scheduling is {"policy": "realtime", "priority": 1 to 99}, {"policy": "normal", "nice": -20 to 19} or {"policy": "auto"})";
@@ -1008,9 +1008,7 @@ anira::capi::Scheduling load_scheduling(const Json& node, const std::string& pat
     scheduling.m_policy =
         vocabulary(node["policy"], child(path, "policy"), anira::capi::k_scheduling_words);
     // The policy's value key: none under auto.
-    const char* const value_key = scheduling.m_policy == ANIRA_SCHEDULING_REALTIME ? "priority"
-                                  : scheduling.m_policy == ANIRA_SCHEDULING_NORMAL ? "nice"
-                                                                                   : nullptr;
+    const char* const value_key = anira::capi::scheduling_value_word(scheduling.m_policy);
     for (const auto& [key, value] : node.items()) {
         if (key == "policy") { continue; }
         if (value_key == nullptr || key != value_key) {
@@ -1019,12 +1017,6 @@ anira::capi::Scheduling load_scheduling(const Json& node, const std::string& pat
         scheduling.m_value = require_i32(value, child(path, key.c_str()));
     }
     if (value_key != nullptr && !node.contains(value_key)) { fail_json(path, k_scheduling_rule); }
-    // The ranges, whatever the kind (a NORMAL under a Hard contract is the caller's refusal).
-    if (const anira::capi::SchedulingRefusal refusal =
-            anira::capi::scheduling_refusal(/*hard=*/false, scheduling);
-        refusal.m_status != ANIRA_OK) {
-        fail_json(path, refusal.m_why);
-    }
     return scheduling;
 }
 
@@ -1061,13 +1053,15 @@ void load_contract_v3(const Json& root, anira_contract& contract) {
             set_ext_from_json(contract.m_ext, key, value, "");
         }
     }
-    // What anira_contract_set_scheduling would refuse, refused where the file says it: NORMAL for
-    // a Hard contract is ANIRA_ERROR_CONFIG, as the setter's.
+    // What anira_contract_set_scheduling would refuse, refused where the file says it, under the
+    // kind the file has: NORMAL for a Hard contract is ANIRA_ERROR_CONFIG, as the setter's; a value
+    // outside its policy's range the file's fault.
     const anira::capi::SchedulingRefusal refusal =
         anira::capi::scheduling_refusal(contract.is_hard(), contract.m_scheduling);
     if (refusal.m_status == ANIRA_ERROR_CONFIG) {
         throw StatusError(ANIRA_ERROR_CONFIG, "scheduling: " + refusal.m_why);
     }
+    if (refusal.m_status != ANIRA_OK) { fail_json("scheduling", refusal.m_why); }
 }
 
 // ---- version 2 documents (8.4) ------------------------------------------------------------
