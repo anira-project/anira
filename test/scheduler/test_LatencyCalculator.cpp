@@ -3346,8 +3346,8 @@ Periods adversarial_periods(const TimedCase& c, int64_t tiny, bool burst, size_t
     return periods;
 }
 
-/// What the oracle found over a case's sequences: the most any needed, and whether every run at
-/// the reported latency stayed within it and within the reported slots.
+/// What the oracle found over a case's sequences: the most latency any needed and the most windows
+/// any held in flight (each run's no-miss and slot checks are expectations of its own).
 struct SequenceCheck {
     int64_t m_needed = 0;
     size_t m_in_flight = 0;
@@ -3392,6 +3392,21 @@ SequenceCheck check_sequences(const TimedCase& c, std::mt19937& random, int64_t 
                            burst,
                            check,
                            "worst pattern, " + std::to_string(tiny) + " small periods");
+        }
+        // The full period starting as the window ends (its pickup and inference after the call
+        // that completed it, tiny + 1 smallest blocks), where a later period's call needs it
+        // latest: the later-period term at its worst.
+        const int64_t lead =
+            (c.m_pickup + c.time_of(c.m_hops.m_first)) / (c.m_time_scale * c.m_first);
+        for (const int64_t tiny : {lead - 2, lead - 1, lead}) {
+            if (tiny <= most_tiny || tiny > 4096) { continue; }
+            expect_covered(c,
+                           calculator,
+                           adversarial_periods(c, tiny, burst, 6),
+                           burst,
+                           check,
+                           "worst pattern, the full period as the window ends, " +
+                               std::to_string(tiny) + " small periods");
         }
     }
     return check;
@@ -3684,16 +3699,19 @@ TEST(LatencyCalculatorSequences, InlineDeliversEveryBlockWithTheChunkingAlone) {
 }
 
 // The paths where no sequence bound stands: a range whose windows keep up neither one by one nor
-// call by call (windows of 64 to 4096, 100 ms each at 8000 Hz) is flagged, and sized without a
-// throw; a range whose sequences need a latency past what the units count (2^48: a pickup margin
-// of 2^48 - 1 ms on blocks of 1 and 2 samples at 1000 Hz) is refused, where 1 ms less, or the
-// one block of 1 sample (no sequences), is sized.
+// call by call (windows of 64 to 4096, 100 ms each at 8000 Hz) stays flagged and sized for the
+// closed forms' burst, its sequences adding nothing and refusing nothing (an unbounded latency); a
+// range whose sequences need a latency past what the units count (2^48: a pickup margin of 2^48 - 1
+// ms on blocks of 1 and 2 samples at 1000 Hz) is refused, where 1 ms less, or the one block of 1
+// sample (no sequences), is sized.
 TEST(LatencyCalculatorSequences, ARangeNoPoolKeepsUpWithIsFlaggedAndOnePastTheUnitsRefused) {
     const capi::Derived flexible = varying_streams({.m_first = 64, .m_step = 1, .m_last = 4096});
     capi::HardContract slow = hard_contract(4096.0, 8000.0, 100.0, 0.0);
     slow.m_host_block_min = 64.0;
     const LatencyCalculator flagged(flexible, slow, 2, 100.0, 0.0);
     EXPECT_FALSE(flagged.is_feasible());
+    EXPECT_EQ(flagged.get_latency_hops_over_sequences(), flagged.get_latency_hops_over_grid());
+    EXPECT_EQ(flagged.get_num_structs(), flagged.get_num_structs_over_grid());
     EXPECT_NO_THROW(static_cast<void>(flagged.get_synced_output_latencies()));
 
     const double past = std::ldexp(1.0, 48) - 1.0;
