@@ -262,6 +262,11 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
     // Whether this pick made a chunk startable that its scan may not take: it owes a unit then,
     // also when it takes another chunk (Taken::m_owes_unit).
     bool owes = false;
+    // The model of an instance this pick gave back after a lost race: owed for only if the pick
+    // then takes a chunk of another model (behind the race's winner, which holds an instance of
+    // the same model, its release looks at the list; a chunk of the same model taken here uses
+    // the instance given back).
+    const engine::Loaded* released = nullptr;
     // Every attempt below that does not take a chunk lost a race to another thread: the last
     // free instance of a model the scan read free, the chunk, or the hold of a session whose
     // chunk another holder took; or it dropped a stale offer. The bound only keeps a pick finite
@@ -354,11 +359,10 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
         }
         if (!taken) {
             chosen->m_active_inferences->fetch_sub(1, std::memory_order::release);
-            // An instance given back inside this pick: its look is the scan below, which may
-            // take another session's chunk, so the pick owes a unit.
+            // An instance given back inside this pick: its look is the scan below.
             if (chosen_ref.m_model != nullptr) {
                 chosen_ref.m_model->release(instance);
-                owes = true;
+                released = chosen_ref.m_model;
             }
             continue;
         }
@@ -371,6 +375,7 @@ bool RunList::take(Reader reader, Taken& out) noexcept {
             (next.m_model == nullptr || next.m_model->free_instances() > 0)) {
             owes = true;
         }
+        if (released != nullptr && released != chosen_ref.m_model) { owes = true; }
         out = Taken{.m_session = chosen,
                     .m_entry = chosen_ref.m_entry,
                     .m_offer = chosen_ref.offer(),

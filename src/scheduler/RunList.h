@@ -102,9 +102,10 @@ struct Taken {
     bool m_held = false;
     /// The pick owes the count a unit, whether it took a chunk or not: it gave back the unit it
     /// came with (a second user of its slot, out of attempts), or it made a chunk startable
-    /// that its own scan did not take (a let-go, an instance given back, a new head behind its
-    /// pop). Its caller adds the unit, and wakes a sleeper for it unless its own next look
-    /// comes at once (InferenceThread::pick_and_run).
+    /// that its own scan did not take (a let-go, an instance given back after a lost race when
+    /// it then takes a chunk of another model, a new head on another model behind its pop). Its
+    /// caller adds the unit, and wakes a sleeper for it unless its own next look comes at once
+    /// (InferenceThread::pick_and_run).
     bool m_owes_unit = false;
 };
 
