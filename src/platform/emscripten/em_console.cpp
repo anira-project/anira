@@ -47,13 +47,7 @@ const char* level_tag(uint32_t level) {
 }
 
 void ANIRA_CALL console_sink(const anira_log_record* record, void* /*user_data*/) {
-    std::string line = "[";
-    line += level_tag(record->level);
-    line += (record->flags & ANIRA_LOG_RECORD_REALTIME) != 0 ? "][rt][" : "][native][";
-    line += record->group != nullptr ? record->group : "";
-    line += "] ";
-    line += record->message != nullptr ? record->message : "";
-    anira_em_js_console(static_cast<int>(record->level), line.c_str());
+    if (record != nullptr) { anira::em::write_console(*record); }
 }
 
 std::mutex s_mutex;
@@ -94,6 +88,16 @@ void set_console_sink_enabled(bool enabled) {
         anira::detail::remove_log_sink(s_sink);
         s_sink = 0;
     }
+}
+
+void write_console(const anira_log_record& record) {
+    std::string line = "[";
+    line += level_tag(record.level);
+    line += (record.flags & ANIRA_LOG_RECORD_REALTIME) != 0 ? "][rt][" : "][native][";
+    line += record.group != nullptr ? record.group : "";
+    line += "] ";
+    line += record.message != nullptr ? record.message : "";
+    anira_em_js_console(static_cast<int>(record.level), line.c_str());
 }
 
 }  // namespace anira::em

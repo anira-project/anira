@@ -140,14 +140,17 @@ const heapTop = (anira) => {
 // variant added to it, a model without a figure, is refused until they do.
 const beforeTheWorkersRun = async (anira, check, models, counters) => {
   const contract = warmingContract(anira)
-  const first = Context.create(anira, { threads: 2, workerModule: WORKER_MODULE })
+  const first = Context.create(anira, { realtimeThreads: 2, workerModule: WORKER_MODULE })
   await first.ready()
   const measured = handlerOf(anira, first, [models.half])
   const passes = measured.prepare(contract).plans()
   measured.destroy()
   first.destroy()
 
-  const context = Context.create(anira, { threads: 2, workerModule: WORKER_MODULE })
+  const context = Context.create(anira, {
+    realtimeThreads: 2,
+    workerModule: WORKER_MODULE,
+  })
   const handler = handlerOf(anira, context, [models.half])
   const prepared = thrownBy(() => handler.prepare(contract))
   const reused = prepared.status === 'returned' ? handler.planReport().plans() : []
@@ -210,7 +213,10 @@ const beforeTheWorkersRun = async (anira, check, models, counters) => {
 }
 
 const underARenderingNode = async (anira, check, models, counters) => {
-  const context = Context.create(anira, { threads: THREADS, workerModule: WORKER_MODULE })
+  const context = Context.create(anira, {
+    realtimeThreads: THREADS,
+    workerModule: WORKER_MODULE,
+  })
   await context.ready()
   // What the Workers of the contexts before this one loaded of the model that plays below.
   const loadedElsewhere = counters.double.loads()

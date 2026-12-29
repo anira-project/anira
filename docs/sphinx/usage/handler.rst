@@ -105,20 +105,19 @@ makes a new report, and ``anira_handler_plan_report`` returns the newest
 (:ref:`usage-c-api`; ``plans()``, ``slots(plan, inputs)``, ``extensions(plan)``):
 
 - **One** ``anira_plan_info`` **per plan:** ``variant``, ``engine`` / ``engine_id``, ``provider`` /
-  ``provider_id``, the engine's ``engine_flags`` (its promises as its loaded model answers them:
-  a registered engine's descriptor's, a built-in engine's own: ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME``
-  on the CPU path of a native build, 0 on another provider and on the web in this
-  pre-release),
+  ``provider_id``, the engine's ``engine_flags`` (its promises as its loaded model answers them: a
+  registered engine's descriptor's, a built-in engine's own: ``ANIRA_ENGINE_FLAG_DYNAMIC_TIME`` on
+  the CPU path of a native build, 0 on another provider and on the web in this pre-release),
   ``budget_ms``, the device's ``memory_kind`` (:ref:`usage-edges`), what the warm-up measured and
   what the processor's inference hooks took of it (below), ``state`` (``ANIRA_PLAN_READY``, or
-  ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant), ``execution`` (``anira_execution``:
-  where the handler's inferences run, the same in every row, :ref:`usage-execution`; worker,
-  inline or hybrid, never auto, which the prepare resolved), which ``get_execution()``
+  ``ANIRA_PLAN_REMOVED`` for a plan of a removed variant), ``execution`` (``anira_execution``: where
+  the handler's inferences run, the same in every row, :ref:`usage-execution`; worker, inline or
+  hybrid, never auto, which the prepare resolved), which ``get_execution()``
   (``anira_handler_get_execution``) answers too, and ``pickup_margin_ms``, the pickup margin the
-  latency is sized with beside the budget (:ref:`usage-pickup-margin`: an idle inference
-  thread's worst pickup under the pool's wait strategy for a worker or hybrid plan, 0 for an
-  inline one; the same in every row, a row of a variant added at run time included), and the
-  window lengths the warm-up measured (below).
+  latency is sized with beside the budget (:ref:`usage-pickup-margin`: an idle inference thread's
+  worst pickup under the idle wait of the group that runs the plan's inferences for a worker or
+  hybrid plan, 0 for an inline one; the same in every row, a row of a variant added at run time
+  included), and the window lengths the warm-up measured (below).
 - **One** ``anira_plan_slot`` **per slot of either side:** ``role``, ``binding``
   (``ANIRA_BINDING_NAME``, ``POSITION``, or ``ENGINE`` for a registered engine, which bound itself),
   ``dtype`` and ``ring_dtype`` (0 without a ring), ``window``, ``hop`` and ``window_derived`` (0 on a
@@ -140,27 +139,28 @@ applies it.
 
 **What the warm-up measured, and whether the plan keeps up.** Every plan row carries the pass's
 result: ``warmup_iterations``, ``warmup_outcome`` (``anira_warmup_outcome``: ``NONE`` without a
-pass, ``FIXED``, ``STABLE``, ``CAPPED`` for a pass that did not settle in 32 inferences,
-``REUSED`` for the model's figure from an earlier prepare), ``measured_ms`` (the maximum of the last
-four inference times) and ``median_ms``, and the window lengths it measured with its figure at
-each: ``measured_low_window`` / ``measured_low_ms``, ``measured_mid_window`` / ``measured_mid_ms``
-and ``measured_high_window`` / ``measured_high_ms``, the anchor's window in anchor elements. A
-fixed window reports its one window as both ends and no middle (0). A flexible window
+pass, ``FIXED``, ``STABLE``, ``CAPPED`` for a pass that did not settle in 32 inferences, ``REUSED``
+for the model's figure from an earlier prepare), ``measured_ms`` (the maximum of the last four
+inference times) and ``median_ms``, and the window lengths it measured with its figure at each:
+``measured_low_window`` / ``measured_low_ms``, ``measured_mid_window`` / ``measured_mid_ms`` and
+``measured_high_window`` / ``measured_high_ms``, the anchor's window in anchor elements. A fixed
+window reports its one window as both ends and no middle (0). A flexible window
 (:ref:`usage-flexible-windows`) runs a pass at the largest window a call runs, the smallest legal one
 and the legal one nearest their middle, and every window's time is estimated from the three points:
 the line through the two ends, or the parabola through all three where the middle lies above the
 line beyond the warm-up's tolerance. Its ``warmup_iterations`` count every pass, ``measured_ms``,
 ``median_ms`` and, under a measured budget, ``budget_ms`` are the largest window's. Beside it the
 **real-time factor** ``rt_factor``: the inference time (``measured_ms``, or ``budget_ms`` without a
-measurement) over the anchor's hop period, the latency model's :math:`\kappa` (:doc:`../latency`); 1.0
-is an inference as long as the audio it produces. For a flexible window it is the worst window's,
-the largest estimated time of a legal window over the anchor elements it advances, usually the
-smallest window's, where an inference's overhead weighs most. ``rt_parallel`` is the plan's parallel inferences (1 for an exclusive handler
-and for an inline one, :math:`k` for a hybrid one, the driver thread beside the model's shared
-slots, :ref:`usage-hybrid`, else the model's ``max_instances`` as the pool resolves it, one value
+measurement) over the anchor's hop period, the latency model's :math:`\kappa` (:doc:`../latency`);
+1.0 is an inference as long as the audio it produces. For a flexible window it is the worst
+window's, the largest estimated time of a legal window over the anchor elements it advances, usually
+the smallest window's, where an inference's overhead weighs most. ``rt_parallel`` is the plan's
+parallel inferences (1 for an exclusive handler and for an inline one, :math:`k` for a hybrid one,
+the driver thread beside the model's shared slots, :ref:`usage-hybrid`, else the model's
+``max_instances`` as the thread group resolves it, one value
 for every variant of the stage), and the **load** ``rt_factor / rt_parallel`` the share of that
-capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and takes the worse
-of that and the driver thread's share of a block against the driver ratio (:ref:`usage-hybrid`).
+capacity one hop takes; a hybrid plan's verdict reads it as a worker's does, and takes the worse of
+that and the driver thread's share of a block against the driver ratio (:ref:`usage-hybrid`).
 ``rt_verdict`` (``anira_rt_verdict``) applies anira's thresholds:
 
 .. list-table::
@@ -179,8 +179,8 @@ of that and the driver thread's share of a block against the driver ratio (:ref:
        applications, the clock speed) can push it over: misses are likely under load.
    * - ``ANIRA_RT_NOT_REALTIME``
      - 1 or more
-     - The pool cannot finish what the stream submits: misses are certain, and the miss policy
-       fills them. The session is sized for one host block's burst, and the prepare succeeds
+     - The inference threads cannot finish what the stream submits: misses are certain, and the miss
+       policy fills them. The session is sized for one host block's burst, and the prepare succeeds
        (an inline execution of a flexible window excepted, :ref:`usage-flexible-windows`).
    * - ``ANIRA_RT_UNMEASURED``
      -
@@ -258,7 +258,7 @@ outside the inference time, and a pass never calls them: they are in none of the
 ``anira.capi``: one record per plan's measurement (Info; Warning for a marginal or not real-time
 plan, a pass that did not settle and an explicit budget below its measurement), one for the session
 (its budget and its pickup margin, the worst verdict, the latency and the entries; Warning when the
-pool cannot keep up),
+inference threads cannot keep up),
 then the report at Info (set the context's level to ``ANIRA_LOG_INFO`` to see it): a head line, one
 record per plan, per slot and per consumed extension. A worker plan's measurement record and every
 plan line name the pickup margin the row carries.
@@ -267,7 +267,7 @@ plan line name the pickup margin the row carries.
 
     anira_handler_prepare: plan 0 (onnxruntime, cpu): warm-up until_stable, 6 inferences, stable; measured 1.842 ms (median 1.701 ms) on the inference threads; real-time factor 0.17 of 4 parallel inferences (load 0.04; pickup margin 0.100 ms, counted once per call): comfortable (96 % headroom)
     anira_handler_prepare: plan 1 (libtorch, cpu): warm-up until_stable, 5 inferences, stable; measured 48.120 ms (median 47.990 ms) on the inference threads; real-time factor 4.51 of 4 parallel inferences (load 1.13; pickup margin 0.100 ms, counted once per call): NOT real-time on this machine; the stream will miss blocks, which on_miss fills
-    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), pickup margin 0.100 ms, counted once per call: not real-time; the pool cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
+    anira_handler_prepare: budget 48.120 ms, measured (the slowest of 2 plans), pickup margin 0.100 ms, counted once per call: not real-time; the inference threads cannot keep up (every hop brings 4.51 hop periods of inference for 4 parallel inferences): latency 3072 samples and 12 entries are sized for one host block's burst, and the stream will miss blocks
     anira_handler_prepare: plan report: plans 2, input slots 1, output slots 1, selected plan 0
     anira_handler_prepare: plan 0: variant 0, engine onnxruntime, provider cpu, execution worker, budget 1.842 ms (measured), pickup margin 0.100 ms, memory unified
     anira_handler_prepare: plan 0: input 0 'audio_in': host -> host, edge zero_copy (allocate zero_copy), moved by none, wait blocking, recipe host, dtype float32, ring float32, window 13844, hop 512, bound by position
@@ -407,11 +407,11 @@ model files that spell one window differently are variants.
      - Differing internal latencies and an added variant slower than the stream is sized for
        (:ref:`usage-variant-cost`).
 
-``max_instances`` is compared as declared, before the pool resolves it: ``ANIRA_INSTANCES_AUTO``
-matches ``ANIRA_INSTANCES_AUTO`` alone, also where the pool would resolve it to the other variant's
-count. The latency is computed for one instance count (:doc:`../latency`, :math:`n`), and a variant
-with fewer instances would run below it. An exclusive handler runs one inference at a time whatever
-its variants declare, so the value is not compared there.
+``max_instances`` is compared as declared, before the prepare resolves it: ``ANIRA_INSTANCES_AUTO``
+matches ``ANIRA_INSTANCES_AUTO`` alone, also where the prepare would resolve it to the other
+variant's count. The latency is computed for one instance count (:doc:`../latency`, :math:`n`), and
+a variant with fewer instances would run below it. An exclusive handler runs one inference at a time
+whatever its variants declare, so the value is not compared there.
 
 The rule is checked three times: at ``anira_handler_create`` on the configurations alone (the
 anchor hops depend on the model alone), at ``anira_handler_prepare`` under

@@ -34,7 +34,7 @@ read but not opened, since this engine has no file to load:
 
     /* Once per engine object, before its first load: the facts of the core; nothing to build. */
     static anira_status ANIRA_CALL gain_init(const anira_init_info* info, void* user_data) {
-        (void)info; (void)user_data;                     /* info->log_level, info->num_threads */
+        (void)info; (void)user_data;                /* info->log_level, info->realtime_threads */
         return ANIRA_OK;
     }
 

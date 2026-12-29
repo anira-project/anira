@@ -62,6 +62,7 @@
  * on a timer of the probe thread's.
  */
 #include <anira/abi/enums.h>
+#include <anira/abi/thread.h>
 #include <tanh/core/threading/Thread.h>
 
 #include <algorithm>
@@ -102,6 +103,7 @@
 #include "scheduler/InferenceThread.h"
 #include "scheduler/QueueCapacity.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 #include "utils/Backoff.h"
 
 #if defined(_WIN32)
@@ -580,7 +582,12 @@ void measure_pickup(Samples& samples,
     Jitter jitter;
     InferenceQueue queue{0};
     StandInSession session(queue);
-    anira::scheduler::InferenceThread thread(queue, strategy_of(shape), shape.m_schedule);
+    anira::scheduler::InferenceThread thread(queue,
+                                             strategy_of(shape),
+                                             anira::scheduler::ThreadGroup::Realtime,
+                                             ANIRA_THREAD_REALTIME,
+                                             std::nullopt,
+                                             shape.m_schedule);
     if (!thread.start()) {
         std::fprintf(stderr, "pickup: the inference thread did not start\n");
         return;
@@ -860,10 +867,13 @@ void measure_idle(Samples& samples,
         InferenceQueue queue{0};
         std::vector<std::unique_ptr<anira::scheduler::InferenceThread>> threads;
         for (unsigned int i = 0; i < count; ++i) {
-            threads.push_back(
-                std::make_unique<anira::scheduler::InferenceThread>(queue,
-                                                                    strategy_of(shape),
-                                                                    shape.m_schedule));
+            threads.push_back(std::make_unique<anira::scheduler::InferenceThread>(
+                queue,
+                strategy_of(shape),
+                anira::scheduler::ThreadGroup::Realtime,
+                ANIRA_THREAD_REALTIME,
+                std::nullopt,
+                shape.m_schedule));
             if (!threads.back()->start()) {
                 std::fprintf(stderr, "idle: an inference thread did not start\n");
                 return;
@@ -1048,14 +1058,12 @@ int run(const Options& options) {
             return 2;
         }
     }
-    // The probe's thread drives the jobs and waits as a host's audio thread does: at real-time
-    // priority where the system grants it (the inference threads ask for it too). On Apple
-    // platforms without the time-constraint policy, as before tanh-lib v0.7.0: a thread that
-    // computes about 1 s without blocking under it is demoted for about 2 s, which would skew
-    // the measurement.
-    const bool realtime =
-        thl::core::Thread::set_current_priority(thl::core::ThreadPriority::RealTime,
-                                                thl::core::RealtimeConstraint{.m_enabled = false});
+    // The probe's thread drives the jobs and waits as a host's audio thread does, at VeryHigh
+    // where the system grants it (nice -10, the user-interactive QoS class, HIGHEST): on Apple
+    // platforms without the time-constraint policy, under which a thread that computes about 1 s
+    // without blocking is demoted for about 2 s, which would skew the measurement.
+    const bool very_high =
+        thl::core::Thread::set_current_policy({.m_priority = thl::core::ThreadPriority::VeryHigh});
 #if defined(_WIN32)
     // Windows: the probe thread sleeps on a high-resolution timer of its own, as an inference
     // thread does (InferenceThread::run_loop): the driver-thread spin wait's sleeps and the
@@ -1070,8 +1078,8 @@ int run(const Options& options) {
 #endif
     Csv csv(file, options.m_machine);
     csv.comment("anira_backoff_probe; hardware threads " +
-                std::to_string(std::thread::hardware_concurrency()) + "; real-time priority " +
-                (realtime ? "granted" : "denied") + "; library schedule " +
+                std::to_string(std::thread::hardware_concurrency()) + "; VeryHigh priority " +
+                (very_high ? "granted" : "denied") + "; library schedule " +
                 spell(anira::detail::k_backoff_schedule) + platform);
     const Budget& budget = options.m_budget;
     const double idle_seconds = options.m_idle_seconds / budget.m_rounds;

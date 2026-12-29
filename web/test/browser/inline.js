@@ -69,7 +69,7 @@ const run = async () => {
   anira.setLogSink((record) => console.log(`[anira ${record.group}] ${record.message}`))
 
   // No pool: inline needs no Worker, and nothing here ever awaits context.ready().
-  const context = Context.create(anira, { threads: 0 })
+  const context = Context.create(anira, { realtimeThreads: 0 })
   const model = await ModelConfig.fromUrl(
     anira,
     new URL(`${MODELS}gain.model.json`, import.meta.url)
@@ -181,7 +181,7 @@ const run = async () => {
     `no real-time error (${handler.rtError()})`
   )
   check(
-    context.numInferenceThreads() === 0 && abi.anira_em_inference_threads_in_loop() === 0,
+    context.numRealtimeThreads() === 0 && abi.anira_em_inference_threads_in_loop() === 0,
     'no Worker ran: the inferences ran in the audio worklet and, for the pass, on this thread'
   )
   audioNode.destroy()

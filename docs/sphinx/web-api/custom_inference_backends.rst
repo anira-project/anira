@@ -22,12 +22,15 @@ and name the module in the context, bundled into one file (with Vite,
 
 .. code-block:: ts
 
-   const context = Context.create(anira, { threads: 2, workerModule })
+   const context = Context.create(anira, { realtimeThreads: 2, workerModule })
 
 The engine (``Engine``) has the members of ``anira::Engine`` that a Worker can run:
 
 - ``init()`` (optional, may be async) builds what the engine keeps for its Worker's life, before
-  the Worker's loop: a runtime instantiated.
+  the Worker's loop: a runtime instantiated. Every engine's ``init`` runs to its end; one that
+  throws or rejects fails the Worker's boot, naming the engine: :js:meth:`Context.ready` rejects
+  with the failure, a prepare on the context is refused with it, and a ``load`` of that engine
+  on the Worker throws it instead of reaching the engine.
 - ``load(info)`` (synchronous) loads one model and returns the object its inferences run on, as
   ``anira::Engine::load`` returns the model's ``Loaded``. ``info`` (``EngineLoadInfo``) is the model
   entry, what a C engine's load reads of its row: ``info.row``; ``info.modelBytes`` (a
@@ -201,6 +204,20 @@ each inference Worker's engine creates its session from them. ``onnxRuntimeWeb({
 (a URL or bytes) still takes a model of its own, which each Worker then fetches in its ``init``:
 the engine holds that one session for its Worker's life and runs every loaded model on it, whatever
 the entries name.
+
+Every download the package makes (this engine's ``model`` in its ``init``, its synchronous fetch
+of an entry's path, and :js:meth:`ModelConfig.fromUrl`'s and :js:meth:`ContractHandle.fromUrl`'s
+fetches) is tried again when the request or the reading of its body fails (a network error, a body
+shorter than its ``Content-Length``) or the status is 408, 429 or 5xx: 4 attempts in all, 0.5, 1
+and 2 s apart, each retry a Warning record through anira's log (group ``anira.web``, written with
+``anira_log``, :doc:`../logging`) naming the URL, the attempt and the cause. A download made on
+the main thread (:js:meth:`ModelConfig.fromUrl`, :js:meth:`ContractHandle.fromUrl`) reports
+through the page's sink (:js:meth:`Anira.setLogSink`, else the console); one made inside an
+inference Worker (this engine's) reaches that Worker's console, or the sink the worker module
+sets with ``scopeRegistry().logSink``. Any other status (a 404) fails at once. The last failure throws an error
+naming the URL, the number of attempts and the last cause; in an ``init`` it fails the Worker's
+boot, and :js:meth:`Context.ready` rejects with it.
+
 The page registers ``ONNXRUNTIME_WEB_ENGINE_ID``, with the id from the root entry (``import {
 ONNXRUNTIME_WEB_ENGINE_ID } from '@anira-project/anira'``; ``pipeline.addEngine(ONNXRUNTIME_WEB_ENGINE_ID)``).
 Under that id ``addEngine`` states the engine's edges by default, a copy of every slot within host
@@ -211,15 +228,15 @@ id and the statements are a module of their own, so the page does not bundle onn
 that defines the engine does. ``npm run check:bundle`` holds the root and scope entries to
 that.
 
-``onnxRuntimeWeb({ numThreads: 2 })`` runs each inference on two threads: the inference Worker's
-own and one Worker that onnxruntime-web's module starts in the engine's ``init``, before the
-inference Worker's loop (its glue loads itself into it). anira's own ONNX Runtime engine cannot do
-this: the module starts no pthread. It pays off where anira's inference threads cannot run
-inferences side by side: a stateful model (a declared state pair), whose inferences run one
-after another, or one large model on one handler. Every inference Worker's runtime starts its own
-threads, so a pool of ``n`` Workers uses up to ``n × numThreads`` threads; size the pool and the
-count together. The engines one worker module defines share its runtime, so they share one count:
-an engine asking for another fails its ``init``. The default is 1.
+``onnxRuntimeWeb({ numThreads: 2 })`` runs each inference on two threads: the inference Worker's own
+and one Worker that onnxruntime-web's module starts in the engine's ``init``, before the inference
+Worker's loop (its glue loads itself into it). anira's own ONNX Runtime engine cannot do this: the
+module starts no pthread. It pays off where anira's inference threads cannot run inferences side by
+side: a stateful model (a declared state pair), whose inferences run one after another, or one large
+model on one handler. Every inference Worker's runtime starts its own threads, so ``n`` inference
+Workers use up to ``n × numThreads`` threads; size the thread groups and the count together. The
+engines one worker module defines share its runtime, so they share one count: an engine asking for
+another fails its ``init``. The default is 1.
 
 .. code-block:: ts
 

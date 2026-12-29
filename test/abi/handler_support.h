@@ -33,6 +33,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -111,13 +112,59 @@ struct Context {
                      uint32_t interval_ms = 10,
                      uint32_t queue_capacity = 0) {
         EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
-        EXPECT_EQ(anira_context_config_set_threads(m_config, threads, wait), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, threads), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_realtime_idle_wait(m_config, wait), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
         EXPECT_EQ(anira_context_config_set_log_drain(m_config, drain, interval_ms), ANIRA_OK);
         if (queue_capacity > 0) {
             EXPECT_EQ(anira_context_config_set_log_queue_capacity(m_config, queue_capacity),
                       ANIRA_OK);
         }
+        EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
+    }
+
+    /// The two thread groups' counts (a count, 0, ANIRA_THREADS_SHARED or ANIRA_THREADS_AUTO).
+    struct Groups {
+        uint32_t m_realtime = ANIRA_THREADS_AUTO;
+        uint32_t m_normal = ANIRA_THREADS_AUTO;
+        /// The idle waits, left to the platform when empty (a SHARED group refuses a set one).
+        std::optional<anira_wait_strategy> m_realtime_idle_wait{};
+        std::optional<anira_wait_strategy> m_normal_idle_wait{};
+        /// The thread policies, every field AUTO when empty.
+        std::optional<anira_thread_policy> m_realtime_thread_policy{};
+        std::optional<anira_thread_policy> m_normal_thread_policy{};
+    };
+
+    /// A context over the two groups' counts, idle waits and thread policies.
+    explicit Context(Groups groups, anira_log_level level = ANIRA_LOG_ERROR) {
+        EXPECT_EQ(anira_context_config_create(&m_config, &m_err), ANIRA_OK) << m_err.message;
+        EXPECT_EQ(anira_context_config_set_realtime_threads(m_config, groups.m_realtime), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_normal_threads(m_config, groups.m_normal), ANIRA_OK);
+        if (groups.m_realtime_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_idle_wait(m_config, *groups.m_realtime_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_idle_wait) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_idle_wait(m_config, *groups.m_normal_idle_wait),
+                ANIRA_OK);
+        }
+        if (groups.m_realtime_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_realtime_thread_policy(m_config,
+                                                                &*groups.m_realtime_thread_policy),
+                ANIRA_OK);
+        }
+        if (groups.m_normal_thread_policy) {
+            EXPECT_EQ(
+                anira_context_config_set_normal_thread_policy(m_config,
+                                                              &*groups.m_normal_thread_policy),
+                ANIRA_OK);
+        }
+        EXPECT_EQ(anira_context_config_set_log_level(m_config, level), ANIRA_OK);
+        EXPECT_EQ(anira_context_config_set_log_drain(m_config, ANIRA_LOG_DRAIN_MANUAL, 10),
+                  ANIRA_OK);
         EXPECT_EQ(anira_context_create(m_config, &m_context, &m_err), ANIRA_OK) << m_err.message;
     }
     ~Context() {
@@ -1036,7 +1083,11 @@ private:
         for (size_t i = 0; i < out.size(); ++i) {
             if (expected[i] == 0.0F) {
                 if (out[i] != 0.0F) {
-                    note_break(index, "a sample where the delayed input is silent");
+                    note_bad_block(index,
+                                   "a sample where the delayed input is silent",
+                                   out,
+                                   expected,
+                                   factor);
                     return 0.0F;
                 }
                 continue;
@@ -1046,16 +1097,61 @@ private:
                 factor = out[i] / expected[i];
             }
             if (factor == 0.0F || out[i] != expected[i] * factor) {
-                note_break(index,
-                           factor == 0.0F ? "zeros where the delayed input is not"
-                                          : "not the delayed input times one factor");
+                note_bad_block(index,
+                               factor == 0.0F ? "zeros where the delayed input is not"
+                                              : "not the delayed input times one factor",
+                               out,
+                               expected,
+                               factor);
                 return 0.0F;
             }
         }
         return factor;
     }
 
-    void note_break(size_t index, const char* what) {
+    /// The samples a first break names: enough to tell a run of zeros, the stream of an earlier
+    /// block and a stray value apart.
+    static constexpr size_t k_break_samples = 8;
+
+    /// A block that is no multiple of the delayed input: the first one is described with its
+    /// samples (its first output and delayed input sample, the factor its first non-silent
+    /// sample gave, and every sample that is not the delayed input times that factor, or times 1
+    /// where the factor is 0, as "index: output/expected", the first k_break_samples of them
+    /// beside their count), so that a break seen once on a machine nobody can reproduce it on
+    /// says what went wrong; a later one is counted.
+    void note_bad_block(size_t index,
+                        const char* what,
+                        std::span<const float> out,
+                        std::span<const float> expected,
+                        float factor) {
+        if (m_broken > 0 || out.empty()) {
+            note_break(index, what);
+            return;
+        }
+        const auto value = [](float sample) {
+            std::array<char, 32> text{};
+            std::snprintf(text.data(), text.size(), "%.9g", static_cast<double>(sample));
+            return std::string(text.data());
+        };
+        const float reference = factor != 0.0F ? factor : 1.0F;
+        std::string samples;
+        size_t off = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (out[i] == expected[i] * reference) { continue; }
+            if (off < k_break_samples) {
+                samples +=
+                    " " + std::to_string(i) + ": " + value(out[i]) + "/" + value(expected[i]);
+            }
+            ++off;
+        }
+        note_break(index,
+                   std::string(what) + " (out[0] " + value(out[0]) + ", expected[0] " +
+                       value(expected[0]) + ", factor " + value(factor) + "; " +
+                       std::to_string(off) + " of " + std::to_string(out.size()) +
+                       " samples off:" + samples + ")");
+    }
+
+    void note_break(size_t index, const std::string& what) {
         if (m_broken++ == 0) { m_first_break = "block " + std::to_string(index) + ": " + what; }
     }
 

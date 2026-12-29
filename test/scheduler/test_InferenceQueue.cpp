@@ -28,6 +28,7 @@
 #include "scheduler/HardStream.h"
 #include "scheduler/QueueCapacity.h"
 #include "scheduler/SessionElement.h"
+#include "scheduler/ThreadGroup.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -145,7 +146,11 @@ anira_status process_block(anira_handler* handler, size_t block) {
 struct HostThread {
     explicit HostThread(const anira_test::Context& context) {
         anira_error err = ANIRA_ERROR_INIT;
-        EXPECT_EQ(anira_inference_thread_create(context.m_context, &m_thread, &err), ANIRA_OK)
+        EXPECT_EQ(anira_inference_thread_create(context.m_context,
+                                                ANIRA_THREAD_REALTIME,
+                                                &m_thread,
+                                                &err),
+                  ANIRA_OK)
             << err.message;
     }
     ~HostThread() { anira_inference_thread_destroy(m_thread); }
@@ -280,9 +285,9 @@ TEST(InferenceQueue, TheCoreTakesLittleResidentMemory) {
     anira_context_config* config = nullptr;
     ASSERT_EQ(anira_context_config_create(&config, nullptr), ANIRA_OK);
     ASSERT_EQ(anira_context_config_set_log_drain(config, ANIRA_LOG_DRAIN_MANUAL, 10), ANIRA_OK);
-    Core::register_context(*config);
+    const scheduler::GroupSizes counts = Core::register_context(*config);
     const long long after = resident_bytes();
-    Core::unregister_context();
+    Core::unregister_context(counts);
     anira_context_config_destroy(config);
     const double taken = static_cast<double>(after - before) / k_mib;
     std::printf("the core takes %.2f MiB resident\n", taken);

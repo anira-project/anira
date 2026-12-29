@@ -341,7 +341,10 @@ const variantState = async (anira, context, check, keep) => {
 // chunk is that Worker's: the stream goes to and fro between the variants, then to the
 // built-in engine and back.
 const engineLoads = async (anira, check) => {
-  const context = Context.create(anira, { threads: 1, workerModule: WORKER_MODULE })
+  const context = Context.create(anira, {
+    realtimeThreads: 1,
+    workerModule: WORKER_MODULE,
+  })
   await context.ready()
   const WEIGHTS = [0.5, 2]
   const counters = [modelCounts(anira), modelCounts(anira)]
@@ -441,7 +444,10 @@ const run = async () => {
 
   const anira = await Anira.create()
   anira.setLogSink((record) => console.log(`[anira ${record.group}] ${record.message}`))
-  const context = Context.create(anira, { threads: 2, workerModule: WORKER_MODULE })
+  const context = Context.create(anira, {
+    realtimeThreads: 2,
+    workerModule: WORKER_MODULE,
+  })
   await context.ready()
 
   await gainVariants(anira, context, check)

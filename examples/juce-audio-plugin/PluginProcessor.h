@@ -216,9 +216,11 @@ private:
     void processesNonRealtime(const juce::AudioBuffer<float>& buffer) const;
 
 private:
-    // The library default (half the hardware threads for inference) is what this plugin
-    // wants; section 3.1 of the usage guide shows how to change it.
-    anira::Context context{anira::ContextConfig{}};
+    // The realtime threads run the plugin's Hard handlers: ANIRA_THREADS_AUTO, the library's
+    // default (half the hardware threads), is what this plugin wants; the context guide's thread
+    // groups show how to change it. A plugin of Hard handlers never starts normal threads (they
+    // run the Async contract's background jobs).
+    anira::Context context{anira::ContextConfig{}.realtime_threads(ANIRA_THREADS_AUTO)};
 #if MODEL_TO_USE == 7
     AniraModel encoder{context,
                        anira::ModelConfig::from_file(k_rave_funk_drum_encoder_model_json),

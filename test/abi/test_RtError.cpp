@@ -396,7 +396,7 @@ TEST(AbiRtError, EngineAfterAThrowingInferenceZeroFillsAndKeepsTheThread) {
     EXPECT_EQ(count_records(collector, "test backend: inference failed", "rt"), 5U);
 #endif
     // The pool is intact.
-    EXPECT_EQ(anira_num_inference_threads(), 2U);
+    EXPECT_EQ(anira_num_realtime_threads(), 2U);
     EXPECT_EQ(anira::scheduler::InferenceThread::get_num_loop_active(), 2U);
     EXPECT_TRUE(anira::Core::has_inference_threads());
 
