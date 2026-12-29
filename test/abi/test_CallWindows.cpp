@@ -265,17 +265,21 @@ std::atomic<bool> g_gate_open{true};
 /// The gated engine's calls waiting at the closed gate right now.
 std::atomic<size_t> g_gate_waiting{0};
 
+/// Waits in an engine's process while the gate is closed, counted in g_gate_waiting.
+void wait_at_gate() noexcept {
+    if (g_gate_open.load(std::memory_order_acquire)) { return; }
+    g_gate_waiting.fetch_add(1, std::memory_order_acq_rel);
+    while (!g_gate_open.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    g_gate_waiting.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 /// The gated engine: the pass-through, or the ones engine of a generator, behind g_gate_open.
 anira_status ANIRA_CALL gated_process(const anira_engine_ctx* ctx,
                                       void* /*prepared*/,
                                       void* user_data) noexcept {
-    if (!g_gate_open.load(std::memory_order_acquire)) {
-        g_gate_waiting.fetch_add(1, std::memory_order_acq_rel);
-        while (!g_gate_open.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
-        g_gate_waiting.fetch_sub(1, std::memory_order_acq_rel);
-    }
+    wait_at_gate();
     return user_data != nullptr ? ones_process(ctx, nullptr, nullptr)
                                 : anira_test::passthrough(*ctx);
 }
@@ -1094,9 +1098,7 @@ namespace {
 anira_status ANIRA_CALL slow_process(const anira_engine_ctx* ctx,
                                      void* /*prepared*/,
                                      void* /*user_data*/) noexcept {
-    while (!g_gate_open.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
+    wait_at_gate();
     const auto elements = static_cast<double>(anira_test::elements_of(ctx->inputs[0]));
     const auto until = std::chrono::steady_clock::now() +
                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -1233,11 +1235,14 @@ TEST(AbiCallWindows, ADeadlineThatEndsTheWaitForACallsOwnWindowIsNoMiss) {
         const size_t latency = prepare_burst(rig);
         ASSERT_FALSE(::testing::Test::HasFailure());
         anira_handler* handler = rig.m_handler.m_handler;
-        g_gate_open.store(false, std::memory_order_release);
-        const auto start = std::chrono::steady_clock::now();
-        const std::vector<float> output = stream(handler, {256}, false);
-        const auto waited = std::chrono::steady_clock::now() - start;
-        g_gate_open.store(true, std::memory_order_release);
+        std::vector<float> output;
+        std::chrono::steady_clock::duration waited{};
+        {
+            const GateHeld held;
+            const auto start = std::chrono::steady_clock::now();
+            output = stream(handler, {256}, false);
+            waited = std::chrono::steady_clock::now() - start;
+        }
         EXPECT_GE(waited, std::chrono::milliseconds(60)) << "the call waited for its window";
         expect_delayed(output, latency, input_sample);
         EXPECT_EQ(anira_handler_rt_error(handler), ANIRA_OK);
