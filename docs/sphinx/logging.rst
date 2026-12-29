@@ -311,16 +311,16 @@ ANIRA_ENGINE_FLAG_REALTIME_SAFE, plan 0 (onnxruntime): ...``), and so does an
 entry's name. Set the context's
 level to ``ANIRA_LOG_INFO`` to see the Info records; a default run (Warning) shows the problems alone.
 
-**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`its contract option <usage-hybrid>`) a plan's record reads
-the two loads its verdict takes the worse of: the load of its ``k`` parallel inferences, as a
-worker plan's, and the driver thread's share of a block against the driver ratio. Beside them it
-prints the largest delay of a call's batch in calls, with the pickup margin it counts once per
-call, and the inline load, what the driver thread takes when no inference
-thread is free; its pass ran on the preparing thread. The session's record is a worker's with the
-execution, the ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes
-one Info record of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan
-needs more calls than the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of
-2048, a pool of 3 (``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
+**A hybrid handler.** Under ``ANIRA_EXECUTION_HYBRID`` (:ref:`its contract option <usage-hybrid>`) a
+plan's record reads the two loads its verdict takes the worse of: the load of its ``k`` parallel
+inferences, as a worker plan's, and the driver thread's share of a block against the driver ratio.
+Beside them it prints the largest delay of a call's batch in calls, with the pickup margin it counts
+once per call, and the inline load, what the driver thread takes when no inference thread is free;
+its pass ran on the preparing thread. The session's record is a worker's with the execution, the
+ratio, ``k`` and that delay in front. A forced hybrid that can gain nothing writes one Info record
+of why it resolved to inline, and an ``anira_handler_add_variant`` whose plan needs more calls than
+the stream is sized for writes a Warning. Over hop 512 at 48 kHz, a block of 2048, a pool of 3
+(``ANIRA_WAIT_SPIN_BACKOFF``) and a 30 ms budget:
 
 .. code-block:: text
 

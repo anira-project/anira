@@ -181,9 +181,9 @@ Benchmarks, minimal inference, C
   anira's own path). Each run's header says what prepare measured; nothing is held.
 - ``examples/minimal-inference/<engine>/``: the minimal code per engine. Each reads the model path
   and the shapes from anira's model files (``minimal_model.h``, over the read-back getters) and
-  drives the engine's own API, without the anira runtime. The ExecuTorch example does not link anira (anira
-  embeds its own ExecuTorch runtime, which a second copy must stay isolated from) and spells the
-  path and the shapes out.
+  drives the engine's own API, without the anira runtime. The ExecuTorch example does not link
+  anira (anira embeds its own ExecuTorch runtime, which a second copy must stay isolated from) and
+  spells the path and the shapes out.
 - ``examples/minimal-inference/per-call-windows/`` (target ``minimal-per-call-windows``): per-call
   windows through the anira runtime (:ref:`usage-flexible-windows`), the case of no added latency.
   A model whose Time axis the call sets, with the flexible window ``[1, 4096]``, runs inline under
